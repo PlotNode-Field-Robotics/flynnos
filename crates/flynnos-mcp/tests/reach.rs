@@ -785,7 +785,8 @@ fn a_check_waits_and_the_brief_names_your_own_jobs() {
     let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
     let mine = &b["devices"]["your_jobs"];
     assert_eq!(mine.as_array().map(Vec::len), Some(1), "{b}");
-    assert_eq!(mine[0]["state"], "running", "{mine}");
+    // FT-883: a day is past its hour's limit: the device ended it by now
+    assert_eq!(mine[0]["state"], "past_limit", "{mine}");
     assert!(mine[0]["age"].as_str().unwrap().ends_with('d'), "{mine}");
     r.clock.advance(14 * 24 * 3600 * 1000);
     let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));

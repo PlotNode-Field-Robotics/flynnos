@@ -523,6 +523,15 @@ impl Schema for RecordSchema {
     fn listed(&self, _kind: &str) -> bool {
         false
     }
+    /// A rejected or withdrawn decision counts as closed in a read's state;
+    /// a decided one is in force and stays open (FT-904).
+    fn settled(&self, it: &ItemState) -> bool {
+        it.kind == DECISION
+            && matches!(
+                it.fields.get("status").and_then(Value::as_str),
+                Some("rejected" | "withdrawn")
+            )
+    }
     /// The records' own rows of `@kinds`; the registry joins them to the
     /// ticket rows.
     fn registry(&self, _view: &View, _now: i64, name: &str) -> Option<Value> {

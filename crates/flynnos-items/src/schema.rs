@@ -440,6 +440,13 @@ pub trait Schema: Send + Sync {
     fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
         FieldMap::new()
     }
+    /// Whether an item that is not closed is finished all the same by its
+    /// own status (a stage that is done or deferred), so `state` open or
+    /// closed in `find` sorts it as closed (FT-904); a plan's `where`
+    /// keeps the stored close, as close and reopen check it. Default false.
+    fn settled(&self, _it: &ItemState) -> bool {
+        false
+    }
     /// Whether items of `kind` show in reads that name no kind (`find`,
     /// `brief`, a `where` without kinds). Registry kinds (categories) are
     /// read through their registry instead.
@@ -640,6 +647,20 @@ fn valid_date(s: &str) -> bool {
         _ => 31,
     };
     d <= dim
+}
+
+/// A character a text being written may not hold (FT-982): NUL anywhere.
+/// A one-line name (subject, title) also takes no other control character
+/// (line breaks and tabs are left to the FT-588 check), no direction
+/// override (U+202A..U+202E, U+2066..U+2069) and no zero-width or direction
+/// mark (U+200B, U+200E, U+200F, U+FEFF); the joiners U+200C and U+200D
+/// stay, as emoji use them. Other text (a body, a note, a device's name)
+/// keeps the rest: pasted log lines go in, and readers clean what they show.
+fn hidden_char(c: char, one_line: bool) -> bool {
+    let overrides = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let control = c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    let marks = matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}');
+    c == '\0' || (one_line && (control || overrides || marks))
 }
 
 fn valid_when(s: &str) -> bool {
@@ -1326,6 +1347,35 @@ pub fn validate_fields(
             }
             Some(spec) => {
                 out.extend(check_value(spec, v, &p));
+                let text_field =
+                    matches!(spec.ty, FieldType::Text { .. } | FieldType::Markdown { .. });
+                // FT-982: no NUL in a text being written; a one-line name
+                // (subject, title) also takes no control, zero-width or
+                // direction character
+                let one_line = ["subject", "title"].contains(&k.as_str())
+                    && matches!(spec.ty, FieldType::Text { .. });
+                if text_field
+                    && let Some(s) = v.as_str()
+                    && let Some(c) = s.chars().find(|c| hidden_char(*c, one_line))
+                {
+                    out.push(
+                        Problem::new(
+                            p.clone(),
+                            "invalid_argument",
+                            format!(
+                                "{k} holds the hidden character U+{:04X}; {}",
+                                c as u32,
+                                if one_line {
+                                    "a one-line field takes no control, zero-width or direction character"
+                                } else {
+                                    "a text takes no NUL character"
+                                }
+                            ),
+                        )
+                        .fix("remove the character and send the text again"),
+                    );
+                    continue;
+                }
                 // FT-588: a one-line field takes no line break or tab. Only
                 // values being written are looked at, never stored ones.
                 if k == "subject"

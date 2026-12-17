@@ -28,7 +28,7 @@ It shows padded to three digits, such as `D-084`. `D-84` finds the same one, and
 
 ## Never changed
 
-A legacy decision is never changed after it is written (rule `RC-014`). The one exception is an importer bringing in a newer copy of the same section: the record already has an `import_key`, and the change carries a new `import_hash`. Any other edit is refused. A correction is a new `decision` that supersedes it.
+Only an importer (or the owner) writes a legacy decision, and it is never changed after it is written (rule `RC-014`). The owner may void one that no import brought in. The one exception is an importer bringing in a newer copy of the same section: the record already has an `import_key`, and the change carries a new `import_hash`. Any other edit is refused. A correction is a new `decision` that supersedes it.
 
 ## Example
 

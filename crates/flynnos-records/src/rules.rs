@@ -25,7 +25,7 @@
 //! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
 //! | RC-013 | `words` come with their `words_label` |
 //! | RC-015 | `words_label` becomes `relayed_form_yes` only by the server's form write (role `agent_form`) |
-//! | RC-014 | a legacy decision or a checkpoint is never changed after it is written |
+//! | RC-014 | a legacy decision comes only from an importer (or the owner) and is never changed after; a checkpoint is never changed, but the owner, or its writer within the undo window, may void it |
 //! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
@@ -42,6 +42,7 @@
 //! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body, retypes or voids it (RL-18) |
 //! | RC-051 | only Flynn pins or unpins a note |
 //! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
+//! | RC-053 | only Flynn writes a note's `source` as `portal` or `capture`, or changes one; an agent's is `mcp` |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
@@ -606,9 +607,9 @@ fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// against hand edits, not against a determined agent.
 pub const RC_014: Rule = Rule {
     id: "RC-014",
-    rev: 1,
-    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section by an importer",
-    fix: "write a new record; a correction to a decision is a new decision that supersedes it",
+    rev: 2,
+    says: "A legacy decision is written only by an importer (or the owner) and changes only by a new import of its section; a checkpoint is never changed, and only the owner, or its writer within the undo window, voids it",
+    fix: "write a new record; a correction to a decision is a new decision that supersedes it; a wrong checkpoint of yours is voided within 15 minutes, later by the owner",
     gem: "rules/RC-014",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
@@ -617,7 +618,13 @@ pub const RC_014: Rule = Rule {
 };
 
 fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
-    let (b, a) = (l.before(id)?, l.item(id)?);
+    let a = l.item(id)?;
+    let Some(b) = l.before(id) else {
+        // FT-970: a legacy decision is history brought in by an import; an
+        // agent cannot add one (nothing could take it away again)
+        let ok = a.kind != LEGACY_DECISION || l.role() == Role::Owner || by_importer(l);
+        return (!ok).then(|| Witness::at("kind"));
+    };
     let same = b.fields == a.fields
         && b.voided == a.voided
         && b.closed.is_some() == a.closed.is_some()
@@ -631,7 +638,47 @@ fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         && present(b, "import_key")
         && text(b, "import_hash") != text(a, "import_hash")
         && by_importer(l);
-    (!reimport).then(|| Witness::at("md"))
+    if reimport {
+        return None;
+    }
+    // FT-970: a void that changes nothing else takes a junk record away: a
+    // checkpoint by the owner, or by its own writer within the undo window;
+    // a legacy decision that never came from an import, by the owner
+    let only_void = a.voided
+        && !b.voided
+        && b.fields == a.fields
+        && b.kind == a.kind
+        && b.closed.is_some() == a.closed.is_some();
+    if only_void {
+        let owner = l.role() == Role::Owner;
+        let own_fresh = !l.agent().is_empty()
+            && b.created.agent == l.agent()
+            && l.now() - b.created.t <= flynnos_tron::UNDO_WINDOW_MS;
+        let may = match b.kind.as_str() {
+            CHECKPOINT => owner || own_fresh,
+            LEGACY_DECISION => owner && !present(b, "import_key"),
+            _ => false,
+        };
+        if may {
+            return None;
+        }
+    }
+    // name what changed, so the refusal points at a real field
+    let at = if a.kind != b.kind {
+        "kind".to_owned()
+    } else if a.voided != b.voided {
+        "voided".to_owned()
+    } else if a.closed.is_some() != b.closed.is_some() {
+        "status".to_owned()
+    } else {
+        a.fields
+            .keys()
+            .chain(b.fields.keys())
+            .find(|k| a.fields.get(*k) != b.fields.get(*k))
+            .cloned()
+            .unwrap_or_else(|| "kind".to_owned())
+    };
+    Some(Witness::at(at))
 }
 
 // ------------------------------------------------------------- rule fields
@@ -1185,6 +1232,40 @@ fn note_owner_label_is_flynns(c: &Change<'_>) -> Option<Witness> {
         .then(|| Witness::at("label"))
 }
 
+/// RC-053 (FT-957): a note's `source` says where it was written. `portal`
+/// and `capture` are Flynn's own doors, so only he writes them (or moves a
+/// note off one); an agent's note says `mcp` or leaves it out.
+pub const RC_053: Rule = Rule {
+    id: "RC-053",
+    rev: 1,
+    says: "Only Flynn writes a note's source as portal or capture, or changes one: an agent's note comes from mcp",
+    fix: "set source mcp, or leave source out",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["source"], &[]),
+    check: Check::Change(note_source_is_the_door),
+};
+
+fn note_source_is_the_door(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "source" || by_flynn(c) {
+        return None;
+    }
+    let flynns = |s: &str| matches!(s, "portal" | "capture");
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, "source"))
+        .map(str::to_owned);
+    let to = c.value.and_then(Value::as_str).map(str::to_owned);
+    if to == was {
+        return None;
+    }
+    (to.as_deref().is_some_and(flynns) || was.as_deref().is_some_and(flynns))
+        .then(|| Witness::at("source"))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
@@ -1192,7 +1273,7 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052,
+            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052, RC_053,
         ],
     }
 }
@@ -1236,6 +1317,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 31);
+        assert_eq!(set.rules().len(), 32);
     }
 }

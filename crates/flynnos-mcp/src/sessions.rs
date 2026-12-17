@@ -35,6 +35,39 @@ pub(crate) struct CallCtx {
     pub who: Ident,
     /// The handle, only when it resolved to one of this agent's sessions.
     pub session: Option<String>,
+    /// FT-994: a handle was sent but is not one of this agent's sessions
+    /// (`session_unknown` or `session_foreign`); the answer says so.
+    pub bad_handle: Option<&'static str>,
+}
+
+/// FT-994: say on a successful answer that the `session` sent was not one
+/// of the caller's, and which session the call was recorded under, so a
+/// typo or a handle kept from before a compaction does not go unseen.
+pub(crate) fn warn_bad_handle(
+    r: &mut CallToolResult,
+    code: &str,
+    sent: &str,
+    recorded: Option<&str>,
+) {
+    if r.is_error == Some(true) {
+        return;
+    }
+    let Some(Value::Object(m)) = r.structured_content.as_mut() else {
+        return;
+    };
+    let sent: String = sent.chars().take(40).collect();
+    m.insert(
+        "session_warning".into(),
+        json!({
+            "code": code,
+            "sent": sent,
+            "recorded_session": recorded,
+            "fix": "that session is not one of yours: call brief and pass the session it gives on every call",
+        }),
+    );
+    // the text block mirrors the structured answer
+    let text = Value::Object(m.clone()).to_string();
+    r.content = vec![rmcp::model::ContentBlock::text(text)];
 }
 
 /// Remove the `session` argument from the call's arguments and return it.
@@ -127,6 +160,7 @@ where
         let plain = |who: &Ident| CallCtx {
             who: who.clone(),
             session: None,
+            bad_handle: None,
         };
         let (Some(sx), Some(actor)) = (self.sextant.as_ref(), who.actor.as_ref()) else {
             return plain(who);
@@ -142,12 +176,18 @@ where
             return CallCtx {
                 who: me,
                 session: Some(s.id),
+                bad_handle: None,
             };
         }
         let why = match resolved {
             Resolved::Unknown(_) => FailWhy::UnknownSession,
             Resolved::Foreign(_) => FailWhy::ForeignSession,
             _ => FailWhy::NoSession,
+        };
+        let bad_handle = match why {
+            FailWhy::UnknownSession => Some("session_unknown"),
+            FailWhy::ForeignSession => Some("session_foreign"),
+            _ => None,
         };
         let instrumented =
             gated::<S>(def.name, args) && self.principal_of(who).is_some_and(|p| p.mints_session());
@@ -166,7 +206,10 @@ where
                 ],
             );
         }
-        plain(who)
+        CallCtx {
+            bad_handle,
+            ..plain(who)
+        }
     }
 
     /// After a successful `brief`, `find`, `get` or `history` for a call with
