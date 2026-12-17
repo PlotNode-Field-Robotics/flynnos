@@ -217,3 +217,33 @@ fn get_points_other_ids_to_where_they_are_read() {
     assert!(err);
     assert!(e.to_string().contains("comment"), "{e}");
 }
+
+/// FT-898: @tags shows the most used, and @tags/<prefix> every match.
+#[test]
+fn tags_show_the_top_and_a_prefix_lists_all() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    // at most 50 creates per plan
+    for half in 0..2 {
+        let ops: Vec<Value> = (half * 30..half * 30 + 30)
+            .map(|i| {
+                json!({"op":"create","kind":"task","fields":{"subject":format!("note {i}"),
+                "tags":[format!("batch-{i}"), "solar"]}})
+            })
+            .collect();
+        let p = d.ok("plan", json!({ "ops": ops }));
+        d.ok(
+            "apply",
+            json!({"plan_id":p["plan_id"],"idempotency_key":format!("k-tags-898-{half}")}),
+        );
+    }
+    let all = &d.ok("get", json!({"ids":["@tags"]}))["items"][0]["fields"];
+    assert_eq!(all["count"], 61, "{all}");
+    assert_eq!(all["tags"].as_array().map(Vec::len), Some(50), "{all}");
+    assert_eq!(all["tags"][0], json!(["solar", 60]), "{all}");
+    assert!(all["more"].is_string(), "{all}");
+    let some = &d.ok("get", json!({"ids":["@tags/batch-1"]}))["items"][0]["fields"];
+    // batch-1 and batch-10 to batch-19
+    assert_eq!(some["count"], 11, "{some}");
+    assert!(some.get("more").is_none(), "{some}");
+}

@@ -41,6 +41,10 @@ pub struct TicketSchema {
     weights: Weights,
 }
 
+/// `@tags` shows this many of the most used tags; `@tags/<prefix>` all
+/// that match (FT-898).
+pub const TAGS_SHOWN: usize = 50;
+
 impl Default for TicketSchema {
     fn default() -> Self {
         TicketSchema::new(computed::utc_day())
@@ -670,7 +674,9 @@ impl Schema for TicketSchema {
                     "categories": cats
                 }))
             }
-            "@tags" => {
+            _ if name == "@tags" || name.starts_with("@tags/") => {
+                // `@tags/<prefix>`: every tag that starts with it (FT-898)
+                let prefix = name.strip_prefix("@tags/").unwrap_or("");
                 let mut have: BTreeMap<String, usize> = BTreeMap::new();
                 for it in Self::tickets(view) {
                     for t in it
@@ -684,13 +690,24 @@ impl Schema for TicketSchema {
                         *have.entry(t.to_owned()).or_default() += 1;
                     }
                 }
-                let mut tags: Vec<(String, usize)> = have.into_iter().collect();
+                let mut tags: Vec<(String, usize)> = have
+                    .into_iter()
+                    .filter(|(t, _)| t.starts_with(prefix))
+                    .collect();
                 tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                Some(json!({
-                    "count": tags.len(),
-                    "tags": tags.into_iter().map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
+                let count = tags.len();
+                // the most used first, at most TAGS_SHOWN without a prefix
+                let shown = if prefix.is_empty() { TAGS_SHOWN } else { count };
+                let mut o = json!({
+                    "count": count,
+                    "tags": tags.into_iter().take(shown).map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
                     "merge": "{\"op\":\"merge_tags\",\"from\":[\"old\"],\"into\":\"new\"}"
-                }))
+                });
+                if count > shown {
+                    o["shown"] = json!(shown);
+                    o["more"] = json!("get @tags/<prefix> lists every tag that starts with it");
+                }
+                Some(o)
             }
             _ => None,
         }
