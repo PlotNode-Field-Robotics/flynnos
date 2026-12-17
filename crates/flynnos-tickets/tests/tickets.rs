@@ -1038,6 +1038,7 @@ fn ft344_a_comment_op_in_a_plan_names_the_comment_tool() {
     assert_eq!(r.problems[0].path, "/ops/0/op");
     assert!(r.problems[0].message.contains("not a plan op"));
     let fix = r.problems[0].fix.clone().unwrap();
+    assert!(fix.starts_with("apply "), "{fix}");
     assert!(fix.contains("comment tool"), "{fix}");
     assert!(fix.contains(&format!("\"id\":\"{id}\"")), "{fix}");
 }

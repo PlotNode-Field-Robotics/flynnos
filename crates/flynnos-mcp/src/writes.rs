@@ -1299,7 +1299,7 @@ where
         let version_next = self.version_required_next(&mut problems, ops);
         let mut extra = json!({"problems": problems});
         if let Some(next) = comment_hint(&r.problems, ops) {
-            extra["legal_next"] = json!([next]);
+            extra["legal_next"] = next;
         } else if let Some(next) = own {
             extra["legal_next"] = next;
         } else if let Some(next) = too_many_hint(&r.problems, ops) {
@@ -1932,28 +1932,36 @@ fn lean_receipt(mut r: Value) -> Value {
     r
 }
 
-/// A `comment` op sent to plan is not a plan op (comments are never locked
-/// and are their own write): the legal next step is the comment tool, with
-/// the call the op asked for as far as the op says it (its item and body).
+/// A plan of only `comment` ops has nothing to preview (comments are never
+/// locked; beside other ops they ride in the plan, FT-467): the legal next
+/// step is apply with the same ops, then the comment tool for one (FT-1040).
 fn comment_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
     let p = problems
         .iter()
-        .find(|p| p.message.starts_with("comment is not a plan op"))?;
+        .find(|p| p.message.starts_with("comments alone are not a plan op"))?;
     let op = ops.pointer(p.path.strip_suffix("/op")?.strip_prefix("/ops")?);
     let text = |k: &str| {
         op.and_then(|o| o.get(k))
             .and_then(Value::as_str)
             .filter(|s| !s.starts_with('$'))
     };
-    Some(json!({
-        "tool": "comment",
-        "why": "comments are never locked and are not plan ops; make this one with its own call",
-        "args": {
-            "id": text("id").unwrap_or("FT-12"),
-            "body": text("body").unwrap_or("..."),
-            "idempotency_key": "k-<8 to 128 characters, new for each call>"
+    let key = "k-<8 to 128 characters, new for each call>";
+    Some(json!([
+        {
+            "tool": "apply",
+            "why": "comments need no plan: apply takes the same ops as they are",
+            "args": {"ops": ops, "idempotency_key": key}
+        },
+        {
+            "tool": "comment",
+            "why": "or make one comment with its own call",
+            "args": {
+                "id": text("id").unwrap_or("FT-12"),
+                "body": text("body").unwrap_or("..."),
+                "idempotency_key": key
+            }
         }
-    }))
+    ]))
 }
 
 /// What a masked re-plan carries where a Sensitive value was.

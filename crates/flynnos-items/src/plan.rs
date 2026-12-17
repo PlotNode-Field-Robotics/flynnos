@@ -2480,18 +2480,19 @@ impl<'a> Parser<'a> {
                 }
             }
             "comment" => {
-                // comments are their own append-only write, never locked and
-                // never part of a plan: say exactly how to make one
+                // only a plan of nothing but comments reaches here (beside
+                // other ops a comment rides in their batch, FT-467): there
+                // is nothing to preview, so say how to send them (FT-1040)
                 let id = o.get("id").and_then(Value::as_str).unwrap_or("FT-12");
                 let id = if id.starts_with('$') { "FT-12" } else { id };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/op"),
                         "invalid_argument",
-                        "comment is not a plan op: comments are never locked, so they go in their own call beside the plan",
+                        "comments alone are not a plan op: comments are never locked, so a plan of only comments has nothing to preview; send the same ops straight to apply. Beside other ops, or as note on a close or update, a comment rides in their plan",
                     )
                     .fix(format!(
-                        "call the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-...\"}} (or apply with ops [{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}] alone)"
+                        "apply {{\"ops\":[{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}],\"idempotency_key\":\"k-<new key>\"}}, or the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-<new key>\"}}"
                     )),
                 );
                 return None;
