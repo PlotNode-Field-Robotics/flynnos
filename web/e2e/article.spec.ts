@@ -172,6 +172,84 @@ test('the versions list marks the current one and who wrote each', async ({ page
   await expect(rows.nth(2)).not.toContainText('current');
 });
 
+// C6 (FT-1033): history, word diff and rollback
+const articleNow = article.article;
+const v1 = {
+  id: 'CDX-1',
+  at: 1,
+  current: 3,
+  t: T0,
+  by: 'desk-a',
+  prov: 'agent',
+  title: 'Synthetic inverter notes',
+  article: {
+    ...articleNow,
+    body: '# Wiring\n\nConnect the cable first, then `test` it.',
+    tags: ['solar'],
+    claims: articleNow.claims.slice(0, 2),
+    current: 1,
+    files: [{ ...articleNow.files[0]!, blob: `blob:sha256:${HASH_A}`, size: 1_048_576, versions: 1, older: [] }],
+  },
+};
+const openHistory = (page: Parameters<typeof openShell>[0], floor: number | null = 3) =>
+  openShell(page, '/i/CDX-1', { detail: { 'CDX-1': { ...article, article: { ...article.article, rollback_floor: floor } } }, detailAt: { 'CDX-1@1': v1 } });
+
+test('compare shows a word diff field by field, and an old version reads whole with its files then', async ({ page }) => {
+  await openHistory(page);
+  const hist = page.getByTestId('article-history');
+  await expect(hist.getByRole('heading', { name: 'History' })).toBeVisible();
+  const rows = page.getByTestId('version-row');
+  await rows.nth(2).getByTestId('compare').click();
+  const diff = page.getByTestId('diff');
+  await expect(diff).toContainText('Changes from v1 to v3');
+  const body = diff.locator('[data-field="body"]');
+  await expect(body.locator('ins')).toContainText(['**synthetic**']);
+  await expect(diff.locator('[data-field="title"] ins')).toContainText('manual');
+  await expect(diff.locator('[data-field="tags"] ins')).toContainText('synthetic');
+  await expect(diff.locator('[data-field="files"]')).toContainText(HASH_A.slice(0, 8));
+  // markup in the text is shown as words, never run
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  await page.getByTestId('read-old').click();
+  const old = page.getByTestId('old-version');
+  await expect(old).toContainText('Connect the cable first');
+  await expect(old.getByRole('link', { name: 'manual.pdf' })).toHaveAttribute('href', `/api/v1/blob/${HASH_A}`);
+});
+
+test('no rollback past Flynn\'s own edit: the page says why', async ({ page }) => {
+  await openHistory(page, 3);
+  await expect(page.getByTestId('rollback')).toHaveCount(0);
+  await expect(page.getByTestId('rollback-floor')).toContainText('no further than v3');
+});
+
+test('a words article offers no rollback at all', async ({ page }) => {
+  await openHistory(page, null);
+  await expect(page.getByTestId('rollback')).toHaveCount(0);
+  await expect(page.getByTestId('rollback-none')).toBeVisible();
+});
+
+test('roll back asks once, sends the server\'s op pinned to the version read, and reloads', async ({ page }) => {
+  const state = await openHistory(page, 1);
+  const rows = page.getByTestId('version-row');
+  await expect(rows.nth(0).getByTestId('rollback')).toHaveCount(0);
+  await rows.nth(1).getByTestId('rollback').click();
+  await expect(page.getByTestId('rollback-confirm')).toContainText('writes a new version, v4');
+  await page.getByTestId('rollback-yes').click();
+  await expect(page.getByTestId('rollback-done')).toContainText('version 4 reads like version 2');
+  const plan = state.commands.find((c) => c.mode === 'plan') as { ops: Record<string, unknown>[] };
+  expect(plan.ops).toEqual([{ op: 'rollback_article', id: 'CDX-1', to: 2, expected_version: 'v:3' }]);
+  await expect(rows.nth(0)).toContainText('v4');
+  await expect(rows.nth(0)).toContainText('current');
+});
+
+test('the history and its diff fit a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openHistory(page, 1);
+  await page.getByTestId('version-row').nth(2).getByTestId('compare').click();
+  await expect(page.getByTestId('diff-field').first()).toBeVisible();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(overflow).toBe(false);
+});
+
 test('an article with nothing but a title says so and invents nothing', async ({ page }) => {
   const bare = {
     ...article,

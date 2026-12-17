@@ -170,6 +170,17 @@ where
         add_code_link(&mut page, self.code_folder.as_deref());
         ItemAnswer::Found(page)
     }
+
+    fn item_at(&self, id: &str, at: u32) -> ItemAnswer {
+        let schema = self.reader.schema().clone();
+        let Ok(n) = parse_id(&*schema, id) else {
+            return ItemAnswer::NotFound;
+        };
+        match self.reader.read(|v, _| render_at(&*schema, v, n, at)) {
+            Some(page) => ItemAnswer::Found(page),
+            None => ItemAnswer::NotFound,
+        }
+    }
 }
 
 /// Put `code_link` on the page when a folder is configured. The link is built
@@ -905,7 +916,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         .filter_map(|c| peer(schema, v, *c))
         .take(MAX_RELATED)
         .collect();
-    let article = (it.kind == ARTICLE).then(|| article_of(schema, spec, v, it));
+    let article = (it.kind == ARTICLE).then(|| article_of(schema, spec, v, it, None));
     let fields = if article.is_some() {
         Vec::new()
     } else {
@@ -1071,8 +1082,16 @@ fn scrub_value(v: &mut Value, prefixes: &[String]) {
 }
 
 /// The reader view of a Codex article: only plain fields, only the ones a
-/// reader needs, all text scrubbed of hidden-kind ids and clipped.
-fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemState) -> Value {
+/// reader needs, all text scrubbed of hidden-kind ids and clipped. With
+/// `as_of` (an old version's time, ms) the files are the ones attached then,
+/// each name at the version it had then (an old version pins its files).
+fn article_of(
+    schema: &dyn Schema,
+    spec: Option<&KindSpec>,
+    v: &View,
+    it: &ItemState,
+    as_of: Option<i64>,
+) -> Value {
     let hidden = hidden_prefixes(schema);
     let plain = |name: &str| -> Option<&Value> {
         showable(spec?, name)?;
@@ -1142,7 +1161,12 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
         std::collections::BTreeMap::new();
     for l in v.attachments_of(it.id) {
         let Ref::Blob(h) = &l.to else { continue };
-        if !l.live() {
+        let held = match as_of {
+            None => l.live(),
+            // attached by then, and not yet taken off
+            Some(t) => l.at <= t && l.removed.as_ref().is_none_or(|r| r.at > t),
+        };
+        if !held {
             continue;
         }
         let name = l
@@ -1303,11 +1327,48 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
         "files": files,
         "current": it.version,
         "versions": versions,
+        // the oldest version a rollback may go back to (never past Flynn's own
+        // words); null: none at all (a words article)
+        "rollback_floor": flynnos_codex::versions::rollback_floor(v, it),
         // Flynn's I've-read-it state, bound to a version (FT-1031)
         "review": flynnos_codex::review::of(v, it).to_json(),
         // what the edit view may write back as it is shown (FT-1036)
         "exact": exact,
     })
+}
+
+/// The reader view of article `n` as it stood at version `at` (C6,
+/// FT-1033): its text then, its files then, who wrote that version and
+/// when. `None`: not an article the page may show, or no such version.
+pub fn render_at(schema: &dyn Schema, v: &View, n: u64, at: u32) -> Option<Value> {
+    let it = v.items.get(&n)?;
+    if !shown(it) || it.kind != ARTICLE {
+        return None;
+    }
+    let h = it.history.iter().find(|h| h.version == at)?;
+    let fields = flynnos_codex::versions::fields_at(it, at)?;
+    let spec = schema.kind(&it.kind);
+    let mut old = it.clone();
+    old.fields = fields;
+    let mut out = json!({
+        "id": display(n),
+        "at": at,
+        "current": it.version,
+        "t": h.meta.t,
+        "by": h.meta.agent,
+        "prov": prov_of(v, &h.meta),
+        "title": title_of(spec, &old),
+        "article": article_of(schema, spec, v, &old, Some(h.meta.t)),
+    });
+    // the old version's own history rows and floor are not its page's
+    if let Some(a) = out["article"].as_object_mut() {
+        a.remove("versions");
+        a.remove("rollback_floor");
+        a.remove("review");
+        a.insert("current".into(), json!(at));
+    }
+    scrub_value(&mut out, &hidden_prefixes(schema));
+    Some(out)
 }
 
 #[cfg(test)]
@@ -2473,6 +2534,44 @@ mod tests {
         assert_eq!(vs[0]["prov"], "flynn");
         assert_eq!(vs[1]["what"], "created");
         assert_eq!(out["article"]["current"], 3);
+    }
+
+    /// C6 (FT-1033): an old version reads as it stood, with the files
+    /// attached then, each at the version it had then.
+    #[test]
+    fn an_old_version_pins_its_text_and_files() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        // version 1 was written after the first manual.pdf, before the second
+        v.items.get_mut(&id).unwrap().history[0].meta.t = 1010;
+        let out = render_at(&s, &v, id, 1).unwrap();
+        assert_eq!(out["at"], 1);
+        assert_eq!(out["current"], 3);
+        assert_eq!(out["t"], 1010);
+        assert_eq!(out["article"]["current"], 1);
+        assert!(out["article"].get("versions").is_none());
+        // the body came in version 2: version 1 had none
+        assert_eq!(out["article"]["body"], Value::Null);
+        let files = out["article"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0]["blob"], format!("blob:sha256:{}", "aa".repeat(32)));
+        assert_eq!(files[0]["versions"], 1);
+        let text = out.to_string();
+        assert!(!text.contains("synthetic-article-secret-3301"), "{text}");
+        assert!(!text.contains("PE-7"), "{text}");
+        // no such version, and a note, have no old version to show
+        assert!(render_at(&s, &v, id, 9).is_none());
+        assert!(render_at(&s, &v, id, 0).is_none());
+        assert!(render_at(&s, &view(), NOTE, 1).is_none());
+    }
+
+    #[test]
+    fn the_rollback_floor_is_flynns_last_edit() {
+        let s = article_schema();
+        let (v, id) = article_view();
+        let out = render(&s, &v, id, 0).unwrap();
+        // version 3 is his (a person on the Portal)
+        assert_eq!(out["article"]["rollback_floor"], 3);
     }
 
     #[test]
