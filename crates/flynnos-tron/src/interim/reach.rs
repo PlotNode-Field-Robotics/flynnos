@@ -53,6 +53,30 @@ pub struct JobOf {
     pub summary: Option<String>,
     /// Its exit code, once it ended with one (FT-802).
     pub exit: Option<i32>,
+    /// Its time limit in seconds, as the intent recorded it (FT-883).
+    pub limit_s: Option<u64>,
+}
+
+/// How long past its time limit a job may still be running before it is
+/// taken as over: the device ends it at the limit (FT-883).
+pub const PAST_LIMIT_GRACE_MS: i64 = 5 * 60 * 1000;
+
+impl JobOf {
+    /// Started longer ago than its limit and a grace: the device ended it by
+    /// now, whatever the last record says (FT-883). A job with no recorded
+    /// limit is never taken as over.
+    pub fn past_limit(&self, now_ms: i64) -> bool {
+        self.limit_s.is_some_and(|l| {
+            let l = i64::try_from(l)
+                .unwrap_or(i64::MAX / 2)
+                .saturating_mul(1000);
+            now_ms
+                > self
+                    .started_ms
+                    .saturating_add(l)
+                    .saturating_add(PAST_LIMIT_GRACE_MS)
+        })
+    }
 }
 
 /// `J-41`.
@@ -222,8 +246,9 @@ where
             .collect()
     }
 
-    /// The jobs that were still running at their last record, newest first.
-    pub fn device_jobs_running(&self, max: usize) -> Vec<(u64, JobOf)> {
+    /// The jobs that were still running at their last record and are not
+    /// past their time limit (FT-883), newest first.
+    pub fn device_jobs_running(&self, max: usize, now_ms: i64) -> Vec<(u64, JobOf)> {
         let nos: Vec<u64> = self.reader.read(|v, _| {
             let mut ended = std::collections::BTreeSet::new();
             let mut open = Vec::new();
@@ -239,9 +264,39 @@ where
             open
         });
         nos.into_iter()
-            .take(max)
             .filter_map(|n| Some((n, self.device_job(n)?)))
+            .filter(|(_, j)| !j.past_limit(now_ms))
+            .take(max)
             .collect()
+    }
+
+    /// Job `no` ended as the device went down for a restart, which closed
+    /// the connection (FT-782): its outcome says so, so it is not left
+    /// "running".
+    pub fn device_restarting(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+    ) -> Result<u64, String> {
+        let Some(mut rec) = self
+            .reader
+            .read(|v, _| v.device_actions.get(&no).map(|d| d.rec.clone()))
+        else {
+            return Err("no such job".into());
+        };
+        rec.phase = "outcome".into();
+        rec.action = RUN.into();
+        rec.args = None;
+        rec.intent = Some(no);
+        rec.ok = Some(true);
+        rec.code = Some(RESTARTING.into());
+        rec.summary = Some(
+            reach
+                .masker()
+                .text("the device is restarting (it closed the connection as it went down)"),
+        );
+        self.note_device(who, rec)
     }
 
     /// Look at job `no` on its device; its end is recorded the first time it
@@ -279,6 +334,9 @@ where
         r
     }
 }
+
+/// The outcome code of a command that restarted or shut down its device.
+pub const RESTARTING: &str = "restarting";
 
 /// The summary an ended job's outcome gives for an exit code other than 0.
 const ENDED_WITH: &str = "ended with code ";
@@ -325,6 +383,7 @@ pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
         ok,
         summary,
         exit,
+        limit_s: d.rec.args.as_ref().and_then(|a| a["limit_s"].as_u64()),
     })
 }
 

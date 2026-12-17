@@ -11,7 +11,7 @@ The "Up" list: one entry for each thing FlynnOS checks (a plugin device or a pla
 
 ## What comes back
 
-`get {"ids":["@health"]}` gives `targets`, `worst` (the worst state among checked targets), `checked` and `off`. `get {"ids":["@health/ha-yellow"]}` gives one entry. An entry has:
+`get {"ids":["@health"]}` gives `targets`, `worst` (the worst state among checked targets), `checked` and `not_watched` (how many targets are switched off in `flynnos.toml`: they are never checked, so they are counted, not listed). On ARCADE it also gives `devices`: every ready machine of the device list with `id`, `name`, `state` (`up`, `off`, or `unknown` when nobody looked yet), `word` and `checked_s_ago`, from the same look the brief and `device list` use. `get {"ids":["@health/ha-yellow"]}` gives one target; `@health/DV-7` or `@health/<device name>` one device. A target entry has:
 
 - `id`, `name`, `important` and `device` or `asset` when it has one;
 - `state`: `down`, `key_failed`, `stale`, `updating`, `unknown`, `up` or `off`, and `word`, what Flynn sees (Down, Key failed, Stale, Updating, Checking, Up, Off);

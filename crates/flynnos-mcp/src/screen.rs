@@ -38,6 +38,33 @@ fn names(text: &str, id: &str) -> bool {
     })
 }
 
+/// What `power_light` says when the PiKVM's notes do not say its power
+/// lines are wired (FT-951).
+pub(crate) const NOT_WIRED: &str = "not known: this PiKVM's notes do not say atx: wired, so its power light reading means nothing (a laptop has no power LED wired to it). The device list says whether the computer answers";
+
+/// Do the PiKVM's notes say its ATX power lines (button and LED) are wired
+/// to the computer? `atx: wired` (any case), not `atx: none` (FT-951).
+pub(crate) fn atx_wired(notes: &str) -> bool {
+    let n = notes.to_ascii_lowercase();
+    n.match_indices("atx").any(|(i, _)| {
+        // a word of its own, then `:` or `=`, then exactly `wired`
+        let starts = n[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let rest = n[i + 3..].trim_start();
+        let Some(value) = rest.strip_prefix([':', '=']) else {
+            return false;
+        };
+        let value = value.trim_start();
+        let word = value
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .next()
+            .unwrap_or("");
+        starts && word == "wired"
+    })
+}
+
 /// The picture, and what the chat has to know about it, as one answer. There
 /// is no `structuredContent`: clients that find it show nothing else.
 fn pictures(o: &Value, a: &Answer) -> CallToolResult {
@@ -365,6 +392,34 @@ where
         }
         o["now"] = hide.json(&a.head);
         o["now"]["untrusted_device_data"] = json!(true);
+        // FT-951: a computer whose power light is not wired to the PiKVM
+        // reads as "off" whatever it is doing: say nothing, not "off"
+        if !atx_wired(&kvm.notes) {
+            for k in ["power_light", "power_light_before"] {
+                if let Some(o) = o["now"].as_object_mut() {
+                    o.remove(k);
+                }
+            }
+            o["power_light"] = json!(NOT_WIRED);
+        }
         read_ok(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_notes_that_say_atx_wired_count() {
+        assert!(atx_wired("ATX: wired to the bench PC"));
+        assert!(atx_wired("works DV-3; atx=wired"));
+        assert!(!atx_wired("works DV-7, a laptop"));
+        assert!(!atx_wired("atx: none"));
+        assert!(!atx_wired(""));
+        assert!(!atx_wired("no atx wired, laptop"));
+        assert!(!atx_wired("atx wired: no"));
+        assert!(!atx_wired("katx: wired"));
+        assert!(!atx_wired("atx: wired-not"));
     }
 }
