@@ -1668,7 +1668,7 @@ where
                 // FT-1059: an applied plan is found by its receipt; planning
                 // the same ops again would write everything a second time
                 if let Some(("applied", rc)) = spent_rc {
-                    return self.plan_already_applied(op, &pid, rc);
+                    return self.plan_already_applied(op, pid, rc);
                 }
                 let message = match spent {
                     Some("applied") => format!(
