@@ -211,7 +211,7 @@ fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
         .collect();
     let blocked = Group::new(blocked);
 
-    // ready next, most urgent first
+    // next: ready tickets first, then the rest (FT-1049), most urgent first in each
     let next: Vec<Value> = overview::next_ready(schema, v, now)
         .into_iter()
         .filter_map(|(id, u, _ready)| {
