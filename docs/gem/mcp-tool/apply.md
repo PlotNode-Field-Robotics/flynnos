@@ -3,6 +3,7 @@ id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
 spec_hash: dc87e5cc7db405a8
+text_unchanged: review_article now names a stale read as a conflict; apply's page already says a stale version is a conflict
 ---
 
 # apply
