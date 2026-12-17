@@ -12,7 +12,10 @@
   //   (`![caption](file:name.jpg)`, `:::gallery`), files, claims, versions;
   // - a lightbox that walks every picture on the page.
   //
-  // Read only. The body is Markdown text from the server, drawn as plain
+  // Read only, but for one button: "I've read it" (Codex C5, FT-1032), shown
+  // under the header while someone other than Flynn changed the text after
+  // the version he last read. The item page sends it; the server records it
+  // bound to the version on screen. The body is Markdown text from the server, drawn as plain
   // elements by Markdown.svelte: no HTML is ever built from data, and nothing
   // is drawn that the server did not send (RL-16): an article with no
   // pictures shows a plain tile that says so, never a stand-in picture. On a
@@ -25,7 +28,7 @@
   import { blocks, safeHref, type Figure } from './markdown';
   import { sourcesDiffer } from './claims';
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
-  import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleClaim, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
+  import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleClaim, type ArticleReview, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
     article,
@@ -37,6 +40,9 @@
     attachOrder = [],
     tail,
     tailSections = [],
+    onread,
+    reading = false,
+    readNote = null,
   }: {
     article: ArticleView;
     id: string;
@@ -51,9 +57,28 @@
     tail?: Snippet;
     /** The sections `tail` draws, for the contents: the id of each heading and its words. */
     tailSections?: readonly { id: string; label: string }[];
+    /** Mark the version on screen read; absent, no button is drawn. */
+    onread?: () => void;
+    /** A mark is on its way. */
+    reading?: boolean;
+    /** What the last press came to, in plain words. */
+    readNote?: { ok: boolean; text: string } | null;
   } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+
+  /** Who wrote the versions Flynn has not read, as one phrase. */
+  const writers = (r: ArticleReview) => (r.agents?.length ? r.agents.join(', ') : 'someone else');
+  /** The review state in plain words. Nothing is said that the server did not send. */
+  function reviewText(r: ArticleReview): string {
+    if (r.state === 'unchecked') {
+      if (r.read === undefined) return `Written by ${writers(r)}; Flynn has not read it yet.`;
+      return `Changed by ${writers(r)} since Flynn read version ${r.read}.`;
+    }
+    if (r.read === undefined) return 'Every version was written by Flynn.';
+    const on = r.read_at ? ` on ${day.format(new Date(r.read_at))}` : '';
+    return r.v > r.read + 1 ? `Flynn read version ${r.read}${on}; only his own changes since.` : `Flynn read version ${r.read}${on}.`;
+  }
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const ANCHOR = 'a-sec-';
 
@@ -280,6 +305,22 @@
         Written by {PROV[provenance.prov].word}{provenance.prov === 'flynn' ? '' : `, ${provenance.by}`} · version {article.current} · updated {when.format(new Date(updated))}
         {#if article.claims.length}· {article.claims.length} {article.claims.length === 1 ? 'claim' : 'claims'}{/if}
       </p>
+      {#if article.review}
+        {@const r = article.review}
+        {#if r.state === 'unchecked'}
+          <div class="review un" data-testid="review" data-state="unchecked">
+            <p><strong>Not checked by Flynn.</strong> {reviewText(r)}</p>
+            {#if onread}
+              <button class="btn btn-primary" type="button" data-testid="read-it" disabled={reading} onclick={onread}>{reading ? 'Marking…' : "I've read it"}</button>
+            {/if}
+          </div>
+        {:else}
+          <p class="review ok" data-testid="review" data-state="checked">{reviewText(r)}</p>
+        {/if}
+      {/if}
+      {#if readNote}
+        <p class="readnote" class:bad={!readNote.ok} role={readNote.ok ? 'status' : 'alert'} data-testid="read-note" data-ok={readNote.ok}>{readNote.text}</p>
+      {/if}
     </header>
 
     <div class="tabs" role="navigation" aria-label="Parts of the article">
@@ -436,6 +477,7 @@
                     {:else}
                       <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
                     {/if}
+                    {#if c.id}<span class="cid mono" title="Claim id" data-testid="claim-id">{c.id}</span>{/if}
                     {#if others.length}<span class="mark" data-mark="differ" data-testid="claim-differ" title="Another source gives a different value for this fact">Sources differ</span>{/if}
                   </span>
                   <span class="ctext">{c.text}{#if appliesText(c.applies)}<span class="ap mono"><span class="sr-only">Applies to&nbsp;</span>{appliesText(c.applies)}</span>{/if}</span>
@@ -629,6 +671,47 @@
     margin: 0;
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  /* the review line: amber while Flynn has not read the newest text */
+  .review {
+    margin: var(--sp-2) 0 0;
+    font-size: var(--fs-s);
+  }
+
+  .review.ok {
+    color: var(--text-dim);
+  }
+
+  .review.un {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--needs-soft);
+    border-left: 3px solid var(--needs);
+    border-radius: var(--radius-s);
+  }
+
+  .review.un p {
+    margin: 0;
+  }
+
+  .readnote {
+    margin: var(--sp-1) 0 0;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .readnote.bad {
+    color: var(--down);
+  }
+
+  .cid {
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
   }
 
   .tabs {

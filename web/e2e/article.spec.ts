@@ -325,3 +325,59 @@ test('two sources that give different values for one fact are flagged, and the c
   await page.getByRole('button', { name: /^All/ }).click();
   await expect(rows).toHaveCount(4);
 });
+
+// Codex C5 (FT-1032): the unchecked banner and "I've read it".
+const unchecked = (over: Record<string, unknown> = {}) =>
+  structuredClone({
+    ...article,
+    article: {
+      ...article.article,
+      claims: article.article.claims.map((c, i) => ({ ...c, id: `c${i + 1}` })),
+      review: { state: 'unchecked', v: 3, note: 'unchecked since v:1 (desk-a); flynn has not read it', since: 1, agents: ['desk-a'], ...over },
+    },
+  });
+
+test('an article Flynn has not read says so, and I have read it marks the version on screen', async ({ page }) => {
+  const state = await openShell(page, '/i/CDX-1', { detail: { 'CDX-1': unchecked() } });
+  const review = page.getByTestId('review');
+  await expect(review).toHaveAttribute('data-state', 'unchecked');
+  await expect(review).toContainText('Not checked by Flynn.');
+  await expect(review).toContainText('Written by desk-a; Flynn has not read it yet.');
+  // each claim shows its stable id
+  await expect(page.getByTestId('claim-id')).toHaveText(['c1', 'c2', 'c3', 'c4', 'c5']);
+
+  await page.getByTestId('read-it').click();
+  await expect(page.getByTestId('read-note')).toHaveText('Marked read: version 3.');
+  expect(state.reviewedLog).toHaveLength(1);
+  expect(state.reviewedLog[0]!.id).toBe('CDX-1');
+  expect(state.reviewedLog[0]!.version).toBe(3);
+  expect(state.reviewedLog[0]!.key).toMatch(/^portal-reviewed-/);
+  // the page re-reads the article: checked, and the button is gone
+  await expect(review).toHaveAttribute('data-state', 'checked');
+  await expect(review).toContainText('Flynn read version 3');
+  await expect(page.getByTestId('read-it')).toHaveCount(0);
+});
+
+test('a read after a change names who changed it, and a stale or refused mark says so', async ({ page }) => {
+  const state = await openShell(page, '/i/CDX-1', {
+    detail: { 'CDX-1': unchecked({ read: 1, since: 2, agents: ['desk-a', 'kora'] }) },
+    reviewedRefuse: { status: 409, error: 'conflict' },
+  });
+  await expect(page.getByTestId('review')).toContainText('Changed by desk-a, kora since Flynn read version 1.');
+  await page.getByTestId('read-it').click();
+  await expect(page.getByTestId('read-note')).toContainText('The article changed since you opened it.');
+  await expect(page.getByTestId('read-note')).toHaveAttribute('data-ok', 'false');
+  await expect(page.getByTestId('review')).toHaveAttribute('data-state', 'unchecked');
+  // a second press is a new request with its own key
+  state.reviewedRefuse = { status: 403, error: 'not_permitted' };
+  await page.getByTestId('read-it').click();
+  await expect(page.getByTestId('read-note')).toContainText('Only Flynn can mark an article read.');
+  expect(state.reviewedLog).toHaveLength(2);
+  expect(state.reviewedLog[0]!.key).not.toBe(state.reviewedLog[1]!.key);
+});
+
+test('an article without a review state draws no review line', async ({ page }) => {
+  await open(page);
+  await expect(page.getByTestId('review')).toHaveCount(0);
+  await expect(page.getByTestId('read-it')).toHaveCount(0);
+});

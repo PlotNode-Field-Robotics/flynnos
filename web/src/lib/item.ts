@@ -113,6 +113,8 @@ export interface ArticleApplies {
 }
 
 export interface ArticleClaim {
+  /** The claim's stable id (c1, c2, ...). A claim stored before ids existed shows the id its next write will give it. */
+  id?: string | null;
   text: string;
   /** null: the stored mark was not one of the four, so none is claimed. */
   mark: ClaimMark | null;
@@ -146,6 +148,25 @@ export interface ArticleVersion {
   fields: string[];
 }
 
+/**
+ * Has Flynn read this version (Codex C4, FT-1031)? `unchecked` when someone
+ * other than Flynn changed the text after the version he last marked read.
+ */
+export interface ArticleReview {
+  state: 'checked' | 'unchecked';
+  /** The article's version now: what "I've read it" marks. */
+  v: number;
+  /** The server's one line on it, e.g. "unchecked since v:2 (desk-a)". */
+  note: string;
+  /** The version Flynn last marked read, when he has. */
+  read?: number;
+  read_at?: number;
+  /** The first version written by someone else after his read. */
+  since?: number;
+  /** Who wrote those versions. */
+  agents?: string[];
+}
+
 /** The reader section of a Codex article (kind article). Text is plain Markdown source, never HTML. */
 export interface ArticleView {
   type: string;
@@ -163,6 +184,8 @@ export interface ArticleView {
   files: ArticleFile[];
   current: number;
   versions: ArticleVersion[];
+  /** Absent from a server older than C4: then nothing is said about it. */
+  review?: ArticleReview;
 }
 
 /** One comment on an item, oldest first. The text is plain, never HTML. */
@@ -295,6 +318,14 @@ export function markForClaude(id: string, blob: string, key: string, signal?: Ab
     { idempotency_key: key, blob },
     signal,
   );
+}
+
+/**
+ * POST /api/v1/items/{id}/reviewed: Flynn's receipt that he read version `v`
+ * of an article. The server refuses it (409) when the article changed since.
+ */
+export function markRead(id: string, v: number, key: string, signal?: AbortSignal) {
+  return postJson<{ ok?: boolean }>(`/items/${encodeURIComponent(id)}/reviewed`, { idempotency_key: key, version: v }, signal);
 }
 
 /** The quiet "who made this" mark: a short word and what it means. */

@@ -44,6 +44,7 @@
     isMarkdown,
     isMarked,
     markForClaude,
+    markRead,
     PROV,
     readable,
     readsHere,
@@ -173,6 +174,42 @@
   let marking = $state<string | null>(null);
   let markNote = $state<{ blob: string; text: string; ok: boolean } | null>(null);
   const marked = $derived(item ? isMarked(item) : false);
+
+  // "I've read it" on a Codex article (Codex C5, FT-1032): Flynn's receipt
+  // for the version on screen. The server binds it to that version and says
+  // no when the text changed meanwhile; nothing shows as read until it has.
+  let markingRead = $state(false);
+  let readNote = $state<{ id: string; ok: boolean; text: string } | null>(null);
+
+  async function readArticle() {
+    const it = item;
+    const v = it?.article?.review?.v;
+    if (!it || v === undefined || markingRead) return;
+    const id = it.id;
+    markingRead = true;
+    readNote = null;
+    try {
+      // a fresh key per press: a second press after a refusal is a new request
+      await markRead(id, v, `portal-reviewed-${crypto.randomUUID()}`);
+      void syncIndex();
+      if (!still(id)) return;
+      readNote = { id, ok: true, text: `Marked read: version ${v}.` };
+      await reload(id);
+    } catch (e: unknown) {
+      if (!still(id)) return;
+      if (isConflict(e)) {
+        await reload(id);
+        if (!still(id)) return;
+        readNote = { id, ok: false, text: 'The article changed since you opened it. It is reloaded: read the new version, then press again.' };
+      } else if (e instanceof ApiFailure && e.status === 403) {
+        readNote = { id, ok: false, text: 'Only Flynn can mark an article read. Nothing was written.' };
+      } else {
+        readNote = { id, ok: false, text: failText(e) };
+      }
+    } finally {
+      markingRead = false;
+    }
+  }
 
   async function readThis(a: ItemAttachment) {
     if (!item || marking) return;
@@ -1015,6 +1052,9 @@
         links={item.links}
         attachOrder={(item.attachments ?? []).map((a) => a.filename)}
         tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
+        onread={readArticle}
+        reading={markingRead}
+        readNote={readNote?.id === item.id ? readNote : null}
       >
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}

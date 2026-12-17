@@ -81,6 +81,10 @@ export interface MockState {
   readMeLog: { id: string; blob: string | undefined; key: string }[];
   /** Answer a read-me request with this status (and an error code) instead of marking. */
   readMeRefuse: { status: number; error: string } | null;
+  /** "I've read it" requests that reached the mock: article, version and key, in order. */
+  reviewedLog: { id: string; version: unknown; key: string }[];
+  /** Answer an "I've read it" request with this status (and an error code) instead of recording it. */
+  reviewedRefuse: { status: number; error: string } | null;
   /** Files that reached POST /upload, by hash: served only while attached to an item. */
   uploads: Map<string, { name: string; text: string; key: string }>;
   /** Names the upload route refuses, and how. Taken off the list as they are used. */
@@ -1023,6 +1027,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
     itemFail: false,
     readMeLog: [],
     readMeRefuse: null,
+    reviewedLog: [],
+    reviewedRefuse: null,
     uploads: new Map(),
     uploadRefuse: [],
     captured: new Map(),
@@ -1421,6 +1427,25 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       } else {
         found.fields.push({ name: 'tags', type: 'list', value: ['read-me'], prov: 'flynn' });
       }
+      return json(route, 200, { ok: true, applied: 1 });
+    }
+
+    // Codex C5: the real route is crates/flynnos-portal-api/src/codex_review.rs
+    const reviewed = /^\/items\/(CDX-[0-9]{1,12})\/reviewed$/.exec(path);
+    if (req.method() === 'POST' && reviewed) {
+      if (await deny()) return;
+      const id = reviewed[1]!;
+      const version = (body as Record<string, unknown>).version;
+      state.reviewedLog.push({ id, version, key: body.idempotency_key ?? '' });
+      if (state.reviewedRefuse) return json(route, state.reviewedRefuse.status, { error: state.reviewedRefuse.error });
+      const found = state.detail[id] as { v: string; article?: { current: number; review?: Record<string, unknown> } } | undefined;
+      if (!found?.article) return json(route, 404, { error: 'not_found' });
+      // bound to a version, as the server's expected_version is
+      if (version !== found.article.current) return json(route, 409, { error: 'conflict' });
+      const now = found.article.current + 1;
+      found.article.current = now;
+      found.v = `v:${now}`;
+      found.article.review = { state: 'checked', v: now, note: `checked: flynn read v:${found.article.current - 1}`, read: found.article.current - 1, by: 'flynn', read_at: T0 };
       return json(route, 200, { ok: true, applied: 1 });
     }
 
