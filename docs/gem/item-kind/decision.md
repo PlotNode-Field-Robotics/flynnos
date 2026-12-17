@@ -36,6 +36,7 @@ A decision shows its number padded to three digits, such as `F-058`, and `F-58` 
 ## What is refused
 
 - Changing `words` once it is set, by anyone, and changing the kind of a decision that has words (rule `RC-010`). To correct it, add an addendum, or write a new decision that supersedes it.
+- Anyone but the owner voiding, closing or retyping a decision with status `decided`, or changing any of its fields but `addenda`, `reading` and `tags`: its title, body, words, status and the rest stay as decided, however it came in (rule `RC-016`). The importer bringing in a newer import, and the server's confirm form raising `words_label`, are the exceptions. To change a decided decision, add an addendum or a comment, or write a new decision that amends it and ask the owner to decide it.
 - Setting `words` without a `words_label` (rule `RC-013`).
 - Anyone but the owner writing or changing the labels `owner` and `owner_confirmed` (rule `RC-012`). An agent that wrote words down uses `relayed`.
 - Anyone but the server's own confirm form writing `relayed_form_yes` (rule `RC-015`).

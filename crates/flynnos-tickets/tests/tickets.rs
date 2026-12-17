@@ -2435,3 +2435,59 @@ fn create_handle_key_is_named_as() {
         json!([{"op":"create","kind":"task","as":"$a","fields":{"subject":"x"}}]),
     );
 }
+
+/// FT-1076: a question that holds the owner's answer is his record. An
+/// agent may not void it, retype it, or change its answer, subject or body,
+/// however the question came in; it may still close, reopen and tag it.
+#[test]
+fn an_answered_question_is_the_owners_record() {
+    let t = boot();
+    let (a, o) = (agent(), t.owner());
+    let q = t.create(&a, "question", json!({"subject":"which synthetic colour?"}));
+    t.run(
+        &o,
+        json!([{"op":"answer","id":q,"expected_version":t.v(&q),"answer":"grey"}]),
+    );
+    // closed with his answer: no void, with or without a reason
+    for op in [
+        json!({"op":"void","id":q,"expected_version":t.v(&q),"reason":"x"}),
+        json!({"op":"void","id":q,"expected_version":t.v(&q)}),
+    ] {
+        let r = t.refused(&a, json!([op]));
+        assert!(has_rule(&r, "TK-017"), "{:?}", r.problems);
+    }
+    // reopened, its words stay as asked and answered
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":q,"expected_version":t.v(&q),"reason":"synthetic check"}]),
+    );
+    for set in [
+        json!({"subject":"another question"}),
+        json!({"body":"a new body"}),
+    ] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":set,"reason":"x"}]),
+        );
+        assert!(has_rule(&r, "TK-017"), "{set}: {:?}", r.problems);
+    }
+    let r = t.refused(
+        &a,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"x"}]),
+    );
+    assert!(has_rule(&r, "TK-017"), "{:?}", r.problems);
+    // tags and a close stay anyone's
+    t.run(
+        &a,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"tags":["qa"]}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"close","id":q,"expected_version":t.v(&q)}]),
+    );
+    // the owner may void it
+    t.run(
+        &o,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"synthetic"}]),
+    );
+}

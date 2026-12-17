@@ -26,6 +26,7 @@
 //! | RC-013 | `words` come with their `words_label` |
 //! | RC-015 | `words_label` becomes `relayed_form_yes` only by the server's form write (role `agent_form`) |
 //! | RC-014 | a legacy decision comes only from an importer (or the owner) and is never changed after; a checkpoint is never changed, but the owner, or its writer within the undo window, may void it |
+//! | RC-016 | a decided decision is the owner's record: only he (or an importer) voids, closes, retypes or changes it, its addenda, reading and tags aside |
 //! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
@@ -517,6 +518,61 @@ fn decided_is_grounded(l: &Look<'_>, id: ItemId) -> Option<Witness> {
             .is_some_and(|x| x.kind == "article" && text(x, "type") == Some("words"))
     });
     (!(present(a, "words") || present(a, "source") || article)).then(|| Witness::at("words"))
+}
+
+/// What anyone may still change on a decided decision: later notes
+/// (addenda), the agent's own reading, and tags. Links are records of their own.
+const DECIDED_OPEN: &[&str] = &["addenda", "reading", "tags"];
+
+/// RC-016 (FT-1076): a decided decision is the owner's record (RL-18,
+/// RL-20, RL-92), however it came in (the importer, an agent or the owner).
+/// Nobody but the owner, or an importer bringing in a newer import, voids,
+/// closes or retypes it or changes any field but its addenda, reading and
+/// tags (and the words' label, which only the server's confirm form
+/// raises, RC-015): its title, body, words, status and the rest stay as decided. A
+/// change is an addendum, or a new decision that amends it.
+pub const RC_016: Rule = Rule {
+    id: "RC-016",
+    rev: 1,
+    says: "A decided decision is the owner's record: only the owner voids, closes or retypes it or changes its title, body, words, status or any field but addenda, reading and tags",
+    fix: "leave it as decided: add an addendum or a comment, or write a new decision that amends it (amends) and ask the owner to decide that one",
+    gem: "item-kind/decision",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all, the item's own state too (closed, voided, kind)
+    watch: watch(&[DECISION], &[], &[]),
+    check: Check::State(decided_is_the_owners),
+};
+
+fn decided_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner || by_importer(l) {
+        return None;
+    }
+    let b = l.before(id)?;
+    if b.kind != DECISION || b.voided || text(b, "status") != Some("decided") {
+        return None;
+    }
+    let a = l.item(id)?;
+    if a.voided {
+        return Some(Witness::at("voided"));
+    }
+    if a.kind != b.kind {
+        return Some(Witness::at("kind"));
+    }
+    if a.closed != b.closed {
+        return Some(Witness::at("closed"));
+    }
+    let mut keys: Vec<&String> = b.fields.keys().chain(a.fields.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    // the server's confirm form raises the words' label, and nothing else
+    // (RC-015 says to what)
+    let form = l.role() == Role::FormAgent;
+    keys.into_iter()
+        .filter(|k| !DECIDED_OPEN.contains(&k.as_str()))
+        .filter(|k| !(form && k.as_str() == "words_label"))
+        .find(|k| b.fields.get(*k) != a.fields.get(*k))
+        .map(|k| Witness::at(k.as_str()))
 }
 
 /// RC-012: an `owner` or `owner_confirmed` label is the owner's to write.
@@ -1286,8 +1342,8 @@ pub fn pack() -> RulePack {
         plugin: "records",
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
-            RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052, RC_053,
+            RC_012, RC_013, RC_014, RC_015, RC_016, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031,
+            RC_032, RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052, RC_053,
         ],
     }
 }
@@ -1331,6 +1387,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 32);
+        assert_eq!(set.rules().len(), 33);
     }
 }
