@@ -1706,3 +1706,183 @@ fn mac_system_events_match_the_mac_playbooks() {
     assert!(playbooks_for(&mut planner, &out[1]).contains(&"mac_smart_failing".to_string()));
     assert!(out.iter().all(|e| e.field("os") == Some("macos")));
 }
+
+#[test]
+fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
+    use kora_core::Event;
+    use tentacle::collectors::rollup::Rollup;
+    use tentacle::config::Config;
+
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    let j = &c.collectors.journal;
+    assert!(j.rollup_tracebacks);
+    assert_eq!(j.rollup_window_s, 300);
+    let mut r = Rollup::new(
+        j.rollup_lines.clone(),
+        j.rollup_tracebacks,
+        j.rollup_window_s,
+    );
+    assert!(r.active());
+
+    let line = |ident: &str, container: bool, sev: Severity, msg: &str| {
+        let e = Event::new("DV-0", Source::Journal, 1, sev, msg).with_field("identifier", ident);
+        if container {
+            e.with_container(ident)
+        } else {
+            e
+        }
+    };
+    let bt = || {
+        line(
+            "bluetoothd",
+            false,
+            Severity::Error,
+            "No matching connection for device",
+        )
+    };
+    let bms = "app_0000_batmon";
+    let mq = "app_core_mosquitto";
+    let rolled = [
+        bt(),
+        bt(),
+        line(
+            bms,
+            true,
+            Severity::Info,
+            "13:16:38 INFO [sampling] connected bms JbdBt(<mac>,pack_1)!",
+        ),
+        line(
+            mq,
+            true,
+            Severity::Info,
+            "2026-01-02 03:04:05: New connection from 192.0.2.1:40000 on port 1883.",
+        ),
+        line(
+            mq,
+            true,
+            Severity::Info,
+            "2026-01-02 03:04:05: Client 192.0.2.1 [192.0.2.1:40000] disconnected: connection closed by client.",
+        ),
+        // Traceback body lines, printed one journal line at a time.
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "Traceback (most recent call last):",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "  File \"/app/lib/errors.py\", line 9, in _call",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "    reply = await self._bus.call(",
+        ),
+        line(bms, true, Severity::Error, "            ^^^^^^^^^^"),
+        line(bms, true, Severity::Error, ""),
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "The above exception was the direct cause of the following exception:",
+        ),
+    ];
+    for e in &rolled {
+        assert!(r.add(e, 1_000), "{:?}", e.message);
+    }
+    let kept = [
+        // A different Bluetooth error, and the same line at critical.
+        line(
+            "bluetoothd",
+            false,
+            Severity::Error,
+            "Failed to set mode: Busy (0x0a)",
+        ),
+        line(
+            "bluetoothd",
+            false,
+            Severity::Critical,
+            "No matching connection for device",
+        ),
+        // A real error from the battery monitor, and the traceback's head
+        // and exception lines.
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "13:16:40 ERROR [main] 2 exceptions occurred fetching BMSs",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "13:16:40 ERROR [sampling] Stack: Traceback (most recent call last):",
+        ),
+        line(bms, true, Severity::Error, "EOFError"),
+        // A batmon warning that says "connected", and a new error kind.
+        line(
+            bms,
+            true,
+            Severity::Warning,
+            "13:16:38 WARNING [sampling] connected bms twice",
+        ),
+        line(bms, true, Severity::Error, "Segmentation fault"),
+        // An MQTT client dropped for a reason, or a failed connect.
+        line(
+            mq,
+            true,
+            Severity::Info,
+            "2026-01-02 03:04:05: Client x disconnected, not authorised.",
+        ),
+        line(
+            mq,
+            true,
+            Severity::Info,
+            "2026-01-02 03:04:05: New connection from 192.0.2.1:40000 on port 1883 failed: timeout",
+        ),
+        // An indented line from a process outside a container.
+        line("someservice", false, Severity::Error, "    indented"),
+    ];
+    for e in &kept {
+        assert!(!r.add(e, 1_000), "{:?}", e.message);
+    }
+
+    // Nothing before the window is over; then one summary per rule and source.
+    assert!(r.flush("DV-0", 200_000, false).is_empty());
+    let out = r.flush("DV-0", 301_000, false);
+    assert_eq!(out.len(), 5, "{out:?}");
+    let get = |name: &str| out.iter().find(|e| e.fields["rollup"] == name).unwrap();
+    let b = get("bluetooth no matching connection");
+    assert_eq!(b.severity, Severity::Warning);
+    assert_eq!(b.fields["rolled"], "2");
+    assert_eq!(b.fields["rolled_max"], "error");
+    assert_eq!(b.fields["window_s"], "300");
+    assert_eq!(
+        b.message,
+        "bluetooth no matching connection: 2 lines from bluetoothd in 300s (rolled up)"
+    );
+    assert_eq!(get("battery monitor connected").severity, Severity::Info);
+    assert_eq!(get("mqtt new connection").fields["rolled"], "1");
+    assert_eq!(get("mqtt client closed").fields["rolled"], "1");
+    let t = get("traceback lines");
+    assert_eq!(t.severity, Severity::Notice);
+    assert_eq!(t.fields["rolled"], "6");
+    assert_eq!(t.container.as_deref(), Some(bms));
+    // The window is empty again.
+    assert!(r.flush("DV-0", 900_000, true).is_empty());
+
+    // The default config rolls nothing up.
+    let d = Config::parse("device = \"DV-0\"").unwrap();
+    let mut none = Rollup::new(
+        d.collectors.journal.rollup_lines.clone(),
+        d.collectors.journal.rollup_tracebacks,
+        d.collectors.journal.rollup_window_s,
+    );
+    assert!(!none.active());
+    assert!(!none.add(&bt(), 1));
+    assert!(!none.add(&line(bms, true, Severity::Error, "  File \"x\""), 1));
+}
