@@ -1259,6 +1259,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
   const pagePlans = new Set<string>();
   /** Every apply key used: the plan it was for and what that wrote. Kept past the plan, as the server keeps it in the ledger. */
   const applied = new Map<string, { plan: string; receipt: string; created: string[] }>();
+  /** Plans of Codex article edits (FT-1036), by plan id. */
+  const codexPlans = new Map<string, Record<string, unknown>>();
   /** The last attachment link number given out. */
   let linkNo = 900;
   page.on('request', (r) => {
@@ -1469,6 +1471,45 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const marks = m.list.filter((x) => !t || x.target === t).sort((a, b) => b.created_ms - a.created_ms);
       return json(route, 200, { count: marks.length, truncated: false, marks });
     }
+    // Codex edit view (FT-1036): one update of an article, pinned to the page's version
+    const cdxEnv = body as unknown as { mode?: string; ops?: Record<string, unknown>[]; plan_id?: string };
+    if (path === '/command' && req.method() === 'POST' && (cdxEnv.ops?.some((op) => String(op.id ?? '').startsWith('CDX-')) || (cdxEnv.plan_id && codexPlans.has(cdxEnv.plan_id)))) {
+      if (await deny()) return;
+      state.commands.push(cdxEnv as Record<string, unknown>);
+      type Cdx = { v: string; title: string; article: { current: number; why: string | null; body: string | null; claims: Record<string, unknown>[] } };
+      if (cdxEnv.mode === 'plan') {
+        const op = cdxEnv.ops![0]!;
+        const d = state.detail[String(op.id)] as Cdx | undefined;
+        if (!d) return json(route, 404, { error: 'not_found' });
+        if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict', problems: [] });
+        planNo += 1;
+        const id = `pl-${planNo}`;
+        codexPlans.set(id, op);
+        return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: 1 }, preview: [], warnings: [] });
+      }
+      const op = codexPlans.get(cdxEnv.plan_id ?? '');
+      if (!op) return json(route, 404, { error: 'plan_not_found', problems: [] });
+      codexPlans.delete(cdxEnv.plan_id ?? '');
+      const d = state.detail[String(op.id)] as Cdx;
+      if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict', problems: [] });
+      const set = (op.set ?? {}) as Record<string, unknown>;
+      if (typeof set.title === 'string') d.title = set.title;
+      if ('why' in set) d.article.why = set.why as string;
+      if ('body' in set) d.article.body = set.body as string;
+      if (Array.isArray(set.claims)) {
+        // the server numbers a new claim after the highest id it has had
+        let top = Math.max(0, ...[...d.article.claims, ...set.claims].map((c) => Number(String((c as { id?: string }).id ?? 'c0').slice(1)) || 0));
+        d.article.claims = (set.claims as Record<string, unknown>[]).map((c) => ({ applies: {}, source: null, at: null, ...c, id: c.id ?? `c${(top += 1)}` }));
+      }
+      for (const f of (op.unset ?? []) as string[]) {
+        if (f === 'claims') d.article.claims = [];
+        else (d.article as Record<string, unknown>)[f] = null;
+      }
+      d.article.current += 1;
+      d.v = `v:${d.article.current}`;
+      return json(route, 200, { ok: true, receipt: `rc-cdx-${planNo}`, created: [] });
+    }
+
     const markEnv = body as unknown as { mode?: string; ops?: Record<string, unknown>[]; plan_id?: string; idempotency_key?: string };
     if (
       path === '/command' &&

@@ -113,6 +113,8 @@ export interface ArticleApplies {
 }
 
 export interface ArticleClaim {
+  /** The claim's stable id (c1, c2, ...). A claim stored before ids existed shows the id its next write will give it. */
+  id?: string | null;
   text: string;
   /** null: the stored mark was not one of the four, so none is claimed. */
   mark: ClaimMark | null;
@@ -163,6 +165,12 @@ export interface ArticleView {
   files: ArticleFile[];
   current: number;
   versions: ArticleVersion[];
+  /**
+   * The fields shown exactly as stored, which the edit view may write back
+   * (FT-1036). A field with a hidden record id in it is not listed. Absent
+   * from an older server: nothing is offered for editing.
+   */
+  exact?: string[];
 }
 
 /** One comment on an item, oldest first. The text is plain, never HTML. */
