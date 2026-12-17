@@ -73,7 +73,7 @@ pub const TK_002: Rule = Rule {
     rev: 1,
     says: "A ticket in a waiting status needs waiting_on",
     // FT-554: the fix is a valid op fragment the caller can paste
-    fix: "add waiting_on in the same set, e.g. \"set\":{\"status\":\"waiting\",\"waiting_on\":\"owner\"}; owner (or owner: <what>) means it needs Flynn, else part, weather, agent:<name> or a short note",
+    fix: "add waiting_on in the same set, e.g. \"set\":{\"status\":\"waiting\",\"waiting_on\":\"owner\"}; owner (or owner: <what>) means it needs Flynn (to ask him a question use op ask {subject, choices, on}), else part, weather, agent:<name> or a short note",
     gem: "rules/TK-002",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
@@ -393,13 +393,68 @@ fn unanswered_close_needs_reason(c: &Change<'_>) -> Option<Witness> {
     ends.then(|| Witness::at("reason"))
 }
 
+/// What a question that holds the owner's answer keeps: what was asked,
+/// the options and pick he answered, his answer, and where it came from.
+const ANSWERED_KEPT: &[&str] = &[
+    "answer",
+    "subject",
+    "body",
+    "choices",
+    "recommendation",
+    "import_key",
+    "import_hash",
+];
+
+/// TK-017 (FT-1076): a question that holds the owner's answer is his
+/// record. Nobody else voids it, retypes it, or changes its answer, subject,
+/// body, choices, recommendation or import marks; it may still be closed,
+/// reopened, tagged or linked, and anyone may comment.
+pub const TK_017: Rule = Rule {
+    id: "TK-017",
+    rev: 1,
+    says: "Only the owner voids or retypes a question that holds his answer, or changes its answer, subject, body, choices, recommendation or import marks",
+    fix: "leave the question as it is: comment on it, or ask a new question that links to it",
+    gem: "item-kind/question",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all: a void, a kind change, a field of ANSWERED_KEPT
+    watch: watch(&["question"], &[]),
+    check: Check::State(answered_question_is_the_owners),
+};
+
+fn answered_question_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let b = l.before(id)?;
+    let answered = b
+        .fields
+        .get("answer")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    if b.kind != "question" || b.voided || !answered {
+        return None;
+    }
+    let a = l.item(id)?;
+    if a.voided {
+        return Some(Witness::at("voided"));
+    }
+    if a.kind != b.kind {
+        return Some(Witness::at("kind"));
+    }
+    ANSWERED_KEPT
+        .iter()
+        .copied()
+        .find(|f| b.fields.get(*f) != a.fields.get(*f))
+        .map(Witness::at)
+}
+
 /// The tickets plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "tickets",
         rules: vec![
             TK_001, TK_002, TK_003, TK_005, TK_006, TK_010, TK_011, TK_012, TK_013, TK_014, TK_015,
-            TK_016,
+            TK_016, TK_017,
         ],
     }
 }

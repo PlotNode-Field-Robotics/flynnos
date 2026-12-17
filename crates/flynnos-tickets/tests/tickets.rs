@@ -1740,6 +1740,37 @@ fn an_unanswered_question_is_finished_by_the_owner() {
     assert_eq!(t.status(&z), "answered");
 }
 
+/// FT-1011: ask takes one id as well as a list, and the question takes the
+/// category and parent of the first ticket it is about.
+#[test]
+fn ask_takes_one_id_and_inherits_category_and_parent() {
+    let t = boot();
+    let a = agent();
+    t.run(
+        &t.owner(),
+        json!([{"op":"add_category","code":"home","label":"Home"}]),
+    );
+    let epic = t.create(&a, "epic", json!({"subject":"shed"}));
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"roof","status":"waiting","waiting_on":"agent:qa","category":"home"}),
+    );
+    t.run(
+        &a,
+        json!([{"op":"move","id":task,"expected_version":t.v(&task),"parent":epic}]),
+    );
+    let c = t.run(
+        &a,
+        json!([{"op":"ask","on":task,"subject":"which roof screws?","choices":["a","b"]}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    let qi = t.item(&q);
+    assert_eq!(qi.fields["category"], json!("home"));
+    assert_eq!(qi.parent.map(flynnos_items::ids::display), Some(epic));
+    assert_eq!(t.item(&task).fields["waiting_on"], json!("owner"));
+}
+
 /// An asked question (made by ask, about `on`), with waiting_on set.
 fn asked_question(t: &T, a: &Principal, on: &str) -> String {
     let c = t.run(
@@ -2434,6 +2465,64 @@ fn create_handle_key_is_named_as() {
     t.run(
         &a,
         json!([{"op":"create","kind":"task","as":"$a","fields":{"subject":"x"}}]),
+    );
+}
+
+/// FT-1076: a question that holds the owner's answer is his record. An
+/// agent may not void it, retype it, or change its answer, subject or body,
+/// however the question came in; it may still close, reopen and tag it.
+#[test]
+fn an_answered_question_is_the_owners_record() {
+    let t = boot();
+    let (a, o) = (agent(), t.owner());
+    let q = t.create(&a, "question", json!({"subject":"which synthetic colour?"}));
+    t.run(
+        &o,
+        json!([{"op":"answer","id":q,"expected_version":t.v(&q),"answer":"grey"}]),
+    );
+    // closed with his answer: no void, with or without a reason
+    for op in [
+        json!({"op":"void","id":q,"expected_version":t.v(&q),"reason":"x"}),
+        json!({"op":"void","id":q,"expected_version":t.v(&q)}),
+    ] {
+        let r = t.refused(&a, json!([op]));
+        assert!(has_rule(&r, "TK-017"), "{:?}", r.problems);
+    }
+    // reopened, its words stay as asked and answered
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":q,"expected_version":t.v(&q),"reason":"synthetic check"}]),
+    );
+    for set in [
+        json!({"subject":"another question"}),
+        json!({"body":"a new body"}),
+        json!({"choices":["red","blue"]}),
+        json!({"recommendation":"red"}),
+    ] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":set,"reason":"x"}]),
+        );
+        assert!(has_rule(&r, "TK-017"), "{set}: {:?}", r.problems);
+    }
+    let r = t.refused(
+        &a,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"x"}]),
+    );
+    assert!(has_rule(&r, "TK-017"), "{:?}", r.problems);
+    // tags and a close stay anyone's
+    t.run(
+        &a,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"tags":["qa"]}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"close","id":q,"expected_version":t.v(&q)}]),
+    );
+    // the owner may void it
+    t.run(
+        &o,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"synthetic"}]),
     );
 }
 

@@ -1034,8 +1034,11 @@
         updated={item.updated}
         links={item.links}
         attachOrder={(item.attachments ?? []).map((a) => a.filename)}
-        tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
+        tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'Activity' }]}
+        v={item.v}
+        onchanged={() => void reload(item.id)}
         onreviewed={() => void reload(item.id)}
+        version={item.v}
         onedit={articleEditable ? () => ((articleNote = null), (editingArticle = item.id)) : undefined}
       >
         {#snippet tail()}
@@ -1048,7 +1051,7 @@
             </section>
           {/if}
           <section aria-labelledby="h-history">
-            <h2 id="h-history">History</h2>
+            <h2 id="h-history">Activity</h2>
             {@render historyList()}
           </section>
         {/snippet}
