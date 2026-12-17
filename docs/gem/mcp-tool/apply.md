@@ -2,7 +2,7 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: dcc1c33c3da05099
+spec_hash: dc87e5cc7db405a8
 ---
 
 # apply
@@ -20,17 +20,18 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
   - a plugin op that touches only append-only records, such as [record_meter](../plan-op/record_meter.md);
   - `tag` and `untag` by `id`, with no version;
   - one `update` of one item with `id`, `expected_version`, an object `set` and at most a `reason` and a `note`;
+  - one `close` (optionally `resolution`, `status`) or `reopen` (optionally `status`) of one item with `id` and `expected_version`, and at most a `reason` and a `note`. An `undo` is always planned;
   - `comment` ops, alone or beside the ops above, in the same batch, see [comment](../plan-op/comment.md);
   - `mark_seen`, alone, see [mark_seen](../plan-op/mark_seen.md);
   - `confirm_words`, alone, see [confirm_words](../plan-op/confirm_words.md);
   - read-only `device` ops, see [device](../plan-op/device.md).
-- `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold. A plan already carries it. Give it here only for an inline `update`.
+- `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold. A plan already carries it. Give it here only for an inline `update`, `close` or `reopen`.
 - `release_after`: true releases that claim after the write went through. It needs `claim`; without it nothing is written. The result says `data.released`, or `data.released.failed` with the `release` call to make, and the edit stands either way. Retrying with the same key finishes the release.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `apply` is gated by the freshness gate, except for `mark_seen` and read-only device ops.
 
 ## What comes back
 
-Result shape `write-result/0.2`. `mws` is the write result: `outcome` (`applied`, `replayed`, `no_change` or `unknown`), `operation`, `applied_count`, `items` (each item written with its new `version`), `changed` for one item and `read_with`, the `get` that reads it back. `data` adds only what `mws` does not: `created` and `created_ids`, `comments` (the `cm-N` ids of comments in the batch), `ledger` (`receipt`, `first_seq`, `records`, `head`), `receipt`, `warnings`, `replanned` and `undo`, the `undo` op you may send within 15 minutes when that write can be undone. When every op was already true (`no_change`), nothing is committed: there is no `ledger`, `receipt` or `undo`, and a retry with the same key answers `no_change` again.
+Result shape `write-result/0.2`. `mws` is the write result: `outcome` (`applied`, `replayed`, `no_change` or `unknown`), `operation`, `applied_count`, `items` (each item written with its new `version`), `changed` (every field path the write changed on the item; with several items each `items` row carries its own `changed`) and `read_with`, the `get` that reads it back. `data` adds only what `mws` does not: `created` and `created_ids`, `comments` (the `cm-N` ids of comments in the batch), `ledger` (`receipt`, `first_seq`, `records`, `head`), `receipt`, `warnings`, `replanned` and `undo`, the `undo` op you may send to `plan` (its `tool`) within 15 minutes when that write can be undone. When every op was already true (`no_change`), nothing is committed: there is no `ledger`, `receipt` or `undo`, and a retry with the same key answers `no_change` again.
 
 `data.receipt` says where the write sits on the chain: `seq_first`, `seq_last`, `record_hash` (full), `tree_size` and `checkpoint` (left out until a signed checkpoint covers it). Every write tool returns one.
 
@@ -40,7 +41,7 @@ If an id the plan showed in `would_assign` was taken first, `data.would_assign_m
 
 Nothing is written. `error.code`, `error.message`, `error.problems` and `error.legal_next` say what to do.
 
-- `plan_not_found` or `plan_expired`: the plan was never made, was used already, ran out (10 minutes) or the server restarted. Plan again. With `cause: "other_session"` the plan is still there but was made in another session of yours: send apply again with the session you planned with.
+- `plan_not_found` or `plan_expired`: the plan was never made, was used already, ran out (10 minutes) or the server restarted. Plan again. `cause: "applied"` or `"spent"` says the plan was used (applied, or refused); a plan refused only because an item is `locked` stays usable until it expires. With `cause: "other_session"` the plan is still there but was made in another session of yours: send apply again with the session you planned with.
 - `conflict`: a version is stale. `error.conflicts` has one row per item with who changed what, `current_state` and a `replan` when it is safe. Read, then plan again.
 - `not_supported`: `ops` held something that is not merge-safe. `legal_next` holds the exact `plan` call with the same ops.
 - `locked`, `stale_generation`, `claim_expired`: a claim is in the way, see [claim](../mcp-tool/claim.md).

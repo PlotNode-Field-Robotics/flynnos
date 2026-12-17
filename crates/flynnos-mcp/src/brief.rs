@@ -11,8 +11,7 @@
 //! appears only in the rows of the other sections, as data.
 
 use crate::core::{
-    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    title_of, vtok,
+    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, title_of, vtok,
 };
 use crate::result::error;
 use crate::sessions::READ_LOG_CAP;
@@ -84,6 +83,9 @@ pub const STATUS_ROWS: usize = 3;
 pub const STATUS_CLIP: usize = 200;
 /// The needs-Flynn list is never trimmed below this many rows.
 pub const NEEDS_FLOOR: usize = 5;
+/// What upload by path means, the same on both doors (FT-902).
+pub const PATH_UPLOAD: &str = "upload by path (files on the box, not yours)";
+
 /// Characters per token the budget estimator assumes (same as tool-tokens.json).
 const CHARS_PER_TOKEN: f64 = 2.19;
 /// At most this many `ack` / `check` references are read from one call.
@@ -483,17 +485,17 @@ where
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
-            Some(s) => match parse_marker(s) {
+            Some(s) => match self.since_arg(s) {
                 Some(n) => Some(n),
                 None => {
                     return error(
                         "invalid_argument",
-                        format!("{s:?} is not a marker; markers look like \"m:120\""),
+                        format!("{s:?} is not a marker or a time"),
                         json!({}),
                         &[ArgError {
                             argument: "/since".into(),
                             code: "invalid_argument",
-                            message: "use a marker a brief returned".into(),
+                            message: crate::reads::SINCE_SHAPES.into(),
                         }],
                     );
                 }
@@ -1110,12 +1112,15 @@ where
             .collect();
         let paths = !remote && self.uploads.as_ref().is_some_and(|u| !u.roots.is_empty());
         if !paths {
-            lacks.push("upload by path (send base64)".into());
+            lacks.push(format!("{PATH_UPLOAD}: send base64"));
         }
+        // the same words on both doors (FT-902)
         let other = if remote {
-            "local: the flynnos server Claude Code runs (stdio, over SSH); it can upload by path; its own session, so brief there first"
+            format!(
+                "local: the flynnos server Claude Code runs (stdio, over SSH); it has {PATH_UPLOAD}; its own session, so brief there first"
+            )
         } else {
-            "remote: the FlynnOS connector in the Claude apps; its own session, so brief there first"
+            "remote: the FlynnOS connector in the Claude apps; its own session, so brief there first".to_owned()
         };
         json!({"this": if remote { "remote" } else { "local" }, "lacks": lacks, "other": other})
     }

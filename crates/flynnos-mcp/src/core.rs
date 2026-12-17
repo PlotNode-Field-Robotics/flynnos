@@ -232,6 +232,9 @@ pub(crate) fn vtok(n: u32) -> String {
     flynnos_items::engine::version_token(n)
 }
 
+/// The most notes a read of an item lists by name (FT-861).
+pub(crate) const NOTES_SHOWN: usize = 20;
+
 /// An item's one-line name: `title`, or a ticket's `subject`.
 pub(crate) fn title_of(it: &ItemState) -> Value {
     it.fields
@@ -626,12 +629,17 @@ where
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
             "find" => self.with_seen(
-                self.find(&crate::reads::resolve_me(&args, who)),
+                self.with_device_now(self.find(&crate::reads::resolve_me(&args, who)), who),
                 &args,
                 who,
                 false,
             ),
-            "get" => self.with_seen(self.get(&args, who), &args, who, true),
+            "get" => self.with_seen(
+                self.with_device_now(self.get(&args, who), who),
+                &args,
+                who,
+                true,
+            ),
             "history" => self.history(&args),
             "recall" => self.recall(&args),
             "plan" => self.plan_with(&args, who, note),
@@ -832,6 +840,35 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            // a rule a refusal names (its `gem` is rules/<id>): the rule
+            // itself, and the pages that mention it (FT-976)
+            _ if id.starts_with("@rule/") || id.starts_with("@gem/rules/") => {
+                let want = id.rsplit('/').next().unwrap_or("");
+                let r = self
+                    .tron
+                    .rules()
+                    .rules()
+                    .iter()
+                    .find(|r| r.id.eq_ignore_ascii_case(want))?;
+                let pages: Vec<String> = crate::gem_pages::all()
+                    .iter()
+                    .filter(|p| p.part_of.is_none() && p.body.contains(r.id))
+                    .map(|p| format!("{}{}/{}", crate::gem_pages::PAGE_PREFIX, p.kind, p.slug))
+                    .collect();
+                let mut f = json!({
+                    "rule": r.id, "says": r.says, "fix": r.fix, "rev": r.rev,
+                    "code": r.code.as_str(),
+                    "mode": if r.mode == flynnos_tron::clu::Mode::Enforce { "enforce" } else { "shadow" },
+                    "kinds": r.watch.kinds, "fields": r.watch.fields,
+                });
+                if !pages.is_empty() {
+                    f["pages"] = json!(pages);
+                }
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             _ if id.starts_with(crate::gem_pages::PAGE_PREFIX) => {
                 let mut f = crate::gem_pages::page(id)?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
@@ -931,10 +968,23 @@ where
     /// Parse an id argument, reporting its pointer.
     pub(crate) fn id_arg(&self, v: &Value, path: &str) -> Result<u64, ArgError> {
         let s = norm_id(v.as_str().unwrap_or(""));
-        parse_id(&**self.store.schema(), &s).map_err(|m| ArgError {
-            argument: path.into(),
-            code: "invalid_argument",
-            message: m,
+        parse_id(&**self.store.schema(), &s).map_err(|m| {
+            // a rule id a refusal named reads as @rule/<id> (FT-976)
+            let rule = self
+                .tron
+                .rules()
+                .rules()
+                .iter()
+                .any(|r| r.id.eq_ignore_ascii_case(&s));
+            ArgError {
+                argument: path.into(),
+                code: "invalid_argument",
+                message: if rule {
+                    format!("{s} is a rule, not an item: get {{\"ids\":[\"@rule/{s}\"]}} reads it")
+                } else {
+                    m
+                },
+            }
         })
     }
 
@@ -1081,6 +1131,7 @@ where
             if let Some(c) = v.live_claim(it.id, now) {
                 o.insert("held_by".into(), json!(c.holder.agent));
             }
+            self.notes_part(v, it, sel, &mut o);
             return Value::Object(o);
         }
         // work and full: the model's computed fields (never stored)
@@ -1188,11 +1239,57 @@ where
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
+        self.notes_part(v, it, sel, &mut o);
         if view == "full" {
             o.insert("created".into(), self.who_json(&it.created));
             o.insert("updated".into(), self.who_json(&it.updated));
         }
         Value::Object(o)
+    }
+
+    /// FT-861: every read of an item carries the notes about it: each one's
+    /// id, title (or first line) and author, `flynn` for Flynn's own words.
+    /// A note itself shows its author too. At most [`NOTES_SHOWN`], then the
+    /// find that lists them all.
+    fn notes_part(
+        &self,
+        v: &View,
+        it: &ItemState,
+        sel: &Option<Vec<String>>,
+        o: &mut Map<String, Value>,
+    ) {
+        if it.kind == flynnos_records::kinds::NOTE && Self::want(sel, "author") {
+            o.insert("author".into(), json!(flynnos_records::note_author(v, it)));
+        }
+        if !Self::want(sel, "notes") {
+            return;
+        }
+        let notes = flynnos_records::notes_about(v, it.id);
+        if notes.is_empty() {
+            return;
+        }
+        let rows: Vec<Value> = notes
+            .iter()
+            .take(NOTES_SHOWN)
+            .map(|n| {
+                let mut r = json!({"id": id_str(self, v, n.id), "title": flynnos_records::note_title(n, 80),
+                    "author": flynnos_records::note_author(v, n)});
+                for k in ["for", "archived"] {
+                    if let Some(x) = n.fields.get(k).filter(|x| !x.is_null() && **x != json!(false)) {
+                        r[k] = x.clone();
+                    }
+                }
+                r
+            })
+            .collect();
+        o.insert("notes".into(), json!(rows));
+        if notes.len() > NOTES_SHOWN {
+            let id = id_str(self, v, it.id);
+            o.insert(
+                "notes_more".into(),
+                json!({"count": notes.len(), "tool": "find", "arguments": {"queries": [{"kinds": ["note"], "filter": {"about": id}, "state": "any"}]}}),
+            );
+        }
     }
 
     /// The work view's extra fields (FT-889): what acting on an item needs

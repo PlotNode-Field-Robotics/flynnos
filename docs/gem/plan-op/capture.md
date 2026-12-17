@@ -12,7 +12,8 @@ Quick capture of an idea (or, with `kind`, a bug, task or chore): only a subject
 ## What it needs
 
 - `subject`: one line, at most 80 characters. Put the rest in `body`.
-- `kind`: optional. `idea` (the default), `bug`, `task` or `chore`. Any other kind is refused and the fix lists these four.
+- `kind`: optional. `idea` (the default), `bug`, `task`, `chore` or `note`. Any other kind is refused and the fix lists them. `as` says the same (`"as":"note"`); `kind` and `as` that differ are refused.
+- A note (FT-861) needs a `body` instead of a subject; a `subject` sent with no `body` is taken as the body. `title` and `for` (`flynn`, for an agent's note written for him) are optional. See [note](../item-kind/note.md).
 - `body`, `tags`: optional.
 - `category`: optional. A code (`area` or `area.sub`) that is live in `get @categories`, or `unsorted`.
 - `priority`: optional. One of the kind's priorities.

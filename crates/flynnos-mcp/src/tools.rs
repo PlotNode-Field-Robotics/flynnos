@@ -142,11 +142,12 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. With id: that item's changes, newest first (cut: send next_before as before). With ids (up to 50): each item's, newest first, one shared byte budget (limit per item; omitted_ids: items that did not fit). With since: the feed after a marker, oldest first (cut: send next_since). Claims and releases show with their notes and reasons. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
+            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. id: one item, newest first (cut: send next_before as before). ids (up to 50): each item's, one shared byte budget (omitted_ids: did not fit). since: the feed after a marker or time, oldest first (cut: send next_since). Claims and releases show with their notes and reasons. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
-                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
-                "since":{"type":"string","description":"A marker like \"m:120\". With neither id, ids nor since: the whole feed from the start."},
+                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items; not with id or since."},
+                "since":{"type":"string","description":"A marker like \"m:120\" or a home-zone time like 2026-12-16T09:00. Without id, ids or since: the whole feed."},
+                "digest":{"type":"boolean","description":"One row per changed item (ops, status from/to, closed)."},
                 "before":{"type":"string","description":"Older entries, from next_before; with id or ids."},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Entries per item (with ids) or in total."},
                 "max_bytes": max_bytes()
@@ -185,7 +186,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state, who changed it, and a re-plan when safe. Same key retries safely. Example without a plan: ops (merge-safe: capture, tag/untag by id, comments, or only mark_seen; read-only device ops; up to 200) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-cap-7a1e\"}. One guarded inline update: op update with id, expected_version, set. Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes (not owner proof).".into(),
+            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state, who changed it, and a re-plan when safe. Same key retries safely. Example without a plan: ops (merge-safe: capture, tag/untag by id, comments, or only mark_seen; read-only device ops; up to 200) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-cap-7a1e\"}. One guarded inline update, close or reopen: id, expected_version (set for update). Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes (not owner proof).".into(),
             schema: obj(json!({"plan_id":{"type":"string"},"ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},"claim":{"type":"object"},"release_after":{"type":"boolean"},"idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true, always_load: true,
         },

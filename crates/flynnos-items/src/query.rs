@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 
 /// Fields every item has besides its own: usable in a filter.
-pub const PSEUDO: [&str; 7] = [
+pub const PSEUDO: [&str; 9] = [
     "kind",
     "id",
     "parent",
@@ -19,6 +19,10 @@ pub const PSEUDO: [&str; 7] = [
     "claimed",
     "blocked",
     "has_children",
+    // ms since 1970, as find reads them; the MCP door turns dates into ms
+    // and a whole day into `_within` before a plan sees them (FT-890)
+    "created",
+    "updated",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,8 +173,16 @@ impl Where {
                 errs.push(match near_key(k, &known) {
                     Some(n) => bad(&p, format!("unknown filter key {k}; did you mean {n}?"))
                         .fix(format!("use {n}")),
-                    None => bad(&p, format!("unknown filter key {k}"))
-                        .fix(format!("keys: {}", known.join(", "))),
+                    // never the whole key list (hundreds of names, FT-890)
+                    None => bad(&p, format!("unknown filter key {k}")).fix(format!(
+                        "filter keys are the kinds' fields (get @kinds) and {}",
+                        PSEUDO
+                            .iter()
+                            .chain(LINK_KEYS.iter())
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
                 });
             }
             if let Some(ops) = w.as_object() {
@@ -179,6 +191,8 @@ impl Where {
                         "eq" | "ne" | "contains" | "lt" | "lte" | "gt" | "gte" | "exists" | "len_gt"
                         | "len_lt" => {}
                         "in" if arg.is_array() => {}
+                        // a whole day, written by the door, never a caller
+                        "_within" | "_outside" if matches!(k.as_str(), "created" | "updated") => {}
                         "in" => errs.push(bad(&format!("{p}/in"), "in needs a list")),
                         other => errs.push(bad(
                             &format!("{p}/{other}"),
@@ -245,6 +259,8 @@ impl Where {
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
             "blocked" => json!(!v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
+            "created" => json!(it.created.t),
+            "updated" => json!(it.updated.t),
             _ => Value::Null,
         }
     }
@@ -303,6 +319,7 @@ impl Where {
                 it.fields.get(k).cloned()
             };
             let rank = schema.and_then(|s| rank_of(s, &it.kind, k));
+            let have = absent_as_none(have, rank, w);
             if !cond(have.as_ref(), w, rank) {
                 return false;
             }
@@ -451,7 +468,11 @@ pub fn op_holds(
         "in" => w
             .as_array()
             .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
-        "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
+        // an empty list is no value: files [] has no files (FT-943)
+        "exists" => {
+            have.is_some_and(|x| !x.is_null() && x.as_array().is_none_or(|a| !a.is_empty()))
+                == w.as_bool().unwrap_or(true)
+        }
         // text: a substring in any case; a list: holds the element in any
         // case, or every element of a list (FT-572)
         "contains" => match (have, w) {
@@ -487,6 +508,26 @@ pub fn op_holds(
         "_outside" => !within(have),
         _ => return None,
     })
+}
+
+/// A closed list with a `none` value (priority) reads an unset field as
+/// `none`, so `{priority:"none"}` finds the items that have no priority
+/// (FT-950). `exists` still asks whether it was set.
+pub fn absent_as_none(have: Option<Value>, rank: Option<&[String]>, want: &Value) -> Option<Value> {
+    // exists, or a null asked for (unset), still sees the field as unset
+    let asks_exists = want.is_null()
+        || want.as_object().is_some_and(|o| {
+            o.contains_key("exists")
+                || o.values().any(|w| {
+                    w.is_null() || w.as_array().is_some_and(|l| l.iter().any(Value::is_null))
+                })
+        });
+    match have {
+        None if !asks_exists && rank.is_some_and(|r| r.iter().any(|v| v == "none")) => {
+            Some(json!("none"))
+        }
+        h => h,
+    }
 }
 
 /// Make filter values typed in any case match as `get` reads them (FT-940):

@@ -422,6 +422,41 @@ where
                 }
             }
         }
+        // an undo refused for what changed after its receipt: undo takes no
+        // version, so no version advice and no re-plan (FT-1004)
+        let undo_only = ops.is_some_and(|o| {
+            !conflicts.is_empty()
+                && conflicts.iter().all(|c| {
+                    c.path
+                        .strip_prefix("/ops/")
+                        .and_then(|r| r.split('/').next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| o[n]["op"] == "undo")
+                })
+        });
+        if undo_only {
+            let mut list = list;
+            for row in &mut list {
+                if let Some(m) = row.as_object_mut() {
+                    m.remove("expected_version");
+                }
+            }
+            let first = ids.first().cloned().unwrap_or_default();
+            let extra = json!({
+                "conflicts": list, "problems": problems,
+                "replan_note": "undo takes only a receipt and puts back all or nothing; what changed after the receipt is not put back by undo",
+                "legal_next": [
+                    {"tool": "history", "args": {"id": first}, "why": "see what changed after the receipt (changed_by names it)"},
+                    {"tool": "plan", "args": {"ops": "<ordinary ops (update, unlink, move, ...) for the parts still to put back>"},
+                        "why": "put back by hand what can still go back; read each item first for its expected_version"}
+                ]
+            });
+            let mws_extra = json!({
+                "items": items,
+                "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}
+            });
+            return write_refused(op, "conflict", msg.to_owned(), extra, mws_extra);
+        }
         // write-result/0.2: the stale items and the read that fixes them are
         // in `mws`; the per-op detail and the one current_state per item are
         // in `error.conflicts`
@@ -748,6 +783,18 @@ where
             Err(f) if f.code == "not_permitted" => {
                 self.release_refused(f, &[(n, "/token".to_owned())], &actor)
             }
+            // a release is safe to repeat: the claim is already gone, which
+            // is what the caller asked for (FT-903). Its token was checked
+            // first, so only the holder (or the owner) learns this.
+            Err(f) if f.code == "illegal_state" && f.message.ends_with("is already released") => {
+                let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "already_released": true});
+                write_done(
+                    mws,
+                    json!({}),
+                    &format!("No change: cl-{n} was already released; nothing was written."),
+                    false,
+                )
+            }
             Err(f) => self.failure(op, f, None, None),
         }
     }
@@ -1060,6 +1107,60 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
+    /// A plan's `where` filters on `created` or `updated` as find does: a
+    /// date or time becomes ms and a whole day the reader's own `_within`
+    /// (FT-890). `None` when no op filters on either.
+    fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
+        let Some(ops) = args["ops"].as_array() else {
+            return Ok(None);
+        };
+        let mut out = args.clone();
+        let mut changed = false;
+        let mut errs = Vec::new();
+        for (i, o) in ops.iter().enumerate() {
+            let Some(f) = o
+                .get("where")
+                .and_then(|w| w.get("filter"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (k, w) in f {
+                let at = format!("/ops/{i}/where/filter/{k}");
+                if w.as_object()
+                    .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
+                {
+                    errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message:
+                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains"
+                                .into(),
+                    });
+                    continue;
+                }
+                if !matches!(k.as_str(), "created" | "updated") {
+                    continue;
+                }
+                match crate::reads::norm_time(k, w, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        out["ops"][i]["where"]["filter"][k] = n;
+                        changed = true;
+                    }
+                    Err(m) => errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message: m,
+                    }),
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        Ok(changed.then_some(out))
+    }
+
     #[cfg(test)]
     pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
         self.plan_with(args, who, &mut crate::gate::CallNote::default())
@@ -1102,6 +1203,16 @@ where
         if !bad.is_empty() {
             return arg_refused(self.def(op), &bad);
         }
+        // a where takes created and updated as find does (FT-890)
+        let timed;
+        let args = match self.where_times(args) {
+            Ok(None) => args,
+            Ok(Some(a)) => {
+                timed = a;
+                &timed
+            }
+            Err(e) => return arg_refused(self.def(op), &e),
+        };
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
@@ -1590,25 +1701,49 @@ where
                     linked.is_empty(),
                     ids_created.is_empty(),
                 );
-                // offer undo only where it can work: a receipt that created,
+                // offer undo only where it can work (an undo is planned:
+                // `tool` says so, FT-946): a receipt that created,
                 // moved, voided or re-kinded an item is refused by undo
                 let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
-                    .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
+                    .then(|| json!({"tool": "plan", "op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
                 // the touched items are `items` only: no `object` repeating
                 // a lone item, no constant keys (FT-640)
                 let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
                     "applied_count": done.ops});
                 link_answer(&mut mws, labels, &linked);
+                // every field path the write changed on each item, from
+                // all of that item's history entries in this receipt, not
+                // only the last one (FT-1017)
+                let changed: Vec<Vec<String>> = self.store.read(|v, _| {
+                    c.touched
+                        .keys()
+                        .map(|i| {
+                            let mut paths: Vec<String> = v
+                                .items
+                                .get(i)
+                                .map(|it| {
+                                    it.history
+                                        .iter()
+                                        .filter(|h| h.meta.rc == c.no)
+                                        .flat_map(|h| h.ev.changed())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            paths.sort();
+                            paths.dedup();
+                            paths
+                        })
+                        .collect()
+                });
                 if items.len() == 1 {
-                    mws["changed"] = json!(self.store.read(|v, _| {
-                        c.touched
-                            .keys()
-                            .next()
-                            .and_then(|i| v.items.get(i))
-                            .and_then(|it| it.history.iter().rev().find(|h| h.meta.rc == c.no))
-                            .map(|h| h.ev.changed())
-                            .unwrap_or_default()
-                    }));
+                    mws["changed"] = json!(changed[0]);
+                } else if let Some(rows) = mws["items"].as_array_mut() {
+                    // several items: each row says its own
+                    for (row, ch) in rows.iter_mut().zip(&changed) {
+                        if !ch.is_empty() {
+                            row["changed"] = json!(ch);
+                        }
+                    }
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)

@@ -95,6 +95,9 @@ mod loops_tests;
 mod marks;
 #[cfg(test)]
 mod marks_tests;
+mod notes;
+#[cfg(test)]
+mod notes_tests;
 mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -136,7 +139,8 @@ mod work_tests;
 pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
 pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use blob::{
-    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
+    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, MAX_VARIANT_BYTES,
+    VARIANT_WIDTHS, VariantAnswer, markup_name, served_type,
 };
 pub use categories::CategorySource;
 pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;
@@ -158,6 +162,7 @@ pub use item::{ItemAnswer, ItemSource};
 pub use kora::KoraSource;
 pub use loops::LoopsSource;
 pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
+pub use notes::{MAX_NOTES, NoteQuery, NoteSource};
 pub use registry::RegistrySource;
 pub use review::{
     ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,

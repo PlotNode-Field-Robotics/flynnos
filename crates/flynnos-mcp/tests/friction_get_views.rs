@@ -117,6 +117,77 @@ fn the_history_view_shows_comments() {
     assert_eq!(ops(&rows), ops(h["entries"].as_array().unwrap()));
 }
 
+fn plan_apply(d: &RecordingDoor<'_>, ops: Value, key: &str) -> Value {
+    let p = d.ok("plan", json!({"ops": ops}));
+    d.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":key}),
+    )
+}
+
+/// FT-897: a link made on another item, and its removal, show in the
+/// history of the item it points at, told from that end.
+#[test]
+fn a_link_shows_in_the_history_of_its_target() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let a = task(&d, "a", "k-gv-0101");
+    let b = task(&d, "b", "k-gv-0102");
+    plan_apply(
+        &d,
+        json!([{"op":"link","from":a,"type":"blocks","to":b}]),
+        "k-gv-0103",
+    );
+    let lk = d.ok("get", json!({"ids":[a],"view":"work"}))["items"][0]["links"][0]["lk"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    plan_apply(&d, json!([{"op":"unlink","link":lk}]), "k-gv-0104");
+
+    let h = d.ok("history", json!({"id":b}));
+    let rows: Vec<&Value> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["inbound"] == true)
+        .collect();
+    assert_eq!(rows.len(), 2, "{h}");
+    // newest first: the unlink, then the link
+    assert_eq!(rows[0]["op"], "unlink", "{h}");
+    assert_eq!(rows[1]["op"], "link", "{h}");
+    for r in &rows {
+        assert_eq!(r["id"], b.as_str());
+        assert_eq!(r["from"], a.as_str());
+        assert_eq!(r["link"]["lk"], lk.as_str());
+    }
+    // the source keeps its own two entries
+    let ha = d.ok("history", json!({"id":a}));
+    let n = ha["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "link" || e["op"] == "unlink")
+        .count();
+    assert_eq!(n, 2, "{ha}");
+    // get view history and history with ids say the same
+    let g = d.ok("get", json!({"ids":[b],"view":"history"}));
+    let gn = g["items"][0]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["inbound"] == true)
+        .count();
+    assert_eq!(gn, 2, "{g}");
+    let m = d.ok("history", json!({"ids":[b]}));
+    let mn = m["items"][0]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["inbound"] == true)
+        .count();
+    assert_eq!(mn, 2, "{m}");
+}
+
 /// FT-998: ids other tools hand out (cm-, LK-, rc-, cl-, J-) are not items;
 /// get says where each one is read instead of "unknown id prefix".
 #[test]

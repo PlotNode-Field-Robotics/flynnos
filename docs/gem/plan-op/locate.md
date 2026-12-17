@@ -7,13 +7,14 @@ spec_hash: 4f9d89478b9be3d2
 
 # locate
 
-Writes a manual location reading: this asset is in this place. It stands for a `create` of a reading with meter `@location`, source `manual` and confidence 1. Owner and agents only.
+Writes a location reading: this asset is in this place. It stands for a `create` of a reading with meter `@location`. From the owner or a person it is source `manual` with confidence 1. From an agent it is the agent's own guess: source `agent`, with the `confidence` the op gives (0 to 1, default 0.8), and the location shows `confirmed: false` until a person locates it. Owner and agents only.
 
 ## What it needs
 
 - `asset`: the asset, like `AS-7`.
 - `place`: the place, like `PL-2`.
 - `at`, `note`, `corrects`: optional, as in `record_meter`.
+- `confidence`: optional, 0 to 1, for an agent's locate (default 0.8); a person's is always 1.
 
 ## What comes back
 

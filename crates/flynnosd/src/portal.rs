@@ -634,6 +634,8 @@ pub fn start(
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         let core = guard_core(rt);
+        // the same viewer as the uploads: size variants of pictures (FT-1028)
+        let viewer = core.viewer.clone();
         state = state
             .with_auth(Arc::clone(auth))
             .with_commands(Arc::new(TronCommands {
@@ -654,6 +656,10 @@ pub fn start(
             )))
             // Flynn's marks on GEM pages (FT-715)
             .with_marks(Arc::new(StoreMarks::new(rt.tron.reader())))
+            // notes, Flynn's and agents' for him (FT-862)
+            .with_notes(Arc::new(crate::portal_notes::StoreNotes::new(
+                rt.tron.reader(),
+            )))
             // the ticket categories with their open counts (FT-685)
             .with_categories(Arc::new(crate::portal_categories::StoreCategories::new(
                 rt.tron.reader(),
@@ -671,10 +677,9 @@ pub fn start(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
             ))
             // attached files (stage 8): only what the item page may show
-            .with_blobs(Arc::new(StoreBlob::new(
-                rt.tron.reader(),
-                rt.dirs.data.join("blobs"),
-            )))
+            .with_blobs(Arc::new(
+                StoreBlob::new(rt.tron.reader(), rt.dirs.data.join("blobs")).with_viewer(viewer),
+            ))
             // the Review stack: unconfirmed things for a yes or a no (stage 5)
             .with_review(Arc::new(crate::portal_review::StoreReview::new(
                 rt.tron.reader(),
@@ -819,6 +824,10 @@ mod owner_tests;
 /// Flynn's marks through the real runner and TRON (FT-715).
 #[cfg(test)]
 mod marks_tests;
+
+/// Notes through the real runner and TRON (FT-862).
+#[cfg(test)]
+mod notes_tests;
 
 /// The Devices answer over a fake device (FT-745).
 #[cfg(test)]
@@ -1450,9 +1459,10 @@ mod tests {
             .cloned()
     }
 
-    /// An agent imports an unconfirmed asset: its id.
+    /// A connector imports an unconfirmed asset (so an agent may assess
+    /// it, AS-011): its id.
     fn import(t: &T, ext: &str, key: &str) -> String {
-        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let agent = Principal::connector("ha-import", "c1");
         let tron = &t.cmds.core.tron;
         let out = tron
             .plan(
