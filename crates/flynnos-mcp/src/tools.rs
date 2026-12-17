@@ -145,10 +145,11 @@ pub fn catalog() -> Vec<ToolDef> {
             description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. id: one item, newest first (cut: send next_before as before). ids (up to 50): each item's, one shared byte budget (omitted_ids: did not fit). since: the feed after a marker or time, oldest first (cut: send next_since). Claims and releases show with their notes and reasons. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
-                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items; not with id or since."},
+                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Not with id or since."},
                 "since":{"type":"string","description":"A marker like \"m:120\" or a home-zone time like 2026-12-16T09:00. Without id, ids or since: the whole feed."},
-                "digest":{"type":"boolean","description":"One row per changed item (ops, status from/to, closed)."},
-                "before":{"type":"string","description":"Older entries, from next_before; with id or ids."},
+                "digest":{"type":"boolean","description":"One row per changed item."},
+                "before":{"type":"string","description":"From next_before."},
+                "full":{"type":"boolean"},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Entries per item (with ids) or in total."},
                 "max_bytes": max_bytes()
             }), vec![]),
