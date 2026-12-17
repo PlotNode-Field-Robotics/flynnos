@@ -274,6 +274,20 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     assert_eq!(s["fields"]["count"], 1, "{s}");
 }
 
+/// FT-942: version rows say when in the home zone too, beside `at`.
+#[test]
+fn version_rows_carry_t_local() {
+    let t = boot("vtl");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-vtl001",
+    );
+    let r = get(&t, "@codex/versions/CDX-1", "summary");
+    let row = &r["fields"]["versions"][0];
+    assert!(row["at"].is_number(), "{r}");
+    assert!(row["t_local"].is_string(), "{r}");
+}
+
 /// FT-1072: the work view, the read apply offers after writing a page,
 /// carries the article's claims (counted by mark) and why.
 #[test]
