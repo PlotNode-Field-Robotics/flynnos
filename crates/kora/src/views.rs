@@ -312,6 +312,65 @@ impl Kora {
                "total": total, "incidents": rows, "provenance": PROVENANCE})
     }
 
+    /// `get @kora` over MCP (FT-1002): read-only, from the same data as the
+    /// Portal API. `""` the counts and the open incidents, most urgent first
+    /// (at most 50) with a count per device; `incidents` the Portal's open
+    /// list; `would-haves` the Portal's would-have list; `inc-<id>` one
+    /// incident. `None` for anything else, or an incident not kept in memory.
+    pub fn mcp_view(&self, path: &str, now_ms: i64) -> Option<Value> {
+        match path {
+            "" => {
+                let mut out = self.brief_block(now_ms);
+                let g = lock(&self.inner);
+                let mut open: Vec<&IncidentRecord> =
+                    g.real.incidents().filter(|r| r.is_open()).collect();
+                open.sort_by(|a, b| b.urgency.cmp(&a.urgency).then(b.last_ms.cmp(&a.last_ms)));
+                let mut per_device: BTreeMap<&str, u64> = BTreeMap::new();
+                for r in &open {
+                    for d in &r.devices {
+                        *per_device.entry(d.as_str()).or_default() += 1;
+                    }
+                }
+                let rows: Vec<Value> = open
+                    .iter()
+                    .take(50)
+                    .map(|r| {
+                        json!({"id": r.id, "devices": r.devices, "urgency": r.urgency,
+                            "severity": r.severity, "count": r.count, "last_ms": r.last_ms,
+                            "title": crate::enrol_safe(&r.title, 100)})
+                    })
+                    .collect();
+                let m = out.as_object_mut()?;
+                m.remove("top");
+                m.insert("open_total".into(), json!(open.len()));
+                m.insert("open".into(), json!(rows));
+                m.insert("per_device".into(), json!(per_device));
+                m.insert("provenance".into(), json!(PROVENANCE));
+                m.insert(
+                    "more".into(),
+                    json!(
+                        "get @kora/inc-<id> opens one; @kora/incidents and @kora/would-haves list"
+                    ),
+                );
+                Some(out)
+            }
+            "incidents" => Some(self.incidents_view(true, REAL, 50, now_ms)),
+            "would-haves" => Some(self.would_haves_view(&WouldHaveQuery {
+                ns: Some(REAL.to_string()),
+                limit: Some(50),
+                ..WouldHaveQuery::default()
+            })),
+            id if id.starts_with("inc-") => {
+                let g = lock(&self.inner);
+                let r = g.real.incident(id)?;
+                let mut v = incident_json(r, now_ms);
+                v["provenance"] = json!(PROVENANCE);
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+
     /// "What Kora would have done": newest first, with evidence lines,
     /// preconditions, the exact actions and the expected result.
     pub fn would_haves_view(&self, q: &WouldHaveQuery) -> Value {
@@ -396,7 +455,7 @@ impl Kora {
             "unscored": unscored,
             "keys_waiting": waiting,
             "src": "device logs (outside data)",
-            "more": "Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",
+            "more": "get @kora; Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",
         })
     }
 }

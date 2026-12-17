@@ -607,6 +607,8 @@ where
                         || i.starts_with("@device/")
                         || i == "@health"
                         || i.starts_with("@health/")
+                        || i == "@kora"
+                        || i.starts_with("@kora/")
                 })
             })
         {
@@ -937,6 +939,15 @@ where
                             })?,
                     },
                 };
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // Kora's incidents (FT-1002): `@kora`, `@kora/<path>`; devices:read
+            _ if id == "@kora" || id.starts_with("@kora/") => {
+                let read = self.brief_cfg.kora_read.as_ref()?;
+                let mut f = read(id.strip_prefix("@kora/").unwrap_or(""), now_ms())?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
