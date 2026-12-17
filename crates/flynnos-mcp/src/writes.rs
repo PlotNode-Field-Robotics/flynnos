@@ -1599,16 +1599,39 @@ where
                 let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
                     "applied_count": done.ops});
                 link_answer(&mut mws, labels, &linked);
+                // every field path the write changed on each item, from
+                // all of that item's history entries in this receipt, not
+                // only the last one (FT-1017)
+                let changed: Vec<Vec<String>> = self.store.read(|v, _| {
+                    c.touched
+                        .keys()
+                        .map(|i| {
+                            let mut paths: Vec<String> = v
+                                .items
+                                .get(i)
+                                .map(|it| {
+                                    it.history
+                                        .iter()
+                                        .filter(|h| h.meta.rc == c.no)
+                                        .flat_map(|h| h.ev.changed())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            paths.sort();
+                            paths.dedup();
+                            paths
+                        })
+                        .collect()
+                });
                 if items.len() == 1 {
-                    mws["changed"] = json!(self.store.read(|v, _| {
-                        c.touched
-                            .keys()
-                            .next()
-                            .and_then(|i| v.items.get(i))
-                            .and_then(|it| it.history.iter().rev().find(|h| h.meta.rc == c.no))
-                            .map(|h| h.ev.changed())
-                            .unwrap_or_default()
-                    }));
+                    mws["changed"] = json!(changed[0]);
+                } else if let Some(rows) = mws["items"].as_array_mut() {
+                    // several items: each row says its own
+                    for (row, ch) in rows.iter_mut().zip(&changed) {
+                        if !ch.is_empty() {
+                            row["changed"] = json!(ch);
+                        }
+                    }
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)
