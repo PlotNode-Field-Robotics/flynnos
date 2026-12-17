@@ -87,6 +87,9 @@ impl Kinds {
                 "status_update" => {
                     k.classes.insert(Class::Status);
                 }
+                "note" => {
+                    k.classes.insert(Class::Note);
+                }
                 t if flynnos_tickets::kinds::is_ticket(t) => {
                     k.kinds.insert(t.to_owned());
                 }
@@ -94,7 +97,7 @@ impl Kinds {
                     return Err(aerr(
                         &format!("/kinds/{i}"),
                         format!(
-                            "{s:?} is not a kind recall searches: codex, decision, rule, ticket (or one ticket kind such as task), comment, status_update"
+                            "{s:?} is not a kind recall searches: codex, decision, rule, ticket (or one ticket kind such as task), comment, status_update, note"
                         ),
                     ));
                 }
@@ -434,8 +437,13 @@ fn rank(
         if !asked.terms.is_empty() && matched.is_empty() {
             ent *= 0.5;
         }
-        let score =
-            (bm + ent) * p.class.weight(procedure) * if p.state == "closed" { 0.85 } else { 1.0 };
+        let score = (bm + ent)
+            * p.class.weight(procedure)
+            * if matches!(p.state, "closed" | "archived") {
+                0.85
+            } else {
+                1.0
+            };
         if p.class == Class::Status {
             status.insert(p.item);
         }
@@ -488,6 +496,7 @@ fn class_label(c: Class) -> &'static str {
         Class::Ticket => "ticket",
         Class::Comment => "comment",
         Class::Status => "status update",
+        Class::Note => "note",
     }
 }
 
@@ -651,6 +660,10 @@ where
                 h.insert("ref".into(), json!(flynnos_items::ids::display(p.item)));
                 h.insert("kind".into(), json!(p.kind));
                 h.insert("title".into(), json!(info.map_or("", |i| i.title.as_str())));
+                // who wrote a note: flynn for his own words (FT-867)
+                if let Some(a) = info.and_then(|i| i.author.as_ref()) {
+                    h.insert("author".into(), json!(a));
+                }
                 h.insert("anchor".into(), json!(p.anchor));
                 h.insert(
                     "excerpt".into(),

@@ -832,6 +832,15 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            // the query syntax guide, for a client without resources (FT-988)
+            crate::wake::GUIDE_ID => {
+                let mut f =
+                    json!({"text": crate::wake::SYNTAX_GUIDE, "resource": crate::wake::GUIDE_URI});
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // GEM pages, embedded in this binary (read-only, no store)
             crate::gem_pages::INDEX => {
                 let mut f = crate::gem_pages::index();

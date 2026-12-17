@@ -1,16 +1,60 @@
 <script lang="ts">
-  // The reader view of a Codex article (CDX-n): a reading column of about 640 px,
-  // an attachment strip, the claims with a visible mark each, and the versions.
+  // The reader view of a Codex article (CDX-n), laid out like a Wikipedia page
+  // (Codex C1, FT-1028; build brief FT-1027):
+  //
+  // - a left rail on a wide box: the contents (the section being read is lit),
+  //   where the facts come from (a count per mark), and "show for my unit"
+  //   (facts for another model, revision or firmware are dimmed, never hidden);
+  // - the header (id, type, area, tags, what it applies to, title, why);
+  // - the infobox floating right inside the text: the main picture, its
+  //   caption, a strip of the other pictures, and the facts the page holds;
+  // - the body, with pictures where the text names them
+  //   (`![caption](file:name.jpg)`, `:::gallery`), files, claims, versions;
+  // - a lightbox that walks every picture on the page.
+  //
   // Read only. The body is Markdown text from the server, drawn as plain
   // elements by Markdown.svelte: no HTML is ever built from data, and nothing
-  // is drawn that the server did not send (RL-16).
+  // is drawn that the server did not send (RL-16): an article with no
+  // pictures shows a plain tile that says so, never a stand-in picture. On a
+  // narrow box (a phone, a split pane) the rail drops and the infobox sits
+  // above the text.
+  import type { Snippet } from 'svelte';
+  import Lightbox from './Lightbox.svelte';
   import Markdown from './Markdown.svelte';
-  import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleView } from './item';
+  import Picture from './Picture.svelte';
+  import { blocks, type Figure } from './markdown';
+  import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
+  import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleClaim, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
-  let { article }: { article: ArticleView } = $props();
+  let {
+    article,
+    id,
+    title,
+    provenance,
+    updated,
+    links = [],
+    attachOrder = [],
+    tail,
+    tailSections = [],
+  }: {
+    article: ArticleView;
+    id: string;
+    title: string;
+    provenance: { by: string; prov: Prov };
+    updated: number;
+    /** The item's links, for the infobox's "In FlynnOS" rows. */
+    links?: readonly ItemLink[];
+    /** The attached files' names in the order they were attached (the hero is the first picture). */
+    attachOrder?: readonly string[];
+    /** What the item page draws after the article, in the same column (links, history). */
+    tail?: Snippet;
+    /** The sections `tail` draws, for the contents: the id of each heading and its words. */
+    tailSections?: readonly { id: string; label: string }[];
+  } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const ANCHOR = 'a-sec-';
 
   function appliesText(a: ArticleApplies): string {
     const parts: string[] = [];
@@ -20,166 +64,479 @@
     return parts.join(', ');
   }
   const wholeApplies = $derived(appliesText(article.applies));
+
+  // The body's first line is often the title again (`# OWON XDM1241 ...`):
+  // the page heading already says it, so that one line is not drawn twice.
+  const source = $derived.by(() => {
+    const body = article.body ?? '';
+    const m = /^\s*#\s+(.+?)\s*(?:\n|$)/.exec(body);
+    if (m && title.toLowerCase().startsWith((m[1] ?? '').toLowerCase())) return body.slice(m[0].length);
+    return body;
+  });
+  const list = $derived(blocks(source, { figures: true }));
+
+  /** The sections for the contents: the body's top headings, then the parts below it. */
+  const sections = $derived.by(() => {
+    const out: { id: string; label: string; sub: boolean }[] = [];
+    list.forEach((b, i) => {
+      if (b.t === 'h' && b.level <= 2) {
+        const label = b.spans.map((s) => (s.t === 'br' ? ' ' : s.text)).join('');
+        out.push({ id: `${ANCHOR}${i}`, label, sub: false });
+      }
+    });
+    if (otherFiles.length || pics.all.length) out.push({ id: 'a-files', label: 'Files', sub: false });
+    if (article.claims.length) out.push({ id: 'a-claims', label: `Claims (${article.claims.length})`, sub: false });
+    out.push({ id: 'a-versions', label: 'Versions', sub: false });
+    for (const t of tailSections) out.push({ ...t, sub: false });
+    return out;
+  });
+
+  // pictures: the hero, the figures the text shows, then the other attached pictures
+  const figures = $derived(list.flatMap((b): Figure[] => (b.t === 'figs' || b.t === 'gallery' ? b.items : [])));
+  const pics = $derived(pagePictures(article.files, figures, attachOrder));
+  const byName = $derived(filesByName(article.files));
+  const otherFiles = $derived(article.files.filter((f) => !isPicture(f)));
+  /** The thumbnails under the hero: the next three, then a count of the rest. */
+  const THUMBS = 3;
+  const thumbs = $derived(pics.all.slice(1, 1 + THUMBS));
+  const moreThumbs = $derived(Math.max(0, pics.all.length - 1 - THUMBS));
+
+  let lightAt = $state(-1);
+  const openAt = (name: string) => {
+    const i = pics.all.findIndex((p) => p.name.toLowerCase() === name.trim().toLowerCase());
+    if (i >= 0) lightAt = i;
+  };
+  const pictures: Pictures = {
+    find: (file) => {
+      const f = findPicture(byName, file);
+      const hex = f ? hexOf(f.blob) : null;
+      return f && hex ? { hex, name: f.name } : null;
+    },
+    open: openAt,
+  };
+
+  /** The infobox's heading: the title up to a colon ("OWON XDM1241 bench multimeter"). */
+  const boxTitle = $derived(title.split(/:\s/)[0] ?? title);
+  const shownLinks = $derived(links.filter((l) => l.id).slice(0, 8));
+
+  // where the facts come from: a count per mark, in the order of the brief
+  const ORDER: ClaimMark[] = ['source-says', 'flynn-saw', 'tested', 'disputed'];
+  const tally = $derived(ORDER.map((m) => ({ m, n: article.claims.filter((c) => c.mark === m).length })));
+  const unmarked = $derived(article.claims.filter((c) => !c.mark).length);
+
+  // show for my unit: the values the facts name; any other is dimmed
+  type Key = 'model' | 'hw_rev' | 'firmware';
+  const KEYS: { k: Key; label: string }[] = [
+    { k: 'model', label: 'Model' },
+    { k: 'hw_rev', label: 'Hardware revision' },
+    { k: 'firmware', label: 'Firmware' },
+  ];
+  const choices = $derived.by(() => {
+    const out: Record<Key, string[]> = { model: [], hw_rev: [], firmware: [] };
+    for (const a of [article.applies, ...article.claims.map((c) => c.applies)]) {
+      for (const { k } of KEYS) {
+        const v = a[k];
+        if (v && !out[k].includes(v)) out[k].push(v);
+      }
+    }
+    return out;
+  });
+  const hasChoices = $derived(KEYS.some(({ k }) => choices[k].length > 0));
+  let unit = $state<Record<Key, string>>({ model: '', hw_rev: '', firmware: '' });
+  /** A fact for another unit than the one chosen. */
+  const otherUnit = (c: ArticleClaim) => KEYS.some(({ k }) => unit[k] !== '' && c.applies[k] !== undefined && c.applies[k] !== unit[k]);
+
+  // the contents: the section whose heading was passed last is lit
+  let current = $state('');
+  let root: HTMLElement | undefined = $state();
+  $effect(() => {
+    const ids = sections.map((s) => s.id);
+    let frame = 0;
+    const look = () => {
+      frame = 0;
+      let lit = ids[0] ?? '';
+      for (const sid of ids) {
+        const el = document.getElementById(sid);
+        if (el && el.getBoundingClientRect().top < 140) lit = sid;
+      }
+      current = lit;
+    };
+    const onScroll = () => {
+      if (!frame) frame = requestAnimationFrame(look);
+    };
+    look();
+    // the page scrolls inside the item box, not the window: listen to every scroll
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true });
+      if (frame) cancelAnimationFrame(frame);
+    };
+  });
+
+  function go(sid: string) {
+    document.getElementById(sid)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 </script>
 
-<article class="reader" data-testid="article">
-  <div class="meta">
-    <span class="chip" data-testid="article-type">{article.type}</span>
-    {#if article.area}<span class="chip">{article.area}</span>{/if}
-    {#if article.pinned}<span class="chip pin">Pinned</span>{/if}
-    {#if article.favorite}<span class="chip">Starred</span>{/if}
-    {#if article.label}<span class="chip">{article.label}</span>{/if}
-    {#each article.tags as t (t)}<span class="tag">{t}</span>{/each}
-  </div>
-
-  {#if article.why}<p class="why" data-testid="article-why">{article.why}</p>{/if}
-  {#if wholeApplies}<p class="applies" data-testid="article-applies">Applies to {wholeApplies}</p>{/if}
-
-  {#if article.files.length}
-    <section class="strip" aria-labelledby="h-files" data-testid="attachments">
-      <h2 id="h-files">Attachments</h2>
-      <ul>
-        {#each article.files as f (f.name)}
-          <li data-file={f.name}>
-            <span class="fname">{f.name}</span>
-            <span class="hint">{sizeText(f.size)}</span>
-            {#if f.versions > 1}
-              <span class="ver" data-testid="file-versions" title="The same name again is a new version; this is the newest">
-                {f.versions} versions
-              </span>
-            {:else}
-              <span class="hint">1 version</span>
-            {/if}
-            <span class="hint">added {day.format(new Date(f.at))} by {f.by}</span>
-            {#if f.caption}<span class="cap">{f.caption}</span>{/if}
-            {#if f.older.length}
-              <details>
-                <summary>Older versions</summary>
-                <ul class="older">
-                  {#each f.older as o, i (i)}
-                    <li>{sizeText(o.size)}, added {day.format(new Date(o.at))} by {o.by}</li>
-                  {/each}
-                </ul>
-              </details>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    </section>
-  {/if}
-
-  {#if article.body?.trim()}
-    <div class="column" data-testid="article-body"><Markdown source={article.body} /></div>
-  {:else}
-    <p class="quiet">This article has no body text.</p>
-  {/if}
-
-  {#if article.need.length}
-    <section class="column" aria-labelledby="h-need">
-      <h2 id="h-need">You will need</h2>
-      <ul>{#each article.need as n, i (i)}<li>{n}</li>{/each}</ul>
-    </section>
-  {/if}
-
-  {#if article.notes?.trim()}
-    <section class="column" aria-labelledby="h-notes" data-testid="article-notes">
-      <h2 id="h-notes">Notes</h2>
-      <Markdown source={article.notes} />
-    </section>
-  {/if}
-
-  {#if article.claims.length}
-    <section class="column" aria-labelledby="h-claims">
-      <h2 id="h-claims">Claims</h2>
-      <ul class="claims">
-        {#each article.claims as c, i (i)}
-          <li data-testid="claim" data-mark={c.mark ?? 'none'}>
-            {#if c.mark}
-              <span class="mark" data-mark={c.mark} title={MARK[c.mark].means} data-testid="claim-mark">{MARK[c.mark].word}</span>
-            {:else}
-              <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
-            {/if}
-            <span class="ctext">{c.text}</span>
-            {#if appliesText(c.applies)}<span class="hint">Applies to {appliesText(c.applies)}</span>{/if}
-            {#if c.source}<span class="hint">Source: {c.source}</span>{/if}
-            {#if c.at}<span class="hint">{day.format(new Date(c.at))}</span>{/if}
-          </li>
-        {/each}
-      </ul>
-    </section>
-  {/if}
-
-  <section class="column" aria-labelledby="h-versions">
-    <h2 id="h-versions">Versions</h2>
-    {#if article.versions.length === 0}
-      <p class="quiet">No text versions are recorded.</p>
-    {:else}
-      <ol class="versions" data-testid="versions">
-        {#each article.versions as v (v.v)}
-          <li data-testid="version-row" data-current={v.v === article.current}>
-            <span class="vnum mono">v{v.v}</span>
-            <span>{WHAT[v.what] ?? v.what}{v.fields.length ? `: ${v.fields.join(', ')}` : ''}</span>
-            <span class="prov" data-prov={v.prov} title={PROV[v.prov].means}>{PROV[v.prov].word}{v.prov === 'flynn' ? '' : `, ${v.by}`}</span>
-            <span class="hint">{when.format(new Date(v.t))}</span>
-            {#if v.v === article.current}<span class="hint">current</span>{/if}
+<div class="art" bind:this={root} data-testid="article">
+  <nav class="rail" aria-label="Contents and facts">
+    <div class="panel toc">
+      <h2 class="h-sec">Contents</h2>
+      <ol>
+        {#each sections as s (s.id)}
+          <li class:on={current === s.id}>
+            <a href={`#${s.id}`} aria-current={current === s.id ? 'location' : undefined} onclick={(e) => (e.preventDefault(), go(s.id))}>{s.label}</a>
           </li>
         {/each}
       </ol>
+    </div>
+    {#if article.claims.length}
+      <div class="panel box" data-testid="tally">
+        <h2 class="h-sec">Where facts come from</h2>
+        <div class="tally">
+          {#each tally as t (t.m)}
+            <span class="mark" data-mark={t.m} title={MARK[t.m].means}>{MARK[t.m].word}</span><span class="n">{t.n}</span>
+          {/each}
+          {#if unmarked}<span class="mark" data-mark="none" title="No mark was recorded">Unmarked</span><span class="n">{unmarked}</span>{/if}
+        </div>
+      </div>
     {/if}
-  </section>
-</article>
+    {#if hasChoices}
+      <div class="panel box setup" data-testid="my-unit">
+        <h2 class="h-sec">Show for my unit</h2>
+        {#each KEYS as { k, label } (k)}
+          {#if choices[k].length}
+            <label>
+              {label}
+              <select bind:value={unit[k]}>
+                <option value="">Any</option>
+                {#each choices[k] as v (v)}<option value={v}>{v}</option>{/each}
+              </select>
+            </label>
+          {/if}
+        {/each}
+        <p class="hint">Facts for another unit are dimmed, never hidden.</p>
+      </div>
+    {/if}
+  </nav>
+
+  <div class="main">
+    <header class="ahead">
+      <div class="ids">
+        <span class="mono idn" data-testid="item-id">{id}</span>
+        <span class="chip" data-testid="article-type">{article.type}</span>
+        {#if article.area}<span class="chip">{article.area}</span>{/if}
+        {#each article.tags as t (t)}<span class="chip dash">{t}</span>{/each}
+        {#if wholeApplies}<span class="chip" data-testid="article-applies">Applies to {wholeApplies}</span>{/if}
+        {#if article.pinned}<span class="chip pin">Pinned</span>{/if}
+        {#if article.favorite}<span class="chip">Starred</span>{/if}
+        {#if article.label}<span class="chip">{article.label}</span>{/if}
+      </div>
+      <h1>{title}</h1>
+      {#if article.why}<p class="why" data-testid="article-why">{article.why}</p>{/if}
+      <p class="byline" data-testid="item-prov" data-prov={provenance.prov}>
+        Written by {PROV[provenance.prov].word}{provenance.prov === 'flynn' ? '' : `, ${provenance.by}`} · version {article.current} · updated {when.format(new Date(updated))}
+        {#if article.claims.length}· {article.claims.length} {article.claims.length === 1 ? 'claim' : 'claims'}{/if}
+      </p>
+    </header>
+
+    <div class="tabs" role="navigation" aria-label="Parts of the article">
+      <button type="button" class="on" onclick={() => root?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>Read</button>
+      {#if article.claims.length}<button type="button" onclick={() => go('a-claims')}>Claims <span class="c">{article.claims.length}</span></button>{/if}
+      {#if article.files.length}<button type="button" onclick={() => go('a-files')}>Files <span class="c">{article.files.length}</span></button>{/if}
+      <button type="button" onclick={() => go('a-versions')}>Versions <span class="c">{article.versions.length}</span></button>
+      {#each tailSections as t (t.id)}<button type="button" onclick={() => go(t.id)}>{t.label}</button>{/each}
+    </div>
+
+    <div class="flow">
+      <aside class="panel infobox" aria-label="At a glance" data-testid="infobox">
+        <h2 class="ttl">{boxTitle}</h2>
+        {#if pics.hero}
+          <button type="button" class="hero" aria-label={`Open ${pics.hero.caption || pics.hero.name} larger`} onclick={() => (lightAt = 0)} data-testid="hero">
+            <Picture hex={pics.hero.hex} alt={pics.hero.caption || pics.hero.name} width={1200} fit="contain" eager />
+          </button>
+          <p class="cap">{#if pics.hero.caption}{pics.hero.caption}{:else}<span class="mono">{pics.hero.name}</span>{/if}</p>
+          {#if thumbs.length}
+            <div class="thumbs">
+              {#each thumbs as p, i (p.name)}
+                <button type="button" aria-label={`Open ${p.caption || p.name}`} onclick={() => (lightAt = i + 1)}>
+                  <Picture hex={p.hex} alt={p.caption || p.name} width={400} fit="cover" />
+                </button>
+              {/each}
+              {#if moreThumbs}
+                <button type="button" class="more" aria-label={`Open the other ${moreThumbs} pictures`} onclick={() => (lightAt = 1 + THUMBS)}>+{moreThumbs}</button>
+              {/if}
+            </div>
+          {/if}
+        {:else}
+          <!-- no picture is attached: a plain tile says so, so the gap is visible (RL-16) -->
+          <div class="nopic" data-testid="no-picture"><span class="glyph" aria-hidden="true">▣</span>No pictures attached</div>
+        {/if}
+        <table>
+          <tbody>
+            <tr class="grp"><td colspan="2">About</td></tr>
+            <tr><th scope="row">Type</th><td>{article.type}</td></tr>
+            {#if article.area}<tr><th scope="row">Area</th><td>{article.area}</td></tr>{/if}
+            {#if article.applies.model}<tr><th scope="row">Model</th><td>{article.applies.model}</td></tr>{/if}
+            {#if article.applies.hw_rev}<tr><th scope="row">Hardware rev</th><td>{article.applies.hw_rev}</td></tr>{/if}
+            {#if article.applies.firmware}<tr><th scope="row">Firmware</th><td>{article.applies.firmware}</td></tr>{/if}
+            {#if article.tags.length}<tr><th scope="row">Tags</th><td>{article.tags.join(', ')}</td></tr>{/if}
+            {#if article.files.length || article.claims.length}
+              <tr class="grp"><td colspan="2">On this page</td></tr>
+              {#if pics.all.length}<tr><th scope="row">Pictures</th><td>{pics.all.length}</td></tr>{/if}
+              {#if otherFiles.length}<tr><th scope="row">Files</th><td>{otherFiles.length}</td></tr>{/if}
+              {#if article.claims.length}<tr><th scope="row">Claims</th><td>{article.claims.length}</td></tr>{/if}
+            {/if}
+            {#if shownLinks.length}
+              <tr class="grp"><td colspan="2">In FlynnOS</td></tr>
+              {#each shownLinks as l, i (i)}
+                <tr>
+                  <th scope="row">{l.says ?? l.ty}</th>
+                  <td><a href={`/i/${l.id}`}>{l.id}</a>{#if l.title}&nbsp;<span class="dim">{l.title}</span>{/if}</td>
+                </tr>
+              {/each}
+            {/if}
+          </tbody>
+        </table>
+      </aside>
+
+      {#if source.trim()}
+        <div class="body" data-testid="article-body"><Markdown {source} anchor={ANCHOR} wide {pictures} /></div>
+      {:else}
+        <p class="quiet">This article has no body text.</p>
+      {/if}
+
+      {#if article.need.length}
+        <section class="body" aria-labelledby="h-need">
+          <h2 id="h-need">You will need</h2>
+          <ul>{#each article.need as n, i (i)}<li>{n}</li>{/each}</ul>
+        </section>
+      {/if}
+
+      {#if article.notes?.trim()}
+        <section class="body" aria-labelledby="h-notes" data-testid="article-notes">
+          <h2 id="h-notes">Notes</h2>
+          <Markdown source={article.notes} wide />
+        </section>
+      {/if}
+
+      {#if article.files.length}
+        <section class="body" aria-labelledby="a-files" data-testid="attachments">
+          <h2 id="a-files">Files</h2>
+          {#if otherFiles.length}
+            <ul class="files">
+              {#each otherFiles as f (f.name)}
+                {@const hex = hexOf(f.blob)}
+                <li class="panel file" data-file={f.name}>
+                  <span class="pg mono" aria-hidden="true">{(f.name.split('.').pop() ?? 'file').slice(0, 4).toUpperCase()}</span>
+                  <span class="fmeta">
+                    {#if hex}
+                      <a class="fname" href={originalHref(hex)} download={f.name}>{f.name}</a>
+                    {:else}
+                      <span class="fname">{f.name}</span>
+                    {/if}
+                    {#if f.caption}<span class="cap">{f.caption}</span>{/if}
+                    <span class="hint">
+                      {sizeText(f.size)} ·
+                      {#if f.versions > 1}
+                        <span class="ver" data-testid="file-versions" title="The same name again is a new version; this is the newest">{f.versions} versions</span>
+                      {:else}1 version{/if}
+                      · added {day.format(new Date(f.at))} by {f.by}
+                    </span>
+                    {#if f.older.length}
+                      <details>
+                        <summary>Older versions</summary>
+                        <ul class="older">
+                          {#each f.older as o, i (i)}
+                            <li>{sizeText(o.size)}, added {day.format(new Date(o.at))} by {o.by}</li>
+                          {/each}
+                        </ul>
+                      </details>
+                    {/if}
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if pics.all.length}
+            <p class="hint">
+              {otherFiles.length ? 'Plus ' : ''}{pics.all.length} {pics.all.length === 1 ? 'picture' : 'pictures'}.
+              <button type="button" class="linkish" onclick={() => (lightAt = 0)}>See {pics.all.length === 1 ? 'it' : 'them all'}</button>
+            </p>
+          {/if}
+        </section>
+      {/if}
+
+      {#if article.claims.length}
+        <section class="body" aria-labelledby="a-claims">
+          <h2 id="a-claims">Claims</h2>
+          <ul class="claims">
+            {#each article.claims as c, i (i)}
+              <li data-testid="claim" data-mark={c.mark ?? 'none'} class:dim={otherUnit(c)}>
+                {#if c.mark}
+                  <span class="mark" data-mark={c.mark} title={MARK[c.mark].means} data-testid="claim-mark">{MARK[c.mark].word}</span>
+                {:else}
+                  <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
+                {/if}
+                <span class="ctext">{c.text}</span>
+                {#if appliesText(c.applies)}<span class="hint">Applies to {appliesText(c.applies)}</span>{/if}
+                {#if c.source}<span class="hint">Source: {c.source}</span>{/if}
+                {#if c.at}<span class="hint">{day.format(new Date(c.at))}</span>{/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
+      <section class="body" aria-labelledby="a-versions">
+        <h2 id="a-versions">Versions</h2>
+        {#if article.versions.length === 0}
+          <p class="quiet">No text versions are recorded.</p>
+        {:else}
+          <ol class="versions" data-testid="versions">
+            {#each article.versions as v (v.v)}
+              <li data-testid="version-row" data-current={v.v === article.current}>
+                <span class="vnum mono">v{v.v}</span>
+                <span>{WHAT[v.what] ?? v.what}{v.fields.length ? `: ${v.fields.join(', ')}` : ''}</span>
+                <span class="prov" data-prov={v.prov} title={PROV[v.prov].means}>{PROV[v.prov].word}{v.prov === 'flynn' ? '' : `, ${v.by}`}</span>
+                <span class="hint">{when.format(new Date(v.t))}</span>
+                {#if v.v === article.current}<span class="hint">current</span>{/if}
+              </li>
+            {/each}
+          </ol>
+        {/if}
+      </section>
+
+      {#if tail}<div class="tail body">{@render tail()}</div>{/if}
+    </div>
+  </div>
+</div>
+
+<Lightbox pics={pics.all} bind:at={lightAt} />
 
 <style>
-  .reader {
+  .art {
+    display: grid;
+    grid-template-columns: 12.5rem minmax(0, 1fr);
+    gap: 1.75rem;
+    max-width: 1240px;
     min-width: 0;
+  }
+
+  .panel {
+    background: var(--ink-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+
+  .h-sec {
+    margin: 0 0 var(--sp-2);
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  /* the rail: sticks while the page scrolls */
+  .rail {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    max-height: 100dvh;
+    overflow-y: auto;
+    font-size: var(--fs-s);
+  }
+
+  .toc,
+  .box {
+    padding: var(--sp-3);
+  }
+
+  .box {
+    margin-top: var(--sp-3);
+  }
+
+  .toc ol {
+    margin: 0;
+    padding-left: 1.1rem;
+    color: var(--text-dim);
+  }
+
+  .toc li {
+    margin: 0.18rem 0;
+  }
+
+  .toc a {
+    color: var(--text-dim);
+  }
+
+  .toc li.on > a {
+    color: var(--live);
+    font-weight: 600;
+  }
+
+  .tally {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: var(--sp-1) var(--sp-2);
+    align-items: center;
+  }
+
+  .tally .n {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    text-align: right;
+  }
+
+  .setup label {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-4);
+    gap: 2px;
+    margin-bottom: var(--sp-2);
   }
 
-  /* the reading column: about 640 px, never wider, shrinks on a phone */
-  .column {
-    width: 100%;
-    max-width: 640px;
-    font-size: var(--fs-m);
-    line-height: 1.6;
-    overflow-wrap: anywhere;
+  .setup select {
+    min-height: 32px;
+    padding: 0.3rem 0.4rem;
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+    background: var(--ink-3);
+    color: var(--text);
+    font: inherit;
   }
 
-  .column :global(h2),
-  .column :global(h3),
-  .column :global(h4) {
-    margin: var(--sp-4) 0 var(--sp-2);
+  .setup .hint {
+    margin: 0;
   }
 
-  .column :global(p),
-  .column :global(ul),
-  .column :global(ol) {
-    margin: 0 0 var(--sp-3);
+  .main {
+    min-width: 0;
   }
 
-  .column :global(ul),
-  .column :global(ol) {
-    padding-left: var(--sp-5);
-  }
-
-  .meta {
+  .ids {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--sp-2);
   }
 
-  .chip,
-  .tag {
-    padding: 2px var(--sp-2);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--line-strong);
-    color: var(--text-dim);
-    font-size: var(--fs-s);
+  .idn {
+    color: var(--live);
   }
 
-  .tag {
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.12rem 0.55rem;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+  }
+
+  .chip.dash {
     border-style: dashed;
   }
 
@@ -188,72 +545,288 @@
     border-color: var(--live);
   }
 
-  .why,
-  .applies,
-  .hint,
-  .quiet {
+  h1 {
+    margin: var(--sp-2) 0 var(--sp-1);
+    font-size: 1.75rem;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+  }
+
+  .why {
+    max-width: 62rem;
+    margin: 0 0 var(--sp-2);
+    color: var(--text-dim);
+  }
+
+  .byline {
+    margin: 0;
     color: var(--text-dim);
     font-size: var(--fs-s);
   }
 
-  .why {
-    max-width: 640px;
-    margin: 0;
-  }
-
-  .applies {
-    margin: 0;
-  }
-
-  .strip {
-    min-width: 0;
+  .tabs {
     display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-
-  .strip > ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    gap: var(--sp-3);
+    gap: 0.2rem;
+    margin: var(--sp-4) 0 var(--sp-4);
+    border-bottom: 1px solid var(--line);
     overflow-x: auto;
-    padding-bottom: var(--sp-2);
   }
 
-  .strip > ul > li {
-    flex: 0 0 auto;
-    min-width: 200px;
-    max-width: 320px;
+  .tabs button {
+    min-height: 40px;
+    margin-bottom: -1px;
+    padding: var(--sp-2) 0.85rem;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: none;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-s);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .tabs button.on {
+    color: var(--text);
+    border-bottom-color: var(--live);
+  }
+
+  .tabs .c {
+    margin-left: 0.25rem;
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
+  }
+
+  /* the text flows around the infobox, as on Wikipedia */
+  .flow {
+    display: flow-root;
+  }
+
+  .infobox {
+    float: right;
+    width: 22rem;
+    margin: 0 0 var(--sp-4) var(--sp-5);
+    overflow: hidden;
+  }
+
+  .infobox .ttl {
+    margin: 0;
+    padding: var(--sp-3) var(--sp-4);
+    border-bottom: 1px solid var(--line);
+    background: var(--ink-3);
+    font-size: var(--fs-m);
+    text-align: center;
+  }
+
+  .hero {
+    display: block;
+    width: 100%;
+    aspect-ratio: 3 / 2;
+    padding: 0;
+    border: 0;
+    background: #fff;
+    cursor: zoom-in;
+  }
+
+  .cap {
+    margin: 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    overflow-wrap: anywhere;
+  }
+
+  .thumbs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 0.35rem;
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .thumbs button {
+    aspect-ratio: 1;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #fff;
+    cursor: zoom-in;
+  }
+
+  .thumbs button.more {
+    background: var(--ink-3);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+  }
+
+  .hero:focus-visible,
+  .thumbs button:focus-visible {
+    outline: 2px solid var(--live);
+    outline-offset: -2px;
+  }
+
+  .nopic {
+    display: grid;
+    place-items: center;
+    gap: var(--sp-1);
+    aspect-ratio: 3 / 2;
+    border-bottom: 1px solid var(--line);
+    background: var(--ink-3);
+    color: var(--text-faint);
+    font-size: var(--fs-s);
+    align-content: center;
+  }
+
+  .glyph {
+    font-size: 2rem;
+    line-height: 1;
+  }
+
+  .infobox table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--fs-s);
+  }
+
+  .infobox th {
+    width: 38%;
+    padding: 0.38rem 0.5rem 0.38rem 0.95rem;
+    color: var(--text-dim);
+    font-weight: 500;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .infobox td {
+    padding: 0.38rem 0.95rem 0.38rem 0.3rem;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+  }
+
+  .infobox tr + tr th,
+  .infobox tr + tr td {
+    border-top: 1px solid var(--line);
+  }
+
+  .infobox .grp td {
+    padding: 0.3rem 0.95rem;
+    background: var(--ink-3);
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .dim {
+    color: var(--text-dim);
+  }
+
+  /* the body: a comfortable measure, headings ruled like Wikipedia's */
+  .body {
+    font-size: var(--fs-m);
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+  }
+
+  .body :global(h2),
+  .body > h2 {
+    margin: 1.8rem 0 0.6rem;
+    padding-bottom: 0.3rem;
+    border-bottom: 1px solid var(--line);
+    font-size: 1.3rem;
+    scroll-margin-top: var(--sp-4);
+  }
+
+  .body :global(h3) {
+    margin: 1.3rem 0 0.45rem;
+    font-size: 1.05rem;
+    scroll-margin-top: var(--sp-4);
+  }
+
+  .body :global(p),
+  .body :global(li) {
+    max-width: 46rem;
+  }
+
+  .body :global(p),
+  .body :global(ul),
+  .body :global(ol) {
+    margin: 0 0 var(--sp-3);
+  }
+
+  .body :global(ul),
+  .body :global(ol) {
+    padding-left: var(--sp-5);
+  }
+
+  .quiet,
+  .hint {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .files {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+    gap: var(--sp-3);
+    max-width: 46rem;
+    margin: 0 0 var(--sp-3);
+    padding: 0;
+    list-style: none;
+  }
+
+  .file {
+    display: grid;
+    grid-template-columns: 3rem minmax(0, 1fr);
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-3);
+    max-width: none;
+  }
+
+  .pg {
+    display: grid;
+    place-items: center;
+    width: 3rem;
+    aspect-ratio: 0.707;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--ink-3);
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+
+  .fmeta {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--radius-s);
-    background: var(--ink-2);
-    border: 1px solid var(--line);
+    min-width: 0;
   }
 
   .fname {
     font-family: var(--font-mono);
+    font-size: var(--fs-s);
     overflow-wrap: anywhere;
+  }
+
+  .fmeta .cap {
+    padding: 0;
+    border: 0;
   }
 
   .ver {
     color: var(--live);
-    font-size: var(--fs-s);
-  }
-
-  .cap {
-    font-size: var(--fs-s);
-    overflow-wrap: anywhere;
   }
 
   .older {
-    list-style: none;
     margin: var(--sp-1) 0 0;
     padding: 0;
+    list-style: none;
     color: var(--text-dim);
     font-size: var(--fs-s);
   }
@@ -265,14 +838,24 @@
     cursor: pointer;
   }
 
+  .linkish {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--live);
+    font: inherit;
+    cursor: pointer;
+  }
+
   .claims,
   .versions {
-    list-style: none;
-    margin: 0;
-    padding: 0;
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
+    max-width: 52rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
   }
 
   .claims li {
@@ -280,10 +863,15 @@
     flex-wrap: wrap;
     align-items: baseline;
     gap: var(--sp-1) var(--sp-3);
+    max-width: none;
     padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--line);
     border-radius: var(--radius-s);
     background: var(--ink-2);
-    border: 1px solid var(--line);
+  }
+
+  .claims li.dim {
+    opacity: 0.45;
   }
 
   .ctext {
@@ -299,21 +887,23 @@
     order: 2;
   }
 
-  /* the label is always text; colour only backs it up (meaning colours, each for its own meaning) */
+  /* the mark is always a word; colour only backs it up (the brief: source grey, Flynn saw green, tested cyan, disputed amber) */
   .mark {
     padding: 1px var(--sp-2);
-    border-radius: var(--radius-s);
     border: 1px solid var(--line-strong);
-    font-size: var(--fs-s);
+    border-radius: 5px;
     color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    white-space: nowrap;
   }
 
-  .mark[data-mark='tested'] {
+  .mark[data-mark='flynn-saw'] {
     color: var(--up);
     border-color: var(--up);
   }
 
-  .mark[data-mark='flynn-saw'] {
+  .mark[data-mark='tested'] {
     color: var(--live);
     border-color: var(--live);
   }
@@ -328,6 +918,7 @@
     flex-wrap: wrap;
     align-items: baseline;
     gap: var(--sp-1) var(--sp-3);
+    max-width: none;
     padding-bottom: var(--sp-2);
     border-bottom: 1px solid var(--line);
   }
@@ -336,9 +927,55 @@
     color: var(--live);
   }
 
+  .mono {
+    font-family: var(--font-mono);
+  }
+
   .prov {
     color: var(--text-dim);
     font-size: var(--fs-s);
     border-bottom: 1px dotted var(--line-strong);
+  }
+
+  .tail {
+    clear: both;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+  }
+
+  /* a middling box: the infobox narrows */
+  @container (max-width: 1100px) {
+    .infobox {
+      width: 18rem;
+    }
+  }
+
+  /* a split pane, a tablet: the rail drops */
+  @container (max-width: 859.98px) {
+    .art {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .rail {
+      display: none;
+    }
+  }
+
+  /* a phone: the infobox sits above the text, full width */
+  @container (max-width: 640px) {
+    h1 {
+      font-size: 1.32rem;
+    }
+
+    .why {
+      font-size: var(--fs-s);
+    }
+
+    .infobox {
+      float: none;
+      width: auto;
+      margin: 0 0 var(--sp-4);
+    }
   }
 </style>
