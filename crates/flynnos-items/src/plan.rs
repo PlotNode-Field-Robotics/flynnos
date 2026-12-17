@@ -5948,6 +5948,28 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 Ok(Some((st, res))) => {
+                    // FT-1058: a bare close lands on the kind's first done
+                    // status; when that word claims something the close
+                    // cannot show (an idea "promoted", a purchase
+                    // "received"), say so
+                    if status.is_none()
+                        && resolution_in.is_none()
+                        && !matches!(st.as_str(), "done" | "fixed" | "answered")
+                    {
+                        self.warnings.push(Warning {
+                            path: path.to_owned(),
+                            code: "close_status_picked",
+                            message: format!(
+                                "{} closes with status {st}, the {} kind's done status, because no status or resolution was sent; if {st} is not what happened, send status (the {} statuses are in get @kinds) or resolution wont_do, duplicate or obsolete",
+                                self.id_s(id),
+                                ks.name,
+                                ks.name
+                            ),
+                            score: None,
+                            rule: None,
+                            gem: None,
+                        });
+                    }
                     resolution = Some(res);
                     if it.fields.get("status").and_then(Value::as_str) != Some(st.as_str()) {
                         status_set = Some((it.fields.get("status").cloned(), st));
