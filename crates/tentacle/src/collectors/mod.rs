@@ -23,6 +23,7 @@ pub mod oslog;
 pub mod packages;
 pub mod pi;
 pub mod quiet;
+pub mod rollup;
 pub mod smart;
 pub mod supervisor;
 pub mod systemd;
