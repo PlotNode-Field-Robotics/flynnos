@@ -1850,6 +1850,13 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
         ),
         line(bms, true, Severity::Error, "Segmentation fault"),
         // The same sample lines at warning, or a failed read, are kept.
+        // A WARNING in the text with the stream's info priority is kept too.
+        line(
+            bms,
+            true,
+            Severity::Info,
+            "13:16:38 WARNING [sampling] pack_1 volt=[3300] temp=[20]",
+        ),
         line(
             bms,
             true,
