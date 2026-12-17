@@ -1679,13 +1679,22 @@ where
         let mut needs = Vec::new();
         let mut tail = Vec::new();
         for (k, x) in sections {
-            if k == "needs_flynn_total" || k == "needs_flynn" {
+            if matches!(
+                k.as_str(),
+                "needs_flynn_total" | "needs_flynn" | "stalled" | "stalled_total"
+            ) {
                 needs.push((k, x));
             } else {
                 tail.push((k, x));
             }
         }
-        needs.sort_by_key(|(k, _)| k != "needs_flynn_total");
+        // FT-1122: stalled work first, ahead of everything, never cut
+        needs.sort_by_key(|(k, _)| match k.as_str() {
+            "stalled_total" => 0,
+            "stalled" => 1,
+            "needs_flynn_total" => 2,
+            _ => 3,
+        });
 
         // open projects (FT-472): the projects plugin lists no kind in the
         // ticket views, so filtering on `listed` hid every project; read them

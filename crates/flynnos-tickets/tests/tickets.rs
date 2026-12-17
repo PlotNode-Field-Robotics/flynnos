@@ -2575,3 +2575,51 @@ fn a_bare_close_names_a_status_that_claims_more_than_done() {
         p.planned.warnings
     );
 }
+
+/// FT-1122: doing work whose claim has run out is stalled in the brief, with
+/// its last holder and how long ago the lease ended.
+#[test]
+fn a_doing_ticket_whose_claim_expired_is_stalled_in_the_brief() {
+    let t = boot();
+    let a = agent();
+    let held = t.create(&a, "task", json!({"subject":"held work","status":"doing"}));
+    let loose = t.create(
+        &a,
+        "task",
+        json!({"subject":"never claimed","status":"doing"}),
+    );
+    let schema = t.tron.reader().schema().clone();
+    let n = flynnos_items::plan::parse_id(&*schema, &held).unwrap();
+    t.tron
+        .claim(&a, &[n], 60_000, None, &t.key())
+        .unwrap_or_else(|_| panic!("claim refused"));
+    let brief = |t: &T| {
+        t.tron
+            .reader()
+            .read(|v, now| t.tron.reader().schema().brief(v, now, 10, None))
+    };
+    // a live claim: nothing is stalled
+    assert_eq!(brief(&t)["stalled_total"], json!(0));
+    t.clock.advance(120_000);
+    let b = brief(&t);
+    assert_eq!(b["stalled_total"], json!(1));
+    let row = &b["stalled"][0];
+    assert_eq!(row["id"], json!(held));
+    assert_eq!(row["title"], json!("held work"));
+    assert_eq!(row["last_holder"], json!("claude"));
+    assert_eq!(row["age_s"], json!(60));
+    // a doing ticket nobody ever claimed is not claimed work that dropped
+    assert!(
+        b["stalled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != json!(loose))
+    );
+    // finishing it clears the row
+    t.run(
+        &a,
+        json!([{"op":"update","id":held,"expected_version":t.v(&held),"set":{"status":"done"}}]),
+    );
+    assert_eq!(brief(&t)["stalled_total"], json!(0));
+}

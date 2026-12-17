@@ -233,6 +233,34 @@ fn handed_row(view: &View, it: &ItemState, prov: &str, now: i64) -> Value {
     r
 }
 
+/// Most stalled rows a brief lists (the total is always given).
+const STALLED_CAP: usize = 50;
+
+/// FT-1122: an item in an active status (doing) that a claim once held and
+/// no live claim holds now is stalled. Returns when the last claim ended (ms)
+/// and the row: id, title, last holder, since, age. Computed at brief time, so
+/// no new status or field is stored.
+fn stalled_row(view: &View, it: &ItemState, now: i64) -> Option<(i64, Value)> {
+    if it.closed.is_some() || computed::group_of(it) != Some(Group::Active) {
+        return None;
+    }
+    if view.live_claim(it.id, now).is_some() {
+        return None;
+    }
+    let c = view.claims.get(view.item_claim.get(&it.id)?)?;
+    let ended = match &c.ended {
+        Some(e) if c.released => e.meta.t.min(c.expires_ms),
+        _ => c.expires_ms,
+    };
+    let mut r = row(it);
+    r["status"] = json!(computed::status_of(it));
+    r["last_holder"] = json!(c.holder.agent);
+    r["claim"] = json!(format!("cl-{}", c.no));
+    r["claim_ended_ms"] = json!(ended);
+    r["age_s"] = json!((now - ended).max(0) / 1000);
+    Some((ended, r))
+}
+
 fn row(it: &ItemState) -> Value {
     json!({"id": display(it.id), "kind": it.kind, "title": s(it, "subject")})
 }
@@ -757,6 +785,7 @@ impl Schema for TicketSchema {
         let mut needs = Vec::new();
         let mut overdue = Vec::new();
         let mut soon = Vec::new();
+        let mut stalled: Vec<(i64, Value)> = Vec::new();
         let mut ideas: Vec<&ItemState> = Vec::new();
         let mut handed: Vec<(&ItemState, &str)> = Vec::new();
         let mut unsorted = 0usize;
@@ -773,6 +802,9 @@ impl Schema for TicketSchema {
                     }
                 }
                 needs.push(r);
+            }
+            if let Some(st) = stalled_row(view, it, now) {
+                stalled.push(st);
             }
             if c.get("overdue") == Some(&json!(true)) {
                 let mut r = row(it);
@@ -805,6 +837,20 @@ impl Schema for TicketSchema {
             .map(|c| json!({"code": s(c, "code"), "label": s(c, "label"), "by": c.created.agent}))
             .collect();
         let mut m = FieldMap::new();
+        // FT-1122: doing work whose claim ran out, longest stalled first;
+        // never cut by the budget, so it is capped here instead
+        stalled.sort_by_key(|(since, _)| *since);
+        m.insert("stalled_total".into(), json!(stalled.len()));
+        m.insert(
+            "stalled".into(),
+            json!(
+                stalled
+                    .into_iter()
+                    .take(STALLED_CAP)
+                    .map(|(_, r)| r)
+                    .collect::<Vec<_>>()
+            ),
+        );
         m.insert("needs_flynn_total".into(), json!(needs.len()));
         m.insert(
             "needs_flynn".into(),
