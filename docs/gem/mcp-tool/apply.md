@@ -2,7 +2,8 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: dc87e5cc7db405a8
+spec_hash: 2bfdeac083f10f7a
+text_unchanged: the page already lists readings, status_update creates and comments beside an update
 ---
 
 # apply
