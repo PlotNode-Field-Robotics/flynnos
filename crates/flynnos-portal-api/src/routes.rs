@@ -155,6 +155,8 @@ pub struct ApiState {
     pub(crate) marks: Option<Arc<dyn crate::marks::MarkSource>>,
     /// Notes behind `GET /api/v1/notes` (`None`: 501 after the gate).
     pub(crate) notes: Option<Arc<dyn crate::notes::NoteSource>>,
+    /// The Codex landing behind `GET /api/v1/codex` (`None`: 501 after the gate).
+    pub(crate) codex: Option<Arc<dyn crate::codex::CodexSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
@@ -215,6 +217,7 @@ impl ApiState {
             status_updates: None,
             marks: None,
             notes: None,
+            codex: None,
             categories: None,
             work: None,
             loops: None,
@@ -342,6 +345,12 @@ impl ApiState {
     /// Where `GET /api/v1/notes` reads the notes from.
     pub fn with_notes(mut self, s: Arc<dyn crate::notes::NoteSource>) -> ApiState {
         self.notes = Some(s);
+        self
+    }
+
+    /// Where `GET /api/v1/codex` reads the Codex landing from.
+    pub fn with_codex(mut self, s: Arc<dyn crate::codex::CodexSource>) -> ApiState {
+        self.codex = Some(s);
         self
     }
 
@@ -479,6 +488,8 @@ pub fn router(state: ApiState) -> Router {
         // notes (FT-862): read only; writes use /command
         .route("/api/v1/notes", any(crate::notes::list))
         .route("/api/v1/notes/{id}", any(crate::notes::note))
+        // the Codex landing (FT-1030): read only; writes use /command
+        .route("/api/v1/codex", any(crate::codex::landing))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only
