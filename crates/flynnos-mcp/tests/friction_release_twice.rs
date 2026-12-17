@@ -30,4 +30,13 @@ fn a_second_release_answers_no_change() {
         json!({"claim":c["data"]["claim"],"token":"deadbeef","idempotency_key":"k-rt-0005"}),
     );
     assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "not_permitted", "{sc}");
+    // another agent learns nothing about it either
+    let b = RecordingDoor::new(&core, agent("b"));
+    let (sc, err) = b.call(
+        "release",
+        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"idempotency_key":"k-rt-0006"}),
+    );
+    assert!(err, "{sc}");
+    assert_ne!(sc["mws"]["outcome"], "no_change", "{sc}");
 }
