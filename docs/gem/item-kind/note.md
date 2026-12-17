@@ -52,7 +52,7 @@ not_permitted: Flynn's own words are never edited (RL-18): only Flynn changes th
 fix: leave his note as it is: write your own note about it (a note with an about link to it), or add tags or links to it
 ```
 
-The refusal's `legal_next` carries that fix. An agent may still add or change tags, set `archived` and `for`, and add links to his note. To say something about it, an agent writes its own note with an `about` link to his. Writing the same words again is not a change. Only Flynn pins a note (RC-051) and only Flynn writes or changes an `owner` label (RC-052) or a `portal` or `capture` source (RC-053).
+The refusal's `legal_next` carries that fix. An agent may still add or change tags, set `archived` and `for`, and add links to his note. It may also tick or untick a box in his note with the [tick](../plan-op/tick.md) op: only the box's mark changes, so no word of his is edited, and RC-050 lets a body change through only when every difference is a box's mark. To say something about it, an agent writes its own note with an `about` link to his. Writing the same words again is not a change. Only Flynn pins a note (RC-051) and only Flynn writes or changes an `owner` label (RC-052) or a `portal` or `capture` source (RC-053).
 
 An agent's note is anyone's to change: its writer, another agent, or Flynn. Its author stays the agent that wrote it. Every change is a ledger entry, so every note keeps its full history.
 
@@ -63,4 +63,5 @@ An agent's note is anyone's to change: its writer, another agent, or Flynn. Its 
 - [create](../plan-op/create.md): how a note is made
 - [update](../plan-op/update.md): how a note is changed
 - [link](../plan-op/link.md): how a note is linked to an item
+- [tick](../plan-op/tick.md): tick a box in a note
 - [find](../mcp-tool/find.md): how notes are read

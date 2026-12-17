@@ -39,7 +39,7 @@
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
 //! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
 //! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
-//! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body, retypes or voids it (RL-18) |
+//! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body (a tick box's mark aside, FT-868), retypes or voids it (RL-18) |
 //! | RC-051 | only Flynn pins or unpins a note |
 //! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
 //! | RC-053 | only Flynn writes a note's `source` as `portal` or `capture`, or changes one; an agent's is `mcp` |
@@ -1146,6 +1146,8 @@ fn by_flynn(c: &Change<'_>) -> bool {
 /// anyone else's change of its title or body is refused, and so are a kind
 /// change and a void, which would take the words out from under the guard.
 /// Tags, archived, `for` and links stay anyone's; pinning is RC-051's.
+/// Ticking or unticking a box (FT-868: only `[ ]` and `[x]` marks change,
+/// [`crate::tick::only_boxes_differ`]) is not an edit of his words.
 pub const RC_050: Rule = Rule {
     id: "RC-050",
     rev: 1,
@@ -1167,6 +1169,18 @@ fn flynns_note_keeps_his_words(c: &Change<'_>) -> Option<Witness> {
         return None;
     }
     match c.field {
+        // a tick (FT-868): a body whose only differences are tick-box marks
+        // keeps every one of his words
+        "body"
+            if c.value.and_then(Value::as_str).is_some_and(|to| {
+                b.fields
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|was| crate::tick::only_boxes_differ(was, to))
+            }) =>
+        {
+            None
+        }
         "title" | "body" => (c.value != b.fields.get(c.field)).then(|| Witness::at(c.field)),
         "kind" | "voided" => Some(Witness::at(c.field)),
         _ => None,
