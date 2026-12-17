@@ -1422,7 +1422,13 @@ where
                 "session": c.holder.session, "expires_in_s": (c.expires_ms - now).max(0) / 1000,
                 "items": items.iter().map(|i| item_row(*i)).collect::<Vec<_>>()}),
             );
-            if agent == Some(c.holder.agent.as_str()) {
+            // FT-1053: with a session, `you` is what this session holds;
+            // the same agent's other chats show under others (mine:true)
+            let yours = match sid {
+                Some(s) => c.holder.session == s,
+                None => agent == Some(c.holder.agent.as_str()),
+            };
+            if yours {
                 you.push(json!({"type": "claim", "id": format!("cl-{}", c.no),
                     "items": items.iter().map(|i| id_str(self, v, *i)).collect::<Vec<_>>(),
                     "expires_in_s": (c.expires_ms - now).max(0) / 1000}));

@@ -677,3 +677,73 @@ fn a_change_by_your_own_helper_is_shown_and_labelled() {
     assert!(row("FT-1")["by_note"].as_str().unwrap().contains("helper"));
     assert!(row("FT-2").get("by_helper").is_none(), "{second}");
 }
+
+/// FT-1053: reads scoped to one session: `you` lists only what this session
+/// holds, and touched takes "session" or a session id.
+#[test]
+fn you_and_touched_are_this_sessions() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    t.create("one", "key-1053-0001", &a);
+    t.create("two", "key-1053-0002", &a);
+    let s1 = t.ok("brief", json!({}), &a)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s2 = t.ok("brief", json!({}), &a)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(s1, s2);
+    t.ok(
+        "claim",
+        json!({"ids":["FT-1"],"idempotency_key":"k-1053-0003","session": s1}),
+        &a,
+    );
+    t.ok(
+        "comment",
+        json!({"id":"FT-2","body":"seen","idempotency_key":"k-1053-0004","session": s1}),
+        &a,
+    );
+    let b1 = t.ok("brief", json!({"session": s1}), &a);
+    assert_eq!(b1["you"].as_array().unwrap().len(), 1, "{}", b1["you"]);
+    let b2 = t.ok("brief", json!({"session": s2}), &a);
+    assert!(b2["you"].as_array().unwrap().is_empty(), "{}", b2["you"]);
+    let ids = |r: &Value| -> Vec<String> {
+        let q = if r.get("results").is_some() {
+            &r["results"][0]
+        } else {
+            r
+        };
+        q["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{r}"))
+            .iter()
+            .map(|x| x["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mine = t.ok(
+        "find",
+        json!({"queries":[{"filter":{"touched":{"by":"session","since":0}}}],"session": s1}),
+        &a,
+    );
+    assert_eq!(ids(&mine), ["FT-2"], "{mine}");
+    let none = t.ok(
+        "find",
+        json!({"queries":[{"filter":{"touched":{"by":"session","since":0}}}],"session": s2}),
+        &a,
+    );
+    assert!(ids(&none).is_empty(), "{none}");
+    let q = if none.get("results").is_some() {
+        &none["results"][0]
+    } else {
+        &none
+    };
+    assert!(q["touched_note"].is_string(), "{none}");
+    let by_id = t.ok(
+        "find",
+        json!({"queries":[{"filter":{"touched":{"by": s1,"since":0}}}],"session": s2}),
+        &a,
+    );
+    assert_eq!(ids(&by_id), ["FT-2"], "{by_id}");
+}
