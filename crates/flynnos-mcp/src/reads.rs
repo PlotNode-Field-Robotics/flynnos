@@ -55,12 +55,13 @@ pub(crate) fn resolve_me(args: &Value, who: &Ident, session: Option<&str>) -> Va
                     }
                 }
                 Value::Object(o) => {
-                    let by = o
-                        .get("by")
-                        .and_then(Value::as_str)
-                        .unwrap_or("me")
-                        .to_owned();
-                    if let Some(n) = swap(&by) {
+                    // only an absent or text `by`: anything else is refused later
+                    let by = match o.get("by") {
+                        None => Some("me".to_owned()),
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => None,
+                    };
+                    if let Some(n) = by.as_deref().and_then(swap) {
                         o.insert("by".into(), json!(n));
                     }
                 }
@@ -160,6 +161,9 @@ impl Touched {
             .comments
             .values()
             .any(|l| l.iter().any(|c| self.is_by(&c.meta.agent, &c.meta.session)))
+            || v.links.records().any(|r| {
+                self.is_by(&r.by, "") || r.removed.as_ref().is_some_and(|rm| self.is_by(&rm.by, ""))
+            })
     }
 
     /// What `by` did to each item in the window: created, updated, moved,
@@ -1010,7 +1014,7 @@ where
                 let now = self.store.read(|_, now| now);
                 match Touched::parse(&t, &self.cfg.time_zone, now) {
                     Ok(t) => {
-                        if !self.store.read(|v, _| t.known(v)) {
+                        if self.store.read(|v, _| t.acts(v).is_empty() && !t.known(v)) {
                             touched_note = Some(format!(
                                 "no write by {:?} on record; touched takes \"me\", \"session\" (this chat), an agent name or a session id such as \"s-12-ab3d\"",
                                 t.by
