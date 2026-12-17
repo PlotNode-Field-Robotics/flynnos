@@ -519,7 +519,7 @@
               {/if}
 
               <!-- notes (NT-n) about this device, the same section a ticket has (FT-865) -->
-              {#key open.id}<NotesAbout id={open.id} title="Notes about this device" />{/key}
+              {#key open.id}<NotesAbout id={open.id} title="Notes about this device" level={3} />{/key}
 
               <h3>Recent commands</h3>
               {#if open.jobs.length === 0}

@@ -10,7 +10,8 @@
   import { byWords, createNote, getNotes, heading, whenWords, type NoteList } from './notes';
   import { hrefFor, linkClick } from './router.svelte';
 
-  let { id, title = 'Notes' }: { id: string; title?: string } = $props();
+  // level: the heading level, so it sits right under the page's own headings (h3 in a device pane)
+  let { id, title = 'Notes', level = 2 }: { id: string; title?: string; level?: 2 | 3 } = $props();
 
   let list = $state<NoteList | null>(null);
   let failed = $state(false);
@@ -64,14 +65,14 @@
 
 <section class="notes-about" aria-labelledby={`notes-about-${id}`} data-testid="notes-about">
   <div class="head">
-    <h2 id={`notes-about-${id}`}>
+    <svelte:element this={`h${level}`} class="nh" id={`notes-about-${id}`}>
       <button class="fold" type="button" aria-expanded={open} onclick={() => (open = !open)}>
         {title}
         {#if list && list.notes.length > 0}
           <span class="dim">{list.notes.length} · {mine} yours, {theirs} {theirs === 1 ? 'agent' : 'agents'}</span>
         {/if}
       </button>
-    </h2>
+    </svelte:element>
     <button class="btn" type="button" disabled={busy} onclick={() => ((writing = !writing), (open = true))} aria-expanded={writing}>+ Note about this</button>
   </div>
   {#if open}
@@ -146,7 +147,7 @@
     cursor: pointer;
   }
 
-  h2 {
+  .nh {
     margin: 0;
     font-size: var(--fs-l);
   }
