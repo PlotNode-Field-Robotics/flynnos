@@ -27,12 +27,12 @@ All arguments are optional. Use one of the three ways.
 
 For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid. Claims and releases are entries too, on each item the claim held: `op` `"claim"` with `claim` (its `cl-` id) and the claim's `note`, and `op` `"release"` with `claim`, `by` and the reason as `reasons`. The owner ending someone's claim also names the `holder`. Renewals are not shown, and neither are the short holds the server takes for itself. Comments are entries too, with `op` `"comment"`, their `no` and `body`: whole for one item or `ids`, cut to 300 characters in the feed (marked `body_cut`). A link another item made to this one, and its removal, show in this item's history too: the same `link` or `unlink` entry with `from` (the item it starts at) and `inbound: true`.
 
-An answer that was cut says `truncated` and gives its cursor. Oldest first (the feed, or `id` with `since`) gives `next_since`: send it as `since` next. One item newest first gives `next_before`: send it as `before` for older entries. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and, when cut, `truncated` and `next_before`, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
+An answer that was cut says `truncated` and gives its cursor. Oldest first (the feed, or `id` with `since`) gives `next_since`: send it as `since` next. Which to follow: `next_since` (the last entry shown) while the answer is cut; once it is not cut, `marker` (the head) is where the next call starts. One item newest first gives `next_before`: send it as `before` for older entries. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and, when cut, `truncated` and `next_before`, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
 
 ## When it fails
 
 - `not_found`: the item does not exist, or with `ids`, none of them do. Find the id with [find](../mcp-tool/find.md).
-- `invalid_argument` on `/since` or `/before`: it is not a marker. Markers look like `"m:120"`.
+- `invalid_argument` on `/since` or `/before`: it is not a marker. Markers look like `"m:120"`. A `since` past the head (a marker never handed out) is refused too; `error.head` is the head now.
 - `invalid_argument` on `/before`: sent without `id` or `ids`, or with `since`.
 - `invalid_argument`: `ids` combined with `id` or `since`, or a `max_bytes` too small for that many ids (the message gives the minimum).
 

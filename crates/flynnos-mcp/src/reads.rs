@@ -1,8 +1,8 @@
 //! find, get, history.
 
 use crate::core::{
-    Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    qhash, size_of, vtok,
+    BEFORE_FIRST, Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text,
+    parse_marker, qhash, size_of, vtok,
 };
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
@@ -1948,6 +1948,28 @@ where
                 }
             },
         };
+        // a marker past the head was never handed out: refused as brief
+        // refuses it, not answered with an empty feed (FT-885)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief or history returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[aerr("/since", "use a marker a brief or history returned")],
+                );
+            }
+        }
         let before = match Self::before_arg(args) {
             Ok(b) => b,
             Err(e) => return e,
