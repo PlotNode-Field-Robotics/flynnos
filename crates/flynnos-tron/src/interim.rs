@@ -1230,7 +1230,9 @@ where
 
     /// Is `ops` one `update` of one item that apply may plan and commit in
     /// one call (FT-343): `id`, `expected_version` and `set`, and at most a
-    /// `reason` and a `note`, with any comment ops beside it. No `unset`, `where`, `targets` or template, and no `kind` in
+    /// `reason` and a `note`, with any comment ops beside it. One `close`
+    /// (with `resolution`, `status`) or `reopen` (with `status`) of one item
+    /// by `id` and `expected_version` is taken the same way (FT-946). No `unset`, `where`, `targets` or template, and no `kind` in
     /// `set`: a kind change moves fields and cannot be undone, so it keeps
     /// its preview (plan, then apply).
     pub fn is_inline_update(ops: &Value) -> bool {
@@ -1244,20 +1246,32 @@ where
         let (Some(o), None) = (core.next(), core.next()) else {
             return false;
         };
-        o.get("op").and_then(Value::as_str) == Some("update")
-            && o.get("id").is_some_and(Value::is_string)
-            && o.get("expected_version").is_some()
-            && o.get("set")
-                .and_then(Value::as_object)
-                .is_some_and(|s| !s.contains_key("kind"))
-            && o.as_object().is_some_and(|m| {
+        let guarded =
+            o.get("id").is_some_and(Value::is_string) && o.get("expected_version").is_some();
+        let keys = |extra: &[&str]| {
+            o.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "op" | "id" | "expected_version" | "set" | "reason" | "note"
-                    )
+                        "op" | "id" | "expected_version" | "reason" | "note"
+                    ) || extra.contains(&k.as_str())
                 })
             })
+        };
+        match o.get("op").and_then(Value::as_str) {
+            Some("update") => {
+                guarded
+                    && o.get("set")
+                        .and_then(Value::as_object)
+                        .is_some_and(|s| !s.contains_key("kind"))
+                    && keys(&["set"])
+            }
+            // one guarded close or reopen of one item (FT-946): the same
+            // version check as an update, and as easy to take back
+            Some("close") => guarded && keys(&["resolution", "status"]),
+            Some("reopen") => guarded && keys(&["status"]),
+            _ => false,
+        }
     }
 
     /// [`Tron::apply_inline`], with the claim the caller holds on the item
@@ -1324,8 +1338,8 @@ where
             let ok = match name {
                 "capture" | "create" | "comment" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
-                // one guarded field update (FT-343)
-                "update" => Self::is_inline_update(ops),
+                // one guarded field update (FT-343), close or reopen (FT-946)
+                "update" | "close" | "reopen" => Self::is_inline_update(ops),
                 // a plugin op on append-only kinds only (record_meter):
                 // what it stands for is checked again once parsed below
                 n => self.append_only_op(n),
@@ -1356,7 +1370,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, comment) or one update of one item (id, expected_version, set, optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1420,7 +1434,9 @@ where
                 // the one guarded update the request check let through: the
                 // planner below still refuses a stale version, a held item,
                 // a rule break or a sensitive field exactly as plan does
-                flynnos_items::plan::Op::Update { expected, .. } => expected.is_some(),
+                flynnos_items::plan::Op::Update { expected, .. }
+                | flynnos_items::plan::Op::Close { expected, .. }
+                | flynnos_items::plan::Op::Reopen { expected, .. } => expected.is_some(),
                 _ => false,
             };
             if !safe {
@@ -1809,9 +1825,9 @@ where
                 }
                 continue;
             }
-            // a close or update may carry a note: a comment on its item in
+            // a close, reopen or update may carry a note: a comment on its item in
             // the same batch (FT-561)
-            if matches!(name.as_str(), "close" | "update")
+            if matches!(name.as_str(), "close" | "reopen" | "update")
                 && let Some(note) = op.as_object_mut().and_then(|o| o.remove("note"))
             {
                 match op.get("id").filter(|v| v.is_string()) {
