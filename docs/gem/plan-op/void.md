@@ -13,7 +13,7 @@ Voids an item that should never have been made. It is hidden, not erased, and th
 
 - `id`: the item. A closed item may be voided.
 - `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
-- `unlink` (optional): `true` also removes the item's links to and from other items in the same write, each one recorded like an `unlink`. Attachments stay.
+- `unlink` (optional): `true` also removes the item's links to and from other items in the same write, each one recorded like an `unlink`. Its attachment links go too; the files stay stored.
 
 ## What comes back
 

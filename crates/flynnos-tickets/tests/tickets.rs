@@ -2435,3 +2435,53 @@ fn create_handle_key_is_named_as() {
         json!([{"op":"create","kind":"task","as":"$a","fields":{"subject":"x"}}]),
     );
 }
+
+/// FT-1058: a bare close of an idea lands on "promoted" and says so, so an
+/// idea that became nothing is not recorded as promoted unseen; a task's
+/// plain "done" needs no word.
+#[test]
+fn a_bare_close_names_a_status_that_claims_more_than_done() {
+    let t = boot();
+    let a = agent();
+    let idea = t.create(&a, "idea", json!({"subject":"an idea"}));
+    let task = t.create(&a, "task", json!({"subject":"a task"}));
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"close","id":idea,"expected_version":"v:1"},
+                    {"op":"close","id":task,"expected_version":"v:1"}]),
+            None,
+        )
+        .unwrap();
+    let picked: Vec<_> = p
+        .planned
+        .warnings
+        .iter()
+        .filter(|w| w.code == "close_status_picked")
+        .collect();
+    assert_eq!(picked.len(), 1, "{:?}", p.planned.warnings);
+    assert_eq!(picked[0].path, "/ops/0");
+    assert!(
+        picked[0].message.contains("promoted"),
+        "{}",
+        picked[0].message
+    );
+    // a status named: no warning
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"close","id":idea,"expected_version":"v:1","status":"dropped"}]),
+            None,
+        )
+        .unwrap();
+    assert!(
+        p.planned
+            .warnings
+            .iter()
+            .all(|w| w.code != "close_status_picked"),
+        "{:?}",
+        p.planned.warnings
+    );
+}

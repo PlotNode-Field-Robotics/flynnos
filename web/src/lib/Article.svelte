@@ -14,8 +14,12 @@
   // - PDFs as page pictures (C7, FT-1034): a file card shows page 1 and opens
   //   the page viewer; a claim whose source is an attached PDF opens it, at
   //   the page the source names.
+  // - the review bar (Codex C5, FT-1032): whether Flynn has read this version,
+  //   and "I've read it", which writes his receipt for exactly the version on
+  //   screen (POST /api/v1/items/{id}/reviewed). Any later write by someone
+  //   else shows the page as unchecked again; that is the server's to say.
   //
-  // Read only. The body is Markdown text from the server, drawn as plain
+  // Read only apart from that one button. The body is Markdown text from the server, drawn as plain
   // elements by Markdown.svelte: no HTML is ever built from data, and nothing
   // is drawn that the server did not send (RL-16): an article with no
   // pictures shows a plain tile that says so, never a stand-in picture. On a
@@ -30,6 +34,8 @@
   import { blocks, safeHref, type Figure } from './markdown';
   import { sourcesDiffer } from './claims';
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
+  import { ApiFailure, postJson } from './api';
+  import { newKey } from './bulk';
   import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleClaim, type ArticleFile, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
@@ -42,6 +48,7 @@
     attachOrder = [],
     tail,
     tailSections = [],
+    onreviewed,
   }: {
     article: ArticleView;
     id: string;
@@ -56,6 +63,8 @@
     tail?: Snippet;
     /** The sections `tail` draws, for the contents: the id of each heading and its words. */
     tailSections?: readonly { id: string; label: string }[];
+    /** Read the item again after "I've read it" was saved or refused as out of date. */
+    onreviewed?: () => void;
   } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
@@ -255,6 +264,41 @@
   function go(sid: string) {
     document.getElementById(sid)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
+
+  // the review bar: what the claims are, in a few words
+  const claimSummary = $derived.by(() => {
+    const n = article.claims.length;
+    if (!n) return '';
+    const marked = tally.filter((t) => t.n > 0);
+    let s = `${n} ${n === 1 ? 'claim' : 'claims'}`;
+    const only = marked.length === 1 && !unmarked ? marked[0] : undefined;
+    if (only) s += `, all “${MARK[only.m].word.toLowerCase()}”`;
+    if (differs.length) s += `, ${differs.length} where sources differ`;
+    return s;
+  });
+
+  type Saving = { phase: 'idle' } | { phase: 'saving' } | { phase: 'saved'; v: number } | { phase: 'stale' } | { phase: 'failed'; why: string };
+  let saving = $state<Saving>({ phase: 'idle' });
+  // "Saved" holds only for the version it was saved for: once someone else
+  // writes a newer one, the button is offered again
+  const savedNow = $derived(saving.phase === 'saved' && (saving.v === article.current || article.review?.state === 'checked'));
+
+  async function markRead() {
+    const v = article.current;
+    saving = { phase: 'saving' };
+    try {
+      await postJson(`/items/${encodeURIComponent(id)}/reviewed`, { idempotency_key: newKey(), version: v });
+      saving = { phase: 'saved', v };
+      onreviewed?.();
+    } catch (e) {
+      if (e instanceof ApiFailure && e.status === 409) {
+        saving = { phase: 'stale' };
+        onreviewed?.();
+      } else {
+        saving = { phase: 'failed', why: e instanceof ApiFailure && e.detail ? e.detail : 'The server did not answer.' };
+      }
+    }
+  }
 </script>
 
 <div class="art" bind:this={root} data-testid="article">
@@ -314,10 +358,50 @@
       </div>
       <h1>{title}</h1>
       {#if article.why}<p class="why" data-testid="article-why">{article.why}</p>{/if}
-      <p class="byline" data-testid="item-prov" data-prov={provenance.prov}>
-        Written by {PROV[provenance.prov].word}{provenance.prov === 'flynn' ? '' : `, ${provenance.by}`} · version {article.current} · updated {when.format(new Date(updated))}
-        {#if article.claims.length}· {article.claims.length} {article.claims.length === 1 ? 'claim' : 'claims'}{/if}
-      </p>
+      {#if article.review}
+        {@const r = article.review}
+        <div class="review" class:checked={r.state === 'checked'} data-testid="review" data-state={r.state} role="group" aria-label="Review">
+          <p class="rv-line">
+            <span class="byline" data-testid="item-prov" data-prov={provenance.prov}
+              >Written by {PROV[provenance.prov].word}{provenance.prov === 'flynn' ? '' : `, ${provenance.by}`} · version {article.current} · updated {when.format(new Date(updated))}</span
+            >
+            <span class="rv-state" data-testid="review-state">
+              {#if r.state === 'checked'}
+                {#if r.read}Checked: you read version {r.read}{#if r.read_at}&nbsp;on {day.format(new Date(r.read_at))}{/if}{#if r.read < r.v}, and only you have changed it since{/if}.{:else}Checked: every version is yours.{/if}
+              {:else if r.read}
+                <strong>Changed since you read it</strong>: you read version {r.read}; {(r.agents ?? []).join(', ') || 'someone else'} changed it from version {r.since ?? r.read + 1}.
+              {:else}
+                <strong>Not checked by you yet</strong>{#if r.agents?.length}&nbsp;(written by {r.agents.join(', ')}){/if}.
+              {/if}
+            </span>
+            {#if claimSummary}<span class="rv-claims">{claimSummary}.</span>{/if}
+          </p>
+          <div class="rv-do">
+            <button type="button" class="btn btn-quiet" onclick={() => go('a-versions')}>History</button>
+            {#if r.state === 'unchecked'}
+              <button
+                type="button"
+                class="btn btn-primary"
+                data-testid="mark-read"
+                disabled={saving.phase === 'saving' || savedNow}
+                onclick={() => void markRead()}>{saving.phase === 'saving' ? 'Saving…' : savedNow ? 'Saved' : 'I’ve read it'}</button
+              >
+            {/if}
+          </div>
+          {#if saving.phase === 'saved' && savedNow}
+            <p class="rv-msg" role="status" data-testid="review-msg">Saved: you read version {saving.v}.</p>
+          {:else if saving.phase === 'stale'}
+            <p class="rv-msg warn" role="alert" data-testid="review-msg">The page changed while you read it, so nothing was saved. It is reloaded: read the changes, then press I’ve read it again.</p>
+          {:else if saving.phase === 'failed'}
+            <p class="rv-msg warn" role="alert" data-testid="review-msg">Not saved: {saving.why}</p>
+          {/if}
+        </div>
+      {:else}
+        <p class="byline" data-testid="item-prov" data-prov={provenance.prov}>
+          Written by {PROV[provenance.prov].word}{provenance.prov === 'flynn' ? '' : `, ${provenance.by}`} · version {article.current} · updated {when.format(new Date(updated))}
+          {#if article.claims.length}· {article.claims.length} {article.claims.length === 1 ? 'claim' : 'claims'}{/if}
+        </p>
+      {/if}
     </header>
 
     <div class="tabs" role="navigation" aria-label="Parts of the article">
@@ -683,6 +767,59 @@
     margin: 0;
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  /* the review bar (Codex C5): amber while someone else's writing waits for
+     Flynn's read, quiet once he has read this version */
+  .review {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2) var(--sp-4);
+    margin-top: var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+    border: 1px solid var(--needs);
+    border-radius: var(--radius);
+    background: var(--needs-soft);
+  }
+
+  .review.checked {
+    border-color: var(--line);
+    background: var(--ink-2);
+  }
+
+  .rv-line {
+    flex: 1 1 24rem;
+    margin: 0;
+    font-size: var(--fs-s);
+    line-height: 1.5;
+  }
+
+  .rv-line .byline {
+    display: block;
+  }
+
+  .rv-state strong {
+    color: var(--needs);
+  }
+
+  .rv-claims {
+    color: var(--text-dim);
+  }
+
+  .rv-do {
+    display: flex;
+    gap: var(--sp-2);
+  }
+
+  .rv-msg {
+    flex-basis: 100%;
+    margin: 0;
+    font-size: var(--fs-s);
+  }
+
+  .rv-msg.warn {
+    color: var(--needs);
   }
 
   .tabs {
