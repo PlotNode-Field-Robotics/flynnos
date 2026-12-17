@@ -214,7 +214,7 @@ fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
     // ready next, most urgent first
     let next: Vec<Value> = overview::next_ready(schema, v, now)
         .into_iter()
-        .filter_map(|(id, u)| {
+        .filter_map(|(id, u, _ready)| {
             let r = show(id)?;
             Some(match u {
                 Some(u) => with(r, "urgency", json!(u)),

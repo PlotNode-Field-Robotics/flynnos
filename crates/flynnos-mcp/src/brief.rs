@@ -1479,11 +1479,15 @@ where
         let next: Vec<Value> = crate::overview::next_ready(&*schema, v, now)
             .into_iter()
             .take(limit)
-            .map(|(id, u)| {
+            .map(|(id, u, ready)| {
                 let it = &v.items[&id];
                 let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
                 if let Some(u) = u {
                     j["urgency"] = json!(u);
+                }
+                // FT-1049: ready rows come first; a row after them says it is not
+                if !ready {
+                    j["ready"] = json!(false);
                 }
                 j
             })

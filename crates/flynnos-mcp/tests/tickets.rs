@@ -237,6 +237,29 @@ fn next_leaves_out_work_under_way_or_waiting() {
     assert_eq!(ids, ["FT-4", "FT-5"], "{b}");
 }
 
+/// FT-1049: next agrees with `find ready:true`: a ready ticket comes before
+/// a more urgent one that is not ready, and that one says `ready: false`.
+#[test]
+fn next_puts_ready_work_first_and_marks_the_rest() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"bug","fields":{"subject":"urgent but new","status":"new","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"plain todo","status":"todo"}}
+        ]),
+        "k-next-1049",
+    );
+    let f = find(&c, json!({"filter":{"ready":true},"order":"-urgency"}));
+    assert_eq!(f["rows"][0]["id"], json!("FT-2"), "{f}");
+    let b = ok(&c, "brief", json!({}));
+    let next = b["next"].as_array().unwrap();
+    assert_eq!(next[0]["id"], json!("FT-2"), "{b}");
+    assert!(next[0].get("ready").is_none(), "{b}");
+    assert_eq!(next[1]["id"], json!("FT-1"), "{b}");
+    assert_eq!(next[1]["ready"], json!(false), "{b}");
+}
+
 #[test]
 fn categories_stay_out_of_plain_finds() {
     let c = core();
