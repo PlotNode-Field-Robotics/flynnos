@@ -1337,6 +1337,7 @@ dependencies = [
  "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
+ "flynnos-codex",
  "flynnos-devices",
  "flynnos-ha-export",
  "flynnos-ha-read",
