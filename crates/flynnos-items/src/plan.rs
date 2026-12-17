@@ -428,6 +428,86 @@ fn github_ref(u: &str) -> Option<String> {
         .then(|| format!("gh:{owner}/{repo}#{n}"))
 }
 
+/// A `When` value (`2026-12-08` or `2026-12-08T09:00-05:00[zone]`) as its
+/// date and, for a date-time, its instant in ms since 1970 UTC.
+fn when_key(v: &Value) -> Option<(String, Option<i64>)> {
+    let s = v.as_str()?;
+    let date = s.get(0..10)?.to_owned();
+    let Some(rest) = s.get(11..) else {
+        return Some((date, None));
+    };
+    let rest = rest.split('[').next()?;
+    let (time, off) = match rest.strip_suffix(['Z', 'z']) {
+        Some(t) => (t, 0),
+        None => {
+            let i = rest.rfind(['+', '-'])?;
+            let (h, m) = rest[i + 1..].split_once(':')?;
+            let o = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?;
+            (&rest[..i], if rest[i..].starts_with('-') { -o } else { o })
+        }
+    };
+    let mut tp = time.split('.').next()?.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next().map_or(Some(0), |x| x.parse().ok())?;
+    let (y, mo, d): (i64, i64, i64) = (
+        date.get(0..4)?.parse().ok()?,
+        date.get(5..7)?.parse().ok()?,
+        date.get(8..10)?.parse().ok()?,
+    );
+    // days from civil (proleptic Gregorian)
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let ms = ((days * 86_400 + h * 3600 + mi * 60 + sec) - off * 60) * 1000;
+    Some((date, Some(ms)))
+}
+
+/// Is `a` after `b`? Two date-times by instant; otherwise by date.
+fn when_after(a: &(String, Option<i64>), b: &(String, Option<i64>)) -> bool {
+    match (a.1, b.1) {
+        (Some(x), Some(y)) => x > y,
+        _ => a.0 > b.0,
+    }
+}
+
+/// Warnings, never refusals, when the dates of one item are out of order:
+/// start after due, or planned before start or after due (FT-964).
+fn date_order_warnings(fields: &FieldMap, path: &str) -> Vec<Warning> {
+    let get = |f: &str| fields.get(f).and_then(when_key);
+    let (start, planned, due) = (get("start"), get("planned"), get("due"));
+    let mut out = Vec::new();
+    let mut warn = |f: &str, msg: String| {
+        out.push(Warning::new(format!("{path}/{f}"), "date_order", msg));
+    };
+    if let (Some(s), Some(d)) = (&start, &due)
+        && when_after(s, d)
+    {
+        warn("start", "start is after due; check the dates".to_owned());
+    }
+    if let Some(p) = &planned {
+        if let Some(s) = &start
+            && when_after(s, p)
+        {
+            warn(
+                "planned",
+                "planned is before start; check the dates".to_owned(),
+            );
+        }
+        if let Some(d) = &due
+            && when_after(p, d)
+        {
+            warn(
+                "planned",
+                "planned is after due; check the dates".to_owned(),
+            );
+        }
+    }
+    out
+}
+
 /// The display id of an item (`FT-21`). The id carries its own prefix, so
 /// neither the schema nor the view is needed; they stay in the signature so
 /// callers do not change.
@@ -3997,6 +4077,8 @@ impl<'a> Sim<'a> {
             self.schema
                 .create_warnings(&ks, fields, &format!("{path}/fields")),
         );
+        self.warnings
+            .extend(date_order_warnings(fields, &format!("{path}/fields")));
         self.warnings.extend(self.schema.view_warnings(
             self.view,
             &ks,
@@ -4525,6 +4607,14 @@ impl<'a> Sim<'a> {
         }
         if self.r.problems.len() > n0 {
             return;
+        }
+        // start after due, planned outside start..due: a warning (FT-964)
+        if ["start", "planned", "due"]
+            .iter()
+            .any(|f| set.contains_key(*f))
+        {
+            self.warnings
+                .extend(date_order_warnings(&merged, &format!("{path}/set")));
         }
         // a sensitive value never shows in a preview, whichever kind has it
         let shown = |k: &str, v: &Value| -> Value {
