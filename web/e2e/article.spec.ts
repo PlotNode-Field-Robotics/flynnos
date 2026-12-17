@@ -380,3 +380,59 @@ test('a claim whose source names an attached PDF opens it at that page; a vague 
   await expect(viewer.getByTestId('pdf-count')).toHaveText('Page 2 of 3');
   await expect(viewer).toContainText('Fuse is 10 A');
 });
+
+// Codex C5 (FT-1032): the review bar and I've read it
+
+const unread = { state: 'unchecked', v: 3, note: 'unchecked since v:1 (desk-a); flynn has not read it', since: 1, agents: ['desk-a'] };
+
+async function openForReview(page: Parameters<typeof openShell>[0], review: unknown, answer: { status: number; body: unknown }) {
+  const sent: unknown[] = [];
+  await mockApi(page, newState({ signedIn: true, detail: { 'CDX-1': { ...article, article: { ...article.article, review } } } as MockState['detail'] }));
+  await page.route('**/api/v1/items/CDX-1/reviewed', async (r) => {
+    sent.push(r.request().postDataJSON());
+    await r.fulfill({ status: answer.status, contentType: 'application/json', body: JSON.stringify(answer.body) });
+  });
+  await page.goto('/i/CDX-1');
+  await expect(page.getByRole('main')).toBeVisible();
+  return sent;
+}
+
+test('an article nobody has read says so, and I have read it writes a receipt for the version on screen', async ({ page }) => {
+  const sent = await openForReview(page, unread, { status: 200, body: { outcome: 'applied' } });
+  const bar = page.getByTestId('review');
+  await expect(bar).toHaveAttribute('data-state', 'unchecked');
+  await expect(page.getByTestId('review-state')).toContainText('Not checked by you yet');
+  await expect(page.getByTestId('review-state')).toContainText('desk-a');
+  await expect(bar).toContainText('5 claims');
+  await expect(page.getByTestId('item-prov')).toContainText('version 3');
+  await page.getByTestId('mark-read').click();
+  await expect(page.getByTestId('review-msg')).toHaveText('Saved: you read version 3.');
+  await expect(page.getByTestId('mark-read')).toBeDisabled();
+  expect(sent).toHaveLength(1);
+  const body = sent[0] as { version: number; idempotency_key: string };
+  expect(body.version).toBe(3);
+  expect(body.idempotency_key).toMatch(/^pv-/);
+  expect(Object.keys(body).sort()).toEqual(['idempotency_key', 'version']);
+});
+
+test('a page changed while it was read saves nothing and says to read it again', async ({ page }) => {
+  await openForReview(page, unread, { status: 409, body: { error: 'conflict', message: 'the article is at v:4' } });
+  await page.getByTestId('mark-read').click();
+  await expect(page.getByTestId('review-msg')).toContainText('nothing was saved');
+  await expect(page.getByTestId('mark-read')).toBeEnabled();
+});
+
+test('a read version shows checked with no button; a later agent write shows what changed', async ({ page }) => {
+  await openForReview(page, { state: 'checked', v: 3, note: 'checked: flynn read v:3', read: 3, by: 'flynn', read_at: T0 + 3_600_000 }, { status: 500, body: {} });
+  await expect(page.getByTestId('review')).toHaveAttribute('data-state', 'checked');
+  await expect(page.getByTestId('review-state')).toContainText('Checked: you read version 3');
+  await expect(page.getByTestId('mark-read')).toHaveCount(0);
+});
+
+test('a version read before an agent changed it is unchecked again and names who changed it', async ({ page }) => {
+  await openForReview(page, { state: 'unchecked', v: 3, note: 'x', read: 1, by: 'flynn', since: 2, agents: ['desk-a'] }, { status: 500, body: { error: 'internal' } });
+  await expect(page.getByTestId('review-state')).toContainText('Changed since you read it');
+  await expect(page.getByTestId('review-state')).toContainText('you read version 1; desk-a changed it from version 2');
+  await page.getByTestId('mark-read').click();
+  await expect(page.getByTestId('review-msg')).toContainText('Not saved');
+});
