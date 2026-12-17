@@ -20,7 +20,7 @@ A `for_each` with one `detach` per prunable link. `get CDX-3` shows them as `pru
 ## When it fails
 
 - `invalid_argument`: `id` is not a live article, or an unknown property.
-- `not_found`: no file has versions past the last 5.
+- `illegal_state`: nothing to prune, no file has versions past the last 5; drop the op.
 - `not_permitted`: a `words` article is Flynn's own words and only the owner may detach from it (`CDX-010`).
 
 ## Example

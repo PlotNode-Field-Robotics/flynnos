@@ -46,19 +46,32 @@ pub const MODEL_HEADROOM: usize = 300;
 pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
 /// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
-/// `outdated` (a well-formed older or newer version) or `invalid` (not a
-/// `wake-<number>` at all, which is a typo and does not downgrade health).
+/// `outdated` (a well-formed older version), `unknown` (a well-formed
+/// version this server never gave, such as a newer number: FT-1079) or
+/// `invalid` (not a `wake-<number>` at all). Only `outdated` lowers health.
 fn wake_state_of(w: &str) -> &'static str {
-    if w == WAKE_VERSION {
-        "ok"
-    } else if w
-        .strip_prefix("wake-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        "outdated"
-    } else {
-        "invalid"
+    let num = |s: &str| {
+        s.strip_prefix("wake-")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    match (num(w), num(WAKE_VERSION)) {
+        _ if w == WAKE_VERSION => "ok",
+        (Some(n), Some(cur)) if n == cur => "ok",
+        (Some(n), Some(cur)) if n < cur => "outdated",
+        (Some(_), _) => "unknown",
+        _ => "invalid",
     }
+}
+
+/// Is this shaped like a retraction id, `r:<seq>:<item id>`?
+fn ack_shaped(id: &str) -> bool {
+    let mut parts = id.splitn(3, ':');
+    parts.next() == Some("r")
+        && parts
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|i| !i.is_empty())
 }
 
 /// A focus older than this is not shown in `others` (FT-436).
@@ -767,10 +780,19 @@ where
             let rows = self.store.read(|v, _| retract::check(v, &req.check));
             let mut stale = Vec::new();
             let mut current = Vec::new();
-            let mut unknown = ack_unknown.clone();
+            // a malformed ack id is listed under ack_invalid, not unknown
+            let mut unknown: Vec<String> = ack_unknown
+                .iter()
+                .filter(|a| ack_shaped(a))
+                .cloned()
+                .collect();
             let mut invalid = Vec::new();
+            let mut ahead = Vec::new();
             for r in rows {
                 match r.state {
+                    CheckState::Ahead { now_v } => {
+                        ahead.push(format!("{} (now v:{now_v})", r.reference));
+                    }
                     CheckState::Current => current.push(r.reference.clone()),
                     CheckState::Stale { .. } => stale.push(format!(
                         "{}{}",
@@ -787,8 +809,22 @@ where
                 out["invalid"] = json!(invalid);
                 out["invalid_expected"] = json!("check items look like \"FT-12@v:3\"");
             }
-            if wake_state == Some("invalid") {
-                out["wake_expected"] = json!(format!("a wake version like {WAKE_VERSION:?}"));
+            // FT-1079: a version the item never reached is not current
+            if !ahead.is_empty() {
+                out["ahead"] = json!(ahead);
+                out["ahead_note"] =
+                    json!("these items have not reached that version; get them again");
+            }
+            let bad_ack: Vec<&String> = req.ack.iter().filter(|a| !ack_shaped(a)).collect();
+            if !bad_ack.is_empty() {
+                out["ack_invalid"] = json!(bad_ack);
+                out["ack_expected"] = json!(
+                    "ack ids are retraction ids from retractions[].id, like \"r:1254:FT-12\""
+                );
+            }
+            if matches!(wake_state, Some("invalid" | "unknown")) {
+                out["wake_expected"] =
+                    json!(format!("the current wake version is {WAKE_VERSION:?}"));
             }
             out
         });
@@ -1068,6 +1104,14 @@ where
             cut.insert(0, "model".to_owned());
         }
         o.push("cut", json!(cut));
+        // FT-1048: each cut part that has a read of its own says which call
+        let reads: serde_json::Map<String, Value> = cut
+            .iter()
+            .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
+            .collect();
+        if !reads.is_empty() {
+            o.push("cut_read", Value::Object(reads));
+        }
         if count_rules {
             let used = tokens_of(&o.to_text());
             if used > budget {
@@ -1495,11 +1539,15 @@ where
         let next: Vec<Value> = crate::overview::next_ready(&*schema, v, now)
             .into_iter()
             .take(limit)
-            .map(|(id, u)| {
+            .map(|(id, u, ready)| {
                 let it = &v.items[&id];
                 let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
                 if let Some(u) = u {
                     j["urgency"] = json!(u);
+                }
+                // FT-1049: ready rows come first; a row after them says it is not
+                if !ready {
+                    j["ready"] = json!(false);
                 }
                 j
             })
@@ -1631,12 +1679,15 @@ where
 
         // focus: an id, or a name matched case-insensitively
         let focus = req.focus.as_deref().map(|asked| {
-            let hit = parse_id(&*schema, asked)
+            // FT-1079: " ft-12 " names FT-12, as get reads it
+            let trimmed = asked.trim();
+            let hit = parse_id(&*schema, trimmed)
+                .or_else(|_| parse_id(&*schema, &trimmed.to_uppercase()))
                 .ok()
                 .and_then(|id| v.items.get(&id))
                 .filter(|it| !it.voided)
                 .or_else(|| {
-                    let lower = asked.to_lowercase();
+                    let lower = trimmed.to_lowercase();
                     let named = |it: &&ItemState| {
                         title_of(it)
                             .as_str()
@@ -1859,6 +1910,29 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
         o.push("status_updates", s);
     }
     cut
+}
+
+/// The call that reads a part the budget cut in full (FT-1048), for the
+/// parts that have one.
+fn cut_read(part: &str) -> Option<Value> {
+    let find = |q: Value| json!({"tool": "find", "arguments": {"queries": [q]}});
+    Some(match part {
+        "model" => json!({"tool": "get", "arguments": {"ids": ["@kinds"]}}),
+        "rules" => find(json!({"kinds": ["rule"]})),
+        "next" => find(json!({"filter": {"ready": true}, "order": "-urgency"})),
+        "blocked" => find(json!({"filter": {"blocked": true}})),
+        "working_on.items" => find(json!({"filter": {"status": "doing"}})),
+        "projects" => find(json!({"kinds": ["project"]})),
+        "status_updates.recent" => {
+            find(json!({"kinds": ["status_update"], "order": "-created", "limit": 3}))
+        }
+        "devices.list" => json!({"tool": "get", "arguments": {"ids": ["@devices"]}}),
+        "others" => json!({"tool": "get", "arguments": {"ids": ["@sessions"]}}),
+        "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs" => {
+            json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}})
+        }
+        _ => return None,
+    })
 }
 
 /// Trim rows from the bottom of lists until the text fits `budget` tokens,

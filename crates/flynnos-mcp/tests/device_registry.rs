@@ -98,11 +98,25 @@ impl Rig {
                 "job": "synthetic", "system": "Synthetic Linux", "addresses": [address]}}),
             &format!("k-create-{name}"),
         );
-        self.write(
-            json!({"op": "update", "id": format!("DV-{n}"), "expected_version": "v:1",
-                "set": {"state": "ready"}, "reason": "synthetic check"}),
-            &format!("k-ready-{name}"),
-        );
+        // Flynn's yes, as the device tool's accept writes it (RC-042: no
+        // plan makes it ready); a rig without reach has no device tool
+        let id = format!("DV-{n}");
+        let ops = self
+            .core
+            .tron
+            .reader()
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, &id, None))
+            .expect("an accept");
+        let me = flynnos_tron::principal::Principal::mcp_accept("desk-a", "s-accept");
+        let plan = self
+            .core
+            .tron
+            .plan(&me, &ops.1, None)
+            .expect("the accept's plan");
+        self.core
+            .tron
+            .apply(&me, plan.n, &format!("k-accept-{id}"))
+            .expect("the accept");
     }
     /// The service's look at the ready devices (the daemon does it now and then).
     fn look(&self) {
@@ -212,6 +226,10 @@ fn without_reach_the_records_still_list_and_health_has_no_device_block() {
     let f = r.fields("@devices");
     assert_eq!(f["count"], 1, "{f}");
     assert_eq!(f["devices"][0]["now"], "unknown", "{f}");
+    // FT-1052: listed devices never come with "not configured"
+    assert!(f.get("configured").is_none(), "{f}");
+    assert!(f.get("why").is_none(), "{f}");
+    assert!(f["source"].as_str().unwrap().contains("device list"), "{f}");
     let h = r.fields("@health");
     assert!(h.get("devices").is_none(), "{h}");
 }
