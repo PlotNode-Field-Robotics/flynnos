@@ -36,6 +36,8 @@ export interface GuideCheck {
   lo: number;
   hi: number;
   unit: string;
+  /** What to check when the reading is outside the range (a general line when absent). */
+  hint?: string;
 }
 
 export interface GuideStep {
@@ -81,6 +83,8 @@ export interface Guide {
   name: string;
   /** The instrument, in one line (the list of guides). */
   instrument: string;
+  /** A short name for it in running text: "the meter", "Explore the meter". */
+  short: string;
   /** Its Codex article, linked from the page. */
   codex?: string;
   intro: string;
@@ -97,7 +101,7 @@ export interface Guide {
 }
 
 const files = import.meta.glob<Guide>('../guides/*.json', { eager: true, import: 'default' });
-const pictures = import.meta.glob<string>('../guides/*.{jpg,png,webp}', {
+const pictures = import.meta.glob<string>('../guides/*.{jpg,png,webp,svg}', {
   eager: true,
   query: '?url',
   import: 'default',
@@ -144,7 +148,7 @@ export function verdict(c: GuideCheck, raw: string | undefined): Verdict {
   if (n >= c.lo && n <= c.hi) return { kind: 'ok', text: `Pass: ${v} ${c.unit} is inside ${c.lo} to ${c.hi}.` };
   return {
     kind: 'bad',
-    text: `Outside ${c.lo} to ${c.hi} ${c.unit}. Check the probes are pressed firmly, fingers off one end, and the unit on screen is ${c.unit}. Then tell Claude.`,
+    text: `Outside ${c.lo} to ${c.hi} ${c.unit}. ${c.hint ?? `Check the probes and that the unit on screen is ${c.unit}. Then tell Claude.`}`,
   };
 }
 
