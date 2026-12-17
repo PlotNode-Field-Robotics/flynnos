@@ -5689,13 +5689,26 @@ impl<'a> Sim<'a> {
             ty: ty.to_owned(),
             to: Tgt::Item(dst),
         });
+        // name the record this removes, when it is stored already (FT-971)
+        let lk = ref_of_id(src).and_then(|r| {
+            self.view
+                .links
+                .out_of(&r)
+                .into_iter()
+                .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
+                .map(|l| l.display())
+        });
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
             to,
             lk: None,
         });
-        self.preview.push(json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)}));
+        let mut row = json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)});
+        if let Some(lk) = lk {
+            row["link"] = json!(lk);
+        }
+        self.preview.push(row);
     }
 
     /// Remove a link by its record. Needs no version: links are immutable,
@@ -5814,6 +5827,18 @@ impl<'a> Sim<'a> {
     fn unlink_lk(&mut self, i: usize, path: &str, no: u64) {
         self.add_count("unlink");
         let at = format!("{path}/link");
+        // the same LK twice in one plan is one unlink (FT-971)
+        if self.unlinked.contains(&no) {
+            self.warnings.push(Warning {
+                path: at,
+                code: "duplicate_op",
+                message: format!("LK-{no} is already removed by an earlier op of this plan; this one does nothing"),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+            return;
+        }
         let Some(rec) = self
             .view
             .links
@@ -5835,7 +5860,7 @@ impl<'a> Sim<'a> {
                         format!("link LK-{no} does not exist")
                     },
                 )
-                .fix("read the item with include links to see its LK ids"),
+                .fix("get the item (any view): its links list each LK id, under lk"),
             );
             return;
         };
