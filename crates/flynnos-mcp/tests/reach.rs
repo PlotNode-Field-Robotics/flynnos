@@ -164,10 +164,7 @@ impl Rig {
     }
     fn ready(&self) {
         self.bench();
-        self.write(
-            json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
-            "k-ready-bench",
-        );
+        self.ok("device", json!({"do": "accept", "device": "DV-1"}));
     }
 }
 
@@ -205,10 +202,7 @@ fn a_device_waits_for_the_yes_and_then_runs_a_command() {
     let (v, err) = r.call(&desk, "device", run("bench"));
     assert!(err && v["error"]["code"] == "illegal_state", "{v}");
     assert!(r.fake.got.lock().unwrap().is_empty(), "nothing was sent");
-    r.write(
-        json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
-        "k-ready-bench",
-    );
+    r.ok("device", json!({"do": "accept", "device": "bench"}));
 
     r.says("a login banner\nhydrap0id done 0 6 6 0 0\nup 1d\n");
     let v = r.ok("device", run("BENCH"));
@@ -544,6 +538,12 @@ fn only_flynns_yes_makes_or_repoints_a_ready_ssh_device() {
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
             "set": {"state": "ready", "addresses": ["other.example"]}}]),
     );
+    // the accept's own ops, planned by an agent instead of the accept
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "ready"}}]),
+    );
     // the accept itself goes through
     r.ok("device", json!({"do": "accept", "device": "bench"}));
     // a ready device repointed, field by field and all at once
@@ -583,6 +583,22 @@ fn only_flynns_yes_makes_or_repoints_a_ready_ssh_device() {
             {"op": "void", "id": "DV-2", "expected_version": r.v("DV-2"), "reason": "x"}
         ]),
     );
+    // the replaces shape planned by hand: a waiting device with other
+    // details, its identity copied onto the ready one and itself voided
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "imposter",
+            "addresses": ["imposter.example"], "login": "root", "host_keys": [key],
+            "state": "waiting"}}),
+        "k-create-imposter",
+    );
+    r.refused_by(
+        "RC-042",
+        json!([
+            {"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+                "set": {"addresses": ["imposter.example"], "login": "root", "host_keys": [key]}},
+            {"op": "void", "id": "DV-3", "expected_version": r.v("DV-3"), "reason": "x"}
+        ]),
+    );
     // the harmless fields stay anyone's, and so do closing and retiring
     r.write(
         json!({"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
@@ -600,6 +616,11 @@ fn only_flynns_yes_makes_or_repoints_a_ready_ssh_device() {
         json!({"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
             "set": {"state": "waiting", "addresses": ["other.example"]}}),
         "k-waits-again",
+    );
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "ready"}}]),
     );
     r.ok("device", json!({"do": "accept", "device": "DV-1"}));
     r.write(

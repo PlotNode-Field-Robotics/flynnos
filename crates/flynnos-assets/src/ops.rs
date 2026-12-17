@@ -289,7 +289,10 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     f.insert("place".into(), json!(place));
     // FT-958: a person's locate is manual and sure; an agent's is its own
     // guess (source agent), shown unconfirmed until a person says so
-    if matches!(ctx.who.role(), Role::Agent | Role::FormAgent) {
+    if matches!(
+        ctx.who.role(),
+        Role::Agent | Role::FormAgent | Role::AcceptAgent
+    ) {
         let c = o
             .get("confidence")
             .cloned()

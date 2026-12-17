@@ -39,7 +39,7 @@
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
 //! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
 //! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
-//! | RC-042 | only Flynn makes an SSH device ready (the accept's two shapes aside); nobody else changes a ready one's addresses, login, host keys or port, or voids it |
+//! | RC-042 | only Flynn makes an SSH device ready (the owner, or the device tool's accept writing its two shapes); nobody else changes a ready one's addresses, login, host keys or port, or voids it |
 //! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body (a tick box's mark aside, FT-868), retypes or voids it (RL-18) |
 //! | RC-051 | only Flynn pins or unpins a note |
 //! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
@@ -1140,12 +1140,14 @@ fn device_fields_fit(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 const SSH_IDENTITY: &[&str] = &["addresses", "login", "host_keys", "port"];
 
 /// RC-042 (FT-1075): an SSH device (any reach but `screen`, which is
-/// RC-040's) is made `ready` only by Flynn's yes. Anyone but the owner may
-/// still write the two shapes the accept writes ([`flynnos_tron`]'s
-/// `device_accept`, the `device` tool's `do accept` after Flynn's yes in
-/// the chat): a `waiting` device whose `state` alone goes to `ready`, or a
-/// ready device that takes over the identity of a `waiting` device voided
-/// in the same batch (the same device set up again). Anything else that
+/// RC-040's) is made `ready` only by Flynn's yes: the owner (the Portal
+/// behind his passkey), or the `device` tool's `do accept` after he says yes
+/// in the chat, which writes as [`Role::AcceptAgent`] (no request, plan or
+/// apply can). That accept may write only its two shapes
+/// ([`flynnos_tron`]'s `device_accept`): a `waiting` device whose `state`
+/// alone goes to `ready`, or a ready device that takes over the identity of
+/// a `waiting` device voided in the same batch (the same device set up
+/// again). The same ops planned by an agent are refused. Anything else that
 /// leaves an SSH device `ready` when it was not (a create, a kind change, a
 /// state flip with other changes), that changes a ready device's
 /// addresses, login, host keys or port while it stays ready, or that voids
@@ -1155,7 +1157,7 @@ const SSH_IDENTITY: &[&str] = &["addresses", "login", "host_keys", "port"];
 pub const RC_042: Rule = Rule {
     id: "RC-042",
     rev: 1,
-    says: "Only Flynn makes a device ready (his yes through the device join): nobody else creates a ready device, changes a ready device's addresses, login, host keys or port, or voids a ready device",
+    says: "Only Flynn makes a device ready (his yes through the device join, accepted with the device tool's accept): no plan makes a device ready, nobody else creates a ready device, changes a ready device's addresses, login, host keys or port, or voids a ready device",
     fix: "propose a device join instead: run the setup line on the device (device tool, do list), or set state waiting with the new details; Flynn says yes and it is accepted with the device tool's do accept (with replaces for the same device set up again)",
     gem: "item-kind/device",
     code: RuleCode::NotPermitted,
@@ -1188,6 +1190,9 @@ fn ssh_device_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         // made in this batch, or turned into a device
         return Some(Witness::at("state"));
     };
+    // the accept's shapes are written only by the accept itself (the owner's
+    // was let through above); anything else that leaves it ready is refused
+    let accept = l.role() == Role::AcceptAgent;
     if !ready(b) {
         // the accept: a waiting device's state alone goes to ready (or it
         // takes over another waiting device's identity, with replaces)
@@ -1198,7 +1203,11 @@ fn ssh_device_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
             .keys()
             .chain(a.fields.keys())
             .find(|k| k.as_str() != "state" && b.fields.get(*k) != a.fields.get(*k));
-        if waiting && !a.voided && (other.is_none() || takes_over_a_waiting_device(l, b, a)) {
+        if accept
+            && waiting
+            && !a.voided
+            && (other.is_none() || takes_over_a_waiting_device(l, b, a))
+        {
             return None;
         }
         return Some(Witness::at(other.map_or("state", String::as_str)));
@@ -1207,7 +1216,7 @@ fn ssh_device_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         .iter()
         .copied()
         .find(|f| b.fields.get(*f) != a.fields.get(*f))?;
-    (!takes_over_a_waiting_device(l, b, a)).then(|| Witness::at(changed))
+    (!(accept && takes_over_a_waiting_device(l, b, a))).then(|| Witness::at(changed))
 }
 
 /// The accept's `replaces` shape: a waiting device of the list before the

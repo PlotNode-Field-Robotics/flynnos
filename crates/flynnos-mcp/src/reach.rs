@@ -403,7 +403,12 @@ where
                 &[],
             );
         }
-        let p = self.principal(&actor);
+        // the accept's own principal: the only non-owner write RC-042 lets
+        // make an SSH device ready (a plan of the same ops is refused)
+        let p = flynnos_tron::principal::Principal::mcp_accept(
+            actor.agent.clone(),
+            actor.session.clone(),
+        );
         let done = self
             .tron
             .plan(&p, &ops, None)
