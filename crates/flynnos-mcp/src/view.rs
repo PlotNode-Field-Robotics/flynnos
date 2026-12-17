@@ -246,8 +246,16 @@ where
                 // whole file (FT-1051)
                 if f.get("text").is_some() {
                     f["text_is"] = json!("a preview of the first pages, not the whole text");
+                    let budget_cut = f["text_more"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("max_bytes"));
                     f["text_more"] = json!(format!(
-                        "all the text: get @view/sha256:{hex}/text; one page: get @view/sha256:{hex}/page/N"
+                        "all the text: get @view/sha256:{hex}/text; one page: get @view/sha256:{hex}/page/N{}",
+                        if budget_cut {
+                            "; more of the preview: a larger max_bytes"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 f["page"] = json!(page_uri(&hex, 1, 1024));
@@ -299,7 +307,13 @@ where
                         // the first page that does not fit: its start, if
                         // there is room for some of it
                         if left > 64 {
-                            let (s2, _) = cut_to(&s, left - 64);
+                            // shrink until it fits as sent (escapes grow)
+                            let mut room = left - 64;
+                            let mut s2 = cut_to(&s, room).0;
+                            while json!(s2).to_string().len() > left - 64 && room > 0 {
+                                room = room.saturating_sub((room / 4).max(1));
+                                s2 = cut_to(&s, room).0;
+                            }
                             *t = json!(s2);
                             keep += 1;
                             last_cut = true;

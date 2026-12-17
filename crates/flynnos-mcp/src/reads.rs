@@ -329,12 +329,15 @@ fn is_name(key: &str, text: &str) -> bool {
     const KEYS: &[&str] = &[
         "blob", "bytes", "filename", "page", "uri", "url", "id", "media",
     ];
-    KEYS.contains(&key)
-        || [
-            "blob:", "sha256:", "flynn://", "http://", "https://", "@view/",
-        ]
-        .iter()
-        .any(|p| text.starts_with(p))
+    // id-shaped only: one word, not a long text that starts with a link
+    let one_word = text.len() <= 300 && !text.contains(char::is_whitespace);
+    one_word
+        && (KEYS.contains(&key)
+            || [
+                "blob:", "sha256:", "flynn://", "http://", "https://", "@view/",
+            ]
+            .iter()
+            .any(|p| text.starts_with(p)))
 }
 
 /// A text is never cut shorter than this many bytes.
