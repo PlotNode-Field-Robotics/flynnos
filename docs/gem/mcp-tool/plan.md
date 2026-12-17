@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 5e238d0c7cc445ab
+spec_hash: c267dd29d105e1fd
 ---
 
 # plan
