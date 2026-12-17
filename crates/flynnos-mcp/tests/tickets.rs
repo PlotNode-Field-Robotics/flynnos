@@ -105,7 +105,7 @@ fn capture_in_one_apply_call_returns_the_new_ids() {
     let (r, err) = call(
         &c,
         "apply",
-        json!({"ops":[{"op":"close","id":"FT-1","expected_version":"v:1"}],"idempotency_key":"k-paste-0002"}),
+        json!({"ops":[{"op":"void","id":"FT-1","expected_version":"v:1"}],"idempotency_key":"k-paste-0002"}),
     );
     assert!(err);
     assert_eq!(r["error"]["code"], json!("not_supported"));
