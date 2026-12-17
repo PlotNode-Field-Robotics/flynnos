@@ -232,7 +232,7 @@
         <button type="button" aria-pressed={close} onclick={() => (s.zoom = 'close')}>Close-up</button>
         <button type="button" aria-pressed={!close} onclick={() => (s.zoom = 'whole')}>Whole panel</button>
       </div>
-      {#if s.mode === 'explore'}
+      {#if s.mode === 'explore' && Object.keys(guide.sides).length > 1}
         <div class="seg" role="group" aria-label="Side">
           {#each Object.entries(guide.sides) as [id, sd] (id)}
             <button
@@ -301,13 +301,13 @@
             {/if}
           </div>
         </div>
-        <div class="under"><span>{sideDef.caption}</span><span>Tap any key or jack to see what it does.</span></div>
+        <div class="under"><span>{sideDef.caption}</span><span>Tap any part to see what it is.</span></div>
       </section>
 
       <section class="card" aria-live="polite" data-testid="card">
         {#if s.mode === 'explore'}
-          <p class="big">Explore the {guide.instrument.split(' ').slice(0, 2).join(' ')}</p>
-          <p class="why">Tap any key, jack or port on the picture to see its name and what it does. Switch sides above.</p>
+          <p class="big">Explore the {guide.short}</p>
+          <p class="why">Tap any part of the picture to see its name and what it does.{#if Object.keys(guide.sides).length > 1} Switch sides above.{/if}</p>
         {:else}
           <div class="count"><span>{test.name}</span><span data-testid="stepno">Step {s.step + 1} of {steps.length}</span></div>
           <div class="dots" aria-hidden="true">

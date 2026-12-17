@@ -231,6 +231,30 @@ fn similar_tags_warn() {
     assert!(w.contains("similar_tag"), "{w}");
 }
 
+/// FT-996: an article's tags are judged against Codex tags only: a ticket
+/// tag that looks like a starter tag is not offered instead of it, and a
+/// ticket's tag is not compared with article tags.
+#[test]
+fn tag_checks_stay_inside_their_model() {
+    let t = boot();
+    t.run(
+        json!([{"op":"create","kind":"task","fields":{"subject":"box work","tags":["flynnosd"]}}]),
+    );
+    let id = t.article(json!({"title":"a"}));
+    let who = agent();
+    let p = t
+        .tron
+        .plan(
+            &who,
+            &json!([{"op":"tag","id":id,"tags":["flynnos"]}]),
+            None,
+        )
+        .unwrap();
+    let w = format!("{:?}", p.planned.warnings);
+    assert!(!w.contains("similar_tag"), "{w}");
+    assert!(!w.contains("flynnosd"), "{w}");
+}
+
 /// FT-356: a `tag` op that adds a brand-new tag is not refused (flows that
 /// tag without a reason keep working) but the plan carries a `new_tag`
 /// warning that names the tag and asks for a reason; a reason answers it,

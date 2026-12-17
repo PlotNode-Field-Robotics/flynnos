@@ -81,18 +81,69 @@ fn is_session_handle(s: &str) -> bool {
         && p.next().is_some_and(|w| !w.is_empty())
 }
 
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// FT-949: a query whose filter names `unseen` gets the caller's unseen
+    /// item ids (never seen, or changed by someone else since their marker)
+    /// as the reader's own `__unseen`; with no known caller it gets none
+    /// and the query says so.
+    pub(crate) fn resolve_unseen(&self, args: Value, who: &Ident) -> Value {
+        let mut out = args;
+        let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) else {
+            return out;
+        };
+        // the reader's own key: never taken from a caller
+        for q in qs.iter_mut() {
+            if let Some(o) = q.as_object_mut() {
+                o.remove("__unseen");
+            }
+        }
+        if !qs.iter().any(|q| q.pointer("/filter/unseen").is_some()) {
+            return out;
+        }
+        let Some(user) = who.actor.as_ref().map(|a| a.agent.clone()) else {
+            return out;
+        };
+        let marks = self.tron.seen(&user);
+        let ids: Vec<u64> = self.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| match marks.get(&it.id) {
+                    None => true,
+                    Some(m) => it
+                        .history
+                        .iter()
+                        .any(|h| h.version > *m && h.meta.agent != user),
+                })
+                .map(|it| it.id)
+                .collect()
+        });
+        for q in qs {
+            if q.pointer("/filter/unseen").is_some() {
+                q["__unseen"] = json!(ids);
+            }
+        }
+        out
+    }
+}
+
 /// FT-803: who a `touched` filter asks about, and the window (ms, both
 /// ends in).
 struct Touched {
     by: String,
     from: i64,
     to: i64,
+    /// a window was named; a bare name looks only at today
+    since_given: bool,
 }
 
 impl Touched {
     /// `"agent"` (since today) or `{"by", "since", "until"}`; since and
     /// until take today, yesterday, a home-zone date or time, or ms.
     fn parse(w: &Value, zone: &flynnos_platform::HomeZone, now: i64) -> Result<Touched, String> {
+        let since_given = w.get("since").is_some() || w.get("until").is_some();
         let (by, since, until) = match w {
             Value::String(s) => (s.clone(), json!("today"), None),
             Value::Object(o) => {
@@ -138,7 +189,12 @@ impl Touched {
             None => i64::MAX,
             Some(u) => ms("touched.until", &u, true)?,
         };
-        Ok(Touched { by, from, to })
+        Ok(Touched {
+            by,
+            from,
+            to,
+            since_given,
+        })
     }
 
     /// Does this history entry belong to `by`? A session handle matches the
@@ -149,21 +205,6 @@ impl Touched {
         } else {
             agent == self.by
         }
-    }
-
-    /// FT-1053: a `by` nobody ever wrote as is refused, not answered with 0.
-    fn known(&self, v: &View) -> bool {
-        v.items.values().any(|it| {
-            it.history
-                .iter()
-                .any(|h| self.is_by(&h.meta.agent, &h.meta.session))
-        }) || v
-            .comments
-            .values()
-            .any(|l| l.iter().any(|c| self.is_by(&c.meta.agent, &c.meta.session)))
-            || v.links.records().any(|r| {
-                self.is_by(&r.by, "") || r.removed.as_ref().is_some_and(|rm| self.is_by(&rm.by, ""))
-            })
     }
 
     /// What `by` did to each item in the window: created, updated, moved,
@@ -321,11 +362,33 @@ fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
                 out.push((vec!["fields"], k.clone()));
             }
         }
+        // a registry's grouped lists, such as @codex's needs (FT-898)
+        for group in ["needs"] {
+            if let Some(g) = f.get(group).and_then(Value::as_object) {
+                for (k, x) in g {
+                    if x.as_array().is_some_and(|a| !a.is_empty()) {
+                        out.push((vec!["fields", group], k.clone()));
+                    }
+                }
+            }
+        }
     }
-    // an item's children and links (FT-630)
-    for k in ["children", "linked_from", "links"] {
+    // an item's children and links (FT-630), its files (FT-1050)
+    for k in ["children", "linked_from", "links", "attachments"] {
         if j[k].as_array().is_some_and(|a| !a.is_empty()) {
             out.push((vec![], k.to_owned()));
+        }
+    }
+    // an article's file versions, links and claims (FT-1050): cut and
+    // counted like the other lists, before the body
+    for (path, k) in [
+        (vec!["computed"], "files"),
+        (vec!["computed"], "links"),
+        (vec!["fields"], "claims"),
+    ] {
+        let at = path.iter().fold(j, |a, s| &a[*s]);
+        if j["kind"] != "registry" && at[k].as_array().is_some_and(|a| !a.is_empty()) {
+            out.push((path, k.to_owned()));
         }
     }
     out
@@ -372,7 +435,9 @@ fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
     let mut out = Vec::new();
     if let Some(f) = j["fields"].as_object() {
         for (k, x) in f {
-            if x.as_str().is_some_and(|t| t.len() > MIN_TEXT) {
+            if x.as_str()
+                .is_some_and(|t| t.len() > MIN_TEXT && !is_name(k, t) && !is_call(t))
+            {
                 out.push((vec!["fields"], k.clone()));
             }
         }
@@ -384,6 +449,36 @@ fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
         out.push((vec!["comments", "last"], "body".to_owned()));
     }
     out
+}
+
+/// A usage example (`get {...}`, `apply {...}`): cut, it is broken JSON
+/// that cannot be sent, so it stays whole and lists go first (FT-898).
+fn is_call(text: &str) -> bool {
+    const TOOLS: &[&str] = &[
+        "get", "find", "plan", "apply", "history", "brief", "upload", "claim", "release",
+        "comment", "recall", "device",
+    ];
+    text.starts_with("{\"op\"")
+        || text
+            .split_once(' ')
+            .is_some_and(|(w, rest)| TOOLS.contains(&w) && rest.starts_with('{'))
+}
+
+/// An id, address or file name: cut short it still looks real and opens
+/// nothing, so it is never cut (FT-1051).
+fn is_name(key: &str, text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "blob", "bytes", "filename", "page", "uri", "url", "id", "media",
+    ];
+    // id-shaped only: one word, not a long text that starts with a link
+    let one_word = text.len() <= 300 && !text.contains(char::is_whitespace);
+    one_word
+        && (KEYS.contains(&key)
+            || [
+                "blob:", "sha256:", "flynn://", "http://", "https://", "@view/",
+            ]
+            .iter()
+            .any(|p| text.starts_with(p)))
 }
 
 /// A text is never cut shorter than this many bytes.
@@ -468,6 +563,9 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
         // a second cut of the same key keeps the first total
         let key = if path.first() == Some(&"comments") {
             "comments.last.body".to_owned()
+        } else if path.first() == Some(&"computed") {
+            // not the item's own links (FT-1050)
+            format!("computed.{name}")
         } else {
             name
         };
@@ -493,6 +591,9 @@ const PSEUDO: &[&str] = &[
     "has_children",
     "updated",
     "created",
+    "created_by",
+    "updated_by",
+    "prov",
 ];
 
 impl<S: disc::Store> Core<S>
@@ -513,6 +614,11 @@ where
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
             "updated" => json!(it.updated.t),
             "created" => json!(it.created.t),
+            // who wrote it (FT-1071): the writer of the first and last
+            // change, and the provenance label get and the brief show
+            "created_by" => json!(it.created.agent),
+            "updated_by" => json!(it.updated.agent),
+            "prov" => json!(self.item_prov(v, it)),
             _ => Value::Null,
         }
     }
@@ -967,6 +1073,7 @@ where
                 "count_only",
                 "label",
                 "seen",
+                "__unseen",
             ],
         );
         let mut errs = Vec::new();
@@ -1006,28 +1113,37 @@ where
             }
         }
         // FT-803: touched is the reader's own key, read from the history
-        // FT-1053: a `by` with no write on record is answered, with a note
-        let mut touched_note: Option<String> = None;
         let touched = match filter.remove("touched") {
             None => None,
             Some(t) => {
                 let now = self.store.read(|_, now| now);
                 match Touched::parse(&t, &self.cfg.time_zone, now) {
-                    Ok(t) => {
-                        if self.store.read(|v, _| t.acts(v).is_empty() && !t.known(v)) {
-                            touched_note = Some(format!(
-                                "no write by {:?} on record; touched takes \"me\", \"session\" (this chat), an agent name or a session id such as \"s-12-ab3d\"",
-                                t.by
-                            ));
-                        }
-                        Some(t)
-                    }
+                    Ok(t) => Some(t),
                     Err(m) => {
                         errs.push(aerr("/filter/touched", m));
                         None
                     }
                 }
             }
+        };
+        // FT-949: unseen is the reader's own key, from the caller's markers
+        let unseen: Option<(bool, std::collections::BTreeSet<u64>)> = match filter.remove("unseen")
+        {
+            None => None,
+            Some(w) => match (w.as_bool(), args.get("__unseen").and_then(Value::as_array)) {
+                (None, _) => {
+                    errs.push(aerr("/filter/unseen", "unseen takes true or false"));
+                    None
+                }
+                (Some(_), None) => {
+                    errs.push(aerr(
+                        "/filter/unseen",
+                        "unseen needs a known caller: send the session from brief",
+                    ));
+                    None
+                }
+                (Some(b), Some(l)) => Some((b, l.iter().filter_map(Value::as_u64).collect())),
+            },
         };
         // `_within` and `_outside` are the reader's own (a whole day)
         for (k, w) in &filter {
@@ -1290,6 +1406,9 @@ where
                 if acts.as_ref().is_some_and(|a| !a.contains_key(&it.id)) {
                     continue;
                 }
+                if unseen.as_ref().is_some_and(|(b, s)| s.contains(&it.id) != *b) {
+                    continue;
+                }
                 // links out, links in, a pull request (FT-646, FT-661)
                 let mut ok = links.iter().all(|l| l.holds_seen(v, it.id, &seen));
                 let c = if needs_computed {
@@ -1396,9 +1515,6 @@ where
                 *by_kind.entry(h.kind.as_str()).or_default() += 1;
             }
             let mut o = json!({"counts": {"total": total, "by_kind": by_kind}, "state": state});
-            if let Some(n) = &touched_note {
-                o["touched_note"] = json!(n);
-            }
             if !hidden.is_empty() {
                 let n: usize = hidden.values().sum();
                 let show: Map<String, Value> = hidden
@@ -1421,6 +1537,30 @@ where
                     o["other_kinds"] = json!(others);
                     o["other_hint"] = json!("name them in kinds to see those rows");
                 }
+            }
+            // touched found nothing: say why, so a typo or a day window does
+            // not read as "they wrote nothing" (FT-1071)
+            if total == 0
+                && filter.is_empty()
+                && links.is_empty()
+                && text.is_empty()
+                && let Some(t) = &touched
+            {
+                // the same evidence as acts, over all time
+                let ever = Touched {
+                    by: t.by.clone(),
+                    from: i64::MIN,
+                    to: i64::MAX,
+                    since_given: true,
+                };
+                let known = !ever.acts(v).is_empty();
+                o["touched_note"] = json!(if !known {
+                    format!("no change by {} is recorded; check the name (created_by and prov list writers); by also takes \"me\", \"session\" (this chat) or a session id such as \"s-12-ab3d\"", t.by)
+                } else if !t.since_given {
+                    format!("touched looks from today unless since is given; {{\"created_by\":\"{}\"}} finds what they made", t.by)
+                } else {
+                    "nothing in that window".to_owned()
+                });
             }
             if count_only {
                 return Ok(o);
@@ -1954,6 +2094,8 @@ where
             Err(e) => return e,
         };
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        // every text whole, not the diff of a long one (FT-989)
+        let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let max_bytes = Self::max_bytes(args);
         let mut ids = Vec::new();
         let mut errs = Vec::new();
@@ -2007,6 +2149,9 @@ where
                 // older than a cursor from an earlier answer (FT-581)
                 all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+                if full {
+                    all.iter_mut().for_each(|(_, j)| self.expand_full(v, j));
+                }
                 let total = all.len();
                 // an item with no entries at all, at its largest
                 let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true, "next_before": "m:18446744073709551615"})) + 1;
@@ -2109,6 +2254,8 @@ where
             return self.history_many(args);
         }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        // every text whole, not the diff of a long one (FT-989)
+        let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let max_bytes = args
             .get("max_bytes")
             .and_then(Value::as_u64)
@@ -2235,6 +2382,9 @@ where
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             } else {
                 all.sort_by_key(|(s, _)| *s);
+            }
+            if full {
+                all.iter_mut().for_each(|(_, j)| self.expand_full(v, j));
             }
             let total = all.len();
             let mut rows = Vec::new();
@@ -2424,6 +2574,37 @@ where
                     None => head_marker(v),
                 }),
         )
+    }
+
+    /// A row shown as a diff, with every text whole again (FT-989).
+    fn expand_full(&self, v: &View, row: &mut Value) {
+        // only a row compact_long_text cut: text is an object and full is set
+        // (a comment row's text is a string)
+        if !row["text"].is_object() || row.get("full").is_none() || row["inbound"] == true {
+            return;
+        }
+        let Ok(id) = self.id_arg(&row["id"], "") else {
+            return;
+        };
+        let seq = row["seq"].as_u64();
+        let Some(h) = v
+            .items
+            .get(&id)
+            .and_then(|it| it.history.iter().find(|h| Some(h.seq) == seq))
+        else {
+            return;
+        };
+        // put back only the whole texts; every other key stays as shown
+        let whole = self.hist_json_raw(v, id, h);
+        for side in ["from", "to"] {
+            if let Some(x) = whole.get(side) {
+                row[side] = x.clone();
+            }
+        }
+        if let Some(o) = row.as_object_mut() {
+            o.remove("text");
+            o.remove("full");
+        }
     }
 
     /// One item's whole timeline, unsorted: its own events, its comments

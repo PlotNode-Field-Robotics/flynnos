@@ -72,11 +72,9 @@ fn rig() -> Rig {
             "job": "test bench", "system": "Synthetic Linux", "addresses": ["bench.example"]}}),
         "k-create-bench",
     );
-    r.write(
-        json!({"op": "update", "id": "DV-1", "expected_version": "v:1",
-            "set": {"state": "ready"}, "reason": "synthetic check"}),
-        "k-ready-bench",
-    );
+    // Flynn's yes, relayed by the chat (RC-042: no plan makes it ready)
+    let (v, err) = r.call("device", json!({"do": "accept", "device": "DV-1"}));
+    assert!(!err, "{v}");
     *r.fake.up.lock().unwrap() = true;
     r
 }
