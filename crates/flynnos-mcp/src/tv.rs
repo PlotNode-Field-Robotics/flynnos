@@ -70,6 +70,60 @@ fn screen_of(it: &ItemState) -> Screen {
     }
 }
 
+/// What FlynnOS last put on screen `id` (`DV-12`), and when (ms): the
+/// newest recorded show, home or rest the screen said it did (FT-997). The
+/// record holds the show's label (its kind and size, a page's host), never
+/// its words.
+fn last_shown(v: &flynnos_items::model::View, id: &str) -> Option<(String, i64)> {
+    let done: std::collections::BTreeSet<u64> = v
+        .device_actions
+        .values()
+        .filter(|d| d.rec.phase == "outcome" && d.rec.ok == Some(true))
+        .filter_map(|d| d.rec.intent)
+        .collect();
+    v.device_actions
+        .values()
+        .filter(|d| {
+            d.rec.phase == "intent" && d.rec.device == id && d.rec.action.starts_with("tv.")
+        })
+        .filter(|d| done.contains(&d.no))
+        .max_by_key(|d| (d.meta.t, d.no))
+        .map(|d| {
+            let what = d
+                .rec
+                .args
+                .as_ref()
+                .and_then(|a| a["command"].as_str())
+                .unwrap_or(&d.rec.action)
+                .chars()
+                .take(120)
+                .collect();
+            (what, d.meta.t)
+        })
+}
+
+/// One line for a status answer (FT-997): whether it answers, whether the
+/// FlynnOS app is in front, and whether it rests.
+fn status_say(name: &str, a: &Value, woke: bool, shown_before: bool) -> String {
+    let mut s = format!("{name} answers");
+    if woke {
+        s.push_str(" (it was asleep; Home Assistant woke it)");
+    }
+    s.push_str(match (a["front"].as_bool(), a["resting"].as_bool()) {
+        (Some(true), Some(true)) => "; the FlynnOS app is in front, resting (nothing of ours is showing)",
+        (Some(true), _) if shown_before => "; the FlynnOS app is in front, showing what was last sent",
+        (Some(true), _) => "; the FlynnOS app is in front",
+        (Some(false), _) => {
+            "; the FlynnOS app is not in front: the TV is in another app or its screen is off, so a show would bring the app forward"
+        }
+        _ => "",
+    });
+    if !shown_before {
+        s.push_str("; nothing was shown on it through FlynnOS yet");
+    }
+    s
+}
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
@@ -428,19 +482,29 @@ where
         if woke {
             o["woke"] = json!("it was asleep; Home Assistant woke it");
         }
-        for k in [
-            "page",
-            "pages",
-            "drawn_ms",
-            "total_ms",
-            "front",
-            "resting",
-            "css_width",
-            "api",
+        // FT-997: plain names; the app's own words are kept for a show
+        let ping = what == "status";
+        for (k, name) in [
+            ("page", "page"),
+            ("pages", "pages"),
+            ("drawn_ms", "drawn_ms"),
+            ("total_ms", "total_ms"),
+            ("front", if ping { "app_in_front" } else { "front" }),
+            ("resting", "resting"),
+            ("css_width", "css_width"),
+            ("api", if ping { "app_api_level" } else { "api" }),
         ] {
             if !a[k].is_null() {
-                o[k] = a[k].clone();
+                o[name] = a[k].clone();
             }
+        }
+        if ping {
+            o["answers"] = json!(true);
+            let last = self.store.read(|v, _| last_shown(v, &s.id));
+            if let Some((what, at)) = &last {
+                o["last_shown"] = json!({"what": what, "at": self.local(*at)});
+            }
+            o["say"] = json!(status_say(&s.name, &a, woke, last.is_some()));
         }
         read_ok(o)
     }
@@ -645,5 +709,21 @@ where
             json!({"paired": name, "state": "waiting", "screen_pin": pin,
             "next": "Flynn approves it on the Portal's Devices page; until then nothing is shown on it"}),
         )
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn a_status_says_in_words_what_the_tv_is_doing() {
+        let a = json!({"front": false, "resting": false, "api": 30});
+        let s = status_say("Den TV", &a, false, true);
+        assert!(s.starts_with("Den TV answers"), "{s}");
+        assert!(s.contains("not in front"), "{s}");
+        let a = json!({"front": true, "resting": true});
+        assert!(status_say("Den TV", &a, true, false).contains("resting"));
+        assert!(status_say("Den TV", &a, true, false).contains("woke"));
     }
 }

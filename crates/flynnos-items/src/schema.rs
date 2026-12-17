@@ -967,9 +967,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// meaning that this enum has, then the nearest by edit distance (a prefix
 /// counts as near), and only then the first value.
 pub fn closest_enum(bad: &str, values: &[String]) -> String {
+    near_enum(bad, values).unwrap_or_else(|| values.first().cloned().unwrap_or_default())
+}
+
+/// [`closest_enum`] without the last resort: `None` when no legal value is
+/// near the refused one (FT-814), so a fix can list the values rather than
+/// suggest the first one as if it fit.
+pub fn near_enum(bad: &str, values: &[String]) -> Option<String> {
     let low = bad.trim().to_lowercase().replace(['-', ' '], "_");
     if let Some(v) = values.iter().find(|v| v.to_lowercase() == low) {
-        return v.clone();
+        return Some(v.clone());
     }
     for g in MEANING_GROUPS {
         if g.contains(&low.as_str())
@@ -977,7 +984,7 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
                 .iter()
                 .find_map(|w| values.iter().find(|v| v.as_str() == *w))
         {
-            return v.clone();
+            return Some(v.clone());
         }
     }
     let n = low.chars().count();
@@ -995,8 +1002,8 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
         })
         .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     match best {
-        Some((d, v)) if d <= (n / 3).max(2) => v.clone(),
-        _ => values.first().cloned().unwrap_or_default(),
+        Some((d, v)) if d <= (n / 3).max(2) => Some(v.clone()),
+        _ => None,
     }
 }
 
@@ -1016,7 +1023,15 @@ pub fn enum_fix(name: &str, bad: &str, values: &[String]) -> String {
             format!("add a blocks/blocked_by link; legal values: {legal}")
         };
     }
-    format!("use \"{}\"", closest_enum(bad, values))
+    match near_enum(bad, values) {
+        Some(v) => format!("use \"{v}\""),
+        // nothing near: list them all rather than suggest the first as if
+        // it fit (FT-814: "review" on a task was told "backlog")
+        None => format!(
+            "{bad:?} is not a value of {name}; pick one of: {}",
+            values.join(", ")
+        ),
+    }
 }
 
 /// FT-553: a string over its limit says how long it was and what to do.
@@ -1618,6 +1633,11 @@ mod tests {
         assert!(f.starts_with("add a blocks/blocked_by link"), "{f}");
         assert_eq!(enum_fix("status", "in progress", &task), "use \"doing\"");
         assert_eq!(enum_fix("priority", "blocked", &task), "use \"waiting\"");
+        // FT-814: nothing near "review" on a task: the values are listed,
+        // never the first one suggested as if it fit
+        let f = enum_fix("status", "review", &task);
+        assert!(!f.contains("use \"backlog\""), "{f}");
+        assert!(f.contains("backlog, todo, doing, waiting, done"), "{f}");
     }
 
     /// FT-353: a refused enum value suggests the closest legal one, by

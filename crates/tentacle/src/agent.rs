@@ -200,7 +200,12 @@ fn build_collectors(
                             .collect(),
                     )
                     .with_user_managers(c.journal.quiet_user_managers),
-                ),
+                )
+                .with_rollup(collectors::rollup::Rollup::new(
+                    c.journal.rollup_lines.clone(),
+                    c.journal.rollup_tracebacks,
+                    c.journal.rollup_window_s,
+                )),
             ),
             c.journal.max_events_per_min,
         ));

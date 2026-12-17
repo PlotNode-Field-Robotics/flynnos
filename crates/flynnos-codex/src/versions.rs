@@ -16,7 +16,7 @@ pub fn list(view: &View, it: &ItemState) -> Value {
             Event::KindChanged { .. } => vec!["kind".into()],
             _ => continue,
         };
-        let mut j = json!({"v": h.version, "at": h.meta.t, "by": h.meta.agent,
+        let mut j = json!({"v": format!("v:{}", h.version), "at": h.meta.t, "by": h.meta.agent,
             "what": h.ev.name(), "fields": fields});
         // one shape everywhere: `reasons`, a list, left out when empty
         let reasons = view
