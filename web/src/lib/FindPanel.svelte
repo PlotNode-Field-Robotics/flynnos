@@ -237,7 +237,7 @@
         <p class="text">{parsed.text}</p>
         {#if cap.phase === 'done'}
           <p role="status" class="ok">
-            {cap.replayed ? 'Already captured' : 'Captured'}{cap.id ? ` as ${cap.id}` : ''}. It goes to the inbox with no kind.
+            {cap.replayed ? 'Already captured' : 'Captured'}{cap.id ? ` as ${cap.id}` : ''}. It is an idea ticket in the inbox.
           </p>
         {:else}
           {#if cap.phase === 'failed'}<p role="alert" class="bad">{cap.why}</p>{/if}

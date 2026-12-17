@@ -32,7 +32,7 @@ test('every screen is one row, built from the screen files, and a row opens its 
   const rows = page.getByRole('list', { name: 'Screens' }).getByRole('button');
   await expect(rows).toHaveCount(NAMES.length);
   for (const [i, name] of NAMES.entries()) await expect(rows.nth(i)).toHaveAccessibleName(name);
-  // the generic Views screen is not a row (Tickets and Codex are), nor this page, an item or sign-in
+  // the generic Views screen is not a row (Tickets is), nor this page, an item or sign-in
   expect(NAMES).not.toContain('Views');
   await expect(page.locator('[data-screen="views"], [data-screen="more"], [data-screen="item"], [data-screen="signin"]')).toHaveCount(0);
   // no settings live here (they are on Settings and Profile)
@@ -46,10 +46,10 @@ test('every screen is one row, built from the screen files, and a row opens its 
   await expect(page).toHaveURL(/\/github$/);
 });
 
-test('Tickets and Codex rows open Views preset by kind, and light their own menu entry', async ({ page }) => {
+test('the Tickets row opens Views preset by kind and Codex its landing, each lighting its own menu entry', async ({ page }) => {
   await openShell(page, '/more');
   await page.getByRole('button', { name: 'Codex', exact: true }).click();
-  await expect(page).toHaveURL(/\/views\?kind=article$/);
+  await expect(page).toHaveURL(/\/codex$/);
   const nav = await openMenu(page);
   await expect(nav.locator('a[aria-current="page"]')).toHaveAttribute('data-menu', 'codex');
 });

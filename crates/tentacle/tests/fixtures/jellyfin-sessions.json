@@ -1,0 +1,1 @@
+[{"Id":"s1","UserName":"viewer","NowPlayingItem":{"Name":"Test Pattern"},"PlayState":{"IsPaused":false}},{"Id":"s2","NowPlayingItem":{"Name":"Sine"},"PlayState":{"IsPaused":true}},{"Id":"s3","NowPlayingItem":null}]

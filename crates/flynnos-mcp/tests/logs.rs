@@ -478,3 +478,25 @@ fn review_leak_samples_do_not_leave_through_find() {
     assert!(!text.contains("SYNTHETIC"), "{text}");
     assert!(!text.contains("someuser"), "{text}");
 }
+
+/// FT-648: a repeated line moves past its seq; the row shows the number
+/// filter.since follows, and sending it returns only what came after.
+#[test]
+fn a_repeated_row_shows_the_touched_number_since_follows() {
+    let t = t(false);
+    t.bus.log("usb", Level::Info, "first", &[]);
+    t.bus.log("tron", Level::Info, "second", &[]);
+    t.clock.advance(1);
+    t.bus.log("usb", Level::Info, "first", &[]);
+    let (sc, _, _) = tail(&t, json!({}));
+    let rows = sc["entries"].as_array().unwrap();
+    let first = rows.iter().find(|r| r["message"] == "first").unwrap();
+    let second = rows.iter().find(|r| r["message"] == "second").unwrap();
+    assert!(second.get("touched").is_none(), "{sc}");
+    let touched = first["touched"].as_u64().expect("touched shown");
+    assert!(touched > first["seq"].as_u64().unwrap(), "{sc}");
+    let (sc, _, _) = tail(&t, json!({"since": second["seq"]}));
+    assert_eq!(messages(&sc), ["first"], "{sc}");
+    let (sc, _, _) = tail(&t, json!({"since": touched}));
+    assert!(messages(&sc).is_empty(), "{sc}");
+}

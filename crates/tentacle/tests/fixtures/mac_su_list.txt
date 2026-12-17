@@ -1,0 +1,8 @@
+Software Update Tool
+
+Finding available software
+Software Update found the following new or updated software:
+* Label: macOS Synthetic 99.1-99A1
+	Title: macOS Synthetic 99.1, Version: 99.1, Size: 1234567KiB, Recommended: YES, Action: restart, 
+* Label: Synthetic Tools-1.0
+	Title: Synthetic Tools, Version: 1.0, Size: 1000KiB, Recommended: YES, 

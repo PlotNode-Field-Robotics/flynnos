@@ -777,6 +777,13 @@ token_file = "/etc/flynnos-test/ha-registry-token"
 places = true
 every_min = 360
 
+[kora]
+enabled = false
+listen = "127.0.0.1:7841"
+retention_days = 30
+lab_repo = "example-owner/kora-proving-ground"
+lab_token_file = "/etc/flynnos-test/kora-lab-token"
+
 [sextant]
 gate = "warn"
 stale_after_min = 240
@@ -841,6 +848,7 @@ const ALL_TOP: &[&str] = &[
     "ci_mqtt",
     "ha_read",
     "ha_registry",
+    "kora",
     "sextant",
     "records",
     "custody",
@@ -864,6 +872,7 @@ const SHOWN: &[&str] = &[
     "[service.ha_read]",
     "[[service.ha_read.tile]]",
     "[service.ha_registry]",
+    "[service.kora]",
     "[service.sextant]",
     "[service.sextant.ssh_keys]",
     "[service.records]",

@@ -1,0 +1,4 @@
+   Device Identifier:         disk3s1s1
+   Volume Name:               Synthetic HD
+   Disk / Partition UUID:     00000000-0000-0000-0000-000000000000
+   SMART Status:              Verified

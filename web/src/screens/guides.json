@@ -1,0 +1,15 @@
+{
+  "id": "guides",
+  "path": "/guides",
+  "order": 47,
+  "label": "Guides",
+  "hint": "Step-by-step setups for the bench instruments, shown on the instrument itself",
+  "component": "Guides",
+  "show": "refused",
+  "menu": {
+    "key": "guides",
+    "icon": "meter",
+    "group": "more",
+    "order": 37
+  }
+}

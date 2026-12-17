@@ -201,6 +201,13 @@ fn row_of(
     let mut touched_hidden = false;
     for id in j.touched.keys() {
         let Some(it) = v.items.get(id) else { continue };
+        // a quiet kind (a mark, FT-715) is not shown or counted, and a batch
+        // that also touched one is not undone from here: the undo would take
+        // the mark back too, which the page never showed
+        if schema.quiet(&it.kind) {
+            touched_hidden = true;
+            continue;
+        }
         if HIDDEN_KINDS.contains(&it.kind.as_str()) {
             touched_hidden = true;
             continue;
@@ -565,6 +572,39 @@ mod tests {
         assert_eq!(r["age_s"], 0);
         assert!(r["v"].as_str().unwrap().starts_with("cv-"));
         assert_eq!(t.src.list_as(&flynn())["window_s"], 900);
+    }
+
+    /// FT-715: a mark is no part of a change set. A batch of only marks gives
+    /// no row, and in a mixed batch a mark is not counted or named, and the batch
+    /// is not offered for undo.
+    #[test]
+    fn marks_are_not_in_recent_changes_alone_or_in_a_mixed_batch() {
+        let t = boot();
+        let mark = |q: &str| {
+            json!({"op": "create", "kind": "mark", "fields": {
+            "target": "gem:item-kind/bug", "style": "yellow", "quote": q}})
+        };
+        let (a, va) = t.create(&flynn(), "Synthetic task", "mk-flynn-0001");
+        let before = t.list().len();
+        // only marks: no row at all
+        t.write(&flynn(), json!([mark("one"), mark("two")]), "mk-flynn-0002");
+        assert_eq!(t.list().len(), before);
+        // a mark with a ticket change: the ticket is the whole row
+        let rc = t.write(
+            &flynn(),
+            json!([
+                {"op": "update", "id": a, "expected_version": va, "set": {"status": "doing"}},
+                mark("three"),
+            ]),
+            "mk-flynn-0003",
+        );
+        let r = t.row(rc);
+        assert_eq!(r["items"]["count"], 1, "{r}");
+        assert_eq!(r["actions"], json!(["update"]));
+        assert_eq!(r["undo"]["allowed"], false, "{r}");
+        assert_eq!(r["undo"]["code"], "touches_hidden", "{r}");
+        let text = r.to_string();
+        assert!(!text.contains("MK-") && !text.contains("three"), "{text}");
     }
 
     #[test]

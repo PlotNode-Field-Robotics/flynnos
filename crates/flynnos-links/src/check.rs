@@ -10,7 +10,7 @@
 //! adds an edge of the loop.
 
 use crate::refs::{Namespaces, Ref};
-use crate::rules::{LinkTable, SetBy};
+use crate::rules::{End, LinkRule, LinkTable, SetBy};
 use crate::{MAX_FILENAME, MAX_NOTE};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,6 +103,60 @@ pub fn check_type(table: &LinkTable, at: &str, ty: &str) -> Vec<LinkProblem> {
     }
 }
 
+/// What fits a refused end (FT-701): where this type may start or end, and
+/// the types that do fit these two ends.
+fn ends_fix(
+    table: &LinkTable,
+    ty: &str,
+    rule: &LinkRule,
+    from: &Ref,
+    to: &Ref,
+    from_end: bool,
+) -> String {
+    // the pack's narrower ends, when it has them, are what passes
+    let pick = |hint: &[End], all: &[End]| {
+        if hint.is_empty() {
+            all.to_vec()
+        } else {
+            hint.to_vec()
+        }
+    };
+    let ends = if from_end {
+        pick(&rule.hint_from, &rule.from)
+    } else {
+        pick(&rule.hint_to, &rule.to)
+    };
+    // an end that only opens from another start ("any item, from a NT
+    // item") says nothing to this start: leave it out (FT-971)
+    let words: Vec<String> = ends
+        .iter()
+        .filter(|e| !matches!(e, End::AnyFrom(p) if !matches!(from, Ref::Item { prefix, .. } if prefix == p)))
+        .map(End::words)
+        .collect();
+    let a = if ty.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
+    let fits: Vec<&str> = table
+        .rules()
+        .iter()
+        .filter(|r| r.fits(from, to))
+        .map(|r| r.name.as_str())
+        .collect();
+    let side = if from_end { "starts at" } else { "ends at" };
+    let mut s = format!("{a} {ty} link {side}: {}", words.join(", "));
+    if fits.is_empty() {
+        s.push_str("; no link type fits these two ends");
+    } else {
+        s.push_str(&format!(
+            "; types that fit these two ends: {}",
+            fits.join(", ")
+        ));
+    }
+    s
+}
+
 /// Check one link on its own: the type, who may write it, the namespaces and
 /// ends it points between, a self link, and its optional parts. `at` is the
 /// pointer of the op (or of the create's `links/i`).
@@ -135,18 +189,24 @@ pub fn check_shape(
         return out;
     }
     if !rule.accepts_from(from) {
-        out.push(LinkProblem::new(
-            format!("{at}/from"),
-            "invalid_argument",
-            format!("a {ty} link cannot start at {from}"),
-        ));
+        out.push(
+            LinkProblem::new(
+                format!("{at}/from"),
+                "invalid_argument",
+                format!("a {ty} link cannot start at {from}"),
+            )
+            .fix(ends_fix(table, ty, rule, from, to, true)),
+        );
     }
     if !rule.accepts_to(to, from) {
-        out.push(LinkProblem::new(
-            format!("{at}/to"),
-            "invalid_argument",
-            format!("a {ty} link cannot end at {to}"),
-        ));
+        out.push(
+            LinkProblem::new(
+                format!("{at}/to"),
+                "invalid_argument",
+                format!("a {ty} link cannot end at {to}"),
+            )
+            .fix(ends_fix(table, ty, rule, from, to, false)),
+        );
     }
     if from == to {
         out.push(LinkProblem::new(
@@ -171,7 +231,7 @@ pub fn check_shape(
                 "invalid_argument",
                 format!("a {ty} link takes no anchor"),
             )
-            .fix("anchors go on references links"),
+            .fix("anchors go on references and sparked links"),
         );
     }
     if extras.has_meta && !rule.meta {
@@ -654,6 +714,43 @@ mod tests {
             p.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(),
             ["/ops/1"]
         );
+    }
+
+    /// FT-971: the "types that fit" hint leaves out what the projects
+    /// pack refuses (needs joins stages, tracks starts at a step), and an
+    /// end that opens only from another start is not listed.
+    #[test]
+    fn the_fit_hint_offers_only_types_that_would_pass() {
+        let mut t = LinkTable::standard();
+        t.declare("needs", true, "x");
+        t.declare("tracks", false, "x");
+        let mut ns = Namespaces::new();
+        for p in ["FT", "AS", "ST", "SP", "NT"] {
+            ns.register(p, "x").unwrap();
+        }
+        let ft1 = Ref::item("FT", 1);
+        let ex = Extras::default();
+        let p = check_shape(&t, &ns, "/ops/0", "sparked", &ft1, &Ref::item("AS", 1), ex);
+        let fix = p[0].fix.clone().unwrap();
+        assert!(fix.contains("types that fit"), "{fix}");
+        assert!(!fix.contains("needs") && !fix.contains("tracks"), "{fix}");
+        // a step may track an asset: offered there
+        let p = check_shape(
+            &t,
+            &ns,
+            "/ops/0",
+            "sparked",
+            &Ref::item("SP", 1),
+            &Ref::item("AS", 1),
+            ex,
+        );
+        assert!(p[0].fix.clone().unwrap().contains("tracks"), "{p:?}");
+        // about from a ticket: "any item, from a NT item" is not offered
+        let p = check_shape(&t, &ns, "/ops/0", "about", &ft1, &Ref::item("FT", 2), ex);
+        if let Some(f) = p.first().and_then(|p| p.fix.clone()) {
+            assert!(!f.contains("from a NT item"), "{f}");
+            assert!(f.starts_with("an about link"), "{f}");
+        }
     }
 
     #[test]

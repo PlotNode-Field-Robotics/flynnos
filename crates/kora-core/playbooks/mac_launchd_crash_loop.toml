@@ -1,0 +1,17 @@
+# Playbook: mac_launchd_crash_loop (macOS). FT-821 M8. The Mac system
+# collector (M5) reads `launchctl print system/<label>` for a configured
+# list of labels and reports a systemd event about that label (`unit`)
+# with os = "macos", check = "launchd" and state = "crash_loop" when its
+# run count keeps climbing with a failing exit status. Record, alert and
+# ticket only: the Tentacle never restarts a job on a Mac.
+[playbook.mac_launchd_crash_loop]
+match     = { source = "systemd", fields = { os = "macos", check = "launchd", state = "crash_loop" } }
+severity  = "high"
+incident  = "group by unit for 1h"
+explain   = "{unit} keeps crashing on the Mac: {message}"
+remedy    = ["record:mac_launchd_crash_loop"]
+expect    = "restarting again would not help; Flynn looks at the cause"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

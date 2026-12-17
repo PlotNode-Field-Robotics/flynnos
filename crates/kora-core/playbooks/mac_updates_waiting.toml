@@ -1,0 +1,16 @@
+# Playbook: mac_updates_waiting (macOS). FT-821 M8. The Mac system
+# collector (M5) reads the software update list and reports a packages
+# event with os = "macos", check = "softwareupdate" and state = "waiting"
+# when macOS updates are pending. (Its messages never say "security
+# update", so the apt playbook does not match them.) Record and ticket
+# only: the Tentacle never installs an update.
+[playbook.mac_updates_waiting]
+match     = { source = "packages", fields = { os = "macos", check = "softwareupdate", state = "waiting" } }
+severity  = "normal"
+explain   = "macOS updates are waiting: {message}"
+remedy    = ["record:mac_updates_waiting"]
+expect    = "Flynn installs the updates when it suits him"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

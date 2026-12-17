@@ -7,21 +7,28 @@
 /// list as the text of the "one of" fix; tests keep the two equal and keep
 /// every name known to the parser.
 pub const OPS: &[(&str, u32)] = &[
-    ("create", 2),
-    ("capture", 2),
-    ("update", 2),
+    ("create", 3),
+    ("capture", 3),
+    ("update", 4),
     ("move", 1),
-    ("link", 1),
-    ("unlink", 1),
+    ("link", 2),
+    ("unlink", 2),
     ("attach", 1),
     ("detach", 1),
     ("revise", 1),
-    ("close", 2),
-    ("reopen", 1),
+    ("close", 3),
+    ("reopen", 2),
     ("void", 1),
     ("tag", 2),
     ("untag", 2),
-    ("ask", 1),
+    ("ask", 2),
     ("answer", 1),
     ("for_each", 1),
+    // Ops of `apply`, the comment tool and the server, not of the plan parser
+    // below: see `OUTSIDE_THE_PARSER` in plan.rs (FT-718).
+    ("comment", 1),
+    ("confirm_words", 1),
+    ("device", 1),
+    ("mark_seen", 1),
+    ("undo", 2),
 ];

@@ -1,0 +1,12 @@
+# Starter playbook: container_died (Services). Design v2 section 4.
+[playbook.container_died]
+match     = { source = "docker", template = "container die *" }
+confirm   = ["container_stopped:{container}"]
+severity  = "normal"
+explain   = "Container {container} died: {message}"
+remedy    = ["start_container:{container}", "verify:container_running:{container}"]
+expect    = "{container} is running again"
+cooldown  = "10m"
+max_tries = 3
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

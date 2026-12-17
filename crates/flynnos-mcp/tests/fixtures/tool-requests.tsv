@@ -32,6 +32,11 @@ history	list recent changes to FT-12 newest first
 history	follow the feed of every change
 history	what did people edit on these items
 history	audit trail for an item
+recall	how did we write the TABLE SD card last time
+recall	check the past status updates for the drive story
+recall	do it like we did before for the Pi
+recall	where is the procedure for flashing the card
+recall	have we tried this before
 plan	preview what happens if I close these tickets
 plan	create an epic with child tasks in one batch
 plan	what would change if I update the status of FT-5
@@ -85,3 +90,33 @@ upload	store this PDF manual as a file
 upload	add the scan in my downloads folder as an attachment
 upload	upload these three files
 plan	attach the uploaded file to FT-12
+device	run a command on my raspberry pi over ssh
+device	install updates on the linux server
+device	restart a service on the mac
+device	which of my devices are up or off
+device	stop the long job that runs on the pi
+device_copy	back up a folder from the pi to arcade before a wipe
+device_copy	put a file from arcade on a device
+device_copy	copy files between a device and arcade
+home_assistant	turn on the porch light
+home_assistant	make an automation in Home Assistant
+home_assistant	add a card to the dashboard
+home_assistant	which sensors and switches are in the garage
+home_assistant	show the history of a sensor
+home_assistant	run the good night scene
+home_assistant	turn off the lights in the kitchen area
+home_assistant	why did this automation not run, look at its trace
+screen	look at the screen of the computer on the PiKVM
+screen	take a screenshot of my Mac and read it to me
+screen	click the button and type into the window
+screen	open a website on my computer with the mouse and keyboard
+screen	put this image in as a USB stick
+screen	press the power button of the PC
+screen	test the sign in page like a real user, with a picture per step
+tv	show this ticket on the living room TV
+tv	put the YouTube video on the big TV
+tv	pair the new Fire TV stick so you can show things on it
+tv	show this web page on the kitchen TV
+tv	show this photo on the TV
+tv	put page 3 of the manual PDF on the TV
+find	list the tickets I touched today

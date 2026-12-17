@@ -1,0 +1,50 @@
+[package]
+name = "tentacle"
+version = "0.3.2"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The Tentacle (FT-792): Kora's probe on each Linux device. Runs as its own unprivileged user; collects the journal, the kernel log, udev, systemd, Docker, SMART, /proc and /sys metrics, packages, network and optional app checks; scrubs, learns templates, deduplicates, runs the local detectors and the starter playbooks in warn mode; spools on disk and pushes signed batches to Kora. Linux only; other systems build but refuse to run."
+license.workspace = true
+
+[[bin]]
+name = "tentacle"
+path = "src/main.rs"
+
+[dependencies]
+# The shared brain library: wire types, the scrubber, Drain, the detectors,
+# the planner and the starter playbook pack. Don't re-invent them.
+kora-core = { path = "../kora-core" }
+# The batch JSON, the spool lines, the journal and Docker JSON, smartctl -j.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# /etc/tentacle/tentacle.toml and the dependency map (parse only). Already in
+# the lock file; same features as the other crates.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# The device key (ed25519): key generation from the OS random source, PKCS#8
+# storage and batch signatures. ring is already vetted in this workspace
+# (flynnos-webauthn, flynnos-periscope; F-051.4 covers its C and assembly), so
+# no second crypto stack is added.
+ring = "0.17"
+# HTTPS POST to Kora. ureq is a small blocking client (no async runtime), the
+# same one eero-reader and PERISCOPE already use, with rustls on the ring
+# provider and the Mozilla roots compiled in; a pinned CA file can replace the
+# roots for Kora's own certificate. No openssl.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# ureq's own `rustls` feature picks aws-lc (C, needs cmake); we pick `ring`
+# and hand it to ureq in src/push.rs, as eero-reader does.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The udev netlink socket (AF_NETLINK, NETLINK_KOBJECT_UEVENT) and statvfs for
+# disk fill. Plain bindings, already in the tree; no libsystemd, no libudev.
+libc = "0.2"
+# SIGTERM and SIGINT set a flag so the Tentacle saves its state and exits
+# cleanly (the Proving Ground stops it with SIGTERM). Already used by
+# flynnos-platform; pure Rust over libc.
+signal-hook = "0.4"
+
+[dev-dependencies]
+# Kora's own ingest code (crates/kora, FT-793), so a test checks the batch
+# this crate sends against the caps, shape check and signature check Kora
+# uses. The batch type itself is shared through kora-core (FT-815). Test
+# only: the device binary does not link the server.
+kora = { path = "../kora" }

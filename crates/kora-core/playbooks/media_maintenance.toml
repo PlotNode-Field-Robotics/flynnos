@@ -1,0 +1,12 @@
+# Starter playbook: media_maintenance (Media). Design v2 section 4.
+[playbook.media_maintenance]
+match     = { source = "app", template = "maintenance window open*", fields = { flow = "nuc_media" } }
+confirm   = ["jellyfin_idle:30m", "imports_idle:sonarr"]
+severity  = "normal"
+explain   = "The quiet window opened and the media box is idle: graceful maintenance."
+remedy    = ["run_maintenance:nuc_media"]
+expect    = "everything that was running before is back, updated, and verified in order"
+cooldown  = "20h"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

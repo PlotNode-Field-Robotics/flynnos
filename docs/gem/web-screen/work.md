@@ -1,25 +1,42 @@
 ---
 id: work
 kind: web-screen
-summary: "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)"
+summary: Who is working on what right now, what waits on Flynn, what is blocked, what is next and what is due
 spec_hash: 4ae8eb9efc16c19e
 ---
 
 # work
 
-Where are we, without opening Claude: `/work` (All screens, then Work). It is one index over the ledger, not a copy of it, and it only reads.
+Address: `/work`
 
-- **Working now:** each live hold with who has it (the agent and its session), the items it holds and how long the hold lasts. A hold's secret is never sent.
-- **Waiting on Flynn:** the things only you can answer or decide.
-- **Blocked:** what cannot start, with the open item it waits on. A blocker that is a private record is counted ("and 1 more blocker not shown here") and never named.
-- **Next up:** what is ready to start, most urgent first, in the same order the agents' brief gives.
-- **Overdue** and **Due soon:** with their dates.
-- **Projects:** one card per open project, with how many of its steps are done and how many items of each group belong to it. Each row also names its project.
+Work answers "where are we" without opening Claude. It lists open tickets in groups, so you can see in one look who has hold of what, what needs you, and what is stuck. It only reads: nothing here changes a ticket. It is not in the side menu; open All screens, then Work.
 
-Every row shows its id, title, status, project and when it last changed, and is a link to its item page (`/i/FT-1`). A group with nothing in it says so. Titles are plain text only; a record whose title is private, and every person record, never appears here or in a count.
+## What you can do
 
-The page shows when the server read the ledger. If a refresh fails, the last answer stays and is marked stale with its real age; nothing is made up in its place.
+- **See who is working.** Working now lists each hold an agent has taken on tickets: the agent, its session, the tickets it holds, and how many minutes the hold has left. Other sessions leave those tickets alone until it ends.
+- **See what needs you.** Waiting on Flynn lists tickets that wait for your answer or decision.
+- **See what is stuck.** Blocked lists tickets that cannot start, each with the open ticket it waits on. A blocker you may not see is counted as "And N more blockers not shown here", never named.
+- **See what to do next.** Next up lists open tickets that nothing blocks, nobody holds, and that have no open ticket under them, most urgent first. This is the same order Claude's own brief uses.
+- **See dates.** Overdue and Due soon list tickets with their due dates.
+- **See the projects.** Projects has one card for each open project: how much of its steps are done, and how many of its tickets are in each group above.
+- **Open a ticket.** Every row shows the ticket's id, title, project, due date, status and when it last changed. Pressing a row opens its page.
 
-Example: in the morning, open Work on the phone: one agent is holding the pump wiring job for another 20 minutes, two things wait on you, and one ticket is blocked on the wiring job.
+Each group shows its first 25 rows and then "And N more". A group with nothing in it says so, such as "Nothing is blocked." The ticket list itself is in Views, from the Tickets entry in the menu.
 
-Why: you should not have to remember which board or chat has the current status. The groups come from the same rules the agents' brief uses, so the Portal and Claude never disagree about what is ready or blocked.
+## Example
+
+In the morning you open Work. One agent holds the pump wiring ticket for another 20 minutes. Two tickets wait on you. One ticket is blocked on the wiring ticket, and Next up starts with a ticket due tomorrow.
+
+## When something goes wrong
+
+- **Offline or the server is down:** the first time, the page says "Cannot load the work overview" and tries again by itself. After a good load, the last answer stays on screen marked "Stale: cannot refresh", with its real age. Nothing is invented in its place.
+- **A ticket is missing:** records that are people or private never appear here, and they are left out of every count.
+
+The page asks again every 30 seconds while it is visible, and soon after any change.
+
+## See also
+
+- [Home](../web-screen/home.md): what changed since you last looked
+- [Item](../web-screen/item.md): the page a row opens
+- [Tickets](../web-screen/views.md): the full ticket list
+- [claim](../mcp-tool/claim.md): how an agent takes hold of a ticket

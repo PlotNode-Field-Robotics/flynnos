@@ -177,7 +177,7 @@ export function sayError(e: unknown): string {
       case 'duplicate_credential':
         return 'That passkey is already enrolled.';
       case 'reauth_required':
-        return 'A fresh Face ID check is needed first. Try again.';
+        return 'A fresh passkey check is needed first. Try again.';
       case 'last_passkey':
         return 'This is the last passkey. Add another before removing it, or you would be locked out.';
       case 'not_found':

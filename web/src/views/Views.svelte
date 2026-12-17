@@ -60,6 +60,7 @@
   // sheet (lib/NewTicket.svelte), with the same form inside.
   import { onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
+  import BlockedMark from '../lib/BlockedMark.svelte';
   import Board from '../lib/Board.svelte';
   import BulkBar from '../lib/BulkBar.svelte';
   import Calendar from '../lib/Calendar.svelte';
@@ -91,12 +92,14 @@
   } from '../lib/ticketSplit.svelte';
   import {
     ALL,
+    BLOCKED,
     EPICS_KEY,
     LANES,
     PRIORITIES,
     STATUS_GROUP_WORDS,
     areaGroups,
     areaLabels,
+    blockedText,
     areaOf,
     clockText,
     dueOf,
@@ -104,7 +107,9 @@
     dueText,
     emptyGroupText,
     groupByParent,
+    isBlocked,
     isLane,
+    leaveQuestion,
     isStatusGroup,
     isTicket,
     laneOf,
@@ -228,6 +233,8 @@
   let composeFrom: string | null = null;
   /** Something is typed in the pane's form. */
   let formDirty = $state(false);
+  /** The form's ticket may have been made, with no clear answer yet: its subject. */
+  let maybeMade = $state('');
 
   // ---- the resizable split (FT-669) ----
   /** The list's width as kept (it is held to the limits of the window when drawn). */
@@ -449,8 +456,9 @@
   const statusChoices = $derived<[string, string][]>([
     ['', 'Open'],
     [ALL, 'All'],
+    [BLOCKED, 'Blocked'],
     ...STATUS_GROUP_WORDS,
-    ...(tFilter.status !== '' && tFilter.status !== ALL && !isStatusGroup(tFilter.status)
+    ...(tFilter.status !== '' && tFilter.status !== ALL && tFilter.status !== BLOCKED && !isStatusGroup(tFilter.status)
       ? [[tFilter.status, statusWord(tFilter.status)] as [string, string]]
       : []),
   ]);
@@ -581,8 +589,6 @@
     return () => removeEventListener('keydown', onKey);
   });
 
-  const DISCARD = 'Discard this new ticket? What you typed is lost.';
-
   /** New: the form in the right pane on a wide window, the sheet on a phone. */
   function startNew() {
     createdNote = '';
@@ -626,7 +632,7 @@
   function guardRow(e: MouseEvent) {
     if (!composing || !formDirty) return;
     if (!(e.target instanceof Element) || !e.target.closest('a[data-ticket], a[data-epic]')) return;
-    if (confirm(DISCARD)) {
+    if (confirm(leaveQuestion(maybeMade))) {
       formDirty = false;
       return;
     }
@@ -636,7 +642,7 @@
 
   /** The Categories link: ask before a ticket being typed is lost. */
   function guardLeave(e: MouseEvent) {
-    if (composing && formDirty && !confirm(DISCARD)) {
+    if (composing && formDirty && !confirm(leaveQuestion(maybeMade))) {
       e.preventDefault();
       return;
     }
@@ -1273,7 +1279,7 @@
                   <!-- two controls side by side: the number opens the epic; the button's hit area is the rest of the heading (FT-689) -->
                   {@const epic = byId.get(g.key)}
                   <div class="ghead split2" class:sel={openId === g.key} data-group={g.key}>
-                    <button class="fold" type="button" aria-expanded={open} aria-label={count} onclick={() => toggleGroup(g.key)}
+                    <button class="fold" type="button" aria-expanded={open} aria-label={count} title={epic && isBlocked(epic) ? blockedText(epic.blockedBy, epic.otherBlockers) : undefined} onclick={() => toggleGroup(g.key)}
                       >{@render chevron(open)}<span class="gname">{g.title}</span></button
                     >
                     <a
@@ -1289,6 +1295,7 @@
                     </a>
                     {#if epic?.parent}<span class="gid">in {epic.parent}</span>{/if}
                     {#if epic && needsYou(epic) === true}<span class="gneed">needs you</span>{/if}
+                    {#if epic && isBlocked(epic)}<span class="gblk"><BlockedMark by={epic.blockedBy} other={epic.otherBlockers} /></span>{/if}
                     <span class="n" aria-hidden="true">{g.rows.length}</span>
                   </div>
                 {/if}
@@ -1350,7 +1357,7 @@
       </div>
       <section class="detail" aria-label={composing && !openId ? 'New ticket' : 'Open ticket'} data-ticket-pane>
         {#if composing && !openId}
-          <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} oncancel={cancelNew} oncreated={created} />
+          <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} bind:maybeMade oncancel={cancelNew} oncreated={created} />
         {:else if openId}
           <Item />
         {:else}
@@ -1448,6 +1455,7 @@
     <span class="t">{i.title || '(untitled)'}</span>
     <span class="meta">
       {#if i.status}<span class="st g-{group ?? 'none'}" data-status-group={group ?? 'none'}>{statusWord(i.status)}</span>{/if}
+      <BlockedMark by={i.blockedBy} other={i.otherBlockers} />
       <KindIcon kind={i.kind} />
       {#if areaOf(i)}<span class="km">{areaOf(i)}</span>{/if}
       {#if waits && waits.trim() !== 'owner'}<span class="on">on: {waitingText(waits)}</span>{/if}
@@ -2077,6 +2085,7 @@
 
   .split2 .n,
   .split2 .gid,
+  .gblk,
   .gneed {
     align-self: center;
   }
@@ -2089,6 +2098,12 @@
     border: 1px solid color-mix(in srgb, var(--needs) 45%, transparent);
     border-radius: 5px;
     padding: 0 6px;
+  }
+
+  .gblk {
+    flex: none;
+    display: flex;
+    margin-right: var(--sp-2);
   }
 
   .gempty {

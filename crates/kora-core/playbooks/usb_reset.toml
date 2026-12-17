@@ -1,0 +1,11 @@
+# Starter playbook: usb_reset (Storage). Design v2 section 4.
+[playbook.usb_reset]
+match     = { source = "kernel", template = "usb * reset * USB device number*" }
+severity  = "low"
+incident  = "group by usb_port for 1h"
+explain   = "A USB device was reset (often before a drop): {message}"
+remedy    = ["record:usb_reset"]
+expect    = "nothing; it is counted, and a burst raises the drive's risk"
+cooldown  = "1h"
+max_tries = 1
+mode      = "observe"

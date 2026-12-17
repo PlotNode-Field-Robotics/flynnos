@@ -1,0 +1,15 @@
+# Playbook: kvmd_down (PiKVM). FT-821 P5: kvmd, kvmd-otg, kvmd-nginx or
+# kvmd-janus failed or is looping. Unit state comes from the systemd
+# collector; the pikvm role comes from the device's map (dist/pikvm/map.toml).
+# Record only: Kora never restarts kvmd on its own, because a kvmd-otg
+# restart drops the target machine's USB keyboard, mouse and drive.
+[playbook.kvmd_down]
+match     = { source = "systemd", unit = "kvmd*", min_severity = "warning", device_role = "pikvm" }
+severity  = "high"
+explain   = "{unit} on the PiKVM failed or is looping: {message}"
+remedy    = ["record:kvmd_down"]
+expect    = "Flynn looks at kvmd; the remote screen and keyboard may be out until then"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

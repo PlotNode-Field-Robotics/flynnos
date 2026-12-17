@@ -1,0 +1,16 @@
+# Playbook: mac_kernel_panic (macOS). FT-821 M8. The Tentacle's `oslog`
+# collector (M3) turns each unified-log line into a journal event with
+# os = "macos" and the process name in `identifier`. A kernel line about a
+# panic ("panic(cpu ...)", "Kernel panic", "Panic report"; the glob is
+# case-sensitive, so it matches "anic") is recorded. Record, alert and
+# ticket only: nothing on the Mac is changed (macOS has no tentacle-act).
+[playbook.mac_kernel_panic]
+match     = { source = "journal", template = "*anic*", fields = { os = "macos", identifier = "kernel" } }
+severity  = "high"
+explain   = "The Mac's kernel reported a panic: {message}"
+remedy    = ["record:mac_kernel_panic"]
+expect    = "Flynn reads the panic report and looks for a pattern (hardware, a driver, an update)"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

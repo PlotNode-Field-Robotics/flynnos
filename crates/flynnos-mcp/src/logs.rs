@@ -135,7 +135,7 @@ fn filter_of(args: &Value) -> Result<(Filter, Option<u64>), Vec<ArgError>> {
             None => {
                 errs.push(aerr(
                     "/filter/since",
-                    "since is the cursor (an integer) an earlier answer returned",
+                    "since is the cursor (an integer) an earlier answer returned, or a row's touched (else seq)",
                 ));
                 None
             }
@@ -199,6 +199,11 @@ where
             "level": e.level.as_str(),
             "message": redact::redact_message(&e.message),
         });
+        // filter.since follows `touched`, which a repeat or an ack moves past
+        // `seq`: show it when it differs so a row's own number can be sent (FT-648)
+        if e.touched != e.seq {
+            o["touched"] = json!(e.touched);
+        }
         if !fields.is_empty() {
             o["fields"] = Value::Object(fields);
         }

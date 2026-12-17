@@ -20,6 +20,20 @@
 //! * The body is streamed from the file in small chunks, never read whole,
 //!   and a file over [`MAX_BLOB_BYTES`] is refused (413). At most
 //!   [`MAX_BLOB_STREAMS`] downloads run at once; the next gets 503 `busy`.
+//!
+//! **Size variants (Codex C1, FT-1028).** `?w=400` or `?w=1200` (the only
+//! query this route takes, see [`VARIANT_WIDTHS`]) asks for a picture scaled
+//! to that width, as a PNG, for the article reader's thumbnails and figures.
+//! The source makes it ([`BlobSource::variant`]: the daemon's jailed preview
+//! worker and its cache); the same visibility rule applies, and only a
+//! picture the browser may show inline has variants. A source without them
+//! answers 503 `unavailable`, and the page falls back to the original.
+//!
+//! **PDF pages (Codex C7, FT-1034).** `?page=N&w=400` or `?page=N&w=1200`
+//! asks for page N of a PDF drawn as a PNG ([`BlobSource::page`], the same
+//! jailed worker), for the reader's page viewer and file cards. The answer
+//! carries `X-Page-Count`, the document's page count. A page past the end,
+//! or a file that is not a PDF, is the same 404.
 
 use crate::routes::{ApiState, admit, reply};
 use axum::body::{Body, Bytes};
@@ -65,11 +79,90 @@ pub enum BlobAnswer {
     NotFound,
 }
 
+/// The widths a size variant may have, in pixels. A short fixed list, so the
+/// cache holds at most this many variants of one picture.
+pub const VARIANT_WIDTHS: &[u32] = &[400, 1200];
+/// The biggest variant sent; a bigger answer is refused, not streamed.
+pub const MAX_VARIANT_BYTES: usize = 16 * 1024 * 1024;
+
+/// What the source says about a size variant.
+#[derive(Debug)]
+pub enum VariantAnswer {
+    /// The picture at that width, PNG bytes (the worker made and checked them).
+    Png(Vec<u8>),
+    /// Unknown, hidden, or not a picture the browser may show: the same 404.
+    NotFound,
+    /// No worker here, it is busy, or it failed: ask again later (503).
+    Unavailable,
+}
+
+/// The highest page a query may name (a sanity bound; the worker checks the
+/// real page count).
+pub const MAX_QUERY_PAGE: u32 = 20_000;
+
+/// What the source says about one page of a PDF.
+#[derive(Debug)]
+pub enum PageAnswer {
+    /// The page drawn at that width (PNG bytes) and the document's page count.
+    Png { png: Vec<u8>, pages: u32 },
+    /// Unknown, hidden, not a PDF, or past the last page: the same 404.
+    NotFound,
+    /// No worker here, it is busy, or it failed: ask again later (503).
+    Unavailable,
+}
+
 /// Where a visible blob's bytes come from. Blocking.
 pub trait BlobSource: Send + Sync + 'static {
     /// The blob with this hash (the route has checked it is 64 lowercase hex
     /// digits), only if it is attached to an item the Portal may show.
     fn blob(&self, hex: &str) -> BlobAnswer;
+
+    /// The picture with this hash scaled to `width` (one of
+    /// [`VARIANT_WIDTHS`]), under the same rule as [`BlobSource::blob`]. A
+    /// source with no preview worker has none.
+    fn variant(&self, _hex: &str, _width: u32) -> VariantAnswer {
+        VariantAnswer::Unavailable
+    }
+
+    /// Page `page` (from 1) of the PDF with this hash drawn `width` pixels
+    /// wide (one of [`VARIANT_WIDTHS`]), under the same rule as
+    /// [`BlobSource::blob`]. A source with no preview worker has none.
+    fn page(&self, _hex: &str, _page: u32, _width: u32) -> PageAnswer {
+        PageAnswer::Unavailable
+    }
+}
+
+/// What a query asks for: a size variant (`w=W`) or a PDF page
+/// (`page=N&w=W`). Exactly those spellings, in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Variant(u32),
+    Page(u32, u32),
+}
+
+pub(crate) fn wanted(query: &str) -> Option<Wanted> {
+    if let Some(w) = variant_width(query) {
+        return Some(Wanted::Variant(w));
+    }
+    let rest = query.strip_prefix("page=")?;
+    let (n, w) = rest.split_once('&')?;
+    // plain decimal with no sign or leading zero, so each page has one spelling
+    if n.is_empty() || n.len() > 5 || n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = n.parse().ok()?;
+    if n > MAX_QUERY_PAGE {
+        return None;
+    }
+    Some(Wanted::Page(n, variant_width(w)?))
+}
+
+/// The width a query asks for: exactly `w=` and one of [`VARIANT_WIDTHS`].
+/// `None` for any other query.
+pub(crate) fn variant_width(query: &str) -> Option<u32> {
+    // the exact text, so `w=0400` or `w=+400` is not another spelling of 400
+    let w = query.strip_prefix("w=")?;
+    VARIANT_WIDTHS.iter().copied().find(|n| n.to_string() == w)
 }
 
 /// 64 lowercase hex digits.
@@ -218,11 +311,76 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             StatusCode::BAD_REQUEST,
             json!({"error": "bad_hash", "message": "a file id is 64 lowercase hex digits"}),
         )
-    } else if req.uri().query().is_some() {
-        reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "bad_query", "message": "this route takes no query"}),
-        )
+    } else if let Some(q) = req.uri().query() {
+        match wanted(q) {
+            None => reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "bad_query", "message": "the query is w=400 or w=1200, or page=N&w=400 or page=N&w=1200"}),
+            ),
+            Some(Wanted::Page(n, w)) => {
+                // the slot is held while the worker runs, even when the client goes away
+                match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    source.page(&hex, n, w)
+                })
+                .await
+                {
+                    Ok(PageAnswer::Png { png, pages }) => {
+                        let mut r = variant_reply(png);
+                        if r.status() == StatusCode::OK
+                            && let Ok(v) = HeaderValue::from_str(&pages.to_string())
+                        {
+                            r.headers_mut()
+                                .insert(header::HeaderName::from_static("x-page-count"), v);
+                        }
+                        r
+                    }
+                    Ok(PageAnswer::NotFound) => {
+                        reply(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+                    }
+                    Ok(PageAnswer::Unavailable) => {
+                        let mut r = reply(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": "unavailable", "message": "the page cannot be drawn right now; open the file"}),
+                        );
+                        r.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                        r
+                    }
+                    Err(_) => reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "internal"}),
+                    ),
+                }
+            }
+            Some(Wanted::Variant(w)) => {
+                // the slot is held while the worker runs, even when the client goes away
+                match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    source.variant(&hex, w)
+                })
+                .await
+                {
+                    Ok(VariantAnswer::Png(png)) => variant_reply(png),
+                    Ok(VariantAnswer::NotFound) => {
+                        reply(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+                    }
+                    Ok(VariantAnswer::Unavailable) => {
+                        let mut r = reply(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": "unavailable", "message": "no smaller picture right now; use the original"}),
+                        );
+                        r.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                        r
+                    }
+                    Err(_) => reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "internal"}),
+                    ),
+                }
+            }
+        }
     } else {
         match tokio::task::spawn_blocking(move || source.blob(&hex)).await {
             Ok(BlobAnswer::Found(f)) => stream(f, permit),
@@ -234,6 +392,51 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
         }
     };
     crate::gate::with_cookie(r, &access)
+}
+
+/// A size variant: a PNG the worker made, with the same strict headers as a
+/// download. Content-addressed, so the bytes for one hash and width never
+/// change; the browser may keep it for an hour, privately (the file may be
+/// hidden later, so never longer and never in a shared cache).
+fn variant_reply(png: Vec<u8>) -> Response {
+    if png.len() > MAX_VARIANT_BYTES || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "unavailable", "message": "no smaller picture right now; use the original"}),
+        );
+    }
+    let len = png.len();
+    let mut r = Response::new(Body::from(png));
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline; filename=\"picture.png\""),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    r
 }
 
 fn stream(f: BlobFile, permit: OwnedSemaphorePermit) -> Response {
@@ -323,6 +526,56 @@ mod tests {
             format!("{}/", "a".repeat(63)),
         ] {
             assert!(!hash_shape_ok(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_page_query_has_one_spelling() {
+        assert_eq!(wanted("w=400"), Some(Wanted::Variant(400)));
+        assert_eq!(wanted("page=1&w=400"), Some(Wanted::Page(1, 400)));
+        assert_eq!(wanted("page=12&w=1200"), Some(Wanted::Page(12, 1200)));
+        assert_eq!(wanted("page=20000&w=400"), Some(Wanted::Page(20_000, 400)));
+        for q in [
+            "page=0&w=400",
+            "page=01&w=400",
+            "page=20001&w=400",
+            "page=99999999999&w=400",
+            "page=1",
+            "page=1&w=401",
+            "page=1&w=400&x=1",
+            "w=400&page=1",
+            "page=+1&w=400",
+            "page=-1&w=400",
+            "page=&w=400",
+            "page=1 &w=400",
+            "Page=1&w=400",
+            "page=1&&w=400",
+        ] {
+            assert_eq!(wanted(q), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn only_the_listed_widths_are_a_variant() {
+        assert_eq!(variant_width("w=400"), Some(400));
+        assert_eq!(variant_width("w=1200"), Some(1200));
+        for q in [
+            "",
+            "w=",
+            "w=401",
+            "w=0",
+            "w=2048",
+            "w=-400",
+            "w=400&w=1200",
+            "w=400&x=1",
+            "x=1",
+            "W=400",
+            "w=+400",
+            "w=0400",
+            "w=400 ",
+            "w=99999999999999999999",
+        ] {
+            assert_eq!(variant_width(q), None, "{q}");
         }
     }
 

@@ -413,6 +413,31 @@ fn remote_mcp_end_to_end_on_localhost() {
     );
     assert_eq!(applied["isError"], false, "{applied}");
 
+    // a file through the connector: upload stores it, and the readers of
+    // stored files (resources/read here, tv with a file) find it in the same
+    // blob store, not "this server has no blob store" (FT-756)
+    let text = "synthetic file for the remote blob store";
+    let b64 = flynnos_mcp::blobs::base64_encode(text.as_bytes());
+    let up = call(
+        &at,
+        15,
+        "upload",
+        serde_json::json!({"files":[{"base64": b64, "filename": "note.txt"}], "idempotency_key": "key-e2e-blob1"}),
+    );
+    assert_eq!(up["isError"], false, "{up}");
+    let blob = up["structuredContent"]["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no blob id: {up}"))
+        .to_string();
+    let hex = blob.strip_prefix("blob:sha256:").unwrap();
+    let read = mcp(
+        port,
+        &at,
+        serde_json::json!({"jsonrpc":"2.0","id":16,"method":"resources/read","params":{"uri": format!("flynn://blob/sha256:{hex}")}}),
+    )
+    .json();
+    assert_eq!(read["result"]["contents"][0]["blob"], b64, "{read}");
+
     // a refresh-token exchange: a new pair
     let n = http(
         port,

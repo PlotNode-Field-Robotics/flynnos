@@ -1,20 +1,41 @@
 ---
 id: security
 kind: web-screen
-summary: Passkeys, signed-in devices, agent tokens and the Chrome extension's tokens; revoke; sign out
+summary: Shows who and what can get into your Portal, and lets you take any of it away: passkeys, signed-in devices, agent tokens and the Chrome extension
 spec_hash: 610c0a653d065625
 ---
 
 # security
 
-Passkeys, who is signed in, agent tokens and the Chrome extension's tokens, at `/security` (All screens, then Security). Each list shows names and dates, never a secret.
+Address: `/security`
 
-- **Passkeys:** each device's passkey with when it was added and last used. **Remove** asks for a fresh Face ID check first. The last passkey cannot be removed (you would be locked out). **Add a passkey** also asks for a fresh check, then makes the new one.
-- **Signed in now:** this device and any others, with when they last did something. **End** signs another device out (no extra check).
-- **Agent tokens:** what each agent may do and when it last did. **Revoke** asks for a fresh Face ID check.
-- **Chrome extension:** each live token of the extension (see `ext-authorize`), with its scopes and when it ends (30 minutes after the tap). **End** stops it at once, with no extra check, because it only takes access away; **End all** appears when there are several.
-- **Sign out** ends this session. **Sign out everywhere** ends every session, after you confirm. If captures are still waiting to send (see Capture), both first warn how many will be lost, because they are kept only on this device; Cancel keeps them, and signing out is the only thing that clears them.
+Security lists everything that can get into the Portal. It shows names and dates, never a secret. Open it from Settings, from Profile, or from All screens (shortcut `g y`).
 
-Example: a phone is lost. Make a recovery link on the server, open it on the new phone, then on this page remove the old passkey and end the old session.
+## What you can do
 
-Why: you should see exactly who and what can get into your Portal, and take any of it away from your phone. A fresh check means a stolen, still-signed-in phone cannot quietly remove your passkeys. Every action here has a visible button (touch first), and a shortcut only as a desktop extra.
+- **See your Passkeys.** Each shows its name, when it was added and last used, and "synced" if it is backed up. Remove asks for a fresh passkey check ("Remove with a passkey check"). The last passkey cannot be removed, or you would be locked out.
+- **Add a passkey.** Name the new device (up to 40 characters) and press Add the passkey. You are asked twice: first to check it is you, with a passkey you already have (a tablet or computer without one can use your phone), then to make the new passkey with Face ID, Touch ID, a fingerprint or a security key.
+- **See who is Signed in now.** Each row says "This device" or "Another device", the passkey it used, and when it started and was last seen. End signs another device out, with no extra check. The row's id is the one the owner command `flynnosd owner approval-device` takes.
+- **Check Agent tokens.** Each shows its label, the agent, what it may do, who approved it, and when it was last used. Revoke asks for a fresh passkey check ("Revoke with a passkey check").
+- **Check the Chrome extension.** Each live token shows its rights, when it was connected, and when it ends. End stops it now with no extra check. End all shows when there is more than one.
+- **Sign out.** Sign out ends this session. Sign out everywhere ends every session, including this one, after you confirm with "Yes, sign out everywhere". Passkeys stay.
+
+If captures are still waiting to send, signing out first says "N unsent captures will be lost" and offers Sign out and lose them or Cancel. They are kept only on this device, and signing out is the only thing that clears them.
+
+## Example
+
+Your phone is lost. The owner makes a recovery link on the server and you open it on the new phone. On Security, you press Remove next to the old phone's passkey and answer Face ID. Then you press End next to the old phone under Signed in now.
+
+## When something goes wrong
+
+- **Offline or no answer:** the page says "Cannot load this page. Check the connection and open it again." A change that cannot reach the server shows the reason and changes nothing.
+- **The last passkey:** removing it is refused. Add another first.
+- **Passkey check cancelled:** nothing changes. Press the button again.
+
+## See also
+
+- [Enrol](../web-screen/enrol.md): make a passkey from a recovery link
+- [Ext authorize](../web-screen/ext-authorize.md): how an extension connects
+- [Approve](../web-screen/approve.md): the iPhone that approves power changes
+- [Capture](../web-screen/capture.md): the unsent captures
+- [flynnosd owner approval-device](../cli/flynnosd_owner_approval-device.md): choose the approval iPhone

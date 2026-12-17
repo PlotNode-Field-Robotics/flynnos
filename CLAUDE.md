@@ -8,8 +8,7 @@
 - If FlynnOS is unreachable, say so in one line, only read and think, and list what you could not record.
 
 
-FlynnOS is a normal Rust workspace with normal CI. Read `README.md` first for
-what it is, the crates and the stage table.
+FlynnOS is a normal Rust workspace with normal CI.
 
 ## Rules that survive from before
 

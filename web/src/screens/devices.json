@@ -1,0 +1,15 @@
+{
+  "id": "devices",
+  "path": "/devices",
+  "order": 45,
+  "label": "Devices",
+  "hint": "Your own devices: up or off, how to reach them, and what was run on them",
+  "component": "Devices",
+  "show": "refused",
+  "menu": {
+    "key": "devices",
+    "icon": "devices",
+    "group": "more",
+    "order": 35
+  }
+}

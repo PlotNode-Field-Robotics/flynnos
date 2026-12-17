@@ -976,9 +976,22 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         &agent(),
         json!([
             {"op":"create","kind":"decision","fields":{"title":"old"}},
-            {"op":"create","kind":"decision","fields":{"title":"new"}},
-            {"op":"create","kind":"legacy_decision","fields":{"title":"history","heading":"D-001: history","md":"text"}}
+            {"op":"create","kind":"decision","fields":{"title":"new"}}
         ]),
+    ));
+    // FT-970: a legacy decision comes from an importer, never an agent
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"create","kind":"legacy_decision","fields":{"title":"junk","md":"x"}}]),
+        ),
+        &["RC-014"],
+    );
+    ok(run(
+        &t,
+        &Principal::mcp("copy", "n0"),
+        json!([{"op":"create","kind":"legacy_decision","fields":{"title":"history","heading":"D-001: history","md":"text"}}]),
     ));
     ok(run(
         &t,
@@ -1015,7 +1028,7 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
     );
     let c = ok(run(
         &t,
-        &agent(),
+        &Principal::mcp("copy", "n0"),
         json!([{"op":"create","kind":"legacy_decision","fields":{"title":"imported","md":"v1",
             "import_key":"ea:docs/decisions.md#D-002","import_hash":"h1"}}]),
     ));
@@ -1055,15 +1068,24 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         &copy,
         json!([upd(&t, &r, json!({"import_hash":"h9"}))]),
     ));
-    // nor hidden, and a checkpoint is never changed
+    // an imported one is never hidden, even by the owner; nor by an agent
     refused(
         run(
             &t,
             &owner(&t),
+            json!([{"op":"void","id":d2,"expected_version":ver(&t,&d2)}]),
+        ),
+        &["RC-014"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
             json!([{"op":"void","id":"D-1","expected_version":ver(&t,"D-1")}]),
         ),
         &["RC-014"],
     );
+    // and a checkpoint is never changed
     let c = ok(run(
         &t,
         &agent(),
@@ -1086,6 +1108,45 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         ),
         &["RC-014"],
     );
+    // FT-970: the owner may take away a legacy decision that no import
+    // brought in (one written by hand)
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"void","id":"D-1","expected_version":ver(&t,"D-1")}]),
+    ));
+}
+
+/// FT-970: a junk checkpoint can go: its own writer voids it within the
+/// undo window, the owner any time; another agent never, and nobody edits
+/// one. The refusal names the field that changed.
+#[test]
+fn a_checkpoint_is_voided_by_its_writer_or_the_owner() {
+    let t = boot();
+    let mk = |who: &Principal| {
+        let c = ok(run(
+            &t,
+            who,
+            json!([{"op":"create","kind":"checkpoint","fields":{"summary":"s"}}]),
+        ));
+        flynnos_items::ids::display(c.created[0].0)
+    };
+    let void = |id: &str| json!([{"op":"void","id":id,"expected_version":ver(&t,id)}]);
+    let a = mk(&agent());
+    let e = run(
+        &t,
+        &agent(),
+        json!([upd(&t, &a, json!({"summary":"edited"}))]),
+    )
+    .expect_err("an edit is refused");
+    assert!(e.contains("RC-014") && e.contains("summary"), "{e}");
+    refused(
+        run(&t, &Principal::mcp("desk-a", "d1"), void(&a)),
+        &["RC-014"],
+    );
+    ok(run(&t, &agent(), void(&a)));
+    let b = mk(&agent());
+    ok(run(&t, &owner(&t), void(&b)));
 }
 
 #[test]
@@ -1412,5 +1473,113 @@ fn the_form_label_is_the_form_writes_alone() {
         &t,
         &agent(),
         json!([{"op":"create","kind":"decision","fields":{"title":"about relayed_form_yes"}}]),
+    ));
+}
+
+/// FT-1076 (RC-016): a decided decision is the owner's record, whoever wrote
+/// it. An agent may not void it or change its title, body, words or status;
+/// it may add an addendum, its reading and tags. The importer and the owner
+/// may still change it.
+#[test]
+fn a_decided_decision_is_the_owners_record() {
+    let t = boot();
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"decision","fields":{"title":"synthetic decision",
+            "status":"decided","decided_at":"2026-12-08","source":"synthetic chat",
+            "body":"the decided points"}}]),
+    ));
+    let d = flynnos_items::ids::display(c.created[0].0);
+    for set in [
+        json!({"title":"QA"}),
+        json!({"body":"changed"}),
+        json!({"words":"new words","words_label":"relayed"}),
+        json!({"status":"withdrawn"}),
+        json!({"outcome":"something else"}),
+    ] {
+        refused(
+            run(&t, &agent(), json!([upd(&t, &d, set.clone())])),
+            &["RC-016"],
+        );
+    }
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"update","id":d,"expected_version":ver(&t,&d),"unset":["body"]}]),
+        ),
+        &["RC-016"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"void","id":d,"expected_version":ver(&t,&d),"reason":"x"}]),
+        ),
+        &["RC-016"],
+    );
+    // the agent's own reading, tags and a new addendum stay open
+    let first = json!({"title":"later","body":"an addendum"});
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(
+            &t,
+            &d,
+            json!({"reading":"what it means","tags":["qa"],"addenda":[first.clone()]})
+        )]),
+    ));
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(
+            &t,
+            &d,
+            json!({"addenda":[first.clone(),{"title":"again","body":"one more"}]})
+        )]),
+    ));
+    // but the addenda there stay
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(
+                &t,
+                &d,
+                json!({"addenda":[{"title":"later","body":"rewritten"}]})
+            )]),
+        ),
+        &["RC-016"],
+    );
+    assert_eq!(field(&t, &d, "title"), json!("synthetic decision"));
+    // an undecided decision is still anyone's to edit
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"decision","fields":{"title":"open one"}}]),
+    ));
+    let p = flynnos_items::ids::display(c.created[0].0);
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &p, json!({"title":"open one, renamed"}))]),
+    ));
+    // the importer and the owner may change a decided one
+    let importer = Principal::mcp("importer", "imp-1");
+    ok(run(
+        &t,
+        &importer,
+        json!([upd(&t, &d, json!({"body":"reimported points"}))]),
+    ));
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([upd(&t, &d, json!({"title":"renamed by the owner"}))]),
+    ));
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"void","id":d,"expected_version":ver(&t,&d),"reason":"synthetic"}]),
     ));
 }

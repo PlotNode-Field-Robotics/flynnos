@@ -1,20 +1,38 @@
 ---
 id: decisions
 kind: web-screen
-summary: Decisions: the register, read only, with Flynn's words kept apart from Claude's reading
+summary: Read what Flynn decided, with his exact words kept apart from Claude's reading of them
 spec_hash: f9f3dc768171d40f
 ---
 
 # decisions
 
-The decision register, at `/decisions` (All screens, then Decisions). It is read only: decisions are made in chat, and this screen shows what was written down.
+Address: `/decisions`
 
-- **The list:** every decision with its number, status and date, newest first. A box searches the titles and the text (every word you type must appear), and a status menu narrows it: decided, being discussed, suggested, rejected, withdrawn, recorded earlier, or superseded.
-- **Superseded decisions stay.** One that a later decision replaced is greyed and marked, with a link to what replaced it. Nothing is hidden or deleted.
-- **A suggestion is never a decision.** The status is written out in words: "A suggestion, not decided" and "Being discussed, not decided" are shown as such.
-- **A decision:** the question, then **Flynn's exact words** in one block and **Claude's reading** in a separate block. The words are shown exactly as stored, with a label of who stands behind them: typed by Flynn, confirmed by Flynn, or "said in chat, relayed by Claude" (not confirmed yet). Then the options, the outcome, what it supersedes or amends, and its links. Everything is shown as plain text.
-- Fields marked sensitive, and person records, are never sent to this screen.
+Decisions is the register of what was decided. Open it when you ask "what did I decide about this?". It is read only: decisions are made in chat, and this screen only shows what was written down.
 
-Example: search "generator", open the decision, read his words, then see in the next block what Claude took them to mean.
+## What you can do
 
-Why: "what did I decide?" should be answered with his own words, and an agent's interpretation must never pass for them (RL-18, RL-19, RL-20). Every control is at least 44 px, and the screen has no write action at all.
+- **Browse.** Each row shows the number, a status, the date and the title. A line says how many decisions there are, and "the newest are shown" if the list was cut.
+- **Search.** The box Search decisions takes a word, a number or a title. Every word you type must appear in the title or the text.
+- **Filter by status.** The Status menu has All statuses, Decided, Being discussed, Suggested, Rejected, Withdrawn, Recorded earlier and Superseded.
+- **Trust the status.** A suggestion is never shown as a decision: the row says "A suggestion, not decided" or "Being discussed, not decided". A decision that a later one replaced stays in the list, greyed, marked Superseded, with "Replaced by" and a link.
+- **Open one.** You get the question, then "Flynn's exact words" as one block, and "Claude's reading" as a separate block. The words are shown exactly as stored, with who stands behind them: typed by Flynn, written by an agent and confirmed by Flynn, or "Said in chat, relayed by Claude. Flynn has not confirmed these words yet." Then come the options, the outcome, what it supersedes or amends, and its links. All Decisions goes back to the list.
+
+Fields marked sensitive and person records are never shown here.
+
+## Example
+
+You search "generator" and open the decision. You read his words first, in their block. Then you read in the next block what Claude took them to mean, and see that it is Claude's reading and not his.
+
+## When something goes wrong
+
+- **Offline or no answer:** the list says "The decisions could not be loaded. Check the connection and try again." An open decision that cannot be loaded says so too.
+- **No match:** the list says nothing matched. Clear the search or choose All statuses.
+- **A number that does not exist:** the page says "Not found" with Back to the list.
+
+## See also
+
+- [Item](../web-screen/item.md): open a record a decision links to
+- [Search](../web-screen/search.md): find tickets
+- [decision](../item-kind/decision.md): the record kind
