@@ -1844,6 +1844,14 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
             Severity::Info,
             "2026-01-02 03:04:05: New connection from 192.0.2.1:40000 on port 1883 failed: timeout",
         ),
+        // Indented body lines that mention a failure.
+        line(bms, true, Severity::Error, "    error: disk full"),
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "  | ConnectionRefusedError: [Errno 111] Connect call failed",
+        ),
         // An indented line from a process outside a container.
         line("someservice", false, Severity::Error, "    indented"),
     ];

@@ -21,7 +21,9 @@
 //!   container prints one journal line at a time ("Traceback (most recent
 //!   call last):", the indented `File ...` and source lines, the `^^^`
 //!   markers). The line that names the error before it and the exception
-//!   line after it are kept; only the body is counted, per container.
+//!   line after it are kept, and so is a body line that mentions a failure
+//!   (other than a frame's `File "..."` line); the rest is counted, per
+//!   container.
 
 use std::collections::BTreeMap;
 
@@ -74,6 +76,13 @@ pub fn traceback_body(msg: &str) -> bool {
         return false;
     }
     let t = m.trim();
+    // An indented line that mentions a failure (an exception inside an
+    // exception group, a multi-line error message) is kept; a frame's
+    // `File "..."` location line is not text about the failure.
+    let lower = t.to_ascii_lowercase();
+    if !t.starts_with("File \"") && NEVER_DROP.iter().any(|w| lower.contains(w)) {
+        return false;
+    }
     t.is_empty()
         || m.starts_with([' ', '\t'])
         || t == "Traceback (most recent call last):"
@@ -220,6 +229,8 @@ mod tests {
             "13:16:40 ERROR [x] Stack: Traceback (most recent call last):",
             "ValueError: bad",
             "EOFError",
+            "    error: disk full",
+            "  | ConnectionRefusedError: [Errno 111] Connect call failed",
             "\u{1b}[31m2026-01-02 03:04:05 ERROR (MainThread) [x] boom",
         ] {
             assert!(!traceback_body(m), "{m:?}");
