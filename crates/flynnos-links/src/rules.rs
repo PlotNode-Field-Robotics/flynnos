@@ -246,7 +246,7 @@ impl LinkTable {
             "replaces another item of the same family",
         );
 
-        let sparked = rule(
+        let mut sparked = rule(
             "sparked",
             "sparked",
             "sparked by",
@@ -254,6 +254,8 @@ impl LinkTable {
             vec![p("FT")],
             "where an idea or ticket came from",
         );
+        // the line of a note a ticket was made from, as a quote (FT-866)
+        sparked.anchor = true;
 
         let mut references = rule(
             "references",

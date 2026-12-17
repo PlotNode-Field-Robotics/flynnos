@@ -519,3 +519,45 @@ fn only_flynn_writes_a_portal_or_capture_source() {
         json!([upd(&t, &his, json!({"tags":["shed"]}))]),
     ));
 }
+
+/// FT-866 (Notes N7): an agent makes a ticket from one line of Flynn's
+/// note in one plan: a create, and a sparked link from the note whose
+/// anchor quotes the line. The note's text is byte for byte the same after.
+#[test]
+fn a_line_of_flynns_note_becomes_a_ticket_and_the_note_is_unchanged() {
+    let t = boot();
+    let body = "Shed\n- [ ] fix the gate latch\n- [ ] paint";
+    let nt = create_note(&t, &flynn(), json!({"title": "Shed", "body": body}));
+    let before = (field(&t, &nt, "title"), field(&t, &nt, "body"));
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([
+            {"op":"create","kind":"task","as":"$t","fields":{"subject":"fix the gate latch","origin_note":nt}},
+            {"op":"link","from":nt,"type":"sparked","to":"$t","anchor":{"quote":"- [ ] fix the gate latch"}}
+        ]),
+    ));
+    let ft = c.created[0].0;
+    assert_eq!((field(&t, &nt, "title"), field(&t, &nt, "body")), before);
+    assert_eq!(field(&t, &nt, "body"), json!(body));
+    let n = id(&t, &nt);
+    t.reader().read(|v, _| {
+        let l = v
+            .links_out(n)
+            .into_iter()
+            .find(|l| l.ty == "sparked")
+            .expect("a sparked link");
+        assert_eq!(l.to.to_string(), display(ft));
+        assert_eq!(l.anchor, Some(json!({"quote": "- [ ] fix the gate latch"})));
+        assert_eq!(v.items[&ft].fields["origin_note"], json!(nt));
+    });
+    // an anchor still goes only on references and sparked links
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"link","from":nt,"type":"relates","to":display(ft),"anchor":{"quote":"x"}}]),
+        ),
+        &["takes no anchor"],
+    );
+}
