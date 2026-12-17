@@ -1408,6 +1408,11 @@ impl<'a> Parser<'a> {
                     .chunks(MAX_TARGETS)
                     .map(|c| {
                         let mut w = o["where"].as_object().cloned().unwrap_or_default();
+                        // the ids are the exact selection: a filter on id
+                        // beside them is refused, so it goes
+                        if let Some(Value::Object(f)) = w.get_mut("filter") {
+                            f.remove("id");
+                        }
                         w.insert(
                             "ids".into(),
                             json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
