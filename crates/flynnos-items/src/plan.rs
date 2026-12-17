@@ -3380,6 +3380,16 @@ impl<'a> Sim<'a> {
                 && let Some(g) = oc.items.get(&id)
                 && v.item_gen.get(&id) != Some(g)
             {
+                // the caller took it again itself: present the new claim
+                if c.holder.agent == oc.holder.agent && c.holder.session == oc.holder.session {
+                    self.errp(Problem::new(
+                        path,
+                        "stale_generation",
+                        format!("claim cl-{} no longer holds {}: your newer claim cl-{} does; present that one", oc.no, self.id_s(id), c.no),
+                    )
+                    .fix(format!("plan again with claim cl-{} and its token", c.no)));
+                    return false;
+                }
                 // FT-1074: the same holder block as locked, so the caller
                 // can tell another chat from its own retry
                 self.errp(Problem::new(
