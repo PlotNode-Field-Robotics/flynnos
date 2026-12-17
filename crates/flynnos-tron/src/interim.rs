@@ -1642,7 +1642,10 @@ where
             .fix("comment on a ticket"));
         }
         match o.get("body").and_then(Value::as_str) {
-            Some(b) if !b.trim().is_empty() && b.chars().count() <= MAX_INLINE_COMMENT_CHARS => {
+            Some(b)
+                if flynnos_items::store::has_visible(b)
+                    && b.chars().count() <= MAX_INLINE_COMMENT_CHARS =>
+            {
                 Ok((id, b.to_owned()))
             }
             _ => Err(Problem::new(

@@ -120,6 +120,21 @@ impl Failure {
     }
 }
 
+/// Whether `s` has a character a reader can see: not only spaces, control
+/// characters and zero-width or other invisible format characters (a
+/// comment of zero-width spaces shows as empty, FT-1080).
+pub fn has_visible(s: &str) -> bool {
+    s.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c,
+                '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}'
+                | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}')
+    })
+}
+
 /// What is wrong with a list of comments (item, body) against `view`: an
 /// item that does not exist (named with its prefix, FT-599) or a body of the
 /// wrong length, each at `/comments/<i>/...`.
@@ -134,7 +149,7 @@ fn comment_problems(view: &View, comments: &[(u64, String)]) -> Vec<Problem> {
             ));
         }
         let n = body.chars().count();
-        if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
+        if n == 0 || n > MAX_COMMENT_CHARS || !has_visible(body) {
             problems.push(Problem::new(
                 format!("/comments/{i}/body"),
                 "invalid_argument",
@@ -1137,7 +1152,7 @@ where
             }
         }
         let n = body.chars().count();
-        if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
+        if n == 0 || n > MAX_COMMENT_CHARS || !has_visible(body) {
             return Err(Failure::new(
                 "invalid_argument",
                 format!("body must be 1 to {MAX_COMMENT_CHARS} characters and not blank"),

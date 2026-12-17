@@ -592,6 +592,19 @@ where
         let mut errs = Vec::new();
         validate::coerce_integers(&def.schema, &mut args);
         validate::check(&def.schema, &args, "", &mut errs);
+        // a key of spaces or hidden characters cannot be told from another
+        // one (FT-1080)
+        if args
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| !flynnos_items::store::has_visible(k))
+        {
+            errs.push(validate::ArgError {
+                argument: "/idempotency_key".into(),
+                code: "invalid_argument",
+                message: "idempotency_key needs visible characters, not only spaces or hidden ones: use a new key such as k-<8 to 128 characters>".into(),
+            });
+        }
         if !errs.is_empty() {
             return arg_refused(def, &errs);
         }
