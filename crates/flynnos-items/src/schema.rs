@@ -641,6 +641,39 @@ fn digits(s: &str, n: usize) -> Option<u32> {
     (s.len() == n && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
 }
 
+/// The JSON type of `v`, in words, for a refusal (FT-1078).
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "true or false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// A date of the right shape (`YYYY-MM-DD`, a month 1 to 12) whose day the
+/// month does not have: `2026-02-30`, `2027-02-29` (FT-1078).
+fn no_such_day(s: &str) -> bool {
+    let d = s.get(..10).unwrap_or("");
+    let shaped = d.len() == 10
+        && d.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+        && d.get(5..7)
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_some_and(|m| (1..=12).contains(&m))
+        && d.get(8..10)
+            .and_then(|x| x.parse::<u32>().ok())
+            .is_some_and(|x| (1..=31).contains(&x));
+    shaped && !valid_date(d)
+}
+
 fn valid_date(s: &str) -> bool {
     let (Some(y), Some(m), Some(d)) = (
         s.get(0..4).and_then(|x| digits(x, 4)),
@@ -1083,7 +1116,16 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         }),
         FieldType::Enum(values) => one(match v.as_str() {
             Some(s) if values.iter().any(|x| x == s) => None,
-            _ => Some(
+            // the wrong type is the cause, not an empty text (FT-1078)
+            None => Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} must be text, got {}", name, json_type(v)),
+                )
+                .fix(format!("send one of these as text: {}", values.join(", "))),
+            ),
+            Some(_) => Some(
                 Problem::new(
                     path,
                     "invalid_argument",
@@ -1133,10 +1175,14 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                         Some(s) => format!("{s:?}"),
                         None => x.to_string(),
                     })
-                    .take(3)
                     .collect();
+                let more = match badt.len().saturating_sub(3) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                let badt: Vec<String> = badt.into_iter().take(3).collect();
                 bad(format!(
-                    "{} must be a list of slugs; not a slug: {}. A slug is lower-case letters, digits and hyphens, at most 40, not starting with a hyphen",
+                    "{} must be a list of slugs; not a slug: {}{more}. A slug is lower-case letters, digits and hyphens, at most 40, not starting with a hyphen",
                     name,
                     badt.join(", ")
                 ))
@@ -1148,6 +1194,15 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         }),
         FieldType::When => one(match v.as_str() {
             Some(s) if valid_when(s) => None,
+            // the right shape, but no such day (FT-1078)
+            Some(s) if no_such_day(s) => Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} {:?} is not a day on the calendar", name, s.get(..10).unwrap_or(s)),
+                )
+                .fix("check the day of the month: February has 28 days, 29 in a leap year; April, June, September and November have 30"),
+            ),
             _ => Some(
                 Problem::new(
                     path,
@@ -1872,6 +1927,49 @@ mod tests {
                 .contains("JSON value true or false")
         );
         assert!(check_value(&spec, &json!(true), "/f/flag").is_empty());
+    }
+
+    /// FT-1078: a refusal names the real cause: the wrong type, a day the
+    /// month does not have, and how many bad tags it did not list.
+    #[test]
+    fn a_refusal_names_the_real_cause() {
+        let pri = FieldSpec::new(
+            "priority",
+            FieldType::Enum(vec!["low".into(), "normal".into()]),
+            false,
+            "how urgent",
+        );
+        let p = check_value(&pri, &json!(3), "/f/priority");
+        assert!(p[0].message.contains("must be text, got a number"), "{p:?}");
+        assert!(!format!("{p:?}").contains("\"\""), "{p:?}");
+        let p = check_value(&pri, &json!(true), "/f/priority");
+        assert!(p[0].message.contains("got true or false"), "{p:?}");
+        // a text that is no value still gets the old fix
+        let p = check_value(&pri, &json!("nromal"), "/f/priority");
+        assert_eq!(p[0].fix.as_deref(), Some("use \"normal\""));
+
+        let due = FieldSpec::new("due", FieldType::When, false, "when");
+        for d in ["2026-02-30", "2027-02-29", "2026-04-31T10:00Z"] {
+            let p = check_value(&due, &json!(d), "/f/due");
+            assert!(
+                p[0].message.contains("not a day on the calendar"),
+                "{d}: {p:?}"
+            );
+        }
+        assert!(check_value(&due, &json!("2028-02-29"), "/f/due").is_empty());
+        let p = check_value(&due, &json!("next week"), "/f/due");
+        assert!(p[0].message.contains("must be a date"), "{p:?}");
+
+        let tags = FieldSpec::new(
+            "tags",
+            FieldType::SlugList { max_items: 20 },
+            false,
+            "labels",
+        );
+        let p = check_value(&tags, &json!(["A", "B", "C", "D", "E"]), "/f/tags");
+        assert!(p[0].message.contains("and 2 more"), "{p:?}");
+        let p = check_value(&tags, &json!(["A"]), "/f/tags");
+        assert!(!p[0].message.contains("more"), "{p:?}");
     }
 
     #[test]
