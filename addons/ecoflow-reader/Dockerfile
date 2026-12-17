@@ -11,7 +11,7 @@
 # Both images are pinned by digest (multi-arch indexes: amd64 and arm64).
 # No BUILD_FROM argument: the image is built here, not by the Supervisor, and a
 # plain FROM line is what Dependabot (docker, /addons/ecoflow-reader) can update.
-FROM docker.io/library/rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS build
+FROM docker.io/library/rust:1.99-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS build
 # No TLS stack (plain-TCP MQTT to the local broker), so musl-dev is enough.
 RUN apk add --no-cache musl-dev
 WORKDIR /src
