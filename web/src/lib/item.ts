@@ -163,6 +163,28 @@ export interface ArticleView {
   files: ArticleFile[];
   current: number;
   versions: ArticleVersion[];
+  /**
+   * The oldest version a rollback may go back to: never past Flynn's own
+   * words (C6, FT-1033). Null: none at all (a words article). Absent from an
+   * older server: the page offers no rollback.
+   */
+  rollback_floor?: number | null;
+}
+
+/** GET /api/v1/items/{id}?at=N: a Codex article as it stood at version N, its files as they were then. */
+export interface ArticleAt {
+  id: string;
+  at: number;
+  current: number;
+  t: number;
+  by: string;
+  prov: Prov;
+  title: string | null;
+  article: Omit<ArticleView, 'versions' | 'rollback_floor'>;
+}
+
+export function getArticleAt(id: string, at: number, signal?: AbortSignal): Promise<ArticleAt> {
+  return getJson<ArticleAt>(`/items/${encodeURIComponent(id)}?at=${at}`, signal);
 }
 
 /** One comment on an item, oldest first. The text is plain, never HTML. */

@@ -835,10 +835,11 @@ fn review_receipts_are_flynns_and_bound_to_a_version() {
     assert_eq!(c["review"], "unchecked");
     assert_eq!(c["review_detail"]["since"], v);
     assert_eq!(c["review_detail"]["read"], 1);
-    // an agent's rollback leaves the receipt alone (and is allowed)
+    // an agent's rollback leaves the receipt alone (and is allowed); it
+    // goes back no further than his own edit (C6, FT-1033)
     t.run(
-        json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id),
-        "reason":"back to the first text"}]),
+        json!([{"op":"rollback_article","id":id,"to":3,"expected_version":t.v(&id),
+        "reason":"back to his text"}]),
     );
     assert_eq!(t.item(&id).fields["reviewed"], 1);
     // the owner path reads it again; the landing lists what is unchecked
@@ -846,4 +847,83 @@ fn review_receipts_are_flynns_and_bound_to_a_version() {
     t.run_owner(json!([{"op":"review_article","id":id,"expected_version":t.v(&id)}]));
     assert_eq!(t.computed(&id)["review"], "checked");
     assert_eq!(t.reg("@codex")["needs"]["unchecked_count"], 0);
+}
+
+/// C6 (FT-1033): a rollback never touches Flynn's own words or marks: not
+/// past a version he wrote, never a words article, and his pin, star and
+/// flynn-saw claims stay as they are.
+#[test]
+fn rollback_never_undoes_flynns_words_or_marks() {
+    let t = boot();
+    let id = t.article(json!({"title":"Meter","body":"one"}));
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"two"}}]));
+    // v3: Flynn writes the body himself on the Portal
+    t.run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"body":"his words"}}]))
+        .unwrap();
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"agent again"},"reason":"tidy"}]));
+    // v5: he pins and stars it; v6: he marks it read
+    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"pinned":true,"favorite":true}}]));
+    t.run_portal(json!([{"op":"review_article","id":id,"expected_version":t.v(&id)}]))
+        .unwrap();
+    let floor = t
+        .tron
+        .reader()
+        .read(|v, _| {
+            let n = flynnos_codex::util::parse_id(&id).unwrap();
+            flynnos_codex::versions::rollback_floor(v, v.items.get(&n).unwrap())
+        })
+        .unwrap();
+    // his marks (pin, star, receipt) do not raise the floor; his body edit does
+    assert_eq!(floor, 3);
+    // past his edit: refused, for an agent and for the Portal alike
+    let r =
+        t.refused(json!([{"op":"rollback_article","id":id,"to":2,"expected_version":t.v(&id)}]));
+    assert!(first_problem(&r).contains("Flynn's own edit"), "{r:?}");
+    let r = t
+        .run_portal(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]))
+        .unwrap_err();
+    assert!(first_problem(&r).contains("Flynn's own edit"), "{r:?}");
+    // back to his own version: allowed, and his pin, star and receipt stay
+    t.run(json!([{"op":"rollback_article","id":id,"to":3,"expected_version":t.v(&id)}]));
+    let it = t.item(&id);
+    assert_eq!(it.fields["body"], "his words");
+    assert_eq!(it.fields["pinned"], true);
+    assert_eq!(it.fields["favorite"], true);
+    assert!(it.fields.get("reviewed").is_some());
+}
+
+#[test]
+fn rollback_keeps_flynn_saw_claims() {
+    let t = boot();
+    let id = t.article(json!({"title":"Meter","body":"one",
+        "claims":[{"text":"10 A max","mark":"source-says"}]}));
+    // an older stored list (before CDX-014) where the mark was already set
+    // is out of reach here, so check the rule through the Portal: Flynn marks
+    // the claim, then an agent edits, and a rollback to his version keeps it
+    t.run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"id":"c1","text":"10 A max","mark":"flynn-saw"}]}}]))
+        .unwrap();
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"why":"w"}}]));
+    t.run(json!([{"op":"rollback_article","id":id,"to":2,"expected_version":t.v(&id)}]));
+    let it = t.item(&id);
+    assert_eq!(it.fields["claims"][0]["mark"], "flynn-saw");
+    assert!(it.fields.get("why").is_none());
+}
+
+#[test]
+fn claims_on_rollback_put_his_marks_back() {
+    use flynnos_codex::versions::claims_on_rollback;
+    let old = json!([{"id":"c1","text":"a","mark":"source-says"},{"id":"c2","text":"b"}]);
+    let now = json!([{"id":"c1","text":"a","mark":"flynn-saw"},{"id":"c3","text":"c","mark":"flynn-saw"},
+        {"id":"c4","text":"d","mark":"tested"}]);
+    let out = claims_on_rollback(Some(&old), Some(&now)).unwrap();
+    assert_eq!(out[0]["mark"], "flynn-saw");
+    assert_eq!(out[1]["id"], "c2");
+    assert_eq!(out[2]["id"], "c3");
+    assert_eq!(out.as_array().unwrap().len(), 3);
+    // nothing of his now: the old list as it was, or none
+    assert_eq!(claims_on_rollback(Some(&old), None), Some(old.clone()));
+    assert_eq!(claims_on_rollback(None, None), None);
 }

@@ -19,13 +19,14 @@
   // narrow box (a phone, a split pane) the rail drops and the infobox sits
   // above the text.
   import type { Snippet } from 'svelte';
+  import ArticleHistory from './ArticleHistory.svelte';
   import Lightbox from './Lightbox.svelte';
   import Markdown from './Markdown.svelte';
   import Picture from './Picture.svelte';
   import { blocks, safeHref, type Figure } from './markdown';
   import { sourcesDiffer } from './claims';
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
-  import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleClaim, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
+  import { MARK, PROV, sizeText, type ArticleApplies, type ArticleClaim, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
     article,
@@ -37,9 +38,15 @@
     attachOrder = [],
     tail,
     tailSections = [],
+    v = '',
+    onchanged,
   }: {
     article: ArticleView;
     id: string;
+    /** The item's version token as read (`v:7`): the history's rollback is pinned to it. */
+    v?: string;
+    /** Called after the history writes a rollback, so the page reads the item again. */
+    onchanged?: () => void;
     title: string;
     provenance: { by: string; prov: Prov };
     updated: number;
@@ -87,7 +94,7 @@
     });
     if (otherFiles.length || pics.all.length) out.push({ id: 'a-files', label: 'Files', sub: false });
     if (article.claims.length) out.push({ id: 'a-claims', label: `Claims (${article.claims.length})`, sub: false });
-    out.push({ id: 'a-versions', label: 'Versions', sub: false });
+    out.push({ id: 'a-versions', label: 'History', sub: false });
     for (const t of tailSections) out.push({ ...t, sub: false });
     return out;
   });
@@ -286,7 +293,7 @@
       <button type="button" class="on" onclick={() => root?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>Read</button>
       {#if article.claims.length}<button type="button" onclick={() => go('a-claims')}>Claims <span class="c">{article.claims.length}</span></button>{/if}
       {#if article.files.length}<button type="button" onclick={() => go('a-files')}>Files <span class="c">{article.files.length}</span></button>{/if}
-      <button type="button" onclick={() => go('a-versions')}>Versions <span class="c">{article.versions.length}</span></button>
+      <button type="button" onclick={() => go('a-versions')}>History <span class="c">{article.versions.length}</span></button>
       {#each tailSections as t (t.id)}<button type="button" onclick={() => go(t.id)}>{t.label}</button>{/each}
     </div>
 
@@ -455,24 +462,7 @@
         </section>
       {/if}
 
-      <section class="body" aria-labelledby="a-versions">
-        <h2 id="a-versions">Versions</h2>
-        {#if article.versions.length === 0}
-          <p class="quiet">No text versions are recorded.</p>
-        {:else}
-          <ol class="versions" data-testid="versions">
-            {#each article.versions as v (v.v)}
-              <li data-testid="version-row" data-current={v.v === article.current}>
-                <span class="vnum mono">v{v.v}</span>
-                <span>{WHAT[v.what] ?? v.what}{v.fields.length ? `: ${v.fields.join(', ')}` : ''}</span>
-                <span class="prov" data-prov={v.prov} title={PROV[v.prov].means}>{PROV[v.prov].word}{v.prov === 'flynn' ? '' : `, ${v.by}`}</span>
-                <span class="hint">{when.format(new Date(v.t))}</span>
-                {#if v.v === article.current}<span class="hint">current</span>{/if}
-              </li>
-            {/each}
-          </ol>
-        {/if}
-      </section>
+      <ArticleHistory {id} {v} {title} {article} {onchanged} />
 
       {#if tail}<div class="tail body">{@render tail()}</div>{/if}
     </div>
@@ -921,8 +911,7 @@
     cursor: pointer;
   }
 
-  .claims,
-  .versions {
+  .claims {
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
@@ -1083,28 +1072,8 @@
     background: var(--needs-soft);
   }
 
-  .versions li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: var(--sp-1) var(--sp-3);
-    max-width: none;
-    padding-bottom: var(--sp-2);
-    border-bottom: 1px solid var(--line);
-  }
-
-  .vnum {
-    color: var(--live);
-  }
-
   .mono {
     font-family: var(--font-mono);
-  }
-
-  .prov {
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    border-bottom: 1px dotted var(--line-strong);
   }
 
   .tail {
