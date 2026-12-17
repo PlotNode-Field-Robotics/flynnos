@@ -19,7 +19,7 @@
   import { filesByName, findPicture, hexOf, type Pictures } from './codex';
   import { getItem, MARK, type ClaimMark, type ItemResponse } from './item';
   import { failText, isConflict, saveOp as save } from './ticketEdit';
-  import { changed, draftOf, LABEL, LIMITS, newClaim, problems, rebase, saveOp, take, type Draft, type DraftClaim, type EditField } from './articleEdit';
+  import { changed, draftOf, EDIT_FIELDS, LABEL, LIMITS, newClaim, problems, rebase, same, saveOp, take, type Draft, type DraftClaim, type EditField } from './articleEdit';
 
   let {
     item,
@@ -40,7 +40,9 @@
   let base = $state<Draft>(structuredClone(first.draft));
   let draft = $state<Draft>(structuredClone(first.draft));
 
-  const exact = $derived(new Set(item.article?.exact ?? []));
+  // what may be written back: from the version the save is pinned to, never
+  // from a newer page refresh (that version's fields are not in the draft yet)
+  let exact = $state(new Set(untrack(() => item.article?.exact ?? [])));
   const editable = (f: EditField) => exact.has(f);
 
   const dirty = $derived(changed(base, draft));
@@ -84,10 +86,23 @@
     }
     const now = draftOf(fresh);
     if (!now) return false;
+    // a field the newer version holds as not shown in full is never sent:
+    // it takes their value as shown (and never saves it), and a change of
+    // mine to it cannot be kept
+    const nowExact = new Set(fresh.article?.exact ?? []);
+    const lost = EDIT_FIELDS.filter((f) => !nowExact.has(f) && !same(base, draft, f));
     const r = rebase(base, draft, now);
+    for (const f of EDIT_FIELDS) if (!nowExact.has(f)) take(r.draft, now, f);
+    exact = nowExact;
     draft = r.draft;
-    taken = r.taken;
-    conflicts = r.conflicts;
+    taken = r.taken.filter((f) => nowExact.has(f));
+    conflicts = r.conflicts.filter((f) => nowExact.has(f));
+    if (lost.length) {
+      phase = {
+        s: 'failed',
+        text: `Your change to ${lost.map((f) => LABEL[f].toLowerCase()).join(', ')} could not be kept: the newer version holds something the Portal does not show in full. Nothing was saved. Ask Claude to change it.`,
+      };
+    }
     theirs = r.conflicts.length ? { v: fresh.v, by: fresh.provenance.by, draft: now } : null;
     base = structuredClone(now);
     baseV = fresh.v;
@@ -115,7 +130,7 @@
       if (isConflict(e)) {
         phase = { s: 'idle' };
         if (!(await catchUp())) return;
-        if (!conflicts.length) phase = { s: 'failed', text: 'Someone saved a newer version while you edited. Their changes to other fields are in now; nothing of yours was lost. Look, then save again.' };
+        if (!conflicts.length && phase.s === 'idle') phase = { s: 'failed', text: 'Someone saved a newer version while you edited. Their changes to other fields are in now; nothing of yours was lost. Look, then save again.' };
       } else {
         phase = { s: 'failed', text: failText(e) };
       }
@@ -207,7 +222,7 @@
 
   {#snippet locked(f: EditField)}
     <p class="locked" data-testid="locked" data-field={f}>
-      This holds a record the Portal does not show by name, so it cannot be saved from here without losing it. Ask Claude to change it.
+      The Portal cannot save this as shown: it holds something the page does not show in full (a record it does not name, or a field this article does not have). Ask Claude to change it.
     </p>
   {/snippet}
 

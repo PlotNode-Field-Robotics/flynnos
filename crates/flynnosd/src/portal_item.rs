@@ -1238,16 +1238,23 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
     };
     let claim_as_is = |c: &Value| -> bool {
         let Some(o) = c.as_object() else { return false };
+        // shown as stored: within the clip, no hidden id, and not blank (the
+        // editor drops a blank source or applies value, which would change it)
         let short = |v: &Value, max: usize| {
-            v.as_str()
-                .is_some_and(|t| t.chars().count() <= max && scrub(t, &hidden) == t)
+            v.as_str().is_some_and(|t| {
+                !t.is_empty() && t.chars().count() <= max && scrub(t, &hidden) == t
+            })
         };
-        // a claim from before ids would be sent back with a guessed id
+        // a claim from before ids would be sent back with a guessed id; one
+        // with no text is not shown, one with no mark is shown unmarked
         o.get("id")
             .and_then(Value::as_str)
             .is_some_and(|i| flynnos_codex::claim_ids::number(i).is_some())
+            && o.get("text").is_some_and(Value::is_string)
+            && o.get("mark").is_some()
             && o.iter().all(|(k, v)| match k.as_str() {
-                "id" | "at" => true,
+                "id" => true,
+                "at" => v.is_i64(),
                 "text" => short(v, MAX_SHORT * 3),
                 "mark" => v.as_str().is_some_and(|m| MARKS.contains(&m)),
                 "source" => short(v, MAX_SHORT),
@@ -1260,7 +1267,8 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
             })
     };
     let mut exact: Vec<&str> = Vec::new();
-    if title_of(spec, it).is_some() && as_is("title", MAX_TITLE) {
+    // the heading the page shows must come from the title field itself
+    if it.fields.get("title").is_some_and(Value::is_string) && as_is("title", MAX_TITLE) {
         exact.push("title");
     }
     for (name, max) in [("why", MAX_SHORT), ("body", MAX_BODY), ("notes", MAX_NOTES)] {
@@ -2418,6 +2426,21 @@ mod tests {
                 .unwrap()
                 .contains(&json!("claims"))
         );
+        // claims the page shows differently from how they are stored
+        for bad in [
+            json!({"id": "c1", "mark": "tested"}),
+            json!({"id": "c1", "text": "no mark"}),
+            json!({"id": "c1", "text": "x", "mark": "tested", "at": 1.5}),
+            json!({"id": "c1", "text": "x", "mark": "tested", "source": ""}),
+            json!({"id": "c1", "text": "x", "mark": "tested", "applies": {"model": ""}}),
+            json!({"text": "x", "mark": "tested"}),
+        ] {
+            let it = v.items.get_mut(&id).unwrap();
+            it.fields.insert("claims".into(), json!([bad.clone()]));
+            let out = render(&s, &v, id, 0).unwrap();
+            let exact = out["article"]["exact"].as_array().unwrap();
+            assert!(!exact.contains(&json!("claims")), "{bad}");
+        }
     }
 
     #[test]

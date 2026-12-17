@@ -169,3 +169,26 @@ test('cancel with changes asks a second press; nothing is sent', async ({ page }
   await expect(page.getByTestId('article-why')).toContainText('Kept for the bench');
   expect(state.commands).toHaveLength(0);
 });
+
+test('a field the newer version holds as not shown in full is never saved, and a change to it is said lost', async ({ page }) => {
+  const state = await open(article())(page);
+  await page.getByTestId('article-edit-open').click();
+  await page.getByTestId('edit-body').fill('# Wiring\n\nMine.');
+  await page.getByTestId('edit-title').fill('A new title');
+  // version 4 put a hidden record into the text: the page shows it scrubbed and not exact
+  const d = state.detail['CDX-1'] as ReturnType<typeof article>;
+  d.v = 'v:4';
+  d.article.current = 4;
+  d.article.body = '# Wiring\n\nAsk [hidden].';
+  d.article.exact = ['title', 'why', 'notes', 'claims'];
+  await page.getByTestId('edit-save').click();
+  await expect(page.getByTestId('edit-failed')).toContainText('Your change to text could not be kept');
+  await expect(page.getByTestId('edit-conflicts')).toHaveCount(0);
+  await expect(page.locator('[data-testid="locked"][data-field="body"]')).toBeVisible();
+  // the title is still mine, and saving now sends it alone, pinned to version 4
+  await page.getByTestId('edit-save').click();
+  await expect(page.getByTestId('article-saved')).toHaveText('Saved: version 5.');
+  const op = lastOp(state);
+  expect(op.expected_version).toBe('v:4');
+  expect(op.set).toEqual({ title: 'A new title' });
+});
