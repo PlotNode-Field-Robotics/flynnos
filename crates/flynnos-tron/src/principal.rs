@@ -101,6 +101,15 @@ impl Principal {
         Self::make(agent, session, Role::FormAgent, Channel::Mcp)
     }
 
+    /// The MCP server's own `device` accept handler, writing the accept's ops
+    /// after the agent relays Flynn's yes (FT-1075): role `agent_accept`, an
+    /// agent in every gate, never the owner, and the only non-owner caller
+    /// RC-042 lets make an SSH device ready. Only that handler calls this; no
+    /// request, op, Portal route or import can reach it.
+    pub fn mcp_accept(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::AcceptAgent, Channel::Mcp)
+    }
+
     /// A person writing through a trusted app on the MCP server (the Mac
     /// app): recorded as role `human`, so the ledger tells it from an agent,
     /// but never the owner. Every op and rule gate treats it as an agent

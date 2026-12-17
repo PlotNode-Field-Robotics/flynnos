@@ -69,7 +69,7 @@ fn hex(b: u8) -> Option<u8> {
 
 /// Percent-decode a query value (`+` is a space). `None` when the escapes are
 /// broken or the bytes are not UTF-8.
-fn decode(v: &str) -> Option<String> {
+pub(crate) fn decode(v: &str) -> Option<String> {
     let b = v.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

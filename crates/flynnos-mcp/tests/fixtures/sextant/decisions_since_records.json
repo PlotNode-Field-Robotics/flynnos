@@ -5,7 +5,8 @@
    "desk-a",
    "desk-b",
    "code",
-   "setup"
+   "setup",
+   "importer"
   ],
   "exempt_agents": [
    "setup"
@@ -59,7 +60,15 @@
        "words": "keep the pump on",
        "words_label": "relayed"
       }
-     },
+     }
+    ]
+   }
+  },
+  {
+   "as": "importer",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
      {
       "op": "create",
       "kind": "legacy_decision",

@@ -31,6 +31,7 @@ use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_marks::StoreMarks;
 use crate::portal_status::StoreStatus;
 use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
@@ -215,7 +216,11 @@ where
                 body: json!({"error": "invalid_argument", "message": "a step-up starts with a plan"}),
             });
         }
-        let ops = self.with_reason(env.ops, env.reason.as_deref());
+        let mut list = env.ops;
+        if list.iter().any(|o| o["op"] == "accept_device") {
+            list = self.accept_device_ops(&list)?;
+        }
+        let ops = self.with_reason(list, env.reason.as_deref());
         if let Some(refusal) = self.refuse_bad_ops(&ops) {
             return Err(refusal);
         }
@@ -231,6 +236,91 @@ where
             action,
             reply: plan_reply(&out),
         })
+    }
+
+    /// `[{"op":"accept_device","id":"DV-4","expected_version":"v:2"}]`, with
+    /// `replaces` and `replaces_version` for the same device set up again, as
+    /// the ops that do it, from the one shared builder the MCP `device` tool
+    /// uses (FT-747). Ids are matched exactly, never names, and the versions
+    /// are what the person was shown: a record that changed since is a
+    /// conflict and nothing is planned. Nothing else may be in the batch.
+    fn accept_device_ops(&self, list: &[Value]) -> Result<Vec<Value>, CommandReply> {
+        let refuse = |status: StatusCode, code: &str, message: &str| CommandReply {
+            status,
+            body: json!({"error": code, "message": message}),
+        };
+        let invalid = |m: &str| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_argument", m);
+        let [one] = list else {
+            return Err(invalid("accept_device is the only op in its batch"));
+        };
+        let Some(o) = one.as_object().filter(|m| {
+            m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "op" | "id" | "expected_version" | "replaces" | "replaces_version" | "reason"
+                )
+            })
+        }) else {
+            return Err(invalid(
+                "accept_device takes an id, its version, and optionally replaces with its version",
+            ));
+        };
+        let text = |k: &str| o.get(k).and_then(Value::as_str);
+        let exact = |s: &str| flynnos_tron::device_accept::looks_like_id(s);
+        let id = text("id")
+            .filter(|i| exact(i))
+            .ok_or_else(|| invalid("id is a device id like DV-4"))?;
+        let version = text("expected_version")
+            .ok_or_else(|| invalid("expected_version is the version the page showed, like v:2"))?;
+        let replaces = match (
+            text("replaces"),
+            text("replaces_version"),
+            o.contains_key("replaces"),
+        ) {
+            (None, None, false) if !o.contains_key("replaces_version") => None,
+            (Some(r), Some(rv), _) if exact(r) => Some((r, rv)),
+            _ => {
+                return Err(invalid(
+                    "replaces is a device id like DV-1, with replaces_version",
+                ));
+            }
+        };
+        let built = self
+            .core
+            .tron
+            .reader()
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, id, replaces.map(|r| r.0)));
+        let ops = match built {
+            Ok((_, ops)) => ops.as_array().cloned().unwrap_or_default(),
+            Err((code, message)) => {
+                return Err(refuse(
+                    if code == "not_found" {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::CONFLICT
+                    },
+                    code,
+                    &message,
+                ));
+            }
+        };
+        // the versions the plan would read must be the ones that were shown
+        let shown: Vec<&str> = match replaces {
+            None => vec![version],
+            Some((_, rv)) => vec![rv, version],
+        };
+        let now: Vec<&str> = ops
+            .iter()
+            .map(|op| op["expected_version"].as_str().unwrap_or(""))
+            .collect();
+        if shown != now {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "conflict",
+                "a device changed since it was shown; look again",
+            ));
+        }
+        Ok(ops)
     }
 
     /// Step-up part 2: apply plan `plan_id` as the owner on the web, only
@@ -256,6 +346,24 @@ where
             && tron.step_up_action(&me, n).as_deref() == Some(proof.action());
         if !approved {
             return forbidden();
+        }
+        // an accept applies only to the records as they were planned: a change
+        // to another field in between would not conflict by itself
+        let current = tron.step_up_ops(&me, n).is_none_or(|ops| {
+            flynnos_tron::step_up::accept_shape(&ops).is_none()
+                || tron.reader().read(|v, _| {
+                    flynnos_tron::device_accept::versions_current(
+                        &**tron.reader().schema(),
+                        v,
+                        &ops,
+                    )
+                })
+        });
+        if !current {
+            return CommandReply {
+                status: StatusCode::CONFLICT,
+                body: json!({"error": "conflict", "message": "a device changed since it was shown; look again"}),
+            };
         }
         done(tron.apply(&me, n, key), &tron.reader())
     }
@@ -321,6 +429,17 @@ fn plan_reply(out: &flynnos_tron::interim::PlanOut) -> CommandReply {
     }
 }
 
+/// The ids of the items write `rc` made, in the order they were numbered.
+fn created_by(v: &flynnos_items::model::View, rc: u64) -> Vec<String> {
+    v.journal.get(&rc).map_or_else(Vec::new, |j| {
+        j.touched
+            .keys()
+            .filter(|id| v.items.get(id).is_some_and(|i| i.created.rc == rc))
+            .map(|id| display(*id))
+            .collect()
+    })
+}
+
 fn done<S: disc::Store>(
     r: Result<Done<ApplyOk>, ApplyErr>,
     reader: &flynnos_items::ItemReader<S>,
@@ -355,8 +474,10 @@ where
             status: StatusCode::OK,
             // `receipt` stays the journal number as a string (Portal undo
             // reads it); `proof` is the chain block of FT-204, the same as
-            // the first answer's.
+            // the first answer's. `created` names what that first write made,
+            // so a page whose answer was lost still finds it (FT-694).
             body: json!({"ok": true, "replayed": true, "receipt": format!("rc-{rc}"),
+                "created": reader.read(|v, _| created_by(v, rc)),
                 "proof": reader.receipt_for(rc).map_or(Value::Null, |r| r.to_json())}),
         },
         Ok(Done::Reused { .. }) => refused(
@@ -444,6 +565,9 @@ pub fn start(
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind(cfg.listen))
         .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    // the address really bound (port 0 in the config: the system picks one);
+    // the same-origin check and the log line name this one
+    let bound = listener.local_addr().unwrap_or(cfg.listen);
     let reader = rt.tron.reader();
     let start_seq = reader.head().map_or(0, |(seq, _)| seq);
     let hub = Arc::new(Hub::new(start_seq));
@@ -458,7 +582,7 @@ pub fn start(
         build.clone(),
         stop.clone(),
     )
-    .with_hosts(&cfg.hosts, cfg.listen.port());
+    .with_hosts(&cfg.hosts, bound.port());
     // the Home tiles (stage 3), read from the Home Assistant reader's snapshot
     state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
     // the registry (stage 5): kinds, fields and views as data. A data fault
@@ -493,11 +617,25 @@ pub fn start(
     state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
         rt.config.sextant.periscope_state.clone(),
     )));
+    // Kora (FT-793): device health, incidents, would-haves, scorecard
+    if let Some(k) = &rt.kora {
+        state = state.with_kora(Arc::new(crate::kora_svc::PortalKora(Arc::clone(k))));
+    }
     // the help pages: compiled in, read only
     state = state.with_gem(Arc::new(crate::portal_gem::GemView));
+    // the setup line of a new device (HydraP0id)
+    if let Some(reach) = rt.reach.clone() {
+        state = state.with_setup(Arc::new(crate::setup::Desk {
+            tron: Arc::clone(&rt.tron),
+            reach,
+            joining: std::sync::Mutex::new(()),
+        }));
+    }
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         let core = guard_core(rt);
+        // the same viewer as the uploads: size variants of pictures (FT-1028)
+        let viewer = core.viewer.clone();
         state = state
             .with_auth(Arc::clone(auth))
             .with_commands(Arc::new(TronCommands {
@@ -511,6 +649,21 @@ pub fn start(
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the status updates, newest first (FT-677)
             .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
+            // Flynn's devices, read only (FT-745)
+            .with_devices(Arc::new(crate::portal_devices::StoreDevices::new(
+                Arc::clone(&rt.tron),
+                rt.reach.clone(),
+            )))
+            // Flynn's marks on GEM pages (FT-715)
+            .with_marks(Arc::new(StoreMarks::new(rt.tron.reader())))
+            // notes, Flynn's and agents' for him (FT-862)
+            .with_notes(Arc::new(crate::portal_notes::StoreNotes::new(
+                rt.tron.reader(),
+            )))
+            // the Codex landing: one card per article (FT-1030)
+            .with_codex(Arc::new(crate::portal_codex::StoreCodex::new(
+                rt.tron.reader(),
+            )))
             // the ticket categories with their open counts (FT-685)
             .with_categories(Arc::new(crate::portal_categories::StoreCategories::new(
                 rt.tron.reader(),
@@ -528,10 +681,9 @@ pub fn start(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
             ))
             // attached files (stage 8): only what the item page may show
-            .with_blobs(Arc::new(StoreBlob::new(
-                rt.tron.reader(),
-                rt.dirs.data.join("blobs"),
-            )))
+            .with_blobs(Arc::new(
+                StoreBlob::new(rt.tron.reader(), rt.dirs.data.join("blobs")).with_viewer(viewer),
+            ))
             // the Review stack: unconfirmed things for a yes or a no (stage 5)
             .with_review(Arc::new(crate::portal_review::StoreReview::new(
                 rt.tron.reader(),
@@ -548,7 +700,7 @@ pub fn start(
     logging::info(
         "portal api up",
         &[
-            ("listen", &cfg.listen.to_string()),
+            ("listen", &bound.to_string()),
             (
                 "sign_in",
                 if rt.portal_auth.is_some() {
@@ -672,6 +824,22 @@ pub fn start(
 /// The owner step-up through the real runner and TRON (FT-466).
 #[cfg(test)]
 mod owner_tests;
+
+/// Flynn's marks through the real runner and TRON (FT-715).
+#[cfg(test)]
+mod marks_tests;
+
+/// Notes through the real runner and TRON (FT-862).
+#[cfg(test)]
+mod notes_tests;
+
+/// The Codex landing through the real runner and TRON (FT-1030).
+#[cfg(test)]
+mod codex_tests;
+
+/// The Devices answer over a fake device (FT-745).
+#[cfg(test)]
+mod devices_tests;
 
 #[cfg(test)]
 mod tests {
@@ -849,6 +1017,48 @@ mod tests {
         assert!(matches!(src.blob(&hex), BlobAnswer::NotFound));
     }
 
+    /// FT-694: a New ticket whose answer was lost is sent again as it was;
+    /// the answer names the one ticket the first try made, and only that.
+    #[test]
+    fn a_create_sent_again_names_the_ticket_it_made_and_makes_no_other() {
+        let t = t("again");
+        let send = |body: Value| {
+            let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+            t.cmds.run_as("flynn", "portal:s-test-1", env)
+        };
+        let made = t.run(
+            "apply",
+            json!([{"op": "capture", "subject": "a synthetic blocker"}]),
+            "key-ag-0001",
+        );
+        let b = made.body["created"][0].as_str().unwrap().to_owned();
+        let p = send(
+            json!({"v": 1, "mode": "plan", "idempotency_key": "key-ag-0002", "ops": [
+            {"op": "create", "kind": "task", "as": "$new", "fields": {"subject": "a synthetic lamp"}},
+            {"op": "link", "from": b, "type": "blocks", "to": "$new"}]}),
+        );
+        assert_eq!(p.status, StatusCode::OK, "{}", p.body);
+        let apply = |key: &str| {
+            send(
+                json!({"v": 1, "mode": "apply", "plan_id": p.body["plan_id"], "idempotency_key": key}),
+            )
+        };
+        let first = apply("key-ag-0003");
+        assert_eq!(first.body["created"].as_array().unwrap().len(), 1);
+        let head = t.head();
+        let again = apply("key-ag-0003");
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(again.body["replayed"], true);
+        for k in ["created", "receipt", "proof"] {
+            assert_eq!(again.body[k], first.body[k], "{k}");
+        }
+        // under another key the plan is used up
+        let r = apply("key-ag-0004");
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.body["error"], "plan_not_found");
+        assert_eq!(t.head(), head, "nothing more was written");
+    }
+
     /// FT-690: everything the ticket page offers to link is accepted by the
     /// real rules, goes away again by its record, and the refusals it shows
     /// carry a plain message.
@@ -918,6 +1128,38 @@ mod tests {
                 assert_eq!(page(&a)["links"], json!([]), "{c}");
             }
         }
+
+        // a ticket and its blocker in one plan, all or nothing (FT-691): the
+        // New ticket form's "Blocked by"
+        let both = |blocker: &str| {
+            json!({"ops": [
+                {"op": "create", "kind": "task", "as": "$new", "fields": {"subject": "a synthetic dimmer"}},
+                {"op": "link", "from": blocker, "type": "blocks", "to": "$new"},
+            ]})
+        };
+        let p = send("plan", both(&b));
+        assert_eq!(p.status, StatusCode::OK, "{}", p.body);
+        let r = send("apply", json!({"plan_id": p.body["plan_id"]}));
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["created"].as_array().unwrap().len(), 1);
+        let new = r.body["created"][0].as_str().unwrap().to_owned();
+        let by = &page(&new)["blocked_by"];
+        assert_eq!(by[0]["id"], json!(b));
+        assert_eq!(by[0]["title"], "a synthetic new socket");
+        assert_eq!(page(&new)["other_blockers"], 0);
+        assert_eq!(page(&b)["blocked_by"], json!([]));
+        // the blocker closes: free again, though the link stays
+        save(json!({"op": "close", "id": b, "expected_version": page(&b)["v"]}));
+        assert_eq!(page(&new)["blocked_by"], json!([]));
+        assert_eq!(page(&new)["links"].as_array().unwrap().len(), 1);
+        // a closed blocker refuses the whole plan, in words
+        let r = send("plan", both(&b));
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        let why = r.body["problems"][0]["message"].as_str().unwrap();
+        assert_eq!(why, format!("{b} is closed and cannot be changed"));
+        save(json!({"op": "reopen", "id": b, "expected_version": page(&b)["v"]}));
+        assert_eq!(page(&new)["blocked_by"][0]["id"], json!(b));
+        save(json!({"op": "unlink", "link": page(&new)["links"][0]["link"]}));
 
         // the same link again changes nothing, and the plan says so
         let blocks = |x: &str, y: &str| json!({"op": "link", "from": x, "type": "blocks", "to": y});
@@ -1225,9 +1467,10 @@ mod tests {
             .cloned()
     }
 
-    /// An agent imports an unconfirmed asset: its id.
+    /// A connector imports an unconfirmed asset (so an agent may assess
+    /// it, AS-011): its id.
     fn import(t: &T, ext: &str, key: &str) -> String {
-        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let agent = Principal::connector("ha-import", "c1");
         let tron = &t.cmds.core.tron;
         let out = tron
             .plan(
@@ -1300,11 +1543,12 @@ mod tests {
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         assert!(card_of(&t, &a).is_some(), "it is back in the stack");
 
-        // a stale version is a conflict, nothing written
+        // a stale (older) version is a conflict, nothing written; FT-622: a
+        // version the item has not reached is a plain refusal instead
         let before = t.head();
         let r = decide(
             &t,
-            json!([{"op": "ignore", "id": a, "expected_version": "v:99"}]),
+            json!([{"op": "ignore", "id": a, "expected_version": "v:1"}]),
             "x",
             "key-rvw-0006",
         );

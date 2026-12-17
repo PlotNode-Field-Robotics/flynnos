@@ -1,7 +1,7 @@
-//! The groups every screen's combined GEM page is split into (F-042), in
-//! the one fixed order used everywhere. `gem-check` requires one of these as
-//! the `group` of every ui-action page, `cargo xtask gem-combine` builds the
-//! combined pages from them, and the viewer's letters jump to them.
+//! The groups every screen's combined GEM page was split into (F-042), in
+//! the one fixed order used everywhere. The combined pages and the `group`
+//! rule of `gem-check` were removed with the old app's GEM pages (FT-700);
+//! the viewer's letters still jump to these groups.
 
 /// One group: its `group` front-matter id, its heading on the combined
 /// pages, and the letter that jumps to it in the viewer.

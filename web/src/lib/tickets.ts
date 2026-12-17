@@ -4,11 +4,12 @@
 // a new ticket, sent through the command route as a plan and then an apply of
 // that plan, like every other write from the Portal.
 
-import { postJson } from './api';
+import { ApiFailure, Unconfirmed, confirmed, postJson } from './api';
 import { newKey } from './bulk';
 import type { Category } from './categories.svelte';
 import type { CommandEnvelope } from './types';
 import type { IndexItem } from './localIndex.svelte';
+import { BLOCKED_BY, linkOp } from './links';
 import { idCompare } from './registry';
 
 /**
@@ -43,10 +44,23 @@ export const HIDE_KEY = 'flynnos-tickets-hide-flynnos';
 /**
  * The status filter: '' is open tickets only (the default), 'all' is every
  * one, a status group (`backlog`, `todo`, `active`, `waiting`, `done`,
- * `canceled`) is the tickets whose status is in that group (FT-667), and
- * anything else (an older link) is that exact status.
+ * `canceled`) is the tickets whose status is in that group (FT-667),
+ * 'blocked' is the ones an open ticket blocks, whatever their own status
+ * (FT-691), and anything else (an older link) is that exact status.
  */
 export const ALL = 'all';
+export const BLOCKED = 'blocked';
+
+/** Does an open ticket block this one? Worked out by the server; an older one says nothing and no ticket reads as blocked. */
+export function isBlocked(i: IndexItem): boolean {
+  return i.blockedBy.length > 0 || i.otherBlockers > 0;
+}
+
+/** What blocks a ticket, in words ("Blocked by FT-3, FT-4 and 1 more"), or '' when nothing does. */
+export function blockedText(by: readonly string[], other: number): string {
+  if (by.length === 0) return other > 0 ? `Blocked by ${other} not shown here` : '';
+  return `Blocked by ${by.join(', ')}${other > 0 ? ` and ${other} more` : ''}`;
+}
 
 export interface TicketFilter {
   status: string;
@@ -64,7 +78,9 @@ export function isOpen(i: IndexItem): boolean {
 /** Whether a ticket passes the filters (the words are applied before this). */
 export function passes(i: IndexItem, f: TicketFilter): boolean {
   if (f.status === '' && !isOpen(i)) return false;
-  if (f.status !== '' && f.status !== ALL) {
+  if (f.status === BLOCKED) {
+    if (!isBlocked(i)) return false;
+  } else if (f.status !== '' && f.status !== ALL) {
     if (isStatusGroup(f.status) ? statusGroup(i.kind, i.status) !== f.status : i.status !== f.status) return false;
   }
   if (f.priority !== '' && (i.priority ?? 'none') !== f.priority) return false;
@@ -235,7 +251,8 @@ export function needsYou(i: IndexItem): boolean | null {
 /** The lane pills over the list (All is no lane). */
 export const LANES = [
   { id: 'needs', label: 'Needs you' },
-  { id: 'waiting', label: 'Waiting' },
+  // the server's lane holds both: a waiting status, and any ticket an open one blocks (FT-691)
+  { id: 'waiting', label: 'Blocked or waiting' },
   { id: 'progress', label: 'In progress' },
   { id: 'ready', label: 'Ready' },
   // lane `ideas` is the backlog: it holds tasks and builds not started too, so it reads Backlog
@@ -393,6 +410,8 @@ export interface NewTicket {
   waiting_on?: string;
   /** Markdown. */
   body?: string;
+  /** The ids of the tickets that block it (FT-691). */
+  blocked_by?: string[];
 }
 
 /** A kind's statuses in the kind's own order (its first is the default), from crates/flynnos-tickets/src/kinds.rs. */
@@ -438,14 +457,73 @@ export function createOp(t: NewTicket): Record<string, unknown> {
   return op;
 }
 
-/** Make a ticket: plan the create, then apply that plan. Resolves with the new id, or '' if the server named none. */
-export async function createTicket(t: NewTicket): Promise<string> {
-  const reason = 'new ticket from the Tickets list';
-  const planEnv: CommandEnvelope = { v: 1, mode: 'plan', ops: [createOp(t)], idempotency_key: newKey(), reason };
+/** The ops of one plan for a new ticket: the create, then a link from each ticket that blocks it. */
+export function createOps(t: NewTicket): Record<string, unknown>[] {
+  const op = createOp(t);
+  const by = t.blocked_by ?? [];
+  if (by.length === 0) return [op];
+  const me = '$new';
+  return [{ ...op, as: me }, ...by.map((id) => linkOp(me, BLOCKED_BY, id))];
+}
+
+const CREATE_REASON = 'new ticket from the Tickets list';
+
+/**
+ * One try at making a ticket (FT-694): the plan the server holds and the key
+ * its apply is sent under. The server keeps the key with what it wrote, also
+ * past the plan's ten minutes and a restart, so the same try sent again gives
+ * the first ticket back and never makes a second one.
+ */
+export interface Attempt {
+  planId: string;
+  key: string;
+  /** What was asked for (`contentOf`), to see whether the form still says the same. */
+  content: string;
+  subject: string;
+}
+
+/** What a create asks for, as one comparable string. */
+export const contentOf = (t: NewTicket): string => JSON.stringify(createOps(t));
+
+/** The server has neither the plan nor a write under its key. It may still have stopped in the middle of that write. */
+export class PlanGone extends Unconfirmed {}
+
+/** What leaving the New ticket form asks. `maybe` is the subject of a ticket that may have been made already ('' for none). */
+export const leaveQuestion = (maybe: string): string =>
+  maybe
+    ? `“${maybe}” may already have been made. Check the list of tickets before you make it again. Leave this form? What you typed is lost.`
+    : 'Discard this new ticket? What you typed is lost.';
+
+/** Check a new ticket and its links as one plan. Writes nothing. */
+export async function planTicket(t: NewTicket): Promise<Attempt> {
+  const reason = CREATE_REASON;
+  const planEnv: CommandEnvelope = { v: 1, mode: 'plan', ops: createOps(t), idempotency_key: newKey(), reason };
   const p = await postJson<{ plan_id?: unknown }>('/command', planEnv);
   if (typeof p.plan_id !== 'string' || !p.plan_id) throw new Error('the plan is not in a shape this page knows');
-  const applyEnv: CommandEnvelope = { v: 1, mode: 'apply', plan_id: p.plan_id, idempotency_key: newKey(), reason };
-  const r = await postJson<{ created?: unknown }>('/command', applyEnv);
+  return { planId: p.plan_id, key: newKey(), content: contentOf(t), subject: t.subject.trim() };
+}
+
+/**
+ * Make the ticket and its links, all or nothing. `again` says this try was
+ * sent before and its outcome is not known. Resolves with the new id, or ''
+ * if the server named none. Throws `Unconfirmed` while it is not known
+ * whether the ticket was made; any other failure means nothing was written.
+ */
+export async function sendTicket(a: Attempt, again: boolean): Promise<string> {
+  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: a.planId, idempotency_key: a.key, reason: CREATE_REASON };
+  let r: { created?: unknown };
+  try {
+    r = await confirmed(postJson<{ created?: unknown }>('/command', env));
+  } catch (e) {
+    if (again && e instanceof ApiFailure) {
+      if (e.code === 'plan_not_found' || e.code === 'plan_expired') throw new PlanGone();
+      // the server looks the key up before it judges the plan, so a refusal of the plan itself
+      // says the first try wrote nothing; any other answer (signed out, too many) says nothing of it
+      const judged = e.status === 422 || (e.status === 409 && e.code !== 'idempotency_key_reused');
+      if (!judged) throw new Unconfirmed();
+    }
+    throw e;
+  }
   const created = Array.isArray(r.created) ? r.created.filter((x): x is string => typeof x === 'string') : [];
   return created[0] ?? '';
 }

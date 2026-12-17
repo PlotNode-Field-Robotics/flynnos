@@ -1,0 +1,1 @@
+{"result":"ok","data":{"supervisor":"2099.1.0","homeassistant":"2099.1.1","hassos":"99.1","docker":"99.0.0","hostname":"ha.example.test","operating_system":"Example OS 99.1","features":["reboot"],"machine":"example-board","arch":"aarch64","state":"running","supported_arch":["aarch64"],"supported":true,"channel":"stable","logging":"info","timezone":"UTC"}}

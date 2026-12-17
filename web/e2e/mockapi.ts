@@ -57,7 +57,8 @@ export interface MockState {
   github: unknown;
   githubStatus: number;
   /** The help pages GET /gem lists and GET /gem/<kind>/<name> reads (synthetic). */
-  gem: { kind: string; slug: string; id: string; summary: string; stub: boolean; body: string }[];
+  gem: { kind: string; slug: string; id: string; summary: string; stub: boolean; body: string; part_of?: string; sections?: { page: string; title: string }[] }[];
+  gemSearchFails: boolean;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
@@ -65,12 +66,17 @@ export interface MockState {
   /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
   loops: unknown;
   loopsStatus: number;
+  /** The body and status GET /devices answers with (synthetic devices). */
+  devices: unknown;
+  devicesStatus: number;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
   items: MockItem[];
   /** What GET /items/{id} answers, by id (synthetic); an id not here is a 404. */
   detail: Record<string, unknown>;
+  /** What GET /items/{id}?at=N answers, by `id@N` (a Codex article's old version, C6); absent: 404. */
+  detailAt?: Record<string, unknown>;
   /** Answer every /items call with a 500. */
   itemFail: boolean;
   /** "Read this for me" requests that reached the mock: item, blob and key, in order. */
@@ -88,7 +94,7 @@ export interface MockState {
   /** How POST /handoff answers: normally, a 422 refusal, or no answer at all (a dropped connection). */
   handoffMode: 'ok' | 'refused' | 'drop';
   /** Every capture request that reached the mock, in order (even replays and refusals). */
-  captureLog: { subject: string; key: string }[];
+  captureLog: { subject: string; key: string; as?: string }[];
   /** Subjects the mock refuses with a 422 (nothing is filed). */
   captureRefuse: string[];
   /** Subjects the mock answers 409 idempotency_key_reused (nothing was written). */
@@ -125,9 +131,15 @@ export interface MockState {
   ownerPlans: Map<string, Record<string, unknown>>;
   ownerApplied: Record<string, unknown>[];
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
+  /** Flynn's marks on GEM pages (FT-716): the server's list, and how it misbehaves (synthetic). */
+  marks: MockMarks;
   loseAnswer: Set<string>;
+  /** What a lost answer looks like: the connection drops (null), or a gateway's error status. */
+  loseAnswerAs: number | null;
   /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
   approvals: ApprovalMock;
+  /** Notes (FT-863): what GET /notes and /notes/<id> answer (synthetic). */
+  notes: Record<string, unknown>[];
 }
 
 export interface CategoryMock {
@@ -277,6 +289,9 @@ export interface MockItem {
   due?: string;
   start?: string;
   planned?: string;
+  /** What blocks it (FT-691), when a test gives it; else worked out from its page's own links, as the server does. */
+  blocked_by?: string[];
+  other_blockers?: number;
 }
 
 export interface HomeMock {
@@ -417,7 +432,115 @@ function newWork(): Record<string, unknown> {
   };
 }
 
+/** What GET /devices answers: one up (with a Codex page), one off, one looked at long ago, one not looked at yet, a screen, and one waiting for Flynn's yes (synthetic). */
+export function newDevices(): Record<string, unknown> {
+  const now = Date.now();
+  const base = { v: 'v:2', host_key_fingerprints: ['SHA256:SyntheticBenchPrintAAAAAAAAAAAAAAAAAAAAAAAAA'], port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null, reach: 'ssh', screen_pin: '', ha_entity: '' };
+  return {
+    at_ms: now,
+    reach: true,
+    devices: [
+      {
+        ...base,
+        id: 'DV-1',
+        state: 'ready',
+        name: 'bench',
+        job: 'Test bench for the pump board',
+        system: 'Synthetic Linux 12',
+        login: 'claude',
+        addresses: ['bench.example', '192.0.2.10'],
+        notes: 'On the shelf by the window.\n\n- Power from the **left** socket\n- Do not unplug the <b>fan</b>',
+        up: true,
+        checked_ms: now - 60_000,
+        last_used_ms: now - 3_600_000,
+        codex: [{ id: 'CDX-1', title: 'Bench: device page' }],
+        jobs: [
+          { job: 'J-2', by: 'desk-a', at_ms: now - 3_600_000, why: 'Check the disk', state: 'done', ok: true, summary: 'finished', command: 'df -h' },
+          { job: 'J-1', by: 'desk-b', at_ms: now - 86_400_000, why: 'Look at the log', state: 'done', ok: false, summary: 'ended with code 2', command: 'cat /var/log/missing\ncurl -H "Authorization: [masked]" x' },
+        ],
+      },
+      {
+        ...base,
+        id: 'DV-2',
+        state: 'ready',
+        name: 'tablet',
+        job: 'Wall tablet in the hall',
+        system: 'Synthetic Android',
+        login: 'claude',
+        port: 8022,
+        addresses: ['192.0.2.20'],
+        notes: '',
+        up: false,
+        checked_ms: now - 90_000,
+      },
+      { ...base, id: 'DV-5', state: 'ready', name: 'old-look', job: 'Looked at long ago', system: 'Synthetic Linux', login: 'claude', addresses: ['192.0.2.50'], notes: '', checked_ms: now - 3_600_000 },
+      { ...base, id: 'DV-3', state: 'ready', name: 'shed-pi', job: 'Shed sensors', system: 'Synthetic Linux', login: 'claude', addresses: ['192.0.2.40'], notes: '' },
+      { ...base, id: 'DV-6', state: 'ready', name: 'hall-tv', job: 'TV screen', system: 'Synthetic TV app', login: 'claude', addresses: ['192.0.2.60'], notes: '', host_key_fingerprints: [], reach: 'screen', screen_pin: 'cd'.repeat(32), ha_entity: 'media_player.synthetic_hall' },
+      {
+        id: 'DV-4',
+        state: 'waiting',
+        v: 'v:1',
+        asked_ms: now - 600_000,
+        says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], login: 'claude', port: 22, tags: [], host_key_fingerprints: ['SHA256:SyntheticNewPrintBBBBBBBBBBBBBBBBBBBBBBBBBBBB'], reach: 'ssh', screen_pin: '', ha_entity: '', notes: 'Plugged in today.' },
+      },
+    ],
+  };
+}
+
 /** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
+export interface MockMark {
+  id: string;
+  v: string;
+  target: string;
+  style: string;
+  quote: string | null;
+  before: string | null;
+  after: string | null;
+  section: string | null;
+  note: string | null;
+  created_ms: number;
+  updated_ms: number;
+}
+
+export interface MockMarks {
+  /** False: GET /marks answers 404, as a server from before marks. */
+  on: boolean;
+  list: MockMark[];
+  n: number;
+  /** The answers kept by idempotency key. */
+  keys: Map<string, Record<string, unknown>>;
+  plans: Map<string, Record<string, unknown>[]>;
+  /** Every request fails with no answer (offline). */
+  down: boolean;
+  /** The next writes are done, but their answers never arrive. */
+  lose: number;
+  /** Writes that reached the server, in order: the op and its fields. */
+  writes: Record<string, unknown>[];
+  /** A write about marked words with one of these quotes fails with a server error (500), every time. */
+  fail: string[];
+  /** How many writes were refused with a 500 so far. */
+  failed: number;
+  /** How many write requests reached the server (a repeat of one key counts too). */
+  sent: number;
+  /** Every request is answered with this status (503: a server that is restarting); 0: no. */
+  status: number;
+  /** The next applies of a plan find the plan expired (410), as a server that forgot it. */
+  expire: number;
+}
+
+export function newMarks(over: Partial<MockMarks> = {}): MockMarks {
+  return { on: true, list: [], n: 0, keys: new Map(), plans: new Map(), down: false, lose: 0, writes: [], fail: [], failed: 0, sent: 0, status: 0, expire: 0, ...over };
+}
+
+/** A mark the server already holds. */
+export function markRow(state: MockState, fields: Partial<MockMark> & { target: string; style: string }): MockMark {
+  const m = state.marks;
+  m.n += 1;
+  const row: MockMark = { id: `MK-${m.n}`, v: 'v:1', quote: null, before: null, after: null, section: null, note: null, created_ms: 1_800_000_000_000 + m.n, updated_ms: 1_800_000_000_000 + m.n, ...fields };
+  m.list.push(row);
+  return row;
+}
+
 export function newLoops(): Record<string, unknown> {
   const DAY = 86_400_000;
   return {
@@ -577,12 +700,30 @@ export function newState(over: Partial<MockState> = {}): MockState {
     gem: [
       { kind: 'cli', slug: 'demo-run', id: 'demo run', summary: 'Runs the synthetic demo', stub: false, body: '# demo run\n\nRuns the **synthetic** demo with `--fast`.\n\n<script>window.__pwned = 1</script>\n\n- one\n- two\n' },
       { kind: 'mcp-tool', slug: 'sample', id: 'sample', summary: 'A sample tool page', stub: false, body: '# sample\n\nA sample tool.\n' },
-      { kind: 'web-screen', slug: 'demo-screen', id: 'demo-screen', summary: 'A synthetic screen', stub: false, body: '# demo-screen\n\nA screen.\n' },
+      { kind: 'web-screen', slug: 'demo-screen', id: 'demo-screen', summary: 'A synthetic screen', stub: false, body: '# demo-screen\n\nA screen. See [the thing](../item-kind/demo_thing.md).\n' },
+      {
+        kind: 'item-kind',
+        slug: 'demo_thing',
+        id: 'demo_thing',
+        summary: 'A synthetic record',
+        stub: false,
+        body: `# demo_thing\n\nA record.\n\n## Fields\n\n${'Some words.\n\n'.repeat(40)}## Statuses\n\n### ready\n\nIt is ready.\n\n### gone\n\nIt is gone.\n\n${'More words.\n\n'.repeat(20)}Keep the **brass** lantern [here](../web-screen/demo-screen.md).\n\n${'More words.\n\n'.repeat(60)}`,
+        sections: [
+          { page: 'status/demo_thing.ready', title: 'ready' },
+          { page: 'status/demo_thing.gone', title: 'gone' },
+        ],
+      },
+      { kind: 'status', slug: 'demo_thing.ready', id: 'demo_thing.ready', summary: 'It is ready.', stub: false, part_of: 'item-kind/demo_thing', body: '### ready\n\nIt is ready.\n' },
+      { kind: 'status', slug: 'demo_thing.gone', id: 'demo_thing.gone', summary: 'It is gone.', stub: false, part_of: 'item-kind/demo_thing', body: '### gone\n\nIt is gone.\n' },
+      { kind: 'item-kind', slug: 'demo_blank', id: 'demo_blank', summary: 'item kind `demo_blank`', stub: true, body: '# demo_blank\n\nTODO: write\n' },
     ],
+    gemSearchFails: false,
     home: newHome(),
     work: { fail: false, body: newWork() },
     loops: newLoops(),
     loopsStatus: 200,
+    devices: newDevices(),
+    devicesStatus: 200,
     epoch: 'e1',
     head: 10,
     items: [
@@ -907,7 +1048,10 @@ export function newState(over: Partial<MockState> = {}): MockState {
     categories: null,
     ownerPlans: new Map(),
     ownerApplied: [],
+    marks: newMarks(),
+    notes: [],
     loseAnswer: new Set(),
+    loseAnswerAs: null,
     ...over,
   };
 }
@@ -968,6 +1112,21 @@ function peerOf(state: MockState, id: unknown): MockPeer | null {
   return { id: String(id), kind: (it?.kind ?? d?.kind)!, title: it?.title ?? d?.title ?? null, status: it?.status ?? null, closed: !!d?.closed };
 }
 
+/** The open tickets that block `id`, by its page's links; none for a closed ticket (portal_find.rs blockers_of). */
+function blockersOf(state: MockState, id: string): MockPeer[] {
+  const d = detailOf(state, id);
+  if (!d || d.closed) return [];
+  return (d.links ?? []).flatMap((l) => {
+    const p = l.ty === 'blocks' && l.dir === 'in' ? peerOf(state, l.id) : null;
+    return p && !p.closed ? [p] : [];
+  });
+}
+
+/** A changed item brings the tickets it blocks in the next delta too (portal_find.rs touched_since). */
+function touchBlocked(state: MockState, id: unknown) {
+  for (const it of state.items) if (detailOf(state, it.id)?.links?.some((l) => l.ty === 'blocks' && l.dir === 'in' && l.id === id)) it.seq = state.head;
+}
+
 /** Every link one item page shows that the named record is. */
 const withLink = (state: MockState, link: unknown): MockDetail[] =>
   Object.values(state.detail as Record<string, MockDetail>).filter((d) => d.links?.some((l) => l.link === link));
@@ -977,7 +1136,7 @@ const withLink = (state: MockState, link: unknown): MockDetail[] =>
  * body), or the preview row of one it would. The words are the server's own
  * (crates/flynnos-items/src/plan.rs, crates/flynnos-links/src/check.rs).
  */
-function planLink(state: MockState, op: Record<string, unknown>, i: number): { refuse: [number, unknown] } | { row: Record<string, unknown>; warn?: string } {
+function planLink(state: MockState, op: Record<string, unknown>, i: number, handles: ReadonlySet<unknown>): { refuse: [number, unknown] } | { row: Record<string, unknown>; warn?: string } {
   const no = (code: string, at: string, message: string): { refuse: [number, unknown] } => ({
     refuse: [422, { error: code, message: '1 problem(s); nothing was written', problems: [{ path: `/ops/${i}${at}`, code, message }] }],
   });
@@ -995,7 +1154,8 @@ function planLink(state: MockState, op: Record<string, unknown>, i: number): { r
   }
   const { from, to, type } = op as { from: string; to: string; type: string };
   const end = peerOf(state, from);
-  if (!end || !peerOf(state, to)) return no('not_found', '/from', `${from} does not exist`);
+  // the far end may be an item this same plan makes, named by its handle
+  if (!end || !(handles.has(to) || peerOf(state, to))) return no('not_found', '/from', `${from} does not exist`);
   if (end.closed) return no('illegal_state', '/id', `${from} is closed and cannot be changed`);
   const has = (a: string, b: string) => detailOf(state, a)?.links?.some((l) => l.ty === type && l.id === b && l.dir === 'out') || detailOf(state, b)?.links?.some((l) => l.ty === type && l.id === a && l.dir === 'in');
   if (has(from, to) || (type === 'relates' && has(to, from))) return { row: { i, op: 'link', no_change: true }, warn: `${from} already has this ${type} link` };
@@ -1006,6 +1166,9 @@ function planLink(state: MockState, op: Record<string, unknown>, i: number): { r
 /** Write a link, unlink or move the plan took, on every page it shows on. */
 function applyLink(state: MockState, op: Record<string, unknown>, link: string) {
   if (op.op === 'unlink') {
+    const blocked = withLink(state, op.link).filter((d) => d.links?.some((l) => l.link === op.link && l.ty === 'blocks' && l.dir === 'in'));
+    state.head += 1;
+    for (const it of state.items) if (blocked.includes(detailOf(state, it.id)!)) it.seq = state.head;
     for (const d of withLink(state, op.link)) d.links = d.links?.filter((l) => l.link !== op.link);
     return;
   }
@@ -1021,6 +1184,10 @@ function applyLink(state: MockState, op: Record<string, unknown>, link: string) 
   ] as const) {
     const says = LINK_CHOICES.find((c) => c.ty === op.type && (c.dir === dir || c.ty === 'relates'))!.says;
     detailOf(state, here)?.links?.push({ link, ty: String(op.type), dir, says, removable: true, ...peerOf(state, there)! });
+  }
+  if (op.type === 'blocks') {
+    state.head += 1;
+    touchBlocked(state, op.from);
   }
 }
 
@@ -1090,7 +1257,12 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
  */
 export async function mockApi(page: Page, state: MockState = newState()): Promise<MockState> {
   /** Plans the ticket page made: their apply changes the item page's answer. */
+  let planNo = 0;
   const pagePlans = new Set<string>();
+  /** Every apply key used: the plan it was for and what that wrote. Kept past the plan, as the server keeps it in the ledger. */
+  const applied = new Map<string, { plan: string; receipt: string; created: string[] }>();
+  /** Plans of Codex article edits (FT-1036), by plan id. */
+  const codexPlans = new Map<string, Record<string, unknown>>();
   /** The last attachment link number given out. */
   let linkNo = 900;
   page.on('request', (r) => {
@@ -1261,14 +1433,196 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (state.itemFail) return json(route, 500, { error: 'internal' });
       const id = decodeURIComponent(path.slice('/items/'.length));
       if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
+      // an old version of a Codex article (C6): only at=N is taken
+      const q = new URL(req.url()).search;
+      if (q) {
+        const at = /^\?at=([1-9][0-9]{0,8})$/.exec(q)?.[1];
+        if (!at) return json(route, 400, { error: 'bad_query' });
+        const old = state.detailAt?.[`${id}@${at}`];
+        return old ? json(route, 200, old) : json(route, 404, { error: 'not_found' });
+      }
       const found = state.detail[id];
       // a ticket's answer says what it may be linked to; an article's does not
-      if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, ...(found as object) });
+      if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, blocked_by: blockersOf(state, id), other_blockers: 0, ...(found as object) });
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
+    }
+
+    // The Codex landing (FT-1030). The real route is crates/flynnosd/src/portal_codex.rs: one card per
+    // article; here a card per article row of the index, with no picture and no claims (synthetic).
+    if (path === '/codex' && req.method() === 'GET') {
+      if (await deny()) return;
+      const q = (new URL(req.url()).searchParams.get('q') ?? '').toLowerCase();
+      const cards = state.items
+        .filter((i) => i.kind === 'article')
+        .map((i) => ({
+          id: i.id, v: i.v, title: i.title, type: 'manual', area: 'generator', why: null, tags: i.tags ?? [],
+          pinned: false, favorite: false, updated: i.updated, by: 'synthetic-agent', hero: null,
+          photos: 0, pdfs: 0, files: 0, claims: [], review: 'unchecked',
+        }));
+      const words = q.split(/\s+/).filter(Boolean);
+      const hits = cards.filter((c) => words.every((w) => String(c.title).toLowerCase().includes(w)));
+      return json(route, 200, {
+        count: cards.length, waiting_files: 0, cards,
+        ...(q ? { search: { query: q, count: hits.length, hits: hits.map((c) => ({ id: c.id, snippet: null })), partial: false, ignored: null, searched_as_words: null } } : {}),
+      });
+    }
+
+    // Notes (FT-863). The real routes are crates/flynnosd/src/portal_notes.rs and the command route.
+    if (path === '/notes' && req.method() === 'GET') {
+      if (await deny()) return;
+      const q = new URL(req.url()).searchParams;
+      const who = q.get('who') ?? 'all';
+      const archived = q.get('archived') === '1';
+      const about = q.get('about');
+      const notes = state.notes.filter((n) => {
+        if (Boolean(n.archived) !== archived) return false;
+        if (about && !((n.about ?? []) as { id: string }[]).some((a) => a.id === about)) return false;
+        if (who === 'mine') return n.mine === true;
+        if (who === 'agents') return n.mine !== true;
+        if (who === 'for_me') return n.mine !== true && n.for === 'flynn';
+        return true;
+      });
+      return json(route, 200, { count: notes.length, truncated: false, notes, tags: [] });
+    }
+    if (path.startsWith('/notes/') && req.method() === 'GET') {
+      if (await deny()) return;
+      const n = state.notes.find((x) => x.id === decodeURIComponent(path.slice('/notes/'.length)));
+      return n ? json(route, 200, n) : json(route, 404, { error: 'not_found' });
+    }
+
+    // Flynn's marks (FT-716). The real routes are crates/flynnosd/src/portal_marks.rs and the command route.
+    if (path === '/marks' && req.method() === 'GET') {
+      if (await deny()) return;
+      const m = state.marks;
+      if (!m.on) return json(route, 404, { error: 'not_found' });
+      if (m.down) return route.abort('failed');
+      if (m.status) return json(route, m.status, { error: 'unavailable' });
+      const t = new URL(req.url()).searchParams.get('target');
+      const marks = m.list.filter((x) => !t || x.target === t).sort((a, b) => b.created_ms - a.created_ms);
+      return json(route, 200, { count: marks.length, truncated: false, marks });
+    }
+    // Codex edit view (FT-1036): one update of an article, pinned to the page's version (a rollback, C6, goes to the command route below)
+    const cdxEnv = body as unknown as { mode?: string; ops?: Record<string, unknown>[]; plan_id?: string };
+    if (path === '/command' && req.method() === 'POST' && (cdxEnv.ops?.some((op) => String(op.id ?? '').startsWith('CDX-') && op.op !== 'rollback_article') || (cdxEnv.plan_id && codexPlans.has(cdxEnv.plan_id)))) {
+      if (await deny()) return;
+      state.commands.push(cdxEnv as Record<string, unknown>);
+      type Cdx = { v: string; title: string; article: { current: number; why: string | null; body: string | null; claims: Record<string, unknown>[] } };
+      if (cdxEnv.mode === 'plan') {
+        const op = cdxEnv.ops![0]!;
+        const d = state.detail[String(op.id)] as Cdx | undefined;
+        if (!d) return json(route, 404, { error: 'not_found' });
+        if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict', problems: [] });
+        planNo += 1;
+        const id = `pl-${planNo}`;
+        codexPlans.set(id, op);
+        return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: 1 }, preview: [], warnings: [] });
+      }
+      const op = codexPlans.get(cdxEnv.plan_id ?? '');
+      if (!op) return json(route, 404, { error: 'plan_not_found', problems: [] });
+      codexPlans.delete(cdxEnv.plan_id ?? '');
+      const d = state.detail[String(op.id)] as Cdx;
+      if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict', problems: [] });
+      const set = (op.set ?? {}) as Record<string, unknown>;
+      if (typeof set.title === 'string') d.title = set.title;
+      if ('why' in set) d.article.why = set.why as string;
+      if ('body' in set) d.article.body = set.body as string;
+      if (Array.isArray(set.claims)) {
+        // the server numbers a new claim after the highest id it has had
+        let top = Math.max(0, ...[...d.article.claims, ...set.claims].map((c) => Number(String((c as { id?: string }).id ?? 'c0').slice(1)) || 0));
+        d.article.claims = (set.claims as Record<string, unknown>[]).map((c) => ({ applies: {}, source: null, at: null, ...c, id: c.id ?? `c${(top += 1)}` }));
+      }
+      for (const f of (op.unset ?? []) as string[]) {
+        if (f === 'claims') d.article.claims = [];
+        else (d.article as Record<string, unknown>)[f] = null;
+      }
+      d.article.current += 1;
+      d.v = `v:${d.article.current}`;
+      return json(route, 200, { ok: true, receipt: `rc-cdx-${planNo}`, created: [] });
+    }
+
+    const markEnv = body as unknown as { mode?: string; ops?: Record<string, unknown>[]; plan_id?: string; idempotency_key?: string };
+    if (
+      path === '/command' &&
+      req.method() === 'POST' &&
+      (markEnv.ops?.some((op) => op.kind === 'mark' || String(op.id ?? '').startsWith('MK-')) || (markEnv.plan_id && state.marks.plans.has(markEnv.plan_id)))
+    ) {
+      if (await deny()) return;
+      const m = state.marks;
+      if (m.down) return route.abort('failed');
+      if (m.status) return json(route, m.status, { error: 'unavailable' });
+      const key = markEnv.idempotency_key ?? '';
+      m.sent += 1;
+      const answer = (status: number, out: Record<string, unknown>) => {
+        if (status === 200 && m.lose > 0) {
+          m.lose -= 1;
+          return route.abort('failed');
+        }
+        return json(route, status, out);
+      };
+      const kept = m.keys.get(key);
+      if (kept) return answer(200, { ...kept, replayed: true });
+      if (markEnv.mode !== 'plan') {
+        const named = (markEnv.plan_id ? (m.plans.get(markEnv.plan_id) ?? []) : (markEnv.ops ?? [])).some((op) => {
+          const q = (op.fields as Record<string, string> | undefined)?.quote ?? m.list.find((x) => x.id === op.id)?.quote ?? '';
+          return q !== '' && m.fail.includes(q);
+        });
+        if (named) {
+          m.failed += 1;
+          return json(route, 500, { error: 'internal' });
+        }
+        if (markEnv.plan_id && m.expire > 0) {
+          m.expire -= 1;
+          m.plans.delete(markEnv.plan_id);
+          return json(route, 410, { error: 'plan_expired' });
+        }
+      }
+      let out: Record<string, unknown>;
+      if (markEnv.mode === 'plan') {
+        const id = `plan-mark-${m.plans.size + 1}`;
+        m.plans.set(id, markEnv.ops ?? []);
+        out = { plan_id: id, preview: [] };
+      } else {
+        const ops = markEnv.plan_id ? (m.plans.get(markEnv.plan_id) ?? []) : (markEnv.ops ?? []);
+        const created: string[] = [];
+        for (const op of ops) {
+          if (op.op === 'create') {
+            const f = op.fields as Record<string, string>;
+            if (!f.target || !f.style || (!['page_note', 'star'].includes(f.style) && !f.quote) || (['note', 'page_note'].includes(f.style) && !f.note)) return json(route, 422, { error: 'invalid' });
+            m.n += 1;
+            m.list.push({ id: `MK-${m.n}`, v: 'v:1', quote: null, before: null, after: null, section: null, note: null, ...f, created_ms: 1_800_000_000_000 + m.n, updated_ms: 1_800_000_000_000 + m.n } as MockMark);
+            created.push(`MK-${m.n}`);
+          } else {
+            const row = m.list.find((x) => x.id === op.id);
+            if (!row) return json(route, 404, { error: 'not_found' });
+            if (row.v !== op.expected_version) return json(route, 409, { error: 'conflict' });
+            if (op.op === 'void') m.list = m.list.filter((x) => x !== row);
+            else {
+              Object.assign(row, op.set ?? {});
+              for (const k of (op.unset as string[] | undefined) ?? []) (row as unknown as Record<string, unknown>)[k] = null;
+              row.v = `v:${Number(row.v.slice(2)) + 1}`;
+            }
+          }
+          m.writes.push(op);
+        }
+        out = created.length > 0 ? { created } : { receipt: 'r-mark' };
+      }
+      m.keys.set(key, out);
+      return answer(200, out);
     }
 
     if (req.method() === 'GET' && path.startsWith('/gem/')) {
       if (await deny()) return;
+      if (path === '/gem/search') {
+        // the real one is crates/flynnos-mcp/src/gem_search.rs
+        if (state.gemSearchFails) return json(route, 503, { error: 'unavailable' });
+        const q = (new URL(req.url()).searchParams.get('q') ?? '').toLowerCase();
+        const pages = state.gem.flatMap((g) => {
+          if (`${g.id} ${g.summary}`.toLowerCase().includes(q)) return [{ kind: g.kind, slug: g.slug, rank: 1 }];
+          const line = g.part_of || g.stub ? undefined : g.body.split('\n').find((l) => l.toLowerCase().includes(q));
+          return line ? [{ kind: g.kind, slug: g.slug, rank: 2, line: line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`#]/g, '').trim() }] : [];
+        });
+        return json(route, 200, { count: pages.length, pages });
+      }
       const [kind, slug] = path.slice('/gem/'.length).split('/');
       const found = state.gem.find((g) => g.kind === kind && g.slug === slug);
       return found ? json(route, 200, { ...found, truncated: false }) : json(route, 404, { error: 'not_found' });
@@ -1343,7 +1697,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         return json(route, 200, { filters: state.smart.filters });
       case 'POST /command': {
         if (await deny()) return;
-        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string; reason?: string };
+        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string; reason?: string; idempotency_key?: string };
         state.commands.push(env as Record<string, unknown>);
         // the ticket page (FT-542) pins to the item page's answer; every other screen to the index row
         const fromPage = (env.reason ?? '').endsWith('on the ticket page');
@@ -1352,6 +1706,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           const ops = env.ops ?? [];
           const preview: unknown[] = [];
           const warnings: unknown[] = [];
+          const handles = new Set(ops.filter((op) => op.op === 'create' && op.as).map((op) => op.as));
           for (const [i, op] of ops.entries()) {
             if (isCategoryOp(op)) {
               // a top-level category is the owner's (TK-010, TK-014): this route never runs one
@@ -1369,7 +1724,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             }
             if (op.op === 'create') {
               const fields = (op.fields ?? {}) as Record<string, unknown>;
-              if (typeof fields.subject !== 'string' || !fields.subject) return json(route, 422, { error: 'invalid_argument', problems: [] });
+              // a note has a body, not a subject (FT-863)
+              const head = op.kind === 'note' ? fields.body : fields.subject;
+              if (typeof head !== 'string' || !head) return json(route, 422, { error: 'invalid_argument', problems: [] });
               // the server's tag rule (crates/flynnos-items/src/schema.rs is_slug)
               if (((fields.tags ?? []) as string[]).some((t) => !/^[a-z0-9][a-z0-9-]{0,39}$/.test(t))) {
                 return json(route, 422, { error: 'invalid_argument', problems: [{ path: `/ops/${i}/fields/tags`, code: 'invalid_argument', message: 'tags must be a list of slugs' }] });
@@ -1385,10 +1742,22 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               continue;
             }
             if (op.op === 'link' || op.op === 'unlink' || op.op === 'move') {
-              const r = planLink(state, op, i);
+              const r = planLink(state, op, i, handles);
               if ('refuse' in r) return json(route, ...r.refuse);
               preview.push(r.row);
               if (r.warn) warnings.push({ path: `/ops/${i}`, code: 'no_change', message: r.warn });
+              continue;
+            }
+            // a Codex rollback (C6) is pinned to the item page's answer; the server's floor refuses past Flynn's edit
+            if (op.op === 'rollback_article') {
+              const page = detailOf(state, op.id) as { v?: string; article?: { rollback_floor?: number | null } } | undefined;
+              if (!page) return json(route, 404, { error: 'not_found' });
+              if (op.expected_version !== page.v) return json(route, 409, { error: 'conflict', problems: [] });
+              const floor = page.article?.rollback_floor;
+              if (typeof floor !== 'number' || Number(op.to) < floor) {
+                return json(route, 422, { error: 'not_permitted', problems: [{ message: `version ${floor} is Flynn's own edit and a rollback never undoes his words` }] });
+              }
+              preview.push({ i, op: 'update', id: op.id, changes: [] });
               continue;
             }
             const it = state.items.find((x) => x.id === op.id);
@@ -1420,7 +1789,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               ],
             });
           }
-          const id = `pl-${state.plans.size + 1}`;
+          planNo += 1;
+          const id = `pl-${planNo}`;
           state.plans.set(id, ops);
           if (fromPage) pagePlans.add(id);
           return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings });
@@ -1436,11 +1806,20 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           return json(route, 200, { ok: true, applied: inline.length, created: [], warnings: [], receipt: `rc-${state.receipts.size + 1}` });
         }
+        // the key first, then the plan (crates/flynnos-tron/src/interim.rs apply)
+        const key = env.idempotency_key ?? '';
+        const had = applied.get(key);
+        if (had && had.plan !== env.plan_id) return json(route, 409, { error: 'idempotency_key_reused', message: 'that key was used for a different request; nothing was written', problems: [] });
+        if (had) return json(route, 200, { ok: true, replayed: true, receipt: had.receipt, created: had.created });
         const ops = state.plans.get(env.plan_id ?? '');
-        if (!ops) return json(route, 404, { error: 'plan_not_found' });
+        if (!ops) return json(route, 404, { error: 'plan_not_found', message: 'the plan was lost, or is not yours; plan again', problems: [] });
+        // single use
+        state.plans.delete(env.plan_id ?? '');
         const rc = `rc-${state.receipts.size + 1}`;
         const was: { id: string; field: string; was: unknown }[] = [];
         const created: string[] = [];
+        /** The items this plan made, by their handle. */
+        const made = new Map<unknown, string>();
         for (const op of ops) {
           if (isCategoryOp(op)) {
             categoryOp(state, op, false);
@@ -1455,8 +1834,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               id,
               kind: String(op.kind ?? 'task'),
               title: fields.subject ?? '',
-              status: 'open',
+              status: fields.status ?? 'open',
               tags: [],
+              parent: op.parent as string | undefined,
               updated: Date.now(),
               v: 'v:1',
               seq: state.head,
@@ -1481,6 +1861,15 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               history: [],
             };
             created.push(id);
+            if (op.as) made.set(op.as, id);
+            continue;
+          }
+          if (op.op === 'rollback_article') {
+            // a new version that reads like the old one, written by the person on the Portal
+            const d = detailOf(state, op.id) as unknown as { v: string; article: { current: number; versions: unknown[] } };
+            const n = d.article.current + 1;
+            d.v = `v:${n}`;
+            d.article = { ...d.article, current: n, versions: [{ v: n, t: T0 + 9_000_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['body'] }, ...d.article.versions] };
             continue;
           }
           if (op.op === 'attach') {
@@ -1507,7 +1896,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           if (op.op === 'link' || op.op === 'unlink' || op.op === 'move') {
             linkNo += 1;
-            applyLink(state, op, `LK-${linkNo}`);
+            applyLink(state, { ...op, to: made.get(op.to) ?? op.to }, `LK-${linkNo}`);
             const it = op.op === 'move' ? state.items.find((x) => x.id === op.id) : undefined;
             if (it) {
               it.parent = (op.parent as string | null) ?? undefined;
@@ -1538,10 +1927,12 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           state.head += 1;
           it.seq = state.head;
+          touchBlocked(state, it.id);
           it.v = `v:${Number(it.v.slice(2)) + 1}`;
         }
         state.receipts.set(rc, was);
-        if (ops.some((op) => state.loseAnswer.delete(String(op.op)))) return route.abort();
+        if (key) applied.set(key, { plan: env.plan_id ?? '', receipt: rc, created });
+        if (ops.some((op) => state.loseAnswer.delete(String(op.op)))) return state.loseAnswerAs ? route.fulfill({ status: state.loseAnswerAs, contentType: 'text/html', body: 'bad gateway' }) : route.abort();
         return json(route, 200, { ok: true, applied: ops.length, created, warnings: [], receipt: rc });
       }
       case 'GET /tiles':
@@ -1551,7 +1942,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         return json(route, 200, {
           count: state.gem.length,
-          pages: state.gem.map((g) => ({ kind: g.kind, slug: g.slug, id: g.id, summary: g.summary, stub: g.stub })),
+          pages: state.gem.map((g) => ({ kind: g.kind, slug: g.slug, id: g.id, summary: g.summary, stub: g.stub, part_of: g.part_of })),
         });
       case 'GET /work':
         if (await deny()) return;
@@ -1576,6 +1967,19 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         const env = body as unknown as { mode: string; ops: Record<string, unknown>[] };
         const op = env.ops[0]!;
+        if (op.op === 'accept_device') {
+          // the plan of an accept: the waiting record, and the older one when it is set up again
+          const devs = (state.devices as { devices: { id: string; state: string }[] }).devices;
+          const waiting = devs.find((d) => d.id === op.id && d.state === 'waiting') as { v: string } | undefined;
+          const older = op.replaces === undefined ? undefined : devs.find((d) => d.id === op.replaces && d.state === 'ready');
+          if (!waiting || (op.replaces !== undefined && !older)) return json(route, 404, { error: 'not_found' });
+          // only what was shown: another version is a conflict, nothing planned
+          if (op.expected_version !== waiting.v || (older && op.replaces_version !== (older as unknown as { v: string }).v)) return json(route, 409, { error: 'conflict' });
+          const preview = older ? [{ op: 'update', id: older.id }, { op: 'void', id: waiting.id }] : [{ op: 'update', id: waiting.id }];
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview, step_up: requestOptions() });
+        }
         if (env.mode !== 'plan' || env.ops.length !== 1 || !isCategoryOp(op) || op.op === 'update' || String(op.code).includes('.')) {
           return json(route, 422, { error: 'not_permitted', problems: [{ message: 'a passkey step-up may not run this' }] });
         }
@@ -1599,11 +2003,22 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!op) return json(route, 404, { error: 'plan_not_found' });
         if (checkAnswer(b.assertion, 'webauthn.get')) return json(route, 401, { error: 'failed' });
         state.ownerPlans.delete(b.plan_id);
-        categoryOp(state, op, false);
+        if (op.op === 'accept_device') {
+          const body = state.devices as { devices: Record<string, unknown>[] };
+          const at = body.devices.findIndex((d) => d.id === op.id);
+          const w = body.devices[at] as { says_about_itself: { name: string; reach: string; screen_pin: string; ha_entity: string; addresses: string[] } };
+          if (op.replaces === undefined) {
+            body.devices[at] = { id: op.id, v: 'v:2', host_key_fingerprints: [], state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [...w.says_about_itself.addresses], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [], reach: w.says_about_itself.reach, screen_pin: w.says_about_itself.screen_pin, ha_entity: w.says_about_itself.ha_entity };
+          } else {
+            body.devices.splice(at, 1);
+          }
+        } else categoryOp(state, op, false);
         state.ownerApplied.push(op);
         if (state.loseAnswer.delete(String(op.op))) return route.abort();
         return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });
       }
+      case 'GET /devices':
+        return json(route, state.devicesStatus, state.devices);
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);
@@ -1694,6 +2109,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           .filter(({ i, n }) => n > after && (delta ? i.seq > Number(since) : !i.gone));
         const size = state.pageSize > 0 ? state.pageSize : all.length;
         const part = all.slice(0, size);
+        const blockedBy = (i: MockItem) => i.blocked_by ?? blockersOf(state, i.id).map((b) => b.id);
+        // a blocked ticket that needs nobody is in the server's blocked_waiting lane
+        const laneOf = (i: MockItem) => (i.lane && blockedBy(i).length > 0 && !['needs_flynn', 'done'].includes(i.lane) ? 'blocked_waiting' : i.lane);
         const rows = part.map(({ i }) =>
           i.gone
             ? { id: i.id, gone: true }
@@ -1710,11 +2128,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
                 parent: i.parent,
                 category_label: i.category_label,
                 area_label: i.area_label,
-                lane: i.lane,
+                lane: laneOf(i),
                 needs_you: i.needs_you,
                 due: i.due,
                 start: i.start,
                 planned: i.planned,
+                // left out when none, as the server does
+                blocked_by: blockedBy(i).length > 0 ? blockedBy(i) : undefined,
+                other_blockers: i.other_blockers,
               },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;
@@ -1729,12 +2150,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         const key = body.idempotency_key ?? '';
         const subject = body.subject ?? '';
-        state.captureLog.push({ subject, key });
+        const as = typeof body.as === 'string' ? body.as : undefined;
+        state.captureLog.push({ subject, key, ...(as ? { as } : {}) });
         if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
         if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
         const had = state.captured.get(key);
         if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
-        const id = `FT-${900 + state.captured.size}`;
+        // a quick note (FT-864) gets a note's id
+        const id = as === 'note' ? `NT-${70 + state.captured.size}` : `FT-${900 + state.captured.size}`;
         state.captured.set(key, id);
         return json(route, 200, { ok: true, applied: 1, created: [id] });
       }

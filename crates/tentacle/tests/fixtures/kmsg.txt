@@ -1,0 +1,7 @@
+6,1001,5000000,-;usb 1-2: USB disconnect, device number 3
+ SUBSYSTEM=usb
+ DEVICE=c189:2
+3,1002,5100000,-;Out of memory: Killed process 999 (stress-ng) total-vm:1000kB, anon-rss:900kB
+4,1003,5200000,-;EXT4-fs error (device sdb1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0
+12,1004,5300000,-;hello from user space \x1b[31mred\x1b[0m
+garbage line without a header

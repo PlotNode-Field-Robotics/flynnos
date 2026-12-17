@@ -1,0 +1,12 @@
+# Starter playbook: collector_stalled (Tentacle). Design v2 section 4.
+[playbook.collector_stalled]
+match     = { source = "app", template = "collector * stalled*" }
+confirm   = ["collector_stalled:{collector}"]
+severity  = "normal"
+explain   = "The {collector} collector stopped producing: {message}"
+remedy    = ["collector_restart:{collector}", "verify:heartbeat_ok"]
+expect    = "the collector produces again"
+cooldown  = "15m"
+max_tries = 3
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

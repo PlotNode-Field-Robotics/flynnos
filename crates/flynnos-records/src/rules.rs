@@ -25,7 +25,8 @@
 //! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
 //! | RC-013 | `words` come with their `words_label` |
 //! | RC-015 | `words_label` becomes `relayed_form_yes` only by the server's form write (role `agent_form`) |
-//! | RC-014 | a legacy decision or a checkpoint is never changed after it is written |
+//! | RC-014 | a legacy decision comes only from an importer (or the owner) and is never changed after; a checkpoint is never changed, but the owner, or its writer within the undo window, may void it |
+//! | RC-016 | a decided decision is the owner's record: only he (or an importer) voids, closes, retypes or changes it, its addenda, reading and tags aside |
 //! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
@@ -37,11 +38,20 @@
 //! | RC-034 | `proposed_by` is the creating writer's agent and never changes; `confirmed_by` is the owner's |
 //! | RC-035 | a non-owner's procedure version is at most one past the highest of its name |
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
+//! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
+//! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
+//! | RC-042 | only Flynn makes an SSH device ready (the owner, or the device tool's accept writing its two shapes); nobody else changes a ready one's addresses, login, host keys or port, or voids it |
+//! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body (a tick box's mark aside, FT-868), retypes or voids it (RL-18) |
+//! | RC-051 | only Flynn pins or unpins a note |
+//! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
+//! | RC-053 | only Flynn writes a note's `source` as `portal` or `capture`, or changes one; an agent's is `mcp` |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
 
-use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
+use crate::kinds::{
+    CHECKPOINT, DECISION, DEVICE, INSTRUCTION, LEGACY_DECISION, NOTE, PROCEDURE, RULE,
+};
 use flynnos_items::canon;
 use flynnos_items::model::ItemState;
 use flynnos_items::schema::FieldMap;
@@ -511,6 +521,77 @@ fn decided_is_grounded(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     (!(present(a, "words") || present(a, "source") || article)).then(|| Witness::at("words"))
 }
 
+/// What anyone may still change on a decided decision: later notes
+/// (addenda, added only: the ones there stay), the agent's own reading, and
+/// tags. Links are records of their own.
+const DECIDED_OPEN: &[&str] = &["addenda", "reading", "tags"];
+
+/// RC-016 (FT-1076): a decided decision is the owner's record (RL-18,
+/// RL-20, RL-92), however it came in (the importer, an agent or the owner).
+/// Nobody but the owner, or an importer bringing in a newer import, voids,
+/// closes or retypes it or changes any field but its addenda, reading and
+/// tags (and the words' label, which only the server's confirm form
+/// raises, RC-015): its title, body, words, status and the rest stay as decided. A
+/// change is an addendum, or a new decision that amends it.
+pub const RC_016: Rule = Rule {
+    id: "RC-016",
+    rev: 1,
+    says: "A decided decision is the owner's record: only the owner voids, closes, moves or retypes it or changes its title, body, words, status or any field but reading, tags and new addenda (the ones there stay)",
+    fix: "leave it as decided: add an addendum or a comment, or write a new decision that amends it (amends) and ask the owner to decide that one",
+    gem: "item-kind/decision",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all, the item's own state too (closed, voided, kind)
+    watch: watch(&[DECISION], &[], &[]),
+    check: Check::State(decided_is_the_owners),
+};
+
+fn decided_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner || by_importer(l) {
+        return None;
+    }
+    let b = l.before(id)?;
+    if b.kind != DECISION || b.voided || text(b, "status") != Some("decided") {
+        return None;
+    }
+    let a = l.item(id)?;
+    if a.voided {
+        return Some(Witness::at("voided"));
+    }
+    if a.kind != b.kind {
+        return Some(Witness::at("kind"));
+    }
+    if a.closed != b.closed {
+        return Some(Witness::at("closed"));
+    }
+    if a.parent != b.parent {
+        return Some(Witness::at("parent"));
+    }
+    // addenda only grow: the ones there stay, in order
+    let list = |it: &ItemState| {
+        it.fields
+            .get("addenda")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (was, now) = (list(b), list(a));
+    if now.len() < was.len() || now[..was.len()] != was[..] {
+        return Some(Witness::at("addenda"));
+    }
+    let mut keys: Vec<&String> = b.fields.keys().chain(a.fields.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    // the server's confirm form raises the words' label, and nothing else
+    // (RC-015 says to what)
+    let form = l.role() == Role::FormAgent;
+    keys.into_iter()
+        .filter(|k| !DECIDED_OPEN.contains(&k.as_str()))
+        .filter(|k| !(form && k.as_str() == "words_label"))
+        .find(|k| b.fields.get(*k) != a.fields.get(*k))
+        .map(|k| Witness::at(k.as_str()))
+}
+
 /// RC-012: an `owner` or `owner_confirmed` label is the owner's to write.
 pub const RC_012: Rule = Rule {
     id: "RC-012",
@@ -599,9 +680,9 @@ fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// against hand edits, not against a determined agent.
 pub const RC_014: Rule = Rule {
     id: "RC-014",
-    rev: 1,
-    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section by an importer",
-    fix: "write a new record; a correction to a decision is a new decision that supersedes it",
+    rev: 2,
+    says: "A legacy decision is written only by an importer (or the owner) and changes only by a new import of its section; a checkpoint is never changed, and only the owner, or its writer within the undo window, voids it",
+    fix: "write a new record; a correction to a decision is a new decision that supersedes it; a wrong checkpoint of yours is voided within 15 minutes, later by the owner",
     gem: "rules/RC-014",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
@@ -610,7 +691,13 @@ pub const RC_014: Rule = Rule {
 };
 
 fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
-    let (b, a) = (l.before(id)?, l.item(id)?);
+    let a = l.item(id)?;
+    let Some(b) = l.before(id) else {
+        // FT-970: a legacy decision is history brought in by an import; an
+        // agent cannot add one (nothing could take it away again)
+        let ok = a.kind != LEGACY_DECISION || l.role() == Role::Owner || by_importer(l);
+        return (!ok).then(|| Witness::at("kind"));
+    };
     let same = b.fields == a.fields
         && b.voided == a.voided
         && b.closed.is_some() == a.closed.is_some()
@@ -624,7 +711,47 @@ fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         && present(b, "import_key")
         && text(b, "import_hash") != text(a, "import_hash")
         && by_importer(l);
-    (!reimport).then(|| Witness::at("md"))
+    if reimport {
+        return None;
+    }
+    // FT-970: a void that changes nothing else takes a junk record away: a
+    // checkpoint by the owner, or by its own writer within the undo window;
+    // a legacy decision that never came from an import, by the owner
+    let only_void = a.voided
+        && !b.voided
+        && b.fields == a.fields
+        && b.kind == a.kind
+        && b.closed.is_some() == a.closed.is_some();
+    if only_void {
+        let owner = l.role() == Role::Owner;
+        let own_fresh = !l.agent().is_empty()
+            && b.created.agent == l.agent()
+            && l.now() - b.created.t <= flynnos_tron::UNDO_WINDOW_MS;
+        let may = match b.kind.as_str() {
+            CHECKPOINT => owner || own_fresh,
+            LEGACY_DECISION => owner && !present(b, "import_key"),
+            _ => false,
+        };
+        if may {
+            return None;
+        }
+    }
+    // name what changed, so the refusal points at a real field
+    let at = if a.kind != b.kind {
+        "kind".to_owned()
+    } else if a.voided != b.voided {
+        "voided".to_owned()
+    } else if a.closed.is_some() != b.closed.is_some() {
+        "status".to_owned()
+    } else {
+        a.fields
+            .keys()
+            .chain(b.fields.keys())
+            .find(|k| a.fields.get(*k) != b.fields.get(*k))
+            .cloned()
+            .unwrap_or_else(|| "kind".to_owned())
+    };
+    Some(Witness::at(at))
 }
 
 // ------------------------------------------------------------- rule fields
@@ -634,7 +761,7 @@ pub const RC_020: Rule = Rule {
     id: "RC-020",
     rev: 2,
     says: "A rule's code is unique (an instruction's code is unique within its file)",
-    fix: "use the next free code, or change the existing record",
+    fix: "the code is taken (the witness names its holder): list the rules with find {kinds:[\"rule\"],order:\"-id\"} and use the next number after the highest code in the group, or change the existing record",
     gem: "rules/RC-020",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
@@ -969,14 +1096,383 @@ fn confirmed_procedure_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness
         .map(|k| Witness::at(k.as_str()))
 }
 
+// ---------------------------------------------------------------- devices
+
+/// What Flynn approved when he said yes to a screen: how it is reached and
+/// what it is known by (FT-756).
+const SCREEN_IDENTITY: &[&str] = &["reach", "screen_pin", "ha_entity", "addresses", "port"];
+
+/// RC-040: a screen is made ready only by the owner (his passkey on the
+/// Portal). Anyone else's write that leaves a screen `ready` (a create, an
+/// update, a kind change, a close, reopen, void or undo; open, closed or
+/// voided alike) is refused, unless it was a ready screen before and none
+/// of its reach, pin, Home Assistant player, addresses or port changed.
+/// A non-owner's kind change of a ready screen is refused too. Voiding a
+/// ready screen is anyone's: it leaves the list, and an undo brings back
+/// the same screen. `plugin` and `config_id` are labels: the device hub reaches what the
+/// config file names, never a record, so they are not part of it. A ready device turned
+/// into a screen, or a ready screen turned into anything else, by anyone
+/// else, is refused too. Taking a screen out of `ready` (to `waiting` or
+/// `retired`) is anyone's, with or without other changes.
+pub const RC_040: Rule = Rule {
+    id: "RC-040",
+    rev: 4,
+    says: "Only Flynn makes a screen ready: anyone else's write that leaves a screen ready (open, closed or voided) is refused unless it was a ready screen before and its reach, pin, Home Assistant player, addresses and port do not change while it stays ready; nor may anyone else turn a ready device into a screen or a ready screen into anything else",
+    fix: "leave state out of ready (waiting) and ask Flynn to approve it on the Portal's Devices page",
+    gem: "item-kind/device",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all, the item's own state too (closed, voided, kind)
+    watch: watch(&[DEVICE], &[], &[]),
+    check: Check::State(screen_ready_is_flynns),
+};
+
+fn screen_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    // closed or voided count too: a reopen or an undo brings them back
+    let a = l.item(id)?;
+    let screen = |it: &ItemState| text(it, "reach") == Some("screen");
+    if a.kind != DEVICE {
+        // a ready screen turned into another kind is no longer what Flynn approved
+        let was = l
+            .before(id)
+            .filter(|b| b.kind == DEVICE && screen(b) && text(b, "state") == Some("ready"));
+        return was.map(|_| Witness::at("kind"));
+    }
+    if text(a, "state") != Some("ready") {
+        return None;
+    }
+    let Some(b) = l.before(id).filter(|b| b.kind == DEVICE) else {
+        // made in this batch, or turned into a device: a ready screen is Flynn's
+        return screen(a).then(|| Witness::at("state"));
+    };
+    let was_ready = text(b, "state") == Some("ready");
+    match (screen(b), screen(a)) {
+        (false, false) => None,
+        (true, false) if was_ready => Some(Witness::at("reach")),
+        (true, false) => None,
+        (false, true) => Some(Witness::at(if was_ready { "reach" } else { "state" })),
+        (true, true) if !was_ready => Some(Witness::at("state")),
+        (true, true) => SCREEN_IDENTITY
+            .iter()
+            .find(|f| b.fields.get(**f) != a.fields.get(**f))
+            .map(|f| Witness::at(*f)),
+    }
+}
+
+/// RC-041: a device's fields fit how it is reached. A pin and a Home
+/// Assistant player only on a screen; no SSH login or host keys on one; a
+/// ready screen has both its pin and its player. Checked on the whole
+/// record after the write (an update's own fields are checked alone).
+pub const RC_041: Rule = Rule {
+    id: "RC-041",
+    rev: 1,
+    says: "A screen pin and a Home Assistant player only on a screen (reach screen), no SSH login or host keys on a screen, and a ready screen has both its pin and its player",
+    fix: "set reach screen with them, or leave them out; pair a screen again for a missing pin or player",
+    gem: "item-kind/device",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(&[DEVICE], &[], &[]),
+    check: Check::State(device_fields_fit),
+};
+
+fn device_fields_fit(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.kind != DEVICE || a.voided {
+        return None;
+    }
+    let given = |f: &str| match a.fields.get(f) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(x)) => !x.is_empty(),
+        Some(_) => true,
+    };
+    let screen = text(a, "reach") == Some("screen");
+    let ready = text(a, "state") == Some("ready");
+    let bad = if screen {
+        ["login", "host_keys"]
+            .into_iter()
+            .find(|f| given(f))
+            .or_else(|| {
+                ["screen_pin", "ha_entity"]
+                    .into_iter()
+                    .find(|f| ready && !given(f))
+            })
+    } else {
+        ["screen_pin", "ha_entity"].into_iter().find(|f| given(f))
+    };
+    bad.map(Witness::at)
+}
+
+/// How FlynnOS reaches an SSH device, and whom it trusts there: what Flynn
+/// approved when he said yes to it (FT-1075). `device run` sends commands
+/// with sudo and `device_copy` sends files to whatever these name.
+const SSH_IDENTITY: &[&str] = &["addresses", "login", "host_keys", "port"];
+
+/// RC-042 (FT-1075): an SSH device (any reach but `screen`, which is
+/// RC-040's) is made `ready` only by Flynn's yes: the owner (the Portal
+/// behind his passkey), or the `device` tool's `do accept` after he says yes
+/// in the chat, which writes as [`Role::AcceptAgent`] (no request, plan or
+/// apply can). That accept may write only its two shapes
+/// ([`flynnos_tron`]'s `device_accept`): a `waiting` device whose `state`
+/// alone goes to `ready`, or a ready device that takes over the identity of
+/// a `waiting` device voided in the same batch (the same device set up
+/// again). The same ops planned by an agent are refused. Anything else that
+/// leaves an SSH device `ready` when it was not (a create, a kind change, a
+/// state flip with other changes), that changes a ready device's
+/// addresses, login, host keys or port while it stays ready, or that voids
+/// a ready device, is refused. Name, job, system, notes, tags, closing and
+/// retiring stay anyone's; taking a device out of `ready` (to `waiting`)
+/// with new identity fields is allowed, and it then waits for Flynn again.
+pub const RC_042: Rule = Rule {
+    id: "RC-042",
+    rev: 1,
+    says: "Only Flynn makes a device ready (his yes through the device join, accepted with the device tool's accept): no plan makes a device ready, nobody else creates a ready device, changes a ready device's addresses, login, host keys or port, or voids a ready device",
+    fix: "propose a device join instead: run the setup line on the device (device tool, do list), or set state waiting with the new details; Flynn says yes and it is accepted with the device tool's do accept (with replaces for the same device set up again)",
+    gem: "item-kind/device",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all, the item's own state too (closed, voided, kind)
+    watch: watch(&[DEVICE], &[], &[]),
+    check: Check::State(ssh_device_ready_is_flynns),
+};
+
+fn ssh_device_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let a = l.item(id)?;
+    let ssh = |it: &ItemState| text(it, "reach") != Some("screen");
+    let ready = |it: &ItemState| text(it, "state") == Some("ready");
+    let b = l.before(id).filter(|b| b.kind == DEVICE);
+    if let Some(b) = b
+        && ready(b)
+        && ssh(b)
+        && !b.voided
+        && a.voided
+    {
+        return Some(Witness::at("voided"));
+    }
+    if a.kind != DEVICE || !ready(a) || !ssh(a) {
+        return None;
+    }
+    let Some(b) = b else {
+        // made in this batch, or turned into a device
+        return Some(Witness::at("state"));
+    };
+    // the accept's shapes are written only by the accept itself (the owner's
+    // was let through above); anything else that leaves it ready is refused
+    let accept = l.role() == Role::AcceptAgent;
+    if !ready(b) {
+        // the accept: a waiting device's state alone goes to ready (or it
+        // takes over another waiting device's identity, with replaces)
+        let waiting =
+            matches!(text(b, "state"), None | Some("waiting")) && !b.voided && b.closed.is_none();
+        let other = b
+            .fields
+            .keys()
+            .chain(a.fields.keys())
+            .find(|k| k.as_str() != "state" && b.fields.get(*k) != a.fields.get(*k));
+        if accept
+            && waiting
+            && !a.voided
+            && (other.is_none() || takes_over_a_waiting_device(l, b, a))
+        {
+            return None;
+        }
+        return Some(Witness::at(other.map_or("state", String::as_str)));
+    }
+    let changed = SSH_IDENTITY
+        .iter()
+        .copied()
+        .find(|f| b.fields.get(*f) != a.fields.get(*f))?;
+    (!(accept && takes_over_a_waiting_device(l, b, a))).then(|| Witness::at(changed))
+}
+
+/// The accept's `replaces` shape: a waiting device of the list before the
+/// batch is voided in it, and every identity field the ready device changed
+/// now holds that waiting device's value.
+fn takes_over_a_waiting_device(l: &Look<'_>, b: &ItemState, a: &ItemState) -> bool {
+    let Some(prefix) = prefix_of(a.id) else {
+        return false;
+    };
+    l.items_with_prefix(&prefix).into_iter().any(|w| {
+        w.id != a.id
+            && w.kind == DEVICE
+            && w.voided
+            && l.before(w.id).is_some_and(|wb| {
+                wb.kind == DEVICE
+                    && !wb.voided
+                    && wb.closed.is_none()
+                    && matches!(text(wb, "state"), None | Some("waiting"))
+                    && text(wb, "reach").unwrap_or("ssh") == text(b, "reach").unwrap_or("ssh")
+                    && SSH_IDENTITY.iter().all(|f| {
+                        b.fields.get(*f) == a.fields.get(*f)
+                            || (wb.fields.get(*f).is_some()
+                                && wb.fields.get(*f) == a.fields.get(*f))
+                    })
+            })
+    })
+}
+
+// ---------------------------------------------------------------- notes
+
+const NOTES: &[&str] = &[NOTE];
+
+/// Flynn himself: the owner, or Flynn signed in on the Portal.
+fn by_flynn(c: &Change<'_>) -> bool {
+    c.role == Role::Owner || c.writer_is_flynn
+}
+
+/// RC-050: Flynn's words are never edited (RL-18). On a note Flynn wrote,
+/// anyone else's change of its title or body is refused, and so are a kind
+/// change and a void, which would take the words out from under the guard.
+/// Tags, archived, `for` and links stay anyone's; pinning is RC-051's.
+/// Ticking or unticking a box (FT-868: only `[ ]` and `[x]` marks change,
+/// [`crate::tick::only_boxes_differ`]) is not an edit of his words.
+pub const RC_050: Rule = Rule {
+    id: "RC-050",
+    rev: 1,
+    says: "Flynn's own words are never edited (RL-18): only Flynn changes the title or body of a note he wrote, or retypes or voids it",
+    fix: "leave his note as it is: write your own note about it (a note with an about link to it), or add tags or links to it",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["title", "body", "kind", "voided"], &[]),
+    check: Check::Change(flynns_note_keeps_his_words),
+};
+
+fn flynns_note_keeps_his_words(c: &Change<'_>) -> Option<Witness> {
+    if by_flynn(c) {
+        return None;
+    }
+    let b = c.before.items.get(&c.item)?;
+    if b.kind != NOTE || !crate::note_by_flynn(c.before, b) {
+        return None;
+    }
+    match c.field {
+        // a tick (FT-868): a body whose only differences are tick-box marks
+        // keeps every one of his words
+        "body"
+            if c.value.and_then(Value::as_str).is_some_and(|to| {
+                b.fields
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|was| crate::tick::only_boxes_differ(was, to))
+            }) =>
+        {
+            None
+        }
+        "title" | "body" => (c.value != b.fields.get(c.field)).then(|| Witness::at(c.field)),
+        "kind" | "voided" => Some(Witness::at(c.field)),
+        _ => None,
+    }
+}
+
+/// RC-051: only Flynn pins a note, as only he pins a Codex article.
+pub const RC_051: Rule = Rule {
+    id: "RC-051",
+    rev: 1,
+    says: "Only Flynn pins or unpins a note",
+    fix: "leave pinned alone; ask Flynn to pin it from the Portal",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["pinned"], &[]),
+    check: Check::Change(only_flynn_pins_a_note),
+};
+
+fn only_flynn_pins_a_note(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "pinned" || by_flynn(c) {
+        return None;
+    }
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|i| i.fields.get("pinned"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let now = c.value.and_then(Value::as_bool).unwrap_or(false);
+    (was != now).then(|| Witness::at("pinned"))
+}
+
+/// RC-052: a note's `owner` label says Flynn typed it, so only he writes it.
+pub const RC_052: Rule = Rule {
+    id: "RC-052",
+    rev: 1,
+    says: "Only Flynn writes a note's owner label, or changes one",
+    fix: "use label relayed for his words an agent wrote down, or leave label out",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["label"], &[]),
+    check: Check::Change(note_owner_label_is_flynns),
+};
+
+fn note_owner_label_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "label" || by_flynn(c) {
+        return None;
+    }
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, "label"))
+        .map(str::to_owned);
+    let to = c.value.and_then(Value::as_str).map(str::to_owned);
+    if to == was {
+        return None;
+    }
+    (to.as_deref() == Some("owner") || was.as_deref() == Some("owner"))
+        .then(|| Witness::at("label"))
+}
+
+/// RC-053 (FT-957): a note's `source` says where it was written. `portal`
+/// and `capture` are Flynn's own doors, so only he writes them (or moves a
+/// note off one); an agent's note says `mcp` or leaves it out.
+pub const RC_053: Rule = Rule {
+    id: "RC-053",
+    rev: 1,
+    says: "Only Flynn writes a note's source as portal or capture, or changes one: an agent's note comes from mcp",
+    fix: "set source mcp, or leave source out",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["source"], &[]),
+    check: Check::Change(note_source_is_the_door),
+};
+
+fn note_source_is_the_door(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "source" || by_flynn(c) {
+        return None;
+    }
+    let flynns = |s: &str| matches!(s, "portal" | "capture");
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, "source"))
+        .map(str::to_owned);
+    let to = c.value.and_then(Value::as_str).map(str::to_owned);
+    if to == was {
+        return None;
+    }
+    (to.as_deref().is_some_and(flynns) || was.as_deref().is_some_and(flynns))
+        .then(|| Witness::at("source"))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "records",
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
-            RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036,
+            RC_012, RC_013, RC_014, RC_015, RC_016, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031,
+            RC_032, RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_042, RC_050, RC_051, RC_052,
+            RC_053,
         ],
     }
 }
@@ -1020,6 +1516,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 26);
+        assert_eq!(set.rules().len(), 34);
     }
 }

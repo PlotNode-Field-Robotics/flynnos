@@ -1,16 +1,36 @@
 ---
 id: accept_handoff
 kind: plan-op
-summary: plan/apply op `accept_handoff` (records plugin)
+summary: Take over an open handoff
 spec_hash: 15074479a9e05dbf
 ---
 
 # accept_handoff
 
-Take over an open handoff: it becomes `accepted` and records the accepting session in `accepted_by`.
+Says this session has taken a handoff. It stands for an `update` setting `state` to `accepted` and `accepted_by` to the session (or the agent name when there is no session), cut to 48 characters. Owner and agents.
 
-`{"op":"accept_handoff","id":"CP-7"}`
+## What it needs
 
-Only an open handoff can be accepted; an accepted one is refused with `illegal_state`. Nothing is deleted when a handoff is accepted or expires.
+- `id`: the handoff, like `CP-7`.
+- `expected_version`: optional.
 
-Why: the next session says "I have this" so two sessions do not carry the same work (F-060.4).
+## What comes back
+
+An `update` of the handoff. Nothing is deleted when a handoff is accepted.
+
+## When it fails
+
+- `not_found`: `id` is not a live handoff.
+- `illegal_state`: it is not `open`, for example accepted already.
+- `invalid_argument`: an unknown property.
+
+## Example
+
+```json
+{"op":"accept_handoff","id":"CP-7"}
+```
+
+## See also
+
+- [close_loop](../plan-op/close_loop.md): finish an open loop
+- [brief](../mcp-tool/brief.md): shows open handoffs

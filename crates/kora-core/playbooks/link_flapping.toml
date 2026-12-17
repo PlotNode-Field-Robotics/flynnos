@@ -1,0 +1,12 @@
+# Starter playbook: link_flapping (Network). Design v2 section 4.
+[playbook.link_flapping]
+match     = { source = "kernel", template = "*Link is Down*", min_count = 3 }
+confirm   = ["link_flaps_above:3"]
+severity  = "normal"
+explain   = "The network link keeps dropping: {message}"
+remedy    = ["record:link_flapping"]
+expect    = "Flynn checks the cable and the switch port"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

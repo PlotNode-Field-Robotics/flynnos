@@ -159,5 +159,76 @@ echo "$sha 1700000000" > "$w/state/arcade-build"
 run || no "recovery: exit $?"
 [ ! -e "$w/state/arcade-netfail" ] || no "a good fetch did not reset the network failure count"
 
+# the short name `gem` (link_gem is run by itself, under set -e, in an empty bin dir)
+fn=$(sed -n '/^link_gem() {/,/^}$/p' "$S")
+[ -n "$fn" ] || no "link_gem is gone from the script"
+mkdir -p "$w/tools" "$w/rubybin" "$w/nogem"
+for t in readlink rm ln mv; do ln -sf "$(command -v $t)" "$w/tools/$t"; done
+printf '#!/bin/sh\n' > "$w/rubybin/gem"
+chmod +x "$w/rubybin/gem"
+try_link() { # env words (NAME=value) then nothing; BIN_DIR is $g; stderr to gem-err
+  (
+    set -euo pipefail
+    BIN_DIR=$g
+    GEM_OTHER_DIRS=$w/nogem
+    PATH=$w/tools
+    for kv in "$@"; do export "${kv?}"; done
+    sudo() {
+      if [ "${FAIL_CMD:-}" = "$1" ]; then return 1; fi
+      "$@"
+    }
+    err() { echo "$*" >&2; }
+    say() { echo "$*"; }
+    eval "$fn"
+    GEM_OTHER_DIRS=${GEM_OTHER_DIRS_T:-$GEM_OTHER_DIRS}
+    PATH=${PATH_T:-$PATH}
+    link_gem
+  ) > "$w/gem-out" 2> "$w/gem-err"
+}
+fresh_bin() { rm -rf "$g"; mkdir -p "$g"; }
+g=$w/gem-bin
+fresh_bin
+try_link || no "gem link: first run failed"
+[ "$(readlink "$g/gem")" = flynnos ] || no "gem link: not a link to flynnos"
+try_link || no "gem link: second run failed"
+[ ! -s "$w/gem-err" ] || no "gem link: said something over its own link: $(cat "$w/gem-err")"
+# another program in the way is never replaced
+rm -f "$g/gem"
+printf '#!/bin/sh\n' > "$g/gem"
+try_link || no "gem link: refusal was an error"
+[ -f "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: replaced another program"
+grep -q 'another program' "$w/gem-err" || no "gem link: no note over another program"
+# a real gem elsewhere (RubyGems): not linked, and our own link goes away when one appears
+fresh_bin
+try_link GEM_OTHER_DIRS_T="$w/rubybin" || no "gem link: other gem was an error"
+[ ! -e "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: hid another gem in the usual directories"
+grep -q 'another gem' "$w/gem-err" || no "gem link: no note for another gem"
+fresh_bin
+try_link PATH_T="$w/rubybin" || no "gem link: gem on the path was an error"
+[ ! -e "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: hid a gem found by command -v"
+fresh_bin
+try_link || no "gem link: setup"
+try_link GEM_OTHER_DIRS_T="$w/rubybin" || no "gem link: removal was an error"
+[ ! -e "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: our link stayed over a real gem"
+grep -q 'taken away' "$w/gem-err" || no "gem link: no note when our link was taken away"
+# a foreign gem file is not ours to remove, even when a real gem exists
+printf '#!/bin/sh\n' > "$g/gem"
+try_link GEM_OTHER_DIRS_T="$w/rubybin" || no "gem link: foreign file case failed"
+[ -f "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: removed a file that was not our link"
+# failures are only notes: the step still ends well (it runs under set -e)
+for cmd in ln mv; do
+  fresh_bin
+  try_link FAIL_CMD=$cmd || no "gem link: a failing $cmd stopped the step"
+  [ ! -e "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: made a link though $cmd failed"
+  [ ! -e "$g/.gem.new" ] && [ ! -L "$g/.gem.new" ] || no "gem link: left .gem.new after $cmd failed"
+  grep -q 'could not link' "$w/gem-err" || no "gem link: no note after $cmd failed"
+done
+fresh_bin
+mkdir -p "$g/.gem.new"
+touch "$g/.gem.new/x"
+try_link || no "gem link: a directory in the way stopped the step"
+[ -d "$g/.gem.new" ] && [ ! -e "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: touched a directory in the way"
+grep -q 'in the way' "$w/gem-err" || no "gem link: no note for the directory in the way"
+
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"

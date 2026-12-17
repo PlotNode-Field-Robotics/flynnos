@@ -108,8 +108,11 @@ fn plain_list(v: &View, spec: &KindSpec, it: &ItemState, name: &str) -> Vec<Stri
         .collect()
 }
 
-/// The id prefixes of the kinds in [`HIDDEN_KINDS`] (person: PE).
-const HIDDEN_PREFIXES: [&str; 1] = [flynnos_records::kinds::PERSON_PREFIX];
+/// The id prefixes of the kinds in [`HIDDEN_KINDS`] (person: PE, mark: MK).
+const HIDDEN_PREFIXES: [&str; 2] = [
+    flynnos_records::kinds::PERSON_PREFIX,
+    flynnos_records::kinds::MARK_PREFIX,
+];
 
 /// Does `s` hold a ref token of a hidden kind anywhere (`PE-12`, at a word
 /// boundary, any case)? Such text is dropped whole. A person named without

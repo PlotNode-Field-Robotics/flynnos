@@ -1,0 +1,10 @@
+# Starter playbook: new_template (Understanding). Design v2 section 4.
+[playbook.new_template]
+match     = { source = "metrics", fields = { detector = "new_template" } }
+severity  = "low"
+explain   = "A log line never seen on this device before: {message}"
+remedy    = ["record:new_template"]
+expect    = "nothing; it is shown for review"
+cooldown  = "1m"
+max_tries = 1
+mode      = "observe"

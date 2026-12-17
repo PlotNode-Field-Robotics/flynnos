@@ -144,8 +144,12 @@ pub(crate) async fn guard(
     // under this prefix goes to an extension handler: never add a route that
     // trusts the Portal cookie under `/api/ext/v1/`, it would skip this check.
     let ext_door = req.uri().path().starts_with("/api/ext/v1/");
+    // a new device's setup script has no page and no cookie: the route itself
+    // refuses anything a browser sends (setup.rs)
+    let setup_door = req.uri().path() == crate::setup::JOIN;
     if !safe
         && !ext_door
+        && !setup_door
         && let Err(code) = p.write_ok(req.headers())
     {
         return refuse(StatusCode::FORBIDDEN, code);

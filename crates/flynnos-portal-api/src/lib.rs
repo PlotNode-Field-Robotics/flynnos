@@ -57,10 +57,19 @@ mod categories_tests;
 mod changes;
 #[cfg(test)]
 mod changes_tests;
+mod codex;
+mod codex_review;
+#[cfg(test)]
+mod codex_review_tests;
+#[cfg(test)]
+mod codex_tests;
 mod commands;
 mod decisions;
 #[cfg(test)]
 mod decisions_tests;
+mod devices;
+#[cfg(test)]
+mod devices_tests;
 mod envelope;
 mod ext_routes;
 #[cfg(test)]
@@ -83,9 +92,18 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod kora;
+#[cfg(test)]
+mod kora_tests;
 mod loops;
 #[cfg(test)]
 mod loops_tests;
+mod marks;
+#[cfg(test)]
+mod marks_tests;
+mod notes;
+#[cfg(test)]
+mod notes_tests;
 mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -100,6 +118,9 @@ mod review;
 mod review_tests;
 mod routes;
 mod serve;
+mod setup;
+#[cfg(test)]
+mod setup_tests;
 pub mod show;
 #[cfg(test)]
 mod show_tests;
@@ -124,13 +145,17 @@ mod work_tests;
 pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
 pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use blob::{
-    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
+    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, MAX_QUERY_PAGE,
+    MAX_VARIANT_BYTES, PageAnswer, VARIANT_WIDTHS, VariantAnswer, markup_name, served_type,
 };
 pub use categories::CategorySource;
 pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;
 pub use changes::{ChangeRefusal, ChangeSource, DEFAULT_REASON};
+pub use codex::{CodexSource, MAX_Q_CHARS as MAX_CODEX_Q_CHARS};
+pub use codex_review::mark_read as mark_article_read;
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use decisions::{DecisionQuery, DecisionSource};
+pub use devices::DeviceSource;
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
@@ -142,7 +167,10 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice, SHOW_REPLAY, Shown};
 pub use item::{ItemAnswer, ItemSource};
+pub use kora::KoraSource;
 pub use loops::LoopsSource;
+pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
+pub use notes::{MAX_NOTES, NoteQuery, NoteSource};
 pub use registry::RegistrySource;
 pub use review::{
     ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
@@ -150,6 +178,7 @@ pub use review::{
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use setup::SetupDesk;
 pub use show::ShowRequest;
 pub use smart::SmartSource;
 pub use status_updates::{StatusQuery, StatusSource};

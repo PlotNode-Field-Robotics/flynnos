@@ -9,6 +9,8 @@
 
 /** The longest subject the server takes, in characters. */
 export const MAX_SUBJECT = 80;
+/** The longest quick note the server takes from Capture, in characters (FT-864). */
+export const MAX_CAPTURE_NOTE = 2000;
 
 /** The keys of tries that may have been filed, by the text they carried. */
 const uncertain = $state<Record<string, string>>({});

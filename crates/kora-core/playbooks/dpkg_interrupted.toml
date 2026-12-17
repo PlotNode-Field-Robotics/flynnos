@@ -1,0 +1,12 @@
+# Starter playbook: dpkg_interrupted (Updates). Design v2 section 4.
+[playbook.dpkg_interrupted]
+match     = { source = "packages", template = "*dpkg was interrupted*" }
+confirm   = ["dpkg_interrupted:yes"]
+severity  = "high"
+explain   = "A package install was left half finished."
+remedy    = ["apt_simulate", "verify:simulation_clean", "dpkg_configure", "verify:simulation_clean"]
+expect    = "dpkg is consistent again"
+cooldown  = "1h"
+max_tries = 2
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

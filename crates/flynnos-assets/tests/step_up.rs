@@ -40,9 +40,10 @@ fn run(t: &Tron<MemStore>, who: &Principal, ops: Value, key: &str) -> u64 {
 /// An unconfirmed asset an agent imported and assessed at 0.5; its id.
 fn guessed(t: &Tron<MemStore>) -> String {
     let agent = Principal::mcp("claude", "s1");
+    // a connector imports it, so the agent may assess it (AS-011)
     run(
         t,
-        &agent,
+        &Principal::connector("ha-import", "c1"),
         json!([{"op":"import_asset","source":"eero","external_id":"cl-1","fields":{"name":"Test phone","type":"phone"}}]),
         "k-import-1",
     );

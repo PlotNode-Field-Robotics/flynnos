@@ -10,6 +10,7 @@
   import TopBar from './lib/TopBar.svelte';
   import { isRail, shell, watchWidth } from './lib/shell.svelte';
   import { connectEvents } from './lib/events';
+  import { markHook, sendKeptMarks, wipeMarks } from './lib/markHook';
   import { follow, onShow, startFollow } from './lib/follow.svelte';
   import { refreshNeeds } from './lib/needs.svelte';
   import { clearCategories } from './lib/categories.svelte';
@@ -17,6 +18,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { clearKept } from './lib/offlineArticles';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
   import { litKey } from './lib/menu';
@@ -35,7 +37,14 @@
   import SignIn from './views/SignIn.svelte';
 
   // Every view in views/, by file name; web/src/screens/<id>.json names the one that draws a screen.
-  const pages = import.meta.glob<Component>('./views/*.svelte', { eager: true, import: 'default' });
+  // GEM (views/Help.svelte, with the marks code) and the bench guides (views/Guides.svelte, with their
+  // steps and panel pictures) are loaded when first opened, so they are not in the first load.
+  const pages = import.meta.glob<Component>(['./views/*.svelte', '!./views/Help.svelte', '!./views/Guides.svelte'], {
+    eager: true,
+    import: 'default',
+  });
+  const late = import.meta.glob<Component>(['./views/Help.svelte', './views/Guides.svelte'], { import: 'default' });
+  let lateLoaded = $state<Record<string, Component>>({});
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -70,7 +79,13 @@
   // it keeps its scroll, filters and open groups.
   const split = $derived(splitItem());
   const screen = $derived(screenOf(split ? 'views' : route.view));
-  const Page = $derived(screen ? pages[`./views/${screen.component}.svelte`] : undefined);
+  const wanted = $derived(screen ? `./views/${screen.component}.svelte` : '');
+  const Page = $derived(screen ? (pages[wanted] ?? lateLoaded[wanted]) : undefined);
+  const loadingPage = $derived(screen !== undefined && !Page && wanted in late);
+  $effect(() => {
+    const load = late[wanted];
+    if (load && !untrack(() => lateLoaded[wanted])) void load().then((c) => (lateLoaded[wanted] = c));
+  });
   const pageKey = $derived(`${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}:${split ? 'tickets' : litKey()}`);
 
   // Signed-out routing. Every screen except sign-in and enrol needs a session.
@@ -110,9 +125,12 @@
       wasOut = true;
       clearCategories();
       void clearIndex();
+      void clearKept();
+      wipeMarks(false);
     } else if (status.auth === 'signed_in' && wasOut) {
       wasOut = false;
       void clearIndex().then(() => syncIndex());
+      void clearKept();
     }
   });
 
@@ -158,6 +176,11 @@
     return untrack(startQueue);
   });
 
+  // marks kept on this device (unsent changes) are sent even when GEM is not open
+  $effect(() => {
+    if (signedIn) untrack(sendKeptMarks);
+  });
+
   // "Show me" (FT-283): which tab of this device follows, and the pause, while
   // signed in. Its marker is the pointer in the top bar (FollowMark.svelte).
   $effect(() => {
@@ -174,11 +197,13 @@
         status.lastSeq = n.seq;
         void syncIndex();
         void refreshNeeds();
+        markHook.ledger?.();
       },
       resync: (n) => {
         status.lastSeq = n.seq;
         void syncIndex();
         void refreshNeeds();
+        markHook.ledger?.();
       },
       opened: () => (boot.stream = 'open'),
       closed: () => {
@@ -235,7 +260,7 @@
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
              so does another menu entry on the same screen (Tickets, then Codex), by a click or Back and Forward -->
         {#key pageKey}<Page />{/key}
-      {:else}
+      {:else if !loadingPage}
         <div class="lost">
           <h1>Not found</h1>
           <p>There is no page here. <a href={hrefFor('home')} onclick={(e) => linkClick(e, 'home')}>Go Home</a></p>

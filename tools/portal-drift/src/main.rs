@@ -1,4 +1,4 @@
-//! `portal-drift`: see `lib.rs` and `docs/gem/cli/portal-drift.md`.
+//! `portal-drift`: see `lib.rs` and `docs/gem/command/helpers.md`.
 
 use portal_drift::{USAGE, check_repo, schema, write_schema};
 use std::path::PathBuf;

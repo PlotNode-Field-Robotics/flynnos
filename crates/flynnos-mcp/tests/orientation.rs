@@ -83,12 +83,15 @@ fn who(n: &str) -> Ident {
 impl Rig {
     /// A write straight through TRON (no gate), as a seeding agent.
     fn seed(&mut self, ops: Value) {
+        self.seed_as(&Principal::mcp("seeder", "seed-1"), ops);
+    }
+
+    fn seed_as(&mut self, p: &Principal, ops: Value) {
         self.keys += 1;
-        let p = Principal::mcp("seeder", "seed-1");
-        let plan = self.tron.plan(&p, &ops, None).expect("plan");
+        let plan = self.tron.plan(p, &ops, None).expect("plan");
         let key = format!("orientation-seed-{}", self.keys);
         assert!(matches!(
-            self.tron.apply(&p, plan.n, &key),
+            self.tron.apply(p, plan.n, &key),
             Ok(Done::Applied(_))
         ));
     }
@@ -140,10 +143,14 @@ fn every_counter_from_synthetic_sessions_and_records() {
         {"op":"create","kind":"checkpoint","fields":{"summary":"mech two","by_kind":"mechanical"}}
     ]));
     r.clock.advance(5 * DAY);
-    r.seed(json!([
-        {"op":"import_asset","source":"ha","external_id":"dev-0001",
-         "fields":{"name":"Test exam board","type":"computer"}}
-    ]));
+    // a connector's import, so the seeder may vouch for it (AS-011)
+    r.seed_as(
+        &Principal::connector("ha-import", "c1"),
+        json!([
+            {"op":"import_asset","source":"ha","external_id":"dev-0001",
+             "fields":{"name":"Test exam board","type":"computer"}}
+        ]),
+    );
     r.seed(json!([
         {"op":"assess","id":"AS-1","confidence":0.95,"reason":"synthetic test match"},
         {"op":"confirm","id":"AS-1"},

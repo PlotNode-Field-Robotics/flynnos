@@ -2,7 +2,7 @@
 
 Status: **phase 1 built** (#214, `crates/flynnos-config`, F-017, F-036 #1). Phase 2 is not built (list at the end). This page answers Flynn's question "where do the configs live today?" and describes the one file that is replacing them.
 
-Sources: F-017 (one TOML file, Rust does the work), F-032 #3 (the PORTAL terminal host), F-036 #1 (Claude applies config changes; four things wait for Flynn's yes), F-035 #2 (config is built alongside the Knowledge Store path, #84). GEM pages: `docs/gem/cli/flynnos_*.md` and `docs/gem/config-key/`.
+Sources: F-017 (one TOML file, Rust does the work), F-032 #3 (the PORTAL terminal host), F-036 #1 (Claude applies config changes; four things wait for Flynn's yes), F-035 #2 (config is built alongside the Knowledge Store path, #84). GEM pages: `docs/gem/command/` and `docs/gem/settings/`.
 
 ## 1. Where config lives today
 

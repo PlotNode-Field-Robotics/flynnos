@@ -3,6 +3,7 @@
   // Sign-in is discoverable: nobody types a name; the phone offers the passkey
   // it holds for this site and asks for Face ID.
   import AuthFrame from '../lib/AuthFrame.svelte';
+  import OfflineShelf from '../lib/OfflineShelf.svelte';
   import { sayError, signIn } from '../lib/auth';
   import { checkSession, status } from '../lib/status.svelte';
   import { passkeysSupported } from '../lib/webauthn';
@@ -42,7 +43,7 @@
   </p>
   <div class="actions">
     <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
-      {busy ? 'Waiting for Face ID' : 'Sign in with a passkey'}
+      {busy ? 'Waiting for your passkey' : 'Sign in with a passkey'}
     </button>
     {#if status.auth === 'unreachable'}
       <button class="btn" type="button" onclick={() => void checkSession()}>Try again</button>
@@ -56,6 +57,10 @@
   {/if}
   {#if problem}
     <p class="note" role="alert">{problem}</p>
+  {/if}
+  {#if status.auth === 'unreachable'}
+    <!-- offline reading (C8): the Codex articles this device kept, read-only -->
+    <OfflineShelf />
   {/if}
   <details class="help">
     <summary>Lost your device, or never signed in here?</summary>

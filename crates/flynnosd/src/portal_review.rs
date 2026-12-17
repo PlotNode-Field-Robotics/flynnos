@@ -214,10 +214,11 @@ mod tests {
         }
     }
 
+    /// A connector's import, so an agent may assess it (AS-011).
     fn import(t: &Tron<MemStore>, ext: &str, name: &str, key: &str) -> String {
         run(
             t,
-            &agent(),
+            &Principal::connector("ha-import", "c1"),
             json!([{"op": "import_asset", "source": "ha", "external_id": ext,
                     "fields": {"name": name, "type": "appliance", "make": "Synthco",
                                "model": "Model 9", "serial": "SYNTH-SERIAL-0001"}}]),
@@ -256,7 +257,7 @@ mod tests {
         assert_eq!(c["id"], json!(a));
         assert_eq!(c["kind"], "asset");
         assert_eq!(c["title"], "Synthetic freezer");
-        assert_eq!(c["proposed_by"], "desk-a");
+        assert_eq!(c["proposed_by"], "ha-import");
         assert_eq!(c["confidence"], Value::Null);
         assert_eq!(c["asked"], false);
         assert!(c["v"].as_str().unwrap().starts_with("v:"));

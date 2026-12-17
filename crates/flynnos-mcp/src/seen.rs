@@ -20,10 +20,11 @@ where
     /// The `seen` members of one item or row. `full` lists each change
     /// (`get`); otherwise only the fields, writers and reasons (`find`).
     fn seen_json(row: &SeenRow, full: bool) -> Value {
-        let mut o = json!({
-            "seen": row.seen.map(vtok),
-            "unseen": row.unseen,
-        });
+        let mut o = json!({"unseen": row.unseen});
+        // never seen: no `seen` key rather than a null on every row (FT-647)
+        if let Some(v) = row.seen {
+            o["seen"] = json!(vtok(v));
+        }
         if row.seen.is_some() && !row.changes.is_empty() {
             let mut by: Vec<&str> = row.changes.iter().map(|c| c.agent.as_str()).collect();
             by.sort();

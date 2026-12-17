@@ -1,0 +1,207 @@
+# /etc/tentacle/tentacle.toml: the Tentacle's config (FT-792).
+#
+# Everything ships in warn mode: the Tentacle records what it would have
+# done and does nothing. Secrets are never written here; a setting only
+# names a file that holds one (read at run time, never logged).
+
+# The FlynnOS device id this Tentacle reports as.
+device = "DV-0"
+
+# observe: collect and push only. warn: also record every "would have"
+# (the default). There is no enforce mode on the Tentacle in this round.
+mode = "warn"
+
+# "enabled" lets orders from Kora reach tentacle-act, and then only for a
+# playbook that is in enforce mode here (none are). Default: disabled.
+act = "disabled"
+# Where tentacle-act listens (dist/tentacle-act.socket, socket activated,
+# root). The Tentacle never uses sudo: its unit sets NoNewPrivileges.
+# act_socket = "/run/tentacle-act.sock"
+
+# Where it runs. "linux" (the default) changes nothing. "ha_app" is for a
+# Tentacle inside a Home Assistant app (dist/ha-app/tentacle.ha-app.toml):
+# it turns off kmsg, udev, systemd, smart, packages and docker whatever
+# their sections say, since none of them can work in a container.
+# platform = "linux"
+
+# The device's roles, for playbooks that match on device_role.
+roles = ["media_server"]
+
+# What feeds what on this device (kora-core's dependency map format).
+# dependency_map = "/etc/tentacle/deps.toml"
+
+state_dir = "/var/lib/tentacle"
+log_dir = "/var/log/tentacle"
+
+# The device key. Unset (the usual case), it is <state_dir>/device.key and
+# is made on first use. A device whose root is read-only (the PiKVM) writes
+# it once at install with `tentacle keygen --out PATH` and names it here;
+# the Tentacle then only reads it, never makes one, and refuses to start if
+# the file is missing, not owned by its user or root, or not 0600 or 0400.
+# key_file = "/etc/tentacle/device.key"
+
+[kora]
+url = "https://kora.example.test:8443"
+# Kora's ed25519 public key, 64 hex characters (for signed orders).
+public_key_file = "/etc/tentacle/kora.pub"
+# Trust this CA instead of the built-in roots (Kora's own certificate).
+# ca_file = "/etc/tentacle/kora-ca.pem"
+heartbeat_s = 60
+batch_max = 200
+timeout_s = 15
+max_backoff_s = 300
+
+[spool]
+# On-disk queue cap. The oldest, lowest-severity items go first; critical
+# items are never dropped.
+max_bytes = 8388608
+
+[pipeline]
+dedup_window_s = 30
+new_template_warmup_s = 86400
+trend_threshold_pct = 95.0
+trend_horizon_h = 168
+# UTC-7 (no DST).
+utc_offset_s = -25200
+
+# Each collector can be turned off and has its own budget (events per
+# minute; the rest are counted and dropped). Polled ones take interval_s.
+
+[collectors.journal]
+enabled = true
+max_events_per_min = 1200
+# Read the journal files in this directory (journalctl --directory) instead
+# of this system's own journal, for example the host journal mounted into
+# an HA app. Unset: the system journal.
+# directory = "/var/log/journal"
+# Routine lines dropped before anything is sent (FT-838): the start and
+# finish lines of chatty units, and SSH, logind and D-Bus session lines.
+# Warnings, errors and failures are always kept. The defaults cover
+# systemd-timedated and friends; name this box's own timers here.
+# extra_quiet_units = ["my-every-minute-job.service"]
+# extra_quiet_lines = [{ identifier = "my-script", message = "checked * drives" }]
+
+[collectors.kmsg]
+enabled = true
+max_events_per_min = 600
+# Firewall block lines ("[UFW BLOCK] IN=... SRC=...") are normal LAN drops;
+# one summary event per window replaces them, with counts per interface,
+# protocol and port and no addresses. Other kernel lines are never touched.
+# rollup_firewall = false keeps every block line.
+rollup_firewall = true
+firewall_window_s = 300
+
+[collectors.udev]
+enabled = true
+subsystems = ["block", "usb", "net", "scsi"]
+
+[collectors.systemd]
+enabled = true
+interval_s = 30
+restart_threshold = 3
+restart_window_s = 600
+
+[collectors.docker]
+# Off by default. The docker group is root-equivalent, so never add the
+# tentacle user to it. To collect Docker events, run a read-only socket
+# proxy that allows only GET /events, give the tentacle user access to the
+# proxy's socket alone, and point `socket` at it.
+enabled = false
+socket = "/run/docker-events-proxy.sock"
+
+[collectors.smart]
+enabled = true
+interval_s = 21600
+# Empty: smartctl --scan finds the disks.
+devices = []
+
+[collectors.metrics]
+enabled = true
+interval_s = 60
+# Disk fill samples every 5 minutes (the fill warning is checked every poll).
+disk_sample_s = 300
+disk_warn_pct = 90.0
+temp_warn_c = 85.0
+
+[collectors.packages]
+enabled = true
+interval_s = 21600
+
+[collectors.pi]
+# The Raspberry Pi firmware's get_throttled word in /sys: under-voltage,
+# a capped CPU clock, throttling and the soft temperature limit, now and
+# since boot. It only reads that one file; on a box that is not a Pi it
+# finds none and stays idle.
+enabled = true
+interval_s = 60
+
+[collectors.network]
+enabled = true
+interval_s = 120
+# Empty: resolve Kora's host name.
+dns_names = []
+clock_max_offset_ms = 1000
+
+[collectors.apps]
+# Optional: Jellyfin sessions (is someone watching), qBittorrent and the
+# Gluetun VPN check. Loopback URLs only.
+enabled = false
+interval_s = 60
+# jellyfin_url = "http://127.0.0.1:8096"
+# jellyfin_api_key_file = "/etc/flynnos/secrets/jellyfin-api-key"
+# gluetun_url = "http://127.0.0.1:8000"
+# gluetun_api_key_file = "/etc/flynnos/secrets/gluetun-api-key"
+# qbittorrent_url = "http://127.0.0.1:8080"
+
+[collectors.supervisor]
+# The Home Assistant Supervisor, only for a Tentacle running as an HA app
+# (off elsewhere). It reads seven fixed info endpoints at
+# http://supervisor with GET only, using the app's own token. The setting
+# names the environment variable the Supervisor puts the token in, never
+# the token itself.
+enabled = false
+interval_s = 300
+token_env = "SUPERVISOR_TOKEN"
+# A newest backup older than this is reported (once a day while it lasts).
+backup_max_age_days = 7
+
+[collectors.oslog]
+# The macOS unified log (platform = "macos" only; off on Linux whatever
+# this says). A root launchd job runs only Apple's /usr/bin/log and
+# appends to this file in a root-owned folder; newsyslog rotates it to
+# oslog.ndjson.0. The Tentacle only reads it, by offset and inode.
+interval_s = 2
+path = "/var/db/tentacle-oslog/oslog.ndjson"
+
+[collectors.mac_metrics]
+# Mac load, memory, swap, memory pressure, disk fill and thermal limits
+# (platform = "macos" only). No root, no temperatures.
+interval_s = 60
+mounts = ["/", "/System/Volumes/Data"]
+disk_warn_pct = 90.0
+
+[collectors.mac_power]
+# Mac battery: charge, cycles and capacity against design (platform =
+# "macos" only). Under this percent of design it needs service.
+interval_s = 900
+service_capacity_pct = 80.0
+
+[collectors.mac_system]
+# Mac updates (hourly; the full list daily, on AC only), security posture
+# (daily: SIP, FileVault, firewall, Gatekeeper), the disk's SMART status
+# (every 6 hours) and launchd jobs (every poll) (platform = "macos" only).
+# No root; it never changes a setting or installs an update.
+interval_s = 300
+launchd_labels = ["org.flynnos.tentacle-oslog"]
+restart_threshold = 3
+restart_window_s = 1800
+
+# tentacle-act's own settings (read only by the root helper).
+[act_helper]
+mounts = ["/mnt"]
+containers = []
+# The only units start/stop/restart_unit may touch. sshd*, ssh.*,
+# tentacle*, systemd-*, dbus* and init.* are refused whatever this says.
+units = []
+# Must be under /var/lib/tentacle-act (root-owned, 0700).
+nonce_file = "/var/lib/tentacle-act/nonces.json"

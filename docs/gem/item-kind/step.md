@@ -1,20 +1,45 @@
 ---
 id: step
 kind: item-kind
-summary: item kind `step`
+summary: One piece of work inside a stage, done when the tickets it tracks are closed
 spec_hash: 7872330b7d1d1109
 ---
 
 # step
 
-A step (`SP-n`) is one piece of work inside a stage. Its parent is the stage.
+A step (`SP-n`) is one piece of work inside a stage. It usually tracks a real ticket, so progress comes from the work that is done and not from a number someone types. Use a `stage` for a whole chunk of the roadmap, and a ticket for the work itself.
 
-Fields: `text`, `effort` (weight in the stage's progress; default 1), `done` (a hand-set flag for a step that tracks no ticket), `note` and `order`. Computed: `finished`, `dropped` and `tracks`.
+## Fields
 
-A step is **finished** when every ticket or epic it tracks is closed. A step that tracks no ticket is finished by its own `done` flag. A step is **dropped** when every ticket it tracks is closed and none of them as done (won't do, duplicate, obsolete): a dropped step counts toward neither done nor total, so progress is not held back by work that will never happen (F-044). A stage whose steps are all dropped weighs like a stage with no steps. An article or an asset it tracks is shown beside it and never counted.
+| Field | What goes in it |
+|---|---|
+| `text` | Required. What to do, up to 200 characters. |
+| `effort` | A whole number from 1 to 1000: its weight in the stage's progress. Default is 1. |
+| `done` | A hand-set flag for a step that tracks no ticket or epic. A tracked ticket's close wins over it. |
+| `note` | A short note, up to 300 characters |
+| `order` | A whole number up to 1,000,000: its place in the stage. Default is its own number. |
 
-Examples:
-- `{"op":"create","kind":"step","parent":"ST-2","fields":{"text":"Cut the frame","effort":3}}`
-- `{"op":"track","step":"SP-3","item":"FT-87"}` makes closing FT-87 finish the step.
+Its parent is a live stage (rule `PJ-001`). Worked out on every read: `finished`, `dropped` and `tracks` (the items it tracks).
 
-Why (F-041): progress comes from the real tickets, so the roadmap cannot drift from the work.
+## How a step is counted
+
+- A step is finished when every ticket or epic (`FT-n`) it tracks is closed. A step that tracks none, or only an article or an asset, is finished by its own `done` flag.
+- A step is dropped when every ticket it tracks is closed and none of them as done (as won't do, duplicate or obsolete). A dropped step counts toward neither done nor total, so work that will never happen does not hold progress back. A stage whose steps are all dropped weighs like a stage with no steps.
+- An article or an asset that a step tracks is shown beside it and never counted.
+
+Only a step tracks, and never itself (rule `PJ-003`).
+
+## Example
+
+```
+{"op":"create","kind":"step","parent":"ST-2","fields":{"text":"Cut the frame","effort":3}}
+```
+
+Then tie it to a ticket, so closing the ticket finishes the step: `{"op":"track","step":"SP-3","item":"FT-87"}`.
+
+## See also
+
+- [stage](../item-kind/stage.md): the box the step is in
+- [track](../plan-op/track.md): tie a step to a ticket
+- [untrack](../plan-op/untrack.md): remove the tie
+- [tracks](../guide/links.md): the link behind it

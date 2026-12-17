@@ -59,7 +59,7 @@ pub trait UploadSink: Send + Sync + 'static {
 }
 
 /// Decode `%XX`. `None`: not visible ASCII, a broken escape, or not UTF-8.
-fn percent_decode(v: &str) -> Option<String> {
+pub(crate) fn percent_decode(v: &str) -> Option<String> {
     let hex = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(v.len());
     let mut it = v.bytes();

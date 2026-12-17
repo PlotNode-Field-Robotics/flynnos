@@ -26,7 +26,7 @@ pub mod rules;
 use computed::{DayFn, Weights};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
-use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use flynnos_items::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::{CATEGORY_KIND, CATEGORY_PREFIX, Group, IDEA, UNSORTED};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -40,6 +40,10 @@ pub struct TicketSchema {
     day: DayFn,
     weights: Weights,
 }
+
+/// `@tags` shows this many of the most used tags; `@tags/<prefix>` all
+/// that match (FT-898).
+pub const TAGS_SHOWN: usize = 50;
 
 impl Default for TicketSchema {
     fn default() -> Self {
@@ -361,6 +365,38 @@ impl Schema for TicketSchema {
         }
         m
     }
+    /// FT-798: the common words map onto the kind's own: todo (its first
+    /// todo status, else backlog), doing, in_progress or active (its first
+    /// active one), done or closed (done), blocked or waiting (its plain
+    /// waiting status), canceled. A word the kind has is its own.
+    fn status_word(&self, kind: &KindSpec, word: &str) -> Option<String> {
+        let d = kinds::def(&kind.name)?;
+        if d.group_of(word).is_some() {
+            return None;
+        }
+        let w = word.trim().to_lowercase().replace(['-', ' '], "_");
+        if d.group_of(&w).is_some() {
+            return Some(d.statuses.iter().find(|(s, _)| *s == w)?.0.to_owned());
+        }
+        let to = match w.as_str() {
+            "todo" | "to_do" | "open" | "ready" => {
+                d.first_in(Group::Todo).or(d.first_in(Group::Backlog))
+            }
+            "doing" | "in_progress" | "inprogress" | "active" | "started" | "working" | "wip" => {
+                d.first_in(Group::Active)
+            }
+            "done" | "closed" | "complete" | "completed" | "finished" | "resolved" => {
+                d.first_in(Group::Done)
+            }
+            "blocked" | "waiting" | "on_hold" | "stuck" => {
+                return self.waiting_status(kind);
+            }
+            "canceled" | "cancelled" => d.first_in(Group::Canceled),
+            "backlog" | "later" | "someday" => d.first_in(Group::Backlog),
+            _ => None,
+        };
+        to.map(str::to_owned)
+    }
     /// A kind change keeps the status group: the new kind's first status in
     /// the same group, else its first status (§2 "Kind change").
     fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
@@ -467,7 +503,26 @@ impl Schema for TicketSchema {
     fn reopen_status(&self, kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         kinds::def(&kind.name).map(|d| d.open_status().to_owned())
     }
-    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
+    /// Open statuses that need nothing else: not a waiting one (that needs
+    /// `waiting_on`, which reopen does not take).
+    fn reopen_statuses(&self, kind: &KindSpec) -> Vec<String> {
+        kinds::def(&kind.name)
+            .map(|d| {
+                d.statuses
+                    .iter()
+                    .filter(|(_, g)| matches!(g, Group::Backlog | Group::Todo | Group::Active))
+                    .map(|(s, _)| (*s).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn tag_warnings(
+        &self,
+        view: &View,
+        _kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
         let mut have: BTreeMap<String, usize> = BTreeMap::new();
         for it in Self::tickets(view) {
             for t in it
@@ -508,6 +563,19 @@ impl Schema for TicketSchema {
     }
     fn computed_fields(&self) -> Vec<String> {
         computed::NAMES.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        let list = |v: Vec<&str>| FieldType::Enum(v.into_iter().map(str::to_owned).collect());
+        match field {
+            "group" => Some(list(Group::ALL.iter().map(|g| g.as_str()).collect())),
+            "lane" => Some(list(computed::LANES.to_vec())),
+            "ready" | "overdue" | "due_soon" => Some(FieldType::Bool),
+            "urgency" => Some(FieldType::Number {
+                min: f64::MIN,
+                max: f64::MAX,
+            }),
+            _ => None,
+        }
     }
     fn computes(&self, kind: &str, field: &str) -> bool {
         kinds::is_ticket(kind) && computed::NAMES.contains(&field)
@@ -606,7 +674,9 @@ impl Schema for TicketSchema {
                     "categories": cats
                 }))
             }
-            "@tags" => {
+            _ if name == "@tags" || name.starts_with("@tags/") => {
+                // `@tags/<prefix>`: every tag that starts with it (FT-898)
+                let prefix = name.strip_prefix("@tags/").unwrap_or("");
                 let mut have: BTreeMap<String, usize> = BTreeMap::new();
                 for it in Self::tickets(view) {
                     for t in it
@@ -620,13 +690,24 @@ impl Schema for TicketSchema {
                         *have.entry(t.to_owned()).or_default() += 1;
                     }
                 }
-                let mut tags: Vec<(String, usize)> = have.into_iter().collect();
+                let mut tags: Vec<(String, usize)> = have
+                    .into_iter()
+                    .filter(|(t, _)| t.starts_with(prefix))
+                    .collect();
                 tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                Some(json!({
-                    "count": tags.len(),
-                    "tags": tags.into_iter().map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
+                let count = tags.len();
+                // the most used first, at most TAGS_SHOWN without a prefix
+                let shown = if prefix.is_empty() { TAGS_SHOWN } else { count };
+                let mut o = json!({
+                    "count": count,
+                    "tags": tags.into_iter().take(shown).map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
                     "merge": "{\"op\":\"merge_tags\",\"from\":[\"old\"],\"into\":\"new\"}"
-                }))
+                });
+                if count > shown {
+                    o["shown"] = json!(shown);
+                    o["more"] = json!("get @tags/<prefix> lists every tag that starts with it");
+                }
+                Some(o)
             }
             _ => None,
         }
@@ -647,12 +728,17 @@ impl Schema for TicketSchema {
             answered: "answered".into(),
         })
     }
-    /// The kind's first status in the waiting group (`waiting_parts` for
-    /// maintenance, `ordered` for a purchase).
+    /// The kind's plain `waiting` status, used by `ask`. A kind whose only
+    /// waiting status means something more (`ordered` for a purchase,
+    /// `waiting_parts` for maintenance, `parked` for an idea) has none:
+    /// asking about it must not say the order is placed (FT-720), so `ask`
+    /// only links it.
     fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
         kinds::def(&kind.name)?
-            .first_in(Group::Waiting)
-            .map(str::to_owned)
+            .statuses
+            .iter()
+            .find(|(s, g)| *s == "waiting" && *g == Group::Waiting)
+            .map(|(s, _)| (*s).to_owned())
     }
     /// A status in the kind's waiting group.
     fn is_waiting_status(&self, kind: &KindSpec, status: &str) -> bool {
@@ -764,7 +850,7 @@ impl Schema for TicketSchema {
     fn describe(&self) -> String {
         let ks: Vec<&str> = kinds::KINDS.iter().map(|k| k.name).collect();
         format!(
-            "Model {}. Tickets FT-N, kinds: {}. Fields: subject* (one line), status (per kind; get @kinds), category (get @categories; default unsorted), tags, priority none|low|normal|high|urgent, body, origin_note, start, planned, due (dates \"2026-12-08\"), waiting_on (needed while waiting; owner = needs Flynn); per-kind extras in @kinds. Computed: group, lane, ready, overdue, due_soon, urgency. close picks the kind's done status (or name one: status/resolution); reopen goes back to an open status. Capture ideas in one call: apply {{\"ops\":[{{\"op\":\"capture\",\"subject\":\"...\"}}]}}. Links: parent (create/move), blocks, relates, duplicates, fixes, sparked, about, references.",
+            "Model {}. Tickets FT-N, kinds: {}. Fields: subject* (one line), status (per kind; get @kinds), category (get @categories; default unsorted), tags, priority none|low|normal|high|urgent, body, origin_note, start, planned, due (dates \"2026-12-08\"), waiting_on (needed while waiting; owner = needs Flynn; to ask him, op ask {{subject, choices, on}}); per-kind extras in @kinds. Computed: group, lane, ready, overdue, due_soon, urgency. close picks the kind's done status (or name one: status/resolution); reopen goes back to an open status. Capture ideas in one call: apply {{\"ops\":[{{\"op\":\"capture\",\"subject\":\"...\"}}]}}. Links: parent (create/move), blocks, relates, duplicates, fixes, sparked, about, references.",
             self.name(),
             ks.join(", ")
         )

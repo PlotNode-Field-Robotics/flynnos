@@ -1,16 +1,37 @@
 ---
 id: switch_live
 kind: plan-op
-summary: plan/apply op `switch_live` (records plugin)
+summary: Make a confirmed rule or instruction live at the switch
 spec_hash: bb27815e66bca690
 ---
 
 # switch_live
 
-Make a rule or an instruction live at the switch. The owner already confirmed it with `goes_live: on_switch`, so no owner is needed now, but a reason is.
+Makes a rule or instruction live. The owner already confirmed it with `goes_live` set to `on_switch`, so no owner is needed now, but a reason is. It stands for an `update` setting `state` to `live`.
 
-`{"op":"switch_live","id":"RL-90","reason":"the nightly copy is writing the repo now"}`
+## What it needs
 
-It works only on a record that is `confirmed` and `on_switch`. Any other `state` change to `live` is the owner's alone (CLU `RC-001`), and a connector can never flip one.
+- `id`: a rule or instruction, like `RL-90`.
+- `reason`: why the switch is made now. Required.
+- `expected_version`: optional.
 
-Why: the owner's yes is given once, ahead of time; flipping the switch later is an operation, not a new decision.
+## What comes back
+
+An `update` of `state` to `live`. Any other change to `live` is the owner's alone (`RC-001`).
+
+## When it fails
+
+- `invalid_argument`: no `reason`, or an unknown property.
+- `not_found`: `id` is not a live rule or instruction.
+- `illegal_state`: the record is not `confirmed` with `goes_live` `on_switch`.
+
+## Example
+
+```json
+{"op":"switch_live","id":"RL-90","reason":"the nightly copy is writing the repo now"}
+```
+
+## See also
+
+- [confirm](../plan-op/confirm.md): the owner's earlier yes
+- [retire](../plan-op/retire.md): take it out of use

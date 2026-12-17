@@ -1,6 +1,7 @@
 // The offline capture queue (Portal stage 4, FT-268).
 //
-// Only one safe action is queued: a capture (create-only, idempotent). Every
+// Only one safe action is queued: a capture (create-only, idempotent), an
+// idea ticket or, with `as: 'note'`, a quick note (FT-864). Every
 // press on the Capture screen goes in here first and is then sent, so a
 // capture is on this device before the network is asked and a reload, a
 // crash or a dead connection cannot lose it. Entries are sent one at a time,
@@ -34,6 +35,8 @@ export interface QueuedCapture {
   state: 'waiting' | 'refused';
   /** Plain words for a refusal. */
   why: string | null;
+  /** `note`: a quick note of Flynn's (FT-864); absent: an idea ticket, as always. */
+  as?: 'note';
 }
 
 export type Trouble = 'offline' | 'server' | 'signed_out' | null;
@@ -175,6 +178,7 @@ async function sendOne(e: QueuedCapture): Promise<boolean> {
     const r = await postJson<{ created?: string[]; replayed?: boolean }>('/capture', {
       subject: e.text,
       idempotency_key: e.key,
+      ...(e.as ? { as: e.as } : {}),
     });
     answers.set(e.n, { id: r.created?.[0] ?? null, replayed: r.replayed === true });
     await remove(e.n);
@@ -266,12 +270,15 @@ async function remove(n: number) {
  * File a capture: put it on this device, then send. The answer says whether it
  * reached the server, is waiting for it, or was refused (kept to edit).
  */
-export async function submit(text: string): Promise<Outcome> {
+export async function submit(text: string, as?: 'note'): Promise<Outcome> {
   await openQueue();
-  const key = keyFor(text);
+  // a note and an idea with the same words are two captures, with two keys
+  // (NUL cannot be typed, so no idea's text looks like a note's)
+  const keyText = as ? `${as}\u0000${text}` : text;
+  const key = keyFor(keyText);
   // the queue owns the key from here on
-  settle(text);
-  const e: QueuedCapture = { n: nextN(), text, key, state: 'waiting', why: null };
+  settle(keyText);
+  const e: QueuedCapture = { n: nextN(), text, key, state: 'waiting', why: null, ...(as ? { as } : {}) };
   queue.items.push(e);
   await store((s) => void s.put(plain(e)));
   await flush();
