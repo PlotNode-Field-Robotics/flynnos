@@ -168,13 +168,20 @@ fn i_have_read_it_from_the_portal_is_written_and_a_stale_version_is_a_conflict()
         })
     };
 
-    // the version on another screen than the article's now: 409, nothing written
-    let r = read("k-read-0100", 2);
+    // he reads v:1, then an agent changes it: his v:1 is a conflict (409)
+    // and nothing is written
+    agent_run(
+        &c,
+        json!([{"op": "update", "id": "CDX-1", "expected_version": "v:1",
+            "set": {"body": "A synthetic pump, now with a filter."}}]),
+        "k-cdx-0102",
+    );
+    let r = read("k-read-0100", 1);
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(landing(&c, None)["cards"][0]["review"], "unchecked");
 
-    // the version he read: written, and the card is checked
-    let r = read("k-read-0101", 1);
+    // the version he read now: written, and the card is checked
+    let r = read("k-read-0101", 2);
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["ok"], true, "{}", r.body);
     let reviewed = c.core.tron.reader().read(|v, _| {
@@ -183,13 +190,13 @@ fn i_have_read_it_from_the_portal_is_written_and_a_stale_version_is_a_conflict()
             .get(&id)
             .and_then(|i| i.fields.get("reviewed").cloned())
     });
-    assert_eq!(reviewed, Some(json!(1)));
+    assert_eq!(reviewed, Some(json!(2)));
     assert_eq!(landing(&c, None)["cards"][0]["review"], "checked");
 
     // the old inline apply is what TRON refuses: the route must not send it
     let env = CommandEnvelope::parse(
         json!({"v": 1, "mode": "apply", "idempotency_key": "k-read-0102",
-            "ops": [{"op": "review_article", "id": "CDX-1", "expected_version": "v:2"}]})
+            "ops": [{"op": "review_article", "id": "CDX-1", "expected_version": "v:3"}]})
         .to_string()
         .as_bytes(),
     )
