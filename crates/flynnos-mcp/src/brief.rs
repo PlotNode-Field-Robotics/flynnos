@@ -57,6 +57,7 @@ fn wake_state_of(w: &str) -> &'static str {
     };
     match (num(w), num(WAKE_VERSION)) {
         _ if w == WAKE_VERSION => "ok",
+        (Some(n), Some(cur)) if n == cur => "ok",
         (Some(n), Some(cur)) if n < cur => "outdated",
         (Some(_), _) => "unknown",
         _ => "invalid",
@@ -70,7 +71,7 @@ fn ack_shaped(id: &str) -> bool {
         && parts
             .next()
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        && parts.next().is_some_and(|i| i.contains('-'))
+        && parts.next().is_some_and(|i| !i.is_empty())
 }
 
 /// A focus older than this is not shown in `others` (FT-436).
@@ -771,7 +772,12 @@ where
             let rows = self.store.read(|v, _| retract::check(v, &req.check));
             let mut stale = Vec::new();
             let mut current = Vec::new();
-            let mut unknown = ack_unknown.clone();
+            // a malformed ack id is listed under ack_invalid, not unknown
+            let mut unknown: Vec<String> = ack_unknown
+                .iter()
+                .filter(|a| ack_shaped(a))
+                .cloned()
+                .collect();
             let mut invalid = Vec::new();
             let mut ahead = Vec::new();
             for r in rows {

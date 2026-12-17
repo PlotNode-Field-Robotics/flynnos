@@ -327,6 +327,7 @@ fn reconcile_says_ahead_unknown_wake_and_ack_shape() {
         "{rec}"
     );
     assert_eq!(rec["ack_invalid"], json!(["garbage"]), "{rec}");
+    assert_eq!(rec["unknown"], json!(["r:1:FT-1"]), "{rec}");
     assert!(rec["ack_expected"].is_string(), "{rec}");
     let why = b["health"]["why"].as_array().unwrap();
     assert!(!why.contains(&json!("wake_outdated")), "{b}");

@@ -423,7 +423,8 @@ fn parse_ref(s: &str) -> Option<(u64, u32)> {
 }
 
 /// `reconcile.check`: `FT-12@v:3` is `stale` when the item is past v:3,
-/// `current` otherwise, `unknown` for an id the view does not hold, and
+/// `current` at exactly v:3, `ahead` when the item has not reached v:3
+/// (FT-1079), `unknown` for an id the view does not hold, and
 /// `invalid` for a reference that does not parse (FT-643). No read log is
 /// involved.
 pub fn check(view: &View, refs: &[String]) -> Vec<CheckRow> {
