@@ -32,7 +32,7 @@ test('the menu lists the five main places in order, then the More group', async 
   }
 });
 
-test('Tickets, Codex and GEM open the existing screens; Notes says it is coming', async ({ page }) => {
+test('Tickets, Codex, GEM and Notes open their screens', async ({ page }) => {
   await openShell(page);
   for (const [name, url, heading] of [
     ['Tickets', /\/views\?kind=task/, 'Tickets'],
@@ -46,8 +46,8 @@ test('Tickets, Codex and GEM open the existing screens; Notes says it is coming'
     await expect((await openMenu(page)).getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page');
     if (phone(page.viewportSize()?.width ?? 0)) await page.keyboard.press('Escape');
   }
-  // Notes shows no made-up notes, only what it is waiting for
-  await expect(page.getByRole('main')).toContainText('Coming in stage 4');
+  // Notes shows no made-up notes: with none, it says why (RL-16)
+  await expect(page.getByRole('main')).toContainText('There are no notes yet.');
 });
 
 // FT-541 audit: the Commands button used to sit at the top right; it is

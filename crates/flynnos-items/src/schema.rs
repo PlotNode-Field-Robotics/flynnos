@@ -649,6 +649,20 @@ fn valid_date(s: &str) -> bool {
     d <= dim
 }
 
+/// A character a text being written may not hold (FT-982): NUL anywhere.
+/// A one-line name (subject, title) also takes no other control character
+/// (line breaks and tabs are left to the FT-588 check), no direction
+/// override (U+202A..U+202E, U+2066..U+2069) and no zero-width or direction
+/// mark (U+200B, U+200E, U+200F, U+FEFF); the joiners U+200C and U+200D
+/// stay, as emoji use them. Other text (a body, a note, a device's name)
+/// keeps the rest: pasted log lines go in, and readers clean what they show.
+fn hidden_char(c: char, one_line: bool) -> bool {
+    let overrides = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let control = c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    let marks = matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}');
+    c == '\0' || (one_line && (control || overrides || marks))
+}
+
 fn valid_when(s: &str) -> bool {
     if s.len() == 10 {
         return valid_date(s);
@@ -947,9 +961,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// meaning that this enum has, then the nearest by edit distance (a prefix
 /// counts as near), and only then the first value.
 pub fn closest_enum(bad: &str, values: &[String]) -> String {
+    near_enum(bad, values).unwrap_or_else(|| values.first().cloned().unwrap_or_default())
+}
+
+/// [`closest_enum`] without the last resort: `None` when no legal value is
+/// near the refused one (FT-814), so a fix can list the values rather than
+/// suggest the first one as if it fit.
+pub fn near_enum(bad: &str, values: &[String]) -> Option<String> {
     let low = bad.trim().to_lowercase().replace(['-', ' '], "_");
     if let Some(v) = values.iter().find(|v| v.to_lowercase() == low) {
-        return v.clone();
+        return Some(v.clone());
     }
     for g in MEANING_GROUPS {
         if g.contains(&low.as_str())
@@ -957,7 +978,7 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
                 .iter()
                 .find_map(|w| values.iter().find(|v| v.as_str() == *w))
         {
-            return v.clone();
+            return Some(v.clone());
         }
     }
     let n = low.chars().count();
@@ -975,8 +996,8 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
         })
         .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     match best {
-        Some((d, v)) if d <= (n / 3).max(2) => v.clone(),
-        _ => values.first().cloned().unwrap_or_default(),
+        Some((d, v)) if d <= (n / 3).max(2) => Some(v.clone()),
+        _ => None,
     }
 }
 
@@ -996,7 +1017,15 @@ pub fn enum_fix(name: &str, bad: &str, values: &[String]) -> String {
             format!("add a blocks/blocked_by link; legal values: {legal}")
         };
     }
-    format!("use \"{}\"", closest_enum(bad, values))
+    match near_enum(bad, values) {
+        Some(v) => format!("use \"{v}\""),
+        // nothing near: list them all rather than suggest the first as if
+        // it fit (FT-814: "review" on a task was told "backlog")
+        None => format!(
+            "{bad:?} is not a value of {name}; pick one of: {}",
+            values.join(", ")
+        ),
+    }
 }
 
 /// FT-553: a string over its limit says how long it was and what to do.
@@ -1333,6 +1362,35 @@ pub fn validate_fields(
             }
             Some(spec) => {
                 out.extend(check_value(spec, v, &p));
+                let text_field =
+                    matches!(spec.ty, FieldType::Text { .. } | FieldType::Markdown { .. });
+                // FT-982: no NUL in a text being written; a one-line name
+                // (subject, title) also takes no control, zero-width or
+                // direction character
+                let one_line = ["subject", "title"].contains(&k.as_str())
+                    && matches!(spec.ty, FieldType::Text { .. });
+                if text_field
+                    && let Some(s) = v.as_str()
+                    && let Some(c) = s.chars().find(|c| hidden_char(*c, one_line))
+                {
+                    out.push(
+                        Problem::new(
+                            p.clone(),
+                            "invalid_argument",
+                            format!(
+                                "{k} holds the hidden character U+{:04X}; {}",
+                                c as u32,
+                                if one_line {
+                                    "a one-line field takes no control, zero-width or direction character"
+                                } else {
+                                    "a text takes no NUL character"
+                                }
+                            ),
+                        )
+                        .fix("remove the character and send the text again"),
+                    );
+                    continue;
+                }
                 // FT-588: a one-line field takes no line break or tab. Only
                 // values being written are looked at, never stored ones.
                 if k == "subject"
@@ -1569,6 +1627,11 @@ mod tests {
         assert!(f.starts_with("add a blocks/blocked_by link"), "{f}");
         assert_eq!(enum_fix("status", "in progress", &task), "use \"doing\"");
         assert_eq!(enum_fix("priority", "blocked", &task), "use \"waiting\"");
+        // FT-814: nothing near "review" on a task: the values are listed,
+        // never the first one suggested as if it fit
+        let f = enum_fix("status", "review", &task);
+        assert!(!f.contains("use \"backlog\""), "{f}");
+        assert!(f.contains("backlog, todo, doing, waiting, done"), "{f}");
     }
 
     /// FT-353: a refused enum value suggests the closest legal one, by

@@ -51,7 +51,7 @@ pub const UNITS: &[&str] = &["mi", "km", "h", "cycles", "°C", "%", "V", "kWh", 
 pub const METER_KINDS: &[&str] = &["counter", "gauge", "text"];
 /// Where a reading came from (§5.1, F-010).
 pub const SOURCES: &[&str] = &[
-    "manual", "ha", "saw", "victron", "photo", "radio", "import", "device",
+    "manual", "ha", "saw", "victron", "photo", "radio", "import", "device", "agent",
 ];
 /// The keys of an asset's `external_ids` (§5.1).
 pub const EXTERNAL_IDS: &[&str] = &[

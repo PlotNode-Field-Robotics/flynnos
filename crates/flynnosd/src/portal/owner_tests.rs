@@ -171,9 +171,11 @@ fn guessed(t: &Rig, ext: &str) -> String {
             .next_back()
             .unwrap()
     });
+    // another agent assesses it: one never vouches for its own (AS-011)
+    let other = Principal::mcp("desk-b", "desk-b-s1");
     let ops = json!([{"op":"assess","id":id,"confidence":0.5,"reason":"a guess"}]);
-    let p = tron.plan(&agent, &ops, None).unwrap();
-    tron.apply(&agent, p.n, &format!("k-as-{ext}")).unwrap();
+    let p = tron.plan(&other, &ops, None).unwrap();
+    tron.apply(&other, p.n, &format!("k-as-{ext}")).unwrap();
     id
 }
 

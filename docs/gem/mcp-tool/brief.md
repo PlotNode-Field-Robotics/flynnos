@@ -15,7 +15,7 @@ Call `brief` first in every session. It tells you what changed since you last lo
 
 Every argument is optional. `brief {}` is a good first call.
 
-- `since`: a marker such as `"m:120"` from an earlier answer. It wins over the other ways the start of "what changed" is chosen. Without it, changes count from your session's last brief, else from your newest brief of any session, else from the last 40 events.
+- `since`: a marker such as `"m:120"` from an earlier answer, or a date or time in the home zone such as `"2026-12-16T09:00"`. It wins over the other ways the start of "what changed" is chosen. Without it, changes count from your session's last brief, else from your newest brief of any session, else from the last 40 events.
 - `session`: the handle a `brief` gave you. Pass it on every call of every tool. Writes made with a good handle are stamped with it in the item history. A handle that is unknown or not yours is ignored, and the answer of any other tool then carries `session_warning` (code, the handle sent, the session the call was recorded under). A caller with none is served, but the freshness gate (below) notices. `get {"ids":["@sessions"]}` lists live sessions.
 - `focus`: an item id, or a project name (case does not matter). The answer adds `focus` and `focus_items`. A focus that does not resolve is not recorded for the session.
 - `budget`: about how many tokens you want, 500 to 50000. Lists are trimmed from the bottom and `cut` names what was dropped. The reference lists go first (`devices.your_jobs`, `kora.top`, `devices.list`; their totals stay), then the work lists; `focus_items` keeps its first five rows. A budget too small for the `model` text turns it into a one-line pointer; with a `focus`, the budget must also hold the focus rows before the model text is sent. A budget you send counts the rules too: if the answer still does not fit once the lists are cut, the safety rules come in full and every other rule comes in `rules_short` as its id and first 60 characters, `cut` names `rules`, and `rules_note` says which budget brings them all. No rule ever disappears entirely. When rows of `changes.recent` are cut, `changes.digest` lists the items that changed most (id and count, top 10). Those rules are not counted as sent, so your next brief has them in full. When even the parts never cut are bigger than the budget, `over_budget` gives `tokens_est`. Without `budget` the rules are not counted.
@@ -46,7 +46,7 @@ The freshness gate guards `plan`, `apply`, `comment` and `claim`. In `warn` mode
 
 `brief` refuses only an argument it cannot read:
 
-- `invalid_argument` on `/since`: it is not a marker, or it is ahead of the head (the error names the head). Use one a `brief` or `history` returned, like `"m:120"`.
+- `invalid_argument` on `/since`: it is not a marker or a time, or it is ahead of the head (the error names the head). Use one a `brief` or `history` returned, like `"m:120"`.
 - `invalid_argument` on a wrong type or an unknown argument, such as `budget` below 500: fix it as the message says.
 - `reconcile.ack` ids that are not yours or not open are not a failure. They come back under `reconcile.unknown`.
 

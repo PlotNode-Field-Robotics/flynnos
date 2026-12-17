@@ -93,6 +93,14 @@ fn plan_apply(c: &Core<MemStore>, ops: Value, key: &str) -> Value {
     )
 }
 
+/// An import by a connector straight through TRON: the agent that later
+/// assesses and confirms it did not suggest it (AS-011, FT-958).
+fn connector_import(c: &Core<MemStore>, ops: Value, key: &str) {
+    let p = flynnos_tron::Principal::connector("ha-import", "c1");
+    let plan = c.tron.plan(&p, &ops, None).expect("plan");
+    c.tron.apply(&p, plan.n, key).expect("apply");
+}
+
 fn task(subject: &str) -> Value {
     json!({"op": "create", "kind": "task", "fields": {"subject": subject, "status": "todo"}})
 }
@@ -353,15 +361,13 @@ fn child_totals_agree_and_hints_are_true() {
 #[test]
 fn link_filters_do_not_see_hidden_items() {
     let c = core();
-    plan_apply(
+    connector_import(
         &c,
-        json!([
-            {"op":"import_asset","source":"ha","external_id":"dev-0780",
-             "fields":{"name":"Test pump","type":"appliance"}},
-            task("one")
-        ]),
+        json!([{"op":"import_asset","source":"ha","external_id":"dev-0780",
+             "fields":{"name":"Test pump","type":"appliance"}}]),
         "k-ff15-0001",
     );
+    plan_apply(&c, json!([task("one")]), "k-ff15-0001t");
     plan_apply(
         &c,
         json!([{"op":"link","from":"FT-1","type":"references","to":"AS-1"}]),
