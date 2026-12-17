@@ -1636,3 +1636,65 @@ fn a_secret_open_to_others_is_refused() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A sink that refuses every write, as the ledger refused Kora's inline
+/// create (FT-991).
+#[derive(Default)]
+struct Refusing {
+    calls: Mutex<u32>,
+}
+
+impl TicketSink for Refusing {
+    fn upsert(&self, _: Option<&str>, _: &TicketJob) -> Result<String, String> {
+        *self.calls.lock().unwrap() += 1;
+        Err("refused: synthetic".into())
+    }
+}
+
+#[test]
+fn a_refused_ticket_write_is_said_once_and_backs_off() {
+    let t = Tmp::new("ticketbackoff");
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log: kora::Log = {
+        let said = Arc::clone(&said);
+        Arc::new(move |_: Level, m: &str| said.lock().unwrap().push(m.to_string()))
+    };
+    let kora = Kora::open(
+        cfg(None),
+        &t.path().join("kora"),
+        Arc::new(Dir),
+        Arc::new(kora::store::utc_day),
+        log,
+        T0,
+    )
+    .unwrap();
+    let k4 = enrol(&kora, "DV-4", T0);
+    let late = go_silent(&kora, &k4, "DV-4", "a-1", T0);
+    let no = Refusing::default();
+    // every 30 s for ten minutes: tried at 0, 60 s, 3 min and 7 min only
+    let mut now = late + 1000;
+    for _ in 0..20 {
+        kora.tick(now, Some(&no));
+        now += 30_000;
+    }
+    assert_eq!(*no.calls.lock().unwrap(), 4);
+    let warned = said
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.contains("not written"))
+        .count();
+    assert_eq!(warned, 1, "said once: {:?}", said.lock().unwrap());
+    // the write works later: the ticket is written and the retry forgotten
+    let ok = Sink::default();
+    kora.tick(now + kora::TICKET_RETRY_MAX_MS, Some(&ok));
+    assert_eq!(ok.calls.lock().unwrap().len(), 1);
+    assert!(
+        said.lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("after 4 failed tries")),
+        "{:?}",
+        said.lock().unwrap()
+    );
+}

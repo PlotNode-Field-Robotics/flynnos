@@ -122,6 +122,61 @@ pub fn named_ids(args: &serde_json::Map<String, Value>, n: usize) -> Vec<String>
     out
 }
 
+/// The item ids a refusal itself names, when the call named none: its
+/// conflicts' ids, then the items its problems' words name (FT-945).
+fn refused_ids(err: &Value) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for c in err["conflicts"].as_array().into_iter().flatten() {
+        if let Some(id) = c["id"].as_str()
+            && !v.iter().any(|x| x == id)
+        {
+            v.push(id.to_owned());
+        }
+    }
+    if v.is_empty() {
+        for p in err["problems"].as_array().into_iter().flatten() {
+            // only the first id a problem names: the item it is about
+            // ("FT-3 is claimed by ..."); later words name the holder
+            if let Some(id) = p["message"]
+                .as_str()
+                .map(named_in)
+                .and_then(|n| n.into_iter().find(|i| !i.starts_with("rc-")))
+                && !v.contains(&id)
+            {
+                v.push(id);
+            }
+        }
+    }
+    v
+}
+
+/// The call that lists what a tool's not_found was about, for the tools
+/// whose names are no items (FT-892): devices and jobs, screens, Home
+/// Assistant. `None` for item tools, whose next step is find.
+fn not_an_item(tool: &str) -> Option<Value> {
+    let (args, why) = match tool {
+        "device" | "device_copy" | "screen" => (
+            json!({"do": "list"}),
+            "device list names every device (name or DV-n) and the running jobs (J-n); use one from it, do not send the same call again",
+        ),
+        "tv" => (
+            json!({"do": "list"}),
+            "tv list names the screens; use one from it, do not send the same call again",
+        ),
+        "home_assistant" => (
+            json!({"do": "rest", "name": "GET /api/states"}),
+            "Home Assistant's states list its entities; a path it does not know will not appear by sending it again",
+        ),
+        _ => return None,
+    };
+    let tool = if tool == "device_copy" || tool == "screen" {
+        "device"
+    } else {
+        tool
+    };
+    Some(json!({"tool": tool, "args": args, "why": why}))
+}
+
 fn key_hint() -> &'static str {
     "k-<8 to 128 characters, new for each call>"
 }
@@ -132,7 +187,18 @@ fn key_hint() -> &'static str {
 /// (its problems and argument errors say what to fix).
 pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
     let code = err["code"].as_str().unwrap_or("");
-    let first_id = ids.first().cloned().unwrap_or_else(|| "FT-12".to_owned());
+    // never a made-up example id (FT-945): a placeholder says what goes there
+    let first_id = ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "<item id>".to_owned());
+    let ids_or = |v: &str| {
+        if ids.is_empty() {
+            json!([v])
+        } else {
+            json!(ids)
+        }
+    };
     let call =
         |tool: &str, args: Value, why: String| json!({"tool": tool, "args": args, "why": why});
     let only_owner = |why: String| json!({"owner_only": true, "why": why});
@@ -197,15 +263,20 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     v
                 }
             } else {
-                vec![call(
-                    "find",
-                    json!({"queries": [{"text": "<words of its title>"}]}),
-                    "search by text for the id you want".into(),
-                )]
+                match not_an_item(tool) {
+                    // FT-892: a device, screen, job or HA path is no item;
+                    // the list that names it is the next call, not find
+                    Some(next) => vec![next],
+                    None => vec![call(
+                        "find",
+                        json!({"queries": [{"text": "<words of its title>"}]}),
+                        "search by text for the id you want".into(),
+                    )],
+                }
             }
         }
         "conflict" => vec![
-            call("get", json!({"ids": ids, "view": "full"}), "read the item again, then send the write with the v it returns as expected_version".into()),
+            call("get", json!({"ids": ids_or("<item id>"), "view": "full"}), "read the item again, then send the write with the v it returns as expected_version".into()),
             if tool == "plan" || tool == "apply" {
                 call("plan", json!({"ops": "<the same ops with the new expected_version>"}), "plan again from what you read".into())
             } else {
@@ -213,7 +284,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             },
         ],
         "locked" => vec![
-            call("get", json!({"ids": ids, "view": "work"}), "read who holds it; the locked problem's t_local and seconds_left say when it frees".into()),
+            call("get", json!({"ids": ids_or("<item id>"), "view": "work"}), "read who holds it; the locked problem's t_local and seconds_left say when it frees".into()),
             call(
                 "comment",
                 json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),
@@ -223,8 +294,15 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         ],
         "stale_generation" | "claim_expired" => vec![call(
             "claim",
-            json!({"ids": ids, "idempotency_key": key_hint()}),
+            json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
             "claim the item again, then plan and apply with the new token".into(),
+        )],
+        // FT-945: a release names a claim, not an item: the brief lists
+        // the caller's live claims; a get with no ids is refused
+        "claim_not_found" if ids.is_empty() => vec![call(
+            "brief",
+            json!({}),
+            "its `you` list shows your live claims (cl-N) and their items; a released or expired claim is gone".into(),
         )],
         "claim_not_found" => vec![call(
             "get",
@@ -233,7 +311,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         )],
         "version_required" => vec![call(
             "get",
-            json!({"ids": ids, "view": "summary"}),
+            json!({"ids": ids_or("<item id>"), "view": "summary"}),
             "read the item and pass its v as expected_version".into(),
         )],
         "idempotency_key_reused" => vec![
@@ -315,17 +393,11 @@ pub fn refine(tool: &str, ids: &[String], mut r: CallToolResult) -> CallToolResu
         return r;
     }
     let mut new = sc.clone();
-    // a conflict names its items in the refusal, not in the call's arguments
-    let from_conflicts: Vec<String> = if ids.is_empty() && code == "conflict" {
-        let mut v: Vec<String> = Vec::new();
-        for c in sc["error"]["conflicts"].as_array().into_iter().flatten() {
-            if let Some(id) = c["id"].as_str()
-                && !v.iter().any(|x| x == id)
-            {
-                v.push(id.to_owned());
-            }
-        }
-        v
+    // a conflict names its items in the refusal, not in the call's
+    // arguments; a lock (an apply by plan_id names no ids) names them in
+    // its problems (FT-945)
+    let from_conflicts: Vec<String> = if ids.is_empty() {
+        refused_ids(&sc["error"])
     } else {
         Vec::new()
     };
@@ -492,6 +564,24 @@ pub fn write_done(mws: Value, data: Value, sentence: &str, is_error: bool) -> Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FT-892: a device tool's not_found points at its list, never find.
+    #[test]
+    fn a_not_found_from_a_device_tool_lists_devices_not_items() {
+        let err = json!({"code": "not_found", "message": "no device \"lab\" on the list"});
+        for (tool, next) in [
+            ("device", "device"),
+            ("device_copy", "device"),
+            ("screen", "device"),
+            ("tv", "tv"),
+            ("home_assistant", "home_assistant"),
+        ] {
+            let n = legal_next_for(tool, &[], &err);
+            assert_eq!(n[0]["tool"], next, "{tool}: {n:?}");
+            assert!(!n[0].to_string().contains("title"), "{tool}: {n:?}");
+        }
+        assert_eq!(legal_next_for("get", &[], &err)[0]["tool"], "find");
+    }
 
     /// FT-355: no code leaves a refusal of a write tool with an empty or
     /// plan-only `legal_next`; every entry says why.

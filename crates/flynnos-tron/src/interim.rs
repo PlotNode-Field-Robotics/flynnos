@@ -30,7 +30,7 @@ use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
 use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Text per op index (reasons, plugin op names).
 type ByOp = BTreeMap<usize, String>;
@@ -43,6 +43,10 @@ pub const MAX_REASON_CHARS: usize = 500;
 /// How many random draws [`Tron::plan`] makes for a fresh plan number before
 /// it refuses with `unavailable`.
 pub const PLAN_NUMBER_TRIES: usize = 64;
+
+/// How many refused-and-spent plans are remembered for the plan_not_found
+/// answer (FT-945).
+const SPENT_KEPT: usize = 256;
 
 pub(crate) struct PlanRec {
     /// The whole principal the plan was made for; apply needs the same one.
@@ -195,6 +199,11 @@ pub(crate) struct Interim {
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
+    /// plans spent by an apply (plan number, agent, `applied` or the
+    /// refusal code),
+    /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
+    /// (FT-945)
+    spent: std::collections::VecDeque<(u64, String, &'static str)>,
     /// claim receipt -> token, in memory only: never in the ledger or a log
     tokens: BTreeMap<u64, String>,
     keys: BTreeMap<(String, String), (String, u64)>,
@@ -247,6 +256,13 @@ impl Interim {
 
     fn note_applied(&mut self, n: u64, digest: &str) {
         self.applied.insert(n, digest.to_owned());
+    }
+
+    fn note_spent(&mut self, n: u64, agent: &str, code: &'static str) {
+        if self.spent.len() >= SPENT_KEPT {
+            self.spent.pop_front();
+        }
+        self.spent.push_back((n, agent.to_owned(), code));
     }
 
     fn check(&self, agent: &str, key: &str, hash: &str) -> KeyState {
@@ -987,6 +1003,23 @@ where
             .is_some_and(|p| p.who != *who && p.who.actor().agent == agent && p.expires_ms > now)
     }
 
+    /// Why plan `n` is gone for `who`'s agent, when this server still knows:
+    /// `applied`, or the code of the refusal that spent it (FT-945). Another
+    /// agent's plan numbers are never answered.
+    pub fn plan_spent(&self, who: &Principal, n: u64) -> Option<&'static str> {
+        let im = self.im();
+        let agent = who.actor().agent;
+        if let Some((_, _, code)) = im
+            .spent
+            .iter()
+            .rev()
+            .find(|(m, a, _)| *m == n && *a == agent)
+        {
+            return Some(code);
+        }
+        None
+    }
+
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
     pub fn apply(&self, who: &Principal, n: u64, key: &str) -> Result<Done<ApplyOk>, ApplyErr> {
         let actor = who.actor();
@@ -1003,9 +1036,11 @@ where
         if im.plans.get(&n).is_none_or(|p| p.who != *who) {
             return Err(ApplyErr::NotFound);
         }
-        // single use: gone after this call, whatever happens
+        // single use: gone after this call, unless it is refused only
+        // because an item is locked (FT-945)
         let rec = im.plans.remove(&n).expect("checked just above");
         if rec.expires_ms <= now {
+            im.note_spent(n, &actor.agent, "plan_expired");
             return Err(ApplyErr::Expired);
         }
         // the undo window is checked again here, on the same clock
@@ -1040,6 +1075,7 @@ where
         ) {
             im.bind(&actor.agent, key, &hash, NOTHING_RC);
             im.note_applied(n, &rec.planned.digest);
+            im.note_spent(n, &actor.agent, "applied");
             return Ok(Done::Applied(nothing_committed(
                 &rec.planned,
                 rec.comments.len(),
@@ -1106,14 +1142,34 @@ where
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {
-            Err(failure) => Err(ApplyErr::Failed {
-                failure: comment_failure_at(failure, &rec.comment_paths),
-                ops: rec.ops,
-                presented: rec.presented,
-            }),
+            // a lock is someone else's claim, not a fault of the plan: the
+            // plan stays usable until it expires, so the same apply works
+            // once the claim ends (FT-945)
+            Err(failure)
+                if failure.conflicts.is_empty()
+                    && !failure.problems.is_empty()
+                    && failure.problems.iter().all(|p| p.code == "locked") =>
+            {
+                let (ops, presented) = (rec.ops.clone(), rec.presented.clone());
+                im.plans.insert(n, rec);
+                Err(ApplyErr::Failed {
+                    failure,
+                    ops,
+                    presented,
+                })
+            }
+            Err(failure) => {
+                im.note_spent(n, &actor.agent, failure.code);
+                Err(ApplyErr::Failed {
+                    failure: comment_failure_at(failure, &rec.comment_paths),
+                    ops: rec.ops,
+                    presented: rec.presented,
+                })
+            }
             Ok(c) => {
                 im.bind(&actor.agent, key, &hash, c.no);
                 im.note_applied(n, &rec.planned.digest);
+                im.note_spent(n, &actor.agent, "applied");
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
                     ops: rec.planned.ops.len() + rec.comments.len(),
@@ -1673,6 +1729,11 @@ where
         // where each op of `out` sat in the request
         let mut paths: Vec<String> = Vec::with_capacity(list.len());
         let mut undos = Vec::new();
+        // the fields each item has had set or unset by earlier ops of this
+        // batch: a plugin op builds its update from the state before the
+        // batch, so one that sets such a field again would drop the earlier
+        // write (two add_claim on one article, FT-939 review)
+        let mut written: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
@@ -1775,6 +1836,7 @@ where
                     }
                     Ok(x) => {
                         for (k, o) in x.ops.iter().enumerate() {
+                            note_written(&mut written, o);
                             out.push(o.clone());
                             paths.push(format!("{path}/undo/{k}"));
                         }
@@ -1811,12 +1873,30 @@ where
                 if name == "attach" {
                     self.default_filename(&mut op);
                 }
+                note_written(&mut written, &op);
                 out.push(op);
                 continue;
             }
             let reason = reasons.get(&i).map(String::as_str);
             match self.plugin_op(who, &name, &op, list, &path, reason) {
                 Ok(core) => {
+                    if let Some((id, fields)) = update_fields(&core)
+                        && let Some(f) = fields
+                            .iter()
+                            .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
+                    {
+                        problems.push(
+                            Problem::new(
+                                path.clone(),
+                                "illegal_state",
+                                format!(
+                                    "op {name} rewrites {f} of {id}, which an earlier op of this call already changed; the earlier change would be lost"
+                                ),
+                            )
+                            .fix(format!("send {name} for {id} in its own call, after this one")),
+                        );
+                    }
+                    note_written(&mut written, &core);
                     plugin_ops.insert(i, name);
                     out.push(core);
                 }
@@ -1999,6 +2079,37 @@ where
                 format!("the handler of op {name} did not return a core op"),
             )]),
         }
+    }
+}
+
+/// The item and the fields an `update` op sets or unsets.
+fn update_fields(op: &Value) -> Option<(String, Vec<String>)> {
+    if op.get("op").and_then(Value::as_str) != Some("update") {
+        return None;
+    }
+    let id = op.get("id").and_then(Value::as_str)?.to_ascii_uppercase();
+    let mut f: Vec<String> = op
+        .get("set")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    f.extend(
+        op.get("unset")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    if op.get("append_body").is_some() {
+        f.push("body".to_owned());
+    }
+    Some((id, f))
+}
+
+fn note_written(w: &mut BTreeMap<String, BTreeSet<String>>, op: &Value) {
+    if let Some((id, f)) = update_fields(op) {
+        w.entry(id).or_default().extend(f);
     }
 }
 

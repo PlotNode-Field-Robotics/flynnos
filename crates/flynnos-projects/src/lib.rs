@@ -173,6 +173,17 @@ impl Schema for ProjectSchema {
     fn listed(&self, _kind: &str) -> bool {
         false
     }
+    /// A done or deferred stage, a done or dropped project and a done step
+    /// count as closed in a read's state (FT-904).
+    fn settled(&self, it: &ItemState) -> bool {
+        let status = it.fields.get("status").and_then(Value::as_str);
+        match it.kind.as_str() {
+            STAGE => matches!(status, Some("done" | "deferred")),
+            PROJECT => matches!(status, Some("done" | "dropped")),
+            STEP => it.fields.get("done").and_then(Value::as_bool) == Some(true),
+            _ => false,
+        }
+    }
     fn registries(&self) -> Vec<String> {
         REGISTRIES.iter().map(|(n, _)| (*n).to_string()).collect()
     }

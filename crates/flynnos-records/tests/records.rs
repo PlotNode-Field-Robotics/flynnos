@@ -212,7 +212,8 @@ fn decision_ids_parse_and_display_padded() {
 #[test]
 fn decisions_keep_their_numbers_through_the_kernel() {
     let t = boot();
-    let who = Principal::mcp("claude", "s1");
+    // the importer: only it writes a legacy decision (FT-970)
+    let who = Principal::mcp("importer", "s1");
     let run = |ops: Value, key: &str| {
         let p = t
             .plan(&who, &ops, None)

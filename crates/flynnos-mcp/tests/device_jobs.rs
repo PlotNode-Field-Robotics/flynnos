@@ -1,0 +1,169 @@
+//! Device jobs that ended out of sight (FT-883) and commands that restart
+//! the device (FT-782). Synthetic data only.
+
+use disc_store_file::MemStore;
+use flynnos_devices::reach::{Carry, Raw, Reach};
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+mod common;
+
+/// A device that answers `says`, or drops the connection when `drops`.
+#[derive(Default)]
+struct Fake {
+    up: Mutex<bool>,
+    drops: Mutex<bool>,
+    says: Mutex<String>,
+}
+
+impl Carry for Fake {
+    fn answers(&self, _: &str, _: u16) -> bool {
+        *self.up.lock().unwrap()
+    }
+    fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+        if *self.drops.lock().unwrap() {
+            return Err("Connection closed by remote host".into());
+        }
+        Ok(Raw {
+            status: 0,
+            stdout: self.says.lock().unwrap().clone().into_bytes(),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct Rig {
+    core: Core<MemStore>,
+    fake: Arc<Fake>,
+    clock: Arc<ManualClock>,
+}
+
+fn rig() -> Rig {
+    let zone = HomeZone::default();
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let fake = Arc::new(Fake::default());
+    let reach = Reach::with_carry(std::path::Path::new("/nowhere"), fake.clone());
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_reach(Some(Arc::new(reach)));
+    let r = Rig { core, fake, clock };
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "job": "test bench", "system": "Synthetic Linux", "addresses": ["bench.example"]}}),
+        "k-create-bench",
+    );
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": "v:1",
+            "set": {"state": "ready"}, "reason": "synthetic check"}),
+        "k-ready-bench",
+    );
+    *r.fake.up.lock().unwrap() = true;
+    r
+}
+
+impl Rig {
+    fn call(&self, name: &str, args: Value) -> (Value, bool) {
+        let r = self
+            .core
+            .call(name, args.as_object().cloned(), &common::agent("desk-a"));
+        (
+            r.structured_content.clone().unwrap_or(Value::Null),
+            r.is_error.unwrap_or(false),
+        )
+    }
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let (v, err) = self.call(name, args);
+        assert!(!err, "{name}: {v}");
+        v
+    }
+    fn write(&self, op: Value, key: &str) {
+        let p = self.ok("plan", json!({"ops": [op]}));
+        self.ok(
+            "apply",
+            json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+        );
+    }
+}
+
+fn run(command: &str) -> Value {
+    json!({"do": "run", "device": "bench", "command": command, "why": "synthetic check",
+        "limit_min": 10})
+}
+
+#[test]
+fn a_job_past_its_limit_leaves_the_running_list_and_an_off_device_ends_it() {
+    let r = rig();
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    assert_eq!(r.ok("device", run("sleep 900"))["state"], "running");
+    let l = r.ok("device", json!({"do": "list"}));
+    let row = &l["running_jobs"][0];
+    assert_eq!(row["job"], "J-1", "{l}");
+    // short rows: no command text
+    assert!(row.get("command").is_none(), "{l}");
+    assert!(row["age"].is_string(), "{l}");
+
+    // ten minutes and the grace later, the device has ended it
+    r.clock.advance(16 * 60 * 1000);
+    let l = r.ok("device", json!({"do": "list"}));
+    assert_eq!(l["running_jobs"], json!([]), "{l}");
+
+    // the device is off: check says it is over, not device_off forever
+    *r.fake.up.lock().unwrap() = false;
+    let v = r.ok("device", json!({"do": "check", "job": "J-1"}));
+    assert_eq!(
+        (&v["state"], &v["ok"]),
+        (&json!("lost"), &json!(false)),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_job_inside_its_limit_on_an_off_device_is_still_an_error() {
+    let r = rig();
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    r.ok("device", run("sleep 300"));
+    *r.fake.up.lock().unwrap() = false;
+    let (v, err) = r.call("device", json!({"do": "check", "job": "J-1"}));
+    assert!(err && v["error"]["trouble"] == "device_off", "{v}");
+}
+
+#[test]
+fn a_reboot_that_drops_the_connection_is_restarting_not_an_error() {
+    let r = rig();
+    *r.fake.drops.lock().unwrap() = true;
+    let v = r.ok("device", run("sudo systemctl reboot"));
+    assert_eq!(
+        (&v["state"], &v["ok"]),
+        (&json!("restarting"), &json!(true)),
+        "{v}"
+    );
+    assert_eq!(v["job"], "J-1");
+    // recorded as ended, so it is not left running
+    let l = r.ok("device", json!({"do": "list"}));
+    assert_eq!(l["running_jobs"], json!([]), "{l}");
+    assert_eq!(r.core.tron.device_job(1).unwrap().state, "restarting");
+
+    // another command whose connection breaks is still the error it was
+    let (v, err) = r.call("device", run("uptime"));
+    assert!(err && v["error"]["trouble"] == "connection_broke", "{v}");
+}
