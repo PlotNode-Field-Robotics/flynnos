@@ -143,9 +143,16 @@ impl Rig {
         };
         write(
             json!({"op": "create", "kind": "device", "fields": {"name": name, "notes": notes,
-                "state": "ready", "system": "Synthetic Linux", "addresses": ["kvm.example"]}}),
+                "state": "waiting", "system": "Synthetic Linux", "addresses": ["kvm.example"]}}),
             format!("k-create-{name}"),
         );
+        // only Flynn's yes makes it ready (RC-042): the accept, as a chat says it
+        let r = self.core.call(
+            "device",
+            json!({"do": "accept", "device": name}).as_object().cloned(),
+            &who,
+        );
+        assert_ne!(r.is_error, Some(true), "{r:?}");
     }
     /// What the ledger holds about screens, as text.
     fn records(&self) -> Vec<Value> {

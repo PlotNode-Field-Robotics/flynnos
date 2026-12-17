@@ -194,7 +194,8 @@ test('the ? opens the page of the screen you are on', async ({ page }) => {
   for (const [at, id] of [
     ['/', 'web-screen/home'],
     ['/views?kind=task', 'web-screen/views'],
-    ['/views?kind=article', 'item-kind/article'],
+    ['/views?kind=article', 'web-screen/views'],
+    ['/codex', 'web-screen/codex'],
     ['/settings', 'web-screen/settings'],
     ['/help', 'web-screen/help'],
   ]) {
