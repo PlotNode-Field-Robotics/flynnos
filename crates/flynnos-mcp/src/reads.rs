@@ -2011,7 +2011,16 @@ where
                 continue;
             };
             let seqs = [Some(r.seq), r.removed.as_ref().map(|x| x.seq)];
-            for h in src.history.iter().filter(|h| seqs.contains(&Some(h.seq))) {
+            // each ledger record has its own seq; the event kind is checked
+            // too, so no other entry of the source is ever relabelled
+            for h in src.history.iter().filter(|h| {
+                seqs.contains(&Some(h.seq))
+                    && matches!(
+                        h.ev,
+                        flynnos_items::model::Event::LinkAdded { .. }
+                            | flynnos_items::model::Event::LinkRemoved { .. }
+                    )
+            }) {
                 let mut j = self.hist_json_pub(v, from, h);
                 j["id"] = json!(id_str(self, v, id));
                 j["from"] = json!(id_str(self, v, from));
