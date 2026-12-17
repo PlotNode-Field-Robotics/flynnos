@@ -1755,8 +1755,8 @@ where
                     ids_created.is_empty(),
                 );
                 // offer undo only where it can work (an undo is planned:
-                // `tool` says so, FT-946): a receipt that created,
-                // moved, voided or re-kinded an item is refused by undo
+                // `tool` says so, FT-946): a receipt that voided or
+                // re-kinded an item is refused by undo
                 let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
                     .then(|| json!({"tool": "plan", "op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
                 // the touched items are `items` only: no `object` repeating
@@ -2727,9 +2727,8 @@ mod compact_tests {
 /// an item, or changed a claim, is refused by it, so no hint is offered.
 fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Committed) -> bool {
     use flynnos_items::model::Event;
-    if !c.created.is_empty() {
-        return false;
-    }
+    // FT-1063: undo voids what a receipt created and moves back what it
+    // moved, so those offer it too; void, a kind change and claims do not
     c.touched.keys().all(|id| {
         v.items.get(id).is_none_or(|it| {
             it.history.iter().filter(|h| h.meta.rc == c.no).all(|h| {
@@ -2741,6 +2740,8 @@ fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Co
                         | Event::Tagged { .. }
                         | Event::LinkAdded { .. }
                         | Event::LinkRemoved { .. }
+                        | Event::Created { .. }
+                        | Event::Moved { .. }
                 )
             })
         })
