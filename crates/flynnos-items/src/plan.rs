@@ -2544,7 +2544,7 @@ const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
 fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
     match v {
         Value::String(s) => {
-            if template_tokens(s).iter().any(|t| *t == Tok::Name("prev")) {
+            if template_tokens(s).contains(&Tok::Name("prev")) {
                 out.push(path.to_owned());
             }
         }
