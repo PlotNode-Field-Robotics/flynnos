@@ -2789,8 +2789,14 @@ pub fn parse_ops_partial(
                 p.bad(
                     &format!("{path}/values"),
                     format!(
-                        "this for_each would expand to {} operations in a batch of at most {MAX_OPS}; split the batch",
-                        out.len() + values.len()
+                        "this for_each would expand to {} operations; a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch{}",
+                        out.len() + values.len(),
+                        // FT-1077: a template of creates meets the create limit first
+                        if o.get("template").and_then(|t| t.get("op")).and_then(Value::as_str) == Some("create") {
+                            format!(" into plans of at most {MAX_CREATES} creates")
+                        } else {
+                            String::new()
+                        }
                     ),
                 );
                 break;
@@ -2920,7 +2926,7 @@ pub fn parse_ops_partial(
         if out.len() > MAX_OPS {
             p.bad(
                 "/ops",
-                format!("too many operations after expanding templates (limit {MAX_OPS})"),
+                format!("too many operations after expanding templates and where: a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch"),
             );
             break;
         }
