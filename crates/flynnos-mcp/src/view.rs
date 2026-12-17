@@ -242,6 +242,14 @@ where
                 let r = outcome_json(&o);
                 f["pages"] = r["pages"].clone();
                 put_text(&mut f, &r, budget);
+                // the text here is the preview of the first pages, never the
+                // whole file (FT-1051)
+                if f.get("text").is_some() {
+                    f["text_is"] = json!("a preview of the first pages, not the whole text");
+                    f["text_more"] = json!(format!(
+                        "all the text: get @view/sha256:{hex}/text; one page: get @view/sha256:{hex}/page/N"
+                    ));
+                }
                 f["page"] = json!(page_uri(&hex, 1, 1024));
                 if r["kind"] != "pdf" {
                     f["view"] = r;
@@ -272,19 +280,44 @@ where
                 let o = self.view_outcome(&hex, |vw, open, id| vw.text(open, id, &media, format));
                 let mut r = outcome_json(&o);
                 // page by page, cut to the budget
+                // pages past the budget are left out and counted, never sent
+                // as empty strings that read as blank pages (FT-1051)
+                let mut last_cut = false;
                 if let Some(list) = r["texts"].as_array_mut() {
+                    let total = list.len();
                     let mut left = budget;
-                    let mut cut = false;
+                    let mut keep = 0;
                     for t in list.iter_mut() {
                         let s = t.as_str().unwrap_or("").to_owned();
-                        let (s2, c) = cut_to(&s, left);
-                        left -= s2.len();
-                        cut |= c;
-                        *t = json!(s2);
+                        // as sent: quotes and escapes count
+                        let sent = json!(s).to_string().len() + 1;
+                        if sent <= left {
+                            left -= sent;
+                            keep += 1;
+                            continue;
+                        }
+                        // the first page that does not fit: its start, if
+                        // there is room for some of it
+                        if left > 64 {
+                            let (s2, _) = cut_to(&s, left - 64);
+                            *t = json!(s2);
+                            keep += 1;
+                            last_cut = true;
+                        }
+                        break;
                     }
-                    if cut {
+                    list.truncate(keep);
+                    if keep < total || last_cut {
                         r["truncated"] = json!(true);
+                        r["pages_shown"] = json!(keep);
+                        r["pages_total"] = json!(total);
+                        r["more"] = json!(format!(
+                            "page N whole: get @view/sha256:{hex}/page/N; or a larger max_bytes"
+                        ));
                     }
+                }
+                if last_cut {
+                    r["last_page_cut"] = json!(true);
                 }
                 f["view"] = r;
             }
@@ -364,7 +397,7 @@ fn put_text(f: &mut Value, r: &Value, budget: usize) {
     if cut || was {
         f["text_truncated"] = json!(true);
         f["text_more"] = json!(if cut {
-            "the whole file: resources/read the bytes URI, or get with a larger max_bytes"
+            "the rest: get with a larger max_bytes, or the /text or /page/N view of this file"
         } else {
             "the viewer shows at most the first 1 MiB (for a PDF here, its first pages; /text has all)"
         });

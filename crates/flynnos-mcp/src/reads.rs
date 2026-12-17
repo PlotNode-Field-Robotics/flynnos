@@ -307,7 +307,9 @@ fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
     let mut out = Vec::new();
     if let Some(f) = j["fields"].as_object() {
         for (k, x) in f {
-            if x.as_str().is_some_and(|t| t.len() > MIN_TEXT) {
+            if x.as_str()
+                .is_some_and(|t| t.len() > MIN_TEXT && !is_name(k, t))
+            {
                 out.push((vec!["fields"], k.clone()));
             }
         }
@@ -319,6 +321,20 @@ fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
         out.push((vec!["comments", "last"], "body".to_owned()));
     }
     out
+}
+
+/// An id, address or file name: cut short it still looks real and opens
+/// nothing, so it is never cut (FT-1051).
+fn is_name(key: &str, text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "blob", "bytes", "filename", "page", "uri", "url", "id", "media",
+    ];
+    KEYS.contains(&key)
+        || [
+            "blob:", "sha256:", "flynn://", "http://", "https://", "@view/",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
 }
 
 /// A text is never cut shorter than this many bytes.

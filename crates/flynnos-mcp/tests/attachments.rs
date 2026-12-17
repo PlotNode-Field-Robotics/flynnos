@@ -1125,3 +1125,25 @@ fn attach_defaults_the_filename_to_the_upload_name() {
         .collect();
     assert_eq!(at.len(), 1, "{sc}");
 }
+
+/// FT-1051: a small byte budget cuts the text, never the blob id or the
+/// file name (cut short they look real and open nothing).
+#[test]
+fn a_small_view_read_never_cuts_ids_or_names() {
+    let t = t_with("viewids", true);
+    t.seed();
+    let long: String = (0..400)
+        .map(|i| format!("line {i} of the note\n"))
+        .collect();
+    let name = format!("{}.md", "a-rather-long-file-name-for-the-note".repeat(2));
+    let (blob, _) = attach_text(&t, "FT-1", &name, &long, 60);
+    let hex = blob.trim_start_matches("blob:sha256:");
+    let g = t.ok(
+        "get",
+        json!({"ids": [format!("@view/sha256:{hex}")], "max_bytes": 1500}),
+    );
+    let f = &g["items"][0]["fields"];
+    assert_eq!(f["blob"], blob.as_str(), "{g}");
+    assert_eq!(f["filename"], name.as_str(), "{g}");
+    assert!(f["text"].as_str().unwrap().len() < long.len(), "{g}");
+}
