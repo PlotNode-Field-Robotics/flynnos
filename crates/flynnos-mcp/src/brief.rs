@@ -895,7 +895,10 @@ where
             _ => 0,
         };
         let model_floor = tokens_of(&g.model) + MODEL_HEADROOM + focus_tokens;
-        let model_cut = send_model && budget < model_floor;
+        // FT-1047: with a budget the caller set, the work lists are filled
+        // first; the model text comes back below only if it still fits
+        let model_deferred = send_model && req.budget_given;
+        let mut model_cut = send_model && (budget < model_floor || model_deferred);
         let send_model = send_model && !model_cut;
         if let (Some(sid), true) = (&sid, send_model) {
             cfg.model_sent
@@ -914,9 +917,7 @@ where
         } else if model_cut {
             o.push(
                 "model",
-                json!(format!(
-                    "model cut: brief with budget >= {model_floor}, or get @kinds"
-                )),
+                json!("model cut: get @kinds reads it, or send a budget that fits it"),
             );
         }
         // FT-442: the full rules go once per session while `rules_v` is
@@ -1062,6 +1063,8 @@ where
         // the safety ones, which are never dropped, and the note says how to
         // get them all. Rules that were cut are not recorded as sent.
         let count_rules = req.budget_given;
+        // FT-1047: the whole answer, every list in full, before anything is cut
+        let full_need = tokens_of(&o.to_text());
         let mut cut = cut_to_budget(&mut o, budget, &tail_keys, count_rules);
         // FT-800: when rows of changes were cut, a digest (changes per item,
         // top 10) says where they went
@@ -1098,6 +1101,35 @@ where
                 );
                 cut.insert(0, "rules".to_owned());
                 rules_cut = true;
+            }
+        }
+        if model_deferred {
+            // FT-1047: the pointer is in; the model replaces it only when
+            // nothing else was cut and the whole answer still fits
+            let pointer = tokens_of(&o.get("model").map(Value::to_string).unwrap_or_default());
+            let model_tokens = tokens_of(&json!(g.model).to_string());
+            let now = tokens_of(&o.to_text());
+            if cut.is_empty() && now.saturating_sub(pointer) + model_tokens <= budget {
+                o.push("model", json!(g.model));
+                model_cut = false;
+                if let Some(sid) = &sid {
+                    cfg.model_sent
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(sid.clone(), model_v.clone());
+                }
+            } else {
+                // a budget that really brings it: every list in full plus
+                // the model text
+                // the answer with every list and every rule in full, as
+                // measured before any cut, plus the model and the cut key
+                let need = full_need.saturating_sub(pointer) + model_tokens + 20;
+                o.push(
+                    "model",
+                    json!(format!(
+                        "model cut: get @kinds reads it; brief with budget >= {need} brings it with every list"
+                    )),
+                );
             }
         }
         if model_cut {
