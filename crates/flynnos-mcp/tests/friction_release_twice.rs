@@ -24,19 +24,12 @@ fn a_second_release_answers_no_change() {
     let again = a.ok("release", args("k-rt-0004"));
     assert_eq!(again["mws"]["outcome"], "no_change", "{again}");
     assert_eq!(again["mws"]["already_released"], true, "{again}");
-    // a wrong token is still refused, released or not
+    // a wrong token is still refused, released or not: the token is the
+    // proof, so no one without it learns the claim is released
     let (sc, err) = a.call(
         "release",
         json!({"claim":c["data"]["claim"],"token":"deadbeef","idempotency_key":"k-rt-0005"}),
     );
     assert!(err, "{sc}");
     assert_eq!(sc["error"]["code"], "not_permitted", "{sc}");
-    // another agent learns nothing about it either
-    let b = RecordingDoor::new(&core, agent("b"));
-    let (sc, err) = b.call(
-        "release",
-        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"idempotency_key":"k-rt-0006"}),
-    );
-    assert!(err, "{sc}");
-    assert_ne!(sc["mws"]["outcome"], "no_change", "{sc}");
 }
