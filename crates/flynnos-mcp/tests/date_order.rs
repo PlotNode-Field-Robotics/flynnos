@@ -56,8 +56,6 @@ fn ok(c: &Core<MemStore>, name: &str, args: Value) -> Value {
     sc
 }
 
-/// One query's result (it may hold `error`).
-
 fn plan_apply(c: &Core<MemStore>, ops: Value, key: &str) -> Value {
     let p = ok(c, "plan", json!({"ops": ops}));
     ok(
