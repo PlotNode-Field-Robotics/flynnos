@@ -13,9 +13,13 @@ fn unlinks_name_their_link_and_a_repeat_is_one() {
     let a = RecordingDoor::new(&core, agent("a"));
     let x = a.make_item("task", json!({"title":"one","status":"todo"}), "k-lu-0001");
     let y = a.make_item("task", json!({"title":"two","status":"todo"}), "k-lu-0002");
+    let lp = a.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":x,"type":"blocks","to":y}]}),
+    );
     a.ok(
         "apply",
-        json!({"ops":[{"op":"link","from":x,"type":"blocks","to":y}],"idempotency_key":"k-lu-0003"}),
+        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-lu-0003"}),
     );
     // by its ends: the preview names the record
     let p = a.ok(
