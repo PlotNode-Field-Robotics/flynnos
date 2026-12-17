@@ -104,7 +104,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list, count items (tasks, epics, tickets) by kind, status, tag, text, links (link, linked_from, pr), blocked, closed, touched by me. Row v = expected_version. Example: {\"queries\":[{\"filter\":{\"touched\":\"me\"}}]}. Ops: eq ne in lt lte gt gte exists contains len_gt len_lt; view:logs.".into(),
+            description: "Search, list, count items (tasks, epics) by kind, status, tag, text, links (link, linked_from, pr), blocked, closed, touched by me, unseen. Row v = expected_version. Example: {\"queries\":[{\"filter\":{\"touched\":\"me\"}}]}. Ops: eq ne in lt lte gt gte exists contains len_gt len_lt; view:logs.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).

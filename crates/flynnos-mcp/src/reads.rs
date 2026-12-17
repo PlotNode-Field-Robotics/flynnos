@@ -54,6 +54,54 @@ pub(crate) fn resolve_me(args: &Value, who: &Ident) -> Value {
     out
 }
 
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// FT-949: a query whose filter names `unseen` gets the caller's unseen
+    /// item ids (never seen, or changed by someone else since their marker)
+    /// as the reader's own `__unseen`; with no known caller it gets none
+    /// and the query says so.
+    pub(crate) fn resolve_unseen(&self, args: Value, who: &Ident) -> Value {
+        let mut out = args;
+        let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) else {
+            return out;
+        };
+        // the reader's own key: never taken from a caller
+        for q in qs.iter_mut() {
+            if let Some(o) = q.as_object_mut() {
+                o.remove("__unseen");
+            }
+        }
+        if !qs.iter().any(|q| q.pointer("/filter/unseen").is_some()) {
+            return out;
+        }
+        let Some(user) = who.actor.as_ref().map(|a| a.agent.clone()) else {
+            return out;
+        };
+        let marks = self.tron.seen(&user);
+        let ids: Vec<u64> = self.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| match marks.get(&it.id) {
+                    None => true,
+                    Some(m) => it
+                        .history
+                        .iter()
+                        .any(|h| h.version > *m && h.meta.agent != user),
+                })
+                .map(|it| it.id)
+                .collect()
+        });
+        for q in qs {
+            if q.pointer("/filter/unseen").is_some() {
+                q["__unseen"] = json!(ids);
+            }
+        }
+        out
+    }
+}
+
 /// FT-803: who a `touched` filter asks about, and the window (ms, both
 /// ends in).
 struct Touched {
@@ -902,6 +950,7 @@ where
                 "count_only",
                 "label",
                 "seen",
+                "__unseen",
             ],
         );
         let mut errs = Vec::new();
@@ -953,6 +1002,25 @@ where
                     }
                 }
             }
+        };
+        // FT-949: unseen is the reader's own key, from the caller's markers
+        let unseen: Option<(bool, std::collections::BTreeSet<u64>)> = match filter.remove("unseen")
+        {
+            None => None,
+            Some(w) => match (w.as_bool(), args.get("__unseen").and_then(Value::as_array)) {
+                (None, _) => {
+                    errs.push(aerr("/filter/unseen", "unseen takes true or false"));
+                    None
+                }
+                (Some(_), None) => {
+                    errs.push(aerr(
+                        "/filter/unseen",
+                        "unseen needs a known caller: send the session from brief",
+                    ));
+                    None
+                }
+                (Some(b), Some(l)) => Some((b, l.iter().filter_map(Value::as_u64).collect())),
+            },
         };
         // `_within` and `_outside` are the reader's own (a whole day)
         for (k, w) in &filter {
@@ -1196,6 +1264,9 @@ where
                     continue;
                 }
                 if acts.as_ref().is_some_and(|a| !a.contains_key(&it.id)) {
+                    continue;
+                }
+                if unseen.as_ref().is_some_and(|(b, s)| s.contains(&it.id) != *b) {
                     continue;
                 }
                 // links out, links in, a pull request (FT-646, FT-661)

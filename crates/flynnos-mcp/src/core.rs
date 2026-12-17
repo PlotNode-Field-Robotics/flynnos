@@ -634,7 +634,10 @@ where
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
             "find" => self.with_seen(
-                self.with_device_now(self.find(&crate::reads::resolve_me(&args, who)), who),
+                self.with_device_now(
+                    self.find(&self.resolve_unseen(crate::reads::resolve_me(&args, who), who)),
+                    who,
+                ),
                 &args,
                 who,
                 false,
