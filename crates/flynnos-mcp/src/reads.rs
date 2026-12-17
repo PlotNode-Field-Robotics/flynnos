@@ -60,12 +60,15 @@ struct Touched {
     by: String,
     from: i64,
     to: i64,
+    /// a window was named; a bare name looks only at today
+    since_given: bool,
 }
 
 impl Touched {
     /// `"agent"` (since today) or `{"by", "since", "until"}`; since and
     /// until take today, yesterday, a home-zone date or time, or ms.
     fn parse(w: &Value, zone: &flynnos_platform::HomeZone, now: i64) -> Result<Touched, String> {
+        let since_given = w.get("since").is_some() || w.get("until").is_some();
         let (by, since, until) = match w {
             Value::String(s) => (s.clone(), json!("today"), None),
             Value::Object(o) => {
@@ -108,7 +111,12 @@ impl Touched {
             None => i64::MAX,
             Some(u) => ms("touched.until", &u, true)?,
         };
-        Ok(Touched { by, from, to })
+        Ok(Touched {
+            by,
+            from,
+            to,
+            since_given,
+        })
     }
 
     /// What `by` did to each item in the window: created, updated, moved,
@@ -428,6 +436,9 @@ const PSEUDO: &[&str] = &[
     "has_children",
     "updated",
     "created",
+    "created_by",
+    "updated_by",
+    "prov",
 ];
 
 impl<S: disc::Store> Core<S>
@@ -448,6 +459,11 @@ where
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
             "updated" => json!(it.updated.t),
             "created" => json!(it.created.t),
+            // who wrote it (FT-1071): the writer of the first and last
+            // change, and the provenance label get and the brief show
+            "created_by" => json!(it.created.agent),
+            "updated_by" => json!(it.updated.agent),
+            "prov" => json!(self.item_prov(v, it)),
             _ => Value::Null,
         }
     }
@@ -1326,6 +1342,22 @@ where
                     o["other_kinds"] = json!(others);
                     o["other_hint"] = json!("name them in kinds to see those rows");
                 }
+            }
+            // touched found nothing: say why, so a typo or a day window does
+            // not read as "they wrote nothing" (FT-1071)
+            if total == 0
+                && let Some(t) = &touched
+            {
+                let known = v.items.values().any(|it| {
+                    it.created.agent == t.by || it.history.iter().any(|h| h.meta.agent == t.by)
+                });
+                o["touched_note"] = json!(if !known {
+                    format!("no change by {} is recorded; check the name (created_by and prov list writers)", t.by)
+                } else if !t.since_given {
+                    format!("touched looks from today unless since is given; {{\"created_by\":\"{}\"}} finds what they made", t.by)
+                } else {
+                    "nothing in that window".to_owned()
+                });
             }
             if count_only {
                 return Ok(o);
