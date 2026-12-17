@@ -436,3 +436,35 @@ test('a version read before an agent changed it is unchecked again and names who
   await page.getByTestId('mark-read').click();
   await expect(page.getByTestId('review-msg')).toContainText('Not saved');
 });
+
+// Codex C8 (FT-1035): offline reading. An opened Codex article is kept on
+// the device; with the server out of reach the sign-in page lists it and opens
+// it read-only; the server saying signed out wipes the copy.
+test('a kept article reads offline, read-only, and sign-out forgets it', async ({ page }) => {
+  const state = await open(page);
+  await expect(page.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  // the server goes away (registered last, so it wins over the mock)
+  const away = (route: import('@playwright/test').Route) => route.abort('failed');
+  await page.route('**/api/v1/**', away);
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
+  const shelf = page.getByTestId('offline-shelf');
+  await expect(shelf).toBeVisible();
+  await shelf.getByTestId('offline-article').filter({ hasText: 'CDX-1' }).click();
+  const reader = page.getByTestId('offline-reader');
+  await expect(reader).toContainText('Offline copy, read-only');
+  await expect(reader.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  // nothing that writes is offered
+  await expect(reader.getByRole('button', { name: /read it|^Edit$|Photo|Roll back/ })).toHaveCount(0);
+  await reader.getByRole('button', { name: 'Back' }).click();
+
+  // back online, the session has ended: the copy is wiped
+  await page.unroute('**/api/v1/**', away);
+  state.signedIn = false;
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Signed out');
+  await page.route('**/api/v1/**', away);
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
+  await expect(page.getByTestId('offline-shelf')).toHaveCount(0);
+});
