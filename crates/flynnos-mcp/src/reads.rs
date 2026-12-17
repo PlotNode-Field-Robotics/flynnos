@@ -2333,20 +2333,32 @@ where
 
     /// A row shown as a diff, with every text whole again (FT-989).
     fn expand_full(&self, v: &View, row: &mut Value) {
-        // only an item's own edits carry text (an inbound link row never)
-        if row.get("text").is_none() || row["inbound"] == true {
+        // only a row compact_long_text cut: text is an object and full is set
+        // (a comment row's text is a string)
+        if !row["text"].is_object() || row.get("full").is_none() || row["inbound"] == true {
             return;
         }
         let Ok(id) = self.id_arg(&row["id"], "") else {
             return;
         };
         let seq = row["seq"].as_u64();
-        if let Some(h) = v
+        let Some(h) = v
             .items
             .get(&id)
             .and_then(|it| it.history.iter().find(|h| Some(h.seq) == seq))
-        {
-            *row = self.hist_json_raw(v, id, h);
+        else {
+            return;
+        };
+        // put back only the whole texts; every other key stays as shown
+        let whole = self.hist_json_raw(v, id, h);
+        for side in ["from", "to"] {
+            if let Some(x) = whole.get(side) {
+                row[side] = x.clone();
+            }
+        }
+        if let Some(o) = row.as_object_mut() {
+            o.remove("text");
+            o.remove("full");
         }
     }
 

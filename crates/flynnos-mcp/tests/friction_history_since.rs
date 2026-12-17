@@ -196,6 +196,23 @@ fn an_edit_to_a_long_text_is_a_diff() {
         .clone();
     assert_eq!(w["to"]["body"], edited.as_str());
     assert!(w.get("text").is_none());
+    // only the order changed: said so
+    let mut lines: Vec<&str> = edited.lines().collect();
+    lines.reverse();
+    set(&lines.join("\n"), "k-ld-0006");
+    let h = d.ok("history", json!({"id":id,"limit":1}));
+    assert_eq!(
+        h["entries"][0]["text"]["body"]["order_or_spacing"], true,
+        "{h}"
+    );
+    // full leaves a comment row as it is
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"comment","id":id,"body":"a note"}],"idempotency_key":"k-ld-0007"}),
+    );
+    let whole = d.ok("history", json!({"id":id,"full":true,"limit":1}));
+    assert_eq!(whole["entries"][0]["op"], "comment", "{whole}");
+    assert_eq!(whole["entries"][0]["body"], "a note", "{whole}");
     // short on both sides: from and to as before
     set("short", "k-ld-0004");
     set("tiny", "k-ld-0005");

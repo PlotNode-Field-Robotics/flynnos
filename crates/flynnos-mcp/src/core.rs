@@ -1535,6 +1535,10 @@ pub(crate) fn compact_long_text(o: &mut Value) {
                 let n = l.chars().count();
                 if out.len() >= DIFF_LINES || used + n > DIFF_CHARS {
                     cut = true;
+                    // one long line (a paragraph) still shows, cut short
+                    if out.is_empty() {
+                        out.push(l.chars().take(DIFF_CHARS).collect());
+                    }
                     break;
                 }
                 used += n;
@@ -1553,6 +1557,13 @@ pub(crate) fn compact_long_text(o: &mut Value) {
             "added": added, "removed": removed});
         if cut {
             d["cut"] = json!(true);
+        }
+        // the same lines in another order or spacing: say so, not "no change"
+        if d["added"].as_array().is_some_and(Vec::is_empty)
+            && d["removed"].as_array().is_some_and(Vec::is_empty)
+            && from != to
+        {
+            d["order_or_spacing"] = json!(true);
         }
         text.insert(k, d);
     }
