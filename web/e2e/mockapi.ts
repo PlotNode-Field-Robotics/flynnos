@@ -75,6 +75,8 @@ export interface MockState {
   items: MockItem[];
   /** What GET /items/{id} answers, by id (synthetic); an id not here is a 404. */
   detail: Record<string, unknown>;
+  /** What GET /items/{id}?at=N answers, by `id@N` (a Codex article's old version, C6); absent: 404. */
+  detailAt?: Record<string, unknown>;
   /** Answer every /items call with a 500. */
   itemFail: boolean;
   /** "Read this for me" requests that reached the mock: item, blob and key, in order. */
@@ -1431,6 +1433,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (state.itemFail) return json(route, 500, { error: 'internal' });
       const id = decodeURIComponent(path.slice('/items/'.length));
       if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
+      // an old version of a Codex article (C6): only at=N is taken
+      const q = new URL(req.url()).search;
+      if (q) {
+        const at = /^\?at=([1-9][0-9]{0,8})$/.exec(q)?.[1];
+        if (!at) return json(route, 400, { error: 'bad_query' });
+        const old = state.detailAt?.[`${id}@${at}`];
+        return old ? json(route, 200, old) : json(route, 404, { error: 'not_found' });
+      }
       const found = state.detail[id];
       // a ticket's answer says what it may be linked to; an article's does not
       if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, blocked_by: blockersOf(state, id), other_blockers: 0, ...(found as object) });
@@ -1491,9 +1501,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const marks = m.list.filter((x) => !t || x.target === t).sort((a, b) => b.created_ms - a.created_ms);
       return json(route, 200, { count: marks.length, truncated: false, marks });
     }
-    // Codex edit view (FT-1036): one update of an article, pinned to the page's version
+    // Codex edit view (FT-1036): one update of an article, pinned to the page's version (a rollback, C6, goes to the command route below)
     const cdxEnv = body as unknown as { mode?: string; ops?: Record<string, unknown>[]; plan_id?: string };
-    if (path === '/command' && req.method() === 'POST' && (cdxEnv.ops?.some((op) => String(op.id ?? '').startsWith('CDX-')) || (cdxEnv.plan_id && codexPlans.has(cdxEnv.plan_id)))) {
+    if (path === '/command' && req.method() === 'POST' && (cdxEnv.ops?.some((op) => String(op.id ?? '').startsWith('CDX-') && op.op !== 'rollback_article') || (cdxEnv.plan_id && codexPlans.has(cdxEnv.plan_id)))) {
       if (await deny()) return;
       state.commands.push(cdxEnv as Record<string, unknown>);
       type Cdx = { v: string; title: string; article: { current: number; why: string | null; body: string | null; claims: Record<string, unknown>[] } };
@@ -1738,6 +1748,18 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               if (r.warn) warnings.push({ path: `/ops/${i}`, code: 'no_change', message: r.warn });
               continue;
             }
+            // a Codex rollback (C6) is pinned to the item page's answer; the server's floor refuses past Flynn's edit
+            if (op.op === 'rollback_article') {
+              const page = detailOf(state, op.id) as { v?: string; article?: { rollback_floor?: number | null } } | undefined;
+              if (!page) return json(route, 404, { error: 'not_found' });
+              if (op.expected_version !== page.v) return json(route, 409, { error: 'conflict', problems: [] });
+              const floor = page.article?.rollback_floor;
+              if (typeof floor !== 'number' || Number(op.to) < floor) {
+                return json(route, 422, { error: 'not_permitted', problems: [{ message: `version ${floor} is Flynn's own edit and a rollback never undoes his words` }] });
+              }
+              preview.push({ i, op: 'update', id: op.id, changes: [] });
+              continue;
+            }
             const it = state.items.find((x) => x.id === op.id);
             const d = fromPage ? detailOf(state, op.id) : undefined;
             const have = fromPage ? d?.v : it?.v;
@@ -1840,6 +1862,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             };
             created.push(id);
             if (op.as) made.set(op.as, id);
+            continue;
+          }
+          if (op.op === 'rollback_article') {
+            // a new version that reads like the old one, written by the person on the Portal
+            const d = detailOf(state, op.id) as unknown as { v: string; article: { current: number; versions: unknown[] } };
+            const n = d.article.current + 1;
+            d.v = `v:${n}`;
+            d.article = { ...d.article, current: n, versions: [{ v: n, t: T0 + 9_000_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['body'] }, ...d.article.versions] };
             continue;
           }
           if (op.op === 'attach') {

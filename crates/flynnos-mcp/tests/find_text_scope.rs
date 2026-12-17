@@ -141,3 +141,23 @@ fn text_finds_comments_links_and_says_what_it_left_out() {
     let r = find(&c, json!({"text": "quasar", "kinds": ["project"]}));
     assert_eq!(ids(&r), ["PJ-1"], "{r}");
 }
+
+/// FT-1053: an id filter alone that names ids of kinds a plain find leaves
+/// out (here a project) says so, as a text search does.
+#[test]
+fn an_id_filter_names_the_kinds_it_left_out() {
+    let (c, _) = core();
+    plan_apply(
+        &c,
+        json!([
+            task("alpha", json!({})),
+            {"op": "create", "kind": "project", "fields": {"name": "quasar rig"}},
+        ]),
+        "k-ft1053-0001",
+    );
+    let r = find(&c, json!({"filter": {"id": {"in": ["FT-1", "PJ-1"]}}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    assert_eq!(r["other_kinds"], json!({"project": 1}), "{r}");
+    let r = find(&c, json!({"filter": {"id": "FT-1"}}));
+    assert!(r.get("other_kinds").is_none(), "{r}");
+}

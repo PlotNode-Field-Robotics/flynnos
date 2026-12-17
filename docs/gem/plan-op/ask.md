@@ -12,7 +12,7 @@ Makes a `question` and says which tickets are waiting for it. Each of those tick
 ## What it needs
 
 - The question's own fields, flat or inside `fields`: `subject` (one line), and optionally `choices`, `recommendation` (Claude's pick and why) and `body`. A field given twice is refused.
-- `on`: up to 20 existing ticket ids that wait for the answer. Each gets a `blocks` link from the question. A `$handle` is refused: make the new ticket waiting instead.
+- `on`: one existing ticket id, or a list of up to 20, that wait for the answer. Each gets a `blocks` link from the question. A `$handle` is refused: make the new ticket waiting instead. The question takes the `category` and parent of the first of them unless it names its own category. A `waiting_on` the ask replaces (such as `agent:qa`) is named in the preview as `waiting_on_was`.
 - `as`: optional handle for the question, like `$q`.
 
 Do not send `status`: `ask` sets it to `asked`. Only the owner can answer it later, with `answer`.

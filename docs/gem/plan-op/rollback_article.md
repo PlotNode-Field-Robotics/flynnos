@@ -17,13 +17,16 @@ Makes an article read as it did at version `to`. It is a new version on top; the
 
 ## What comes back
 
-One `update` that sets back every field that differs and removes fields the old version did not have. Files are not touched: they have their own versions. Flynn's review receipt (`reviewed`) is not touched either, and the claims come back with the ids they had.
+One `update` that sets back every field that differs and removes fields the old version did not have. Files are not touched: they have their own versions. Flynn's own marks are not touched either: his review receipt (`reviewed`), his pin and his star stay as they are, and a claim he marked `flynn-saw` is kept as it stands now. The claims come back with the ids they had.
+
+A rollback never undoes Flynn's own words: it goes back no further than the last version he wrote himself (his pin, star or receipt alone do not count), and a `words` article is never rolled back.
 
 ## When it fails
 
 - `invalid_argument`: `id` is not a live article, `to` or `expected_version` is missing, or an unknown property.
 - `not_found`: `to` is above the article's current version. `get @codex/versions/CDX-3` lists versions.
 - `illegal_state`: it already reads that way.
+- `not_permitted`: `to` is older than Flynn's last own edit, or the article is (or was at `to`) a `words` article. Pick a version after his edit.
 - `conflict`: `expected_version` is old. Read again.
 
 ## Example
