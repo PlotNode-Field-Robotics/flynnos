@@ -1126,8 +1126,11 @@ fn article_of(
         }
         Value::Object(o)
     };
-    let claims: Vec<Value> = plain("claims")
-        .and_then(Value::as_array)
+    // every claim with its stable id (FT-1031); a claim from before ids
+    // shows the id the next write gives it
+    let numbered = plain("claims").map(|_| flynnos_codex::claim_ids::shown(it));
+    let claims: Vec<Value> = numbered
+        .as_ref()
         .map(|a| {
             a.iter()
                 .take(MAX_CLAIMS)
@@ -1138,6 +1141,8 @@ fn article_of(
                         .and_then(Value::as_str)
                         .filter(|m| MARKS.contains(m));
                     Some(json!({
+                        "id": c.get("id").and_then(Value::as_str)
+                            .filter(|i| flynnos_codex::claim_ids::number(i).is_some()),
                         "text": scrub(&clip(t, MAX_SHORT * 3), &hidden),
                         "mark": mark,
                         "applies": applies_of(c.get("applies")),
@@ -1261,6 +1266,8 @@ fn article_of(
         // the oldest version a rollback may go back to (never past Flynn's own
         // words); null: none at all (a words article)
         "rollback_floor": flynnos_codex::versions::rollback_floor(v, it),
+        // Flynn's I've-read-it state, bound to a version (FT-1031)
+        "review": flynnos_codex::review::of(v, it).to_json(),
     })
 }
 
@@ -1291,6 +1298,7 @@ pub fn render_at(schema: &dyn Schema, v: &View, n: u64, at: u32) -> Option<Value
     if let Some(a) = out["article"].as_object_mut() {
         a.remove("versions");
         a.remove("rollback_floor");
+        a.remove("review");
         a.insert("current".into(), json!(at));
     }
     scrub_value(&mut out, &hidden_prefixes(schema));
@@ -2370,6 +2378,11 @@ mod tests {
         assert_eq!(c[1]["mark"], Value::Null);
         assert_eq!(c[2]["mark"], "disputed");
         assert_eq!(c[2]["text"], "Said by [hidden]");
+        // every claim shows a stable id (FT-1031)
+        let ids: Vec<&str> = c.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["c1", "c2", "c3"]);
+        // and the article its review state; nobody has read it
+        assert_eq!(out["article"]["review"]["state"], "unchecked");
     }
 
     #[test]
