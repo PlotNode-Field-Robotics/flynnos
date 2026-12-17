@@ -14,6 +14,8 @@
     capture: 'M12 5v14M5 12h14',
     assets: 'M4 8l8-4 8 4v8l-8 4-8-4zm0 0 8 4m0 0 8-4m-8 4v8',
     devices: 'M4 6h16v9H4zM9 19h6M12 15v4',
+    // a bench meter: the case, its screen and two jacks
+    meter: 'M4 5h16v14H4zM7 8h7v5H7zM16.5 9h.01M9 16.5h.01M15 16.5h.01',
     views: 'M4 5h16v14H4zM4 10h16M10 10v9',
     github: 'M7 4v10m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm10-6a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0c0 4-10 3-10 8',
     changes: 'M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4M12 8v4l3 2',

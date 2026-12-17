@@ -1888,6 +1888,27 @@ impl<'a> Parser<'a> {
             }
             "move" => {
                 self.only_keys(o, &["op", "id", "expected_version", "parent"], path);
+                // FT-1060: an item made in this plan gets its parent in its
+                // create; one problem that says so, not two that disagree
+                if let Some(h) = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with('$'))
+                {
+                    let to = match o.get("parent") {
+                        Some(Value::String(p)) => format!("\"parent\":\"{p}\""),
+                        _ => "\"parent\":\"<parent>\"".to_owned(),
+                    };
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/id"),
+                            "invalid_argument",
+                            format!("{h} is made in this plan: move takes an item that exists, and a new item gets its parent in its create"),
+                        )
+                        .fix(format!("drop this move and give the create of {h} {to}; create the parent before it in the plan (a $handle works as parent)")),
+                    );
+                    return None;
+                }
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, true);
                 let parent = match o.get("parent") {
@@ -2789,8 +2810,14 @@ pub fn parse_ops_partial(
                 p.bad(
                     &format!("{path}/values"),
                     format!(
-                        "this for_each would expand to {} operations in a batch of at most {MAX_OPS}; split the batch",
-                        out.len() + values.len()
+                        "this for_each would expand to {} operations; a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch{}",
+                        out.len() + values.len(),
+                        // FT-1077: a template of creates meets the create limit first
+                        if o.get("template").and_then(|t| t.get("op")).and_then(Value::as_str) == Some("create") {
+                            format!(" into plans of at most {MAX_CREATES} creates")
+                        } else {
+                            String::new()
+                        }
                     ),
                 );
                 break;
@@ -2920,7 +2947,7 @@ pub fn parse_ops_partial(
         if out.len() > MAX_OPS {
             p.bad(
                 "/ops",
-                format!("too many operations after expanding templates (limit {MAX_OPS})"),
+                format!("too many operations after expanding templates and where: a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch"),
             );
             break;
         }
@@ -3639,7 +3666,15 @@ impl<'a> Sim<'a> {
             .iter()
             .filter_map(|o| o["field"].as_str().map(str::to_owned))
             .collect();
-        let msg = if both.is_empty() || self.strict {
+        let msg = if path.contains("/where/") {
+            // no version was sent here: the where read the item (FT-901)
+            format!(
+                "{} is at v:{} but the where read it at v:{expected}; it changed since (by {}); plan the same ops again to select it afresh; nothing was written",
+                self.id_s(id),
+                it.version,
+                last.agent
+            )
+        } else if both.is_empty() || self.strict {
             format!(
                 "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
                 self.id_s(id),
@@ -4040,6 +4075,7 @@ impl<'a> Sim<'a> {
             }
         }
         crate::schema::canon_refs(&ks, &mut with_defaults);
+        self.schema.fill(&ks, None, &mut with_defaults);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
         let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
@@ -4424,6 +4460,7 @@ impl<'a> Sim<'a> {
                 for u in unset {
                     merged.remove(u);
                 }
+                self.schema.fill(&ks, None, &mut merged);
                 self.clear_stale_wait(&ks, &mut merged, set, unset);
                 if self.r.problems.len() == n0 {
                     let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
@@ -4600,6 +4637,21 @@ impl<'a> Sim<'a> {
         // and changes nothing else, so it needs no reopen (FT-564)
         let note_only = append_body.is_some() && set_in.is_empty() && unset.is_empty();
         if !self.target(id, expected, path, wanted, note_only) {
+            // a stale version: the values are still checked, so a bad one
+            // comes back with the conflict, not one call later (FT-901)
+            if self.r.conflicts.iter().any(|c| c.id == id)
+                && let Some(ks) = self
+                    .view
+                    .items
+                    .get(&id)
+                    .and_then(|it| self.schema.kind(&it.kind))
+                    .cloned()
+            {
+                let mut set = set.clone();
+                self.status_word(&ks, &mut set);
+                let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
+                self.r.problems.extend(probs);
+            }
             return;
         }
         let it = self.state(id).cloned().unwrap();
@@ -4666,6 +4718,7 @@ impl<'a> Sim<'a> {
         for u in unset {
             merged.remove(u);
         }
+        self.schema.fill(&ks, Some(&it), &mut merged);
         if kc.is_none() {
             // moving off a waiting status ends the wait
             self.clear_stale_wait(&ks, &mut merged, &set, unset);
@@ -5136,17 +5189,20 @@ impl<'a> Sim<'a> {
                 dangling.push(row);
             }
         }
+        let note = if unlink {
+            "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
+        } else {
+            "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
+        };
+        // the note once per plan, on the first void row that needs it (FT-894)
+        let said = self.preview[..at].iter().any(|r| r["note"] == note);
         let row = &mut self.preview[at];
         row["dangling"] = json!(dangling);
         if unlink {
             row["unlinked"] = json!(unlinked);
-            row["note"] = json!(
-                "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
-            );
-        } else {
-            row["note"] = json!(
-                "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
-            );
+        }
+        if !said {
+            row["note"] = json!(note);
         }
     }
 
@@ -5919,6 +5975,28 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 Ok(Some((st, res))) => {
+                    // FT-1058: a bare close lands on the kind's first done
+                    // status; when that word claims something the close
+                    // cannot show (an idea "promoted", a purchase
+                    // "received"), say so
+                    if status.is_none()
+                        && resolution_in.is_none()
+                        && !matches!(st.as_str(), "done" | "fixed" | "answered")
+                    {
+                        self.warnings.push(Warning {
+                            path: path.to_owned(),
+                            code: "close_status_picked",
+                            message: format!(
+                                "{} closes with status {st}, the {} kind's done status, because no status or resolution was sent; if {st} is not what happened, send status (the {} statuses are in get @kinds) or resolution wont_do, duplicate or obsolete",
+                                self.id_s(id),
+                                ks.name,
+                                ks.name
+                            ),
+                            score: None,
+                            rule: None,
+                            gem: None,
+                        });
+                    }
                     resolution = Some(res);
                     if it.fields.get("status").and_then(Value::as_str) != Some(st.as_str()) {
                         status_set = Some((it.fields.get("status").cloned(), st));

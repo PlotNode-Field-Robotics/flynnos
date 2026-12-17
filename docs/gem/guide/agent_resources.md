@@ -60,8 +60,11 @@ resources/read {"uri":"flynn://rules/current"}
 
 `flynn://guide/syntax` is plain text on how `find` filters, `plan` selections and `for_each` work: the filter shapes and operators, the fields you can filter on, how a `where` picks items, how `for_each` repeats a template, the `touched` filter (what one actor did today), the two shapes `create` and `capture` take, how common status words map to each kind's own, `undo` receipts and the `max_bytes` cap. It is fixed text and does not change with the data.
 
+A client with tools only reads the same text with `get`: `@guide/syntax` (or the address itself as the id) answers `text`.
+
 ```
 resources/read {"uri":"flynn://guide/syntax"}
+get {"ids":["@guide/syntax"]}
 ```
 
 ## See also

@@ -1499,9 +1499,19 @@ where
         {
             match x.as_str().map(str::trim) {
                 Some(r) if r.starts_with('@') => targets.push(Target::Registry(r.to_owned())),
+                // the guide's resource address reads as its get id (FT-988)
+                Some(crate::wake::GUIDE_URI) => {
+                    targets.push(Target::Registry(crate::wake::GUIDE_ID.to_owned()))
+                }
                 _ => match self.id_arg(x, &format!("/ids/{i}")) {
                     Ok(n) => targets.push(Target::Item(n)),
-                    Err(e) => errs.push((x.clone(), e)),
+                    Err(mut e) => {
+                        // an id another tool handed out: say where it is read (FT-998)
+                        if let Some(h) = x.as_str().and_then(other_id_pointer) {
+                            e.message = h.into();
+                        }
+                        errs.push((x.clone(), e))
+                    }
                 },
             }
         }
@@ -2521,6 +2531,33 @@ where
     } else {
         format!("{} (no such item)", flynnos_items::ids::display(id))
     }
+}
+
+/// Where an id that the tools hand out, but `get` does not read, is read
+/// (FT-998): a comment, link, receipt, claim or device job.
+pub(crate) fn other_id_pointer(raw: &str) -> Option<&'static str> {
+    let (p, n) = raw.trim().split_once('-')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(match p.to_ascii_lowercase().as_str() {
+        "cm" => {
+            "a cm- id is a comment, not an item: read it in the history of its item (history {\"id\":\"FT-n\"}, op comment, no = the number) or in get view work (comments.last)"
+        }
+        "lk" => {
+            "an LK- id is a link, not an item: it shows in links and linked_from of both ends (get view work) and in their history (op link, link.lk)"
+        }
+        "rc" => {
+            "an rc- id is a write receipt, not an item: history entries carry it as receipt; the write's answer listed the items it touched"
+        }
+        "cl" => {
+            "a cl- id is a claim, not an item: get view work shows it as claim on each item it holds, and history shows op claim"
+        }
+        "j" => {
+            "a J- id is a device job, not an item: read it with device {\"do\":\"check\",\"job\":\"J-n\"}"
+        }
+        _ => return None,
+    })
 }
 
 /// Days since 1970-01-01 for a civil date (proleptic Gregorian).

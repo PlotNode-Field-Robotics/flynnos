@@ -2,8 +2,10 @@
   // Markdown text drawn as plain elements by lib/markdown.ts, for every page
   // that shows some (tickets, files, articles, help, status updates): no HTML is built from the text, and a link
   // is kept only when its address is http, https or one of our own pages.
-  import { blocks, type Block, type Span } from './markdown';
+  import { blocks, type Block, type Figure, type Span } from './markdown';
   import { groupKey, type Layout, type Leaf, type Piece } from './markPlace';
+  import Picture from './Picture.svelte';
+  import type { Pictures } from './codex';
 
   let {
     source,
@@ -11,6 +13,8 @@
     boxed = false,
     dots = {},
     marking,
+    pictures,
+    wide = false,
   }: {
     source: string;
     /** Gives each heading the id `anchor` + its place, for links to it. */
@@ -26,9 +30,17 @@
      * Without it the text is drawn exactly as before.
      */
     marking?: { layout: Layout; plan: Map<Leaf, Piece[]> };
+    /**
+     * With it, picture lines (`![caption](file:name.jpg)`) and `:::gallery`
+     * blocks are drawn as pictures from the item's own attachments. Without it
+     * those lines are plain text, as before.
+     */
+    pictures?: Pictures;
+    /** No 640 px cap: the article reader sets the measure itself. */
+    wide?: boolean;
   } = $props();
   const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
-  const list = $derived(blocks(source));
+  const list = $derived(blocks(source, { figures: pictures !== undefined }));
 
   type Placed = { b: Block; i: number };
   /** The blocks as boxes of parts. The first box and the first part of a box may have no heading. */
@@ -78,6 +90,21 @@
   {/each}
 {/snippet}
 
+{#snippet figure(f: Figure, size: 'fig' | 'thumb')}
+  {@const pic = pictures?.find(f.file)}
+  <figure class={size}>
+    {#if pic && pictures}
+      <button type="button" class="zoom" aria-label={`Open ${f.caption || pic.name} larger`} onclick={() => pictures.open(pic.name)}>
+        <Picture hex={pic.hex} alt={f.caption || pic.name} width={size === 'fig' ? 1200 : 400} fit={size === 'fig' ? 'natural' : 'cover'} />
+      </button>
+    {:else}
+      <!-- the text names a file that is not attached: said plainly, never a stand-in picture -->
+      <span class="nofile">No picture named <span class="mono">{f.file}</span> is attached</span>
+    {/if}
+    {#if f.caption}<figcaption>{f.caption}</figcaption>{/if}
+  </figure>
+{/snippet}
+
 {#snippet block(b: Block, i: number)}
   {#if b.t === 'h'}
     {@const dot = dots[`${anchor}${i}`]}
@@ -103,10 +130,14 @@
         </tbody>
       </table>
     </div>
+  {:else if b.t === 'figs'}
+    <div class="figs" data-n={Math.min(b.items.length, 3)} data-testid="figures">{#each b.items as f, j (j)}{@render figure(f, 'fig')}{/each}</div>
+  {:else if b.t === 'gallery'}
+    <div class="gallery" data-testid="gallery">{#each b.items as f, j (j)}{@render figure(f, 'thumb')}{/each}</div>
   {:else}<pre>{b.text}</pre>{/if}
 {/snippet}
 
-<div class="md">
+<div class="md" class:wide>
   {#if boxed}
     {#each boxes as parts, n (n)}
       {@const head = n > 0 ? parts[0]![0] : undefined}
@@ -141,6 +172,100 @@
   .md :global(h3),
   .md :global(h4) {
     margin: var(--sp-4) 0 var(--sp-2);
+  }
+
+  .md.wide {
+    max-width: none;
+  }
+
+  /* pictures (Codex C1): white behind them, as most product photos and drawings are drawn on white */
+  .figs {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-3);
+    align-items: start;
+    max-width: 46rem;
+    margin: var(--sp-1) 0 var(--sp-4);
+  }
+
+  .figs[data-n='1'] {
+    max-width: 30rem;
+  }
+
+  .figs[data-n='2'] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .figs[data-n='3'] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+    gap: var(--sp-2);
+    max-width: 46rem;
+    margin: var(--sp-1) 0 var(--sp-4);
+  }
+
+  figure {
+    margin: 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-s);
+    background: var(--ink-2);
+  }
+
+  .zoom {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: #fff;
+    cursor: zoom-in;
+  }
+
+  .thumb .zoom {
+    aspect-ratio: 4 / 3;
+  }
+
+  .zoom:focus-visible {
+    outline: 2px solid var(--live);
+    outline-offset: -2px;
+  }
+
+  figcaption {
+    padding: var(--sp-2) var(--sp-3);
+    border-top: 1px solid var(--line);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    line-height: 1.4;
+  }
+
+  .thumb figcaption {
+    padding: var(--sp-1) var(--sp-2);
+  }
+
+  .nofile {
+    display: grid;
+    place-items: center;
+    min-height: 6rem;
+    padding: var(--sp-3);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    text-align: center;
+    background: var(--ink-3);
+  }
+
+  .nofile .mono {
+    font-family: var(--font-mono);
+  }
+
+  @container (max-width: 560px) {
+    .figs[data-n='2'],
+    .figs[data-n='3'] {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   .md :global(p),

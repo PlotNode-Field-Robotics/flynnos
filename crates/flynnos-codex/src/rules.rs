@@ -282,11 +282,55 @@ fn flynn_saw_is_flynns(c: &Change<'_>) -> Option<Witness> {
     None
 }
 
+/// CDX-015: the review receipt (`reviewed`, FT-1031) says Flynn read this
+/// exact version himself, so only Flynn writes or clears it, and only with
+/// the version the article stands at as he writes it (what he read). An
+/// agent's rollback or undo that would move it is refused the same way.
+pub const CDX_015: Rule = Rule {
+    id: "CDX-015",
+    rev: 1,
+    says: "Only Flynn marks an article read, and only for the version it stands at: the receipt says he read that version himself",
+    fix: "leave `reviewed` alone; Flynn presses I've read it in PORTAL (review_article)",
+    gem: "rules/CDX-015",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["reviewed"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(receipt_is_flynns),
+};
+
+fn receipt_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "reviewed" {
+        return None;
+    }
+    let before = c.before.items.get(&c.item);
+    let was = before.and_then(|b| b.fields.get("reviewed"));
+    if c.value == was {
+        return None;
+    }
+    if c.role != Role::Owner && !c.writer_is_flynn {
+        return Some(Witness::at("reviewed"));
+    }
+    // Flynn may clear it; a value names the version there now, never one
+    // he has not seen (a create has no version to have read)
+    match c.value {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let now = before.map(|b| u64::from(b.version));
+            (v.as_u64() != now || now.is_none()).then(|| Witness::at("reviewed"))
+        }
+    }
+}
+
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "codex",
         rules: vec![
-            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014,
+            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014, CDX_015,
         ],
     }
 }

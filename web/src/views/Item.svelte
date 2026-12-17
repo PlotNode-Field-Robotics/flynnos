@@ -990,7 +990,7 @@
   </ul>
 {/snippet}
 
-<div class="item" class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
+<div class="item" class:article-page={!!item?.article} class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
   <div class="scroll">
     {#if load.phase === 'loading'}
       <h1 class="mono">{route.id ?? 'Item'}</h1>
@@ -1005,36 +1005,32 @@
       <h1 class="mono">{route.id}</h1>
       <Empty title="Cannot read this item right now" why="The server did not answer. Reload to try again." />
     {:else if item && item.article}
-      <!-- a Codex article reads as an article: a reading column, files, claims, versions -->
-      <div class="page">
-        <header class="old">
-          <div class="line">
-            <span class="id mono" data-testid="item-id">{item.id}</span>
-            <span class="chip">{item.kind}</span>
-            {#if item.closed}<span class="chip" data-testid="closed-chip">closed</span>{/if}
-            <span class="prov" data-prov={item.provenance.prov} title={PROV[item.provenance.prov].means} data-testid="item-prov">
-              Made by {PROV[item.provenance.prov].word}{item.provenance.prov === 'flynn' ? '' : `, ${item.provenance.by}`}
-            </span>
-          </div>
-          <h1>{heading}</h1>
-          <p class="hint">
-            Created {when.format(new Date(item.created))}. Updated {when.format(new Date(item.updated))}. Version
-            <span class="mono">{item.v}</span>.
-          </p>
-        </header>
-        <Article article={item.article} />
-        {#key item.id}<NotesAbout id={item.id} />{/key}
-        {#if linkCount}
-          <section aria-labelledby="h-links">
-            <h2 id="h-links">Connected</h2>
-            <TicketLinks {item} />
+      <!-- a Codex article reads like a Wikipedia page (Codex C1): rail, infobox, pictures, claims, versions -->
+      <Article
+        article={item.article}
+        id={item.id}
+        title={heading}
+        provenance={item.provenance}
+        updated={item.updated}
+        links={item.links}
+        attachOrder={(item.attachments ?? []).map((a) => a.filename)}
+        tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
+      >
+        {#snippet tail()}
+          {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
+          {#key item.id}<NotesAbout id={item.id} />{/key}
+          {#if linkCount}
+            <section aria-labelledby="h-links">
+              <h2 id="h-links">Connected</h2>
+              <TicketLinks {item} />
+            </section>
+          {/if}
+          <section aria-labelledby="h-history">
+            <h2 id="h-history">History</h2>
+            {@render historyList()}
           </section>
-        {/if}
-        <section aria-labelledby="h-history">
-          <h2 id="h-history">History</h2>
-          {@render historyList()}
-        </section>
-      </div>
+        {/snippet}
+      </Article>
     {:else if item}
       <!-- the header strip: one line, wrapping only in a narrow box -->
       <div class="strip">
@@ -1358,6 +1354,12 @@
   :global(main.content) > .item {
     max-width: 56rem;
     min-height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-3) - var(--sp-5) - var(--safe-b));
+  }
+
+  /* a Codex article has a rail and an infobox beside its text: it gets the
+     reader's own width (Article.svelte caps it) */
+  :global(main.content) > .item.article-page {
+    max-width: none;
   }
 
   @media (min-width: 870px) {
@@ -2265,39 +2267,6 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
-  }
-
-  /* ---- a Codex article keeps its own page ---- */
-  .page {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-4);
-  }
-
-  .page section,
-  header.old {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-
-  .line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--sp-2);
-  }
-
-  .chip {
-    padding: 2px var(--sp-2);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--line-strong);
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
-
-  header.old .prov {
-    border-bottom: 1px dotted var(--line-strong);
   }
 
   /* a narrow box (a phone, a slim pane): one column of fields */

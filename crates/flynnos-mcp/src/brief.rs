@@ -732,7 +732,8 @@ where
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
                     "now_v": vtok(r.now_v), "changed": r.changed,
                     "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
-                    "ack": r.class.ack_required(), "state": r.state.as_str()
+                    "ack": r.class.ack_required(),
+                    "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
                 });
                 // FT-558: this chat's own writes never retract, but a helper it
                 // started (same agent, other session) still does: say so
@@ -949,6 +950,14 @@ where
         }
         o.push("retractions", json!(retraction_rows));
         o.push("retractions_total", json!(open.len()));
+        // FT-1046: informational rows close as soon as they are shown, so say
+        // that they will not come back and that only ack:true rows wait
+        if rows.iter().any(|r| !r.class.ack_required()) {
+            o.push(
+                "retractions_note",
+                json!("ack:false rows are shown once and are closed now; read them here. Only ack:true rows stay on every brief and count in the footer until you pass their ids in reconcile.ack."),
+            );
+        }
         if let Some(r) = reconcile {
             o.push("reconcile", r);
         }
