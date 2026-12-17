@@ -761,7 +761,18 @@ impl<'a> Parser<'a> {
                         allowed.join(", ")
                     )
                 } else {
-                    format!("allowed here: {}", allowed.join(", "))
+                    // FT-995: reason (any op) and note (close, update) are
+                    // taken before the parser sees the op; name them too
+                    let mut shown = allowed.to_vec();
+                    if allowed.contains(&"id") && !shown.contains(&"reason") {
+                        shown.push("reason");
+                    }
+                    let close =
+                        allowed.contains(&"resolution") && allowed.contains(&"expected_version");
+                    if (close || allowed.contains(&"set")) && !shown.contains(&"note") {
+                        shown.push("note");
+                    }
+                    format!("allowed here: {}", shown.join(", "))
                 };
                 self.problems.push(
                     Problem::new(
@@ -1778,6 +1789,17 @@ impl<'a> Parser<'a> {
                             "append_body is not a field: it goes beside set, not inside it",
                         )
                         .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"append_body\":\"text to add\"}"),
+                    );
+                }
+                // FT-995: the parent is not a field; op move changes it
+                if set.remove("parent").is_some() {
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/set/parent"),
+                            "invalid_argument",
+                            "parent is not a field: op move changes it",
+                        )
+                        .fix("{\"op\":\"move\",\"id\":\"<item id>\",\"expected_version\":\"<its v>\",\"parent\":\"<new parent id, or null for none>\"}"),
                     );
                 }
                 let mut unset = Vec::new();
