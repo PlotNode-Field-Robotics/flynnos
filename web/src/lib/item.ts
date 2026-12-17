@@ -113,6 +113,8 @@ export interface ArticleApplies {
 }
 
 export interface ArticleClaim {
+  /** The claim's stable id (`c1`, `c2`, ...; FT-1031), when the server sends one. */
+  id?: string | null;
   text: string;
   /** null: the stored mark was not one of the four, so none is claimed. */
   mark: ClaimMark | null;
@@ -146,6 +148,22 @@ export interface ArticleVersion {
   fields: string[];
 }
 
+/**
+ * Flynn's I've-read-it state (FT-1031): checked when nobody but he has written
+ * since the version he read. `read` is that version; `since` and `agents` say
+ * which later version others first changed and who.
+ */
+export interface ArticleReview {
+  state: 'checked' | 'unchecked';
+  v: number;
+  note: string;
+  read?: number;
+  by?: string;
+  read_at?: number;
+  since?: number;
+  agents?: string[];
+}
+
 /** The reader section of a Codex article (kind article). Text is plain Markdown source, never HTML. */
 export interface ArticleView {
   type: string;
@@ -163,6 +181,8 @@ export interface ArticleView {
   files: ArticleFile[];
   current: number;
   versions: ArticleVersion[];
+  /** Absent from a server older than FT-1031: the page then shows no review bar. */
+  review?: ArticleReview;
 }
 
 /** One comment on an item, oldest first. The text is plain, never HTML. */

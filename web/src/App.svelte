@@ -36,9 +36,13 @@
   import SignIn from './views/SignIn.svelte';
 
   // Every view in views/, by file name; web/src/screens/<id>.json names the one that draws a screen.
-  // GEM (views/Help.svelte, with the marks code) is loaded when it is first opened, so it is not in the first load.
-  const pages = import.meta.glob<Component>(['./views/*.svelte', '!./views/Help.svelte'], { eager: true, import: 'default' });
-  const late = import.meta.glob<Component>('./views/Help.svelte', { import: 'default' });
+  // GEM (views/Help.svelte, with the marks code) and the bench guides (views/Guides.svelte, with their
+  // steps and panel pictures) are loaded when first opened, so they are not in the first load.
+  const pages = import.meta.glob<Component>(['./views/*.svelte', '!./views/Help.svelte', '!./views/Guides.svelte'], {
+    eager: true,
+    import: 'default',
+  });
+  const late = import.meta.glob<Component>(['./views/Help.svelte', './views/Guides.svelte'], { import: 'default' });
   let lateLoaded = $state<Record<string, Component>>({});
 
   onMount(() => {

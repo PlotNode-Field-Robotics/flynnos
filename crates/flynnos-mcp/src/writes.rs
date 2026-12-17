@@ -343,6 +343,13 @@ where
                     "id": label, "at": c.path, "expected_version": vtok(c.expected),
                     "changed_by": c.changed_by, "overlap": overlap
                 });
+                // a where sent no version: it read the item at that one
+                if c.path.contains("/where/")
+                    && let Some(m) = row.as_object_mut()
+                {
+                    m.remove("expected_version");
+                    m.insert("read_at".into(), json!(vtok(c.expected)));
+                }
                 if let Some(st) = state {
                     row["current_state"] = st;
                 }
@@ -373,8 +380,11 @@ where
             let mut safe = true;
             why = "every stale version belongs to an op whose fields the other writer did not touch; the re-plan keeps both changes".into();
             for c in conflicts {
-                if c.path.starts_with("/reads/") {
-                    continue; // a dependency moved; the same ops plan again against the new state
+                if c.path.starts_with("/reads/") || c.path.contains("/where/") {
+                    // a dependency moved, or a where read the item (no version
+                    // was sent there): the same ops plan again against the
+                    // new state and select it afresh (FT-901)
+                    continue;
                 }
                 let overlap = c.wanted.is_empty() || c.wanted.iter().any(|w| c.changed.contains(w));
                 let direct = c
@@ -387,10 +397,18 @@ where
                             o["expected_version"] = json!(vtok(c.current));
                         }
                     }
-                    _ => {
+                    (true, _) => {
                         safe = false;
                         why = format!(
-                            "{} was changed in the same fields you wanted to change (or sits inside a template); read it, decide, and plan again yourself",
+                            "{} was changed in the same fields you wanted to change; read it, decide, and plan again yourself",
+                            c.path
+                        );
+                        break;
+                    }
+                    (false, None) => {
+                        safe = false;
+                        why = format!(
+                            "{} sits inside a targets list or a template, whose versions are not rebuilt here; plan again yourself with the current versions",
                             c.path
                         );
                         break;
@@ -469,6 +487,41 @@ where
         if !hints.is_empty() {
             hints.push(json!({"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item; its v is the expected_version to send"}));
             extra["legal_next"] = json!(hints);
+        } else if replan.get("arguments").is_some() {
+            // FT-901: the re-plan with the current version comes first;
+            // current_state is already in conflicts, so reading again is
+            // only the fallback
+            let mut why = "plan again with the current version: the other writer changed none of the fields you set".to_owned();
+            if problems.iter().any(|p| p["code"] != "conflict") {
+                why.push_str("; fix the other problems in it first");
+            }
+            extra["legal_next"] = json!([
+                {"tool": "plan", "args": replan["arguments"], "why": why},
+                {"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item yourself before deciding"}
+            ]);
+        } else if !ids.is_empty() {
+            // FT-901: their change overlaps yours, and current_state above
+            // already shows it with the item's v: the retry with that v comes
+            // first, the read is the fallback
+            let mut pairs: Vec<String> = Vec::new();
+            for (row, c) in list.iter().zip(conflicts) {
+                let p = format!(
+                    "{} for {}",
+                    vtok(c.current),
+                    row["id"].as_str().unwrap_or("")
+                );
+                if !pairs.contains(&p) {
+                    pairs.push(p);
+                }
+            }
+            let mut why = "current_state in conflicts shows their change and the item's v; decide, then plan again with that v (sending your value overwrites theirs)".to_owned();
+            if problems.iter().any(|p| p["code"] != "conflict") {
+                why.push_str("; fix the other problems first");
+            }
+            extra["legal_next"] = json!([
+                {"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {}>", pairs.join(", "))}, "why": why},
+                {"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the whole item before deciding"}
+            ]);
         }
         write_refused(op, "conflict", msg.to_owned(), extra, mws_extra)
     }

@@ -98,6 +98,10 @@ pub const DIGEST_TOP: usize = 10;
 /// Where `brief`'s `kora` block comes from: the daemon's Kora, given now (ms).
 pub type KoraBlock = Arc<dyn Fn(i64) -> Value + Send + Sync>;
 
+/// What `get @kora/<path>` reads (FT-1002): the path after `@kora` (empty for
+/// the top) and the time now (ms). `None`: nothing there.
+pub type KoraRead = Arc<dyn Fn(&str, i64) -> Option<Value> + Send + Sync>;
+
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
 #[derive(Clone)]
@@ -148,6 +152,8 @@ pub struct BriefCfg {
     /// Kora's short block (FT-793): open incidents, quiet devices, today's
     /// would-haves, given the time now (ms). `None`: no `kora` block.
     pub kora: Option<KoraBlock>,
+    /// `get @kora` (FT-1002), read-only. `None`: Kora is off, `@kora` is not found.
+    pub kora_read: Option<KoraRead>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -177,6 +183,7 @@ impl Default for BriefCfg {
             periscope_state: None,
             portal_origin: None,
             kora: None,
+            kora_read: None,
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
         }
@@ -732,7 +739,8 @@ where
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
                     "now_v": vtok(r.now_v), "changed": r.changed,
                     "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
-                    "ack": r.class.ack_required(), "state": r.state.as_str()
+                    "ack": r.class.ack_required(),
+                    "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
                 });
                 // FT-558: this chat's own writes never retract, but a helper it
                 // started (same agent, other session) still does: say so
@@ -949,6 +957,14 @@ where
         }
         o.push("retractions", json!(retraction_rows));
         o.push("retractions_total", json!(open.len()));
+        // FT-1046: informational rows close as soon as they are shown, so say
+        // that they will not come back and that only ack:true rows wait
+        if rows.iter().any(|r| !r.class.ack_required()) {
+            o.push(
+                "retractions_note",
+                json!("ack:false rows are shown once and are closed now; read them here. Only ack:true rows stay on every brief and count in the footer until you pass their ids in reconcile.ack."),
+            );
+        }
         if let Some(r) = reconcile {
             o.push("reconcile", r);
         }
