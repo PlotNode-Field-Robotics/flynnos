@@ -680,3 +680,35 @@ fn pairing_reads_the_pin_through_home_assistant_and_lists_the_tv_as_waiting_once
     assert!(asked[1].starts_with("GET /api/states/media_player.synthetic_bedroom"));
     assert!(asked[2].contains("tls sha256"), "{}", asked[2]);
 }
+
+/// FT-997: status says in plain fields whether the TV answers, whether the
+/// FlynnOS app is in front, and what FlynnOS last showed there.
+#[test]
+fn a_status_says_in_plain_words_what_the_screen_is_doing() {
+    let r = rig();
+    r.screen("hall tv", true);
+    r.says(json!({"ok": true, "status": 200, "front": false, "resting": false, "api": 30}));
+    let v = r.ok("tv", json!({"do": "status"}));
+    assert_eq!(v["answers"], true, "{v}");
+    assert_eq!(v["app_in_front"], false, "{v}");
+    assert_eq!(v["app_api_level"], 30, "{v}");
+    assert!(v.get("front").is_none() && v.get("api").is_none(), "{v}");
+    assert!(v.get("last_shown").is_none(), "{v}");
+    let say = v["say"].as_str().unwrap();
+    assert!(
+        say.contains("not in front") && say.contains("nothing was shown"),
+        "{v}"
+    );
+
+    r.says(json!({"ok": true, "status": 200}));
+    r.ok(
+        "tv",
+        json!({"do": "show", "text": "a private note", "why": "synthetic"}),
+    );
+    r.says(json!({"ok": true, "status": 200, "front": true, "resting": false}));
+    let v = r.ok("tv", json!({"do": "status"}));
+    assert_eq!(v["app_in_front"], true, "{v}");
+    assert!(v["last_shown"]["what"].is_string(), "{v}");
+    assert!(v["last_shown"]["at"].is_string(), "{v}");
+    assert!(!v.to_string().contains("a private note"), "{v}");
+}
