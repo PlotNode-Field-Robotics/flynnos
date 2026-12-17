@@ -242,17 +242,20 @@ fn review_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         .strip_prefix("v:")
         .and_then(|n| n.parse::<u32>().ok())
         .filter(|n| *n >= 1);
-    let Some(read) = read else {
+    if read.is_none() {
         return Err(vec![bad(
             format!("{path}/expected_version"),
             "expected_version is the version read, like v:5",
         )]);
-    };
-    // a version that is not the article's now is a conflict, said by the
-    // update's own version check
+    }
+    // `reviewed` names the version the article is at, and the update only
+    // lands at the version he read, so the two are the same whenever it is
+    // written. A version that is not the article's now is then a conflict
+    // (409, read it again), said by the update's own version check, not a
+    // CDX-015 refusal (FT-1104).
     Ok(
         json!({"op": "update", "id": flynnos_items::ids::display(it.id),
-        "expected_version": exp, "set": {"reviewed": read}}),
+        "expected_version": exp, "set": {"reviewed": it.version}}),
     )
 }
 
