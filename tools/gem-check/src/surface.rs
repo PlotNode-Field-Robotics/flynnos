@@ -545,6 +545,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Notes: a placeholder in the side menu that says notes come in stage 4, with nothing made up on it",
     ),
     (
+        "codex",
+        "/codex",
+        "Codex: the landing, with a big search, the area tree, facets, a needs-a-look strip and every page as a picture card",
+    ),
+    (
         "settings",
         "/settings",
         "Settings: every setting but Profile's: the list to Profile, menu editing, the Show me switch, Security and All screens, then the start page and Home tiles",

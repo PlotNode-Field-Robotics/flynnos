@@ -36,7 +36,7 @@ test('Tickets, Codex, GEM and Notes open their screens', async ({ page }) => {
   await openShell(page);
   for (const [name, url, heading] of [
     ['Tickets', /\/views\?kind=task/, 'Tickets'],
-    ['Codex', /\/views\?kind=article/, 'Views'],
+    ['Codex', /\/codex$/, 'Codex'],
     ['GEM', /\/help$/, 'GEM'],
     ['Notes', /\/notes$/, 'Notes'],
   ] as const) {
@@ -132,7 +132,7 @@ test('Back and Forward between Tickets and Codex move the lit entry and the titl
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await lit('Tickets');
   await (await openMenu(page)).getByRole('link', { name: 'Codex', exact: true }).click();
-  await expect(page).toHaveURL(/\/views\?kind=article/);
+  await expect(page).toHaveURL(/\/codex$/);
   await lit('Codex');
 
   await page.goBack();
@@ -145,6 +145,6 @@ test('Back and Forward between Tickets and Codex move the lit entry and the titl
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await lit('Tickets');
   await page.goForward();
-  await expect(page).toHaveURL(/\/views\?kind=article/);
+  await expect(page).toHaveURL(/\/codex$/);
   await lit('Codex');
 });

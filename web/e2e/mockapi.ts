@@ -1435,6 +1435,26 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
     }
 
+    // The Codex landing (FT-1030). The real route is crates/flynnosd/src/portal_codex.rs: one card per
+    // article; here a card per article row of the index, with no picture and no claims (synthetic).
+    if (path === '/codex' && req.method() === 'GET') {
+      if (await deny()) return;
+      const q = (new URL(req.url()).searchParams.get('q') ?? '').toLowerCase();
+      const cards = state.items
+        .filter((i) => i.kind === 'article')
+        .map((i) => ({
+          id: i.id, v: i.v, title: i.title, type: 'manual', area: 'generator', why: null, tags: i.tags ?? [],
+          pinned: false, favorite: false, updated: i.updated, by: 'synthetic-agent', hero: null,
+          photos: 0, pdfs: 0, files: 0, claims: [], review: 'unchecked',
+        }));
+      const words = q.split(/\s+/).filter(Boolean);
+      const hits = cards.filter((c) => words.every((w) => String(c.title).toLowerCase().includes(w)));
+      return json(route, 200, {
+        count: cards.length, waiting_files: 0, cards,
+        ...(q ? { search: { query: q, count: hits.length, hits: hits.map((c) => ({ id: c.id, snippet: null })), partial: false, ignored: null, searched_as_words: null } } : {}),
+      });
+    }
+
     // Notes (FT-863). The real routes are crates/flynnosd/src/portal_notes.rs and the command route.
     if (path === '/notes' && req.method() === 'GET') {
       if (await deny()) return;
