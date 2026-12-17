@@ -133,7 +133,9 @@ fn plan_ergonomics_through_the_tools() {
         json!({"ops":[{"op":"comment","id":"FT-4","body":"seen it"}]}),
     );
     assert!(err);
-    let next = &r["error"]["legal_next"][0];
+    // apply with the same ops first (FT-1040), then the comment call
+    assert_eq!(r["error"]["legal_next"][0]["tool"], json!("apply"), "{r}");
+    let next = &r["error"]["legal_next"][1];
     assert_eq!(next["tool"], json!("comment"), "{r}");
     assert_eq!(next["args"]["id"], json!("FT-4"));
     assert_eq!(next["args"]["body"], json!("seen it"));
