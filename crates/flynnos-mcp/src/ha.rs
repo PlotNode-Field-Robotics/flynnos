@@ -488,9 +488,10 @@ fn hidden(hide: &Masker, f: Failed) -> Failed {
 }
 
 /// Home Assistant's answer, marked as outside data and cut to `bytes`. A
-/// list is cut between entries and an object between keys, so what is
-/// there is whole JSON, with `shown` of `total` (FT-895); only a long
-/// plain text is cut inside.
+/// list is cut between entries and an object between keys, going into the
+/// first one that does not fit, so what is there is whole JSON, with
+/// `shown` of `total` at the top (FT-895); only a long plain text is cut
+/// inside.
 fn output(v: &Value, bytes: usize) -> Value {
     let mut o = json!({
         "untrusted_device_data": true,
@@ -501,39 +502,9 @@ fn output(v: &Value, bytes: usize) -> Value {
         o["data"] = v.clone();
         return o;
     }
-    let mut used = 2usize;
-    let fits = |x: usize, used: &mut usize| {
-        // a comma between entries
-        let next = *used + x + 1;
-        if next > bytes {
-            return false;
-        }
-        *used = next;
-        true
-    };
-    let (kept, total) = match v {
-        Value::Array(a) => {
-            let kept: Vec<Value> = a
-                .iter()
-                .take_while(|x| fits(x.to_string().len(), &mut used))
-                .cloned()
-                .collect();
-            let n = kept.len();
-            o["data"] = Value::Array(kept);
-            (n, a.len())
-        }
-        Value::Object(m) => {
-            let mut kept = serde_json::Map::new();
-            for (k, x) in m {
-                if !fits(k.len() + 3 + x.to_string().len(), &mut used) {
-                    break;
-                }
-                kept.insert(k.clone(), x.clone());
-            }
-            let n = kept.len();
-            o["data"] = Value::Object(kept);
-            (n, m.len())
-        }
+    let total = match v {
+        Value::Array(a) => a.len(),
+        Value::Object(m) => m.len(),
         _ => {
             let text = v.to_string();
             let mut n = bytes;
@@ -547,12 +518,86 @@ fn output(v: &Value, bytes: usize) -> Value {
             return o;
         }
     };
-    o["shown"] = json!(kept);
+    let data = trim(v, bytes);
+    let shown = match &data {
+        Value::Array(a) => a.len(),
+        Value::Object(m) => m.len(),
+        _ => 0,
+    };
+    o["data"] = data;
+    o["shown"] = json!(shown);
     o["total"] = json!(total);
     o["cut"] = json!(format!(
-        "{all} bytes in all: {kept} of {total} whole entries are here; use match, or a bigger max_bytes (up to {BYTES_MAX})"
+        "{all} bytes in all: {shown} of {total} entries are here, the last may be cut short inside; use match, or a bigger max_bytes (up to {BYTES_MAX})"
     ));
     o
+}
+
+/// `v` cut to at most `room` bytes of JSON: whole entries and keys while
+/// they fit, then the first one that does not, cut the same way.
+fn trim(v: &Value, room: usize) -> Value {
+    let len = |x: &Value| x.to_string().len();
+    if len(v) <= room {
+        return v.clone();
+    }
+    match v {
+        Value::Array(a) => {
+            let mut out = Vec::new();
+            let mut used = 2;
+            for x in a {
+                let comma = usize::from(!out.is_empty());
+                let left = room.saturating_sub(used + comma);
+                let n = len(x);
+                if n <= left {
+                    out.push(x.clone());
+                    used += n + comma;
+                    continue;
+                }
+                let t = trim(x, left);
+                if len(&t) <= left && !matches!(t, Value::Null) {
+                    out.push(t);
+                }
+                break;
+            }
+            Value::Array(out)
+        }
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            let mut used = 2;
+            for (k, x) in m {
+                let comma = usize::from(!out.is_empty());
+                let key = Value::String(k.clone()).to_string().len() + 1;
+                let left = room.saturating_sub(used + comma + key);
+                let n = len(x);
+                if n <= left {
+                    out.insert(k.clone(), x.clone());
+                    used += comma + key + n;
+                    continue;
+                }
+                let t = trim(x, left);
+                if len(&t) <= left && !matches!(t, Value::Null) {
+                    out.insert(k.clone(), t);
+                }
+                break;
+            }
+            Value::Object(out)
+        }
+        Value::String(s) => {
+            // the longest start whose JSON fits
+            let mut end = s.len();
+            loop {
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let t = Value::String(s[..end].to_owned());
+                if len(&t) <= room || end == 0 {
+                    return if len(&t) <= room { t } else { Value::Null };
+                }
+                end = end.saturating_sub((len(&t) - room).max(1));
+            }
+        }
+        _ => Value::Null,
+    }
 }
 
 /// The states list as short rows (FT-999): entity_id, state, unit and
@@ -609,8 +654,20 @@ mod tests {
         assert!(o.get("text").is_none(), "{o}");
         let m = json!({"a": "x".repeat(300), "b": "y".repeat(300)});
         let o = output(&m, 400);
-        assert_eq!(o["data"].as_object().map(|m| m.len()), Some(1), "{o}");
+        assert!(o["data"].to_string().len() <= 400, "{o}");
+        assert_eq!(o["data"]["a"], json!("x".repeat(300)), "{o}");
         assert_eq!(o["total"], 2);
+        // the bulk in one nested list: cut inside it, the rest of the
+        // answer is not lost
+        let ws = json!({"id": 1, "result": (0..200).map(|i| json!({"n": i})).collect::<Vec<_>>(),
+            "success": true});
+        let o = output(&ws, 500);
+        let r = o["data"]["result"].as_array().expect("result kept, cut");
+        assert!(!r.is_empty() && r.len() < 200, "{o}");
+        assert!(o["data"].to_string().len() <= 500, "{o}");
+        // escaped keys count as sent
+        let q = json!({"a\"b\\c": "x".repeat(50), "d": "y".repeat(50)});
+        assert!(output(&q, 80)["data"].to_string().len() <= 80);
     }
 
     #[test]
