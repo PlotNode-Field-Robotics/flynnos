@@ -3639,7 +3639,15 @@ impl<'a> Sim<'a> {
             .iter()
             .filter_map(|o| o["field"].as_str().map(str::to_owned))
             .collect();
-        let msg = if both.is_empty() || self.strict {
+        let msg = if path.contains("/where/") {
+            // no version was sent here: the where read the item (FT-901)
+            format!(
+                "{} is at v:{} but the where read it at v:{expected}; it changed since (by {}); plan the same ops again to select it afresh; nothing was written",
+                self.id_s(id),
+                it.version,
+                last.agent
+            )
+        } else if both.is_empty() || self.strict {
             format!(
                 "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
                 self.id_s(id),
@@ -4602,6 +4610,21 @@ impl<'a> Sim<'a> {
         // and changes nothing else, so it needs no reopen (FT-564)
         let note_only = append_body.is_some() && set_in.is_empty() && unset.is_empty();
         if !self.target(id, expected, path, wanted, note_only) {
+            // a stale version: the values are still checked, so a bad one
+            // comes back with the conflict, not one call later (FT-901)
+            if self.r.conflicts.iter().any(|c| c.id == id)
+                && let Some(ks) = self
+                    .view
+                    .items
+                    .get(&id)
+                    .and_then(|it| self.schema.kind(&it.kind))
+                    .cloned()
+            {
+                let mut set = set.clone();
+                self.status_word(&ks, &mut set);
+                let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
+                self.r.problems.extend(probs);
+            }
             return;
         }
         let it = self.state(id).cloned().unwrap();
