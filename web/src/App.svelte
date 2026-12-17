@@ -18,6 +18,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { clearKept } from './lib/offlineArticles';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
   import { litKey } from './lib/menu';
@@ -124,10 +125,12 @@
       wasOut = true;
       clearCategories();
       void clearIndex();
+      void clearKept();
       wipeMarks(false);
     } else if (status.auth === 'signed_in' && wasOut) {
       wasOut = false;
       void clearIndex().then(() => syncIndex());
+      void clearKept();
     }
   });
 
