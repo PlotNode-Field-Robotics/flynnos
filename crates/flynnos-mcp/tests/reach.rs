@@ -279,6 +279,7 @@ fn a_device_that_is_off_is_said_in_plain_words_and_retiring_ends_access() {
     let next = v["error"]["legal_next"].to_string();
     assert!(next.contains("@device/DV-1"), "{v}");
     assert!(next.contains("only Flynn can turn it on"), "{v}");
+    assert!(!next.contains("send the same call again"), "{v}");
     assert!(!next.contains("fix the server"), "{v}");
 
     r.write(

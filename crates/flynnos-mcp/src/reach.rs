@@ -143,9 +143,9 @@ fn code_for(t: Trouble) -> (&'static str, &'static str) {
 pub(crate) fn off_next(device: &str) -> Value {
     json!([
         {"tool": "get", "args": {"ids": [format!("@device/{device}")]},
-            "why": "the device is off; its record and notes say whether off is normal for it"},
+            "why": "the device does not answer (off or out of reach); its record and notes say whether off is normal for it"},
         {"owner_only": true,
-            "why": "only Flynn can turn it on; sending the call again will not help until he does"}
+            "why": "if it is off, only Flynn can turn it on; sending the call again helps only once it is up"}
     ])
 }
 

@@ -536,11 +536,18 @@ fn output(v: &Value, bytes: usize) -> Value {
                 used += n;
                 out.push(x.clone());
             }
-            Value::Array(out)
+            // one row bigger than the budget: that row, cut inside
+            if out.is_empty() {
+                trim(v, bytes)
+            } else {
+                Value::Array(out)
+            }
         }
         _ => trim(v, bytes),
     };
-    let inside = if v.is_array() {
+    let whole_rows = matches!((v, &data), (Value::Array(a), Value::Array(d))
+        if d.iter().zip(a).all(|(x, y)| x == y));
+    let inside = if whole_rows {
         ""
     } else {
         ", the last may be cut short inside"
