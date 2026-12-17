@@ -1016,6 +1016,7 @@
         attachOrder={(item.attachments ?? []).map((a) => a.filename)}
         tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
         onreviewed={() => void reload(item.id)}
+        version={item.v}
       >
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
