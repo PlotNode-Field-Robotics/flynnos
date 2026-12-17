@@ -622,7 +622,9 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
 
 /// The optional fields a `capture` op takes beside the required ones
 /// (`category` and `priority` so they can be filled at creation, FT-447).
-const CAPTURE_EXTRAS: [&str; 4] = ["body", "tags", "category", "priority"];
+/// A note's `title` and `for` (FT-861) are kept the same way; a kind takes
+/// only the extras it has.
+const CAPTURE_EXTRAS: [&str; 6] = ["body", "tags", "category", "priority", "title", "for"];
 
 /// Is `op` what a `capture` op parses to, optional `body`, `tags` and
 /// `parent` included: a create of the capture kind with no links, handle or
@@ -1487,8 +1489,19 @@ impl<'a> Parser<'a> {
                     return None;
                 };
                 // an optional `kind` picks another capturable kind (the
-                // default stays the schema's capture kind)
-                let kind = match o.get("kind") {
+                // default stays the schema's capture kind); `as` says the
+                // same (`"as":"note"`, FT-861)
+                let picked = match (o.get("kind"), o.get("as")) {
+                    (Some(k), Some(a)) if k != a => {
+                        self.bad(
+                            &format!("{path}/as"),
+                            "kind and as name the same thing; send one of them",
+                        );
+                        return None;
+                    }
+                    (k, a) => k.or(a),
+                };
+                let kind = match picked {
                     None => default_kind,
                     Some(Value::String(k)) if self.schema.capture_kinds().contains(&k.as_str()) => {
                         k.clone()
@@ -1531,7 +1544,23 @@ impl<'a> Parser<'a> {
                                 .is_some_and(|k| k.field(e).is_some())
                     })
                     .collect();
-                let mut allowed: Vec<&str> = vec!["op", "kind", "parent"];
+                // a note's text is its body: a capture's one line (subject)
+                // is taken as the body when no body is sent (FT-861)
+                let moved;
+                let o = if !req.iter().any(|r| r == "subject")
+                    && req.iter().any(|r| r == "body")
+                    && !o.contains_key("body")
+                    && let Some(s) = o.get("subject")
+                {
+                    let mut m = o.clone();
+                    m.insert("body".into(), s.clone());
+                    m.remove("subject");
+                    moved = m;
+                    &moved
+                } else {
+                    o
+                };
+                let mut allowed: Vec<&str> = vec!["op", "kind", "as", "parent"];
                 allowed.extend(req.iter().map(String::as_str));
                 allowed.extend(extras.iter().copied());
                 self.only_keys(o, &allowed, path);

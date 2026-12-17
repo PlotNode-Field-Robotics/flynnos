@@ -930,6 +930,16 @@ where
         let mut filter = filter;
         // ids and codes in any case, as get takes them (FT-940)
         flynnos_items::query::normalize_filter(&**self.store.schema(), &mut filter);
+        // FT-861: notes. `about` is an about link out of the item (the notes
+        // about FT-5); `author` takes mine (Flynn's) and agents beside a name
+        let about = filter.remove("about");
+        if let Some(a) = filter.get_mut("author") {
+            match a.as_str() {
+                Some("mine") => *a = json!("flynn"),
+                Some("agents") => *a = json!({"exists": true, "ne": "flynn"}),
+                _ => {}
+            }
+        }
         // FT-803: touched is the reader's own key, read from the history
         let touched = match filter.remove("touched") {
             None => None,
@@ -970,6 +980,36 @@ where
         let link_table = self.store.schema().link_table();
         let link_types = link_table.names();
         let mut links: Vec<LinkWant> = Vec::new();
+        if let Some(a) = about {
+            // an item id in any case, as get takes it (FT-940)
+            let id = |s: &str| {
+                let s = s.trim();
+                if s.contains(':') {
+                    s.to_owned()
+                } else {
+                    s.to_ascii_uppercase()
+                }
+            };
+            let w = match a {
+                Value::String(s) => Ok(json!({"type": "about", "to": id(&s)})),
+                Value::Object(mut o) if !o.contains_key("type") => {
+                    if let Some(Value::String(s)) = o.get_mut("to") {
+                        *s = id(s);
+                    }
+                    o.insert("type".into(), json!("about"));
+                    Ok(Value::Object(o))
+                }
+                _ => Err(()),
+            };
+            match w.map(|w| LinkWant::parse("link", &w, &link_types)) {
+                Ok(Ok(l)) => links.push(l),
+                Ok(Err(m)) => errs.push(aerr("/filter/about", m)),
+                Err(()) => errs.push(aerr(
+                    "/filter/about",
+                    "about takes an id such as \"FT-5\" (the notes about it), or {\"exists\":true}",
+                )),
+            }
+        }
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
                 return Err(FindErr::new(
@@ -1304,6 +1344,13 @@ where
                     if !val.is_null() || PSEUDO.contains(&f.as_str()) {
                         r.insert(f, val);
                     }
+                }
+                // who wrote a note is on every row (FT-861): flynn or the agent
+                if sel.is_none() && it.kind == flynnos_records::kinds::NOTE {
+                    r.insert(
+                        "author".into(),
+                        json!(flynnos_records::note_author(v, it)),
+                    );
                 }
                 if let Some(a) = acts.as_ref().and_then(|a| a.get(&it.id)) {
                     r.insert("touched".into(), json!(a));
