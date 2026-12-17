@@ -3,7 +3,7 @@
   "path": "/notes",
   "order": 35,
   "label": "Notes",
-  "hint": "Coming in stage 4",
+  "hint": "Your notes and the notes agents wrote for you",
   "component": "Notes",
   "show": "refused",
   "menu": {
