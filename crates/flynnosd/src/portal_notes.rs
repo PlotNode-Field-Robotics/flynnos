@@ -229,11 +229,11 @@ fn list_of(v: &View, schema: &dyn Schema, q: &NoteQuery) -> Value {
         // an id of a kind the model does not know: no note is about it
         Some(Err(_)) => return json!({"count": 0, "notes": [], "truncated": false, "tags": []}),
     };
-    // notes about a hidden kind are never listed by it (RL-53)
+    // notes about a hidden kind are never listed by it (RL-53), nor by a voided item
     if let Some(a) = about
         && v.items
             .get(&a)
-            .is_none_or(|it| HIDDEN_KINDS.contains(&it.kind.as_str()))
+            .is_none_or(|it| it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()))
     {
         return json!({"count": 0, "notes": [], "truncated": false, "tags": []});
     }

@@ -28,7 +28,7 @@
 //! `portal_notes`); without one both routes answer 501 after the gate.
 
 use crate::routes::{ApiState, admit, reply};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::response::Response;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -179,11 +179,7 @@ pub(crate) async fn list(State(s): State<ApiState>, req: Request) -> Response {
 }
 
 /// `GET /api/v1/notes/{id}`.
-pub(crate) async fn note(
-    State(s): State<ApiState>,
-    Path(id): Path<String>,
-    req: Request,
-) -> Response {
+pub(crate) async fn note(State(s): State<ApiState>, req: Request) -> Response {
     if req.method() != Method::GET {
         return crate::routes::gated_unknown(State(s), req).await;
     }
@@ -191,6 +187,14 @@ pub(crate) async fn note(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // the id is read from the path only after the gate, so a signed-out
+    // caller gets 401 for any path, even one that is not valid text
+    let id = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/notes/")
+        .unwrap_or("")
+        .to_string();
     let r = if req.uri().query().is_some_and(|q| !q.is_empty()) {
         bad("bad_query", "this route takes no parameters")
     } else if !note_id_ok(&id) {

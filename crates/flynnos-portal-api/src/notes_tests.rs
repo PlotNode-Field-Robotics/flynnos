@@ -37,6 +37,7 @@ async fn signed_out_it_is_401_for_every_method_and_query_and_nothing_is_read() {
         ("GET", format!("{PATH}?who=nobody")),
         ("GET", format!("{PATH}/NT-1")),
         ("GET", format!("{PATH}/bad")),
+        ("GET", format!("{PATH}/%FF")),
         ("POST", PATH.to_string()),
         ("DELETE", format!("{PATH}/NT-1")),
     ] {
