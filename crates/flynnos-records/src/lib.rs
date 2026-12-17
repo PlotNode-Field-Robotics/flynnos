@@ -35,6 +35,7 @@ pub mod ops;
 pub mod procedure;
 pub mod rules;
 pub mod source;
+pub mod tick;
 pub mod types;
 
 use flynnos_items::ids::{MAX_NUM, make_id};
