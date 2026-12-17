@@ -9,24 +9,25 @@ spec_hash: 4d64416dae717725
 
 Address: `/guides`
 
-One guide opens at `/guides?g=owon-xdm1241`, and one test of it at `/guides?g=owon-xdm1241&t=resistance`. Guides walks you through setting up a bench instrument for one test, one step at a time, on a picture of the instrument itself. The first guide is the OWON XDM1241 meter. Open it from Guides in the side menu, or from the meter's Codex page.
+One guide opens at `/guides?g=owon-xdm1241`, and one test of it at `/guides?g=owon-xdm1241&t=resistance`. Guides walks you through setting up a bench instrument for one test, one step at a time, on a picture of the instrument itself. There are four guides: the OWON XDM1241 meter, the PD trigger board, the KM003C USB-C power meter, and the SAW 9 bench setup that chains them. Open one from Guides in the side menu, or from the instrument's Codex page.
 
 ## What you can do
 
 - **Pick an instrument.** `/guides` lists every guide with a picture of the instrument and its tests.
-- **Pick a test.** The row of buttons along the top holds the tests: resistance, DC and AC voltage, DC and AC current, continuity, diode, capacitance, frequency and temperature. Picking one starts it at step 1.
+- **Pick a test.** The row of buttons along the top holds the guide's tests. For the meter: resistance, DC and AC voltage, DC and AC current, continuity, diode, capacitance, frequency and temperature. For the trigger board: Set 9 V and Find the + screw. For the KM003C: Hook up and No reading. The SAW 9 bench setup has one, Bench setup. Picking one starts it at step 1.
 - **Follow the steps.** Each step says one thing to do in large type, and why under it. A pink outline pulses on the exact key, jack or port. The picture switches to the back panel when a step is about a socket there. Next and Back move one step; on a computer the arrow keys do too. On the last step Next says Start over.
 - **The safety line.** Step 1 of every test starts with its safety line, in a red-edged box. It stays under the page for the rest of the test.
-- **Wake the meter.** After the power step comes the auto power-off step: the meter turns itself off when it is left alone, so wake it with the power button before you carry on.
-- **Type what you read.** Some steps ask what the screen says, for example the 1 kΩ resistor. Type the number and the page says pass, or that it is outside the range and what to check.
-- **Copy the result.** The last step of the resistance test shows one line with the readings you typed, and Copy this line puts it on the clipboard to paste to Claude.
+- **Wake the meter.** In the meter guide, after the power step comes the auto power-off step: the meter turns itself off when it is left alone, so wake it with the power button before you carry on.
+- **Check polarity first.** The SAW 9 bench setup has the meter read the barrel plug before it goes into the breadboard module. A minus reading says the wires are swapped and to stop.
+- **Type what you read.** Some steps ask what the screen says, for example the 1 kΩ resistor or the 9 V at the barrel plug. Type the number and the page says pass, or that it is outside the range and what to check.
+- **Copy the result.** The last step of the meter's resistance test, and of the SAW 9 bench setup, shows one line with the readings you typed, and Copy this line puts it on the clipboard to paste to Claude.
 - **Close-up or whole panel.** Close-up zooms on the lit spot; Whole panel shows the full picture. A phone starts in Close-up, a computer in Whole panel.
-- **Explore.** Explore outlines every key, jack and port. Tap one to see its name, what it does and where the manual says so. Front and Back switch sides.
+- **Explore.** Explore outlines every key, jack and port. Tap one to see its name, what it does and where the manual says so. On the meter, Front and Back switch sides.
 - **It remembers.** This device keeps the test and step you were on, your choices and what you typed, so a reload carries on where you were.
 
 ## Where the words come from
 
-Every key name, jack name and step comes from the instrument's own manual, and each explained key says which page. The screen pictures are sketches, not screenshots; each one says "sketch" in its corner. Nothing on this page comes from the server and nothing you type leaves this device.
+Every key name, jack name and step comes from the instrument's own manual or card and its Codex page, and each explained part says where. The meter's screen pictures are sketches, not screenshots; each one says "sketch" in its corner. The trigger board picture is a photo of Flynn's own board and its card; the KM003C and the SAW 9 chain are drawings made for the guide. Nothing on this page comes from the server and nothing you type leaves this device.
 
 ## Not built yet
 
