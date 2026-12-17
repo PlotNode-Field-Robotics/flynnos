@@ -77,7 +77,7 @@ const article = {
 const open = (page: Parameters<typeof openShell>[0], detail: unknown = article) =>
   openShell(page, '/i/CDX-1', { detail: { 'CDX-1': detail } });
 
-test('an article reads in a column of about 640 px, with its header facts', async ({ page }) => {
+test('an article reads like a Wikipedia page: header, infobox, body', async ({ page }) => {
   await open(page);
   await expect(page.getByRole('heading', { level: 1, name: 'Synthetic inverter manual notes' })).toBeVisible();
   await expect(page.getByTestId('article-type')).toHaveText('manual');
@@ -86,15 +86,38 @@ test('an article reads in a column of about 640 px, with its header facts', asyn
   // an article keeps its reader: the ticket editor (FT-542) is not offered here
   await expect(page.getByRole('main').getByRole('button', { name: /^Edit/ })).toHaveCount(0);
   await expect(page.getByTestId('close-toggle')).toHaveCount(0);
-  const box = await page.getByTestId('article-body').boundingBox();
-  expect(box).not.toBeNull();
-  expect(box!.width).toBeLessThanOrEqual(641);
-  // a wide screen gets the ~640 px column; a phone gets nearly its full width
-  const vw = page.viewportSize()!.width;
-  expect(box!.width).toBeGreaterThan(Math.min(400, vw - 48));
+  // the infobox: the one attached picture is the main one, and the page's own facts
+  const box = page.getByTestId('infobox');
+  await expect(box.getByTestId('hero')).toBeVisible();
+  await expect(box).toContainText('wiring.png');
+  await expect(box).toContainText('SYN-100');
+  await expect(box).toContainText('solar.synthetic');
   await expect(page.getByTestId('article-body').getByRole('heading', { name: 'Wiring' })).toBeVisible();
   await expect(page.getByTestId('article-body').locator('strong')).toHaveText('synthetic');
   await expect(page.getByTestId('article-body').locator('li')).toHaveCount(2);
+  // the text keeps a readable measure
+  const p = await page.getByTestId('article-body').locator('p').first().boundingBox();
+  expect(p!.width).toBeLessThanOrEqual(46 * 16 + 1);
+});
+
+test('the rail holds the contents, the mark tally and show for my unit on a wide screen', async ({ page }) => {
+  const vw = page.viewportSize()!.width;
+  await open(page);
+  const rail = page.getByRole('navigation', { name: 'Article' });
+  if (vw < 1000) {
+    await expect(rail).toBeHidden();
+    return;
+  }
+  await expect(rail.getByRole('link', { name: 'Wiring' })).toBeVisible();
+  await expect(rail.getByRole('link', { name: 'Claims (5)' })).toBeVisible();
+  const tally = page.getByTestId('tally');
+  await expect(tally).toContainText('Source says');
+  await expect(tally).toContainText('Unmarked');
+  // a fact for another firmware is dimmed, never hidden
+  await page.getByTestId('my-unit').getByLabel('Firmware').selectOption('3.2');
+  await expect(page.getByTestId('claim').nth(0)).not.toHaveClass(/dim/);
+  await page.getByTestId('my-unit').getByLabel('Model').selectOption('SYN-100');
+  await expect(page.getByTestId('claim')).toHaveCount(5);
 });
 
 test('markup and scripts in the body stay inert text', async ({ page }) => {
@@ -120,19 +143,19 @@ test('every claim shows its mark as a visible label', async ({ page }) => {
   await expect(claims.nth(3)).toHaveAttribute('data-mark', 'disputed');
 });
 
-test('the attachment strip lists files, with versions for a repeated name', async ({ page }) => {
+test('the files list the documents, with versions for a repeated name; pictures are on the page', async ({ page }) => {
   await open(page);
   const strip = page.getByTestId('attachments');
-  await expect(strip.locator('li[data-file]')).toHaveCount(2);
+  // the picture is drawn on the page (infobox, lightbox), not listed as a file
+  await expect(strip.locator('li[data-file]')).toHaveCount(1);
   const pdf = strip.locator('[data-file="manual.pdf"]');
   await expect(pdf).toContainText('2.5 MB');
   await expect(pdf.getByTestId('file-versions')).toHaveText('2 versions');
   await expect(pdf).toContainText('Vendor manual, second printing');
   await pdf.getByText('Older versions').click();
   await expect(pdf).toContainText('1.0 MB');
-  await expect(strip.locator('[data-file="wiring.png"]')).toContainText('1 version');
-  // no download link is drawn: the Portal has no file route yet
-  await expect(strip.getByRole('link')).toHaveCount(0);
+  await expect(pdf.getByRole('link', { name: 'manual.pdf' })).toHaveAttribute('href', `/api/v1/blob/${HASH_B}`);
+  await expect(strip).toContainText('Plus 1 picture');
 });
 
 test('the versions list marks the current one and who wrote each', async ({ page }) => {
@@ -155,6 +178,9 @@ test('an article with nothing but a title says so and invents nothing', async ({
   await open(page, bare);
   await expect(page.getByText('This article has no body text.')).toBeVisible();
   await expect(page.getByTestId('attachments')).toHaveCount(0);
+  // no picture: a plain tile says so, never a stand-in picture
+  await expect(page.getByTestId('no-picture')).toHaveText(/No pictures attached/);
+  await expect(page.getByTestId('infobox').locator('img')).toHaveCount(0);
   await expect(page.getByTestId('claim')).toHaveCount(0);
   await expect(page.getByText('No text versions are recorded.')).toBeVisible();
 });
@@ -205,4 +231,62 @@ test('a large hostile body renders quickly', async ({ page }) => {
   await expect(page.getByTestId('article-body')).toBeVisible();
   await expect(page.getByTestId('claim')).toHaveCount(5);
   expect(Date.now() - start).toBeLessThan(5_000);
+});
+
+const PHOTO = (name: string, hex: string) => ({
+  name,
+  blob: `blob:sha256:${hex}`,
+  size: 2048,
+  mime: 'image/jpeg',
+  at: T0,
+  by: 'desk-a',
+  caption: null,
+  versions: 1,
+  older: [],
+});
+
+test('file: pictures and galleries draw the attached files; a missing one is said plainly', async ({ page }) => {
+  const body = [
+    '## Front and back',
+    '',
+    '![Front panel](file:front.jpg)',
+    '![Back panel](file:back.jpg)',
+    '',
+    '## Kit',
+    '',
+    ':::gallery',
+    '![Leads](file:leads.jpg)',
+    '![Tips](file:tips.jpg)',
+    ':::',
+    '',
+    '![Not here](file:missing.jpg)',
+  ].join('\n');
+  const files = [PHOTO('back.jpg', 'b1'.repeat(32)), PHOTO('front.jpg', 'f1'.repeat(32)), PHOTO('leads.jpg', 'c1'.repeat(32)), PHOTO('tips.jpg', 'd1'.repeat(32))];
+  await open(page, { ...article, article: { ...article.article, body, files } });
+  const main = page.getByTestId('article-body');
+  const row = main.getByTestId('figures').first();
+  await expect(row.locator('figure')).toHaveCount(2);
+  await expect(row.locator('figcaption')).toHaveText(['Front panel', 'Back panel']);
+  // each picture asks the server for a size variant first
+  await expect(row.locator('img').first()).toHaveAttribute('src', new RegExp(`/api/v1/blob/${'f1'.repeat(32)}`));
+  await expect(main.getByTestId('gallery').locator('figure')).toHaveCount(2);
+  await expect(main).toContainText('No picture named missing.jpg is attached');
+  // the contents follow the body's sections
+  await expect(main.getByRole('heading', { name: 'Kit' })).toBeVisible();
+});
+
+test('the lightbox walks every picture on the page and closes with Escape', async ({ page }) => {
+  const body = ['![Front panel](file:front.jpg)', '', ':::gallery', '![Leads](file:leads.jpg)', ':::'].join('\n');
+  const files = [PHOTO('front.jpg', 'f1'.repeat(32)), PHOTO('leads.jpg', 'c1'.repeat(32)), PHOTO('spare.jpg', 'e1'.repeat(32))];
+  await open(page, { ...article, article: { ...article.article, body, files } });
+  await page.getByTestId('article-body').getByRole('button', { name: 'Open Front panel larger' }).click();
+  const lb = page.getByTestId('lightbox');
+  await expect(lb).toBeVisible();
+  // the main picture comes first, then the text's, then the rest attached
+  await expect(lb.locator('.count')).toHaveText(/of 3/);
+  const first = await lb.locator('.count').textContent();
+  await page.keyboard.press('ArrowRight');
+  await expect(lb.locator('.count')).not.toHaveText(first ?? '');
+  await page.keyboard.press('Escape');
+  await expect(lb).toBeHidden();
 });
