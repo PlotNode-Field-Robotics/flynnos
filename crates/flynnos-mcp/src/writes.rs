@@ -499,6 +499,29 @@ where
                 {"tool": "plan", "args": replan["arguments"], "why": why},
                 {"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item yourself before deciding"}
             ]);
+        } else if !ids.is_empty() {
+            // FT-901: their change overlaps yours, and current_state above
+            // already shows it with the item's v: the retry with that v comes
+            // first, the read is the fallback
+            let mut pairs: Vec<String> = Vec::new();
+            for (row, c) in list.iter().zip(conflicts) {
+                let p = format!(
+                    "{} for {}",
+                    vtok(c.current),
+                    row["id"].as_str().unwrap_or("")
+                );
+                if !pairs.contains(&p) {
+                    pairs.push(p);
+                }
+            }
+            let mut why = "current_state in conflicts shows their change and the item's v; decide, then plan again with that v (sending your value overwrites theirs)".to_owned();
+            if problems.iter().any(|p| p["code"] != "conflict") {
+                why.push_str("; fix the other problems first");
+            }
+            extra["legal_next"] = json!([
+                {"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {}>", pairs.join(", "))}, "why": why},
+                {"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the whole item before deciding"}
+            ]);
         }
         write_refused(op, "conflict", msg.to_owned(), extra, mws_extra)
     }

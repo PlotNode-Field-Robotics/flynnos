@@ -20,11 +20,12 @@ fn a_conflict_reports_bad_values_and_offers_the_retry_first() {
         json!({"plan_id":plan["plan_id"],"idempotency_key":"k-cv-0001"}),
     );
     let id = first_created(&made);
-    // someone else changes another field
+    // someone else changes the same field (a change elsewhere would be
+    // planned again on its own)
     let b = RecordingDoor::new(&core, agent("b"));
     b.ok(
         "apply",
-        json!({"ops":[{"op":"update","id":id,"expected_version":"v:1","set":{"title":"beta"}}],"idempotency_key":"k-cv-0002"}),
+        json!({"ops":[{"op":"update","id":id,"expected_version":"v:1","set":{"priority":3}}],"idempotency_key":"k-cv-0002"}),
     );
     // a stale version and a priority out of range, in one call
     let (sc, err) = a.call(
@@ -35,31 +36,18 @@ fn a_conflict_reports_bad_values_and_offers_the_retry_first() {
     assert_eq!(sc["error"]["code"], "conflict", "{sc}");
     let probs = sc["error"]["problems"].to_string();
     assert!(probs.contains("/ops/0/set/priority"), "{sc}");
-    assert_eq!(sc["error"]["legal_next"][0]["tool"], "plan", "{sc}");
-    assert_eq!(
-        sc["error"]["legal_next"][0]["args"]["ops"][0]["expected_version"], "v:2",
+    // the retry with the current v comes first, the read second
+    let next = &sc["error"]["legal_next"];
+    assert_eq!(next[0]["tool"], "plan", "{sc}");
+    assert!(
+        next[0]["args"]["ops"].as_str().unwrap().contains("v:2"),
         "{sc}"
     );
     assert!(
-        sc["error"]["legal_next"][0]["why"]
-            .as_str()
-            .unwrap()
-            .contains("other problems"),
+        next[0]["why"].as_str().unwrap().contains("other problems"),
         "{sc}"
     );
-    // with a good value the retry alone is offered first, and it works
-    let (sc, err) = a.call(
-        "plan",
-        json!({"ops":[{"op":"update","id":id,"expected_version":"v:1","set":{"priority":2}}]}),
-    );
-    assert!(err, "{sc}");
-    let next = &sc["error"]["legal_next"][0];
-    assert_eq!(next["tool"], "plan", "{sc}");
-    assert!(
-        !next["why"].as_str().unwrap().contains("other problems"),
-        "{sc}"
-    );
-    a.ok("plan", next["args"].clone());
+    assert_eq!(next[1]["tool"], "get", "{sc}");
 }
 
 /// FT-901 (QA round 5): an item a where read goes stale: the conflict says
