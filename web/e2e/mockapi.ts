@@ -1441,8 +1441,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const q = new URL(req.url()).searchParams;
       const who = q.get('who') ?? 'all';
       const archived = q.get('archived') === '1';
+      const about = q.get('about');
       const notes = state.notes.filter((n) => {
         if (Boolean(n.archived) !== archived) return false;
+        if (about && !((n.about ?? []) as { id: string }[]).some((a) => a.id === about)) return false;
         if (who === 'mine') return n.mine === true;
         if (who === 'agents') return n.mine !== true;
         if (who === 'for_me') return n.mine !== true && n.for === 'flynn';
@@ -1651,7 +1653,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             }
             if (op.op === 'create') {
               const fields = (op.fields ?? {}) as Record<string, unknown>;
-              if (typeof fields.subject !== 'string' || !fields.subject) return json(route, 422, { error: 'invalid_argument', problems: [] });
+              // a note has a body, not a subject (FT-863)
+              const head = op.kind === 'note' ? fields.body : fields.subject;
+              if (typeof head !== 'string' || !head) return json(route, 422, { error: 'invalid_argument', problems: [] });
               // the server's tag rule (crates/flynnos-items/src/schema.rs is_slug)
               if (((fields.tags ?? []) as string[]).some((t) => !/^[a-z0-9][a-z0-9-]{0,39}$/.test(t))) {
                 return json(route, 422, { error: 'invalid_argument', problems: [{ path: `/ops/${i}/fields/tags`, code: 'invalid_argument', message: 'tags must be a list of slugs' }] });

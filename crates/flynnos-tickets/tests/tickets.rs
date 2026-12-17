@@ -726,7 +726,9 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         json!([{"op":"create","kind":"idea","fields":{"subject":"x","body":"more"}}]),
         json!([{"op":"create","kind":"idea","as":"$i","fields":{"subject":"x"}}]),
         json!([{"op":"tag","id":task,"expected_version":t.v(&task),"tags":["x"]}]),
-        json!([{"op":"close","id":task,"expected_version":t.v(&task)}]),
+        // a close with no version (one with a version goes inline, FT-946)
+        json!([{"op":"close","id":task}]),
+        json!([{"op":"void","id":task,"expected_version":t.v(&task)}]),
     ] {
         let r = refused(ops.clone());
         assert_eq!(codes(&r)[0], "not_supported", "{ops}");

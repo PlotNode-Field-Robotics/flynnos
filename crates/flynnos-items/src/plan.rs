@@ -622,7 +622,9 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
 
 /// The optional fields a `capture` op takes beside the required ones
 /// (`category` and `priority` so they can be filled at creation, FT-447).
-const CAPTURE_EXTRAS: [&str; 4] = ["body", "tags", "category", "priority"];
+/// A note's `title` and `for` (FT-861) are kept the same way; a kind takes
+/// only the extras it has.
+const CAPTURE_EXTRAS: [&str; 6] = ["body", "tags", "category", "priority", "title", "for"];
 
 /// Is `op` what a `capture` op parses to, optional `body`, `tags` and
 /// `parent` included: a create of the capture kind with no links, handle or
@@ -759,7 +761,18 @@ impl<'a> Parser<'a> {
                         allowed.join(", ")
                     )
                 } else {
-                    format!("allowed here: {}", allowed.join(", "))
+                    // FT-995: reason (any op) and note (close, update) are
+                    // taken before the parser sees the op; name them too
+                    let mut shown = allowed.to_vec();
+                    if allowed.contains(&"id") && !shown.contains(&"reason") {
+                        shown.push("reason");
+                    }
+                    let close =
+                        allowed.contains(&"resolution") && allowed.contains(&"expected_version");
+                    if (close || allowed.contains(&"set")) && !shown.contains(&"note") {
+                        shown.push("note");
+                    }
+                    format!("allowed here: {}", shown.join(", "))
                 };
                 self.problems.push(
                     Problem::new(
@@ -1487,8 +1500,19 @@ impl<'a> Parser<'a> {
                     return None;
                 };
                 // an optional `kind` picks another capturable kind (the
-                // default stays the schema's capture kind)
-                let kind = match o.get("kind") {
+                // default stays the schema's capture kind); `as` says the
+                // same (`"as":"note"`, FT-861)
+                let picked = match (o.get("kind"), o.get("as")) {
+                    (Some(k), Some(a)) if k != a => {
+                        self.bad(
+                            &format!("{path}/as"),
+                            "kind and as name the same thing; send one of them",
+                        );
+                        return None;
+                    }
+                    (k, a) => k.or(a),
+                };
+                let kind = match picked {
                     None => default_kind,
                     Some(Value::String(k)) if self.schema.capture_kinds().contains(&k.as_str()) => {
                         k.clone()
@@ -1531,7 +1555,23 @@ impl<'a> Parser<'a> {
                                 .is_some_and(|k| k.field(e).is_some())
                     })
                     .collect();
-                let mut allowed: Vec<&str> = vec!["op", "kind", "parent"];
+                // a note's text is its body: a capture's one line (subject)
+                // is taken as the body when no body is sent (FT-861)
+                let moved;
+                let o = if !req.iter().any(|r| r == "subject")
+                    && req.iter().any(|r| r == "body")
+                    && !o.contains_key("body")
+                    && let Some(s) = o.get("subject")
+                {
+                    let mut m = o.clone();
+                    m.insert("body".into(), s.clone());
+                    m.remove("subject");
+                    moved = m;
+                    &moved
+                } else {
+                    o
+                };
+                let mut allowed: Vec<&str> = vec!["op", "kind", "as", "parent"];
                 allowed.extend(req.iter().map(String::as_str));
                 allowed.extend(extras.iter().copied());
                 self.only_keys(o, &allowed, path);
@@ -1749,6 +1789,17 @@ impl<'a> Parser<'a> {
                             "append_body is not a field: it goes beside set, not inside it",
                         )
                         .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"append_body\":\"text to add\"}"),
+                    );
+                }
+                // FT-995: the parent is not a field; op move changes it
+                if set.remove("parent").is_some() {
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/set/parent"),
+                            "invalid_argument",
+                            "parent is not a field: op move changes it",
+                        )
+                        .fix("{\"op\":\"move\",\"id\":\"<item id>\",\"expected_version\":\"<its v>\",\"parent\":\"<new parent id, or null for none>\"}"),
                     );
                 }
                 let mut unset = Vec::new();
@@ -3007,6 +3058,9 @@ struct Sim<'a> {
     cur: BTreeMap<u64, ItemState>,
     new: Vec<NewItem>,
     handles: BTreeMap<String, usize>,
+    /// handles whose create was refused: a later op naming one adds no
+    /// "not defined" problem of its own (FT-1013)
+    failed_handles: BTreeSet<String>,
     reads: BTreeMap<u64, u32>,
     /// the version of each existing item after the earlier ops of this plan
     /// (read version plus one per write); a later op may omit its version
@@ -3156,10 +3210,17 @@ impl<'a> Sim<'a> {
             return false;
         };
         if it.voided {
-            self.err(
-                path,
-                "not_found",
-                format!("{} was undone and no longer exists", self.id_s(id)),
+            // voided, not undone: its history still reads (FT-1003)
+            self.errp(
+                Problem::new(
+                    path,
+                    "not_found",
+                    format!(
+                        "{} is voided: hidden, and no op changes it; its history still reads",
+                        self.id_s(id)
+                    ),
+                )
+                .fix("undo does not reverse a void; ask Flynn if it must come back"),
             );
             return false;
         }
@@ -3184,6 +3245,8 @@ impl<'a> Sim<'a> {
             }
             Ref::Handle(h) => match self.handles.get(h) {
                 Some(i) => Some(Tgt::New(*i)),
+                // its create was refused, and says why: no echo here
+                None if self.failed_handles.contains(h) && !self.r.problems.is_empty() => None,
                 None => {
                     let msg = if before == usize::MAX {
                         format!("handle {h} is not defined in this batch")
@@ -3951,6 +4014,10 @@ impl<'a> Sim<'a> {
         resolution: &Option<String>,
     ) {
         self.add_count("create");
+        // failed until the handle is defined below
+        if let Some(h) = handle {
+            self.failed_handles.insert(h.clone());
+        }
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
@@ -4119,6 +4186,7 @@ impl<'a> Sim<'a> {
         });
         if let Some(h) = handle {
             self.handles.insert(h.clone(), idx);
+            self.failed_handles.remove(h);
         }
         for (li, (ty, t)) in ltgt.iter().enumerate() {
             self.lchanges.push(Change::Add {
@@ -4270,6 +4338,9 @@ impl<'a> Sim<'a> {
     /// An op on an item this batch creates, named by its handle.
     fn on_new(&mut self, i: usize, path: &str, handle: &str, act: &NewAct) {
         let Some(&idx) = self.handles.get(handle) else {
+            if self.failed_handles.contains(handle) && !self.r.problems.is_empty() {
+                return;
+            }
             self.err(
                 format!("{path}/id"),
                 "invalid_argument",
@@ -4988,6 +5059,16 @@ impl<'a> Sim<'a> {
         if !self.target(id, expected, path, all_fields(), true) {
             return;
         }
+        // before the apply that cannot be taken back; TRON keeps one per
+        // plan and drops those of an undo's own voids
+        self.warnings.push(Warning {
+            path: path.to_owned(),
+            code: "void_is_final",
+            message: "a void cannot be undone: undo does not reverse it and no op brings a voided item back; check the items in the preview first".into(),
+            score: None,
+            rule: None,
+            gem: None,
+        });
         let open_children: Vec<String> = self
             .view
             .children
@@ -6778,6 +6859,7 @@ fn plan_inner(
         cur: overlay.items,
         new: overlay.new,
         handles,
+        failed_handles: BTreeSet::new(),
         reads: BTreeMap::new(),
         inplan: BTreeMap::new(),
         inplan_read: BTreeMap::new(),

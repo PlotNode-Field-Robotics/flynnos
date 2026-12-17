@@ -449,7 +449,7 @@ pub(crate) fn expand(
                 &at,
                 "not_supported",
                 format!(
-                    "rc-{rc} has {}, which cannot be undone yet; undo covers create, update, move, close, reopen, tag, untag, link and unlink, and nothing was undone",
+                    "rc-{rc} has {}, which undo cannot reverse; undo covers create, update, move, close, reopen, tag, untag, link and unlink, and nothing was undone",
                     list.join(", ")
                 ),
             )

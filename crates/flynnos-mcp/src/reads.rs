@@ -979,6 +979,16 @@ where
         let mut filter = filter;
         // ids and codes in any case, as get takes them (FT-940)
         flynnos_items::query::normalize_filter(&**self.store.schema(), &mut filter);
+        // FT-861: notes. `about` is an about link out of the item (the notes
+        // about FT-5); `author` takes mine (Flynn's) and agents beside a name
+        let about = filter.remove("about");
+        if let Some(a) = filter.get_mut("author") {
+            match a.as_str() {
+                Some("mine") => *a = json!("flynn"),
+                Some("agents") => *a = json!({"exists": true, "ne": "flynn"}),
+                _ => {}
+            }
+        }
         // FT-803: touched is the reader's own key, read from the history
         let touched = match filter.remove("touched") {
             None => None,
@@ -1038,6 +1048,36 @@ where
         let link_table = self.store.schema().link_table();
         let link_types = link_table.names();
         let mut links: Vec<LinkWant> = Vec::new();
+        if let Some(a) = about {
+            // an item id in any case, as get takes it (FT-940)
+            let id = |s: &str| {
+                let s = s.trim();
+                if s.contains(':') {
+                    s.to_owned()
+                } else {
+                    s.to_ascii_uppercase()
+                }
+            };
+            let w = match a {
+                Value::String(s) => Ok(json!({"type": "about", "to": id(&s)})),
+                Value::Object(mut o) if !o.contains_key("type") => {
+                    if let Some(Value::String(s)) = o.get_mut("to") {
+                        *s = id(s);
+                    }
+                    o.insert("type".into(), json!("about"));
+                    Ok(Value::Object(o))
+                }
+                _ => Err(()),
+            };
+            match w.map(|w| LinkWant::parse("link", &w, &link_types)) {
+                Ok(Ok(l)) => links.push(l),
+                Ok(Err(m)) => errs.push(aerr("/filter/about", m)),
+                Err(()) => errs.push(aerr(
+                    "/filter/about",
+                    "about takes an id such as \"FT-5\" (the notes about it), or {\"exists\":true}",
+                )),
+            }
+        }
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
                 return Err(FindErr::new(
@@ -1065,6 +1105,20 @@ where
                     )
                 } else if let Some(n) = near_field(k, &scoped).or_else(|| near_field(k, &known)) {
                     format!("unknown filter key {k}; did you mean {n}?")
+                } else if matches!(
+                    k.as_str(),
+                    "seen" | "unseen" | "text" | "state" | "kinds" | "order"
+                ) {
+                    // a query argument put in the filter (FT-890)
+                    let arg = if k == "unseen" { "seen" } else { k.as_str() };
+                    format!(
+                        "unknown filter key {k}; {arg} is an argument of the query, next to filter, not inside it"
+                    )
+                } else if scoped.len() > 60 {
+                    // never hundreds of names (FT-890)
+                    format!(
+                        "unknown filter key {k}; keys are the fields of the kinds asked for (get @kinds), name kinds to narrow them"
+                    )
                 } else {
                     format!("unknown filter key {k}; keys: {}", scoped.join(", "))
                 };
@@ -1375,6 +1429,13 @@ where
                     if !val.is_null() || PSEUDO.contains(&f.as_str()) {
                         r.insert(f, val);
                     }
+                }
+                // who wrote a note is on every row (FT-861): flynn or the agent
+                if sel.is_none() && it.kind == flynnos_records::kinds::NOTE {
+                    r.insert(
+                        "author".into(),
+                        json!(flynnos_records::note_author(v, it)),
+                    );
                 }
                 if let Some(a) = acts.as_ref().and_then(|a| a.get(&it.id)) {
                     r.insert("touched".into(), json!(a));
@@ -2040,6 +2101,28 @@ where
                 }
             },
         };
+        // a marker past the head was never handed out: refused as brief
+        // refuses it, not answered with an empty feed (FT-885)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief or history returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[aerr("/since", "use a marker a brief or history returned")],
+                );
+            }
+        }
         let digest = args.get("digest").and_then(Value::as_bool).unwrap_or(false);
         if digest {
             return self.history_digest(since, limit, max_bytes);
@@ -2632,7 +2715,11 @@ fn is_day(w: &Value) -> bool {
 /// Rewrite an `updated` or `created` filter so every bound is ms. A bare
 /// date with eq (or alone) means that whole home-zone day, ne any other day
 /// (FT-570): they become the reader's own `_within` / `_outside`.
-fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+pub(crate) fn norm_time(
+    key: &str,
+    f: &Value,
+    zone: &flynnos_platform::HomeZone,
+) -> Result<Value, String> {
     let day = |w: &Value| -> Result<Value, String> {
         Ok(json!([
             time_ms(key, w, zone, false)?,

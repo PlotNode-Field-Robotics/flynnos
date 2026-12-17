@@ -30,12 +30,12 @@ For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head n
 
 With `digest` you get `digest: true`, `total`, `shown`, `items` and `marker`. Each row has `id`, `kind`, `subject`, `n` (how many entries), `ops` (each op name with its count, comments included), and when they apply `created`, `status` (`from` and `to`; only `to` for an item created in that time), `closed` (the resolution), `reopened` and `voided`. Rows come in the order of each item's newest change. Checkpoints are left out. A cut digest says `truncated`: raise `limit` or `max_bytes` for the rest (a later `since` would leave out the earlier changes of the items not shown).
 
-An answer that was cut says `truncated` and gives its cursor. Oldest first (the feed, or `id` with `since`) gives `next_since`: send it as `since` next. One item newest first gives `next_before`: send it as `before` for older entries. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and, when cut, `truncated` and `next_before`, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
+An answer that was cut says `truncated` and gives its cursor. Oldest first (the feed, or `id` with `since`) gives `next_since`: send it as `since` next. Which to follow: `next_since` (the last entry shown) while the answer is cut; once it is not cut, `marker` (the head) is where the next call starts. One item newest first gives `next_before`: send it as `before` for older entries. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and, when cut, `truncated` and `next_before`, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
 
 ## When it fails
 
 - `not_found`: the item does not exist, or with `ids`, none of them do. Find the id with [find](../mcp-tool/find.md).
-- `invalid_argument` on `/since` or `/before`: it is not a marker (or, for `since`, a date or time). Markers look like `"m:120"`.
+- `invalid_argument` on `/since` or `/before`: it is not a marker (or, for `since`, a date or time). Markers look like `"m:120"`. A `since` past the head (a marker never handed out) is refused too; `error.head` is the head now.
 - `invalid_argument` on `/digest`: sent with `id`, `ids` or `before`.
 - `invalid_argument` on `/before`: sent without `id` or `ids`, or with `since`.
 - `invalid_argument`: `ids` combined with `id` or `since`, or a `max_bytes` too small for that many ids (the message gives the minimum).

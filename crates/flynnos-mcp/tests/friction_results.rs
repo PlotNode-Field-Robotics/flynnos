@@ -252,7 +252,8 @@ fn an_update_that_does_not_qualify_goes_to_plan() {
         json!([{"op":"update","id":id,"set":{"priority":1}}]),
         json!([{"op":"update","targets":{(id.clone()):v},"set":{"priority":1}}]),
         json!([{"op":"update","where":{"filter":{"status":"todo"}},"set":{"priority":1}}]),
-        json!([{"op":"close","id":id,"expected_version":v}]),
+        // a close with no version (one with a version goes inline, FT-946)
+        json!([{"op":"close","id":id}]),
         // a kind change keeps its preview
         json!([{"op":"update","id":id,"expected_version":v,"set":{"kind":"idea"}}]),
     ];
