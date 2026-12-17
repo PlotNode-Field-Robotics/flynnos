@@ -157,7 +157,7 @@ fn the_instructions_are_the_fixed_wake_contract() {
             "{} chars",
             text.chars().count()
         );
-        assert_eq!(text.chars().count(), 454);
+        assert_eq!(text.chars().count(), 442);
         // pinned here: changing the contract means changing this test
         assert_eq!(text, WAKE_TEXT);
         assert_eq!(text, flynnos_mcp::server_instructions());
