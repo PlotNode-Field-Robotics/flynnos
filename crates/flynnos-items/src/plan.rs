@@ -4208,9 +4208,9 @@ impl<'a> Sim<'a> {
         ));
         let new_tags = tag_list(fields.get("tags"));
         if !new_tags.is_empty() {
-            let tw = self
-                .schema
-                .tag_warnings(self.view, &new_tags, &format!("{path}/fields/tags"));
+            let tw =
+                self.schema
+                    .tag_warnings(self.view, &ks, &new_tags, &format!("{path}/fields/tags"));
             self.warnings.extend(tw);
         }
         let idx = self.new.len();
@@ -4559,7 +4559,7 @@ impl<'a> Sim<'a> {
                     after.insert("tags".into(), Value::Array(merged));
                 }
                 if self.store_new_fields(path, idx, after).is_some() {
-                    let tw = self.schema.tag_warnings(self.view, &add, path);
+                    let tw = self.schema.tag_warnings(self.view, &ks, &add, path);
                     self.warnings.extend(tw);
                     let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
                     self.warnings.extend(nw);
@@ -4861,9 +4861,9 @@ impl<'a> Sim<'a> {
                 .filter(|x| !had.contains(x))
                 .collect();
             if !added.is_empty() {
-                let tw = self
-                    .schema
-                    .tag_warnings(self.view, &added, &format!("{path}/set/tags"));
+                let tw =
+                    self.schema
+                        .tag_warnings(self.view, &ks, &added, &format!("{path}/set/tags"));
                 self.warnings.extend(tw);
             }
         }
@@ -5294,7 +5294,7 @@ impl<'a> Sim<'a> {
         } else {
             c.fields.insert("tags".into(), Value::Array(merged));
         }
-        let tw = self.schema.tag_warnings(self.view, &add, path);
+        let tw = self.schema.tag_warnings(self.view, &ks, &add, path);
         self.warnings.extend(tw);
         let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
         self.warnings.extend(nw);
