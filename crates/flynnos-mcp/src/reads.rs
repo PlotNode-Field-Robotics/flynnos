@@ -1882,6 +1882,14 @@ where
                     .filter(|it| !schema.quiet(&it.kind))
                     .for_each(&mut consider),
             }
+            // links others made to it are its history too (FT-897)
+            if let Some(i) = id {
+                all.extend(
+                    self.inbound_link_rows(v, i)
+                        .into_iter()
+                        .filter(|(s, _)| in_range(*s)),
+                );
+            }
             // comments are entries too, as brief shows them (FT-580): in full
             // for one item, cut short in the whole feed
             let comments: Vec<&Comment> = match id {
@@ -1981,7 +1989,41 @@ where
                 .into_iter()
                 .map(|(s, _, j)| (s, j)),
         );
+        all.extend(self.inbound_link_rows(v, it.id));
         all
+    }
+
+    /// Links made or removed on another item that point at `id` (FT-897):
+    /// the source's entry, told from this end (`id` is this item, `from`
+    /// the item the link starts at). A link from an item to itself is in
+    /// its own history already.
+    pub(crate) fn inbound_link_rows(&self, v: &View, id: u64) -> Vec<(u64, Value)> {
+        use flynnos_items::model::id_of_ref;
+        let mut out = Vec::new();
+        for r in v.links.records() {
+            if id_of_ref(&r.to) != Some(id) {
+                continue;
+            }
+            let Some(from) = id_of_ref(&r.from).filter(|f| *f != id) else {
+                continue;
+            };
+            let Some(src) = v.items.get(&from) else {
+                continue;
+            };
+            let seqs = [Some(r.seq), r.removed.as_ref().map(|x| x.seq)];
+            for h in src.history.iter().filter(|h| seqs.contains(&Some(h.seq))) {
+                let mut j = self.hist_json_pub(v, from, h);
+                j["id"] = json!(id_str(self, v, id));
+                j["from"] = json!(id_str(self, v, from));
+                j["inbound"] = json!(true);
+                if let Some(o) = j.as_object_mut() {
+                    // the version is the source item's, not this one's
+                    o.remove("v");
+                }
+                out.push((h.seq, j));
+            }
+        }
+        out
     }
 
     /// A comment as a history entry (FT-580): the same shape brief's
