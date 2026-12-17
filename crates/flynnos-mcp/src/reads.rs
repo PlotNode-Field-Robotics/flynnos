@@ -1606,6 +1606,16 @@ where
                                 let all = scan.get_or_insert_with(|| crate::gem_marks::scan(self, v));
                                 j["fields"]["favourites"] = json!(crate::gem_marks::favourites(all));
                             }
+                            // FT-942: version rows say when in the home zone too
+                            if r.starts_with("@codex/versions/")
+                                && let Some(rows) = j["fields"]["versions"].as_array_mut()
+                            {
+                                for row in rows {
+                                    if let Some(t) = row["at"].as_i64() {
+                                        row["t_local"] = json!(self.local(t));
+                                    }
+                                }
+                            }
                             // Flynn's marks on a manual page come after it, in their
                             // own part, within what is left of the budget (FT-717)
                             if r.starts_with(crate::gem_pages::PAGE_PREFIX) {
