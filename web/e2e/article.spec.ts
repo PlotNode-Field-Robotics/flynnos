@@ -302,3 +302,26 @@ test('the lightbox walks every picture on the page and closes with Escape', asyn
   await page.keyboard.press('Escape');
   await expect(lb).toBeHidden();
 });
+
+test('two sources that give different values for one fact are flagged, and the chips filter the claims', async ({ page }) => {
+  const claims = [
+    { text: 'Reading speed is Low 4/s, Mid 16/s, High 65/s.', mark: 'source-says', applies: { model: 'SYN-100' }, source: 'https://vendor.test/manual.pdf (ch. 3)', at: null },
+    { text: 'The product page gives 60 readings/s.', mark: 'source-says', applies: { model: 'SYN-100' }, source: 'https://vendor.test/product', at: null },
+    { text: 'Display refresh is 3 per second.', mark: 'source-says', applies: {}, source: 'https://vendor.test/manual.pdf (ch. 6)', at: null },
+    { text: 'Seen with the lid off', mark: 'flynn-saw', applies: {}, source: null, at: null },
+  ];
+  await open(page, { ...article, article: { ...article.article, claims } });
+  const rows = page.getByTestId('claim');
+  // 65 vs 60 from two documents; two chapters of one manual are not two sources
+  await expect(page.getByTestId('claim-differ')).toHaveCount(2);
+  await expect(rows.nth(1)).toContainText('Differs from');
+  await expect(rows.nth(2).getByTestId('claim-differ')).toHaveCount(0);
+  // a web source is a link to its address
+  await expect(rows.nth(1).getByRole('link', { name: 'vendor.test' })).toHaveAttribute('href', 'https://vendor.test/product');
+  await page.getByRole('button', { name: /^Sources differ/ }).click();
+  await expect(rows).toHaveCount(2);
+  await page.getByRole('button', { name: /^Flynn saw/ }).click();
+  await expect(rows).toHaveCount(1);
+  await page.getByRole('button', { name: /^All/ }).click();
+  await expect(rows).toHaveCount(4);
+});
