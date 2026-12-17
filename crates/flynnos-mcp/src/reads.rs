@@ -991,6 +991,20 @@ where
                     )
                 } else if let Some(n) = near_field(k, &scoped).or_else(|| near_field(k, &known)) {
                     format!("unknown filter key {k}; did you mean {n}?")
+                } else if matches!(
+                    k.as_str(),
+                    "seen" | "unseen" | "text" | "state" | "kinds" | "order"
+                ) {
+                    // a query argument put in the filter (FT-890)
+                    let arg = if k == "unseen" { "seen" } else { k.as_str() };
+                    format!(
+                        "unknown filter key {k}; {arg} is an argument of the query, next to filter, not inside it"
+                    )
+                } else if scoped.len() > 60 {
+                    // never hundreds of names (FT-890)
+                    format!(
+                        "unknown filter key {k}; keys are the fields of the kinds asked for (get @kinds), name kinds to narrow them"
+                    )
                 } else {
                     format!("unknown filter key {k}; keys: {}", scoped.join(", "))
                 };
@@ -2394,7 +2408,11 @@ fn is_day(w: &Value) -> bool {
 /// Rewrite an `updated` or `created` filter so every bound is ms. A bare
 /// date with eq (or alone) means that whole home-zone day, ne any other day
 /// (FT-570): they become the reader's own `_within` / `_outside`.
-fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+pub(crate) fn norm_time(
+    key: &str,
+    f: &Value,
+    zone: &flynnos_platform::HomeZone,
+) -> Result<Value, String> {
     let day = |w: &Value| -> Result<Value, String> {
         Ok(json!([
             time_ms(key, w, zone, false)?,
