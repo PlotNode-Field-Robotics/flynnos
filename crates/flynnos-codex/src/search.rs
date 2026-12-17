@@ -229,7 +229,7 @@ impl<'v> Index<'v> {
             .map(|(score, d, _)| {
                 let it = &self.view.items[&d.id];
                 let mut j = json!({"id": display(it.id), "title": text(it, "title"),
-                    "v": it.version, "score": (score * 100.0).round() / 100.0});
+                    "v": format!("v:{}", it.version), "score": (score * 100.0).round() / 100.0});
                 if let Some(a) = text(it, "area") {
                     j["area"] = json!(a);
                 }
@@ -470,7 +470,7 @@ pub fn related(view: &View, id: u64, limit: usize) -> Value {
         }
         out.push((
             score,
-            json!({"id": display(d.id), "title": text(it, "title"), "v": it.version,
+            json!({"id": display(d.id), "title": text(it, "title"), "v": format!("v:{}", it.version),
                 "score": (score * 100.0).round() / 100.0, "why": why}),
         ));
     }

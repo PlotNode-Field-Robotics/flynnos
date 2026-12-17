@@ -452,6 +452,7 @@ pub fn error(
             err[k] = v.clone();
         }
     }
+    version_tokens(&mut err);
     if !args.is_empty() {
         err["argument_errors"] = args
             .iter()
@@ -469,6 +470,20 @@ pub fn error(
     let mut r = CallToolResult::structured_error(sc);
     r.content = vec![ContentBlock::text(text)];
     r
+}
+
+/// A problem's or conflict row's `have` and `expected` versions as the
+/// token every other answer uses (`v:3`), never a bare number (FT-942).
+fn version_tokens(err: &mut Value) {
+    for list in ["problems", "conflicts"] {
+        for p in err[list].as_array_mut().into_iter().flatten() {
+            for k in ["have", "expected"] {
+                if let Some(n) = p.get(k).and_then(Value::as_u64) {
+                    p[k] = json!(format!("v:{n}"));
+                }
+            }
+        }
+    }
 }
 
 /// Input of a write tool refused: write-result/0.2 with `not_applied`. The
@@ -493,6 +508,7 @@ pub fn write_refused(
             err[k] = v.clone();
         }
     }
+    version_tokens(&mut err);
     let sc = json!({"mws": mws, "error": err});
     let text = format!(
         "Not applied ({code}); nothing was written.\n{}",
