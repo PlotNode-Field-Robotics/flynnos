@@ -1242,6 +1242,24 @@ where
             .collect();
         o.insert("linked_from".into(), json!(inbound));
         let att = crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
+        // FT-1050: a file with one version is all in its attachment row;
+        // the work view lists it once (full keeps both)
+        if view == "work"
+            && !att.is_empty()
+            && let Some(Value::Array(files)) =
+                o.get_mut("computed").and_then(|c| c.get_mut("files"))
+        {
+            files
+                .retain(|f| f["versions"].as_u64().unwrap_or(1) > 1 || f.get("prunable").is_some());
+            if files.is_empty()
+                && let Some(Value::Object(c)) = o.get_mut("computed")
+            {
+                c.remove("files");
+                if c.is_empty() {
+                    o.remove("computed");
+                }
+            }
+        }
         if !att.is_empty() || view == "full" {
             o.insert("attachments".into(), json!(att));
         }

@@ -249,3 +249,60 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     let s = get(&t, "@codex/search/bootloader", "full");
     assert_eq!(s["fields"]["count"], 1, "{s}");
 }
+
+/// FT-1050: a page with files lists each file once in the work view, and
+/// a byte budget cuts the file rows before the body.
+#[test]
+fn files_are_listed_once_and_cut_before_the_body() {
+    let t = boot("files1050");
+    let mut ops = vec![json!({"op":"create","kind":"article","as":"$a","fields":{
+        "title":"Photos","body":"word ".repeat(300)}})];
+    for i in 0..6u8 {
+        let b64 = b64(&[i + 1; 64]);
+        let up = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64,"filename":format!("photo-{i}.jpg")}],
+                "idempotency_key":format!("key-up-1050-{i}")}),
+        );
+        let blob = up["data"]["blobs"][0]["blob"].clone();
+        ops.push(json!({"op":"attach","id":"$a","blob":blob,"filename":format!("photo-{i}.jpg")}));
+    }
+    t.apply(json!(ops), "key-apply-001050");
+    let it = get(&t, "CDX-1", "work");
+    assert_eq!(it["attachments"].as_array().map(Vec::len), Some(6), "{it}");
+    assert!(it["computed"].get("files").is_none(), "{it}");
+    // full keeps the version list
+    let full = get(&t, "CDX-1", "full");
+    assert_eq!(
+        full["computed"]["files"].as_array().map(Vec::len),
+        Some(6),
+        "{full}"
+    );
+    // a budget: file rows go first, the body stays
+    let r = t.ok(
+        "get",
+        json!({"ids":["CDX-1"],"view":"work","max_bytes":2500}),
+    );
+    let it = &r["items"][0];
+    assert!(
+        r.to_string().len() <= 2_900,
+        "{} bytes: {r}",
+        r.to_string().len()
+    );
+    assert_eq!(it["cut"]["attachments"]["total"], 6, "{r}");
+    // the body is cut only once no file row is left
+    if it["cut"].get("body").is_some() {
+        assert_eq!(it["cut"]["attachments"]["shown"], 0, "{r}");
+    }
+    // with more room the whole body comes, the file rows cut
+    let r = t.ok(
+        "get",
+        json!({"ids":["CDX-1"],"view":"work","max_bytes":4000}),
+    );
+    let it = &r["items"][0];
+    assert_eq!(it["fields"]["body"].as_str().unwrap().len(), 1500, "{r}");
+    assert!(
+        it["cut"]["attachments"]["shown"].as_u64().unwrap() < 6,
+        "{r}"
+    );
+}
