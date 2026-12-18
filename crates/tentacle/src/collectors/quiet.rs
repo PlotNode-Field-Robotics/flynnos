@@ -152,7 +152,7 @@ pub struct Quiet {
 /// "/core/info access from ..._tentacle"). Only these fixed shapes: the
 /// periodic system checks, autofix and evaluation passes, host information
 /// reloads, update-data fetches, backup file counts and the Tentacle's own
-/// info polls. A restart, stop, download or any other Supervisor line is
+/// info polls (the seven fixed paths it reads, no other). A restart, stop, download or any other Supervisor line is
 /// not here (FT-1135).
 pub const HA_SUPERVISOR_ROUTINE: &[&str] = &[
     "*INFO (*) [supervisor.resolution.checks.base] Run check for *",
@@ -166,7 +166,13 @@ pub const HA_SUPERVISOR_ROUTINE: &[&str] = &[
     "*INFO (*) [supervisor.host.manager] Host information reload completed*",
     "*INFO (*) [supervisor.updater] Fetching update data from *",
     "*INFO (*) [supervisor.backups.manager] Found * backup files*",
-    "*INFO (*) [supervisor.api.middleware.security] /*/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /host/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /os/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /core/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /supervisor/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /resolution/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /backups/info access from *_flynnos_tentacle*",
 ];
 
 /// How an SSH daemon words a connection it ended before login, ahead of

@@ -55,8 +55,10 @@ quiet_ssh_sources: []                            # optional: peer addresses to i
   lines (`app_core_ssh`, and `addon_core_ssh` on an older Supervisor), which Home
   Assistant logs at error priority. Empty (the default) drops nothing. Lines that
   name a user, any other text, and real warnings and errors are always kept.
-- The app also leaves out its own startup and status lines and the Supervisor's
-  routine `INFO` lines, so they do not become incidents.
+- The app also leaves out its own startup and status lines, the Supervisor's
+  routine `INFO` lines (including the app's own polls of its info endpoints), the
+  battery monitor's per-sample `INFO` lines and Mosquitto's routine lines, so
+  they do not become incidents. Warnings, errors and failures are always kept.
 - On start the app writes `/data/tentacle.toml` from these options and the
   shipped HA profile (`crates/tentacle/dist/ha-app/tentacle.ha-app.toml`), checks
   it, and stops with a clear log line if anything is wrong.

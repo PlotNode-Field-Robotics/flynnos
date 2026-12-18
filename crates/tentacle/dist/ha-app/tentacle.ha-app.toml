@@ -54,36 +54,43 @@ directory = "/var/log/journal"
 # passes through as it is.
 # - bluetoothd logs a battery monitor's retry as an error twice a minute;
 #   the summary is a warning, so a burst still shows.
-# - the battery monitor says "connected" for every sample, and logs each
-#   sample's cell volts, pack reading and timing at info (about 290 an
-#   hour); a failed read (ERROR or WARNING) is never counted.
-# - Mosquitto logs every local client's connect and clean close.
 # Peer addresses whose SSH "Connection closed by <addr> port N [preauth]"
 # lines are dropped: this home's own health check (FT-1134). The app's
 # `quiet_ssh_sources` option fills the list (tentacle-config.sh); the
 # shipped template leaves it empty, so no address is in the repository.
 quiet_ssh_sources = []
-# Routine lines from the HA containers, dropped at info and below (FT-1135).
-# Only known-routine patterns: warnings, errors and any line that mentions a
-# failure are always kept (collectors::quiet). The Supervisor's periodic
-# system checks, autofix and evaluation passes, host information reloads,
-# update-data fetches and the Tentacle's own endpoint polls are dropped by
-# a fixed list in the code (quiet::HA_SUPERVISOR_ROUTINE); these patterns
-# add its app-store refresh and load lines.
+# Routine INFO lines from the HA containers, dropped (FT-1135). Each rule names
+# the container and the exact shape; a line counts at the level it names
+# (container stdout reaches the journal at error priority), so a rule only
+# drops INFO and below. Warnings, errors, anything at its own level of warning
+# or worse, and any line that mentions a failure are always kept
+# (collectors::quiet). The Supervisor's periodic system checks, autofix and
+# evaluation passes, host information reloads, update-data fetches and the
+# Tentacle app's own polls of its seven info endpoints are dropped by a fixed
+# list in the code (quiet::HA_SUPERVISOR_ROUTINE); these rules add:
+# - the Supervisor's app-store refresh and load lines;
+# - the battery monitor's per-sample info lines: connected, cell volts, pack
+#   reading, timing, device info, Bluetooth diagnostics (rssi) and the Bleak
+#   stack line (about 290 an hour); its ERROR and WARNING lines stay;
+# - Mosquitto's periodic database save and every local client's connect and
+#   clean close.
 extra_quiet_lines = [
-  { identifier = "*", message = "*INFO (*) [supervisor.api.middleware.security] /* access from *_flynnos_tentacle*" },
-  { identifier = "*", message = "*INFO (*) [supervisor.store.git] Update app * repository from *" },
-  { identifier = "*", message = "*INFO (*) [supervisor.store] Loading apps from store: *" },
+  { identifier = "hassio_supervisor", message = "*INFO (*) [supervisor.store.git] Update app * repository from *" },
+  { identifier = "hassio_supervisor", message = "*INFO (*) [supervisor.store] Loading apps from store: *" },
+  { identifier = "*_batmon", message = "*INFO [sampling] connected bms *" },
+  { identifier = "*_batmon", message = "*INFO [sampling] *volt=[*" },
+  { identifier = "*_batmon", message = "*INFO [sampling] *BmsSampl(*" },
+  { identifier = "*_batmon", message = "*INFO [sampling] *times: connect=*" },
+  { identifier = "*_batmon", message = "*INFO [sampling] *device info: DeviceInfo(*" },
+  { identifier = "*_batmon", message = "*INFO [bt] bt_diagnostics *seen rssi=*" },
+  { identifier = "*_batmon", message = "*INFO [sampling] *stack: Bleak *" },
+  { identifier = "*_core_mosquitto", message = "*Saving in-memory database to /data//mosquitto.db." },
+  { identifier = "*_core_mosquitto", message = "*: New connection from * on port *" },
+  { identifier = "*_core_mosquitto", message = "*: Client * disconnected: connection closed by client." },
 ]
 rollup_window_s = 300
 rollup_lines = [
   { name = "bluetooth no matching connection", identifier = "bluetoothd", message = "No matching connection for device*", upto = "error", level = "warning" },
-  { name = "battery monitor connected", identifier = "*batmon*", message = "*INFO [sampling] connected bms *" },
-  { name = "battery monitor cell volts", identifier = "*batmon*", message = "*INFO [sampling] *volt=[*" },
-  { name = "battery monitor sample", identifier = "*batmon*", message = "*INFO [sampling] *BmsSampl(*" },
-  { name = "battery monitor timing", identifier = "*batmon*", message = "*INFO [sampling] *times: connect=*" },
-  { name = "mqtt new connection", identifier = "*mosquitto*", message = "*: New connection from * on port *" },
-  { name = "mqtt client closed", identifier = "*mosquitto*", message = "*: Client * disconnected: connection closed by client." },
 ]
 # Python tracebacks printed one line at a time: the body lines are
 # counted; the error line before them and the exception after are kept.
