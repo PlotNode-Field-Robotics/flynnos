@@ -1462,7 +1462,7 @@ where
         o.insert("blocked_by".into(), json!(blockers));
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
-            "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
+            "last": cs.and_then(|c| c.last()).map(|c| json!({"comment": format!("cm-{}", c.no), "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
         self.notes_part(v, it, sel, &mut o);
         // the work view leaves out what says "nothing here" (FT-1014): no
         // links, backlinks, blockers, claim, parent or comments; full keeps all

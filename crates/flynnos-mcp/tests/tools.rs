@@ -773,7 +773,7 @@ fn links_are_records_with_ids_and_a_voided_end_is_listed_as_dangling() {
     );
     let b = t.ok("brief", json!({}), &a);
     assert_eq!(b["dangling_total"], 1);
-    assert_eq!(b["dangling"][0]["link"], "LK-1");
+    assert_eq!(b["dangling"][0]["lk"], "LK-1");
     assert_eq!(b["dangling"][0]["gone"], "FT-3");
     assert_eq!(
         b["dangling"][0]["fix"],

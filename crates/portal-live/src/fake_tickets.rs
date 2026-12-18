@@ -150,7 +150,7 @@ impl Fake {
             "id": id(n), "v": format!("v:{}", it.v), "kind": it.kind, "state": if it.closed {"closed"} else {"open"},
             "fields": it.fields, "blocked_by": [], "children": [], "claim": null,
             "computed": {"group": if it.closed {"done"} else {"todo"}, "lane": it.lane(), "overdue": false, "ready": true, "urgency": 1.0},
-            "comments": {"count": count, "last": last.map(|(_, b)| json!({"no": count, "by": "portal", "t_local": "2026-12-06T15:30:00.000-07:00", "body": b}))},
+            "comments": {"count": count, "last": last.map(|(_, b)| json!({"comment": format!("cm-{count}"), "agent": "portal", "t_local": "2026-12-06T15:30:00.000-07:00", "body": b}))},
             "created": {"agent": "claude", "t_local": "2026-12-06T09:00:00.000-07:00"},
             "updated": {"agent": "claude", "t_local": "2026-12-06T09:00:00.000-07:00"},
             "links": [], "linked_from": [],

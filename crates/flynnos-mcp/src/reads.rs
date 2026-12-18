@@ -618,7 +618,7 @@ where
                 let r = v.links.get(n)?;
                 let mut j = json!({"id": r.display(), "what": "link", "type": r.ty,
                     "from": r.from.to_string(), "to": r.to.to_string(),
-                    "by": r.by, "t": r.at, "t_local": self.local(r.at), "live": r.live()});
+                    "agent": r.by, "t": r.at, "t_local": self.local(r.at), "live": r.live()});
                 if let Some(x) = &r.note {
                     j["note"] = json!(x);
                 }
@@ -628,7 +628,7 @@ where
                 let c = v.comments.values().flatten().find(|c| c.no == n)?;
                 Some(
                     json!({"id": format!("cm-{n}"), "what": "comment", "item": id_str(self, v, c.item),
-                    "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}),
+                    "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}),
                 )
             }
             "rc" => {
@@ -639,7 +639,7 @@ where
                     }
                 });
                 Some(
-                    json!({"id": format!("rc-{n}"), "what": "receipt", "by": j.meta.agent,
+                    json!({"id": format!("rc-{n}"), "what": "receipt", "agent": j.meta.agent,
                     "session": j.meta.session, "t": j.meta.t, "t_local": self.local(j.meta.t),
                     "items": items}),
                 )
@@ -2977,7 +2977,7 @@ where
     /// A comment as a history entry (FT-580): the same shape brief's
     /// changes show, with its number and receipt; `cut` shortens the body.
     fn comment_row(&self, v: &View, c: &Comment, cut: Option<usize>) -> Value {
-        let mut o = json!({"seq": c.seq, "op": "comment", "no": c.no, "t": c.meta.t,
+        let mut o = json!({"seq": c.seq, "op": "comment", "comment": format!("cm-{}", c.no), "t": c.meta.t,
             "t_local": self.local(c.meta.t), "agent": c.meta.agent, "session": c.meta.session,
             "receipt": format!("rc-{}", c.meta.rc), "id": id_str(self, v, c.item), "body": c.body});
         if let Some(n) = cut
@@ -3018,7 +3018,7 @@ where
                     let mut r = json!({"seq": e.seq, "op": "release", "t": e.meta.t,
                         "t_local": self.local(e.meta.t), "agent": e.meta.agent,
                         "session": e.meta.session, "receipt": format!("rc-{}", e.meta.rc),
-                        "id": id_str(self, v, item), "claim": claim, "by": e.meta.agent});
+                        "id": id_str(self, v, item), "claim": claim});
                     if let Some(x) = &e.reason {
                         r["reasons"] = json!([x]);
                     }

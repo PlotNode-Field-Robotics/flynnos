@@ -174,7 +174,20 @@ impl Card {
         kid: Option<String>,
         sign: Option<&dyn Fn(&[u8]) -> String>,
     ) -> Result<Card, CardError> {
-        let most = input.rules.len().min(MAX_RULES_TOP);
+        Card::fit_top(input, kid, sign, MAX_RULES_TOP)
+    }
+
+    /// [`Card::fit`] with at most `cap` rules in `rules_top` (a small brief
+    /// asks for none; the card is still whole and, if a key is loaded,
+    /// signed over what it carries).
+    #[allow(clippy::type_complexity)]
+    fn fit_top(
+        input: &CardInput<'_>,
+        kid: Option<String>,
+        sign: Option<&dyn Fn(&[u8]) -> String>,
+        cap: usize,
+    ) -> Result<Card, CardError> {
+        let most = input.rules.len().min(MAX_RULES_TOP).min(cap);
         for n in (0..=most).rev() {
             let mut c = Card::assemble(input, n, kid.clone());
             if let Some(s) = sign {
@@ -185,6 +198,22 @@ impl Card {
             }
         }
         Err(CardError::TooLarge)
+    }
+
+    /// An unsigned card with at most `cap` rules in `rules_top` (FT-887).
+    pub fn build_unsigned_top(input: &CardInput<'_>, cap: usize) -> Result<Card, CardError> {
+        Card::fit_top(input, None, None, cap)
+    }
+
+    /// A signed card with at most `cap` rules in `rules_top` (FT-887).
+    #[cfg(feature = "sign")]
+    pub fn build_signed_top(
+        input: &CardInput<'_>,
+        key: &CardKey,
+        cap: usize,
+    ) -> Result<Card, CardError> {
+        let f = |bytes: &[u8]| key.sign_b64(bytes);
+        Card::fit_top(input, Some(key.kid().to_string()), Some(&f), cap)
     }
 
     /// An unsigned card: `kid` and `sig` are `null`.

@@ -1233,7 +1233,7 @@ where
                         "rules_short",
                         "rules_note",
                         json!(format!(
-                            "rules cut to fit budget {budget}: safety rules in full, the rest as ids only in rules_short (get @rule/<id> reads one); brief again with budget >= {need} and no rules_v for all of them in full"
+                            "rules cut to fit budget {budget}: safety in full, the rest ids only (get @rule/<id>); budget >= {need}, no rules_v, brings all"
                         )),
                     );
                 }
@@ -1270,6 +1270,22 @@ where
         }
         if model_cut {
             cut.insert(0, "model".to_owned());
+        }
+        // FT-887: a budget so small that the never-cut parts alone do not fit
+        // gets them slimmed: the card without its rules_top (it is signed
+        // again over what it carries), the long reference sentences, the
+        // empty lists
+        if count_rules && tokens_of(&o.to_text()) > budget {
+            let slim = match cfg.card_key.as_deref() {
+                Some(k) => Card::build_signed_top(&input, k, 0),
+                None => Card::build_unsigned_top(&input, 0),
+            }
+            .or_else(|_| Card::build_unsigned_top(&input, 0));
+            if let Ok(c) = slim {
+                o.push("card", c.to_value());
+                cut.push("card.rules_top".to_owned());
+            }
+            floor_trim(&mut o, budget, &mut cut);
         }
         o.push("cut", json!(cut));
         // FT-1048: each cut part that has a read of its own says which call
@@ -1703,7 +1719,7 @@ where
             .dangling()
             .into_iter()
             .map(|d| {
-                json!({"link": format!("LK-{}", d.no), "type": d.ty,
+                json!({"lk": format!("LK-{}", d.no), "type": d.ty,
                     "from": d.from.to_string(), "to": d.to.to_string(), "gone": d.end.to_string(),
                     "fix": {"op": "unlink", "link": format!("LK-{}", d.no)}})
             })
@@ -2155,6 +2171,65 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
         o.push("status_updates", s);
     }
     cut
+}
+
+/// FT-887: what a budget too small for the never-cut parts still drops, one
+/// step at a time until the answer fits: the long reference sentences (each
+/// one call from being read), the changes digest down to three, and lists
+/// that are empty with a total of nothing. Retractions, the safety rules,
+/// the header and the lists the caller reads stay.
+fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
+    let over = |o: &Ordered| tokens_of(&o.to_text()) > budget;
+    for (block, sub) in [
+        ("devices", "use"),
+        ("codex", "read_first"),
+        ("door", "other"),
+    ] {
+        if !over(o) {
+            return;
+        }
+        if let Some(mut h) = o.get(block).cloned()
+            && let Some(m) = h.as_object_mut()
+            && m.remove(sub).is_some()
+        {
+            o.push(block, h);
+            cut.push(format!("{block}.{sub}"));
+        }
+    }
+    if !over(o) {
+        return;
+    }
+    if let Some(mut ch) = o.get("changes").cloned()
+        && let Some(d) = ch.get_mut("digest").and_then(Value::as_array_mut)
+        && d.len() > 3
+    {
+        d.truncate(3);
+        o.push("changes", ch);
+        cut.push("changes.digest".to_owned());
+    }
+    for key in [
+        "decisions_since",
+        "projects",
+        "in_progress",
+        "dangling",
+        "due_soon",
+        "stalled",
+        "overdue",
+    ] {
+        if !over(o) {
+            return;
+        }
+        let total = format!("{key}_total");
+        let empty = o
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+        let zero = o.get(&total).is_none_or(|t| t.as_u64() == Some(0));
+        if empty && zero {
+            o.remove(key);
+            o.remove(&total);
+        }
+    }
 }
 
 /// The call that reads a part the budget cut in full (FT-1048), for the

@@ -245,3 +245,60 @@ fn blocks_at_a_closed_ticket_warns_and_a_closed_ticket_is_not_blocked() {
     );
     assert!(p.to_string().contains("blocks_closed"), "{p}");
 }
+
+/// FT-998: one key name per thing across the reads: the writer is `agent`,
+/// a comment is `comment: "cm-n"`, in get, history and the work view alike.
+#[test]
+fn one_key_name_for_the_writer_and_the_comment_across_reads() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = d.make_item("task", json!({"title":"One"}), "k-b6-0801");
+    let c = d.ok(
+        "comment",
+        json!({"id": id, "body": "synthetic note", "idempotency_key": "k-b6-0802"}),
+    );
+    let cm = c["mws"]["object"]["id"].as_str().unwrap().to_owned();
+    // the work view's last comment
+    let w = d.ok("get", json!({"ids":[id],"view":"work"}));
+    let last = &w["items"][0]["comments"]["last"];
+    assert_eq!(last["comment"], json!(cm), "{w}");
+    assert_eq!(last["agent"], "a", "{w}");
+    assert!(last.get("by").is_none() && last.get("no").is_none(), "{w}");
+    // the record itself
+    let g = d.ok("get", json!({"ids":[cm]}));
+    assert_eq!(g["items"][0]["agent"], "a", "{g}");
+    assert!(g["items"][0].get("by").is_none(), "{g}");
+    // history
+    let h = d.ok("history", json!({"id":id}));
+    let row = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["op"] == "comment")
+        .unwrap_or_else(|| panic!("{h}"));
+    assert_eq!(row["comment"], json!(cm), "{h}");
+    assert_eq!(row["agent"], "a", "{h}");
+    assert!(row.get("no").is_none(), "{h}");
+}
+
+/// FT-887: a budget too small for the never-cut parts slims them: the card
+/// loses its rules_top (rules_v stays), the reference sentences go, and the
+/// answer is smaller than the same brief at a budget that keeps them.
+#[test]
+fn a_tiny_budget_slims_the_never_cut_parts() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let big = d.ok("brief", json!({"budget": 50000}));
+    let tiny = d.ok("brief", json!({"budget": 100}));
+    assert_eq!(tiny["card"]["rules_top"], json!([]), "{tiny}");
+    assert_eq!(tiny["card"]["rules_v"], big["card"]["rules_v"], "{tiny}");
+    let cut = tiny["cut"].to_string();
+    assert!(cut.contains("card.rules_top"), "{cut}");
+    assert!(tiny["door"].get("other").is_none(), "{tiny}");
+    // what the safety gate and the retractions say is still there
+    assert!(tiny.get("retractions").is_some(), "{tiny}");
+    assert!(
+        tiny["over_budget"]["tokens_est"].as_u64().unwrap() < 700,
+        "{tiny}"
+    );
+}
