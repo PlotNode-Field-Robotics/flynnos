@@ -712,7 +712,15 @@ where
             .and_then(|v| v.pointer("/error/code"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        self.note_refused(name, who, code);
+        // FT-900: where in the arguments it failed (a JSON pointer: names of
+        // fields, never their values)
+        let path = r
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.pointer("/error/problems/0/path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.note_refused_at(name, who, code, path);
     }
 
     /// May this connection read the resource `uri`? Without a narrow door
@@ -729,6 +737,10 @@ where
     /// Record a refused call on the log feed: tool, agent and code only.
     /// The transport calls this for a tool name it does not know.
     pub fn note_refused(&self, name: &str, who: &Ident, code: &str) {
+        self.note_refused_at(name, who, code, "");
+    }
+
+    fn note_refused_at(&self, name: &str, who: &Ident, code: &str, path: &str) {
         // a made-up tool name is shown short and cleaned, never in full
         let shown: String = name
             .chars()
@@ -737,12 +749,17 @@ where
             .collect();
         let name = shown.as_str();
         let agent = who.actor.as_ref().map_or("-", |a| a.agent.as_str());
-        self.logs.log(
-            "mcp",
-            iotower::Level::Warn,
-            "tool call refused",
-            &[("tool", name), ("agent", agent), ("code", code)],
-        );
+        let path: String = path
+            .chars()
+            .take(80)
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+            .collect();
+        let mut fields = vec![("tool", name), ("agent", agent), ("code", code)];
+        if !path.is_empty() {
+            fields.push(("path", path.as_str()));
+        }
+        self.logs
+            .log("mcp", iotower::Level::Warn, "tool call refused", &fields);
     }
 
     /// `get @health` (and `@system`'s `up`): the watched targets, and every

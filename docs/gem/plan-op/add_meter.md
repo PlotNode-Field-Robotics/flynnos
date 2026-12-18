@@ -11,15 +11,15 @@ Adds a meter to an asset: a name, a unit and a kind. Readings are checked agains
 
 ## What it needs
 
-- `id`: the asset, like `AS-7`.
+- `id`: the asset, like `AS-7`. `asset` is accepted for it, as on record_meter.
 - `expected_version`: optional; the asset's current version is used when left out.
-- `name`: a slug, like `odometer` or `runtime-hours`.
+- `name`: a slug, like `odometer` or `runtime-hours`. `meter` is accepted for it, as on record_meter.
 - `unit`: one of `mi`, `km`, `h`, `cycles`, `°C`, `%`, `V`, `kWh`, `text`.
 - `kind`: `counter` (only goes up), `gauge` (up and down) or `text` (a fact such as firmware). A `text` meter has unit `text`, and only a text meter does.
 
 ## What comes back
 
-An `update` that adds `{name, unit, kind}` to `meter_defs`. A counter reading lower than the last one warns `meter_went_backwards` unless it says `reset: true`.
+An `update` that adds `{name, unit, kind}` to `meter_defs`. A counter reading lower than the last one is refused (`invalid_argument`) unless it says `reset: true` or `corrects`.
 
 ## When it fails
 

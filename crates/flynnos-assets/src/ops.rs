@@ -28,6 +28,28 @@ use flynnos_items::schema::Problem;
 use flynnos_tron::{OpCtx, OpSpec, Role};
 use serde_json::{Map, Value, json};
 
+/// FT-959/FT-1019: every asset op names the asset `asset`, as record_meter
+/// and locate do; add_meter, assess, confirm and ignore also take `id`, and
+/// add_meter takes `meter` for `name`. The alias is moved to the long-standing
+/// key; a call that sends both keeps its `id`.
+fn alias_asset(op: &Value, meter_too: bool) -> Value {
+    let mut o = op.clone();
+    if let Some(m) = o.as_object_mut() {
+        if !m.contains_key("id")
+            && let Some(a) = m.remove("asset")
+        {
+            m.insert("id".into(), a);
+        }
+        if meter_too
+            && !m.contains_key("name")
+            && let Some(x) = m.remove("meter")
+        {
+            m.insert("name".into(), x);
+        }
+    }
+    o
+}
+
 fn bad(path: String, msg: impl Into<String>) -> Problem {
     Problem::new(path, "invalid_argument", msg)
 }
@@ -86,6 +108,7 @@ fn update(o: &Map<String, Value>, it: &ItemState, set: Value) -> Value {
 }
 
 fn add_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let op = &alias_asset(op, true);
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
@@ -219,7 +242,7 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         return Err(errs);
     }
     let a = live(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")).map_err(|p| vec![p])?;
-    let Some((unit, _)) = meter_defs(a).get(meter).cloned() else {
+    let Some((unit, mkind)) = meter_defs(a).get(meter).cloned() else {
         let have: Vec<String> = meter_defs(a).into_keys().collect();
         return Err(vec![
             Problem::new(
@@ -232,6 +255,62 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
             )),
         ]);
     };
+    // FT-960: a value of the wrong type names the meter's kind; a counter
+    // never goes down unless the reading is a reset or a correction
+    let v = &o["value"];
+    let type_ok = match mkind.as_str() {
+        "text" => v.is_string(),
+        _ => v.is_number(),
+    };
+    if !type_ok {
+        return Err(vec![
+            bad(
+                format!("{path}/value"),
+                format!(
+                    "{meter} is a {mkind} meter: it takes {}",
+                    if mkind == "text" {
+                        "a string"
+                    } else {
+                        "a number"
+                    }
+                ),
+            )
+            .fix("send a value of that type"),
+        ]);
+    }
+    if mkind == "counter"
+        && o.get("reset") != Some(&json!(true))
+        && !o.contains_key("corrects")
+        && let Some(new) = v.as_f64()
+    {
+        let off = crate::computed::utc();
+        let new_at = o
+            .get("at")
+            .and_then(Value::as_str)
+            .and_then(|s| crate::computed::when_ms_in(s, &off))
+            .unwrap_or(ctx.now);
+        if let Some(last) = crate::computed::latest(ctx.view, a.id, meter, &off)
+            && let Some(old) = last.fields.get("value").and_then(Value::as_f64)
+            && new < old
+            && new_at >= crate::computed::reading_at(last, &off)
+        {
+            return Err(vec![
+                Problem::new(
+                    format!("{path}/value"),
+                    "invalid_argument",
+                    format!(
+                        "{asset} {meter} is a counter: it goes from {old} ({}) down to {new}, and a counter only goes up",
+                        display(last.id)
+                    ),
+                )
+                .fix(format!(
+                    "if the counter was reset, send reset: true; if {} was wrong, send corrects: \"{}\"",
+                    display(last.id),
+                    display(last.id)
+                )),
+            ]);
+        }
+    }
     let mut f = reading_fields(&o, asset, meter);
     f.insert("value".into(), o["value"].clone());
     f.insert(
@@ -380,6 +459,7 @@ fn asset_of<'v>(ctx: &OpCtx<'v>, o: &Map<String, Value>) -> Result<&'v ItemState
 }
 
 fn assess(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let op = &alias_asset(op, false);
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
@@ -416,6 +496,7 @@ fn assess(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 }
 
 fn set_confirm(ctx: &OpCtx<'_>, op: &Value, to: &str) -> Result<Value, Vec<Problem>> {
+    let op = &alias_asset(op, false);
     let o = op.as_object().cloned().unwrap_or_default();
     let errs = only_keys(&o, &["op", "kind", "id", "expected_version"], ctx.path);
     if !errs.is_empty() {
