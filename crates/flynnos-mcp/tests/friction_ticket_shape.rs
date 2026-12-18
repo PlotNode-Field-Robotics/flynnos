@@ -445,16 +445,9 @@ fn a_small_budget_keeps_every_rule_and_a_changes_digest() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(short.len(), 2, "{short:?}");
-    assert!(
-        short.iter().any(|s| s.starts_with("RL-3 Close")),
-        "{short:?}"
-    );
-    let rl2 = short.iter().find(|s| s.starts_with("RL-2 ")).unwrap();
-    assert!(
-        rl2.ends_with('…') && rl2.chars().count() <= 5 + 60 + 1,
-        "{rl2}"
-    );
+    // FT-887: at this budget even the first words do not fit, so the
+    // rules after the safety rule come as ids alone, none dropped
+    assert_eq!(short, ["RL-3", "RL-2"], "{short:?}");
     assert!(
         small["rules_note"]
             .as_str()
