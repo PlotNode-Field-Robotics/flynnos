@@ -39,6 +39,7 @@ pub mod batch;
 pub mod config;
 pub mod engine;
 pub mod enrol;
+pub mod explain;
 pub mod files;
 pub mod grants;
 pub mod http;
@@ -91,6 +92,14 @@ pub struct DeviceInfo {
 /// The FlynnOS device records (flynnosd reads them from the ledger).
 pub trait DeviceDirectory: Send + Sync {
     fn device(&self, id: &str) -> Option<DeviceInfo>;
+
+    /// Every device record in the household, retired ones too (their names
+    /// are as private as the rest). The hosted explain line needs it so a
+    /// log line naming any device is masked; the default is an error, and
+    /// the explain pass then sends nothing (fail closed).
+    fn all(&self) -> Result<Vec<DeviceInfo>, String> {
+        Err("the device list is not available".into())
+    }
 }
 
 /// One ticket to write or update: one per incident fingerprint.
@@ -267,6 +276,12 @@ pub struct Kora {
     /// Lab chunks replayed (each under one hold of the lock), for tests and
     /// the health view.
     lab_chunks: std::sync::atomic::AtomicU64,
+    /// Act mode: only then may Kora open tickets. Off (warn mode) by
+    /// default and not settable from the config file: in warn mode she only
+    /// records an `open_ticket` would-have (Flynn, 12-17).
+    act_mode: std::sync::atomic::AtomicBool,
+    /// The hosted explain line's cache and call counter (FT-1144).
+    explain: explain::store::Store,
 }
 
 impl std::fmt::Debug for Kora {
@@ -485,6 +500,8 @@ impl Kora {
                 ticket_retry: BTreeMap::new(),
             }),
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
+            act_mode: std::sync::atomic::AtomicBool::new(false),
+            explain: explain::store::Store::open(dir),
         };
         Ok(kora)
     }
@@ -825,7 +842,9 @@ impl Kora {
             return;
         }
         let notable = match rec.kind {
-            IncidentKind::Silence | IncidentKind::Cross => true,
+            IncidentKind::Silence => true,
+            // the same observe-only finding on several devices is not news
+            IncidentKind::Cross => rec.urgency >= Urgency::Normal,
             IncidentKind::Events => {
                 (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
                     || rec.severity == kora_core::Severity::Critical
@@ -847,7 +866,13 @@ impl Kora {
                 g.outbox.remove(&fp);
             }
         }
-        if self.cfg.tickets {
+        if self.cfg.tickets && !self.act_mode() {
+            // warn mode (Flynn, 12-17): no ticket is opened on any path,
+            // whatever mode the incident's playbook is in; Kora records
+            // that she WOULD have, in the would-haves view
+            let subject = format!("Kora: {}", enrol_safe(&rec.title, 150));
+            g.real.record_open_ticket(&rec, &subject, now_ms);
+        } else if self.cfg.tickets {
             let t = g.tickets.entry(rec.fingerprint.clone()).or_default();
             t.last_ms = t.last_ms.max(now_ms);
             t.incidents.insert(rec.id.clone(), rec.count);
@@ -864,7 +889,7 @@ impl Kora {
         // a sleepy device's silence never reaches the phone (its incident
         // is high, not urgent)
         let urgent = rec.urgency == Urgency::Urgent
-            || rec.kind == IncidentKind::Cross
+            || (rec.kind == IncidentKind::Cross && rec.urgency >= Urgency::High)
             || (rec.kind == IncidentKind::Silence
                 && !rec
                     .devices
@@ -891,6 +916,17 @@ impl Kora {
                 );
             }
         }
+    }
+
+    /// Is Kora in act mode (may she open tickets)? Warn mode is the default.
+    pub fn act_mode(&self) -> bool {
+        self.act_mode.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Switch act mode (the owner's promotion, and tests).
+    pub fn set_act_mode(&self, on: bool) {
+        self.act_mode
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn ticket_job(&self, g: &Inner, rec: &IncidentRecord, n_inc: usize, n_ev: u64) -> TicketJob {
@@ -1182,6 +1218,29 @@ impl Kora {
             };
         }
         let outbox = std::mem::take(&mut g.outbox);
+        if !self.act_mode() {
+            // warn mode: a job queued earlier never becomes a ticket; it
+            // turns into the would-have a fresh `consider` would record
+            let n = outbox.len();
+            for j in outbox.into_values() {
+                let rec = g
+                    .real
+                    .incidents()
+                    .find(|i| i.fingerprint == j.fingerprint)
+                    .cloned();
+                if let Some(rec) = rec {
+                    g.real.record_open_ticket(&rec, &j.subject, now_ms);
+                }
+            }
+            g.rollup_dirty = false;
+            if n > 0 {
+                self.log(
+                    Level::Info,
+                    &format!("kora: warn mode: {n} queued ticket writes turned into would-haves"),
+                );
+            }
+            return Vec::new();
+        }
         let mut jobs = Vec::with_capacity(outbox.len());
         for j in outbox.into_values() {
             // a write that failed waits out its backoff (FT-991)
@@ -1534,6 +1593,12 @@ impl Kora {
     /// Run `f` with the real namespace's engine (tests, views).
     pub fn with_real<T>(&self, f: impl FnOnce(&Engine) -> T) -> T {
         f(&lock(&self.inner).real)
+    }
+
+    /// Run `f` with the real namespace's engine, mutably. For tests.
+    #[doc(hidden)]
+    pub fn with_real_mut<T>(&self, f: impl FnOnce(&mut Engine) -> T) -> T {
+        f(&mut lock(&self.inner).real)
     }
 
     /// Run `f` with the lab namespace's engine.

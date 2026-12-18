@@ -593,6 +593,7 @@ fn brief_lists_open_tickets_that_are_live_and_not_checked() {
     std::fs::write(&state, st.to_string()).unwrap();
     let f = BriefFile {
         periscope_state: Some(state.clone()),
+        gate: GateMode::Off,
         ..file()
     };
     let c = core(build(&f, None));
@@ -607,13 +608,14 @@ fn brief_lists_open_tickets_that_are_live_and_not_checked() {
     let p = c.call(
         "plan",
         json!({"ops": [
-            {"op": "create", "kind": "task", "fields": {"title": "one"}},
-            {"op": "create", "kind": "task", "fields": {"title": "two"}}
+            {"op": "create", "kind": "task", "fields": {"title": "one", "status": "todo"}},
+            {"op": "create", "kind": "task", "fields": {"title": "two", "status": "todo"}}
         ]})
         .as_object()
         .cloned(),
         &who,
     );
+    assert_ne!(p.is_error, Some(true), "{:?}", p.structured_content);
     let plan_id = p.structured_content.unwrap()["plan_id"].clone();
     let a = c.call(
         "apply",
@@ -622,7 +624,7 @@ fn brief_lists_open_tickets_that_are_live_and_not_checked() {
             .cloned(),
         &who,
     );
-    assert_ne!(a.is_error, Some(true));
+    assert_ne!(a.is_error, Some(true), "{:?}", a.structured_content);
     let sc = brief(&c, "desk-a");
     let cl = &sc["check_live"];
     assert_eq!(cl["total"], 1, "{sc}");

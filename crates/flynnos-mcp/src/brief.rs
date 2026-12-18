@@ -1098,6 +1098,16 @@ where
         if let Some(k) = &cfg.kora {
             o.push("kora", k(g.now));
         }
+        // FT-1126 (Bosun): the tickets Kora would have opened, for the PM to
+        // triage; read defensively, left out when there are none
+        if let Some(sec) = cfg
+            .kora_read
+            .as_ref()
+            .and_then(|r| r("open-ticket-would-haves", g.now))
+            .and_then(|v| kora_would_tickets(&v))
+        {
+            o.push("kora_would_tickets", sec);
+        }
         o.push("projects", json!(g.projects));
         o.push("projects_total", json!(g.projects_total));
         if let Some((row, items, _)) = &g.focus {
@@ -1742,13 +1752,34 @@ where
         let mut needs = Vec::new();
         let mut tail = Vec::new();
         for (k, x) in sections {
-            if k == "needs_flynn_total" || k == "needs_flynn" {
+            if matches!(
+                k.as_str(),
+                "needs_flynn_total"
+                    | "needs_flynn"
+                    | "stalled"
+                    | "stalled_total"
+                    | "overdue_loops"
+                    | "overdue_loops_total"
+                    | "overdue"
+                    | "overdue_total"
+            ) {
                 needs.push((k, x));
             } else {
                 tail.push((k, x));
             }
         }
-        needs.sort_by_key(|(k, _)| k != "needs_flynn_total");
+        // FT-1122/FT-1125: stalled work, then overdue loops and overdue items,
+        // ahead of everything else and never cut
+        needs.sort_by_key(|(k, _)| match k.as_str() {
+            "stalled_total" => 0,
+            "stalled" => 1,
+            "overdue_loops_total" => 2,
+            "overdue_loops" => 3,
+            "overdue_total" => 4,
+            "overdue" => 5,
+            "needs_flynn_total" => 6,
+            _ => 7,
+        });
 
         // open projects (FT-472): the projects plugin lists no kind in the
         // ticket views, so filtering on `listed` hid every project; read them
@@ -1980,6 +2011,38 @@ where
     }
 }
 
+/// FT-1126: the `kora_would_tickets` section from Kora's would-have list of
+/// the `open_ticket` playbook: the count and the top five (id, device, issue,
+/// time). `None` when the list is missing, malformed or empty.
+fn kora_would_tickets(v: &Value) -> Option<Value> {
+    let rows = v.get("would_haves")?.as_array()?;
+    let total = v
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(rows.len() as u64);
+    let top: Vec<Value> = rows
+        .iter()
+        .filter(|r| r.get("playbook").and_then(Value::as_str) == Some("open_ticket"))
+        .take(5)
+        .map(|r| {
+            let issue: String = r
+                .get("issue")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect();
+            json!({"id": r.get("id"), "device": r.get("device"), "issue": issue,
+                   "time": r.get("time")})
+        })
+        .collect();
+    if total == 0 || top.is_empty() {
+        return None;
+    }
+    Some(json!({"count": total, "top": top,
+        "note": "tickets Kora would have opened (warn mode opens none); triage them"}))
+}
+
 /// Cut a status row's `body` to `max` characters and say so (`body_cut`).
 fn clip_body(row: &mut Value, max: usize) {
     let Some(b) = row.get("body").and_then(Value::as_str) else {
@@ -2159,6 +2222,22 @@ mod tests {
 
     /// FT-738: the first brief of a new connection is full, and the card
     /// still names what is being worked on.
+    #[test]
+    fn kora_would_tickets_reads_defensively() {
+        assert!(kora_would_tickets(&json!({})).is_none());
+        assert!(kora_would_tickets(&json!({"would_haves": "x"})).is_none());
+        assert!(kora_would_tickets(&json!({"total": 0, "would_haves": []})).is_none());
+        let rows: Vec<Value> = (0..7)
+            .map(|i| json!({"id": format!("w{i}"), "playbook": "open_ticket", "device": "DV-1", "issue": "disk"}))
+            .collect();
+        let s = kora_would_tickets(&json!({"total": 7, "would_haves": rows})).unwrap();
+        assert_eq!(s["count"], json!(7));
+        assert_eq!(s["top"].as_array().unwrap().len(), 5);
+        // rows of another playbook are not tickets
+        let other = json!({"total": 1, "would_haves": [{"id": "x", "playbook": "restart"}]});
+        assert!(kora_would_tickets(&other).is_none());
+    }
+
     #[test]
     fn a_full_brief_keeps_three_names_being_worked_on() {
         let mut o = Ordered::new();

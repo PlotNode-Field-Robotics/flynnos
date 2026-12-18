@@ -515,6 +515,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # maps_dir = \"/etc/flynnos/kora-maps\"
 # lab_repo = \"owner/kora-proving-ground\"
 # lab_token_file = \"/etc/flynnos/secrets/kora-lab-token\"
+# explain = false
+# explain_token_file = \"/etc/flynnos/secrets/cloudflare-workers-ai\"
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
