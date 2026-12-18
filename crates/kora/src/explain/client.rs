@@ -33,6 +33,7 @@ impl CallError {
             CallError::Limited => "http 429".into(),
             CallError::Http(c) => format!("http {c}"),
             CallError::Shape => "shape".into(),
+            CallError::Other(m) if m.starts_with("network error") => "network".into(),
             CallError::Other(m) => m.clone(),
         }
     }
@@ -314,6 +315,14 @@ mod tests {
         // thinking only, no answer: not a reply
         let t = json!({"result": {"choices": [{"message": {"content": null, "reasoning_content": "hm"}}]}});
         assert_eq!(reply_text(&t), None);
+    }
+
+    #[test]
+    fn a_network_error_is_the_network_class() {
+        let e = CallError::Other("network error (Uncategorized)".into());
+        assert_eq!(e.class(), "network");
+        assert_eq!(CallError::Http(500).class(), "http 500");
+        assert_eq!(CallError::Shape.class(), "shape");
     }
 
     #[test]
