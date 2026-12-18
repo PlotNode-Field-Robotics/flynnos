@@ -1467,6 +1467,65 @@ fn drain_refuses_bad_state() {
 }
 
 #[test]
+fn drain_masks_files_quotes_durations_ips_and_sudo_commands() {
+    // ffmpeg lines that differ only in the file, time and sizes
+    let mut d = Drain::default();
+    let a = d.add("ffmpeg -i \"/media/TV/Show One/Season 1/Show One S01E01.mkv\" -t 00:01:23.45 out.mp4 took 250ms size=1200kB");
+    let b = d.add("ffmpeg -i \"/media/TV/Other Show/Season 3/Other Show S03E07.mkv\" -t 01:12:03.10 clip.mp4 took 9ms size=88MB");
+    assert_eq!(a.id, b.id, "{} vs {}", a.template, b.template);
+    assert_eq!(d.clusters().len(), 1);
+    assert_eq!(d.clusters()[0].size, 2);
+    // unquoted paths with spaces and a file extension
+    assert_eq!(
+        drain::mask("Transcoding /srv/media/My Movie (2001)/My Movie.mp4 now"),
+        drain::mask("Transcoding /srv/media/Another Film/Another Film 2.mkv now")
+    );
+    // prose between a path and a later path is not swallowed (FT-1083)
+    let a = drain::mask("open /var/log/syslog: Permission denied; see /etc/app.conf");
+    let b = drain::mask("open /var/log/syslog: No space left on device; see /etc/app.conf");
+    assert_ne!(a, b, "two reasons, two templates");
+    assert!(
+        !a.contains("/var") && !a.contains("app.conf") && a.contains("Permission denied"),
+        "{a}"
+    );
+    assert!(b.contains("No space left on device"), "{b}");
+    let c = drain::mask("read /srv/x: Input/output error, retry /srv/cfg.json");
+    assert!(c.contains("Input/output error"), "{c}");
+    // quoted strings, uuids, hex ids, ips with ports, durations
+    assert_eq!(
+        drain::mask("opened \"a b c\" for 'x y'"),
+        "opened <*> for <*>"
+    );
+    assert_eq!(
+        drain::mask("it's fine, don't worry"),
+        "it's fine, don't worry"
+    );
+    assert_eq!(
+        drain::mask("conn from 10.1.2.3:8096 took 12min"),
+        "conn from <*> took <*>"
+    );
+    assert_eq!(
+        drain::mask("container deadbeef01 started"),
+        "container <*> started"
+    );
+    assert_eq!(drain::mask("album.flac and Cover.JPG"), "<*> and <*>");
+    // the same unit name stays visible
+    assert_eq!(
+        drain::mask("Started jellyfin.service"),
+        "Started jellyfin.service"
+    );
+    // sudo: everything after COMMAND= is dropped
+    let s1 = drain::mask(
+        "admin : TTY=pts/0 ; PWD=/home/admin ; USER=root ; COMMAND=/usr/bin/apt install foo bar",
+    );
+    let s2 = drain::mask(
+        "admin : TTY=pts/3 ; PWD=/var/tmp ; USER=root ; COMMAND=/usr/bin/systemctl restart baz.service --now",
+    );
+    assert_eq!(s1, s2);
+    assert!(s1.ends_with("COMMAND=<*>"), "{s1}");
+}
+
+#[test]
 fn drain_cluster_limit_overflows_without_storing() {
     let mut d = Drain::new(DrainConfig {
         max_clusters: 2,
