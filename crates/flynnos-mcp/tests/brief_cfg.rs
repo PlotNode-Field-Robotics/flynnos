@@ -593,6 +593,7 @@ fn brief_lists_open_tickets_that_are_live_and_not_checked() {
     std::fs::write(&state, st.to_string()).unwrap();
     let f = BriefFile {
         periscope_state: Some(state.clone()),
+        gate: GateMode::Off,
         ..file()
     };
     let c = core(build(&f, None));
