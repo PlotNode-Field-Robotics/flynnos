@@ -403,7 +403,7 @@ impl Schema for AssetSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Assets AS-N: name*, handle, type ({}), lifecycle, make, model, notes, meter_defs; confirm unconfirmed|confirmed|ignored (unconfirmed hidden unless filter confirm). Places PL-N (get @places). Readings RD-N are append-only: apply {{\"ops\":[{{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}}]}}; locate {{asset, place}}; fix one with corrects. Ops: add_meter, record_meter, locate, record_location, assess (confidence + reason), confirm, ignore, import_asset. Computed: meters, location, log. Tickets link with about.",
+            "Model {}. Assets AS-N: name*, handle, type ({}), lifecycle, make, model, notes, meter_defs; confirm unconfirmed|confirmed|ignored (unconfirmed hidden unless filter confirm). Places PL-N (get @places). Readings RD-N are append-only: apply {{\"ops\":[{{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}}]}}; locate {{asset, place}}; fix one with corrects. Ops (asset or id both work; an asset made in the same plan is its $handle): add_meter {{asset, meter, unit, kind}}, record_meter, locate, record_location, assess {{asset, confidence, reason}}, confirm {{asset}}, ignore {{asset, reason}}, import_asset. Computed: meters, location, log. Tickets link with about.",
             self.name(),
             kinds::TYPES.join("|")
         )

@@ -1878,6 +1878,20 @@ where
                                     }
                                 }
                             }
+                            // FT-961: the landing's recent rows say when in the home
+                            // zone too (their `at` stays epoch ms)
+                            if r == "@codex"
+                                && let Some(rows) = j
+                                    .get_mut("fields")
+                                    .and_then(|f| f.get_mut("recent"))
+                                    .and_then(Value::as_array_mut)
+                            {
+                                for row in rows {
+                                    if let Some(t) = row["at"].as_i64() {
+                                        row["t_local"] = json!(self.local(t));
+                                    }
+                                }
+                            }
                             // Flynn's marks on a manual page come after it, in their
                             // own part, within what is left of the budget (FT-717)
                             if r.starts_with(crate::gem_pages::PAGE_PREFIX) {

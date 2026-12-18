@@ -10,6 +10,7 @@
 use crate::model::{Event, FieldMap, View, ref_of_id};
 use flynnos_links::{LinkBody, LinkExtra, LinkTable, Ref};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// One resolved effect.
@@ -160,6 +161,13 @@ pub fn resolve(
     };
     let mut created = Vec::new();
     let mut recs: Vec<WriteRec> = Vec::with_capacity(planned.effects.len());
+    // FT-959: a field of a created item may name another item of the same
+    // batch by its handle ("asset": "$a"); it is stored as that item's id
+    let handle_ids: BTreeMap<&str, u64> = planned
+        .handles
+        .iter()
+        .filter_map(|(h, i)| new_ids.get(*i).map(|id| (h.as_str(), *id)))
+        .collect();
     for e in &planned.effects {
         recs.push(match e {
             Effect::Create {
@@ -171,10 +179,19 @@ pub fn resolve(
             } => {
                 let id = new_id(*idx)?;
                 created.push((id, kind.clone()));
+                let mut f = f.clone();
+                for v in f.values_mut() {
+                    if let Value::String(s) = v
+                        && s.starts_with('$')
+                        && let Some(n) = handle_ids.get(s.as_str())
+                    {
+                        *s = crate::ids::display(*n);
+                    }
+                }
                 WriteRec::Create {
                     id,
                     kind: kind.clone(),
-                    fields: f.clone(),
+                    fields: f,
                     parent: parent.map(id_of).transpose()?,
                     links: links
                         .iter()

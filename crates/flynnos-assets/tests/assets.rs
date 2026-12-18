@@ -350,6 +350,12 @@ fn asset_times_show_in_the_home_zone() {
         t.computed(&a)["meters"]["odometer"]["at"],
         json!("2026-12-06T02:30:00-07:00")
     );
+    // FT-961: the stored at is the same instant in UTC, whatever offset was typed
+    let stored = t.computed(&a)["meters"]["odometer"]["reading"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(t.item(&stored).fields["at"], json!("2026-12-06T09:30:00Z"));
     // a reading with no at takes the record time, also in home time
     t.run(
         &agent(),
@@ -1064,4 +1070,51 @@ fn an_agents_own_import_is_still_its_own() {
         ]),
     );
     assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+}
+
+#[test]
+fn asset_ops_use_plan_handles_for_an_item_made_in_the_same_plan() {
+    // FT-959: one plan sets up an asset with a meter, a reading and a place
+    let t = boot();
+    let o = t.owner();
+    let c = t.run(
+        &o,
+        json!([
+            {"op":"create","kind":"asset","as":"$a","fields":{"name":"Handle car","type":"vehicle","confirm":"confirmed"}},
+            {"op":"create","kind":"place","as":"$p","fields":{"name":"Handle garage","type":"building"}},
+            {"op":"add_meter","asset":"$a","meter":"odometer","unit":"mi","kind":"counter"},
+            {"op":"add_meter","asset":"$a","meter":"hours","unit":"h","kind":"counter"},
+            {"op":"record_meter","asset":"$a","meter":"odometer","value":120},
+            {"op":"locate","asset":"$a","place":"$p"}
+        ]),
+    );
+    let ids: Vec<String> = c
+        .created
+        .iter()
+        .map(|(id, _)| flynnos_items::ids::display(*id))
+        .collect();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    let a = ids[0].clone();
+    let p = ids[1].clone();
+    let asset = t.item(&a);
+    let defs = asset.fields["meter_defs"].as_array().unwrap();
+    assert_eq!(defs.len(), 2, "both meters: {defs:?}");
+    let odo = t.item(&ids[2]);
+    assert_eq!(odo.fields["asset"], json!(a));
+    assert_eq!(odo.fields["value"], json!(120));
+    let loc = t.item(&ids[3]);
+    assert_eq!(loc.fields["asset"], json!(a));
+    assert_eq!(loc.fields["place"], json!(p));
+}
+
+#[test]
+fn a_handle_that_is_not_an_asset_made_earlier_is_refused() {
+    let t = boot();
+    let r = t.refused(
+        &t.owner(),
+        json!([
+            {"op":"add_meter","asset":"$nope","meter":"odometer","unit":"mi","kind":"counter"}
+        ]),
+    );
+    assert!(!r.problems.is_empty());
 }

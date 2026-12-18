@@ -46,6 +46,9 @@ pub struct OpCtx<'a> {
     /// The time the op is planned (ms since 1970 UTC), from the kernel's
     /// clock: a handler stamps with it, never with its own.
     pub now: i64,
+    /// The core ops the batch has turned into so far (FT-959): a handler
+    /// reads an item an earlier op creates (a `$handle`) from them.
+    pub done: &'a [Value],
 }
 
 /// An op handler: the plugin op in, the one core op it stands for out (same

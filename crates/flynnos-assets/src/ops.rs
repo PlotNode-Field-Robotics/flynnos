@@ -95,6 +95,104 @@ fn live<'v>(
         })
 }
 
+/// An item an op names: live now, or created earlier in this batch and
+/// named by its `$handle` (FT-959).
+enum Named<'v> {
+    Live(&'v ItemState),
+    New { defs: Vec<Value> },
+}
+
+impl Named<'_> {
+    fn live(&self) -> Option<&ItemState> {
+        match self {
+            Named::Live(a) => Some(a),
+            Named::New { .. } => None,
+        }
+    }
+
+    fn def_values(&self) -> Vec<Value> {
+        match self {
+            Named::Live(a) => a
+                .fields
+                .get("meter_defs")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Named::New { defs } => defs.clone(),
+        }
+    }
+
+    /// meter name -> (unit, kind)
+    fn defs(&self) -> std::collections::BTreeMap<String, (String, String)> {
+        match self {
+            Named::Live(a) => meter_defs(a),
+            Named::New { defs } => defs
+                .iter()
+                .filter_map(|d| {
+                    Some((
+                        d.get("name")?.as_str()?.to_owned(),
+                        (
+                            d.get("unit")?.as_str()?.to_owned(),
+                            d.get("kind")?.as_str()?.to_owned(),
+                        ),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The meters of the item `$handle` names, as the batch's earlier ops leave
+/// them: its create's `meter_defs`, then the last update that set them.
+fn pending(ctx: &OpCtx<'_>, s: &str, kind: &str) -> Option<Vec<Value>> {
+    if !s.starts_with('$') {
+        return None;
+    }
+    let is = |o: &Value, name: &str| o.get("op").and_then(Value::as_str) == Some(name);
+    let c = ctx.done.iter().find(|o| {
+        is(o, "create")
+            && o.get("as").and_then(Value::as_str) == Some(s)
+            && o.get("kind").and_then(Value::as_str) == Some(kind)
+    })?;
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned();
+    let mut defs = list(c.get("fields").and_then(|f| f.get("meter_defs"))).unwrap_or_default();
+    for o in ctx.done {
+        if is(o, "update")
+            && o.get("id").and_then(Value::as_str) == Some(s)
+            && let Some(d) = list(o.get("set").and_then(|f| f.get("meter_defs")))
+        {
+            defs = d;
+        }
+    }
+    Some(defs)
+}
+
+/// Like [`live`], and also the `$handle` of an item of `kind` made earlier
+/// in this batch.
+fn named<'v>(
+    ctx: &OpCtx<'v>,
+    s: &str,
+    prefix: &str,
+    kind: &str,
+    at: String,
+) -> Result<Named<'v>, Problem> {
+    if s.starts_with('$') {
+        return pending(ctx, s, kind)
+            .map(|defs| Named::New { defs })
+            .ok_or_else(|| {
+                Problem::new(
+                    at,
+                    "not_found",
+                    format!("{s:?} is not a {kind} created earlier in this plan"),
+                )
+                .fix(format!(
+                    "create the {kind} first with \"as\":\"{s}\", or name an id like \"{prefix}-7\""
+                ))
+            });
+    }
+    live(ctx, s, prefix, kind, at).map(Named::Live)
+}
+
 /// The version an op on `it` expects: the one the caller sent, else the
 /// one it has now.
 fn version(o: &Map<String, Value>, it: &ItemState) -> Value {
@@ -150,22 +248,21 @@ fn add_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if !errs.is_empty() {
         return Err(errs);
     }
-    let a = live(ctx, id, ASSET_PREFIX, ASSET, format!("{path}/id")).map_err(|p| vec![p])?;
-    if meter_defs(a).contains_key(name) {
+    let a = named(ctx, id, ASSET_PREFIX, ASSET, format!("{path}/id")).map_err(|p| vec![p])?;
+    if a.defs().contains_key(name) {
         return Err(vec![Problem::new(
             format!("{path}/name"),
             "illegal_state",
             format!("{id} already has a meter {name}"),
         )]);
     }
-    let mut defs: Vec<Value> = a
-        .fields
-        .get("meter_defs")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut defs = a.def_values();
     defs.push(json!({"name": name, "unit": unit, "kind": kind}));
-    Ok(update(&o, a, json!({"meter_defs": defs})))
+    Ok(match a {
+        Named::Live(a) => update(&o, a, json!({"meter_defs": defs})),
+        // an item this batch creates has no version yet
+        Named::New { .. } => json!({"op": "update", "id": id, "set": {"meter_defs": defs}}),
+    })
 }
 
 /// Keys a reading op passes through to the reading as they are.
@@ -179,6 +276,15 @@ fn reading_fields(o: &Map<String, Value>, asset: &str, meter: &str) -> Map<Strin
         if let Some(v) = o.get(*k) {
             f.insert((*k).into(), v.clone());
         }
+    }
+    // FT-961: a time with an offset is stored as the same instant in UTC,
+    // one shape whatever offset was typed (a bare date stays a date); reads
+    // show it in the home zone
+    if let Some(at) = o.get("at").and_then(Value::as_str)
+        && at.len() != 10
+        && let Some(ms) = crate::computed::when_ms(at)
+    {
+        f.insert("at".into(), json!(when_text(ms)));
     }
     f
 }
@@ -241,9 +347,10 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if !errs.is_empty() {
         return Err(errs);
     }
-    let a = live(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")).map_err(|p| vec![p])?;
-    let Some((unit, mkind)) = meter_defs(a).get(meter).cloned() else {
-        let have: Vec<String> = meter_defs(a).into_keys().collect();
+    let a = named(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")).map_err(|p| vec![p])?;
+    let defs = a.defs();
+    let Some((unit, mkind)) = defs.get(meter).cloned() else {
+        let have: Vec<String> = defs.keys().cloned().collect();
         return Err(vec![
             Problem::new(
                 format!("{path}/meter"),
@@ -281,6 +388,7 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if mkind == "counter"
         && o.get("reset") != Some(&json!(true))
         && !o.contains_key("corrects")
+        && let Some(a) = a.live()
         && let Some(new) = v.as_f64()
     {
         let off = crate::computed::utc();
@@ -355,10 +463,10 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         return Err(errs);
     }
     let mut errs = Vec::new();
-    if let Err(p) = live(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")) {
+    if let Err(p) = named(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")) {
         errs.push(p);
     }
-    if let Err(p) = live(ctx, place, PLACE_PREFIX, PLACE, format!("{path}/place")) {
+    if let Err(p) = named(ctx, place, PLACE_PREFIX, PLACE, format!("{path}/place")) {
         errs.push(p);
     }
     if !errs.is_empty() {
@@ -438,7 +546,7 @@ fn record_location(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if !errs.is_empty() {
         return Err(errs);
     }
-    live(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")).map_err(|p| vec![p])?;
+    named(ctx, asset, ASSET_PREFIX, ASSET, format!("{path}/asset")).map_err(|p| vec![p])?;
     let mut f = reading_fields(&o, asset, LOCATION_METER);
     for k in ["place", "gps", "source"] {
         if let Some(v) = o.get(k) {

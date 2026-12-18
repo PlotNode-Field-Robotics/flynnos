@@ -1976,12 +1976,15 @@ where
                 continue;
             }
             let reason = reasons.get(&i).map(String::as_str);
-            match self.plugin_op(who, &name, &op, list, &path, reason) {
+            match self.plugin_op(who, &name, &op, list, &out, &path, reason) {
                 Ok(core) => {
                     if let Some((id, fields)) = update_fields(&core)
                         && let Some(f) = fields
                             .iter()
                             .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
+                        // FT-959: meters added one after another to an item
+                        // this batch creates build on each other
+                        && !(id.starts_with('$') && f == "meter_defs")
                     {
                         problems.push(
                             Problem::new(
@@ -2059,12 +2062,14 @@ where
     }
 
     /// One plugin op: the kind it is about, the caps, then its handler.
+    #[allow(clippy::too_many_arguments)]
     fn plugin_op(
         &self,
         who: &Principal,
         name: &str,
         op: &Value,
         all: &[Value],
+        done: &[Value],
         path: &str,
         reason: Option<&str>,
     ) -> Result<Value, Vec<Problem>> {
@@ -2182,6 +2187,7 @@ where
                 kind: &kind,
                 reason,
                 now,
+                done,
             };
             (spec.handler)(&ctx, op)
         })?;

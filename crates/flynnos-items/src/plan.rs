@@ -4282,7 +4282,20 @@ impl<'a> Sim<'a> {
         self.warnings.extend(filled);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
-        let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
+        // FT-959: a field naming an item this batch created earlier by its
+        // handle is checked as the id that item would get; the stored field
+        // keeps the handle, which the commit turns into the real id
+        let mut checked = fields.clone();
+        for v in checked.values_mut() {
+            if let Value::String(s) = v
+                && s.starts_with('$')
+                && let Some(&k) = self.handles.get(s.as_str())
+                && let Some(n) = self.would_assign(k)
+            {
+                *s = crate::ids::display(n);
+            }
+        }
+        let probs = validate_fields(self.schema, &ks, &checked, &format!("{path}/fields"), true);
         self.r.problems.extend(probs);
         if let Some(h) = handle
             && self.handles.contains_key(h)
