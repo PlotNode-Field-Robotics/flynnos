@@ -58,6 +58,8 @@ struct Inner {
     saved: Saved,
     /// No model call before this time (after a failure). Memory only.
     pause_until_ms: i64,
+    /// When each reason class was last logged. Memory only.
+    warned: BTreeMap<String, i64>,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,7 @@ impl Store {
             inner: Mutex::new(Inner {
                 saved,
                 pause_until_ms: 0,
+                warned: BTreeMap::new(),
             }),
         }
     }
@@ -158,6 +161,19 @@ impl Store {
         g.saved.calls += 1;
         self.save(&g);
         true
+    }
+
+    /// May a warning for this reason class be logged now? One per class per
+    /// hour, like the token warning.
+    pub fn warn_due(&self, class: &str, now_ms: i64) -> bool {
+        let mut g = self.lock();
+        match g.warned.get(class) {
+            Some(&t) if now_ms - t < 3_600_000 => false,
+            _ => {
+                g.warned.insert(class.to_string(), now_ms);
+                true
+            }
+        }
     }
 
     pub fn pause_until(&self, ms: i64) {

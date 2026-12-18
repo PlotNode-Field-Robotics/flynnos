@@ -17,8 +17,25 @@ pub enum CallError {
     Auth,
     /// 429, or Workers AI's daily free allowance is used up.
     Limited,
-    /// Anything else (network, timeout, 5xx, an unreadable answer).
+    /// Any other HTTP status.
+    Http(u16),
+    /// The answer was JSON but held no reply text in a shape we read.
+    Shape,
+    /// Anything else (network, timeout, an unreadable answer).
     Other(String),
+}
+
+impl CallError {
+    /// The reason class for the log: never text from the model or the URL.
+    pub fn class(&self) -> String {
+        match self {
+            CallError::Auth => "http 401/403".into(),
+            CallError::Limited => "http 429".into(),
+            CallError::Http(c) => format!("http {c}"),
+            CallError::Shape => "shape".into(),
+            CallError::Other(m) => m.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for CallError {
@@ -26,6 +43,8 @@ impl std::fmt::Display for CallError {
         match self {
             CallError::Auth => f.write_str("the token was refused"),
             CallError::Limited => f.write_str("rate limited"),
+            CallError::Http(c) => write!(f, "HTTP {c}"),
+            CallError::Shape => f.write_str("reply has no text"),
             CallError::Other(m) => f.write_str(m),
         }
     }
@@ -41,15 +60,21 @@ pub trait Completer {
 /// `{"result":{"choices":[{"message":{"content":"..."}}]}}` for newer ones.
 pub fn reply_text(body: &serde_json::Value) -> Option<String> {
     let r = body.get("result")?;
-    if let Some(s) = r.get("response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
+    let text = |v: &serde_json::Value| -> Option<String> {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    if let Some(s) = r.get("response").and_then(text) {
+        return Some(s);
     }
-    r.get("choices")?
-        .get(0)?
-        .get("message")?
-        .get("content")?
-        .as_str()
-        .map(str::to_string)
+    // a reasoning model may put its thinking in `reasoning_content` or
+    // `reasoning`; only `content` (or `text`) is the answer
+    let c = r.get("choices")?.get(0)?;
+    c.get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(text)
+        .or_else(|| c.get("text").and_then(text))
 }
 
 /// The request body for one call.
@@ -59,7 +84,7 @@ pub fn request_body(prompt: &Prompt) -> serde_json::Value {
             {"role": "system", "content": prompt.system},
             {"role": "user", "content": prompt.user},
         ],
-        "max_tokens": 300,
+        "max_tokens": 1024,
         "temperature": 0.2,
     })
 }
@@ -200,7 +225,7 @@ mod net {
             match status {
                 401 | 403 => CallError::Auth,
                 429 => CallError::Limited,
-                s => CallError::Other(format!("HTTP {s}")),
+                s => CallError::Http(s),
             }
         }
 
@@ -268,7 +293,7 @@ mod net {
                 return Err(Self::status_error(status));
             }
             let v = Self::read_json(resp)?;
-            reply_text(&v).ok_or_else(|| CallError::Other("reply has no text".into()))
+            reply_text(&v).ok_or(CallError::Shape)
         }
     }
 }
@@ -286,6 +311,9 @@ mod tests {
         assert_eq!(reply_text(&b).as_deref(), Some("yo"));
         assert_eq!(reply_text(&json!({"result": {}})), None);
         assert_eq!(reply_text(&json!({"errors": []})), None);
+        // thinking only, no answer: not a reply
+        let t = json!({"result": {"choices": [{"message": {"content": null, "reasoning_content": "hm"}}]}});
+        assert_eq!(reply_text(&t), None);
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub const MAX_LINE: usize = 240;
 pub const MAX_DATA: usize = 4000;
 /// Longest raw reply read at all.
 pub const MAX_RAW: usize = 2000;
+/// The most raw reply text parsed, thinking included.
+pub const MAX_RAW_WITH_THINK: usize = 24 * 1024;
 /// Longest single field of the answer.
 pub const MAX_FIELD: usize = 220;
 /// Longest whole answer, as shown.
@@ -178,6 +180,14 @@ pub enum Reject {
 }
 
 impl Reject {
+    /// The log class: `format` or `leak_check`.
+    pub fn class(self) -> &'static str {
+        match self {
+            Reject::InstructionLike | Reject::Echo | Reject::UnknownPlaceholder => "leak_check",
+            _ => "format",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Reject::Empty => "empty answer",
@@ -254,11 +264,16 @@ pub fn check_answer(
     data_lines: &[String],
     map: &Pseudonymiser,
 ) -> Result<Answer, Reject> {
-    if raw.len() > MAX_RAW {
+    // a reasoning model's thinking can be long: cap what is parsed, strip it,
+    // and only then hold the answer itself to its own cap
+    if raw.len() > MAX_RAW_WITH_THINK {
         return Err(Reject::TooLong);
     }
     let raw = strip_think(raw);
     let raw = raw.trim();
+    if raw.len() > MAX_RAW {
+        return Err(Reject::TooLong);
+    }
     if raw.is_empty() {
         return Err(Reject::Empty);
     }

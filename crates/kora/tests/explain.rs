@@ -360,6 +360,59 @@ fn at_most_the_daily_limit_of_calls_are_made() {
     assert_eq!(again.explain_pending(T0 + DAY + 1000), 0);
 }
 
+#[test]
+fn a_think_block_before_the_answer_is_accepted() {
+    let t = Tmp::new("think");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let raw = format!(
+        "<think>\nThe user wants three lines. DEVICE_1 had a USB problem.\n</think>\n\n{GOOD}\n"
+    );
+    let (mut m, _) = mock(Ok(raw));
+    assert_eq!(kora.explain_pass(&mut m, T0), 1);
+    let v = kora.incidents_view(true, REAL, 10, T0);
+    assert!(
+        v["incidents"][0]["explain"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("media box")
+    );
+}
+
+#[test]
+fn a_long_think_block_does_not_sink_a_good_answer() {
+    let t = Tmp::new("longthink");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let raw = format!("<think>{}</think>\n{GOOD}", "hmm ".repeat(1500));
+    let (mut m, _) = mock(Ok(raw));
+    assert_eq!(kora.explain_pass(&mut m, T0), 1);
+}
+
+#[test]
+fn a_garbage_answer_is_rejected_and_counted_but_not_asked_again() {
+    let t = Tmp::new("garbage");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let (mut m, seen) = mock(Ok("<think>still thinking and the budget ran out".into()));
+    assert_eq!(kora.explain_pass(&mut m, T0), 0);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let (mut m, _) = mock(Ok("lol no".into()));
+    assert_eq!(kora.explain_pass(&mut m, T0 + 1000), 0);
+    let v = kora.incidents_view(true, REAL, 10, T0);
+    assert!(v["incidents"][0]["explain"].is_null());
+}
+
+#[test]
+fn warnings_are_once_per_reason_class_per_hour() {
+    let t = Tmp::new("warn");
+    let s = kora::explain::store::Store::open(t.path());
+    assert!(s.warn_due("format", T0));
+    assert!(!s.warn_due("format", T0 + 60_000));
+    assert!(s.warn_due("shape", T0 + 60_000));
+    assert!(s.warn_due("format", T0 + 3_600_001));
+}
+
 #[cfg(feature = "net")]
 mod http {
     use super::*;
@@ -506,6 +559,41 @@ mod http {
                 .unwrap()
                 .contains("media box")
         );
+    }
+
+    #[test]
+    fn a_chat_shape_reply_with_thinking_is_accepted() {
+        let t = Tmp::new("http-chat");
+        let content = format!("<think>plan the three lines</think>\n{GOOD}");
+        let reply = serde_json::json!({"success": true, "result": {"choices": [
+            {"message": {"role": "assistant", "content": content, "reasoning_content": "x"}}
+        ]}})
+        .to_string();
+        let (base, _) = server(routes(200, reply));
+        let tok = token_file(t.path(), 0o600);
+        let kora = open(t.path(), |c| {
+            c.explain = true;
+            c.explain_token_file = Some(tok.clone());
+        });
+        incident_on(&kora, "DV-13", &leaky("DV-13"));
+        let mut ai = WorkersAi::with_test_base(&tok, MODEL, Duration::from_secs(5), &base).unwrap();
+        assert_eq!(kora.explain_pass(&mut ai, T0), 1);
+    }
+
+    #[test]
+    fn a_reply_with_no_text_is_a_shape_error() {
+        let t = Tmp::new("http-shape");
+        let reply = r#"{"success":true,"result":{"choices":[{"message":{"content":null}}]}}"#;
+        let (base, _) = server(routes(200, reply.into()));
+        let tok = token_file(t.path(), 0o600);
+        let mut ai = WorkersAi::with_test_base(&tok, MODEL, Duration::from_secs(5), &base).unwrap();
+        let p = kora::explain::prepare(&kora::explain::Input {
+            title: "t".into(),
+            lines: vec!["a line".into()],
+            known: vec![],
+        })
+        .unwrap();
+        assert_eq!(ai.complete(&p.prompt).unwrap_err(), CallError::Shape);
     }
 
     #[test]
