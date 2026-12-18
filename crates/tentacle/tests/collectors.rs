@@ -1735,7 +1735,7 @@ fn the_ha_app_profile_drops_routine_supervisor_lines_and_keeps_the_rest() {
     };
     for m in [
         "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle\u{1b}[0m",
-        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from aaaa1111_flynnos_tentacle",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /os/info access from aaaa1111_flynnos_tentacle",
         "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository from https://example.test/apps",
         "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store] Loading apps from store: 9 all - 0 new - 0 remove",
     ] {

@@ -66,7 +66,8 @@ quiet_ssh_sources = []
 # Routine lines from the HA containers, dropped at info and below (FT-1135).
 # Only known-routine patterns: warnings, errors and any line that mentions a
 # failure are always kept (collectors::quiet). The Supervisor logs every
-# poll the Tentacle itself makes of its info endpoints, and its app-store
+# poll the Tentacle itself makes of its info endpoints (/core/info stays: "core" is a
+# never-drop word), and its app-store
 # refresh, at info.
 extra_quiet_lines = [
   { identifier = "*", message = "*INFO (*) [supervisor.api.middleware.security] /* access from *_flynnos_tentacle*" },
