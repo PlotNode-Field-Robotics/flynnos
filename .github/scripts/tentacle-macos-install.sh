@@ -41,7 +41,7 @@ fail() {
   # Everything that says why: both jobs as launchd sees them, their error
   # files, the unified-log folder, and whether logger lines reached the
   # unified log at all.
-  for l in "$OSLOG" "$JOB"; do
+  for l in "$OSLOG" "$JOB" "$TEST_JOB"; do
     echo "--- launchctl print system/$l"
     sudo launchctl print "system/$l" 2> /dev/null | head -60 || echo "(not loaded)"
   done
