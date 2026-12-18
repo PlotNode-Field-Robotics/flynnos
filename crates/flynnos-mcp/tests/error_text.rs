@@ -337,3 +337,25 @@ fn output_nits_are_fixed() {
     let m = r["error"]["problems"][0]["message"].as_str().unwrap();
     assert!(m.contains(" s left)") && !m.contains(" ms ("), "{m}");
 }
+
+/// FT-1078: a kind with the wrong case or a stray space names the kind it
+/// meant, and the flat fields are not reported as a second problem.
+#[test]
+fn a_kind_slip_of_case_or_space_points_at_the_kind() {
+    let c = core();
+    for bad in ["Task", "task ", " TASK"] {
+        let (r, err) = call(
+            &c,
+            "plan",
+            json!({"ops":[{"op":"create","kind":bad,"subject":"synthetic"}]}),
+        );
+        assert!(err, "{r}");
+        let ps = r["error"]["problems"].as_array().unwrap();
+        assert_eq!(ps.len(), 1, "{r}");
+        assert_eq!(ps[0]["path"], json!("/ops/0/kind"), "{r}");
+        assert!(
+            ps[0]["fix"].as_str().unwrap().contains("use \"task\""),
+            "{r}"
+        );
+    }
+}

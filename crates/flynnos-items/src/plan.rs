@@ -1698,9 +1698,21 @@ impl<'a> Parser<'a> {
                 // FT-797: a field of the kind given at the top level goes
                 // into fields (same value in both places is fine)
                 let lifted_up;
+                // FT-1078: "Task" or "task " is a slip of case or space; the
+                // flat fields are read as that kind so the only problem is the kind
+                let near = o
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(|k| k.trim().to_lowercase())
+                    .filter(|k| self.schema.kind(k).is_some());
                 let o = match o.get("kind").and_then(Value::as_str) {
                     Some(k) if self.schema.kind(k).is_some() => {
                         lifted_up = self.fields_up(o, k, &CREATE_KEYS, path);
+                        &lifted_up
+                    }
+                    Some(_) if near.is_some() => {
+                        lifted_up =
+                            self.fields_up(o, near.as_deref().unwrap_or(""), &CREATE_KEYS, path);
                         &lifted_up
                     }
                     _ => o,
@@ -1708,6 +1720,20 @@ impl<'a> Parser<'a> {
                 self.only_keys(o, &CREATE_KEYS, path);
                 let kind = match o.get("kind").and_then(Value::as_str) {
                     Some(k) if self.schema.kind(k).is_some() => k.to_owned(),
+                    Some(k) if near.is_some() => {
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/kind"),
+                                "invalid_argument",
+                                format!("unknown kind {k:?}"),
+                            )
+                            .fix(format!(
+                                "use \"{}\" (kinds are lower case, no spaces)",
+                                near.as_deref().unwrap_or("")
+                            )),
+                        );
+                        String::new()
+                    }
                     Some(k) => {
                         let ks: Vec<&str> = self
                             .schema

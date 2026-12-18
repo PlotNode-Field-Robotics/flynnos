@@ -1123,9 +1123,7 @@ where
             if !created_ids.is_empty() {
                 data["created_ids"] = json!(created_ids);
             }
-            if !linked.is_empty() {
-                data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
-            }
+            put_links(&mut data, &linked);
             let data = {
                 let mut d = data;
                 if !released.is_empty() {
@@ -1877,10 +1875,7 @@ where
                 if let Some(h) = undo_hint {
                     data["undo"] = h;
                 }
-                if !linked.is_empty() {
-                    data["links"] =
-                        json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
-                }
+                put_links(&mut data, &linked);
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
                     .would_assign
@@ -2328,6 +2323,25 @@ struct LinkWritten {
     ends: Vec<String>,
     /// "linked FT-1 -> FT-2 (LK-3)" or "unlinked ..."
     words: String,
+    /// removed by this batch (FT-1063)
+    gone: bool,
+}
+
+/// `data.links` lists every link record the batch touched; `links_removed`
+/// beside it says which of them it took away (FT-1063).
+fn put_links(data: &mut Value, linked: &[LinkWritten]) {
+    if linked.is_empty() {
+        return;
+    }
+    data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+    let gone: Vec<&str> = linked
+        .iter()
+        .filter(|l| l.gone)
+        .map(|l| l.label.as_str())
+        .collect();
+    if !gone.is_empty() {
+        data["links_removed"] = json!(gone);
+    }
 }
 
 /// Records in a batch that wrote nothing but itself: its journal record and
@@ -2381,7 +2395,12 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         r.from,
         r.to
     );
-    LinkWritten { label, ends, words }
+    LinkWritten {
+        label,
+        ends,
+        words,
+        gone,
+    }
 }
 
 /// The link records a batch added or removed, in ledger order: a replay
