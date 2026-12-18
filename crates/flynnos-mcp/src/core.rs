@@ -594,6 +594,7 @@ where
             .flatten();
         let mut errs = Vec::new();
         validate::coerce_integers(&def.schema, &mut args);
+        validate::coerce_field_lists(&def.schema, &mut args);
         validate::check(&def.schema, &args, "", &mut errs);
         // a key of spaces or hidden characters cannot be told from another
         // one (FT-1080)

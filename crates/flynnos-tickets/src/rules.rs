@@ -448,13 +448,43 @@ fn answered_question_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> 
         .map(Witness::at)
 }
 
+/// TK-018 (FT-1126, Bosun): a ticket tagged security does not go to backlog
+/// unless the owner moves it. Security follow-ups stay on the 48 hour clock.
+pub const TK_018: Rule = Rule {
+    id: "TK-018",
+    rev: 1,
+    says: "Only the owner moves a ticket tagged security to backlog",
+    fix: "keep it in todo or doing and finish it by its due date, or ask the owner to move it to backlog",
+    gem: "rules/TK-018",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(TICKETS, &["status"]),
+    check: Check::Change(security_to_backlog_by_owner),
+};
+
+fn security_to_backlog_by_owner(c: &Change<'_>) -> Option<Witness> {
+    if c.role == Role::Owner || c.field != "status" {
+        return None;
+    }
+    let it = c.before.items.get(&c.item)?;
+    let tagged = it
+        .fields
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(crate::SECURITY_TAG)));
+    let to = c.value.and_then(Value::as_str)?;
+    let def = kinds::def(&it.kind)?;
+    let to_backlog = def.group_of(to) == Some(Group::Backlog) && group(it) != Some(Group::Backlog);
+    (tagged && to_backlog).then(|| Witness::at("status"))
+}
+
 /// The tickets plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "tickets",
         rules: vec![
             TK_001, TK_002, TK_003, TK_005, TK_006, TK_010, TK_011, TK_012, TK_013, TK_014, TK_015,
-            TK_016, TK_017,
+            TK_016, TK_017, TK_018,
         ],
     }
 }

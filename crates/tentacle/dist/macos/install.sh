@@ -43,6 +43,9 @@
 # asked for. Needs: bash, shasum, tar, launchctl, dscl, and (without
 # --tarball) curl and gh signed in.
 set -euo pipefail
+# Folders made on the way (/usr/local/libexec) must be readable by _tentacle,
+# whatever umask the caller (sudo, an ssh tool) runs with.
+umask 022
 
 # Pinned: equal to crates/tentacle/Cargo.toml's version (a test checks it).
 VERSION=0.3.2

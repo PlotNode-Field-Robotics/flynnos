@@ -387,6 +387,14 @@ fn search_ranks_filters_and_falls_back() {
     assert_eq!(s["count"], 2);
     // nothing at all
     assert_eq!(t.reg("@codex/search/zzzzqq")["count"], 0);
+    // words that are all dropped match nothing, and the answer says so
+    let s = t.reg("@codex/search/x");
+    assert_eq!(s["count"], 0, "{s}");
+    assert_eq!(s["dropped_words"], json!(["x"]), "{s}");
+    // dropped beside real words: the real ones still match, the others are named
+    let s = t.reg("@codex/search/inverter x");
+    assert_eq!(s["count"], 2, "{s}");
+    assert_eq!(s["dropped_words"], json!(["x"]), "{s}");
     // a snippet shows the match
     assert!(
         t.reg("@codex/search/quarts")["hits"][0]["snippet"]
