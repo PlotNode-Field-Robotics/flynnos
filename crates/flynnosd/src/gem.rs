@@ -754,6 +754,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
     ),
     (
+        "kora.explain_allow_addresses",
+        "list of IPs or CIDRs, default empty, at most 64; with explain on, the service unit may reach these addresses (IPAddressAllow) so it can call Workers AI; Cloudflare's published ranges and the resolver are the usual value; the unit changes at the next flynnosd install",
+    ),
+    (
         "kora.explain_calls_per_day",
         "integer 1 to 10000, default 50; most Workers AI calls Kora makes per UTC day (an incident is explained once, so this is also the most new incidents explained per day)",
     ),

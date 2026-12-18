@@ -118,6 +118,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
     ),
     (
+        "kora.explain_allow_addresses",
+        "list of IPs or CIDRs, default empty, at most 64; with explain on, the service unit may reach these addresses (IPAddressAllow) so it can call Workers AI; Cloudflare's published ranges and the resolver are the usual value; the unit changes at the next flynnosd install",
+    ),
+    (
         "kora.explain_calls_per_day",
         "integer 1 to 10000, default 50; most Workers AI calls Kora makes per UTC day (an incident is explained once, so this is also the most new incidents explained per day)",
     ),
@@ -181,6 +185,9 @@ pub struct KoraConfig {
     /// User names that are always masked in text sent out.
     pub explain_users: Vec<String>,
     pub explain_model: String,
+    /// IPs or CIDRs added to the service unit's `IPAddressAllow=` when
+    /// `explain` is on, so the sandbox lets the Workers AI call out.
+    pub explain_allow_addresses: Vec<String>,
     pub explain_calls_per_day: u32,
     pub explain_timeout_s: u32,
 }
@@ -198,6 +205,32 @@ pub fn valid_model(s: &str) -> bool {
             if [v, m].iter().all(|p| !p.is_empty()
                 && !p.starts_with('.')
                 && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))))
+}
+
+/// The most addresses `explain_allow_addresses` takes.
+pub const MAX_ALLOW: usize = 64;
+
+/// Is `s` an IP address or an `address/prefix` CIDR, exactly as written
+/// (no spaces, prefix in range)? Fit for `IPAddressAllow=`.
+pub fn valid_cidr(s: &str) -> bool {
+    use std::net::IpAddr;
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let Ok(ip) = addr.parse::<IpAddr>() else {
+        return false;
+    };
+    match prefix {
+        None => true,
+        Some(p) => {
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| n <= max)
+        }
+    }
 }
 
 /// The default listen address: loopback, so only Caddy (on the same box)
@@ -230,6 +263,7 @@ impl Default for KoraConfig {
             explain_token_file: None,
             explain_users: Vec::new(),
             explain_model: DEFAULT_EXPLAIN_MODEL.to_string(),
+            explain_allow_addresses: Vec::new(),
             explain_calls_per_day: 50,
             explain_timeout_s: 20,
         }
@@ -421,6 +455,28 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
             ));
         }
     }
+    match t.remove("explain_allow_addresses") {
+        None => {}
+        Some(toml::Value::Array(a)) if a.len() <= MAX_ALLOW => {
+            for v in a {
+                match v {
+                    toml::Value::String(x) if valid_cidr(&x) => c.explain_allow_addresses.push(x),
+                    _ => {
+                        return Err(invalid(
+                            "explain_allow_addresses",
+                            "a list of IPs or CIDRs such as \"192.0.2.0/24\"",
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(invalid(
+                "explain_allow_addresses",
+                "a list of at most 64 IPs or CIDRs such as \"192.0.2.0/24\"",
+            ));
+        }
+    }
     if c.explain && c.explain_token_file.is_none() {
         return Err(invalid(
             "explain_token_file",
@@ -451,6 +507,31 @@ mod tests {
 
     fn p(s: &str) -> Result<KoraConfig, ConfigError> {
         parse(s.parse::<toml::Table>().unwrap())
+    }
+
+    #[test]
+    fn allow_addresses_must_be_ips_or_cidrs() {
+        let c =
+            p("explain_allow_addresses = [\"192.0.2.0/24\", \"2001:db8::/32\", \"198.51.100.7\"]")
+                .unwrap();
+        assert_eq!(c.explain_allow_addresses.len(), 3);
+        for bad in [
+            "\"any\"",
+            "\"192.0.2.0/33\"",
+            "\"2001:db8::/129\"",
+            "\"192.0.2.0/\"",
+            "\"192.0.2.0/-1\"",
+            "\"example.com\"",
+            "\"192.0.2.0/24 \"",
+            "\"0.0.0.0/0x\"",
+            "5",
+        ] {
+            assert!(
+                p(&format!("explain_allow_addresses = [{bad}]")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(p("explain_allow_addresses = \"192.0.2.0/24\"").is_err());
     }
 
     #[test]
