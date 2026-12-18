@@ -51,8 +51,12 @@ quiet_ssh_sources: []                            # optional: peer addresses to i
   `kora_ca_cert` empty when Kora's certificate is from a public CA.
 - `quiet_ssh_sources` is a list of peer addresses (digits, hex, `.`, `:`, `*`)
   whose SSH "Connection closed/reset by ADDR port N [preauth]" lines are
-  dropped: a health check that connects and leaves. Empty (the default) drops
-  nothing. Lines that name a user, and warnings, are always kept.
+  dropped: a health check that connects and leaves. It reads the SSH app's own
+  lines (`app_core_ssh`, and `addon_core_ssh` on an older Supervisor), which Home
+  Assistant logs at error priority. Empty (the default) drops nothing. Lines that
+  name a user, any other text, and real warnings and errors are always kept.
+- The app also leaves out its own startup and status lines and the Supervisor's
+  routine `INFO` lines, so they do not become incidents.
 - On start the app writes `/data/tentacle.toml` from these options and the
   shipped HA profile (`crates/tentacle/dist/ha-app/tentacle.ha-app.toml`), checks
   it, and stops with a clear log line if anything is wrong.

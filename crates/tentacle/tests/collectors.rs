@@ -2064,3 +2064,104 @@ fn the_example_config_documents_warn_only_apps_and_journal_lines_follow_it() {
     assert_eq!(err.severity, Severity::Error);
     assert!(!q.drops(&err));
 }
+
+#[test]
+fn the_ha_app_profile_drops_what_home_assistant_logs_at_error_priority() {
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::{Config, Platform};
+
+    // The agent builds the filter like this (agent.rs): the shipped HA
+    // profile plus the app's quiet_ssh_sources option.
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    let j = &c.collectors.journal;
+    let q = Quiet::new(
+        j.quiet_units
+            .iter()
+            .chain(&j.extra_quiet_units)
+            .cloned()
+            .collect(),
+        j.quiet_lines
+            .iter()
+            .chain(&j.extra_quiet_lines)
+            .cloned()
+            .collect(),
+    )
+    .with_user_managers(j.quiet_user_managers)
+    .with_ha_app(c.platform == Platform::HaApp)
+    .with_ssh_sources(vec!["192.0.2.10".into()])
+    .with_warn_only_apps(j.warn_only_apps.clone());
+
+    // Journal entries in the shape Home Assistant's Docker journal driver
+    // writes: priority 3 (error) for every container line, the container's
+    // name as the identifier, docker.service as the unit.
+    let entry = |ident: &str, pid: &str, msg: &str| {
+        let j = serde_json::json!({
+            "MESSAGE": msg,
+            "PRIORITY": "3",
+            "SYSLOG_IDENTIFIER": ident,
+            "_SYSTEMD_UNIT": "docker.service",
+            "_PID": pid,
+            "_TRANSPORT": "journal",
+            "__REALTIME_TIMESTAMP": "1767323045000000",
+        });
+        journal::parse_line("DV-0", j.to_string().as_bytes())
+            .unwrap()
+            .event
+    };
+
+    // The SSH app's closes from the health check: dropped.
+    let ssh = entry(
+        "app_core_ssh",
+        "646",
+        "Connection closed by 192.0.2.10 port 59434 [preauth]",
+    );
+    assert_eq!(ssh.severity, Severity::Error);
+    assert!(q.drops(&ssh));
+    // The same line from another peer, or naming a user: kept.
+    for m in [
+        "Connection closed by 192.0.2.99 port 59434 [preauth]",
+        "Connection closed by authenticating user root 192.0.2.10 port 59434 [preauth]",
+    ] {
+        assert!(!q.drops(&entry("app_core_ssh", "646", m)), "{m}");
+    }
+
+    // The Tentacle app's own startup and status lines: dropped. A push
+    // failure: kept.
+    let own = "app_20a8162f_flynnos_tentacle";
+    assert!(q.drops(&entry(
+        own,
+        "1",
+        "tentacle: started: device DV-0, warn mode, collectors journal,metrics"
+    )));
+    assert!(!q.drops(&entry(
+        own,
+        "1",
+        "tentacle: push to Kora failed: connection refused"
+    )));
+
+    // Supervisor routine lines (INFO in the text): dropped. Its errors and
+    // warnings, and Core's: kept.
+    let sup = "hassio_supervisor";
+    assert!(q.drops(&entry(
+        sup,
+        "2",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.checks.base] Run check for dns_server_failed/dns_server"
+    )));
+    for (ident, m) in [
+        (
+            sup,
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.docker.manager] Can't start app",
+        ),
+        (
+            "homeassistant",
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [homeassistant.components.x] Slow update",
+        ),
+        (
+            "homeassistant",
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [homeassistant.components.x] Setup failed",
+        ),
+    ] {
+        assert!(!q.drops(&entry(ident, "2", m)), "{m}");
+    }
+}
