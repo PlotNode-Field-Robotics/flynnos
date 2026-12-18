@@ -290,6 +290,48 @@ pub struct RepoState {
     pub error: Option<String>,
 }
 
+/// How many merged-and-not-yet-checked tickets are tracked (oldest dropped).
+pub const KEEP_TRACKS: usize = 100;
+/// The most compare calls one deploy check makes.
+pub const MAX_COMPARES: usize = 10;
+/// A tracked merge is forgotten this long after it was seen (live or not).
+pub const TRACK_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+
+/// A ticket a merged pull request named, followed until the deployed build
+/// holds the merge (Bosun, FT-1123). Closing the ticket after the live check
+/// is for an agent or Flynn: the brief's `check_live` lists the live ones
+/// that are still open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub ticket: String,
+    pub repo: String,
+    pub pr: u64,
+    /// The merge commit.
+    pub sha: String,
+    pub merged_ms: i64,
+    /// When the deployed build was seen to hold the merge.
+    pub live_ms: Option<i64>,
+    /// The deployed commit that showed it (or the one last compared).
+    pub deployed: Option<String>,
+}
+
+/// The deployed commit in an `arcade-build` stamp (`<sha> <epoch>`), when it
+/// reads as one.
+pub fn parse_stamp(text: &str) -> Option<String> {
+    let sha = text.split_whitespace().next()?;
+    valid_sha(sha).then(|| sha.to_ascii_lowercase())
+}
+
+/// Whether a `GET /repos/{r}/compare/{merge}...{deployed}` reply says the
+/// merge is in the deployed build (`deployed` is ahead of it, or equal).
+pub fn compare_holds(body: &str) -> Option<bool> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    match v["status"].as_str()? {
+        "ahead" | "identical" => Some(true),
+        _ => Some(false),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EventKind {
     Merged {
@@ -705,6 +747,8 @@ pub struct Periscope {
     /// Job lists one poll may read in all (0: none). The service sets it
     /// from the rate headroom its config leaves.
     job_budget: usize,
+    /// Tickets named by merged pull requests, followed to "live".
+    tracks: Vec<Track>,
 }
 
 type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
@@ -863,11 +907,91 @@ impl Periscope {
         out.sort_by_key(|e| e.at_ms);
         for e in &out {
             self.events.push_back(e.clone());
+            self.track(e);
+        }
+        self.tracks.retain(|t| now_ms - t.merged_ms < TRACK_KEEP_MS);
+        while self.tracks.len() > KEEP_TRACKS {
+            self.tracks.remove(0);
         }
         while self.events.len() > KEEP_EVENTS {
             self.events.pop_front();
         }
         out
+    }
+
+    /// Follow the tickets a merge names (needs the merge commit).
+    fn track(&mut self, e: &Event) {
+        let EventKind::Merged {
+            pr,
+            refs,
+            sha: Some(sha),
+            ..
+        } = &e.kind
+        else {
+            return;
+        };
+        for t in refs.iter().filter(|t| ledger::valid_ticket(t)).take(10) {
+            if !self
+                .tracks
+                .iter()
+                .any(|x| x.ticket == *t && x.repo == e.repo && x.pr == *pr)
+            {
+                self.tracks.push(Track {
+                    ticket: t.clone(),
+                    repo: e.repo.clone(),
+                    pr: *pr,
+                    sha: sha.clone(),
+                    merged_ms: e.at_ms,
+                    live_ms: None,
+                    deployed: None,
+                });
+            }
+        }
+    }
+
+    /// The followed tickets.
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    /// Ask GitHub whether the build deployed at `deployed` holds each
+    /// followed merge that is not live yet (at most [`MAX_COMPARES`] calls;
+    /// a merge already compared against this same build is not asked again).
+    /// Returns the ones that just went live.
+    pub fn check_deployed(
+        &mut self,
+        http: &mut dyn Http,
+        deployed: &str,
+        now_ms: i64,
+    ) -> Vec<Track> {
+        let mut now_live = Vec::new();
+        let mut asked = 0;
+        for t in self.tracks.iter_mut().filter(|t| t.live_ms.is_none()) {
+            if t.deployed.as_deref() == Some(deployed) {
+                continue;
+            }
+            if asked == MAX_COMPARES {
+                break;
+            }
+            asked += 1;
+            let path = format!("/repos/{}/compare/{}...{deployed}", t.repo, t.sha);
+            match http.get(&path, None) {
+                Ok(r) if r.status == 200 => match compare_holds(&r.body) {
+                    Some(true) => {
+                        t.live_ms = Some(now_ms);
+                        t.deployed = Some(deployed.to_string());
+                        now_live.push(t.clone());
+                    }
+                    Some(false) => t.deployed = Some(deployed.to_string()),
+                    None => {}
+                },
+                // GitHub does not know the commit: not asked again for this build
+                Ok(r) if r.status == 404 => t.deployed = Some(deployed.to_string()),
+                // anything else (rate limit, network): try again next turn
+                _ => {}
+            }
+        }
+        now_live
     }
 
     fn derive(&mut self, cfg: &RepoCfg, st: &RepoState, horizon: i64, now_ms: i64) -> Vec<Event> {
@@ -1179,6 +1303,10 @@ impl Periscope {
             "main": main,
             "seen": self.seen.0,
             "events": self.events.iter().map(Event::to_json).collect::<Vec<_>>(),
+            "tracks": self.tracks.iter().map(|t| json!({
+                "ticket": t.ticket, "repo": t.repo, "pr": t.pr, "sha": t.sha,
+                "merged": t.merged_ms, "live": t.live_ms, "deployed": t.deployed,
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -1217,6 +1345,29 @@ impl Periscope {
         while p.events.len() > KEEP_EVENTS {
             p.events.pop_front();
         }
+        for x in v["tracks"].as_array().into_iter().flatten() {
+            if let (Some(ticket), Some(repo), Some(pr), Some(sha), Some(merged_ms)) = (
+                x["ticket"].as_str().filter(|t| ledger::valid_ticket(t)),
+                x["repo"].as_str().filter(|r| known(r)),
+                x["pr"].as_u64(),
+                x["sha"].as_str().filter(|s| valid_sha(s)),
+                x["merged"].as_i64(),
+            ) {
+                p.tracks.push(Track {
+                    ticket: ticket.to_string(),
+                    repo: repo.to_string(),
+                    pr,
+                    sha: sha.to_string(),
+                    merged_ms,
+                    live_ms: x["live"].as_i64(),
+                    deployed: x["deployed"]
+                        .as_str()
+                        .filter(|s| valid_sha(s))
+                        .map(str::to_string),
+                });
+            }
+        }
+        p.tracks.truncate(KEEP_TRACKS);
         for (r, s) in v["state"].as_object().into_iter().flatten() {
             if !known(r) {
                 continue;

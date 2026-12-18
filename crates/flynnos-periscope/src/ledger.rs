@@ -140,10 +140,19 @@ pub fn merged_comment(repo: &str, pr: u64, sha: Option<&str>, title: &str) -> St
     )
 }
 
+/// The comment a ticket gets when the deployed build holds its merge.
+pub fn live_comment(repo: &str, pr: u64, deployed: Option<&str>) -> String {
+    let at = deployed.map_or(String::new(), |s| {
+        format!(" at sha {}", s.chars().take(12).collect::<String>())
+    });
+    format!("live on ARCADE{at} (merged in {repo}#{pr}). Check it, then close it (Bosun, FT-1123).")
+}
+
 /// The writes `new` events and the current projection call for, each with
 /// its stable key, in a fixed order: links first (every pull request, open
 /// or merged, that names tickets), then the merged comments, then the moves
-/// to "merged, check live", then the events-ticket lines.
+/// to "merged, check live", the "live on ARCADE" comments, then the
+/// events-ticket lines.
 pub fn writes_for(
     p: &Periscope,
     new: &[Event],
@@ -217,6 +226,16 @@ pub fn writes_for(
                 ));
             }
         }
+    }
+    // the build on ARCADE holds the merge: said once per ticket and PR
+    for t in p.tracks().iter().filter(|t| t.live_ms.is_some()) {
+        out.push((
+            format!("live:{}:{}#{}", t.ticket, t.repo, t.pr),
+            Write::Comment {
+                ticket: t.ticket.clone(),
+                body: live_comment(&t.repo, t.pr, t.deployed.as_deref()),
+            },
+        ));
     }
     if let Some(t) = events_ticket.filter(|t| valid_ticket(t)) {
         for e in new {

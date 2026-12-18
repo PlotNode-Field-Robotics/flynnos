@@ -15,6 +15,7 @@
 //! [ledger]                                          # optional: write into the ledger
 //! door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
 //! events_ticket = "FT-1"                            # optional: one comment per meaningful event
+//! deploy_state = "/usr/local/share/flynnos/arcade-build"  # optional: say "live on ARCADE"
 //! [webhook]                                         # optional: GitHub webhooks hurry the poll
 //! listen = "127.0.0.1:8790"                         # loopback only; Caddy proxies one path here
 //! secret_file = "/etc/flynnos/secrets/github-webhook"  # absolute; mode 0600 or 0400, ours
@@ -96,6 +97,10 @@ pub struct LedgerCfg {
     pub door: Vec<String>,
     /// Where each meaningful event is also commented, if anywhere.
     pub events_ticket: Option<String>,
+    /// The file `scripts/arcade-update.sh` writes (`<sha> <epoch>`) when it
+    /// deploys: with it, a merged ticket whose merge the deployed build
+    /// holds is commented "live on ARCADE". None: that step is off.
+    pub deploy_state: Option<PathBuf>,
 }
 
 /// The most arguments a door command may have.
@@ -198,12 +203,20 @@ fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
         Some(toml::Value::String(s)) if crate::ledger::valid_ticket(&s) => Some(s),
         Some(_) => return Err("ledger: `events_ticket` must be a ticket id like \"FT-12\"".into()),
     };
+    let deploy_state = match t.remove("deploy_state") {
+        None => None,
+        Some(toml::Value::String(s)) if Path::new(&s).is_absolute() && !s.contains('\0') => {
+            Some(PathBuf::from(s))
+        }
+        Some(_) => return Err("ledger: `deploy_state` must be an absolute path".into()),
+    };
     if let Some(k) = t.keys().next() {
         return Err(format!("ledger: unknown key `{}`", crate::clean(k)));
     }
     Ok(Some(LedgerCfg {
         door,
         events_ticket,
+        deploy_state,
     }))
 }
 

@@ -244,6 +244,19 @@ pub fn poll_once(
     let events = p.poll_where(&mut w, now_ms, &|c| {
         cfg.token_id(&c.repo).is_some_and(|id| due.contains(&id))
     });
+    // Bosun (FT-1123): merges the deployed build now holds
+    if let Some(deployed) = cfg
+        .ledger
+        .as_ref()
+        .and_then(|l| l.deploy_state.as_deref())
+        .and_then(read_state_text)
+        .and_then(|t| crate::parse_stamp(&t))
+    {
+        let live = p.check_deployed(&mut w, &deployed, now_ms);
+        for t in &live {
+            println!("periscope: live {} (PR #{} of {})", t.ticket, t.pr, t.repo);
+        }
+    }
     let mut trouble = w.trouble;
     trouble.retain(|id, _| due.contains(id));
     let errors = p
