@@ -2,7 +2,7 @@
 id: release
 kind: mcp-tool
 summary: Release claims (one or many, all or nothing)
-spec_hash: 3a5c98b0b37100c2
+spec_hash: df1790e1290e5d5e
 ---
 
 # release
