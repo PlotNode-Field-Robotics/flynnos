@@ -115,7 +115,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.explain_model",
-        "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
+        "Workers AI model name such as @cf/google/gemma-4-26b-a4b-it, default @cf/google/gemma-4-26b-a4b-it; the hosted model that writes the explain line",
     ),
     (
         "kora.explain_allow_addresses",
@@ -127,7 +127,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.explain_timeout_s",
-        "integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
+        "integer 2 to 120, default 60; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
     ),
 ];
 
@@ -194,7 +194,7 @@ pub struct KoraConfig {
 
 /// The default Workers AI model: the nearest hosted match to the lab
 /// scoreboard's winner, a small Qwen.
-pub const DEFAULT_EXPLAIN_MODEL: &str = "@cf/qwen/qwen3-30b-a3b-fp8";
+pub const DEFAULT_EXPLAIN_MODEL: &str = "@cf/google/gemma-4-26b-a4b-it";
 
 /// Is `s` a Workers AI model name: `@cf/<vendor>/<model>`, plain characters
 /// only, nothing that could change a request path?
@@ -271,7 +271,7 @@ impl Default for KoraConfig {
             explain_model: DEFAULT_EXPLAIN_MODEL.to_string(),
             explain_allow_addresses: Vec::new(),
             explain_calls_per_day: 50,
-            explain_timeout_s: 20,
+            explain_timeout_s: 60,
         }
     }
 }
@@ -457,7 +457,7 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
         Some(_) => {
             return Err(invalid(
                 "explain_model",
-                "a Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8",
+                "a Workers AI model name such as @cf/google/gemma-4-26b-a4b-it",
             ));
         }
     }
@@ -579,7 +579,7 @@ mod tests {
         assert!(p("sleepy_devices = \"DV-7\"").is_err());
         assert!(p("sleepy_devices = [7]").is_err());
         // the hosted explain line is off by default and needs its token path
-        assert!(!c.explain && c.explain_calls_per_day == 50 && c.explain_timeout_s == 20);
+        assert!(!c.explain && c.explain_calls_per_day == 50 && c.explain_timeout_s == 60);
         assert!(p("explain = true").is_err());
         assert!(
             p("explain = true\nexplain_token_file = \"/t\"")

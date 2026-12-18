@@ -227,8 +227,11 @@ impl Kora {
                     self.explain.put(&id, entry);
                 }
                 Err(e) => {
+                    // a failed call (a timeout included) stops the pass and
+                    // pauses; it is never retried inside it. That the call
+                    // was already counted against the day is FT-1179.
                     let wait = match e {
-                        CallError::Auth => 6 * HOUR_MS,
+                        CallError::Auth | CallError::Retired => 6 * HOUR_MS,
                         CallError::Limited => HOUR_MS,
                         CallError::Http(_) | CallError::Shape | CallError::Other(_) => 10 * MIN_MS,
                     };
