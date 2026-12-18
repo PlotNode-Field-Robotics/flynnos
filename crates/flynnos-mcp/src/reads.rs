@@ -229,6 +229,7 @@ impl Touched {
                     "close" => "closed",
                     "reopen" => "reopened",
                     "void" => "voided",
+                    "unvoid" => "unvoided",
                     "link" => "linked",
                     "unlink" => "unlinked",
                     "comment" => "commented",
@@ -727,6 +728,11 @@ where
     ) -> Vec<String> {
         let mut known = self.scoped_filter_keys(kinds);
         known.extend(extra.iter().map(|s| (*s).to_owned()));
+        // `extra` holds a changed kind's old values and is readable (FT-1018);
+        // each name is listed once
+        known.push("extra".to_owned());
+        let mut seen = std::collections::BTreeSet::new();
+        known.retain(|k| seen.insert(k.clone()));
         let mut out = Vec::new();
         for f in sel.iter().filter(|f| !known.contains(f)) {
             out.push(match near_field(f, &known) {
@@ -1092,7 +1098,11 @@ where
                             .iter()
                             .map(|k| k.name.as_str())
                             .collect();
-                        format!("unknown kind {x:?}; kinds: {}", names.join(", "))
+                        format!(
+                            "unknown kind {x:?}{}; kinds: {}",
+                            flynnos_items::query::kind_hint(&**self.store.schema(), x),
+                            names.join(", ")
+                        )
                     };
                     listed = true;
                     errs.push(aerr(&format!("/kinds/{i}"), msg));
@@ -1878,6 +1888,20 @@ where
                                     }
                                 }
                             }
+                            // FT-961: the landing's recent rows say when in the home
+                            // zone too (their `at` stays epoch ms)
+                            if r == "@codex"
+                                && let Some(rows) = j
+                                    .get_mut("fields")
+                                    .and_then(|f| f.get_mut("recent"))
+                                    .and_then(Value::as_array_mut)
+                            {
+                                for row in rows {
+                                    if let Some(t) = row["at"].as_i64() {
+                                        row["t_local"] = json!(self.local(t));
+                                    }
+                                }
+                            }
                             // Flynn's marks on a manual page come after it, in their
                             // own part, within what is left of the budget (FT-717)
                             if r.starts_with(crate::gem_pages::PAGE_PREFIX) {
@@ -2546,6 +2570,10 @@ where
                         }
                         Event::Voided {} => {
                             r.insert("voided".into(), json!(true));
+                        }
+                        Event::Unvoided {} => {
+                            r.remove("voided");
+                            r.insert("unvoided".into(), json!(true));
                         }
                         Event::Reopened { .. } => {
                             r.remove("closed");

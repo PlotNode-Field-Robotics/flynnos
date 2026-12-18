@@ -2,7 +2,7 @@
 id: void
 kind: plan-op
 summary: Hide an item as a mistake; it is not erased
-spec_hash: 445463d45553c01c
+spec_hash: 2384f0989d0d1323
 ---
 
 # void
@@ -17,14 +17,14 @@ Voids an item that should never have been made. It is hidden, not erased, and th
 
 ## What comes back
 
-A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. With `unlink`, the row lists the removed links under `unlinked` and an `unlink` row follows for each. A warning `open_children` appears when there are open items under it.
+A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. With `unlink`, the row lists the removed links under `unlinked` and an `unlink` row follows for each. A warning `open_children` appears when there are open items under it, and a warning `void_is_final` once per plan says the item is hidden and how it comes back.
 
 ## When it fails
 
 - `not_found`: no such item, or it is already voided.
 - `conflict`, `version_required`, `locked`: as for `update`.
 - A rule can refuse it; the refusal lists its ids in `rules`.
-- `undo` does not cover a void.
+- A void is taken back by `undo` of its receipt, or by [unvoid](../plan-op/unvoid.md), within 15 minutes by the agent that made it, or by the owner any time.
 
 ## Example
 
@@ -39,6 +39,8 @@ Void and drop its links in one write:
 ```
 
 ## See also
+
+- [unvoid](../plan-op/unvoid.md): take a void back
 
 - [close](../plan-op/close.md): finish real work
 - [unlink](../plan-op/unlink.md): clear links left behind

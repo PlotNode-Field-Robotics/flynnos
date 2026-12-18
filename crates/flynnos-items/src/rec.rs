@@ -10,6 +10,7 @@
 use crate::model::{Event, FieldMap, View, ref_of_id};
 use flynnos_links::{LinkBody, LinkExtra, LinkTable, Ref};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// One resolved effect.
@@ -88,6 +89,10 @@ pub enum WriteRec {
     Void {
         id: u64,
     },
+    /// A void taken back (FT-1003).
+    Unvoid {
+        id: u64,
+    },
 }
 
 impl WriteRec {
@@ -102,6 +107,7 @@ impl WriteRec {
             | WriteRec::KindChange { id, .. }
             | WriteRec::Tag { id, .. }
             | WriteRec::Void { id }
+            | WriteRec::Unvoid { id }
             | WriteRec::Reopen { id } => *id,
             WriteRec::Link { from, .. } => *from,
         }
@@ -160,6 +166,13 @@ pub fn resolve(
     };
     let mut created = Vec::new();
     let mut recs: Vec<WriteRec> = Vec::with_capacity(planned.effects.len());
+    // FT-959: a field of a created item may name another item of the same
+    // batch by its handle ("asset": "$a"); it is stored as that item's id
+    let handle_ids: BTreeMap<&str, u64> = planned
+        .handles
+        .iter()
+        .filter_map(|(h, i)| new_ids.get(*i).map(|id| (h.as_str(), *id)))
+        .collect();
     for e in &planned.effects {
         recs.push(match e {
             Effect::Create {
@@ -171,10 +184,19 @@ pub fn resolve(
             } => {
                 let id = new_id(*idx)?;
                 created.push((id, kind.clone()));
+                let mut f = f.clone();
+                for v in f.values_mut() {
+                    if let Value::String(s) = v
+                        && s.starts_with('$')
+                        && let Some(n) = handle_ids.get(s.as_str())
+                    {
+                        *s = crate::ids::display(*n);
+                    }
+                }
                 WriteRec::Create {
                     id,
                     kind: kind.clone(),
-                    fields: f.clone(),
+                    fields: f,
                     parent: parent.map(id_of).transpose()?,
                     links: links
                         .iter()
@@ -230,6 +252,7 @@ pub fn resolve(
                 remove: remove.clone(),
             },
             Effect::Void { id } => WriteRec::Void { id: *id },
+            Effect::Unvoid { id } => WriteRec::Unvoid { id: *id },
         });
     }
     let handles = planned
@@ -461,6 +484,11 @@ pub fn after_delta(
                 it.version += 1;
                 it.voided = true;
             }
+            Event::Unvoided {} => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.voided = false;
+            }
             _ => {}
         }
     }
@@ -605,6 +633,7 @@ pub fn events_for(
                 ));
             }
             WriteRec::Void { id } => evs.push((*id, Event::Voided {})),
+            WriteRec::Unvoid { id } => evs.push((*id, Event::Unvoided {})),
             WriteRec::Move { id, to } => {
                 let from = *parents
                     .entry(*id)
@@ -1171,7 +1200,8 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
             | WriteRec::Reopen { .. }
             | WriteRec::KindChange { .. }
             | WriteRec::Tag { .. }
-            | WriteRec::Void { .. } => {}
+            | WriteRec::Void { .. }
+            | WriteRec::Unvoid { .. } => {}
         }
     }
     let live_out = |ty: &str, n: &Ref| -> Vec<Ref> {

@@ -83,7 +83,8 @@ impl Where {
                         Some(k) => errs.push(bad(
                             &format!("{path}/kinds/{i}"),
                             format!(
-                                "unknown kind {k:?}; kinds: {}",
+                                "unknown kind {k:?}{}; kinds: {}",
+                                kind_hint(schema, k),
                                 schema
                                     .kinds()
                                     .iter()
@@ -931,5 +932,19 @@ impl LinkWant {
                 }
         });
         fits == self.exists
+    }
+}
+
+/// ` (did you mean "task"?)` when `k` differs from a kind only by case or
+/// surrounding spaces (FT-940), else nothing.
+pub fn kind_hint(schema: &dyn Schema, k: &str) -> String {
+    let t = k.trim();
+    match schema
+        .kinds()
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(t))
+    {
+        Some(d) => format!(" (did you mean {:?}?)", d.name),
+        None => String::new(),
     }
 }

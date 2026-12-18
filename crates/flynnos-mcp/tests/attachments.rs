@@ -278,6 +278,41 @@ fn same_file_on_two_tickets_is_one_blob_and_two_links_and_detach_starts_the_cloc
 }
 
 #[test]
+fn history_rows_of_a_file_say_its_name_and_what_was_done() {
+    // FT-1005: attach, detach and revise rows name the file, not only its hash
+    let t = t_with("hist", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000070")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"panel.png"}]),
+        "key-att-000070",
+    );
+    let lk =
+        t.ok("get", json!({"ids": ["FT-3"], "view": "work"}))["items"][0]["attachments"][0]["lk"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    t.apply(json!([{"op":"detach","link":lk}]), "key-det-000070");
+    let h = t.ok("history", json!({"id": "FT-3", "limit": 20}));
+    let rows: Vec<&Value> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["link"]["type"] == "attachment")
+        .collect();
+    assert_eq!(rows.len(), 2, "{h}");
+    let actions: Vec<&str> = rows.iter().map(|r| r["action"].as_str().unwrap()).collect();
+    assert!(
+        actions.contains(&"attach") && actions.contains(&"detach"),
+        "{h}"
+    );
+    assert!(
+        rows.iter().all(|r| r["link"]["filename"] == "panel.png"),
+        "{h}"
+    );
+}
+
+#[test]
 fn an_attach_undoes_like_any_link() {
     let t = t_with("undo", true);
     t.seed();

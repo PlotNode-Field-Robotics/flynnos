@@ -343,6 +343,15 @@ where
         self.interim.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The claim (id and token) the plan `n` of `who` was made with, if any
+    /// (FT-1062): `apply` with `release_after` releases that claim when the
+    /// call names none. Read before the apply, which spends the plan.
+    pub fn plan_claim(&self, who: &Principal, n: u64) -> Option<(u64, String)> {
+        let im = self.im();
+        let rec = im.plans.get(&n).filter(|p| p.who == *who)?;
+        rec.presented.as_ref().map(|p| (p.claim, p.token.clone()))
+    }
+
     /// Whether `agent`'s `key` would be known after a restart: the
     /// idempotency index rebuilt from the ledger alone (test builds only).
     #[cfg(feature = "conformance")]
@@ -1757,7 +1766,7 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
-        let tag_problems = self.reader.read(|v, _| {
+        let tag_problems = self.reader.read(|v, now| {
             let mut out = crate::rules::portal_only_tag_problems(
                 who,
                 planned,
@@ -1779,6 +1788,7 @@ where
                 flynnos_items::MARK_KIND,
                 "it is Flynn's own highlight or note on a page",
             ));
+            out.extend(crate::rules::unvoid_problems(who, planned, v, now));
             out
         });
         if !tag_problems.is_empty() {
@@ -2006,21 +2016,24 @@ where
                 // an attach with no filename takes the name the blob was
                 // uploaded under (FT-603)
                 if name == "attach" {
-                    self.default_filename(&mut op);
+                    self.default_filename(&mut op, who);
                 } else if name == "link" {
-                    self.default_link_filename(&mut op);
+                    self.default_link_filename(&mut op, who);
                 }
                 note_written(&mut written, &op);
                 out.push(op);
                 continue;
             }
             let reason = reasons.get(&i).map(String::as_str);
-            match self.plugin_op(who, &name, &op, list, &path, reason) {
+            match self.plugin_op(who, &name, &op, list, &out, &path, reason) {
                 Ok(core) => {
                     if let Some((id, fields)) = update_fields(&core)
                         && let Some(f) = fields
                             .iter()
                             .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
+                        // FT-959: meters added one after another to an item
+                        // this batch creates build on each other
+                        && !(id.starts_with('$') && f == "meter_defs")
                     {
                         problems.push(
                             Problem::new(
@@ -2067,34 +2080,42 @@ where
     /// Fill an `attach` op's missing `filename` with the newest name its
     /// blob was uploaded under (the upload batch's engine record keeps it);
     /// left as it is when the op names one or no upload named the blob.
-    fn default_filename(&self, op: &mut Value) {
+    fn default_filename(&self, op: &mut Value, who: &Principal) {
         if op.get("filename").is_some_and(|f| !f.is_null()) {
             return;
         }
         let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
             return;
         };
-        if let (Some(n), Some(o)) = (self.upload_name(&blob), op.as_object_mut()) {
+        if let (Some(n), Some(o)) = (self.upload_name(&blob, who), op.as_object_mut()) {
             o.insert("filename".into(), json!(n));
         }
     }
 
-    /// The newest name `blob` was uploaded under.
-    fn upload_name(&self, blob: &str) -> Option<String> {
+    /// The name the blob was uploaded under (FT-783): this caller's own
+    /// upload first, else the newest name anyone gave it.
+    fn upload_name(&self, blob: &str, who: &Principal) -> Option<String> {
+        let me = who.actor().agent;
         self.reader.read(|v, _| {
-            v.journal.values().rev().find_map(|j| {
+            let name_in = |j: &flynnos_items::model::JournalRec| {
                 j.blob
                     .get("names")
                     .and_then(|m| m.get(blob))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-            })
+            };
+            v.journal
+                .values()
+                .rev()
+                .filter(|j| j.meta.agent == me)
+                .find_map(name_in)
+                .or_else(|| v.journal.values().rev().find_map(name_in))
         })
     }
 
     /// A `link` of type attachment to a blob, with no filename in its meta,
     /// takes the upload name the way `attach` does (FT-1064).
-    fn default_link_filename(&self, op: &mut Value) {
+    fn default_link_filename(&self, op: &mut Value, who: &Principal) {
         if op.get("type").and_then(Value::as_str) != Some("attachment") {
             return;
         }
@@ -2113,7 +2134,7 @@ where
         {
             return;
         }
-        let (Some(n), Some(o)) = (self.upload_name(&blob), op.as_object_mut()) else {
+        let (Some(n), Some(o)) = (self.upload_name(&blob, who), op.as_object_mut()) else {
             return;
         };
         let meta = o.entry("meta").or_insert_with(|| json!({}));
@@ -2132,12 +2153,14 @@ where
     }
 
     /// One plugin op: the kind it is about, the caps, then its handler.
+    #[allow(clippy::too_many_arguments)]
     fn plugin_op(
         &self,
         who: &Principal,
         name: &str,
         op: &Value,
         all: &[Value],
+        done: &[Value],
         path: &str,
         reason: Option<&str>,
     ) -> Result<Value, Vec<Problem>> {
@@ -2176,20 +2199,14 @@ where
             (Some(id), _) => {
                 let n = flynnos_items::plan::parse_id(schema, id)
                     .map_err(|m| vec![Problem::new(format!("{path}/id"), "invalid_argument", m)])?;
+                // FT-1061: a voided item is named voided, never "does not exist"
                 self.reader
-                    .read(|v, _| {
-                        v.items
-                            .get(&n)
-                            .filter(|i| !i.voided)
-                            .map(|i| i.kind.clone())
+                    .read(|v, _| match v.items.get(&n) {
+                        Some(i) if i.voided => Err(i.voided_text()),
+                        Some(i) => Ok(i.kind.clone()),
+                        None => Err(format!("{id} does not exist")),
                     })
-                    .ok_or_else(|| {
-                        vec![Problem::new(
-                            format!("{path}/id"),
-                            "not_found",
-                            format!("{id} does not exist"),
-                        )]
-                    })
+                    .map_err(|m| vec![Problem::new(format!("{path}/id"), "not_found", m)])
                     .map(Some)?
             }
             (None, Some(k)) => k.as_str().map(str::to_owned),
@@ -2255,6 +2272,7 @@ where
                 kind: &kind,
                 reason,
                 now,
+                done,
             };
             (spec.handler)(&ctx, op)
         })?;

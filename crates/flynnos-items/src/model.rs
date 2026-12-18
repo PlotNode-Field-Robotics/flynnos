@@ -36,8 +36,10 @@ pub mod kinds {
     /// A blob record (tickets-spec §6): stored bytes named by their hash,
     /// with size, sniffed media type, who first sent them and when.
     pub const BLOB_RECORDED: u16 = 32;
-    pub const ALL: [u16; 17] = [
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    /// A void taken back (FT-1003): the item is visible again.
+    pub const UNVOIDED: u16 = 33;
+    pub const ALL: [u16; 18] = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
     ];
 
     /// The payload version events of `kind` are written at now. `Created`
@@ -180,6 +182,9 @@ pub enum Event {
         was: Option<String>,
     },
     Voided {},
+    /// A void taken back (FT-1003): the item is visible again. Only the owner,
+    /// or the agent that voided it within the undo window, may write one.
+    Unvoided {},
     /// Tags added and removed in one record. Merge-safe: it commutes with
     /// every other writer's changes except another edit of the same field.
     Tagged {
@@ -328,6 +333,7 @@ impl Event {
             Event::Closed { .. } => CLOSED,
             Event::Reopened { .. } => REOPENED,
             Event::Voided {} => VOIDED,
+            Event::Unvoided {} => UNVOIDED,
             Event::Tagged { .. } => TAGGED,
             Event::KindChanged { .. } => KIND_CHANGED,
             Event::ClaimAcquired { .. } => CLAIM_ACQUIRED,
@@ -366,7 +372,7 @@ impl Event {
             Event::Moved { .. } => vec!["/parent".into()],
             Event::LinkAdded { .. } | Event::LinkRemoved { .. } => vec!["/links".into()],
             Event::Closed { .. } | Event::Reopened { .. } => vec!["/closed".into()],
-            Event::Voided {} => vec!["/voided".into()],
+            Event::Voided {} | Event::Unvoided {} => vec!["/voided".into()],
             Event::Tagged { .. } => vec!["/fields/tags".into()],
             Event::KindChanged { set, unset, .. } => std::iter::once("/kind".to_owned())
                 .chain(
@@ -396,6 +402,7 @@ impl Event {
             Event::Closed { .. } => "close",
             Event::Reopened { .. } => "reopen",
             Event::Voided {} => "void",
+            Event::Unvoided {} => "unvoid",
             Event::Tagged { add, .. } if add.is_empty() => "untag",
             Event::Tagged { .. } => "tag",
             Event::KindChanged { .. } => "update",
@@ -982,6 +989,7 @@ impl Projection for ItemsProjection {
             | Event::Closed { .. }
             | Event::Reopened { .. }
             | Event::Voided {}
+            | Event::Unvoided {}
             | Event::Tagged { .. }
             | Event::KindChanged { .. } => {
                 let Some(it) = v.items.get_mut(&id) else {
@@ -1088,6 +1096,7 @@ impl Projection for ItemsProjection {
                     }
                     Event::Reopened { .. } => it.closed = None,
                     Event::Voided {} => it.voided = true,
+                    Event::Unvoided {} => it.voided = false,
                     _ => {}
                 }
                 let ver = it.version;
