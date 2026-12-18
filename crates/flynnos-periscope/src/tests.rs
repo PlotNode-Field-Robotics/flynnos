@@ -19,6 +19,8 @@ struct Fake {
     fail: Option<String>,
     calls: usize,
     not_modified: usize,
+    /// Reads of the pull request `/pulls/2` (its merge state).
+    pr2_reads: usize,
 }
 
 fn etag_of(body: &str) -> String {
@@ -55,6 +57,9 @@ impl Fake {
 impl Http for Fake {
     fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
         self.calls += 1;
+        if path.ends_with("/pulls/2") {
+            self.pr2_reads += 1;
+        }
         if let Some(f) = &self.fail
             && path.contains(f.as_str())
         {
@@ -153,6 +158,66 @@ fn ticket_references_are_whole_ids_only() {
 }
 
 #[test]
+fn only_the_title_and_closing_lines_may_move_a_ticket() {
+    // title ids move; a passing mention in the body does not
+    assert_eq!(
+        closing_refs("add x (FT-5)", "Sea: FT-7\nsee also FT-8"),
+        vec!["FT-5"]
+    );
+    assert!(closing_refs("add x", "relates to FT-7, not Closes FT-8 here").is_empty());
+    // Closes / Fixes / Resolves lines, any case, list marker, colon, lists
+    let body = "intro FT-1\n- Closes FT-2\n* fixes: FT-3, FT-4 and FT-5.\nRESOLVED FT-6 (FT-9)\n> Fix FT-2";
+    assert_eq!(
+        closing_refs("t FT-5", body),
+        vec!["FT-5", "FT-2", "FT-3", "FT-4", "FT-6"]
+    );
+    // the keyword must start the line, and ids must follow it
+    assert!(closing_refs("t", "This closes FT-1\nCloses the loop FT-2\nCloses").is_empty());
+}
+
+#[test]
+fn an_unknown_merge_state_is_read_again_only_after_a_delay() {
+    let old = |mut p: Value| {
+        p["created_at"] = json!("2026-01-08T12:00:00Z");
+        p["head"]["repo"] = json!({"full_name": "example/app"});
+        p["base"] = json!({"repo": {"full_name": "example/app"}});
+        p
+    };
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([old(pr(2, "stuck", "open", None))]),
+        json!([]),
+        json!([]),
+    );
+    gh.put(
+        "/repos/example/app/pulls/2".into(),
+        json!({"mergeable_state": "unknown"}).to_string(),
+    );
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let t = ms(T0);
+    p.poll(&mut gh, t);
+    assert_eq!(gh.pr2_reads, 1);
+    // the next polls do not read the unknown PR again
+    p.poll(&mut gh, t + 60_000);
+    p.poll(&mut gh, t + 120_000);
+    assert_eq!(gh.pr2_reads, 1);
+    // it survives a restart: still waiting out the delay
+    let mut q = Periscope::from_saved(&p.to_json());
+    q.poll(&mut gh, t + 180_000);
+    assert_eq!(gh.pr2_reads, 1);
+    // after the delay it is read again, and a real state replaces the wait
+    gh.put(
+        "/repos/example/app/pulls/2".into(),
+        json!({"mergeable_state": "dirty"}).to_string(),
+    );
+    q.poll(&mut gh, t + MERGE_UNKNOWN_MS + 60_000);
+    assert_eq!(gh.pr2_reads, 2);
+    let b = q.brief_section(0, t + MERGE_UNKNOWN_MS + 60_000, None);
+    assert_eq!(b["stale_prs"][0]["state"], "conflicting", "{b}");
+}
+
+#[test]
 fn outside_titles_are_one_short_line() {
     assert_eq!(clean("  a\nb\tc\u{7}  "), "a b c");
     assert_eq!(clean("x\u{202e}y\u{200b}z"), "x y z");
@@ -180,7 +245,11 @@ fn a_merge_is_reported_once_and_etags_save_the_rate_limit() {
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].line(), "PR #1 merged in app (core): add x (FT-5)");
     match &ev[0].kind {
-        EventKind::Merged { refs, .. } => assert_eq!(refs, &vec!["FT-5", "FT-7"]),
+        // FT-7 is only in the body ("Sea: FT-7"): linked, never moved
+        EventKind::Merged { refs, closes, .. } => {
+            assert_eq!(refs, &vec!["FT-5", "FT-7"]);
+            assert_eq!(closes, &vec!["FT-5"]);
+        }
         k => panic!("{k:?}"),
     }
     // nothing changed: five 304s, no new events
@@ -1157,7 +1226,6 @@ mod ledger_writes {
                 "comment:FT-5:example/app#1:merged",
                 "comment:FT-7:example/app#1:merged",
                 "move:FT-5:example/app#1:merged",
-                "move:FT-7:example/app#1:merged",
             ],
             "a fork PR by anyone (#4) and an unmerged closed PR link nothing; no events \
              ticket, no event lines"
@@ -1188,7 +1256,7 @@ mod ledger_writes {
         assert!(matches!(lines[1], Write::Comment { body, .. }
             if body.contains("CI red on app's main (ci)") && body.ends_with("https://example.invalid/run/5")));
         // a bad events ticket is ignored
-        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 9);
+        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 8);
         // the trust survives a restart (brief and the ledger read the file)
         // (only open pull requests are saved; merged ones are not needed again)
         let q = Periscope::from_saved(&p.to_json());
@@ -1294,13 +1362,13 @@ mod ledger_writes {
     fn a_merge_is_followed_until_the_deployed_build_holds_it() {
         let (mut p, ev) = watched();
         assert_eq!(ev.len(), 2);
-        // PR 1 merged and names FT-5 and FT-7
+        // PR 1 merged: FT-5 in its title (followed), FT-7 only in its body
         let tracked: Vec<(&str, u64)> = p
             .tracks()
             .iter()
             .map(|t| (t.ticket.as_str(), t.pr))
             .collect();
-        assert_eq!(tracked, [("FT-5", 1), ("FT-7", 1)]);
+        assert_eq!(tracked, [("FT-5", 1)]);
         let merge = format!("abc{:037x}", 1);
         let (old, new) = ("1111111111111111", "2222222222222222");
         let mut gh = Fake::default();
@@ -1322,14 +1390,14 @@ mod ledger_writes {
                 .iter()
                 .all(|(k, _)| !k.starts_with("live:"))
         );
-        // the new build does: both tickets go live, once
+        // the new build does: the followed ticket goes live, once
         let live = p.check_deployed(&mut gh, new, 7_000);
-        assert_eq!(live.len(), 2);
+        assert_eq!(live.len(), 1);
         assert!(p.check_deployed(&mut gh, new, 8_000).is_empty());
         let w = writes_for(&p, &[], None);
         let lives: Vec<&(String, Write)> =
             w.iter().filter(|(k, _)| k.starts_with("live:")).collect();
-        assert_eq!(lives.len(), 2);
+        assert_eq!(lives.len(), 1);
         assert_eq!(lives[0].0, "live:FT-5:example/app#1");
         assert!(matches!(&lives[0].1, Write::Comment { ticket, body }
             if ticket == "FT-5" && body.starts_with("live on ARCADE at sha 222222222222")));

@@ -14,8 +14,9 @@
 //!   line there per meaningful event (merged, main red, main green again, a
 //!   release). Comments are append-only and close nothing.
 //!
-//! - **a move** (FT-1123): a ticket a merged pull request names goes to its
-//!   kind's "merged, check live" state, only from an early status and never
+//! - **a move** (FT-1123): a ticket a merged pull request closes (named in its
+//!   title or on a `Closes`/`Fixes`/`Resolves FT-n` line; a passing mention
+//!   only links) goes to its kind's "merged, check live" state, only from an early status and never
 //!   to a done one (see [`calls::move_set`]).
 //!
 //! PERISCOPE never closes a ticket and edits nothing else: a human or an
@@ -196,6 +197,7 @@ pub fn writes_for(
             title,
             refs,
             sha,
+            ..
         } = &e.kind
         {
             for t in refs
@@ -214,8 +216,8 @@ pub fn writes_for(
         }
     }
     for e in new {
-        if let EventKind::Merged { refs, .. } = &e.kind {
-            for t in refs
+        if let EventKind::Merged { closes, .. } = &e.kind {
+            for t in closes
                 .iter()
                 .filter(|t| valid_ticket(t))
                 .take(MAX_REFS_PER_PR)
