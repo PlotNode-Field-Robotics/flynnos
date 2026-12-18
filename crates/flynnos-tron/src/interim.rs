@@ -1389,7 +1389,44 @@ where
                 );
                 continue;
             }
-            if !ok {
+            // an update, close or reopen that does not go inline says which
+            // part stops it, not a list that includes the op (FT-1078)
+            let why_not = if !ok && matches!(name, "update" | "close" | "reopen") {
+                if name == "update"
+                    && o.get("set")
+                        .and_then(Value::as_object)
+                        .is_some_and(|s| s.contains_key("kind"))
+                {
+                    Some(
+                        "a kind change needs a plan; the same update without kind in set goes inline",
+                    )
+                } else if !has("id") || !has("expected_version") {
+                    Some("an inline update, close or reopen needs id and expected_version")
+                } else if list
+                    .iter()
+                    .filter(|x| x.get("op").and_then(Value::as_str) != Some("comment"))
+                    .count()
+                    > 1
+                {
+                    Some(
+                        "an inline update, close or reopen is the only op of the call (comments may ride along)",
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !ok && let Some(why) = why_not {
+                problems.push(
+                    Problem::new(
+                        format!("/ops/{i}/op"),
+                        "not_supported",
+                        format!("{name:?} cannot go inline: {why}"),
+                    )
+                    .fix("send this batch to plan, then apply the plan_id"),
+                );
+            } else if !ok {
                 problems.push(
                     Problem::new(
                         format!("/ops/{i}/op"),
@@ -1970,6 +2007,8 @@ where
                 // uploaded under (FT-603)
                 if name == "attach" {
                     self.default_filename(&mut op);
+                } else if name == "link" {
+                    self.default_link_filename(&mut op);
                 }
                 note_written(&mut written, &op);
                 out.push(op);
@@ -2035,17 +2074,51 @@ where
         let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
             return;
         };
-        let found = self.reader.read(|v, _| {
+        if let (Some(n), Some(o)) = (self.upload_name(&blob), op.as_object_mut()) {
+            o.insert("filename".into(), json!(n));
+        }
+    }
+
+    /// The newest name `blob` was uploaded under.
+    fn upload_name(&self, blob: &str) -> Option<String> {
+        self.reader.read(|v, _| {
             v.journal.values().rev().find_map(|j| {
                 j.blob
                     .get("names")
-                    .and_then(|m| m.get(&blob))
+                    .and_then(|m| m.get(blob))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-        });
-        if let (Some(n), Some(o)) = (found, op.as_object_mut()) {
-            o.insert("filename".into(), json!(n));
+        })
+    }
+
+    /// A `link` of type attachment to a blob, with no filename in its meta,
+    /// takes the upload name the way `attach` does (FT-1064).
+    fn default_link_filename(&self, op: &mut Value) {
+        if op.get("type").and_then(Value::as_str) != Some("attachment") {
+            return;
+        }
+        let Some(blob) = op
+            .get("to")
+            .and_then(Value::as_str)
+            .filter(|t| t.starts_with("blob:"))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if op
+            .get("meta")
+            .and_then(|m| m.get("filename"))
+            .is_some_and(|f| !f.is_null())
+        {
+            return;
+        }
+        let (Some(n), Some(o)) = (self.upload_name(&blob), op.as_object_mut()) else {
+            return;
+        };
+        let meta = o.entry("meta").or_insert_with(|| json!({}));
+        if let Some(m) = meta.as_object_mut() {
+            m.insert("filename".into(), json!(n));
         }
     }
 

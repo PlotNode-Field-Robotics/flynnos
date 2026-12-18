@@ -101,6 +101,14 @@ pub enum Op {
     /// Remove an attachment by its link record, `LK-n`: an unlink that
     /// refuses any link that is not an `attachment`.
     Detach { link: u64 },
+    /// `detach` by the item and the file (blob id or filename), the way
+    /// `attach` names it (FT-995): resolved to the one attachment record
+    /// when planned
+    DetachFile {
+        id: u64,
+        blob: Option<String>,
+        filename: Option<String>,
+    },
     /// Replace an attached file with a new version (the viewer's save,
     /// F-024): the `attachment` link `link` must still hold the blob `from`
     /// (else `conflict`: the file changed since it was read); it is removed
@@ -2238,10 +2246,60 @@ impl<'a> Parser<'a> {
                 }
             }
             "detach" => {
-                // {"op":"detach","link":"LK-7"}
-                self.only_keys(o, &["op", "link"], path);
-                let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
-                Op::Detach { link }
+                // {"op":"detach","link":"LK-7"}, or by the item and the
+                // file as attach names them: {"op":"detach","id":"FT-3",
+                // "blob":"blob:sha256:<hex>"} (or "filename", FT-995)
+                if o.contains_key("link") {
+                    self.only_keys(o, &["op", "link"], path);
+                    let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
+                    Op::Detach { link }
+                } else {
+                    self.only_keys(o, &["op", "id", "blob", "filename"], path);
+                    if !o.contains_key("id") {
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/link"),
+                                "invalid_argument",
+                                "detach names the attachment by link (LK-n), or by id plus blob or filename",
+                            )
+                            .fix("{\"op\":\"detach\",\"link\":\"LK-7\"} or {\"op\":\"detach\",\"id\":\"FT-3\",\"blob\":\"blob:sha256:<64 hex>\"}"),
+                        );
+                        return None;
+                    }
+                    let id = self.id_of(o, "id", path);
+                    let blob = match o.get("blob") {
+                        None => None,
+                        Some(v) => match v.as_str().map(LRef::parse) {
+                            Some(Ok(r @ LRef::Blob(_))) => Some(r.to_string()),
+                            _ => {
+                                self.bad(
+                                    &format!("{path}/blob"),
+                                    "blob is the id upload returned, like blob:sha256:<64 hex>",
+                                );
+                                None
+                            }
+                        },
+                    };
+                    let filename = o.get("filename").and_then(Value::as_str).map(str::to_owned);
+                    if o.get("filename").is_some_and(|v| !v.is_string()) {
+                        self.bad(&format!("{path}/filename"), "filename must be text");
+                        return None;
+                    }
+                    if blob.is_none() && filename.is_none() {
+                        if !o.contains_key("blob") {
+                            self.bad(
+                                &format!("{path}/blob"),
+                                "say which file: blob (the id upload returned) or filename",
+                            );
+                        }
+                        return None;
+                    }
+                    Op::DetachFile {
+                        id: id?,
+                        blob,
+                        filename,
+                    }
+                }
             }
             "revise" => {
                 // {"op":"revise","link":"LK-7","from":"blob:sha256:<old>",
@@ -3251,6 +3309,9 @@ struct Sim<'a> {
     base_new: Vec<Vec<(String, Tgt)>>,
     /// link records removed so far in this batch
     unlinked: BTreeSet<u64>,
+    /// links removed by id, type and target so far (FT-971): the same one
+    /// twice is one unlink with a warning, not a refusal
+    unlinked_pairs: BTreeSet<(u64, String, u64)>,
     /// stale ops planned again on the head
     replanned: Vec<Replanned>,
     /// the caller is the owner (TRON's verified principal, never the ops)
@@ -4061,6 +4122,9 @@ impl<'a> Sim<'a> {
                 } => self.link(i, path, from, *expected, ty, to, extra),
                 Op::UnlinkLk { link } => self.unlink_lk(i, path, *link),
                 Op::Detach { link } => self.detach(i, path, *link),
+                Op::DetachFile { id, blob, filename } => {
+                    self.detach_file(i, path, *id, blob.as_deref(), filename.as_deref())
+                }
                 Op::Revise { link, from, blob } => self.revise(i, path, *link, from, blob),
                 Op::Unlink {
                     id,
@@ -4311,14 +4375,18 @@ impl<'a> Sim<'a> {
                 } else if let Tgt::Item(pid) = t
                     && self.closed(pid)
                 {
-                    self.err(
-                        format!("{path}/parent"),
-                        "illegal_state",
+                    let msg = if self.closed_from.contains_key(&pid) {
+                        format!(
+                            "{} is closed earlier in this plan; put the create before the close, or choose another parent",
+                            self.id_s(pid)
+                        )
+                    } else {
                         format!(
                             "{} is closed; reopen it or choose another parent",
                             self.id_s(pid)
-                        ),
-                    );
+                        )
+                    };
+                    self.err(format!("{path}/parent"), "illegal_state", msg);
                 }
             }
         }
@@ -5613,10 +5681,20 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 if self.closed(pid) {
-                    self.err(
-                        format!("{path}/parent"),
-                        "illegal_state",
-                        format!("{} is closed", self.id_s(pid)),
+                    // closed by this very plan: the read shows it open (FT-1064)
+                    let (msg, fix) = if self.closed_from.contains_key(&pid) {
+                        (
+                            format!("{} is closed earlier in this plan", self.id_s(pid)),
+                            "put the move before the close, or choose another parent",
+                        )
+                    } else {
+                        (
+                            format!("{} is closed", self.id_s(pid)),
+                            "reopen it or choose another parent",
+                        )
+                    };
+                    self.errp(
+                        Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix),
                     );
                     return;
                 }
@@ -5899,7 +5977,27 @@ impl<'a> Sim<'a> {
             row["note"] = json!(n);
         }
         if ext.is_some() {
-            row["unverified"] = json!(true);
+            // an attachment of an uploaded file reads as an attach, with
+            // its file name, and is checked against the store (FT-995)
+            let known_blob = ty == crate::model::ATTACHMENT
+                && ext.is_some_and(|e| match LRef::parse(e) {
+                    Ok(LRef::Blob(h)) => self.view.blobs.contains_key(&h),
+                    _ => false,
+                });
+            if ty == crate::model::ATTACHMENT && extra.to_ext.is_some() {
+                row["op"] = json!("attach");
+                if let Some(f) = extra
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("filename"))
+                    .and_then(Value::as_str)
+                {
+                    row["filename"] = json!(f);
+                }
+            }
+            if !known_blob {
+                row["unverified"] = json!(true);
+            }
         }
         self.preview.push(row);
     }
@@ -5916,6 +6014,24 @@ impl<'a> Sim<'a> {
             return;
         }
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
+        // the same unlink twice in one plan is one unlink (FT-971)
+        if self.unlinked_pairs.contains(&(id, ty.to_owned(), to))
+            || (symmetric && self.unlinked_pairs.contains(&(to, ty.to_owned(), id)))
+        {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "duplicate_op",
+                message: format!(
+                    "{} {ty} {} is already removed by an earlier op of this plan; this one does nothing",
+                    self.id_s(id),
+                    self.id_s(to)
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+            return;
+        }
         let has = self
             .cur
             .get(&id)
@@ -5952,14 +6068,19 @@ impl<'a> Sim<'a> {
             to: Tgt::Item(dst),
         });
         // name the record this removes, when it is stored already (FT-971)
-        let lk = ref_of_id(src).and_then(|r| {
+        let found = ref_of_id(src).and_then(|r| {
             self.view
                 .links
                 .out_of(&r)
                 .into_iter()
                 .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
-                .map(|l| l.display())
+                .map(|l| (l.no, l.display()))
         });
+        self.unlinked_pairs.insert((id, ty.to_owned(), to));
+        if let Some((no, _)) = &found {
+            self.unlinked.insert(*no);
+        }
+        let lk = found.map(|(_, d)| d);
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
@@ -5996,6 +6117,78 @@ impl<'a> Sim<'a> {
         self.unlink_lk(i, path, no);
         for row in &mut self.preview[before..] {
             row["op"] = json!("detach");
+        }
+    }
+
+    /// `detach` by the item and the file (FT-995): find the one live
+    /// attachment of `id` that holds `blob` (or is named `filename`) and
+    /// detach it. Two matches by filename are refused with their LK ids.
+    fn detach_file(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        blob: Option<&str>,
+        filename: Option<&str>,
+    ) {
+        if !self.view.items.contains_key(&id) {
+            self.errp(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("{} does not exist", self.id_s(id)),
+            ));
+            return;
+        }
+        let found: Vec<u64> = ref_of_id(id)
+            .map(|r| {
+                self.view
+                    .links
+                    .out_of(&r)
+                    .into_iter()
+                    .filter(|l| {
+                        l.live()
+                            && l.ty == crate::model::ATTACHMENT
+                            && !self.unlinked.contains(&l.no)
+                            && blob.is_none_or(|b| l.to.to_string() == b)
+                            && filename.is_none_or(|f| {
+                                l.meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("filename"))
+                                    .and_then(Value::as_str)
+                                    == Some(f)
+                            })
+                    })
+                    .map(|l| l.no)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let what = blob.or(filename).unwrap_or("that file");
+        match found.as_slice() {
+            [] => self.errp(
+                Problem::new(
+                    format!("{path}/id"),
+                    "not_found",
+                    format!("{} has no attachment {what}", self.id_s(id)),
+                )
+                .fix("get the item: its attachments list each LK id; or detach by link"),
+            ),
+            [one] => self.detach(i, path, *one),
+            many => {
+                let lks: Vec<String> = many.iter().map(|n| format!("LK-{n}")).collect();
+                self.errp(
+                    Problem::new(
+                        format!("{path}/id"),
+                        "invalid_argument",
+                        format!(
+                            "{} has {} attachments matching {what}: {}",
+                            self.id_s(id),
+                            many.len(),
+                            lks.join(", ")
+                        ),
+                    )
+                    .fix("detach one by its link, {\"op\":\"detach\",\"link\":\"LK-n\"}"),
+                );
+            }
         }
     }
 
@@ -6990,6 +7183,9 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
         }
         Op::UnlinkLk { link } => json!({"op":"unlink","link":link}),
         Op::Detach { link } => json!({"op":"detach","link":link}),
+        Op::DetachFile { id, blob, filename } => {
+            json!({"op":"detach","id":id,"blob":blob,"filename":filename})
+        }
         Op::Revise { link, from, blob } => {
             json!({"op":"revise","link":link,"from":from,"blob":blob})
         }
@@ -7284,6 +7480,7 @@ fn plan_inner(
         base_items: BTreeMap::new(),
         base_new: Vec::new(),
         unlinked: BTreeSet::new(),
+        unlinked_pairs: BTreeSet::new(),
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),

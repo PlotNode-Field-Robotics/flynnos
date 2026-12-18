@@ -199,13 +199,11 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
     assert_eq!(f["versions"], 5, "{f}");
     assert!(f.get("prunable").is_none());
     assert_eq!(f["current"]["link"], newest.as_str());
-    // nothing left to prune
+    // nothing left to prune: not a refusal, the op answers no_change and
+    // the rest of the plan still runs (FT-1064)
     let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
-    assert!(err, "{sc}");
-    // FT-1064: said as nothing to do, not as a missing item to search for
-    let text = sc.to_string();
-    assert!(text.contains("nothing to prune"), "{sc}");
-    assert!(!text.contains("title"), "{sc}");
+    assert!(!err, "{sc}");
+    assert!(sc.to_string().contains("no_change"), "{sc}");
     // the claim's keys sent flat get one pointer to the claim shape
     let (sc, err, _) = t.call(
         "plan",

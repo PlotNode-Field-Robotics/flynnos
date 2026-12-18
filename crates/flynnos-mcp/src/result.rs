@@ -407,6 +407,9 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             match (&fix, ruled) {
                 (Some(f), true) if owner_text => vec![only_owner(f.clone())],
                 (Some(f), true) => vec![json!({"tool": tool, "why": f})],
+                // an upload path refusal is the caller's to fix (a base64
+                // upload or another folder), not an owner matter (FT-1078)
+                (Some(f), false) if tool == "upload" => vec![json!({"tool": tool, "why": f})],
                 _ => vec![only_owner(
                     "only the owner can do this; ask the owner, or do something this connection may".into(),
                 )],
