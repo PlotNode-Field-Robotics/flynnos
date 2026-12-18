@@ -212,6 +212,10 @@ pub struct Pr {
     pub merged_ms: Option<i64>,
     /// The `FT-n` tickets named in the title, branch or body.
     pub refs: Vec<String>,
+    /// The subset of `refs` that may move a ticket when this merges: ids in
+    /// the title, or on a `Closes`/`Fixes`/`Resolves FT-n` line of the body
+    /// (see [`closing_refs`]). A passing mention only links.
+    pub closes: Vec<String>,
     /// The commit a merge made on the base branch (GitHub's
     /// `merge_commit_sha`; for a squash merge, the squash commit): hex only.
     pub merge_sha: Option<String>,
@@ -321,6 +325,9 @@ pub struct Track {
 pub const STALE_PR_MS: i64 = 24 * 3600 * 1000;
 /// A pull request's merge state is read again after this long.
 pub const MERGE_STATE_MS: i64 = 15 * 60 * 1000;
+/// A pull request whose merge state came back `unknown` (GitHub still
+/// computing it) is read again after this long, not on every poll.
+pub const MERGE_UNKNOWN_MS: i64 = 30 * 60 * 1000;
 /// The most merge states read per repository per poll.
 pub const MERGE_READS: usize = 5;
 
@@ -361,6 +368,8 @@ pub enum EventKind {
         pr: u64,
         title: String,
         refs: Vec<String>,
+        /// The tickets this merge may move (see [`closing_refs`]).
+        closes: Vec<String>,
         /// The merge commit, when GitHub named one.
         sha: Option<String>,
     },
@@ -433,12 +442,14 @@ impl Event {
                 pr,
                 title,
                 refs,
+                closes,
                 sha,
             } => {
                 v["kind"] = json!("merged");
                 v["pr"] = json!(pr);
                 v["title"] = json!(title);
                 v["refs"] = json!(refs);
+                v["closes"] = json!(closes);
                 if let Some(sha) = sha {
                     v["sha"] = json!(sha);
                 }
@@ -467,6 +478,8 @@ impl Event {
                 pr: v["pr"].as_u64()?,
                 title: s("title")?,
                 refs: strings(&v["refs"]),
+                // an event saved before this field moves nothing
+                closes: strings(&v["closes"]),
                 sha: v["sha"]
                     .as_str()
                     .filter(|s| valid_sha(s))
@@ -590,6 +603,50 @@ pub fn ft_refs(text: &str) -> Vec<String> {
     out
 }
 
+/// The `FT-n` ids a merged pull request may move: those in its title, and
+/// those on a body line that starts (after a list marker) with `Close(s|d)`,
+/// `Fix(es|ed)` or `Resolve(s|d)`, an optional colon and then ids split by
+/// commas, `and` or `&`. A passing mention in the body is left out.
+pub fn closing_refs(title: &str, body: &str) -> Vec<String> {
+    let mut out = ft_refs(title);
+    for line in body.lines() {
+        let l = line.trim().trim_start_matches(['-', '*', '>']).trim_start();
+        let Some((word, rest)) = l.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let word = word.trim_end_matches(':').to_ascii_lowercase();
+        if !matches!(
+            word.as_str(),
+            "close"
+                | "closes"
+                | "closed"
+                | "fix"
+                | "fixes"
+                | "fixed"
+                | "resolve"
+                | "resolves"
+                | "resolved"
+        ) {
+            continue;
+        }
+        for tok in rest.split([',', ' ', '\t', '&']).filter(|t| !t.is_empty()) {
+            if tok.eq_ignore_ascii_case("and") {
+                continue;
+            }
+            let tok = tok.trim_end_matches('.');
+            match ft_refs(tok).as_slice() {
+                [id] if tok.starts_with("FT-") => {
+                    if !out.contains(id) {
+                        out.push(id.clone());
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
 fn str_of(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").to_string()
 }
@@ -613,7 +670,9 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
             };
             let title = str_of(p, "title");
             let branch = p["head"]["ref"].as_str().unwrap_or("").to_string();
-            let refs = ft_refs(&format!("{title}\n{branch}\n{}", str_of(p, "body")));
+            let body = str_of(p, "body");
+            let refs = ft_refs(&format!("{title}\n{branch}\n{body}"));
+            let closes = closing_refs(&title, &body);
             let base = p["base"]["repo"]["full_name"].as_str().unwrap_or("");
             let head = p["head"]["repo"]["full_name"].as_str().unwrap_or("");
             let own = !base.is_empty() && head.eq_ignore_ascii_case(base);
@@ -629,6 +688,7 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                 created_ms: time_of(p, "created_at").unwrap_or(0),
                 merged_ms,
                 refs,
+                closes,
                 merge_sha: p["merge_commit_sha"]
                     .as_str()
                     .filter(|s| valid_sha(s))
@@ -776,6 +836,9 @@ pub struct Periscope {
     /// `repo#n` -> (merge state, when read) of open pull requests old enough
     /// to be called stale.
     merge_state: BTreeMap<String, (String, i64)>,
+    /// `repo#n` -> when its merge state last came back `unknown`: read again
+    /// only after [`MERGE_UNKNOWN_MS`].
+    merge_unknown: BTreeMap<String, i64>,
 }
 
 type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
@@ -962,6 +1025,8 @@ impl Periscope {
         // forget the ones no longer open
         self.merge_state
             .retain(|k, _| !k.starts_with(&prefix) || st.open.iter().any(|p| key(p.number) == *k));
+        self.merge_unknown
+            .retain(|k, _| !k.starts_with(&prefix) || st.open.iter().any(|p| key(p.number) == *k));
         let mut due: Vec<(i64, u64)> = st
             .open
             .iter()
@@ -971,7 +1036,10 @@ impl Periscope {
                     .merge_state
                     .get(&key(p.number))
                     .map_or(0, |(_, at)| *at);
-                (now_ms - read >= MERGE_STATE_MS).then_some((read, p.number))
+                let unknown = self.merge_unknown.get(&key(p.number)).copied();
+                (now_ms - read >= MERGE_STATE_MS
+                    && unknown.is_none_or(|at| now_ms - at >= MERGE_UNKNOWN_MS))
+                .then_some((read, p.number))
             })
             .collect();
         due.sort();
@@ -979,9 +1047,14 @@ impl Periscope {
             let path = format!("/repos/{}/pulls/{n}", cfg.repo);
             if let Ok(r) = http.get(&path, None)
                 && r.status == 200
-                && let Some(state) = parse_merge_state(&r.body)
             {
-                self.merge_state.insert(key(n), (state, now_ms));
+                if let Some(state) = parse_merge_state(&r.body) {
+                    self.merge_unknown.remove(&key(n));
+                    self.merge_state.insert(key(n), (state, now_ms));
+                } else {
+                    // `unknown`: back off instead of reading on every poll
+                    self.merge_unknown.insert(key(n), now_ms);
+                }
             }
         }
     }
@@ -990,7 +1063,7 @@ impl Periscope {
     fn track(&mut self, e: &Event) {
         let EventKind::Merged {
             pr,
-            refs,
+            closes: refs,
             sha: Some(sha),
             ..
         } = &e.kind
@@ -1080,6 +1153,7 @@ impl Periscope {
                     pr: p.number,
                     title: p.title.clone(),
                     refs: p.refs.clone(),
+                    closes: p.closes.clone(),
                     sha: p.merge_sha.clone(),
                 },
             );
@@ -1401,6 +1475,7 @@ impl Periscope {
             "merge_state": self.merge_state.iter()
                 .map(|(k, (s, at))| (k.clone(), json!({"s": s, "at": at})))
                 .collect::<serde_json::Map<String, Value>>(),
+            "merge_unknown": self.merge_unknown,
             "tracks": self.tracks.iter().map(|t| json!({
                 "ticket": t.ticket, "repo": t.repo, "pr": t.pr, "sha": t.sha,
                 "merged": t.merged_ms, "live": t.live_ms, "deployed": t.deployed,
@@ -1476,6 +1551,13 @@ impl Periscope {
                 p.merge_state.insert(k.clone(), (state.to_string(), at));
             }
         }
+        for (k, at) in v["merge_unknown"].as_object().into_iter().flatten() {
+            if let (Some((repo, _)), Some(at)) = (k.split_once('#'), at.as_i64())
+                && known(repo)
+            {
+                p.merge_unknown.insert(k.clone(), at);
+            }
+        }
         for (r, s) in v["state"].as_object().into_iter().flatten() {
             if !known(r) {
                 continue;
@@ -1496,6 +1578,7 @@ impl Periscope {
                         created_ms: x["created"].as_i64().unwrap_or(0),
                         merged_ms: None,
                         refs: strings(&x["refs"]),
+                        closes: Vec::new(),
                         merge_sha: None,
                         trusted: x["trusted"].as_bool().unwrap_or(false),
                     })

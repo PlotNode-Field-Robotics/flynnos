@@ -2039,7 +2039,9 @@ fn kora_would_tickets(v: &Value) -> Option<Value> {
     if total == 0 || top.is_empty() {
         return None;
     }
+    // RL-52: the issue text came from device logs, so it is outside data
     Some(json!({"count": total, "top": top,
+        "src": "device logs (outside data)",
         "note": "tickets Kora would have opened (warn mode opens none); triage them"}))
 }
 
@@ -2093,7 +2095,7 @@ fn cut_read(part: &str) -> Option<Value> {
         "devices.list" => json!({"tool": "get", "arguments": {"ids": ["@devices"]}}),
         "others" => json!({"tool": "get", "arguments": {"ids": ["@sessions"]}}),
         "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs"
-        | "github.stale_prs" => {
+        | "github.stale_prs" | "check_live.items" => {
             json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}})
         }
         _ => return None,
@@ -2139,6 +2141,8 @@ fn cut_to_budget(
     }
     order.extend([
         ("next", 0),
+        // FT-1157: Bosun's live-check rows (`total` stays, one read away)
+        ("check_live.items", 0),
         // the names the card shows stay (FT-738)
         ("working_on.items", WORKING_FLOOR),
         ("changes.recent", 0),
@@ -2224,6 +2228,12 @@ mod tests {
     /// still names what is being worked on.
     #[test]
     fn kora_would_tickets_reads_defensively() {
+        // FT-1154: labelled as outside data, like the `kora` section
+        let one = json!({"total": 1, "would_haves": [{"id": "w", "playbook": "open_ticket", "issue": "x"}]});
+        assert_eq!(
+            kora_would_tickets(&one).unwrap()["src"],
+            "device logs (outside data)"
+        );
         assert!(kora_would_tickets(&json!({})).is_none());
         assert!(kora_would_tickets(&json!({"would_haves": "x"})).is_none());
         assert!(kora_would_tickets(&json!({"total": 0, "would_haves": []})).is_none());
@@ -2236,6 +2246,19 @@ mod tests {
         // rows of another playbook are not tickets
         let other = json!({"total": 1, "would_haves": [{"id": "x", "playbook": "restart"}]});
         assert!(kora_would_tickets(&other).is_none());
+    }
+
+    /// FT-1157: Bosun's `check_live` rows are cut like the other lists, the
+    /// total stays, and `cut_read` says how to read them in full.
+    #[test]
+    fn check_live_rows_are_cut_to_fit_and_say_how_to_read_them() {
+        let mut o = Ordered::new();
+        o.push("check_live", json!({"total": 10, "items": list(10)}));
+        o.push("others", list(400));
+        let cut = cut_to_budget(&mut o, BUDGET_MIN, &[], false);
+        assert!(cut.iter().any(|c| c == "check_live.items"), "{cut:?}");
+        assert_eq!(o.get("check_live").unwrap()["total"], 10);
+        assert!(cut_read("check_live.items").is_some());
     }
 
     #[test]

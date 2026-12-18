@@ -539,6 +539,7 @@ mod tests {
                     created_ms: 0,
                     merged_ms: None,
                     refs: vec!["FT-3".into()],
+                    closes: vec![],
                     merge_sha: None,
                     trusted: true,
                 }],
