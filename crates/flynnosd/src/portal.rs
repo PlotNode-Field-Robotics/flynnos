@@ -1152,8 +1152,11 @@ mod tests {
         save(json!({"op": "close", "id": b, "expected_version": page(&b)["v"]}));
         assert_eq!(page(&new)["blocked_by"], json!([]));
         assert_eq!(page(&new)["links"].as_array().unwrap().len(), 1);
-        // a closed blocker refuses the whole plan, in words
-        let r = send("plan", both(&b));
+        // a closed blocker takes no change but a move or a link (FT-1064)
+        let r = send(
+            "plan",
+            json!({"ops": [{"op": "update", "id": b, "expected_version": page(&b)["v"], "set": {"priority": "high"}}]}),
+        );
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
         let why = r.body["problems"][0]["message"].as_str().unwrap();
         assert!(
