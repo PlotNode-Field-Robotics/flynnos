@@ -175,6 +175,9 @@ pub const HA_SUPERVISOR_ROUTINE: &[&str] = &[
     "*INFO (*) [supervisor.api.middleware.security] /backups/info access from *_flynnos_tentacle*",
 ];
 
+/// Characters that may trail a message and are ignored by every check.
+const TRAILING: [char; 4] = [' ', '\t', '\r', '\n'];
+
 /// How an SSH daemon words a connection it ended before login, ahead of
 /// the peer address (FT-1134).
 const SSH_ENDED: &[&str] = &["Connection closed by ", "Connection reset by "];
@@ -214,7 +217,6 @@ pub const TENTACLE_OWN_ROUTINE: &[&str] = &[
 /// words before or after the port, or any other text make it a different
 /// line, so it is kept.
 fn ssh_ended_from(msg: &str, src: &str) -> bool {
-    let msg = msg.trim_end();
     SSH_ENDED.iter().any(|p| {
         msg.strip_prefix(p)
             .and_then(|rest| rest.split_once(" port "))
@@ -263,9 +265,9 @@ impl Quiet {
         })
     }
 
-    fn is_ha_supervisor_routine(e: &Event) -> bool {
+    fn is_ha_supervisor_routine(e: &Event, msg: &str) -> bool {
         e.fields.get("identifier").map(String::as_str) == Some("hassio_supervisor")
-            && HA_SUPERVISOR_ROUTINE.iter().any(|g| matches(g, &e.message))
+            && HA_SUPERVISOR_ROUTINE.iter().any(|g| matches(g, msg))
     }
 
     /// Also drop the SSH "connection closed or reset before login" lines
@@ -316,7 +318,7 @@ impl Quiet {
         matches("sshd*", ident) || (self.ha_app && HA_SSH_IDENTIFIERS.contains(&ident))
     }
 
-    fn is_quiet_ssh_source(&self, e: &Event) -> bool {
+    fn is_quiet_ssh_source(&self, e: &Event, msg: &str) -> bool {
         if self.ssh_sources.is_empty() {
             return false;
         }
@@ -326,18 +328,16 @@ impl Quiet {
         if !self.is_ssh_identifier(ident) {
             return false;
         }
-        self.ssh_sources
-            .iter()
-            .any(|src| ssh_ended_from(&e.message, src))
+        self.ssh_sources.iter().any(|src| ssh_ended_from(msg, src))
     }
 
     /// The Tentacle app's own startup and status lines (HA app only).
-    fn is_own_app_routine(&self, e: &Event) -> bool {
+    fn is_own_app_routine(&self, e: &Event, msg: &str) -> bool {
         self.ha_app
             && e.fields
                 .get("identifier")
                 .is_some_and(|i| HA_OWN_APP_IDENTIFIERS.iter().any(|g| matches(g, i)))
-            && TENTACLE_OWN_ROUTINE.iter().any(|g| matches(g, &e.message))
+            && TENTACLE_OWN_ROUTINE.iter().any(|g| matches(g, msg))
     }
 
     /// Also drop the lifecycle lines of per-user systemd managers.
@@ -351,14 +351,19 @@ impl Quiet {
         if self.effective_severity(e) >= Severity::Warning {
             return false;
         }
-        if self.is_quiet_ssh_source(e)
+        // Every check reads the message without its trailing space, tab,
+        // CR or LF: container stdout and some daemons end a line with one,
+        // and an exact shape would never match it (FT-1134). The line that
+        // is forwarded keeps its text as it was.
+        let msg = e.message.trim_end_matches(TRAILING);
+        if self.is_quiet_ssh_source(e, msg)
             || self.is_warn_only_app(e)
-            || Self::is_ha_supervisor_routine(e)
-            || self.is_own_app_routine(e)
+            || Self::is_ha_supervisor_routine(e, msg)
+            || self.is_own_app_routine(e, msg)
         {
             return true;
         }
-        let lower = e.message.to_ascii_lowercase();
+        let lower = msg.to_ascii_lowercase();
         if NEVER_DROP.iter().any(|w| lower.contains(w)) {
             return false;
         }
@@ -369,11 +374,10 @@ impl Quiet {
             && let Some(unit) = e.unit.as_deref()
             && (user_manager || self.units.iter().any(|g| matches(g, unit)))
         {
-            let msg = e
-                .message
+            let msg = msg
                 .strip_prefix(unit)
                 .and_then(|m| m.strip_prefix(": "))
-                .unwrap_or(&e.message);
+                .unwrap_or(msg);
             if LIFECYCLE.iter().any(|p| msg.starts_with(p)) {
                 return true;
             }
@@ -382,7 +386,7 @@ impl Quiet {
             return self
                 .lines
                 .iter()
-                .any(|l| matches(&l.identifier, ident) && matches(&l.message, &e.message));
+                .any(|l| matches(&l.identifier, ident) && matches(&l.message, msg));
         }
         false
     }
@@ -990,6 +994,159 @@ mod tests {
             ),
         ] {
             assert!(!q.drops(&sup(sev, m)), "{m}");
+        }
+    }
+
+    /// Container stdout and some daemons end a line with a space, a tab or
+    /// a carriage return; every drop rule must still match (FT-1134).
+    const TAILS: [&str; 5] = [" ", "  ", "\t", "\r", " \r\n"];
+
+    #[test]
+    fn trailing_whitespace_does_not_defeat_the_ssh_source_rule() {
+        let q = ha_quiet();
+        for tail in TAILS {
+            for m in [
+                "Connection closed by 192.0.2.10 port 59434 [preauth]",
+                "Connection reset by 192.0.2.10 port 59434 [preauth]",
+                "Connection closed by 192.0.2.10 port 59434",
+            ] {
+                let e = ha("app_core_ssh", Severity::Error, &format!("{m}{tail}"));
+                assert!(q.drops(&e), "{m:?} + {tail:?}");
+            }
+        }
+        // Still exact: a user name, extra words or another peer stay.
+        for m in [
+            "Connection closed by authenticating user root 192.0.2.10 port 5 [preauth]",
+            "Connection closed by 192.0.2.99 port 5 [preauth]",
+            "Connection closed by 192.0.2.10 port 5 [preauth] extra",
+        ] {
+            for tail in TAILS {
+                let e = ha("app_core_ssh", Severity::Error, &format!("{m}{tail}"));
+                assert!(!q.drops(&e), "{m:?} + {tail:?}");
+            }
+        }
+        // The forwarded text is not changed by the check.
+        let e = ha(
+            "app_core_ssh",
+            Severity::Error,
+            "Connection closed by 192.0.2.99 port 5 [preauth] ",
+        );
+        assert!(!q.drops(&e));
+        assert_eq!(
+            e.message,
+            "Connection closed by 192.0.2.99 port 5 [preauth] "
+        );
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_defeat_the_own_app_rule() {
+        let q = quiet().with_ha_app(true);
+        for tail in TAILS {
+            for m in [
+                "tentacle: stopped",
+                "tentacle: started: device DV-0, warn mode",
+            ] {
+                let e = ha(
+                    "app_20a8162f_flynnos_tentacle",
+                    Severity::Error,
+                    &format!("{m}{tail}"),
+                );
+                assert!(q.drops(&e), "{m:?} + {tail:?}");
+            }
+            let e = ha(
+                "app_20a8162f_flynnos_tentacle",
+                Severity::Error,
+                &format!("tentacle: push to Kora failed: refused{tail}"),
+            );
+            assert!(!q.drops(&e), "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_defeat_the_supervisor_rule() {
+        let q = quiet().with_ha_app(true);
+        for tail in TAILS {
+            let routine = format!(
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.manager] Host information reload completed{tail}"
+            );
+            assert!(
+                q.drops(&ha("hassio_supervisor", Severity::Error, &routine)),
+                "{tail:?}"
+            );
+            let poll = format!(
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from aaaa1111_flynnos_tentacle{tail}"
+            );
+            assert!(
+                q.drops(&ha("hassio_supervisor", Severity::Error, &poll)),
+                "{tail:?}"
+            );
+            let restart = format!(
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.docker.manager] Stopping homeassistant application{tail}"
+            );
+            assert!(
+                !q.drops(&ha("hassio_supervisor", Severity::Error, &restart)),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_defeat_configured_line_rules() {
+        // The batmon and mosquitto rules the HA profile ships end in an
+        // exact tail, so a trailing space defeated them.
+        let q = Quiet::new(
+            Vec::new(),
+            vec![
+                QuietLine::new(
+                    "*_core_mosquitto",
+                    "*Saving in-memory database to /data//mosquitto.db.",
+                ),
+                QuietLine::new("*_batmon", "*INFO [sampling] connected bms *"),
+                QuietLine::new("sshd*", "Connection closed by * port *"),
+            ],
+        )
+        .with_ha_app(true);
+        for tail in TAILS {
+            for (ident, m) in [
+                (
+                    "app_core_mosquitto",
+                    "1767225600: Saving in-memory database to /data//mosquitto.db.",
+                ),
+                (
+                    "app_aaaa1111_batmon",
+                    "2026-01-02 03:04:05 INFO [sampling] connected bms 1",
+                ),
+                ("sshd-session", "Connection closed by 192.0.2.10 port 5"),
+            ] {
+                let e = ha(ident, Severity::Error, &format!("{m}{tail}"));
+                assert!(q.drops(&e), "{ident} {m:?} + {tail:?}");
+            }
+        }
+        let kept = ha(
+            "app_core_mosquitto",
+            Severity::Error,
+            "1767225600: Saving failed ",
+        );
+        assert!(!q.drops(&kept));
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_defeat_the_lifecycle_rule() {
+        let q = quiet();
+        for tail in TAILS {
+            for m in [
+                "Started session-12.scope - Session 12 of User someone.",
+                "session-12.scope: Deactivated successfully.",
+            ] {
+                let e = sys("session-12.scope", Severity::Info, &format!("{m}{tail}"));
+                assert!(q.drops(&e), "{m:?} + {tail:?}");
+            }
+            let kept = sys(
+                "session-12.scope",
+                Severity::Info,
+                &format!("session-12.scope: Failed with result 'exit-code'.{tail}"),
+            );
+            assert!(!q.drops(&kept), "{tail:?}");
         }
     }
 }
