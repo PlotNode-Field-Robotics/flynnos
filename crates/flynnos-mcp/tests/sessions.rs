@@ -386,7 +386,7 @@ fn release_without_the_token_is_refused_even_for_the_holding_session() {
     let token = r["data"]["token"].as_str().unwrap().to_owned();
     let code = |sc: &Value| sc["mws"]["code"].clone();
     let try_release = |who: &Ident, session: Option<&str>, key: &str| {
-        let mut args = json!({"claim":"cl-1","idempotency_key":key});
+        let mut args = json!({"claim":"cl-1","disposition":"done","idempotency_key":key});
         if let Some(s) = session {
             args["session"] = json!(s);
         }

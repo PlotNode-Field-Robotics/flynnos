@@ -568,8 +568,10 @@ fn undo_of_a_link_already_removed_or_an_unlink_relinked_is_refused() {
         &other(),
         json!([{"op": "link", "from": "FT-1", "type": "relates", "to": "FT-2"}]),
     );
+    // FT-1004: it is the only thing in the receipt, so there is nothing left
+    // to undo, and the refusal says the link is live again
     let r = refusal(&t, &agent(), rc);
-    assert_eq!(r.problems[0].code, "conflict");
+    assert_eq!(r.problems[0].code, "illegal_state");
     assert!(r.problems[0].message.contains("live again"), "{r:?}");
 }
 

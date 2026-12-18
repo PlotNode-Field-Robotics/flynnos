@@ -12,7 +12,7 @@ Opens a closed item again. A ticket goes back to the status it had before it was
 ## What it needs
 
 - `id`: the closed item.
-- `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too, and `where` looks at closed items).
+- `expected_version`: the `v` you read (a reopen that moves the status too is one version) (see [update](../plan-op/update.md); `targets` and `where` work too, and `where` looks at closed items).
 - `status` (optional): the open status to go back to, such as `backlog` or `doing`. It cannot be a finished or a waiting status: to make it wait, add an `update` that sets `status` and `waiting_on`.
 - It takes no `resolution`.
 

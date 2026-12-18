@@ -20,7 +20,7 @@ It covers `update` (set and unset), `move` (back to the parent before), `create`
 
 ## What comes back
 
-A plan row for the undo with the inverse ops and the comments it `kept`. Each inverse op pins the item's current version, so a write that lands between plan and apply refuses the undo. The undo has its own receipt.
+A plan row for the undo with the inverse ops and the comments it `kept`. Each inverse op pins the item's current version, so a write that lands between plan and apply refuses the undo. The undo has its own receipt. A link the receipt made that someone already removed, or one it removed that someone made again, is not an error: that link is skipped and listed under `skipped` (`{"link":"LK-4","why":"..."}`) in the plan row, and the rest is undone. If nothing else is left, the refusal says why.
 
 ## When it fails
 

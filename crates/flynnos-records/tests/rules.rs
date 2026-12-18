@@ -1583,3 +1583,35 @@ fn a_decided_decision_is_the_owners_record() {
         json!([{"op":"void","id":d,"expected_version":ver(&t,&d),"reason":"synthetic"}]),
     ));
 }
+
+/// FT-1073: a handoff points at the ticket it hands over with `about` (the
+/// registry the server really runs, with handoffs and tickets in it).
+#[test]
+fn a_handoff_can_be_about_its_ticket() {
+    let t = boot();
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([
+            {"op":"create","kind":"task","as":"$t","fields":{"title":"the work","status":"doing"}},
+            {"op":"create","kind":"handoff","as":"$h","fields":{"objective":"carry on","receiver":"any"}},
+            {"op":"link","from":"$h","type":"about","to":"$t"}
+        ]),
+    ));
+    assert_eq!(c.created.len(), 2);
+    let h = flynnos_items::ids::display(c.created[1].0);
+    let tk = flynnos_items::ids::display(c.created[0].0);
+    // and later, by id
+    let c2 = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"handoff","fields":{"objective":"again","receiver":"any"}}]),
+    ));
+    let h2 = flynnos_items::ids::display(c2.created[0].0);
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"link","from":h2,"type":"about","to":tk}]),
+    ));
+    assert_ne!(h, h2);
+}

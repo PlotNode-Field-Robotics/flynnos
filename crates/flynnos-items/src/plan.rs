@@ -8103,6 +8103,7 @@ mod tests {
             t: 0,
             agent: "a".into(),
             session: "s".into(),
+            wv: 0,
         }
     }
 

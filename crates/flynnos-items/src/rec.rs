@@ -385,9 +385,10 @@ pub fn after_delta(
     // the close it goes with are one version)
     let mut last: BTreeMap<u64, Event> = BTreeMap::new();
     for (stream, ev) in evs {
-        let rides = last
-            .get(&stream)
-            .is_some_and(|p| crate::model::rides_with(p, &ev));
+        let rides = meta.wv >= 1
+            && last
+                .get(&stream)
+                .is_some_and(|p| crate::model::rides_with(p, &ev));
         last.insert(stream, ev.clone());
         match ev {
             Event::Created {

@@ -1028,13 +1028,10 @@ where
     /// it shows in each item's history and the scorecard can count it.
     /// `waiting` needs a wake note in the reason (`WAKE: <condition> ->
     /// <next step>`), `blocked` and `yielded` need a reason. A release that
-    /// names no disposition still works (older callers), and is recorded as
-    /// it was sent.
+    /// names no disposition is refused (FT-1129), with `legal_next` listing
+    /// the four.
     fn release_reason_of(&self, args: &Value) -> Result<Option<String>, CallToolResult> {
         let reason = args["reason"].as_str();
-        let Some(d) = args.get("disposition") else {
-            return Ok(reason.map(str::to_owned));
-        };
         let bad = |code: &'static str, argument: &str, message: String| {
             arg_refused(
                 self.def("release"),
@@ -1044,6 +1041,13 @@ where
                     message,
                 }],
             )
+        };
+        let Some(d) = args.get("disposition") else {
+            return Err(bad(
+                "invalid_argument",
+                "/disposition",
+                "release needs a disposition: done, waiting, blocked or yielded".into(),
+            ));
         };
         let d = d.as_str().unwrap_or("");
         if !RELEASE_DISPOSITIONS.contains(&d) {

@@ -314,6 +314,7 @@ fn meta(view: &View, who: &Principal, now: i64) -> Meta {
         t: now,
         agent: who.agent().to_owned(),
         session: who.session().to_owned(),
+        wv: 1,
     }
 }
 
@@ -460,6 +461,7 @@ mod tests {
             t: 0,
             agent: "x".into(),
             session: "s".into(),
+            wv: 0,
         };
         let item = |id: u64, fields: serde_json::Value| ItemState {
             id,
