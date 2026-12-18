@@ -94,7 +94,8 @@ impl Http for Fake {
 fn pr(n: u64, title: &str, state: &str, merged: Option<&str>) -> Value {
     json!({"number": n, "title": title, "state": state, "draft": false,
            "merged_at": merged, "user": {"login": "bot"}, "head": {"ref": format!("b-{n}")},
-           "updated_at": merged.unwrap_or(T0), "body": "Sea: FT-7"})
+           "updated_at": merged.unwrap_or(T0), "body": "Sea: FT-7",
+           "merge_commit_sha": format!("abc{n:037x}")})
 }
 
 /// A run on `branch`; `event` push from the repo itself unless said.
@@ -1155,6 +1156,8 @@ mod ledger_writes {
                 "link:FT-7:example/app#1",
                 "comment:FT-5:example/app#1:merged",
                 "comment:FT-7:example/app#1:merged",
+                "move:FT-5:example/app#1:merged",
+                "move:FT-7:example/app#1:merged",
             ],
             "a fork PR by anyone (#4) and an unmerged closed PR link nothing; no events \
              ticket, no event lines"
@@ -1163,9 +1166,15 @@ mod ledger_writes {
             w[5].1,
             Write::Comment {
                 ticket: "FT-5".into(),
-                body: "PR example/app#1 merged (observed on GitHub by PERISCOPE; the title is \
-                       outside text): add x (FT-5)"
+                body: "merged in example/app#1, sha abc000000000 (observed on GitHub by \
+                       PERISCOPE; the title is outside text): add x (FT-5)"
                     .into(),
+            }
+        );
+        assert_eq!(
+            w[7].1,
+            Write::Move {
+                ticket: "FT-5".into()
             }
         );
         // with an events ticket: one line per meaningful event as well
@@ -1179,7 +1188,7 @@ mod ledger_writes {
         assert!(matches!(lines[1], Write::Comment { body, .. }
             if body.contains("CI red on app's main (ci)") && body.ends_with("https://example.invalid/run/5")));
         // a bad events ticket is ignored
-        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 7);
+        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 9);
         // the trust survives a restart (brief and the ledger read the file)
         // (only open pull requests are saved; merged ones are not needed again)
         let q = Periscope::from_saved(&p.to_json());
@@ -1218,6 +1227,50 @@ mod ledger_writes {
         assert!(!calls::already_linked(&reply, "gh:example/app#2"));
         assert!(calls::gone(&json!({"error": {"code": "not_found"}})));
         assert!(!calls::gone(&json!({"error": {"code": "conflict"}})));
+    }
+
+    /// A `get` reply (view work) of one open ticket.
+    fn got(kind: &str, status: &str) -> Value {
+        json!({"items": [{"id": "FT-5", "kind": kind, "state": "open", "v": "v:3",
+                          "fields": {"status": status}}]})
+    }
+
+    #[test]
+    fn a_merge_moves_an_early_ticket_to_check_live_and_never_closes() {
+        let set =
+            |k: &str, s: &str| calls::move_set(&got(k, s)).map(|p| p["ops"][0]["set"].clone());
+        assert_eq!(set("build", "doing"), Some(json!({"status": "review"})));
+        assert_eq!(set("build", "todo"), Some(json!({"status": "review"})));
+        assert_eq!(set("bug", "fixing"), Some(json!({"status": "review"})));
+        assert_eq!(
+            set("task", "backlog"),
+            Some(json!({"status": "waiting", "waiting_on": "merged, check live"}))
+        );
+        // already moved, finished, or waiting on something else: untouched
+        for (k, s) in [
+            ("build", "review"),
+            ("build", "done"),
+            ("build", "waiting"),
+            ("bug", "fixed"),
+            ("task", "waiting"),
+            ("task", "done"),
+            ("epic", "active"),
+            ("idea", "new"),
+            ("chore", "doing"),
+        ] {
+            assert_eq!(set(k, s), None, "{k} {s}");
+        }
+        // a closed ticket is left alone, whatever its status says
+        let mut closed = got("build", "doing");
+        closed["items"][0]["state"] = json!("closed");
+        assert_eq!(calls::move_set(&closed), None);
+        // one update op, the version the read gave, and no close anywhere
+        let plan = calls::move_set(&got("build", "doing")).unwrap();
+        let ops = plan["ops"].as_array().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["op"], "update");
+        assert_eq!(ops[0]["expected_version"], "v:3");
+        assert_eq!(ops[0]["id"], "FT-5");
     }
 
     #[test]

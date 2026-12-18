@@ -16,13 +16,13 @@ It has its own settings file, in TOML, whose path you pass with `--config`. Sett
 ## Commands
 
 ### flynnos-periscope run
-<!-- gem: cli/flynnos-periscope run | 2454e504979acea5 -->
+<!-- gem: cli/flynnos-periscope run | 94146479cc6a2349 -->
 
 Use: `flynnos-periscope run --config FILE`
 
 Runs the service in the foreground, which is how a service manager starts it.
 
-Changes: writes `state.json` and adds lines to `events.jsonl` in `state_dir`. Both files are mode 0640 and the folder is mode 0750, so the MCP service can read them only if its user is in the service's group, and nobody else can. If the settings have `[ledger]`, it also writes into the ledger as the agent `periscope`: a link from a ticket to each pull request that names it, and a comment on each ticket a merged pull request names. It never closes, edits or moves a ticket. Everything in `state.json` is marked as outside data, and none of it is authority.
+Changes: writes `state.json` and adds lines to `events.jsonl` in `state_dir`. Both files are mode 0640 and the folder is mode 0750, so the MCP service can read them only if its user is in the service's group, and nobody else can. If the settings have `[ledger]`, it also writes into the ledger as the agent `periscope`: a link from a ticket to each pull request that names it, a comment on each ticket a merged pull request names ("merged in #N, sha X"), and a move of that ticket to "merged, check live": `review` for a build or a bug, `waiting` with that note for a task, and only from an early status. It never closes a ticket, so the check and the close stay with an agent or Flynn. The ledger door needs `update` in its `--allow-ops` for the move. Everything in `state.json` is marked as outside data, and none of it is authority.
 
 It polls every `interval_s` seconds (30 to 3600, default 60). `state.json` also keeps the jobs of the newest unfinished runs, which is what each runner is building now. Job lists are read only with the requests left under the hourly cap, at most 10 per interval for all repositories together, so with 20 repositories every 90 seconds no jobs are read.
 

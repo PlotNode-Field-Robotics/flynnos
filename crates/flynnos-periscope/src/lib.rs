@@ -210,6 +210,9 @@ pub struct Pr {
     pub merged_ms: Option<i64>,
     /// The `FT-n` tickets named in the title, branch or body.
     pub refs: Vec<String>,
+    /// The commit a merge made on the base branch (GitHub's
+    /// `merge_commit_sha`; for a squash merge, the squash commit): hex only.
+    pub merge_sha: Option<String>,
     /// Whether its branch lives in the repository itself, or its author is
     /// the owner or a collaborator: only then may an open pull
     /// request link tickets (anyone can open a fork PR naming FT-n).
@@ -293,6 +296,8 @@ pub enum EventKind {
         pr: u64,
         title: String,
         refs: Vec<String>,
+        /// The merge commit, when GitHub named one.
+        sha: Option<String>,
     },
     MainRed {
         workflow: String,
@@ -359,11 +364,19 @@ impl Event {
         let mut v = json!({"repo": self.repo, "team": self.team, "at": self.at_ms,
                            "seen": self.seen_ms, "line": self.line(), "key": self.key()});
         match &self.kind {
-            EventKind::Merged { pr, title, refs } => {
+            EventKind::Merged {
+                pr,
+                title,
+                refs,
+                sha,
+            } => {
                 v["kind"] = json!("merged");
                 v["pr"] = json!(pr);
                 v["title"] = json!(title);
                 v["refs"] = json!(refs);
+                if let Some(sha) = sha {
+                    v["sha"] = json!(sha);
+                }
             }
             EventKind::MainRed { workflow, url } => {
                 v["kind"] = json!("main_red");
@@ -389,6 +402,10 @@ impl Event {
                 pr: v["pr"].as_u64()?,
                 title: s("title")?,
                 refs: strings(&v["refs"]),
+                sha: v["sha"]
+                    .as_str()
+                    .filter(|s| valid_sha(s))
+                    .map(str::to_string),
             },
             "main_red" => EventKind::MainRed {
                 workflow: s("workflow")?,
@@ -409,6 +426,11 @@ impl Event {
             kind,
         })
     }
+}
+
+/// A commit id fit to keep from outside text: 7 to 40 hex digits.
+pub fn valid_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A branch name fit to keep from a saved file: visible ASCII, short.
@@ -541,6 +563,10 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                 updated_ms: time_of(p, "updated_at").unwrap_or(0),
                 merged_ms,
                 refs,
+                merge_sha: p["merge_commit_sha"]
+                    .as_str()
+                    .filter(|s| valid_sha(s))
+                    .map(str::to_string),
                 trusted,
             })
         })
@@ -863,6 +889,7 @@ impl Periscope {
                     pr: p.number,
                     title: p.title.clone(),
                     refs: p.refs.clone(),
+                    sha: p.merge_sha.clone(),
                 },
             );
             if !self.seen.has(&e.key()) {
@@ -1209,6 +1236,7 @@ impl Periscope {
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
                         merged_ms: None,
                         refs: strings(&x["refs"]),
+                        merge_sha: None,
                         trusted: x["trusted"].as_bool().unwrap_or(false),
                     })
                 })
@@ -1321,7 +1349,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names and comment merges on it through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names, comment merges on it and move it to its merged, check live state (never close it) through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
     ),
     (
         "check-config",
