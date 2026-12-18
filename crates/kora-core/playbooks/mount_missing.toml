@@ -1,6 +1,10 @@
 # Starter playbook: mount_missing (Storage). Design v2 section 4.
+# Matches on the unit, not the wording (FT-1160): any error-level line about a
+# *.mount unit means a mount failed, whatever systemd version, distro, locale
+# or prefix worded it. Warnings ("Directory not empty", "Mount process exited")
+# stay out; the confirm check reads the live mount table before anything acts.
 [playbook.mount_missing]
-match     = { source = "systemd", unit = "*.mount", template = "Failed to mount *" }
+match     = { source = "systemd", unit = "*.mount", min_severity = "error" }
 confirm   = ["mount_missing:{mount}", "block_device_present:{uuid}"]
 severity  = "high"
 incident  = "group by mount for 30m"
