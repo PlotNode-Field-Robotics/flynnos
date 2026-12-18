@@ -1,6 +1,8 @@
 # Starter playbook: container_unhealthy (Services). Design v2 section 4.
+# Matches on the stable word, not one wording (FT-1168): unhealthy (or a failed health
+# check) in a docker line. "healthy" and recovery lines stay out.
 [playbook.container_unhealthy]
-match     = { source = "docker", template = "container health_status: unhealthy*" }
+match     = { source = "docker", words = ["unhealthy|health check failed|healthcheck failed"], not_words = ["no longer", "recovered", "now healthy", "was unhealthy"] }
 confirm   = ["container_unhealthy:{container}"]
 severity  = "normal"
 explain   = "Container {container} is unhealthy."

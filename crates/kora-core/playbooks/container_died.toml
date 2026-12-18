@@ -1,6 +1,9 @@
 # Starter playbook: container_died (Services). Design v2 section 4.
+# Matches on the stable words, not one wording (FT-1168): a die, exit, terminated or
+# crashed word in a docker line ("container die x (exit 137)", "Container exited with
+# status 137"). exec_die, start, stop, kill and health lines stay out.
 [playbook.container_died]
-match     = { source = "docker", template = "container die *" }
+match     = { source = "docker", words = ["die|died|dies|exit|terminated|crashed"], not_words = ["exec_die", "exec_start", "exec_create"] }
 confirm   = ["container_stopped:{container}"]
 severity  = "normal"
 explain   = "Container {container} died: {message}"

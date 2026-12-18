@@ -1652,3 +1652,386 @@ fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
             .any(|w| w.actions.iter().any(|a| a.verb == "mount"))
     );
 }
+
+// FT-1167, FT-1168: the words matcher and the Forge dialect fixtures.
+
+/// Rows of `fixtures/dialect_rewordings.tsv`: playbook, an event for it.
+fn dialect_rows() -> Vec<(String, Event, BTreeSet<String>)> {
+    include_str!("fixtures/dialect_rewordings.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            assert_eq!(c.len(), 6, "a fixture row has six columns: {l:?}");
+            let src = Source::parse(c[1]).expect("a known source");
+            let mut e = ev(src, c[5]);
+            if c[2] != "-" {
+                e = e.with_unit(c[2]);
+            }
+            if c[3] != "-" {
+                for kv in c[3].split(';') {
+                    let (k, v) = kv.split_once('=').expect("k=v");
+                    e = e.with_field(k, v);
+                }
+            }
+            let r = if c[4] == "-" {
+                BTreeSet::new()
+            } else {
+                c[4].split(',').map(str::to_string).collect()
+            };
+            (c[0].to_string(), e, r)
+        })
+        .collect()
+}
+
+/// The playbooks FT-1167 and FT-1168 reworked to key on words.
+const WORD_PLAYBOOKS: &[&str] = &[
+    "usb_reset",
+    "mce_hardware_error",
+    "new_sudo_user",
+    "container_died",
+    "container_unhealthy",
+    "oom_kill",
+    "thermal_throttle",
+    "mmc_errors",
+];
+
+/// Before this change the eight playbooks caught 8 of these 59 rewordings
+/// (usb_reset 0/8, mce_hardware_error 0/6, new_sudo_user 0/7, container_died
+/// 1/9, container_unhealthy 2/8, oom_kill 1/6, thermal_throttle 2/8,
+/// mmc_errors 2/7). Each one now catches at least nine in ten.
+#[test]
+fn dialect_rewordings_are_caught_by_the_word_playbooks() {
+    let p = planner();
+    let rows = dialect_rows();
+    let mut total = (0usize, 0usize);
+    for id in WORD_PLAYBOOKS {
+        let (mut n, mut hit) = (0usize, 0usize);
+        for (pb, e, r) in &rows {
+            if pb != id {
+                continue;
+            }
+            n += 1;
+            let ctx = ctx_at(T0, &r.iter().map(String::as_str).collect::<Vec<_>>());
+            if p.matching(e, &ctx).contains(id) {
+                hit += 1;
+            } else {
+                eprintln!("{id} missed {:?}", e.message);
+            }
+        }
+        assert!(n >= 6, "{id}: the fixture set has {n} rewordings");
+        assert!(hit * 10 >= n * 9, "{id} caught {hit} of {n} rewordings");
+        total = (total.0 + hit, total.1 + n);
+    }
+    assert_eq!(total.1, 59, "the fixture set for the eight playbooks");
+    assert!(total.0 >= 55, "caught {} of {}", total.0, total.1);
+}
+
+/// A reworded line never fires a word playbook it does not belong to
+/// (no double alerts), and a seed line fires only its own.
+#[test]
+fn word_playbooks_do_not_fire_on_each_others_lines() {
+    let p = planner();
+    for (pb, e, r) in dialect_rows() {
+        let ctx = ctx_at(T0, &r.iter().map(String::as_str).collect::<Vec<_>>());
+        for id in WORD_PLAYBOOKS {
+            if *id != pb {
+                assert!(
+                    !p.matching(&e, &ctx).contains(id),
+                    "{id} fired on a {pb} line {:?}",
+                    e.message
+                );
+            }
+        }
+    }
+    for (id, e, r) in all_cases() {
+        let ctx = ctx_at(T0, r);
+        for other in WORD_PLAYBOOKS {
+            if *other != id {
+                assert!(
+                    !p.matching(&e, &ctx).contains(other),
+                    "{other} fired on the {id} seed line {:?}",
+                    e.message
+                );
+            }
+        }
+    }
+}
+
+/// Normal lines of the same sources never match the word playbooks. The
+/// security one (new_sudo_user) gets the most lines.
+#[test]
+fn word_playbooks_stay_quiet_on_normal_lines() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let quiet: &[(Source, &str)] = &[
+        // usb_reset
+        (
+            Source::Kmsg,
+            "usb 2-1: new high-speed USB device number 3 using xhci_hcd",
+        ),
+        (Source::Kmsg, "usb 2-1: USB disconnect, device number 3"),
+        (Source::Kmsg, "usb usb1: root hub lost power or was reset"),
+        (
+            Source::Kmsg,
+            "usb-storage 2-1:1.0: USB Mass Storage device detected",
+        ),
+        (Source::Kmsg, "hub 1-0:1.0: USB hub found"),
+        (
+            Source::Journal,
+            "usb 2-1: reset high-speed USB device number 3 using xhci_hcd",
+        ),
+        // mce_hardware_error
+        (Source::Kmsg, "mce: CPU supports 9 MCE banks"),
+        (Source::Kmsg, "mce: CPU0: Thermal monitoring enabled (TM1)"),
+        (
+            Source::Kmsg,
+            "x86/cpu: Machine check architecture supported",
+        ),
+        (
+            Source::Kmsg,
+            "[Firmware Bug]: TSC ADJUST differs within socket",
+        ),
+        // new_sudo_user
+        (
+            Source::Journal,
+            "sudo: pam_unix(sudo:session): session opened for user root(uid=0) by alice(uid=1000)",
+        ),
+        (
+            Source::Journal,
+            "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update",
+        ),
+        (
+            Source::Journal,
+            "sudo: alice : user NOT in sudoers ; TTY=pts/0 ; COMMAND=/bin/ls",
+        ),
+        (Source::Journal, "usermod: removed 'bob' from group 'sudo'"),
+        (
+            Source::Journal,
+            "gpasswd: user bob removed by root from group sudo",
+        ),
+        (Source::Journal, "useradd: add 'bob' to group 'users'"),
+        (Source::Journal, "useradd: new group: name=bob, GID=1001"),
+        (
+            Source::Journal,
+            "groupadd: group added to /etc/group: name=sudoers, GID=27",
+        ),
+        (
+            Source::Journal,
+            "sshd: Accepted publickey for admin from <ip4:1> port 22 ssh2",
+        ),
+        (Source::Journal, "Started Sudo logging daemon."),
+        // container_died and container_unhealthy
+        (Source::Docker, "container start sonarr"),
+        (Source::Docker, "container stop sonarr"),
+        (Source::Docker, "container kill sonarr"),
+        (Source::Docker, "container restart sonarr"),
+        (Source::Docker, "container exec_die sonarr (exit 0)"),
+        (Source::Docker, "container health_status: healthy sonarr"),
+        (Source::Docker, "container sonarr is no longer unhealthy"),
+        (Source::Docker, "container start executor"),
+        // oom_kill
+        (
+            Source::Kmsg,
+            "Out of memory: system has plenty of swap left",
+        ),
+        (
+            Source::Kmsg,
+            "Memory cgroup stats for /docker/0123456789ab: cache:0KB",
+        ),
+        (
+            Source::Kmsg,
+            "systemd[1]: Killing process 123 (sleep) with signal SIGKILL.",
+        ),
+        // thermal_throttle
+        (Source::Kmsg, "CPU0: Package temperature/speed normal"),
+        (
+            Source::Kmsg,
+            "thermal thermal_zone0: failed to read out thermal zone (-61)",
+        ),
+        (
+            Source::Kmsg,
+            "thermal_sys: Registered thermal governor 'step_wise'",
+        ),
+        (
+            Source::Kmsg,
+            "intel_pstate: Intel P-state driver initializing",
+        ),
+        // mmc_errors
+        (
+            Source::Kmsg,
+            "mmc0: new high speed SDHC card at address aaaa",
+        ),
+        (Source::Kmsg, "mmcblk0: mmc0:aaaa SD32G 29.7 GiB"),
+        (Source::Kmsg, " mmcblk0: p1 p2"),
+        (
+            Source::Kmsg,
+            "mmc0: SDHCI controller on fe300000.mmc [fe300000.mmc] using ADMA",
+        ),
+        (
+            Source::Kmsg,
+            "EXT4-fs (mmcblk0p2): mounted filesystem with ordered data mode",
+        ),
+        (
+            Source::Kmsg,
+            "EXT4-fs error (mmcblk0p2): ext4_find_entry:1455: inode #2",
+        ),
+        (
+            Source::Kmsg,
+            "blk_update_request: I/O error, dev mmcblk0, sector 123456 op 0x0:(READ)",
+        ),
+    ];
+    for (src, msg) in quiet {
+        let e = ev(*src, msg);
+        let m = p.matching(&e, &ctx);
+        for id in WORD_PLAYBOOKS {
+            assert!(!m.contains(id), "{id} fired on the normal line {msg:?}");
+        }
+    }
+}
+
+/// A few more real-world rewordings, with prefixes, other casing and other
+/// orders, all of which must still match their playbook.
+#[test]
+fn word_playbooks_match_meaning_not_wording() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let hits: &[(&str, Source, &str)] = &[
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 3-2: reset SuperSpeed USB device number 4 using xhci_hcd",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "[ 1234.5] USB device 4 was RESET on port 3-2",
+        ),
+        (
+            "mce_hardware_error",
+            Source::Kmsg,
+            "mce: [Hardware Error]: CPU 0: Machine Check: 0 Bank 5: be00000000800400",
+        ),
+        (
+            "mce_hardware_error",
+            Source::Kmsg,
+            "Oct 27 14:32:01 host-vm kernel: MCE: [HW ERROR] machine check event logged",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "Adding user `bob' to group `sudo' ...",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "gpasswd: user bob added by root to group sudo",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "usermod: add 'bob' to group 'wheel'",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die sonarr (exit 137)",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "Container EXITED with status 137",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container health_status: unhealthy qbittorrent",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "Container qbittorrent health check failed",
+        ),
+        (
+            "oom_kill",
+            Source::Kmsg,
+            "Memory cgroup out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB",
+        ),
+        (
+            "oom_kill",
+            Source::Kmsg,
+            "oom-kill:constraint=CONSTRAINT_NONE,task=jellyfin,pid=4242",
+        ),
+        (
+            "oom_kill",
+            Source::Kmsg,
+            "oom_reaper: reaped process 4242 (jellyfin), now anon-rss:0kB",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU1: Package temperature above threshold, cpu clock throttled (total events = 4)",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "thermal thermal_zone0: CPU frequency reduced, throttling active",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "mmc0: Timeout waiting for hardware interrupt.",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "mmcblk0: error -110 sending status command, retrying",
+        ),
+    ];
+    for (id, src, msg) in hits {
+        let e = ev(*src, msg);
+        assert!(
+            p.matching(&e, &ctx).contains(id),
+            "{id} should match {msg:?}"
+        );
+    }
+}
+
+/// How words load: alternatives, case, word starts, limits, and errors.
+#[test]
+fn words_load_and_match_at_word_starts() {
+    let toml = |m: &str| {
+        format!(
+            "[playbook.t]\nmatch = {m}\nseverity = \"low\"\nexplain = \"x\"\nremedy = [\"record:t\"]\nmode = \"observe\"\n"
+        )
+    };
+    let load = |m: &str| playbook::parse(&toml(m));
+    let pb =
+        load(r#"{ source = "kernel", words = ["Die|Exit", "box"], not_words = ["exec_die"] }"#)
+            .expect("loads")
+            .remove(0);
+    let roles = BTreeSet::new();
+    let hit = |msg: &str| pb.matcher.matches(&ev(Source::Kmsg, msg), &roles);
+    assert!(hit("The BOX died"));
+    assert!(hit("box: EXIT 3"));
+    assert!(!hit("studied box"), "a word starts a word");
+    assert!(!hit("exec_die box"), "underscore joins words");
+    assert!(!hit("the box"), "every entry is needed");
+    assert!(
+        !pb.matcher
+            .matches(&ev(Source::Docker, "the box died"), &roles)
+    );
+    // Words alone are a match; empty and oversize entries are refused.
+    assert!(load(r#"{ words = ["a"] }"#).is_ok());
+    assert!(load(r#"{ words = ["a||b"] }"#).is_err());
+    assert!(load(r#"{ words = [""] }"#).is_err());
+    assert!(load(r#"{ words = ["a"], not_words = ["b|"] }"#).is_err());
+    let long = "x".repeat(65);
+    assert!(load(&format!(r#"{{ words = ["{long}"] }}"#)).is_err());
+    let many = vec!["a"; 17];
+    assert!(load(&format!("{{ words = {many:?} }}")).is_err());
+    let alts = vec!["a"; 17].join("|");
+    assert!(load(&format!(r#"{{ words = ["{alts}"] }}"#)).is_err());
+    // Hostile text never panics a words match.
+    assert!(!hit(&"\u{0}é\u{1F600}".repeat(9000)));
+}

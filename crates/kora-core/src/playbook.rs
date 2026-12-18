@@ -25,6 +25,15 @@
 //! must not match (an event with no unit passes), and `not_device_role`, a
 //! role the device and the things the event is about must not have.
 //!
+//! **Words** (FT-1167, FT-1168) match meaning instead of exact wording:
+//! `words` is a list, every entry must be present in the message, and an
+//! entry may offer alternatives split by `|` (`"die|died|exit"`). A word is
+//! found regardless of case and only at the start of a word, so `die` finds
+//! `died` but not `exec_die` or `studied`. `not_words` rejects the event if
+//! any of its alternatives is present. Words work with or without a
+//! `template` glob, and a prefix, a timestamp, extra `pid=` fields or a
+//! different word order do not stop them.
+//!
 //! **Actions** are written `verb:arg:arg`. The verb must be on the fixed
 //! allowlist [`ACTION_VERBS`] and a confirm check on [`CHECKS`]; this is
 //! checked when the playbook loads. Arguments may hold `{field}`
@@ -332,6 +341,11 @@ pub struct Match {
     pub source: Option<Source>,
     /// A glob on the scrubbed message.
     pub template: Option<String>,
+    /// Words every one of which must be in the message (lower case; each
+    /// entry is a list of alternatives, one of which must be there).
+    pub words: Vec<Vec<String>>,
+    /// Words none of which may be in the message (lower case).
+    pub not_words: Vec<String>,
     /// A glob on the unit.
     pub unit: Option<String>,
     /// A glob on the container.
@@ -392,10 +406,67 @@ impl Match {
         {
             return false;
         }
+        if (!self.words.is_empty() || !self.not_words.is_empty()) && !self.words_hold(&e.message) {
+            return false;
+        }
         self.fields
             .iter()
             .all(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
     }
+
+    /// Do `words` and `not_words` hold for the message?
+    fn words_hold(&self, message: &str) -> bool {
+        let text: String = message
+            .chars()
+            .take(glob::MAX_TEXT)
+            .collect::<String>()
+            .to_lowercase();
+        self.words
+            .iter()
+            .all(|alts| alts.iter().any(|w| has_word(&text, w)))
+            && !self.not_words.iter().any(|w| has_word(&text, w))
+    }
+}
+
+/// Is `word` (lower case) in `text` (lower case) starting at the start of a
+/// word? A word starts after anything that is not a letter, a digit or `_`.
+fn has_word(text: &str, word: &str) -> bool {
+    let needs_boundary = word.chars().next().is_some_and(|c| c.is_alphanumeric());
+    text.match_indices(word).any(|(i, _)| {
+        !needs_boundary
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Most `words` entries, alternatives per entry and characters per word.
+pub const MAX_WORD_GROUPS: usize = 16;
+/// Most alternatives in one entry of `words` or `not_words`.
+pub const MAX_WORD_ALTS: usize = 16;
+/// Longest single word.
+pub const MAX_WORD_LEN: usize = 64;
+
+/// Split one `a|b|c` entry into trimmed, lower-case alternatives.
+fn parse_alts(entry: &str, what: &str) -> Result<Vec<String>, String> {
+    let alts: Vec<String> = entry.split('|').map(|a| a.trim().to_lowercase()).collect();
+    if alts.len() > MAX_WORD_ALTS {
+        return Err(format!(
+            "{what} {entry:?}: more than {MAX_WORD_ALTS} alternatives"
+        ));
+    }
+    for a in &alts {
+        if a.is_empty() {
+            return Err(format!("{what} {entry:?}: an empty word"));
+        }
+        if a.chars().count() > MAX_WORD_LEN {
+            return Err(format!(
+                "{what} {entry:?}: a word over {MAX_WORD_LEN} characters"
+            ));
+        }
+    }
+    Ok(alts)
 }
 
 /// `incident = "group by uuid for 30m"`: follow-on events with the same
@@ -472,6 +543,10 @@ impl Playbook {
 struct RawMatch {
     source: Option<String>,
     template: Option<String>,
+    #[serde(default)]
+    words: Vec<String>,
+    #[serde(default)]
+    not_words: Vec<String>,
     unit: Option<String>,
     container: Option<String>,
     #[serde(default)]
@@ -540,9 +615,26 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
         None => None,
         Some(s) => Some(Source::parse(s).ok_or_else(|| err(format!("unknown source {s:?}")))?),
     };
+    if r.matcher.words.len() > MAX_WORD_GROUPS || r.matcher.not_words.len() > MAX_WORD_GROUPS {
+        return Err(err(format!(
+            "words and not_words take at most {MAX_WORD_GROUPS} entries each"
+        )));
+    }
+    let words = r
+        .matcher
+        .words
+        .iter()
+        .map(|w| parse_alts(w, "words").map_err(&err))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut not_words = Vec::new();
+    for w in &r.matcher.not_words {
+        not_words.extend(parse_alts(w, "not_words").map_err(&err)?);
+    }
     let matcher = Match {
         source,
         template: r.matcher.template,
+        words,
+        not_words,
         unit: r.matcher.unit,
         container: r.matcher.container,
         fields: r.matcher.fields,

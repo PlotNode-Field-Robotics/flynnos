@@ -1,6 +1,10 @@
 # Starter playbook: new_sudo_user (Security). Design v2 section 4.
+# Matches on meaning, not one wording (FT-1167): an add or grant, the sudo (or wheel)
+# group, and the word group. Removals, sudo's own session and command lines, and
+# sudoers edits stay out. Still urgent only after the confirm check proves the user
+# really is in the group on the device, so a stray wording cannot page anyone.
 [playbook.new_sudo_user]
-match     = { source = "journal", template = "add * to group 'sudo'*" }
+match     = { source = "journal", words = ["add|grant|joined|member", "sudo|wheel", "group"], not_words = ["remov", "delet", "sudoers", "pam_unix", "not in", "no longer"] }
 confirm   = ["sudo_user_new:yes"]
 severity  = "urgent"
 explain   = "A user was given sudo: {message}"
