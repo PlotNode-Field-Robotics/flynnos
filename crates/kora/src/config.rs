@@ -12,6 +12,8 @@
 //! alert_cooldown_min = 120
 //! lab_repo = "owner/kora-proving-ground"
 //! lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
+//! explain = false                  # plain-words explain line from Cloudflare Workers AI (FT-1144)
+//! explain_token_file = "/etc/flynnos/secrets/cloudflare-workers-ai"
 //! ```
 //!
 //! Only a token file's path is ever written here (RL-51): the token is read
@@ -99,6 +101,26 @@ pub const KEYS: &[(&str, &str)] = &[
         "kora.lab_max_bundles",
         "integer 1 to 200, default 20; most new bundles scored in one pull",
     ),
+    (
+        "kora.explain",
+        "true or false, default false; add an AI-written plain-words explain line to incidents, written by Cloudflare Workers AI from pseudonymised, scrubbed log text (needs explain_token_file; warn only, never changes anything)",
+    ),
+    (
+        "kora.explain_token_file",
+        "absolute path, required with explain; a file holding only a Cloudflare API token for Workers AI, not readable by group or others",
+    ),
+    (
+        "kora.explain_model",
+        "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
+    ),
+    (
+        "kora.explain_calls_per_day",
+        "integer 1 to 10000, default 50; most Workers AI calls Kora makes per UTC day (an incident is explained once, so this is also the most new incidents explained per day)",
+    ),
+    (
+        "kora.explain_timeout_s",
+        "integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
+    ),
 ];
 
 /// Days a sleepy device may stay silent before Kora opens an incident (a
@@ -149,6 +171,27 @@ pub struct KoraConfig {
     pub lab_token_file: Option<PathBuf>,
     pub lab_every_min: u32,
     pub lab_max_bundles: u32,
+    /// The hosted explain line (FT-1144). Off by default.
+    pub explain: bool,
+    pub explain_token_file: Option<PathBuf>,
+    pub explain_model: String,
+    pub explain_calls_per_day: u32,
+    pub explain_timeout_s: u32,
+}
+
+/// The default Workers AI model: the nearest hosted match to the lab
+/// scoreboard's winner, a small Qwen.
+pub const DEFAULT_EXPLAIN_MODEL: &str = "@cf/qwen/qwen3-30b-a3b-fp8";
+
+/// Is `s` a Workers AI model name: `@cf/<vendor>/<model>`, plain characters
+/// only, nothing that could change a request path?
+pub fn valid_model(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('/').collect();
+    s.len() <= 100
+        && matches!(parts.as_slice(), ["@cf", v, m]
+            if [v, m].iter().all(|p| !p.is_empty()
+                && !p.starts_with('.')
+                && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))))
 }
 
 /// The default listen address: loopback, so only Caddy (on the same box)
@@ -177,6 +220,11 @@ impl Default for KoraConfig {
             lab_token_file: None,
             lab_every_min: 360,
             lab_max_bundles: 20,
+            explain: false,
+            explain_token_file: None,
+            explain_model: DEFAULT_EXPLAIN_MODEL.to_string(),
+            explain_calls_per_day: 50,
+            explain_timeout_s: 20,
         }
     }
 }
@@ -245,6 +293,7 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     boolean(&mut t, "enabled", &mut c.enabled)?;
     boolean(&mut t, "alerts", &mut c.alerts)?;
     boolean(&mut t, "tickets", &mut c.tickets)?;
+    boolean(&mut t, "explain", &mut c.explain)?;
     match t.remove("listen") {
         None => {}
         Some(toml::Value::String(s)) => match s.parse::<SocketAddr>() {
@@ -281,6 +330,20 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     int(&mut t, "raw_mb_per_day", 1, 65_536, &mut c.raw_mb_per_day)?;
     int(&mut t, "lab_every_min", 30, 10_080, &mut c.lab_every_min)?;
     int(&mut t, "lab_max_bundles", 1, 200, &mut c.lab_max_bundles)?;
+    int(
+        &mut t,
+        "explain_calls_per_day",
+        1,
+        10_000,
+        &mut c.explain_calls_per_day,
+    )?;
+    int(
+        &mut t,
+        "explain_timeout_s",
+        2,
+        120,
+        &mut c.explain_timeout_s,
+    )?;
     match t.remove("sleepy_devices") {
         None => {}
         Some(toml::Value::Array(a)) if a.len() <= MAX_SLEEPY => {
@@ -309,6 +372,23 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     }
     c.maps_dir = abs_path(&mut t, "maps_dir")?;
     c.lab_token_file = abs_path(&mut t, "lab_token_file")?;
+    c.explain_token_file = abs_path(&mut t, "explain_token_file")?;
+    match t.remove("explain_model") {
+        None => {}
+        Some(toml::Value::String(m)) if valid_model(&m) => c.explain_model = m,
+        Some(_) => {
+            return Err(invalid(
+                "explain_model",
+                "a Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8",
+            ));
+        }
+    }
+    if c.explain && c.explain_token_file.is_none() {
+        return Err(invalid(
+            "explain_token_file",
+            "the path of a token file when explain is on",
+        ));
+    }
     match t.remove("lab_repo") {
         None => {}
         Some(toml::Value::String(s)) if s.is_empty() => {}
@@ -362,11 +442,25 @@ mod tests {
         assert!(p("sleepy_devices = [\"laptop\"]").is_err());
         assert!(p("sleepy_devices = \"DV-7\"").is_err());
         assert!(p("sleepy_devices = [7]").is_err());
+        // the hosted explain line is off by default and needs its token path
+        assert!(!c.explain && c.explain_calls_per_day == 50 && c.explain_timeout_s == 20);
+        assert!(p("explain = true").is_err());
+        assert!(
+            p("explain = true\nexplain_token_file = \"/t\"")
+                .unwrap()
+                .explain
+        );
+        assert!(p("explain_model = \"@cf/a/b/c\"").is_err());
+        assert!(p("explain_model = \"gpt-4\"").is_err());
+        assert!(p("explain_model = \"@cf/../x\"").is_err());
+        assert!(p("explain_calls_per_day = 0").is_err());
+        assert!(p("explain_timeout_s = 1").is_err());
+        assert!(p("explain_token_file = \"rel\"").is_err());
     }
 
     #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {

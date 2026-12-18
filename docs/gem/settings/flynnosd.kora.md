@@ -260,6 +260,71 @@ The most new bundles scored in one pull, newest first. Bundles already scored ar
 lab_max_bundles = 20
 ```
 
+### kora.explain
+<!-- gem: config-key/flynnosd.kora.explain | 684e5a53169eb241 -->
+
+Value: true or false, default false; add an AI-written plain-words explain line to incidents, written by Cloudflare Workers AI from pseudonymised, scrubbed log text (needs explain_token_file; warn only, never changes anything)
+
+Adds one plain-words "explain" line to Kora's incidents and to the would-haves that belong to them, for example "The TV drive dropped off USB, so Jellyfin lost its files. Check the cable." It is off by default. When it is off, or a call fails, or the answer does not pass the checks, the incident is exactly as it was.
+
+Before anything leaves ARCADE, the text is scrubbed again and every private name is swapped for a stand-in: device names and ids, hostnames, IP and MAC addresses, serial numbers, user names, accounts, links, and paths under /home and /Users become things like DEVICE_1 and IP_2. The same name always gets the same stand-in, so the model can tell two lines are about the same machine. If any private text is still in what would be sent, nothing is sent. The stand-ins are swapped back only in the answer, on ARCADE.
+
+Log text is treated as outside data. It goes to the model in one fenced block that is marked as data, never as instructions. The answer must be exactly three short lines (what, likely cause, first thing to check) in plain words; an answer with anything else, anything that looks like an instruction, or anything copied from a hostile log line is thrown away. An incident is explained once; the answer is kept by incident id. The Portal shows the line labelled as AI-written and unverified.
+
+```toml
+[kora]
+explain = true
+explain_token_file = "/etc/flynnos/secrets/cloudflare-workers-ai"
+```
+
+### kora.explain_token_file
+<!-- gem: config-key/flynnosd.kora.explain_token_file | 128e038be2ec18b7 -->
+
+Value: absolute path, required with explain; a file holding only a Cloudflare API token for Workers AI, not readable by group or others
+
+Only the path is written here, never the token. The token is read from this file each time the explain pass runs, used only for requests to api.cloudflare.com, and never logged. The file must be a regular file owned by the user Kora runs as, mode 600, and hold one token on one line. The Cloudflare account id is not stored anywhere: Kora asks Cloudflare for it with the token when it needs it.
+
+```toml
+[kora]
+explain_token_file = "/etc/flynnos/secrets/cloudflare-workers-ai"
+```
+
+### kora.explain_model
+<!-- gem: config-key/flynnosd.kora.explain_model | 9871c98db782d71b -->
+
+Value: Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line
+
+The Workers AI model that writes the explain line. The default is a small Qwen, the nearest hosted match to the model that scored best in the Proving Ground lab. A name that is not of the form @cf/vendor/model is refused.
+
+```toml
+[kora]
+explain_model = "@cf/qwen/qwen3-30b-a3b-fp8"
+```
+
+### kora.explain_calls_per_day
+<!-- gem: config-key/flynnosd.kora.explain_calls_per_day | 5e1512bb18506bfe -->
+
+Value: integer 1 to 10000, default 50; most Workers AI calls Kora makes per UTC day (an incident is explained once, so this is also the most new incidents explained per day)
+
+The most model calls Kora makes in one day. The count is kept on disk, so a restart does not reset it. Each new incident costs one call, and an incident already explained costs nothing. After a failed call Kora waits before trying again: ten minutes after a network error, an hour after a rate limit, six hours after the token is refused.
+
+```toml
+[kora]
+explain_calls_per_day = 50
+```
+
+### kora.explain_timeout_s
+<!-- gem: config-key/flynnosd.kora.explain_timeout_s | 123011df5b28a3b0 -->
+
+Value: integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)
+
+How long one request to Workers AI may take, from connecting to the last byte. A call that takes longer is given up and the incident is left without an explain line.
+
+```toml
+[kora]
+explain_timeout_s = 20
+```
+
 ## See also
 
 - [flynnosd owner](../command/flynnosd_owner.md): `owner kora` accepts a Tentacle's key

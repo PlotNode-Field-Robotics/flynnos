@@ -32,6 +32,8 @@ use std::time::Duration;
 pub const AGENT: &str = "kora";
 /// How often the tick runs.
 pub const TICK: Duration = Duration::from_secs(30);
+/// How often the explain pass looks for incidents to explain (FT-1144).
+pub const EXPLAIN_EVERY: Duration = Duration::from_secs(120);
 
 fn now_ms() -> i64 {
     crate::up::now_ms()
@@ -253,6 +255,37 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                     }
                 })
                 .map_err(|e| format!("cannot start the kora lab pull: {e}"))?,
+        );
+    }
+    if let (true, Some(token)) = (cfg.explain, cfg.explain_token_file.clone()) {
+        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        let (model, timeout) = (
+            cfg.explain_model.clone(),
+            Duration::from_secs(u64::from(cfg.explain_timeout_s)),
+        );
+        handles.push(
+            std::thread::Builder::new()
+                .name("kora-explain".into())
+                .spawn(move || {
+                    while !stop.sleep(EXPLAIN_EVERY) {
+                        // a client (and so the token read and the account
+                        // lookup) only when something is waiting and the
+                        // day's calls are not used up
+                        if k.explain_pending(now_ms()) == 0 {
+                            continue;
+                        }
+                        match kora::explain::WorkersAi::new(&token, &model, timeout) {
+                            Ok(mut ai) => {
+                                let n = k.explain_pass(&mut ai, now_ms());
+                                if n > 0 {
+                                    logging::info("kora explain", &[("explained", &n.to_string())]);
+                                }
+                            }
+                            Err(e) => logging::warn("kora explain off this pass", &[("error", &e)]),
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start the kora explain pass: {e}"))?,
         );
     }
     Ok(handles)

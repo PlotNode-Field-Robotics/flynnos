@@ -272,6 +272,8 @@ pub struct Kora {
     /// default and not settable from the config file: in warn mode she only
     /// records an `open_ticket` would-have (Flynn, 12-17).
     act_mode: std::sync::atomic::AtomicBool,
+    /// The hosted explain line's cache and call counter (FT-1144).
+    explain: explain::store::Store,
 }
 
 impl std::fmt::Debug for Kora {
@@ -491,6 +493,7 @@ impl Kora {
             }),
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
+            explain: explain::store::Store::open(dir),
         };
         Ok(kora)
     }
