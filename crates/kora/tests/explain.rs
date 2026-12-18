@@ -591,6 +591,7 @@ mod http {
             title: "t".into(),
             lines: vec!["a line".into()],
             known: vec![],
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(ai.complete(&p.prompt).unwrap_err(), CallError::Shape);
@@ -608,6 +609,7 @@ mod http {
                 title: "t".into(),
                 lines: vec!["a line".into()],
                 known: vec![],
+                ..Default::default()
             })
             .unwrap();
             assert_eq!(ai.complete(&p.prompt).unwrap_err(), want);

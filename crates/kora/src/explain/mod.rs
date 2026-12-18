@@ -14,10 +14,10 @@ pub mod store;
 pub use client::WorkersAi;
 pub use client::{CallError, Completer};
 pub use pseudo::{Kind, Known, Pseudonymiser};
-pub use shield::{Answer, Prompt, Reject};
+pub use shield::{Answer, Facts, Prompt, Reject};
 
 /// What to explain: one incident, in text that has not left ARCADE.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Input {
     /// The incident's one-line title.
     pub title: String,
@@ -25,6 +25,25 @@ pub struct Input {
     pub lines: Vec<String>,
     /// Devices and other names that must never leave the house.
     pub known: Vec<Known>,
+    /// The device ids or names the incident is on. They are replaced by
+    /// placeholders and sent as the `machine:` line, so the model says which
+    /// machine it was (FT-1177).
+    pub machines: Vec<String>,
+    /// The part that failed first, as the device's dependency map names it
+    /// (`media_drive`); sent in plain words (`media drive`).
+    pub failing: Option<String>,
+    /// The other parts and apps the failure reached.
+    pub affected: Vec<String>,
+}
+
+/// A map node name in plain words: `media_drive` is `media drive`.
+pub fn plain_name(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A request ready to send: the prompt (placeholders only) and the map
@@ -59,7 +78,23 @@ pub fn prepare(input: &Input) -> Result<Prepared, Refused> {
         .take(shield::MAX_LINES)
         .map(|l| map.apply(l))
         .collect();
-    let (prompt, sent) = shield::build_prompt(&title, &lines);
+    let facts = Facts {
+        machines: input.machines.iter().map(|m| map.apply(m)).collect(),
+        failing: input
+            .failing
+            .as_deref()
+            .map(plain_name)
+            .filter(|f| !f.is_empty())
+            .map(|f| map.apply(&f)),
+        affected: input
+            .affected
+            .iter()
+            .map(|a| plain_name(a))
+            .filter(|a| !a.is_empty())
+            .map(|a| map.apply(&a))
+            .collect(),
+    };
+    let (prompt, sent) = shield::build_prompt_with(&title, &facts, &lines);
     // the fixed instruction text has no private data; the data block is what
     // must be clean
     for l in &sent {
@@ -102,6 +137,7 @@ mod tests {
                 Known::new(Kind::Device, &["Quartz Den", "quartz-den", "DV-97"]),
                 Known::new(Kind::User, &["zelda"]),
             ],
+            ..Input::default()
         }
     }
 

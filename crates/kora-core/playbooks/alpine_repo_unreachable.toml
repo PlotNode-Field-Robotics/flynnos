@@ -1,0 +1,11 @@
+# Starter playbook: alpine_repo_unreachable (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); the draft matched one test address, so the match is the repository path, and only warnings and worse.
+[playbook.alpine_repo_unreachable]
+match     = { source = "app", template = "*/alpine/v*/*", min_severity = "warning" }
+severity  = "normal"
+explain   = "The Alpine package mirror did not answer, so apk cannot update: {message}"
+remedy    = ["record:alpine_repo_unreachable"]
+expect    = "Flynn fixes the mirror address or the network"
+cooldown  = "6h"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"
