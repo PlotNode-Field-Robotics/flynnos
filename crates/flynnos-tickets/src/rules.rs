@@ -448,34 +448,45 @@ fn answered_question_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> 
         .map(Witness::at)
 }
 
-/// TK-018 (FT-1126, Bosun): a ticket tagged security does not go to backlog
-/// unless the owner moves it. Security follow-ups stay on the 48 hour clock.
+/// TK-018 (FT-1126, FT-1152, Bosun): a ticket tagged security does not go to
+/// backlog, and does not lose the security tag, unless the owner does it.
+/// Security follow-ups stay on the 48 hour clock. It judges the state after
+/// the batch against the state before, so it holds however the change
+/// arrives: a status update, a `tag`/`untag` op, a tags update, a create
+/// straight into backlog, or tags and status changed in one update.
 pub const TK_018: Rule = Rule {
     id: "TK-018",
-    rev: 1,
-    says: "Only the owner moves a ticket tagged security to backlog",
-    fix: "keep it in todo or doing and finish it by its due date, or ask the owner to move it to backlog",
+    rev: 2,
+    says: "Only the owner moves a ticket tagged security to backlog, or takes the security tag off it",
+    fix: "keep the tag and finish it by its due date, or ask the owner to move it to backlog or drop the tag",
     gem: "rules/TK-018",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(TICKETS, &["status"]),
-    check: Check::Change(security_to_backlog_by_owner),
+    watch: watch(TICKETS, &["status", "tags"]),
+    check: Check::State(security_kept_by_non_owner),
 };
 
-fn security_to_backlog_by_owner(c: &Change<'_>) -> Option<Witness> {
-    if c.role == Role::Owner || c.field != "status" {
-        return None;
-    }
-    let it = c.before.items.get(&c.item)?;
-    let tagged = it
-        .fields
+fn has_security_tag(it: &ItemState) -> bool {
+    it.fields
         .get("tags")
         .and_then(Value::as_array)
-        .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(crate::SECURITY_TAG)));
-    let to = c.value.and_then(Value::as_str)?;
-    let def = kinds::def(&it.kind)?;
-    let to_backlog = def.group_of(to) == Some(Group::Backlog) && group(it) != Some(Group::Backlog);
-    (tagged && to_backlog).then(|| Witness::at("status"))
+        .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(crate::SECURITY_TAG)))
+}
+
+fn security_kept_by_non_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let a = l.item(id)?;
+    let before = l.before(id).filter(|b| !b.voided);
+    let was_tagged = before.is_some_and(has_security_tag);
+    let is_tagged = has_security_tag(a);
+    if was_tagged && !is_tagged && !a.voided {
+        return Some(Witness::at("tags"));
+    }
+    let was_backlog = before.is_some_and(|b| group(b) == Some(Group::Backlog));
+    let to_backlog = group(a) == Some(Group::Backlog) && !was_backlog;
+    ((was_tagged || is_tagged) && to_backlog).then(|| Witness::at("status"))
 }
 
 /// The tickets plugin's rule pack.

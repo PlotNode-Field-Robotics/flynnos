@@ -2702,3 +2702,66 @@ fn only_the_owner_moves_a_security_ticket_to_backlog() {
     );
     assert_eq!(t.status(&id), "backlog");
 }
+
+/// FT-1152 (Bosun): TK-018 also stops a non-owner dropping the security tag,
+/// creating a security ticket straight into backlog, and doing both in one
+/// update.
+#[test]
+fn only_the_owner_drops_the_security_tag() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"rotate the lock","status":"todo","tags":["security","door"]}),
+    );
+    // untag
+    let r = t.refused(
+        &a,
+        json!([{"op":"untag","id":id,"expected_version":t.v(&id),"tags":["security"]}]),
+    );
+    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
+    // an update that rewrites the tags without it
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"tags":["door","x"]}}]),
+    );
+    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
+    // tags and status in one update
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"tags":["door"],"status":"backlog"}}]),
+    );
+    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
+    // a create straight into backlog
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"patch it","status":"backlog","tags":["security"]}}]),
+    );
+    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
+    // other tags still come and go
+    t.run(
+        &a,
+        json!([{"op":"untag","id":id,"expected_version":t.v(&id),"tags":["door"]}]),
+    );
+    assert!(
+        t.item(&id).fields["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "security")
+    );
+    // the owner may drop the tag
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"untag","id":id,"expected_version":t.v(&id),"tags":["security"]}]),
+    );
+    assert!(
+        !t.item(&id).fields["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "security")
+    );
+}
