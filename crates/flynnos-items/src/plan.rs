@@ -7775,12 +7775,14 @@ mod tests {
             "FT-012",
             "FT-1x",
             "AS-1",
-            "ft-1",
             "FT--1",
             "FT-9999999999999999",
         ] {
             assert!(parse_id(&s, bad).is_err(), "{bad}");
         }
+        // case and stray spaces are not an error (FT-940)
+        assert_eq!(parse_id(&s, "ft-12"), Ok(12));
+        assert_eq!(parse_id(&s, " ft-12 "), Ok(12));
         assert_eq!(fmt_id_kind(&s, "task", 12), "FT-12");
     }
 
