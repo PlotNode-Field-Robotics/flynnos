@@ -9,13 +9,17 @@
 //!   pull request links only when its branch is in the repository itself or
 //!   its author is the owner or a collaborator; a fork PR from anyone
 //!   links nothing until it is merged;
-//! - **a comment**: on each ticket a merged pull request names ("PR
-//!   owner/repo#N merged"), and, when the config names an events ticket, one
+//! - **a comment**: on each ticket a merged pull request names ("merged in
+//!   #N, sha X"), and, when the config names an events ticket, one
 //!   line there per meaningful event (merged, main red, main green again, a
 //!   release). Comments are append-only and close nothing.
 //!
-//! There is no other kind of write: PERISCOPE never closes, edits or moves a
-//! ticket. Every write has a stable key; the [`Outbox`] remembers which keys
+//! - **a move** (FT-1123): a ticket a merged pull request names goes to its
+//!   kind's "merged, check live" state, only from an early status and never
+//!   to a done one (see [`calls::move_set`]).
+//!
+//! PERISCOPE never closes a ticket and edits nothing else: a human or an
+//! agent closes it after the live check. Every write has a stable key; the [`Outbox`] remembers which keys
 //! are done (bounded) and retries the rest, and the key also makes the MCP
 //! idempotency key, so a retry after a lost reply is applied once.
 //!
@@ -50,6 +54,8 @@ pub enum Write {
     },
     /// One append-only comment.
     Comment { ticket: String, body: String },
+    /// Move the ticket to its kind's "merged, check live" state.
+    Move { ticket: String },
 }
 
 impl Write {
@@ -60,7 +66,9 @@ impl Write {
 
     pub fn ticket(&self) -> &str {
         match self {
-            Write::Link { ticket, .. } | Write::Comment { ticket, .. } => ticket,
+            Write::Link { ticket, .. } | Write::Comment { ticket, .. } | Write::Move { ticket } => {
+                ticket
+            }
         }
     }
 
@@ -72,6 +80,7 @@ impl Write {
             Write::Comment { ticket, body } => {
                 json!({"w": "comment", "ticket": ticket, "body": body})
             }
+            Write::Move { ticket } => json!({"w": "move", "ticket": ticket}),
         }
     }
 
@@ -93,6 +102,7 @@ impl Write {
                 ticket,
                 body: v["body"].as_str()?.chars().take(4000).collect(),
             }),
+            "move" => Some(Write::Move { ticket }),
             _ => None,
         }
     }
@@ -120,17 +130,20 @@ pub fn idempotency_key(key: &str) -> String {
 }
 
 /// The comment a merged pull request leaves on a ticket it names.
-pub fn merged_comment(repo: &str, pr: u64, title: &str) -> String {
+pub fn merged_comment(repo: &str, pr: u64, sha: Option<&str>, title: &str) -> String {
+    let sha = sha.map_or(String::new(), |s| {
+        format!(", sha {}", s.chars().take(12).collect::<String>())
+    });
     format!(
-        "PR {repo}#{pr} merged (observed on GitHub by PERISCOPE; the title is outside text): {}",
+        "merged in {repo}#{pr}{sha} (observed on GitHub by PERISCOPE; the title is outside text): {}",
         clean(title)
     )
 }
 
 /// The writes `new` events and the current projection call for, each with
 /// its stable key, in a fixed order: links first (every pull request, open
-/// or merged, that names tickets), then the merged comments, then the
-/// events-ticket lines.
+/// or merged, that names tickets), then the merged comments, then the moves
+/// to "merged, check live", then the events-ticket lines.
 pub fn writes_for(
     p: &Periscope,
     new: &[Event],
@@ -169,7 +182,13 @@ pub fn writes_for(
         }
     }
     for e in new {
-        if let EventKind::Merged { pr, title, refs } = &e.kind {
+        if let EventKind::Merged {
+            pr,
+            title,
+            refs,
+            sha,
+        } = &e.kind
+        {
             for t in refs
                 .iter()
                 .filter(|t| valid_ticket(t))
@@ -179,8 +198,22 @@ pub fn writes_for(
                     format!("comment:{t}:{}", e.key()),
                     Write::Comment {
                         ticket: t.clone(),
-                        body: merged_comment(&e.repo, *pr, title),
+                        body: merged_comment(&e.repo, *pr, sha.as_deref(), title),
                     },
+                ));
+            }
+        }
+    }
+    for e in new {
+        if let EventKind::Merged { refs, .. } = &e.kind {
+            for t in refs
+                .iter()
+                .filter(|t| valid_ticket(t))
+                .take(MAX_REFS_PER_PR)
+            {
+                out.push((
+                    format!("move:{t}:{}", e.key()),
+                    Write::Move { ticket: t.clone() },
                 ));
             }
         }
@@ -482,6 +515,35 @@ pub mod calls {
     /// The `apply` of a plan.
     pub fn apply(plan_id: &str, key: &str) -> Value {
         json!({"plan_id": plan_id, "idempotency_key": idempotency_key(key)})
+    }
+
+    /// The waiting note a ticket without a review status gets.
+    pub const CHECK_LIVE_NOTE: &str = "merged, check live";
+
+    /// What a merge does to a ticket, from a `get` reply (`view` work): the
+    /// `plan` of one `update` op, or `None` when nothing should change (the
+    /// ticket is closed, past the early statuses, or its kind has no state
+    /// for it). Prefers an existing status and never a done one: `review` for
+    /// a build or a bug, `waiting` (with a note) for a task.
+    pub fn move_set(reply: &Value) -> Option<Value> {
+        let it = &reply["items"][0];
+        if it["state"] != "open" {
+            return None;
+        }
+        let status = it["fields"]["status"].as_str()?;
+        let set = match (it["kind"].as_str()?, status) {
+            ("build", "backlog" | "todo" | "doing") | ("bug", "new" | "confirmed" | "fixing") => {
+                json!({"status": "review"})
+            }
+            ("task", "backlog" | "todo" | "doing") => {
+                json!({"status": "waiting", "waiting_on": CHECK_LIVE_NOTE})
+            }
+            _ => return None,
+        };
+        Some(json!({"ops": [{
+            "op": "update", "id": it["id"], "expected_version": it["v"], "set": set,
+            "note": "merged on GitHub, not yet checked live (PERISCOPE)",
+        }]}))
     }
 
     /// The `comment` call.
