@@ -18,7 +18,7 @@ Records one reading of one of an asset's meters. It stands for a `create` of a r
 - `at`: optional time of the reading, at most 5 minutes ahead of now.
 - `source`: optional, like `{"type":"manual"}`. The default is `manual`, or `device` for a connector. A connector can never send `manual` (`AS-004`).
 - `note`, `blob` (a photo of the dial), `confidence`: optional.
-- `reset`: optional, true when a counter started again.
+- `reset`: optional, true when a counter started again. Without it (or `corrects`), a counter value below the last reading is refused.
 - `corrects`: optional, the reading this one fixes. It takes that reading's `at` unless it gives its own.
 
 ## What comes back

@@ -28,11 +28,14 @@ struct T {
 }
 
 fn boot() -> T {
+    boot_in(flynnos_assets::computed::utc())
+}
+
+fn boot_in(off: flynnos_assets::computed::OffsetFn) -> T {
     let mut b = flynnos_tron::Plugins::builder();
     b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
         .unwrap();
-    b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
-        .unwrap();
+    b.add(flynnos_assets::plugin(off)).unwrap();
     let tron = Tron::boot(
         MemStore::new(),
         b.build(),
@@ -305,28 +308,23 @@ fn readings_must_fit_the_meter() {
 }
 
 #[test]
-fn a_counter_going_down_warns_unless_reset() {
+fn a_counter_going_down_is_refused_unless_reset_or_corrected() {
     let t = boot();
     let a = t.kia();
     t.run(
         &agent(),
         json!([{"op":"record_meter","asset":a,"meter":"odometer","value":500}]),
     );
-    let p = t
-        .tron
-        .plan(
-            &agent(),
-            &json!([{"op":"record_meter","asset":a,"meter":"odometer","value":400}]),
-            None,
-        )
-        .unwrap();
-    assert!(
-        p.planned
-            .warnings
-            .iter()
-            .any(|w| w.code == "meter_went_backwards"),
-        "{:?}",
-        p.planned.warnings
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":400}]),
+    );
+    assert_eq!(codes(&r), vec!["invalid_argument"]);
+    assert!(mentions(&r, "only goes up"), "{:?}", r.problems);
+    // equal is fine; a reset is fine
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":500}]),
     );
     let p = t
         .tron
@@ -337,6 +335,62 @@ fn a_counter_going_down_warns_unless_reset() {
         )
         .unwrap();
     assert!(p.planned.warnings.is_empty(), "{:?}", p.planned.warnings);
+}
+
+#[test]
+fn asset_times_show_in_the_home_zone() {
+    let phx: flynnos_assets::computed::OffsetFn = Arc::new(|_| -7 * 3600);
+    let t = boot_in(phx);
+    let a = t.kia();
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":5,"at":"2026-12-06T18:30:00+09:00"}]),
+    );
+    assert_eq!(
+        t.computed(&a)["meters"]["odometer"]["at"],
+        json!("2026-12-06T02:30:00-07:00")
+    );
+    // a reading with no at takes the record time, also in home time
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":6}]),
+    );
+    assert_eq!(
+        t.computed(&a)["meters"]["odometer"]["at"],
+        json!("2026-12-06T05:00:00-07:00")
+    );
+}
+
+#[test]
+fn asset_ops_take_asset_and_meter_names_like_record_meter() {
+    let t = boot();
+    let o = t.owner();
+    let a = t.create(&o, "asset", json!({"name":"Test pump","type":"appliance"}));
+    t.run(
+        &o,
+        json!([
+            {"op":"add_meter","asset":a,"meter":"hours","unit":"h","kind":"counter"},
+            {"op":"confirm","asset":a}
+        ]),
+    );
+    t.run(
+        &o,
+        json!([{"op":"record_meter","asset":a,"meter":"hours","value":3}]),
+    );
+    assert_eq!(t.computed(&a)["meters"]["hours"]["value"], json!(3));
+}
+
+#[test]
+fn a_wrong_value_type_names_the_meter_kind() {
+    let t = boot();
+    let a = t.kia();
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":"abc"}]),
+    );
+    assert_eq!(codes(&r), vec!["invalid_argument"]);
+    assert!(mentions(&r, "counter meter"), "{:?}", r.problems);
+    assert!(!mentions(&r, "add the meter first"), "{:?}", r.problems);
 }
 
 #[test]

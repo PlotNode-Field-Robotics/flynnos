@@ -366,6 +366,24 @@ fn log_reads_work_read_only_and_refused_calls_reach_the_feed_without_arguments()
 }
 
 #[test]
+fn a_refused_call_with_a_problem_logs_its_argument_path_not_the_value() {
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "task", "bogus_key": "SYNTHETIC-VAL"}]}),
+    );
+    assert!(err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let f = &sc["entries"][0]["fields"];
+    assert_eq!(f["tool"], "plan");
+    assert!(
+        f["path"].as_str().is_some_and(|p| p.starts_with("/ops")),
+        "{f}"
+    );
+    assert!(!text.contains("SYNTHETIC-VAL"));
+}
+
+#[test]
 fn no_new_tools() {
     let t = t(false);
     let names: Vec<&str> = t.core.catalog.iter().map(|d| d.name).collect();

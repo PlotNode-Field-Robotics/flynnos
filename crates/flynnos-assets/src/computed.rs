@@ -125,6 +125,34 @@ pub fn when_text(ms: i64) -> String {
     )
 }
 
+/// An instant in the home zone (`"2026-12-06T10:00:00-07:00"`), like the
+/// `t_local` the rest of FlynnOS shows (FT-961).
+pub fn local_text(ms: i64, off: &OffsetFn) -> String {
+    let o = off(ms);
+    if o == 0 {
+        return when_text(ms);
+    }
+    let w = when_text(ms + i64::from(o) * 1000);
+    let a = o.unsigned_abs() / 60;
+    format!(
+        "{}{}{:02}:{:02}",
+        w.trim_end_matches('Z'),
+        if o < 0 { '-' } else { '+' },
+        a / 60,
+        a % 60
+    )
+}
+
+/// A reading's time for display: its `at` in the home zone (a bare date
+/// stays a date), else when it was recorded.
+pub fn reading_when(r: &ItemState, off: &OffsetFn) -> String {
+    match text(r, "at") {
+        Some(a) if a.len() == 10 => a.to_owned(),
+        Some(a) => when_ms_in(a, off).map_or_else(|| a.to_owned(), |ms| local_text(ms, off)),
+        None => local_text(r.created.t, off),
+    }
+}
+
 pub fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
     it.fields.get(f).and_then(Value::as_str)
 }
@@ -312,7 +340,7 @@ pub fn location(rs: &AssetReadings<'_>, off: &OffsetFn) -> Option<Value> {
     cur.map(|(r, confirmed)| {
         json!({
             "place": text(r, "place"),
-            "since": text(r, "at").map(str::to_owned).unwrap_or_else(|| when_text(r.created.t)),
+            "since": reading_when(r, off),
             "source": source_type(r),
             "confirmed": confirmed,
             "reading": display(r.id),
@@ -349,7 +377,7 @@ pub fn asset_fields(
     let mut meters = Map::new();
     for name in meter_defs(it).keys() {
         if let Some(r) = rs.latest(name) {
-            let mut e = json!({"reading": display(r.id), "at": text(r, "at").map(str::to_owned).unwrap_or_else(|| when_text(r.created.t))});
+            let mut e = json!({"reading": display(r.id), "at": reading_when(r, off)});
             if let Some(v) = r.fields.get("value") {
                 e["value"] = v.clone();
             }
@@ -392,6 +420,16 @@ pub fn asset_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_time_has_the_zone_offset() {
+        let phx: OffsetFn = Arc::new(|_| -7 * 3600);
+        let t = when_ms("2026-12-06T17:00:00Z").unwrap();
+        assert_eq!(local_text(t, &phx), "2026-12-06T10:00:00-07:00");
+        assert_eq!(local_text(t, &utc()), "2026-12-06T17:00:00Z");
+        let east: OffsetFn = Arc::new(|_| 9 * 3600 + 1800);
+        assert_eq!(local_text(t, &east), "2026-12-07T02:30:00+09:30");
+    }
 
     #[test]
     fn whens_round_trip() {
