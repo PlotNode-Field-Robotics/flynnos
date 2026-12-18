@@ -40,3 +40,27 @@ fn an_undo_conflict_gives_undo_advice() {
         assert!(c.get("expected_version").is_none(), "{sc}");
     }
 }
+
+/// FT-1004: a claim taken on a created item afterwards leaves it as made, so
+/// the undo of its create still plans.
+#[test]
+fn a_claim_after_a_create_does_not_block_its_undo() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let plan = a.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"alpha","status":"todo"}}]}),
+    );
+    let made = a.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-ub-0001"}),
+    );
+    let id = first_created(&made);
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.ok("claim", json!({"ids":[id],"idempotency_key":"k-ub-0002"}));
+    let (sc, err) = a.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    assert!(!err, "{sc}");
+}

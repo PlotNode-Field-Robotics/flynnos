@@ -88,6 +88,10 @@ pub enum WriteRec {
     Void {
         id: u64,
     },
+    /// A void taken back (FT-1003).
+    Unvoid {
+        id: u64,
+    },
 }
 
 impl WriteRec {
@@ -102,6 +106,7 @@ impl WriteRec {
             | WriteRec::KindChange { id, .. }
             | WriteRec::Tag { id, .. }
             | WriteRec::Void { id }
+            | WriteRec::Unvoid { id }
             | WriteRec::Reopen { id } => *id,
             WriteRec::Link { from, .. } => *from,
         }
@@ -230,6 +235,7 @@ pub fn resolve(
                 remove: remove.clone(),
             },
             Effect::Void { id } => WriteRec::Void { id: *id },
+            Effect::Unvoid { id } => WriteRec::Unvoid { id: *id },
         });
     }
     let handles = planned
@@ -461,6 +467,11 @@ pub fn after_delta(
                 it.version += 1;
                 it.voided = true;
             }
+            Event::Unvoided {} => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.voided = false;
+            }
             _ => {}
         }
     }
@@ -605,6 +616,7 @@ pub fn events_for(
                 ));
             }
             WriteRec::Void { id } => evs.push((*id, Event::Voided {})),
+            WriteRec::Unvoid { id } => evs.push((*id, Event::Unvoided {})),
             WriteRec::Move { id, to } => {
                 let from = *parents
                     .entry(*id)
@@ -1171,7 +1183,8 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
             | WriteRec::Reopen { .. }
             | WriteRec::KindChange { .. }
             | WriteRec::Tag { .. }
-            | WriteRec::Void { .. } => {}
+            | WriteRec::Void { .. }
+            | WriteRec::Unvoid { .. } => {}
         }
     }
     let live_out = |ty: &str, n: &Ref| -> Vec<Ref> {

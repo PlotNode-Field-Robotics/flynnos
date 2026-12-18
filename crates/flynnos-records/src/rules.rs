@@ -279,9 +279,9 @@ fn hash_is_the_owners(c: &Change<'_>) -> Option<Witness> {
 /// RC-004: what is confirmed is what was read: the hash matches the content.
 pub const RC_004: Rule = Rule {
     id: "RC-004",
-    rev: 2,
+    rev: 3,
     says: "A confirmed or live rule or instruction carries the hash of its current content",
-    fix: "confirm it again (the owner's confirm sets the hash), or set state to proposed",
+    fix: "an edit of a live rule or instruction needs a new confirm, and nobody types the hash: send the edit with state proposed, then run the owner's confirm on it (it writes the hash and takes it live again)",
     gem: "rules/RC-004",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
@@ -1435,25 +1435,38 @@ fn note_owner_label_is_flynns(c: &Change<'_>) -> Option<Witness> {
 /// note off one); an agent's note says `mcp` or leaves it out.
 pub const RC_053: Rule = Rule {
     id: "RC-053",
-    rev: 1,
+    rev: 2,
     says: "Only Flynn writes a note's source as portal or capture, or changes one: an agent's note comes from mcp",
     fix: "set source mcp, or leave source out",
     gem: "item-kind/note",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(NOTES, &["source"], &[]),
+    watch: watch(NOTES, &["source", "kind"], &[]),
     check: Check::Change(note_source_is_the_door),
 };
 
 fn note_source_is_the_door(c: &Change<'_>) -> Option<Witness> {
-    if c.field != "source" || by_flynn(c) {
+    if by_flynn(c) {
         return None;
     }
     let flynns = |s: &str| matches!(s, "portal" | "capture");
-    let was = c
-        .before
-        .items
-        .get(&c.item)
+    let b = c.before.items.get(&c.item);
+    // FT-1023: another kind that carries source portal or capture does not
+    // become a note by a kind change (its `source` would then read as Flynn's
+    // own door): the retyping itself is refused
+    if c.field == "kind" {
+        return b
+            .filter(|b| b.kind != NOTE)
+            .and_then(|b| text(b, "source"))
+            .is_some_and(flynns)
+            .then(|| Witness::at("source"));
+    }
+    if c.field != "source" {
+        return None;
+    }
+    // a source on another kind is not a note's: the note starts with none
+    let was = b
+        .filter(|b| b.kind == NOTE)
         .and_then(|b| text(b, "source"))
         .map(str::to_owned);
     let to = c.value.and_then(Value::as_str).map(str::to_owned);
@@ -1509,6 +1522,15 @@ mod tests {
         assert!(content_hash("decision", &a).is_none());
         let i = fields(json!({"file":"RULES.md","code":"R1","md":"## R1"}));
         assert!(content_hash("instruction", &i).is_some());
+    }
+
+    /// FT-837: the refusal of an owner's edit of a live rule says the two
+    /// steps (state proposed, then confirm) and does not ask for the hash.
+    #[test]
+    fn a_stale_hash_refusal_names_proposed_then_confirm() {
+        assert!(RC_004.fix.contains("state proposed"), "{}", RC_004.fix);
+        assert!(RC_004.fix.contains("confirm"), "{}", RC_004.fix);
+        assert!(RC_004.fix.contains("nobody types the hash"));
     }
 
     #[test]

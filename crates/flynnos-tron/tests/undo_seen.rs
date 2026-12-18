@@ -615,8 +615,11 @@ fn other_ops_are_not_supported_and_name_the_op() {
         &agent(),
         json!([{"op": "void", "id": "FT-3", "expected_version": ver(&t, "FT-3")}]),
     );
-    let r = refusal(&t, &agent(), rc);
-    assert!(r.problems[0].message.contains("void"), "{r:?}");
+    // FT-1003: undo covers a void now: the item comes back
+    let n = id(&t, "FT-3");
+    assert!(t.reader().read(|v, _| v.items[&n].voided));
+    undo(&t, &agent(), rc);
+    assert!(!t.reader().read(|v, _| v.items[&n].voided));
     // a claim's receipt
     let g = match t
         .claim(&agent(), &[id(&t, "FT-1")], 60_000, None, "k-claim")

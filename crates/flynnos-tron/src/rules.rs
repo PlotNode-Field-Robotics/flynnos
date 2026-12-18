@@ -154,6 +154,7 @@ pub(crate) fn portal_only_kind_problems(
             | Effect::Reopen { id }
             | Effect::Tag { id, .. }
             | Effect::Void { id }
+            | Effect::Unvoid { id }
             | Effect::Unlink { id, .. } => is(*id),
             Effect::Link { from, to, .. } => [from, to]
                 .iter()
@@ -179,6 +180,64 @@ pub(crate) fn portal_only_kind_problems(
                 .fix("leave it alone; agents may read marks (find with kinds [\"mark\"]) but not write them"),
             );
         }
+    }
+    out
+}
+
+/// Who may take a void back (FT-1003): the owner, a Portal person, or the
+/// agent that voided the item itself, within the undo window. Any other
+/// writer is refused, so a void by one chat is not undone by another.
+/// Reads the planned effects, so it holds for an `undo` of a void, a
+/// `where` and a `for_each` as well. `now` is in ms.
+pub(crate) fn unvoid_problems(
+    who: &Principal,
+    planned: &Planned,
+    view: &View,
+    now: i64,
+) -> Vec<flynnos_items::schema::Problem> {
+    use crate::principal::Role;
+    use flynnos_items::model::Event;
+    use flynnos_items::plan::Effect;
+    use flynnos_items::schema::Problem;
+    if is_portal_person(who) || who.role() == Role::Owner {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, e) in planned.effects.iter().enumerate() {
+        let Effect::Unvoid { id } = e else { continue };
+        let own_fresh = view.items.get(id).is_some_and(|it| {
+            it.history
+                .iter()
+                .rev()
+                .find(|h| matches!(h.ev, Event::Voided {}))
+                .is_some_and(|h| {
+                    !who.agent().is_empty()
+                        && h.meta.agent == who.agent()
+                        && now - h.meta.t <= crate::undo::UNDO_WINDOW_MS
+                })
+        });
+        if own_fresh {
+            continue;
+        }
+        let at = planned
+            .effect_op
+            .get(i)
+            .and_then(|n| planned.ops.get(*n))
+            .map_or_else(String::new, |o| o.src.clone());
+        out.push(
+            Problem::new(
+                at,
+                "not_permitted",
+                format!(
+                    "only the owner, or the agent that voided {} within {} minutes, brings a voided item back; this caller is {} on {}",
+                    flynnos_items::ids::display(*id),
+                    crate::undo::UNDO_WINDOW_MS / 60_000,
+                    who.role().as_str(),
+                    who.channel().as_str()
+                ),
+            )
+            .fix("ask Flynn to bring it back; he can from the Portal or on ARCADE"),
+        );
     }
     out
 }

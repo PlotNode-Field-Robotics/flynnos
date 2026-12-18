@@ -53,7 +53,7 @@ pub fn material_changes(ev: &Event) -> Option<Vec<String>> {
         }
         Event::Closed { .. } => vec!["closed".into()],
         Event::Reopened { .. } => vec!["reopened".into()],
-        Event::Voided {} => vec!["voided".into()],
+        Event::Voided {} | Event::Unvoided {} => vec!["voided".into()],
         Event::KindChanged { .. } => vec!["kind".into()],
         Event::Moved { .. } => vec!["parent".into()],
         Event::LinkAdded { link } | Event::LinkRemoved { link } => {
@@ -153,6 +153,7 @@ fn apply(f: &mut Folded, ev: &Event) {
         }
         Event::Reopened { .. } => f.state = "open".into(),
         Event::Voided {} => f.state = "voided".into(),
+        Event::Unvoided {} => f.state = "open".into(),
         Event::LinkAdded { link } if LINK_TYPES.contains(&link.ty.as_str()) => {
             f.links.insert((link.ty.clone(), link.to.clone()));
         }

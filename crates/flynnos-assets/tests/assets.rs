@@ -992,6 +992,20 @@ fn an_agent_does_not_vouch_for_its_own_asset_or_location() {
     assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
 }
 
+/// FT-1023: a write with no agent name cannot show it is not the creator, so
+/// it is stopped the same way (AS-011 is no longer skipped without a name).
+#[test]
+fn a_write_with_no_agent_name_does_not_vouch_for_an_asset() {
+    let t = boot();
+    let a = t.create(&agent(), "asset", json!({"name":"Test lamp","type":"tool"}));
+    let nameless = Principal::mcp("", "s3");
+    let r = t.refused(
+        &nameless,
+        json!([{"op":"assess","id":a,"confidence":0.95,"reason":"no name"}]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+}
+
 /// FT-958 review: an agent's own import is its own suggestion too, and
 /// setting `import` by hand does not make it someone else's.
 #[test]
