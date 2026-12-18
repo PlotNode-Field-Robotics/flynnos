@@ -659,6 +659,7 @@ fn the_open_pr_cap_survives_the_settings_file_and_spares_other_kinds() {
     let f = BriefFile {
         periscope_state: Some(state),
         open_pr_cap: 1,
+        gate: GateMode::Off,
         ..file()
     };
     assert_eq!(BriefFile::from_json(&f.to_json()), f);
@@ -687,6 +688,7 @@ fn the_open_pr_cap_survives_the_settings_file_and_spares_other_kinds() {
         json!({"plan_id":p["plan_id"],"idempotency_key":"k-cap-0001"}),
     );
     let id = a["data"]["created_ids"][0].clone();
+    assert!(id.is_string(), "{a}");
     let r = call(
         "claim",
         json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-cap-0002"}),
