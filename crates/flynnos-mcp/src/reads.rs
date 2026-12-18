@@ -229,6 +229,7 @@ impl Touched {
                     "close" => "closed",
                     "reopen" => "reopened",
                     "void" => "voided",
+                    "unvoid" => "unvoided",
                     "link" => "linked",
                     "unlink" => "unlinked",
                     "comment" => "commented",
@@ -1097,7 +1098,11 @@ where
                             .iter()
                             .map(|k| k.name.as_str())
                             .collect();
-                        format!("unknown kind {x:?}; kinds: {}", names.join(", "))
+                        format!(
+                            "unknown kind {x:?}{}; kinds: {}",
+                            flynnos_items::query::kind_hint(&**self.store.schema(), x),
+                            names.join(", ")
+                        )
                     };
                     listed = true;
                     errs.push(aerr(&format!("/kinds/{i}"), msg));
@@ -2551,6 +2556,10 @@ where
                         }
                         Event::Voided {} => {
                             r.insert("voided".into(), json!(true));
+                        }
+                        Event::Unvoided {} => {
+                            r.remove("voided");
+                            r.insert("unvoided".into(), json!(true));
                         }
                         Event::Reopened { .. } => {
                             r.remove("closed");

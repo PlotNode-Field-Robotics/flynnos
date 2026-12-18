@@ -2454,7 +2454,8 @@ fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
             | Effect::Reopen { id }
             | Effect::KindChange { id, .. }
             | Effect::Tag { id, .. }
-            | Effect::Void { id } => direct.push(*id),
+            | Effect::Void { id }
+            | Effect::Unvoid { id } => direct.push(*id),
         }
     }
     ids.extend(direct);
@@ -2798,9 +2799,9 @@ mod compact_tests {
     }
 }
 
-/// Can `undo` take back this write? It covers update, close, reopen, tag,
-/// untag, link and unlink; a write that created, moved, voided or re-kinded
-/// an item, or changed a claim, is refused by it, so no hint is offered.
+/// Can `undo` take back this write? It covers create, update, move, close,
+/// reopen, void, tag, untag, link and unlink; a write that re-kinded an
+/// item, or changed a claim, is refused by it, so no hint is offered.
 fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Committed) -> bool {
     use flynnos_items::model::Event;
     // FT-1063: undo voids what a receipt created and moves back what it
@@ -2818,6 +2819,7 @@ fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Co
                         | Event::LinkRemoved { .. }
                         | Event::Created { .. }
                         | Event::Moved { .. }
+                        | Event::Voided {}
                 )
             })
         })

@@ -38,3 +38,43 @@ fn comment_and_claim_say_voided() {
     assert!(text.contains("was voided"), "{sc}");
     assert!(!text.contains("undone"), "{sc}");
 }
+
+/// FT-1061: a child of a voided parent says its parent is voided, and a
+/// plan op that names a voided item says voided, not "does not exist".
+#[test]
+fn a_child_marks_its_voided_parent() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let p = a.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"epic","as":"$p","fields":{"title":"parent","status":"todo"}},
+            {"op":"create","kind":"task","fields":{"title":"child","status":"todo"},"parent":"$p"}
+        ]}),
+    );
+    let made = a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-vr-0010"}),
+    );
+    let ids: Vec<String> = made["data"]["created_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let (parent, child) = (ids[0].clone(), ids[1].clone());
+    let got = a.ok("get", json!({"ids":[parent]}));
+    let v = got["items"][0]["v"].as_str().unwrap().to_owned();
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"void","id":parent,"expected_version":v,"reason":"test"}]}),
+    );
+    a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-vr-0011"}),
+    );
+    let got = a.ok("get", json!({"ids":[child]}));
+    let row = &got["items"][0];
+    assert_eq!(row["parent"], json!(parent), "{got}");
+    assert_eq!(row["parent_voided"], json!(true), "{got}");
+}

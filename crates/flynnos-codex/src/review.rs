@@ -49,6 +49,7 @@ fn content(h: &HistEntry) -> bool {
             | Event::Closed { .. }
             | Event::Reopened { .. }
             | Event::Voided {}
+            | Event::Unvoided {}
     )
 }
 

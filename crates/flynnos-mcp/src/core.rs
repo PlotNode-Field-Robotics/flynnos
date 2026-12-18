@@ -806,6 +806,20 @@ where
         who: &Ident,
         max_bytes: usize,
     ) -> Option<Value> {
+        // `@ROADMAP` is `@roadmap`: the name part up to the first `/` reads in
+        // lower case (FT-940); what follows it (a hash, a name) is left alone
+        let lowered;
+        let id = match id.split_once('/') {
+            Some((h, t)) if h.chars().any(|c| c.is_ascii_uppercase()) => {
+                lowered = format!("{}/{t}", h.to_ascii_lowercase());
+                lowered.as_str()
+            }
+            None if id.chars().any(|c| c.is_ascii_uppercase()) && id.starts_with('@') => {
+                lowered = id.to_ascii_lowercase();
+                lowered.as_str()
+            }
+            _ => id,
+        };
         match id {
             SYSTEM_REGISTRY => {
                 self.system.try_refresh();
@@ -815,6 +829,27 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // seconds since each metric was read, against the snapshot's
+                // own time, instead of 13 epoch-ms numbers (FT-898); view
+                // full keeps the raw stamps
+                if view != "full"
+                    && let (Some(at), Some(m)) = (
+                        snap["at_ms"].as_i64(),
+                        snap.get("collected_ms").and_then(Value::as_object),
+                    )
+                {
+                    let ages: Map<String, Value> = m
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.as_i64()
+                                .map(|t| (k.clone(), json!((at - t).max(0) / 1000)))
+                        })
+                        .collect();
+                    if let Some(o) = snap.as_object_mut() {
+                        o.remove("collected_ms");
+                        o.insert("collected_age_s".into(), Value::Object(ages));
+                    }
+                }
                 // the ledger's chain head in full: write results show its
                 // first 12 characters (write-result/0.2)
                 snap["ledger"] = self
@@ -853,8 +888,8 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
-            crate::sessions::REGISTRY => {
-                let mut f = self.sessions_registry();
+            crate::sessions::REGISTRY | "@sessions/live" => {
+                let mut f = self.sessions_registry(id == "@sessions/live");
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -1238,6 +1273,10 @@ where
             }
             if let Some(p) = it.parent {
                 o.insert("parent".into(), json!(id_str(self, v, p)));
+                // FT-1061: a parent that was voided is hidden; say so
+                if v.items.get(&p).is_some_and(|x| x.voided) {
+                    o.insert("parent_voided".into(), json!(true));
+                }
             }
             if let Some(c) = v.live_claim(it.id, now) {
                 o.insert("held_by".into(), json!(c.holder.agent));
@@ -1276,6 +1315,13 @@ where
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
         );
+        if it
+            .parent
+            .and_then(|p| v.items.get(&p))
+            .is_some_and(|x| x.voided)
+        {
+            o.insert("parent_voided".into(), json!(true));
+        }
         let table = self.store.schema().link_table();
         // judged per link, so a read of one item does not scan every link
         let is_gone = |no: u64| v.links.get(no).is_some_and(|r| v.link_dangles(r));

@@ -1720,7 +1720,7 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
-        let tag_problems = self.reader.read(|v, _| {
+        let tag_problems = self.reader.read(|v, now| {
             let mut out = crate::rules::portal_only_tag_problems(
                 who,
                 planned,
@@ -1742,6 +1742,7 @@ where
                 flynnos_items::MARK_KIND,
                 "it is Flynn's own highlight or note on a page",
             ));
+            out.extend(crate::rules::unvoid_problems(who, planned, v, now));
             out
         });
         if !tag_problems.is_empty() {
@@ -2103,20 +2104,14 @@ where
             (Some(id), _) => {
                 let n = flynnos_items::plan::parse_id(schema, id)
                     .map_err(|m| vec![Problem::new(format!("{path}/id"), "invalid_argument", m)])?;
+                // FT-1061: a voided item is named voided, never "does not exist"
                 self.reader
-                    .read(|v, _| {
-                        v.items
-                            .get(&n)
-                            .filter(|i| !i.voided)
-                            .map(|i| i.kind.clone())
+                    .read(|v, _| match v.items.get(&n) {
+                        Some(i) if i.voided => Err(i.voided_text()),
+                        Some(i) => Ok(i.kind.clone()),
+                        None => Err(format!("{id} does not exist")),
                     })
-                    .ok_or_else(|| {
-                        vec![Problem::new(
-                            format!("{path}/id"),
-                            "not_found",
-                            format!("{id} does not exist"),
-                        )]
-                    })
+                    .map_err(|m| vec![Problem::new(format!("{path}/id"), "not_found", m)])
                     .map(Some)?
             }
             (None, Some(k)) => k.as_str().map(str::to_owned),

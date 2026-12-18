@@ -1085,6 +1085,12 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
     let per_life = 3000u64;
     let late = 20u64;
     let done = Arc::new(AtomicBool::new(false));
+    // How many lines the reader has returned so far. The writer rotates
+    // only once the reader has caught up (a condition, not a sleep): a
+    // reader starved on a slow runner for longer than a whole rotation
+    // would otherwise find the file it was reading replaced twice over,
+    // which newsyslog (minutes apart, 16 MiB) never does.
+    let read_n = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Set even if the writer panics, so the reader loop always ends.
     struct Done(Arc<AtomicBool>);
     impl Drop for Done {
@@ -1095,9 +1101,20 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
     let writer = {
         let (f, f0) = (f.clone(), f0.clone());
         let done = Done(Arc::clone(&done));
+        let read_n = Arc::clone(&read_n);
         std::thread::spawn(move || {
             let _done = done;
             let mut n = 0u64;
+            let caught_up = |n: u64| {
+                let end = std::time::Instant::now() + Duration::from_secs(60);
+                while read_n.load(Ordering::SeqCst) < n {
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "the reader did not catch up in 60 s"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
             let line = |w: &mut std::fs::File, n: &mut u64| {
                 // Lines written in two parts, so the tailer sees cut lines.
                 let s = format!("{{\"n\":{:08}}}\n", *n);
@@ -1116,6 +1133,9 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
                     line(&mut w, &mut n);
                 }
                 if life + 1 < lives {
+                    // This file's lines are all read, so the reader is on
+                    // it (and, from life 1 on, left the one before).
+                    caught_up(n);
                     // newsyslog: rename, a new empty file, then the old
                     // writer is stopped (a few lines still land in .0).
                     std::fs::rename(&f, &f0).unwrap();
@@ -1123,9 +1143,9 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
                     for _ in 0..late {
                         line(&mut w, &mut n);
                     }
-                    // newsyslog rotates at most every few minutes: let
-                    // the reader settle on the new file first.
-                    std::thread::sleep(Duration::from_millis(500));
+                    // newsyslog rotates at most every few minutes: the
+                    // next life's first lines are read from the new file
+                    // before the next rotation (the wait above).
                 }
             }
         })
@@ -1147,6 +1167,7 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
             let s = std::str::from_utf8(&l).unwrap();
             got.push(s[5..13].parse().unwrap());
         }
+        read_n.store(got.len() as u64, Ordering::SeqCst);
         if finished && empty {
             // idle for longer than the settle time: all read
             let since = *idle_since.get_or_insert_with(std::time::Instant::now);

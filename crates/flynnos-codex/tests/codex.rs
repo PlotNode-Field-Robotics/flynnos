@@ -684,6 +684,36 @@ fn only_flynn_marks_a_claim_flynn_saw() {
     assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
 }
 
+/// FT-1023: an agent cannot delete one of Flynn's flynn-saw claims or edit
+/// its source or text; its other claims stay its own to change.
+#[test]
+fn an_agent_cannot_drop_or_edit_a_flynn_saw_claim() {
+    let t = boot();
+    let id = t.article(json!({"title":"Plain","claims":[{"text":"mine","mark":"tested"}]}));
+    t.run_owner(json!([{"op":"add_claim","id":id,"claim":{"text":"Fan is loud","mark":"flynn-saw","source":"bench"}}]));
+    let keep = |src: &str| {
+        json!([{"text":"mine","mark":"tested"},
+        {"text":"Fan is loud","mark":"flynn-saw","source":src}])
+    };
+    // dropping it, or editing its source or its text, is refused
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"mine","mark":"tested"}]}}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":keep("elsewhere")}}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"mine","mark":"tested"},
+            {"text":"Fan is quiet","mark":"flynn-saw","source":"bench"}]}}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    // keeping it as it is, while changing its other claims, is fine
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"mine, edited","mark":"tested"},
+            {"text":"Fan is loud","mark":"flynn-saw","source":"bench"}]},
+        "reason":"tidy my claim"}]));
+    assert_eq!(t.item(&id).fields["claims"].as_array().unwrap().len(), 2);
+}
+
 /// FT-939: set.claims that drops claims warns claims_dropped with the count;
 /// add_claim appends one with no read-modify-write and checks the version.
 #[test]

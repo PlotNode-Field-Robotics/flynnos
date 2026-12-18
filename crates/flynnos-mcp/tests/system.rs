@@ -106,8 +106,10 @@ fn output_shape() {
     let (_, f, _) = get(&c, json!({}));
     assert_eq!(f["cpu"]["pct"], 18.0);
     assert!(f.get("history").is_none());
-    assert_eq!(f["collected_ms"]["cpu"], T0 + 2_000);
-    assert_eq!(f["collected_ms"]["os"], T0);
+    // ages in seconds against the snapshot's own time, no epoch-ms (FT-898)
+    assert!(f.get("collected_ms").is_none());
+    assert_eq!(f["collected_age_s"]["cpu"], 0);
+    assert_eq!(f["collected_age_s"]["os"], 2);
 }
 
 #[test]

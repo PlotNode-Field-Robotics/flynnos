@@ -134,6 +134,11 @@ pub enum Op {
         expected: Option<u32>,
         unlink: bool,
     },
+    /// A void taken back (FT-1003): the item is visible again. Who may is
+    /// decided by TRON (the owner, or the agent that voided it within the
+    /// undo window); links a void removed are not put back by it (`undo` of
+    /// the void does that).
+    Unvoid { id: u64, expected: Option<u32> },
     /// Add (or remove) tags. Takes no version unless the caller sends one.
     Tag {
         id: u64,
@@ -282,6 +287,9 @@ pub enum Effect {
         remove: Vec<String>,
     },
     Void {
+        id: u64,
+    },
+    Unvoid {
         id: u64,
     },
 }
@@ -531,15 +539,22 @@ pub fn fmt_id_kind(_schema: &dyn Schema, _kind: &str, id: u64) -> String {
 /// `FT-12` to the internal id, checking that the prefix is one this schema
 /// numbers under (or an old prefix it still accepts, like `T` for `FT`).
 pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
+    // an id as typed (` ft-336 `) reads as FT-336 everywhere (FT-940)
+    let s = s.trim();
     let Some((p, n)) = s.rsplit_once('-') else {
         return Err(format!(
             "{s:?} is not an item id like {}",
             example_id(schema)
         ));
     };
+    let upper = p.to_ascii_uppercase();
     let prefix = if schema.prefix_known(p) {
         p.to_owned()
+    } else if schema.prefix_known(&upper) {
+        upper
     } else if let Some(now) = schema.legacy_prefix(p) {
+        now
+    } else if let Some(now) = schema.legacy_prefix(&upper) {
         now
     } else {
         return Err(format!(
@@ -737,7 +752,7 @@ const OUTSIDE_THE_PARSER: [&str; 5] = ["comment", "confirm_words", "device", "ma
 /// FT-759: a resolution is one of a few words; the reason goes in a comment.
 const RESOLUTION_HINT: &str = "resolution is one word: done, wont_do, duplicate or obsolete (at most 200 characters); put the reason in a comment, not here";
 const OP_NAMES_ELSEWHERE: &str = "comment (its own call), undo, confirm_words and mark_seen (apply, alone), device (plan, alone)";
-const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each, add_category";
+const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, unvoid, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -2380,6 +2395,15 @@ impl<'a> Parser<'a> {
                     _ => return None,
                 }
             }
+            "unvoid" => {
+                self.only_keys(o, &["op", "id", "expected_version"], path);
+                let id = self.id_of(o, "id", path);
+                let expected = self.expected_of(o, path, true);
+                match (id, expected) {
+                    (Some(id), Some(expected)) => Op::Unvoid { id, expected },
+                    _ => return None,
+                }
+            }
             "tag" | "untag" => {
                 // `add` and `remove` are the names history shows for the same
                 // two lists: `add` is tags, `remove` is untag (on an untag op,
@@ -3381,7 +3405,7 @@ impl<'a> Sim<'a> {
                         self.id_s(id)
                     ),
                 )
-                .fix("undo does not reverse a void; ask Flynn if it must come back"),
+                .fix("undo the void within 15 minutes of it, or ask Flynn to bring it back"),
             );
             return false;
         }
@@ -3742,7 +3766,8 @@ impl<'a> Sim<'a> {
                 | Effect::Reopen { id: x }
                 | Effect::KindChange { id: x, .. }
                 | Effect::Tag { id: x, .. }
-                | Effect::Void { id: x } => *x == id,
+                | Effect::Void { id: x }
+                | Effect::Unvoid { id: x } => *x == id,
                 _ => false,
             });
         if let std::collections::btree_map::Entry::Vacant(e) = self.inplan.entry(id) {
@@ -4084,6 +4109,7 @@ impl<'a> Sim<'a> {
                     expected,
                     unlink,
                 } => self.void(i, path, *id, *expected, *unlink),
+                Op::Unvoid { id, expected } => self.unvoid(i, path, *id, *expected),
                 Op::Tag {
                     id,
                     expected,
@@ -4108,7 +4134,8 @@ impl<'a> Sim<'a> {
                     | Effect::Reopen { id }
                     | Effect::KindChange { id, .. }
                     | Effect::Tag { id, .. }
-                    | Effect::Void { id } => *id,
+                    | Effect::Void { id }
+                    | Effect::Unvoid { id } => *id,
                     _ => continue,
                 };
                 if let Some(v) = self.inplan.get_mut(&id) {
@@ -5370,6 +5397,46 @@ impl<'a> Sim<'a> {
         })
     }
 
+    /// A void taken back (FT-1003): the item must be voided now, and the
+    /// version check is the usual one. Who may is TRON's call.
+    fn unvoid(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
+        self.add_count("unvoid");
+        let at = format!("{path}/id");
+        let voided = match self.view.items.get(&id) {
+            None => {
+                self.errp(
+                    Problem::new(
+                        &at,
+                        "not_found",
+                        format!("{} does not exist", self.id_s(id)),
+                    )
+                    .fix("find {\"text\":\"...\"} to look it up"),
+                );
+                return;
+            }
+            Some(it) => it.voided,
+        };
+        if !voided || self.cur.get(&id).is_some_and(|c| !c.voided) {
+            self.err(
+                &at,
+                "illegal_state",
+                format!("{} is not voided", self.id_s(id)),
+            );
+            return;
+        }
+        let _ = self.state(id);
+        if !self.conflict(id, expected, path, all_fields()) || !self.gate(id, &at) {
+            return;
+        }
+        if let Some(it) = self.view.items.get(&id) {
+            self.reads.insert(id, it.version);
+        }
+        self.cur.get_mut(&id).unwrap().voided = false;
+        self.effects.push(Effect::Unvoid { id });
+        self.preview
+            .push(json!({"i": i, "op": "unvoid", "at": path, "id": self.id_s(id)}));
+    }
+
     fn void(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, unlink: bool) {
         self.add_count("void");
         if !self.target(id, expected, path, all_fields(), true) {
@@ -5380,7 +5447,7 @@ impl<'a> Sim<'a> {
         self.warnings.push(Warning {
             path: path.to_owned(),
             code: "void_is_final",
-            message: "a void cannot be undone: undo does not reverse it and no op brings a voided item back; check the items in the preview first".into(),
+            message: "a void hides the item: undo takes it back within 15 minutes (the owner can any time); check the items in the preview first".into(),
             score: None,
             rule: None,
             gem: None,
@@ -7034,6 +7101,7 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             }
             j
         }
+        Op::Unvoid { id, expected } => json!({"op":"unvoid","id":id,"v":expected.unwrap_or(0)}),
         Op::Tag {
             id,
             expected,
@@ -7080,7 +7148,8 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
             | Op::Unlink { id, expected, .. }
             | Op::Close { id, expected, .. }
             | Op::Reopen { id, expected, .. }
-            | Op::Void { id, expected, .. } => (*id, *expected),
+            | Op::Void { id, expected, .. }
+            | Op::Unvoid { id, expected } => (*id, *expected),
             Op::Tag { id, expected, .. } => (*id, *expected),
             _ => continue,
         };
@@ -7794,12 +7863,14 @@ mod tests {
             "FT-012",
             "FT-1x",
             "AS-1",
-            "ft-1",
             "FT--1",
             "FT-9999999999999999",
         ] {
             assert!(parse_id(&s, bad).is_err(), "{bad}");
         }
+        // case and stray spaces are not an error (FT-940)
+        assert_eq!(parse_id(&s, "ft-12"), Ok(12));
+        assert_eq!(parse_id(&s, " ft-12 "), Ok(12));
         assert_eq!(fmt_id_kind(&s, "task", 12), "FT-12");
     }
 
