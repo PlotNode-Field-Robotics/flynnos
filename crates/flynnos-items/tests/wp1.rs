@@ -59,6 +59,7 @@ impl Tix {
                 tags(),
                 FieldSpec::new("estimate", FieldType::Int { min: 0, max: 100 }, false, ""),
                 text("body", 500, false),
+                FieldSpec::new("due", FieldType::When, false, ""),
                 FieldSpec::new(
                     "see",
                     FieldType::Ref {
