@@ -4,7 +4,13 @@
 //! What it removes, in this order:
 //!
 //! 1. terminal escape sequences and other control characters (tab and
-//!    newline are kept);
+//!    newline are kept); then **encoded runs**: a run of non-space text
+//!    that holds percent-encoding (`%2F`), JSON `\uXXXX` escapes, Unicode
+//!    look-alike letters (Cyrillic `а` for `a`), full-width letters or
+//!    zero-width characters is decoded and folded to ASCII, scrubbed on its
+//!    own, and replaced by that scrubbed form when a secret rule fired on
+//!    it. A run with no secret in it stays as it was. Decoding nests at
+//!    most [`MAX_DEPTH`] levels (a percent-encoded base64 token, say);
 //! 2. private key blocks (`-----BEGIN ... PRIVATE KEY-----` to its end, or
 //!    to the end of the text when the block is cut off). The scrubber
 //!    remembers an open block across calls, so a caller that scrubs **line
@@ -23,10 +29,14 @@
 //!    `DBPASSWORD=`, `--token x` and similar (the key stays, the value goes,
 //!    quoted values whole). Key names are matched case-insensitively on
 //!    their parts, so camelCase, snake_case, kebab-case and run-together
-//!    names all count. A password glued to `-p` (`mysql -pVALUE`) goes
-//!    after a password-taking command (`mysql`, `mysqldump`, `sshpass`
-//!    and kin), or anywhere when it looks like a password rather than a
-//!    compiler flag or a port (`-pthread`, `-p2222` stay);
+//!    names all count. JSON inside a string (`{\"password\":\"x\"}`, any
+//!    number of backslashes) counts too. A password glued to `-p`
+//!    (`mysql -pVALUE`) goes after a password-taking command (`mysql`,
+//!    `mysqldump`, `sshpass` and kin), or anywhere when it looks like a
+//!    password rather than a compiler flag or a port (`-pthread`, `-p2222`
+//!    stay). In prose (`with password Xy7...`), the word after `password`,
+//!    `secret`, `token` or `api key` goes when it has three or more letters
+//!    and a digit, or looks random;
 //! 7. e-mail addresses;
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
@@ -38,12 +48,36 @@
 //! 10. MAC addresses;
 //! 11. long high-entropy strings: hex of 32+ characters, and hex or
 //!     base64 / base64url tokens of 20+ characters with enough entropy
-//!     (see [`looks_secret`]), and base64 of a rule 4 token shape (an AWS
-//!     key id in base64 has too little entropy on its own). UUIDs, hashes
-//!     labelled with their algorithm (`sha256:...`), paths and ordinary
-//!     identifiers are kept. A token with slashes is a path only when
-//!     plain names hold at least half of it; in a path, a secret segment
-//!     takes the random-looking segments around it along.
+//!     (see [`looks_secret`]), and base64 or hex that decodes to text in
+//!     which any secret rule fires (an AWS key id, an `sk-` key, a private
+//!     key block or `password=` in base64 or hex; base64 of upper-case
+//!     letters and digits has too little entropy on its own). UUIDs, paths
+//!     and ordinary identifiers are kept. A hash labelled with its
+//!     algorithm (`sha256:...`, `SHA256:` for an SSH fingerprint) is kept
+//!     only when it has that algorithm's digest length in hex or base64
+//!     and does not decode to text: `sha256:` in front of 48 hex
+//!     characters, or of hex-encoded text, is not a digest. A token with
+//!     slashes is a path only when plain names hold at least half of it;
+//!     in a path, a secret segment takes the random-looking segments
+//!     around it along.
+//!
+//! **Lines split in the middle of a secret.** When a line ends inside the
+//! value of a secret key (`password=<secret>` or `Authorization: Bearer
+//! <secret>` at the very end), or in such a key with no value yet
+//! (`password=`), the start of the next line is taken as the rest of it:
+//! after a key with no value, the next line's first word goes whatever it
+//! is; after a redacted value, it goes when it looks like token text (a
+//! letter and a digit, a symbol or mixed case, not identifier-like and
+//! not a date), so an ordinary next log line keeps its first word. A line
+//! that just ends in a redacted token does not carry over, and a secret
+//! split with nothing secret-looking before the break (half of a bare
+//! 32-character token on each line) is not caught.
+//!
+//! **What is not promised.** A correct-length labelled digest
+//! (`sha256:` and 64 hex) is kept even when it is really a secret: it
+//! cannot be told apart from an image digest, and redacting every digest
+//! would wipe out the most common identifier in container logs. Likewise a
+//! UUID, and hex made only of digits.
 //!
 //! It is safe on hostile input: the input is capped at
 //! [`ScrubConfig::max_bytes`] before anything else, invalid UTF-8 is
@@ -81,12 +115,34 @@ impl Default for ScrubConfig {
 /// resumes (the body lines still go through every other rule).
 pub const MAX_PEM_LINES: u32 = 512;
 
+/// How deep decoding nests: a run is decoded (percent, base64, hex, JSON
+/// escapes, look-alikes) and the result scrubbed, which may decode again,
+/// up to this many levels.
+pub const MAX_DEPTH: u8 = 3;
+
+/// Redaction kinds that mean a secret was removed (the rest are privacy
+/// rules: addresses, e-mail, home paths, escapes).
+pub const SECRET_KINDS: &[&str] = &[
+    "private_key",
+    "url_credentials",
+    "jwt",
+    "github",
+    "aws",
+    "slack",
+    "api_key",
+    "auth_header",
+    "key_value",
+    "high_entropy",
+    "split",
+];
+
 /// What the scrubber removed from one line, by kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Redactions {
     /// Count per kind (`private_key`, `url_credentials`, `jwt`, `github`,
     /// `aws`, `slack`, `api_key`, `auth_header`, `key_value`, `email`,
-    /// `home_path`, `ipv4`, `ipv6`, `mac`, `high_entropy`, `escape`).
+    /// `home_path`, `ipv4`, `ipv6`, `mac`, `high_entropy`, `split`,
+    /// `escape`).
     pub counts: BTreeMap<&'static str, u32>,
 }
 
@@ -100,6 +156,19 @@ impl Redactions {
     /// Total number of things removed.
     pub fn total(&self) -> u32 {
         self.counts.values().sum()
+    }
+
+    /// Did a secret rule (not only a privacy rule) remove something?
+    pub fn any_secret(&self) -> bool {
+        SECRET_KINDS
+            .iter()
+            .any(|k| self.counts.get(k).is_some_and(|n| *n > 0))
+    }
+
+    fn merge(&mut self, other: &Redactions) {
+        for (k, n) in &other.counts {
+            self.add(k, *n);
+        }
     }
 }
 
@@ -130,6 +199,10 @@ struct Patterns {
     auth_header: Regex,
     key_value: Regex,
     flag_value: Regex,
+    prose: Regex,
+    run: Regex,
+    carry_head: Regex,
+    dangling: Regex,
     short_password: Regex,
     password_command: Regex,
     placeholder: Regex,
@@ -154,7 +227,10 @@ fn patterns() -> &'static Patterns {
         // `BARE_VALUE_CAP` bytes so a rejected pair is cheap to rescan; a
         // secret value that hits the cap is redacted to its real end in
         // code (`value_end`).
-        let value = r#"("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
+        // A value escaped inside a JSON string (`\"x\"`, any number of
+        // backslashes) comes first, so its backslash is not taken as a
+        // bare value.
+        let value = r#"(\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
         // In front of a known token shape: a word boundary, or a short
         // option the token is glued to (`mysql -pAKIA...`), or `_`
         // (`AWS_KEY_AKIA...`). Group 1 is kept, group 2 is the token.
@@ -189,11 +265,25 @@ fn patterns() -> &'static Patterns {
             // (`_auth=`, `2fa_token=`), and a name longer than the limit
             // is still judged on its last 128 characters.
             key_value: r(&format!(
-                r#"(?i)([a-z0-9_][a-z0-9_.\-]{{0,127}})(["']?[ \t]*[:=][ \t]*){value}"#
+                r#"(?i)([a-z0-9_][a-z0-9_.\-]{{0,127}})(\\*["']?[ \t]*[:=][ \t]*){value}"#
             )),
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
+            // `with password VALUE` in prose (judged in code, `prose_value`).
+            prose: r(
+                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]+)([^\s"'<>,;]{8,256})"#,
+            ),
+            // A run of non-space text, for decoding (rule 1).
+            run: r(r"\S+"),
+            // The start of a line that may continue a secret cut at the end
+            // of the line before.
+            carry_head: r(r#"\A([ \t]*)([^\s"'&,;}<>]{1,1024})"#),
+            // A secret key, header or scheme with no value yet at the end of
+            // a line (the key is judged in code).
+            dangling: r(
+                r#"(?i)(?:([a-z0-9_][a-z0-9_.\-]{0,127})\\*["']?[ \t]*[:=][ \t]*\\*["']?|\b(?:proxy-)?authorization\\*["']?[ \t]*[:=][ \t]*\\*["']?(?:(?:bearer|basic|token)[ \t]*)?|\b(?:bearer|basic)[ \t]*)\z"#,
+            ),
             // `mysql -pVALUE`: a password glued to `-p` (judged in code,
             // `password_like`).
             short_password: r(
@@ -245,6 +335,20 @@ pub struct Scrubber {
     /// Lines scrubbed since an unterminated private key block opened;
     /// `None` when outside one.
     pem: Option<u32>,
+    /// The last line ended inside a secret; the next line's start is
+    /// its rest (see the module docs).
+    carry: Option<Carry>,
+}
+
+/// How the last line ended (see [`Scrubber`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    /// In a secret key with no value yet: the next line's first word is
+    /// the value.
+    Value,
+    /// In a redacted value: the next line's first word goes when it looks
+    /// like token text.
+    Tail,
 }
 
 /// What a scan callback decides about one match.
@@ -349,6 +453,7 @@ impl Scrubber {
             v4: BTreeMap::new(),
             v6: BTreeMap::new(),
             pem: None,
+            carry: None,
         }
     }
 
@@ -363,7 +468,7 @@ impl Scrubber {
         let cap = self.config.max_bytes.min(input.len());
         let truncated_bytes = input.len() - cap;
         let text = String::from_utf8_lossy(&input[..cap]).into_owned();
-        self.scrub_inner(text, truncated_bytes)
+        self.scrub_inner(text, truncated_bytes, 0)
     }
 
     /// Scrub a string.
@@ -376,7 +481,9 @@ impl Scrubber {
         self.scrub(input).text
     }
 
-    fn scrub_inner(&mut self, text: String, truncated_bytes: usize) -> Scrubbed {
+    /// Scrub one line. `depth` counts decoding levels: 0 for a caller's
+    /// line, more for decoded text scrubbed on its own (rules 1 and 11).
+    fn scrub_inner(&mut self, text: String, truncated_bytes: usize, depth: u8) -> Scrubbed {
         let p = patterns();
         let mut red = Redactions::default();
 
@@ -401,6 +508,59 @@ impl Scrubber {
                     }
                 })
                 .collect();
+        }
+
+        // The rest of a secret cut at the end of the line before.
+        match self.carry.take() {
+            Some(Carry::Value) => {
+                if let Some(c) = p.carry_head.captures(&s)
+                    && let (Some(lead), Some(head)) = (c.get(1), c.get(2))
+                {
+                    s = format!("{}<secret>{}", lead.as_str(), &s[head.end()..]);
+                    red.add("split", 1);
+                }
+            }
+            Some(Carry::Tail) => {
+                let head = token_head(&s);
+                if token_tail(head) {
+                    s = format!("<secret>{}", &s[head.len()..]);
+                    red.add("split", 1);
+                }
+            }
+            None => {}
+        }
+
+        // Encoded runs: decode and fold each run that holds an encoding,
+        // scrub the result on its own, and keep it (scrubbed) only when a
+        // secret rule fired. Address placeholders are shared with this
+        // scrubber so they stay stable.
+        if depth < MAX_DEPTH && needs_decode(&s) {
+            let mut inner = Scrubber {
+                config: self.config.clone(),
+                v4: std::mem::take(&mut self.v4),
+                v6: std::mem::take(&mut self.v6),
+                pem: None,
+                carry: None,
+            };
+            let src = s;
+            s = scan(&p.run, &src, |c| {
+                let Some(m) = c.get(0) else {
+                    return Scan::Resume(0);
+                };
+                let Some(dec) = decode_run(m.as_str()) else {
+                    return Scan::Resume(m.end());
+                };
+                inner.pem = None;
+                let out = inner.scrub_inner(dec, 0, depth + 1);
+                if out.redactions.any_secret() {
+                    red.merge(&out.redactions);
+                    Scan::Replace(out.text.replace(['\n', '\r'], " "))
+                } else {
+                    Scan::Resume(m.end())
+                }
+            });
+            self.v4 = inner.v4;
+            self.v6 = inner.v6;
         }
 
         // 2. private key blocks: the rest of one opened on an earlier call,
@@ -448,7 +608,7 @@ impl Scrubber {
             else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
-            match scrub_url_run(run.as_str(), !at.as_str().is_empty(), &mut n) {
+            match scrub_url_run(run.as_str(), !at.as_str().is_empty(), &mut n, depth) {
                 Some(clean) => Scan::Replace(format!("{}{clean}{}", scheme.as_str(), at.as_str())),
                 None => Scan::Resume(m.end()),
             }
@@ -572,6 +732,17 @@ impl Scrubber {
                 value_end(&src, val.end(), v),
             )
         });
+        // `with password VALUE` in prose.
+        s = scan(&p.prose, &s, |c| {
+            let (Some(m), Some(gap), Some(val)) = (c.get(0), c.get(2), c.get(3)) else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            if !prose_value(&c[1], val.as_str()) {
+                return Scan::Resume(gap.end());
+            }
+            n += 1;
+            Scan::Replace(format!("{}<secret>", &c[0][..val.start() - m.start()]))
+        });
         red.add("key_value", n);
 
         // 7. e-mail addresses.
@@ -655,10 +826,13 @@ impl Scrubber {
                 return Scan::Resume(0);
             };
             let tok = m.as_str();
-            if labelled_hash(&src[..m.start()]) {
+            if let Some(bytes) = labelled_hash(&src[..m.start()])
+                && digest_sized(tok, bytes)
+                && decoded_text(tok).is_none()
+            {
                 return Scan::Resume(m.end());
             }
-            let out = scrub_token(tok, &mut n);
+            let out = scrub_token(tok, &mut n, depth);
             if out == tok {
                 Scan::Resume(m.end())
             } else {
@@ -666,6 +840,15 @@ impl Scrubber {
             }
         });
         red.add("high_entropy", n);
+
+        // Does the line end inside a secret? Only for a caller's line, and
+        // not when the input was cut (the rest of it is gone, not on the
+        // next line).
+        self.carry = if depth == 0 && truncated_bytes == 0 && self.pem.is_none() {
+            ends_in_secret(&s)
+        } else {
+            None
+        };
 
         if truncated_bytes > 0 {
             s.push_str(&format!(" [truncated {truncated_bytes} bytes]"));
@@ -737,8 +920,7 @@ fn is_placeholder(s: &str) -> bool {
 /// pattern's cap runs on to the next delimiter, so a long secret is
 /// redacted whole rather than cut at the cap.
 fn value_end(s: &str, end: usize, val: &str) -> usize {
-    let quoted = val.starts_with(['"', '\'']) && val.len() >= 2 && val.ends_with(&val[..1]);
-    if quoted || val.len() < 256 {
+    if closed_quote(val).is_some() || val.len() < 256 {
         return end;
     }
     let rest = &s[end.min(s.len())..];
@@ -760,26 +942,34 @@ fn value_cut(s: &str, end: usize) -> bool {
         .is_some_and(|c| !c.is_whitespace() && !"\"'&,;}".contains(c))
 }
 
+/// The opening quote of a value: `"`, `'`, or backslashes and a quote
+/// (`\"`, a value escaped inside a JSON string).
+fn quote_lead(v: &str) -> Option<&str> {
+    let b = v.as_bytes();
+    let i = b.iter().take_while(|c| **c == b'\\').count();
+    matches!(b.get(i), Some(b'"' | b'\'')).then(|| &v[..=i])
+}
+
+/// The quote of a value that is closed by the same quote it opens with.
+fn closed_quote(v: &str) -> Option<&str> {
+    let lead = quote_lead(v)?;
+    (v.len() >= 2 * lead.len() && v.ends_with(lead)).then_some(lead)
+}
+
 /// A value without its surrounding quotes.
 fn unquote(v: &str) -> &str {
-    let b = v.as_bytes();
-    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
-        &v[1..v.len() - 1]
-    } else {
-        v
+    match closed_quote(v) {
+        Some(q) => &v[q.len()..v.len() - q.len()],
+        None => v,
     }
 }
 
 /// The redacted form of a value: quotes stay, everything inside goes.
 fn redact_value(v: &str) -> String {
-    let b = v.as_bytes();
-    match b.first() {
-        Some(q @ (b'"' | b'\'')) if b.len() >= 2 && b[b.len() - 1] == *q => {
-            let q = char::from(*q);
-            format!("{q}<secret>{q}")
-        }
-        Some(q @ (b'"' | b'\'')) => format!("{}<secret>", char::from(*q)),
-        _ => "<secret>".to_string(),
+    match (closed_quote(v), quote_lead(v)) {
+        (Some(q), _) => format!("{q}<secret>{q}"),
+        (None, Some(q)) => format!("{q}<secret>"),
+        (None, None) => "<secret>".to_string(),
     }
 }
 
@@ -919,8 +1109,10 @@ fn parse_ipv4(s: &str) -> Option<Ipv4Addr> {
 }
 
 /// Does the text just before a token label it as a hash (`sha256:`,
-/// `sha1=`, `md5 `)? A labelled digest is an identifier, not a secret.
-fn labelled_hash(before: &str) -> bool {
+/// `sha1=`, `SHA256:`)? Returns the digest size in bytes of that
+/// algorithm. A labelled digest is an identifier, not a secret, when it
+/// has that size (see [`digest_sized`]).
+fn labelled_hash(before: &str) -> Option<usize> {
     let tail: String = before
         .chars()
         .rev()
@@ -930,20 +1122,38 @@ fn labelled_hash(before: &str) -> bool {
         .rev()
         .collect::<String>()
         .to_ascii_lowercase();
+    let label = tail.strip_suffix([':', '='])?;
     [
-        "sha256:", "sha512:", "sha384:", "sha1:", "md5:", "sha256=", "sha1=",
+        ("sha512", 64),
+        ("sha384", 48),
+        ("sha256", 32),
+        ("sha224", 28),
+        ("sha1", 20),
+        ("md5", 16),
     ]
     .iter()
-    .any(|l| tail.ends_with(l))
+    .find(|(name, _)| label.ends_with(name))
+    .map(|(_, bytes)| *bytes)
 }
 
-/// Scrub one long token: whole if it looks secret or is base64 of a known
-/// token shape; a path-like token is judged segment by segment, so
+/// Is a token exactly a digest of `bytes` bytes, in hex (`2 * bytes`
+/// characters) or in base64 (padding optional)? `sha256:` in front of 48
+/// hex characters is not a SHA-256 digest.
+fn digest_sized(tok: &str, bytes: usize) -> bool {
+    let core = tok.trim_end_matches('=');
+    if core.len() == tok.len() && core.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return core.len() == 2 * bytes;
+    }
+    core.len() == (bytes * 4).div_ceil(3)
+}
+
+/// Scrub one long token: whole if it looks secret or is base64 or hex of
+/// text with a secret in it; a path-like token is judged segment by segment, so
 /// `/var/lib/<secret>` keeps its path. Once one segment is a secret, the
 /// segments around it that are not plain names go too, so the short tail
 /// of a base64 token cut at its `/` does not survive.
-fn scrub_token(tok: &str, n: &mut u32) -> String {
-    if decodes_to_secret(tok) {
+fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
+    if hides_secret(tok, depth) {
         *n += 1;
         return "<secret>".to_string();
     }
@@ -981,13 +1191,13 @@ fn scrub_token(tok: &str, n: &mut u32) -> String {
 /// a secret by [`looks_secret`]) is a secret, and so is a run that is base64
 /// as a whole. Returns the scrubbed run, or `None` to leave it to the later
 /// rules.
-fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32) -> Option<String> {
+fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32, depth: u8) -> Option<String> {
     let (first, rest) = match run.find('/') {
         Some(i) => (&run[..i], &run[i..]),
         None => (run, ""),
     };
     let userinfo = userinfo && rest.is_empty();
-    if credential_like(first, userinfo) {
+    if credential_like(first, userinfo, depth) {
         *n += 1;
         let tail: Vec<&str> = rest
             .split('/')
@@ -1005,7 +1215,7 @@ fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32) -> Option<String> {
     if !first.is_empty()
         && !rest.is_empty()
         && !path_like(run)
-        && (looks_secret(run) || decodes_to_secret(run))
+        && (looks_secret(run) || hides_secret(run, depth))
     {
         *n += 1;
         return Some("<secret>".to_string());
@@ -1014,11 +1224,11 @@ fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32) -> Option<String> {
 }
 
 /// Is the host or user part of a URL a credential rather than a name?
-fn credential_like(seg: &str, userinfo: bool) -> bool {
+fn credential_like(seg: &str, userinfo: bool, depth: u8) -> bool {
     if seg.len() < 8 {
         return false;
     }
-    if looks_secret(seg) || decodes_to_secret(seg) {
+    if looks_secret(seg) || hides_secret(seg, depth) {
         return true;
     }
     // `+` and `=` padding never appear in a host name.
@@ -1097,26 +1307,244 @@ fn base64_decode(tok: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Is a token base64 of text that holds a known token shape (an AWS key
-/// id, a GitHub, Slack or `sk-` token, a JWT)? Base64 hides the shape from
-/// rule 4, and base64 of upper-case letters and digits has too little
-/// entropy for rule 11.
-fn decodes_to_secret(tok: &str) -> bool {
-    if tok.len() < 20 {
+/// Does a token decode (as hex, or else as base64) to text in which a
+/// secret rule fires? Base64 and hex hide a token's shape from rule 4 and
+/// a key name from rule 6, and base64 of upper-case letters and digits has
+/// too little entropy for rule 11. The decoded text is scrubbed on its
+/// own, one level deeper.
+fn hides_secret(tok: &str, depth: u8) -> bool {
+    if tok.len() < 20 || depth >= MAX_DEPTH {
         return false;
     }
-    let Some(raw) = base64_decode(tok) else {
+    decoded_text(tok).into_iter().any(|text| {
+        Scrubber::new()
+            .scrub_inner(text, 0, depth + 1)
+            .redactions
+            .any_secret()
+    })
+}
+
+/// What a token decodes to when that is text (UTF-8 with no control
+/// characters other than newline, carriage return and tab): as hex when
+/// it is hex of whole bytes, otherwise as base64. Random bytes, which is
+/// what a real digest or random key decodes to, are almost never text.
+fn decoded_text(tok: &str) -> Option<String> {
+    let core = tok.trim_end_matches('=');
+    let raw = if core.len() == tok.len() && core.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !core.len().is_multiple_of(2) {
+            return None;
+        }
+        core.as_bytes()
+            .chunks(2)
+            .map(|p| (hex_val(p[0]) << 4) | hex_val(p[1]))
+            .collect()
+    } else {
+        base64_decode(tok)?
+    };
+    if raw.len() < 8 {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let control = text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+    (!control).then_some(text)
+}
+
+/// The value of one hex digit (the caller checked it is one).
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+/// Does a line hold something rule 1 decodes: percent-encoding, a JSON
+/// `\u` escape, or any non-ASCII character (a look-alike letter)?
+fn needs_decode(s: &str) -> bool {
+    s.contains('%') || s.contains("\\u") || !s.is_ascii()
+}
+
+/// A run decoded: JSON `\uXXXX` escapes undone, percent-encoding undone,
+/// then look-alike, full-width and zero-width characters folded to ASCII.
+/// `None` when nothing changed.
+fn decode_run(run: &str) -> Option<String> {
+    let mut t = if run.contains("\\u") {
+        json_unescape(run)
+    } else {
+        run.to_string()
+    };
+    if t.contains('%') {
+        t = percent_decode(&t);
+    }
+    if !t.is_ascii() {
+        t = t.chars().filter_map(fold_char).collect();
+    }
+    (t != run).then_some(t)
+}
+
+/// `\uXXXX` escapes undone (a lone surrogate stays as written).
+fn json_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("\\u") {
+        out.push_str(&rest[..i]);
+        let hex = rest.get(i + 2..i + 6);
+        match hex
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(char::from_u32)
+        {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[i + 6..];
+            }
+            None => {
+                out.push_str("\\u");
+                rest = &rest[i + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `%XX` undone (bytes that are not UTF-8 are decoded lossily; `+` stays,
+/// since it is base64 as often as a space).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            out.push((hex_val(b[i + 1]) << 4) | hex_val(b[i + 2]));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One character folded to ASCII: Cyrillic and Greek look-alikes to the
+/// letter they look like, full-width ASCII to ASCII, zero-width characters
+/// and the soft hyphen dropped. Any other character stays.
+fn fold_char(c: char) -> Option<char> {
+    Some(match c {
+        '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}' => return None,
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        // Cyrillic small.
+        '\u{0430}' => 'a',
+        '\u{0441}' => 'c',
+        '\u{0501}' => 'd',
+        '\u{0435}' => 'e',
+        '\u{04BB}' => 'h',
+        '\u{0456}' | '\u{03B9}' => 'i',
+        '\u{0458}' => 'j',
+        '\u{04CF}' => 'l',
+        '\u{043E}' | '\u{03BF}' => 'o',
+        '\u{0440}' => 'p',
+        '\u{051B}' => 'q',
+        '\u{0455}' => 's',
+        '\u{03BD}' => 'v',
+        '\u{051D}' => 'w',
+        '\u{0445}' => 'x',
+        '\u{0443}' => 'y',
+        // Cyrillic and Greek capitals.
+        '\u{0410}' | '\u{0391}' => 'A',
+        '\u{0412}' | '\u{0392}' => 'B',
+        '\u{0421}' => 'C',
+        '\u{0415}' | '\u{0395}' => 'E',
+        '\u{041D}' | '\u{0397}' => 'H',
+        '\u{0406}' | '\u{0399}' => 'I',
+        '\u{0408}' => 'J',
+        '\u{041A}' | '\u{039A}' => 'K',
+        '\u{041C}' | '\u{039C}' => 'M',
+        '\u{039D}' => 'N',
+        '\u{041E}' | '\u{039F}' => 'O',
+        '\u{0420}' | '\u{03A1}' => 'P',
+        '\u{0405}' => 'S',
+        '\u{0422}' | '\u{03A4}' => 'T',
+        '\u{0425}' | '\u{03A7}' => 'X',
+        '\u{0423}' | '\u{03A5}' => 'Y',
+        '\u{0396}' => 'Z',
+        _ => c,
+    })
+}
+
+/// Is the word after `password`, `secret`, `token` or `api key` in prose
+/// a secret? Three or more letters and a digit, or random-looking. After
+/// `secret`, `token` or `api key` an identifier-like word
+/// (`refresh2026`) stays; after `password` it goes (`hunter2024`).
+fn prose_value(word: &str, v: &str) -> bool {
+    if is_placeholder(v) || v.contains("://") {
+        return false;
+    }
+    if looks_secret(v) {
+        return true;
+    }
+    let letters = v.bytes().filter(u8::is_ascii_alphabetic).count();
+    let digit = v.bytes().any(|b| b.is_ascii_digit());
+    let password = word.to_ascii_lowercase().starts_with("pass");
+    letters >= 3 && digit && (password || !identifier_like(v))
+}
+
+/// Does the start of a line read as the rest of a token cut at the end of
+/// the line before? Token characters only, a letter, and a digit, a
+/// symbol or mixed case; not identifier-like, not a date
+/// (`2026-12-17T...`) and not a new `key=value` pair.
+fn token_tail(h: &str) -> bool {
+    let b = h.as_bytes();
+    let letter = b.iter().any(u8::is_ascii_alphabetic);
+    let digit = b.iter().any(u8::is_ascii_digit);
+    let symbol = b.iter().any(|c| b"+/=_-".contains(c));
+    let mixed =
+        b.iter().skip(1).any(u8::is_ascii_uppercase) && b.iter().any(u8::is_ascii_lowercase);
+    let date = b.len() >= 5 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-';
+    // `=` only as base64 padding: `_auth=x` on the next line is a new pair.
+    let pair = h.trim_end_matches('=').contains('=');
+    letter && (digit || symbol || mixed) && !date && !pair && !identifier_like(h)
+}
+
+/// The token characters at the start of a line (no leading space).
+fn token_head(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
+        .unwrap_or(s.len());
+    &s[..end.min(1024)]
+}
+
+/// Does a scrubbed line end inside a secret: in the redacted value of a
+/// secret key (`password=<secret>`, `Authorization: Bearer <secret>`), or
+/// in such a key with no value yet (`password=`)? A line that merely ends
+/// in a redacted token does not count: the next line is then usually
+/// another log line, and its first word should stay.
+fn ends_in_secret(s: &str) -> Option<Carry> {
+    match s.strip_suffix("<secret>") {
+        Some(rest) => dangling_key(rest).then_some(Carry::Tail),
+        None => dangling_key(s).then_some(Carry::Value),
+    }
+}
+
+/// Does a line end in a secret key, header or scheme and its separator?
+fn dangling_key(s: &str) -> bool {
+    let Some(c) = patterns().dangling.captures(s) else {
         return false;
     };
-    // Text, not random bytes.
-    if raw.iter().any(|b| !(b.is_ascii_graphic() || *b == b' ')) {
-        return false;
+    match c.get(1) {
+        Some(k) => {
+            let k = k.as_str();
+            secret_name(k) || k.to_ascii_lowercase().ends_with("authorization")
+        }
+        None => true,
     }
-    let text = String::from_utf8_lossy(&raw);
-    let p = patterns();
-    [&p.aws, &p.github, &p.slack, &p.sk, &p.jwt]
-        .iter()
-        .any(|re| re.is_match(&text))
 }
 
 /// Does `-p<value>` hold a password rather than a compiler flag
