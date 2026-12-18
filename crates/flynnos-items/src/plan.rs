@@ -5736,7 +5736,9 @@ impl<'a> Sim<'a> {
 
     fn mv(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, parent: &Option<Ref>) {
         self.add_count("move");
-        if !self.target(id, expected, path, vec!["/parent".into()], false) {
+        // a closed item may be filed under a parent (FT-1064): the close time
+        // and resolution stay
+        if !self.target(id, expected, path, vec!["/parent".into()], true) {
             return;
         }
         let it = self.state(id).cloned().unwrap();
@@ -5932,16 +5934,16 @@ impl<'a> Sim<'a> {
                 // an item this same plan closes (open in the store) still
                 // takes links: a plan's order must not matter, and a close
                 // as duplicate wants its duplicates link (FT-611)
-                let open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
+                // a closed item takes links too (FT-1064)
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
                         Some(e).filter(|e| *e != 0),
                         path,
                         vec!["/links".into()],
-                        open_in_store,
+                        true,
                     ),
-                    None => self.target_free(*id, path, open_in_store),
+                    None => self.target_free(*id, path, true),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
@@ -6102,8 +6104,8 @@ impl<'a> Sim<'a> {
         // links are records with no version of their own; a version sent for
         // the source item is checked, as for a link, never ignored (FT-610)
         let ok = match expected.filter(|e| *e != 0) {
-            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], false),
-            None => self.target_free(id, path, false),
+            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], true),
+            None => self.target_free(id, path, true),
         };
         if !ok {
             return;

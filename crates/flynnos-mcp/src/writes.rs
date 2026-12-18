@@ -2040,6 +2040,37 @@ where
                         }
                     }
                 }
+                // FT-1063: a close names the resolution and the status it
+                // picked (the status moves with the close, not on its own)
+                let closes: Vec<(String, Value, Value)> = self.store.read(|v, _| {
+                    c.touched
+                        .keys()
+                        .filter_map(|i| {
+                            let it = v.items.get(i)?;
+                            let closed_here = it.history.iter().any(|h| {
+                                h.meta.rc == c.no
+                                    && matches!(h.ev, flynnos_items::model::Event::Closed { .. })
+                            });
+                            let cl = it.closed.as_ref().filter(|_| closed_here)?;
+                            Some((
+                                id_str(self, v, *i),
+                                json!(cl.resolution),
+                                it.fields.get("status").cloned().unwrap_or(Value::Null),
+                            ))
+                        })
+                        .collect()
+                });
+                if let Some(rows) = mws["items"].as_array_mut() {
+                    for (id, resolution, status) in &closes {
+                        if let Some(row) = rows
+                            .iter_mut()
+                            .find(|r| r["id"].as_str() == Some(id.as_str()))
+                        {
+                            row["resolution"] = resolution.clone();
+                            row["status"] = status.clone();
+                        }
+                    }
+                }
                 // an item that only got a file or lost one is listed too
                 // when the write also names other items (FT-1063); a write
                 // of links alone keeps `changed: /links` and no items
