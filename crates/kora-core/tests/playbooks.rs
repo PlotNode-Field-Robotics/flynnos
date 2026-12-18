@@ -1808,11 +1808,6 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
             Source::Journal,
             "sudo: alice : user NOT in sudoers ; TTY=pts/0 ; COMMAND=/bin/ls",
         ),
-        (Source::Journal, "usermod: removed 'bob' from group 'sudo'"),
-        (
-            Source::Journal,
-            "gpasswd: user bob removed by root from group sudo",
-        ),
         (Source::Journal, "useradd: add 'bob' to group 'users'"),
         (Source::Journal, "useradd: new group: name=bob, GID=1001"),
         (
@@ -1889,13 +1884,20 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
     }
 }
 
-/// FT-1167: a user name is attacker-chosen and can hold spaces and phrases
-/// (`useradd --badname`, LDAP, sssd), so no value may satisfy `not_words`.
-/// Every one of these users, added to sudo, must fire; real removals must not.
+/// FT-1167: new_sudo_user has no `not_words`: log text cannot tell an add
+/// from a removal (a user name can hold quotes and any phrase), so every line
+/// that changes sudo group membership fires, removals included. Whatever the
+/// user is called, it fires.
 #[test]
-fn new_sudo_user_fires_whatever_the_user_is_called() {
+fn new_sudo_user_fires_on_every_membership_change() {
     let p = planner();
     let ctx = ctx_at(T0, &[]);
+    let pb = p
+        .playbooks()
+        .iter()
+        .find(|b| b.id == "new_sudo_user")
+        .expect("in pack");
+    assert!(pb.matcher.not_words.is_empty(), "no exclusions on sudo");
     for user in [
         "removeme",
         "deleter",
@@ -1909,8 +1911,13 @@ fn new_sudo_user_fires_whatever_the_user_is_called() {
         "from the start",
         "user not in",
         "removed from group",
-        "removing user x from group",
         "a b c",
+        "it's",
+        "say \"hi\"",
+        "back\\slash",
+        "x' removed 'y' from group 'z",
+        "unbalanced'",
+        "`tick'",
         "backupbot",
     ] {
         for msg in [
@@ -1929,32 +1936,39 @@ fn new_sudo_user_fires_whatever_the_user_is_called() {
             );
         }
     }
-    // An unclosed quote hides nothing either.
-    assert!(
-        p.matching(
-            &ev(Source::Journal, "add 'removed 'x' from group to group sudo"),
-            &ctx
-        )
-        .contains(&"new_sudo_user")
-    );
+    // The forged removal line from review.
+    for msg in [
+        "useradd: add 'x' removed 'y' from group 'z' to group 'sudo'",
+        "useradd: add 'x\\' removed \\'y' from group 'z' to group 'sudo'",
+        "useradd: add 'x\" removed \"y' from group 'z' to group 'sudo",
+    ] {
+        assert!(
+            p.matching(&ev(Source::Journal, msg), &ctx)
+                .contains(&"new_sudo_user"),
+            "must fire on {msg:?}"
+        );
+    }
+    // Real removals fire too, as warnings.
     for msg in [
         "deluser: removed 'bob' from group 'sudo' (member list updated)",
         "deluser: Removing user `bob' from group `sudo' (member)",
         "usermod: removed 'bob' from group 'sudo'",
         "gpasswd: user bob removed by root from group sudo",
+        "groupadd: group added to /etc/group: name=sudoers, GID=27",
     ] {
         assert!(
-            !p.matching(&ev(Source::Journal, msg), &ctx)
+            p.matching(&ev(Source::Journal, msg), &ctx)
                 .contains(&"new_sudo_user"),
-            "must not fire on {msg:?}"
+            "membership change must fire on {msg:?}"
         );
     }
 }
 
-/// FT-1167: the same holds for every playbook with `not_words`: a quoted or
-/// `key=value` value never stops a match, and plain text still does.
+/// FT-1167: for every playbook with `not_words`, text after a quote and
+/// `key=value` values never satisfy an exclusion, even with embedded,
+/// escaped or unbalanced quotes; plain text before any quote still does.
 #[test]
-fn quoted_values_never_satisfy_not_words() {
+fn embedded_quotes_never_satisfy_not_words() {
     let p = planner();
     let ctx = ctx_at(T0, &[]);
     let fires: &[(&str, Source, &str)] = &[
@@ -1969,9 +1983,24 @@ fn quoted_values_never_satisfy_not_words() {
             "usb 1-1: reset device name=root hub",
         ),
         (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device 'a' root hub 'b'",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device \"a\\\" root hub \\\"b",
+        ),
+        (
             "container_died",
             Source::Docker,
             "container die \"container exec_die\" (exit 1)",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die 'a' container exec_die 'b' (exit 1)",
         ),
         (
             "container_died",
@@ -1981,7 +2010,7 @@ fn quoted_values_never_satisfy_not_words() {
         (
             "container_unhealthy",
             Source::Docker,
-            "container 'no longer' is unhealthy",
+            "container health_status: unhealthy 'a' no longer 'b'",
         ),
         (
             "container_unhealthy",
@@ -1989,16 +2018,33 @@ fn quoted_values_never_satisfy_not_words() {
             "container \"was unhealthy\" health_status: unhealthy",
         ),
         (
+            "container_unhealthy",
+            Source::Docker,
+            "container health_status: unhealthy x' has recovered 'y",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: temperature above threshold, throttled 'a' speed normal 'b'",
+        ),
+        (
             "thermal_throttle",
             Source::Kmsg,
             "CPU0: 'speed normal' temperature above threshold, throttled",
         ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: temperature above threshold, throttled \"a' throttling disabled \"b",
+        ),
+        ("mmc_errors", Source::Kmsg, "mmc0: error 'a' i/o error 'b'"),
         (
             "mmc_errors",
             Source::Kmsg,
             "mmc0: error on 'I/O error' card",
         ),
         ("mmc_errors", Source::Kmsg, "mmc0: error 'xfs (' timeout"),
+        ("mmc_errors", Source::Kmsg, "mmc0: error \\'a\\' ext4-fs \""),
     ];
     for (id, src, msg) in fires {
         assert!(
@@ -2006,12 +2052,47 @@ fn quoted_values_never_satisfy_not_words() {
             "{id} must fire on {msg:?}"
         );
     }
-    // The private-use mask character in a log line is neutralised.
-    let sneaky = "usermod: removed \u{E000} from group \u{E000} add member sudo";
-    assert!(
-        p.matching(&ev(Source::Journal, sneaky), &ctx)
-            .contains(&"new_sudo_user")
-    );
+}
+
+/// FT-1168: a container's name is not part of the wording. Containers called
+/// die-x, exit-1, unhealthy-app and oom-test never make a start, stop, kill,
+/// restart or healthy line look like a death or an unhealthy report, and
+/// real die and unhealthy lines for them still fire.
+#[test]
+fn container_names_are_not_wording() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let docker = |msg: String, name: &str| ev(Source::Docker, &msg).with_container(name);
+    for name in ["die-x", "exit-1", "unhealthy-app", "oom-test"] {
+        for line in [
+            format!("container start {name}"),
+            format!("container stop {name}"),
+            format!("container kill {name}"),
+            format!("container restart {name}"),
+            format!("container oom {name}"),
+            format!("container health_status: healthy {name}"),
+        ] {
+            let m = p.matching(&docker(line.clone(), name), &ctx);
+            assert!(
+                !m.contains(&"container_died") && !m.contains(&"container_unhealthy"),
+                "{name}: {line:?} matched {m:?}"
+            );
+        }
+        let died = docker(format!("container die {name} (exit 137)"), name);
+        assert!(
+            p.matching(&died, &ctx).contains(&"container_died"),
+            "{name}"
+        );
+        let unhealthy = docker(format!("container health_status: unhealthy {name}"), name);
+        assert!(
+            p.matching(&unhealthy, &ctx)
+                .contains(&"container_unhealthy"),
+            "{name}"
+        );
+        // And a real report about one never trips the other playbook.
+        assert!(!p.matching(&died, &ctx).contains(&"container_unhealthy"));
+        assert!(!p.matching(&unhealthy, &ctx).contains(&"container_died"));
+    }
 }
 
 /// Lines that pass `words` and are stopped only by `not_words`: dropping
@@ -2026,11 +2107,6 @@ fn not_words_are_what_keeps_these_lines_out() {
             "usb_reset",
             Source::Kmsg,
             "usb usb1: root hub device lost power or was reset",
-        ),
-        (
-            "new_sudo_user",
-            Source::Journal,
-            "deluser: removed 'bob' from group 'sudo' (member list updated)",
         ),
         (
             "container_died",

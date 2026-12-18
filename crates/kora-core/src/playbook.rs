@@ -32,10 +32,11 @@
 //! `died` but not `exec_die` or `studied`. `not_words` rejects the event if
 //! any of its alternatives is present. Words work with or without a
 //! `template` glob, and a prefix, a timestamp, extra `pid=` fields or a
-//! different word order do not stop them. Before `not_words` is checked, every
-//! quoted span and every `key=value` value is replaced by a placeholder
-//! (`{q}` in a `not_words` entry), so a value an attacker chooses, such as a
-//! user name with spaces and phrases in it, can never hide an event.
+//! different word order do not stop them. A container's own name is blanked
+//! out of the line first (a container called `die-x` is not a die), and
+//! `not_words` sees only what comes before the first quote, with every
+//! `key=value` value blanked (`{q}` in a `not_words` entry stands for a
+//! blanked part), so a value an attacker chooses can never hide an event.
 //!
 //! **Actions** are written `verb:arg:arg`. The verb must be on the fixed
 //! allowlist [`ACTION_VERBS`] and a confirm check on [`CHECKS`]; this is
@@ -409,7 +410,7 @@ impl Match {
         {
             return false;
         }
-        if (!self.words.is_empty() || !self.not_words.is_empty()) && !self.words_hold(&e.message) {
+        if (!self.words.is_empty() || !self.not_words.is_empty()) && !self.words_hold(e) {
             return false;
         }
         self.fields
@@ -417,13 +418,22 @@ impl Match {
             .all(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
     }
 
-    /// Do `words` and `not_words` hold for the message?
-    fn words_hold(&self, message: &str) -> bool {
-        let text: String = message
+    /// Do `words` and `not_words` hold for the event's message? The event's
+    /// container name is blanked first (a container may be called `die-x`
+    /// or `unhealthy-app`), so only the line's own wording counts.
+    fn words_hold(&self, e: &Event) -> bool {
+        let mut text: String = e
+            .message
             .chars()
             .take(glob::MAX_TEXT)
+            .map(|c| if c == MASK { ' ' } else { c })
             .collect::<String>()
             .to_lowercase();
+        if let Some(name) = e.container.as_deref().map(str::to_lowercase)
+            && !name.is_empty()
+        {
+            text = text.replace(&name, &MASK.to_string());
+        }
         if !self
             .words
             .iter()
@@ -434,8 +444,8 @@ impl Match {
         if self.not_words.is_empty() {
             return true;
         }
-        // Values a log line quotes or names (user and container names, `k=v`)
-        // can be chosen by an attacker, so they never count for `not_words`.
+        // Whatever follows a quote, and every `key=value` value, can be
+        // chosen by an attacker, so `not_words` never sees it.
         let masked = mask_values(&text);
         !self.not_words.iter().any(|w| has_word(&masked, w))
     }
@@ -446,41 +456,29 @@ impl Match {
 /// a `not_words` entry.
 pub const MASK: char = '\u{E000}';
 
-/// Replace every quoted span (`'x'`, `"x"`, `` `x' ``; an unclosed quote runs
-/// to the end) and every `key=value` value with [`MASK`], so a value with
-/// spaces and phrases in it can never satisfy a `not_words` entry.
+/// What `not_words` may see of a line: everything before the first quote
+/// (`'`, `"` or a backtick; the rest, balanced or not, is replaced by one
+/// [`MASK`]) with every `key=value` value replaced by [`MASK`]. A value an
+/// attacker chooses, with quotes, spaces or phrases in it, therefore can
+/// never forge or satisfy an exclusion.
 fn mask_values(text: &str) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| if c == MASK { ' ' } else { c })
-        .collect();
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if c == '\'' || c == '"' || c == '`' {
-            let close = |x: char| x == c || (c == '`' && x == '\'');
-            let end = chars[i + 1..]
-                .iter()
-                .position(|&x| close(x))
-                .map_or(chars.len(), |p| i + 1 + p + 1);
             out.push(MASK);
-            i = end;
+            break;
         } else if c == '=' {
             out.push('=');
             i += 1;
-            if !chars
-                .get(i)
-                .is_some_and(|&n| n == '\'' || n == '"' || n == '`')
-            {
-                while chars
-                    .get(i)
-                    .is_some_and(|&n| !n.is_whitespace() && n != ',' && n != ')')
-                {
-                    i += 1;
-                }
-                out.push(MASK);
+            while chars.get(i).is_some_and(|&n| {
+                !n.is_whitespace() && n != ',' && n != ')' && n != '\'' && n != '"' && n != '`'
+            }) {
+                i += 1;
             }
+            out.push(MASK);
         } else {
             out.push(c);
             i += 1;

@@ -1,15 +1,14 @@
 # Starter playbook: new_sudo_user (Security). Design v2 section 4.
-# Matches on meaning, not one wording (FT-1167): an add or grant, the sudo (or wheel)
-# group, and the word group. It fails safe: a line that could be an add alerts. Only
-# fixed shape is excluded, a removal with the verb before the quoted name
-# (removed 'x' from group). Quoted names and key=value values are
-# masked before not_words, so a user called "bob from group" cannot hide. Urgent only
-# after the confirm check proves the user really is in the group on the device.
+# Sudo group membership changed (FT-1167). Matches on meaning, not one wording, and
+# has NO not_words on purpose: log text cannot tell an add from a removal (a user
+# name can hold quotes and any phrase), so every line that adds to, removes from or
+# changes the sudo, wheel or admin group fires, removals included (rare, and worth a
+# warning). The confirm check is what decides whether a new sudo user exists.
 [playbook.new_sudo_user]
-match     = { source = "journal", words = ["add|grant|joined|member", "sudo|wheel", "group"], not_words = ["removed {q} from group", "removing user {q} from group"] }
+match     = { source = "journal", words = ["sudo|wheel|admin", "group", "add|grant|joined|member|remov|delet|revok|drop"] }
 confirm   = ["sudo_user_new:yes"]
 severity  = "urgent"
-explain   = "A user was given sudo: {message}"
+explain   = "Sudo group membership changed: {message}"
 remedy    = ["record:new_sudo_user"]
 expect    = "Flynn confirms he did it"
 cooldown  = "1m"
