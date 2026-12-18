@@ -585,7 +585,7 @@ const CLEAN_CORPUS: &[&str] = &[
     "kernel: Linux version 6.8.0-49-generic (buildd@lcy02-amd64-103) (x86_64-linux-gnu-gcc-13)",
     "kernel: Command line: BOOT_IMAGE=/vmlinuz-6.8.0-49-generic root=UUID=0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9 ro quiet splash",
     "kernel: microcode: Current revision: 0x0a201210",
-    "sshd[2211]: Accepted publickey for admin from <ip4:1> port 50122 ssh2: ED25519 SHA256:Zx9yW8vU7tS6rQ5pO4nM3lK2jI1hG0fEdCbA",
+    "sshd[2211]: Accepted publickey for admin from <ip4:1> port 50122 ssh2: ED25519 SHA256:Zx9yW8vU7tS6rQ5pO4nM3lK2jI1hG0fEdCbAq7Rw3Tk",
     "sshd[2212]: Connection closed by authenticating user root <ip4:2> port 41022 [preauth]",
     "sshd[2213]: Disconnected from invalid user oracle <ip4:3> port 52144 [preauth]",
     "sudo: admin : TTY=pts/0 ; PWD=/srv ; USER=root ; COMMAND=/usr/bin/apt upgrade",
@@ -986,6 +986,327 @@ fn scrub_common_values_unchanged() {
         "git: HEAD is now at bf395ff Docs reach tickets",
         "git: Updating 89408bc1..bf395fff Fast-forward",
         "GET https://example.org/api/v1/items?limit=50 200",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
+}
+
+// --------------------------- scrubber leaks found by Forge, round 2 (FT-824)
+
+/// An `sk-` style key of 32 characters, assembled from pieces.
+fn fake_sk() -> String {
+    ["s", "k-", "Zq8Xv2Lm9Np4", "Rt6Yw1Ks3Jd5", "Hf7Gb"].concat()
+}
+
+/// Lower-case hex of bytes (a test helper).
+fn hex(raw: &[u8]) -> String {
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Percent-encoding of everything but letters, digits and `-_.~`.
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// A few ASCII letters swapped for Cyrillic look-alikes.
+fn look_alike(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'a' => '\u{0430}',
+            'e' => '\u{0435}',
+            'o' => '\u{043E}',
+            's' => '\u{0455}',
+            'A' => '\u{0410}',
+            'K' => '\u{041A}',
+            _ => c,
+        })
+        .collect()
+}
+
+const HEX32: &str = "0f3a9c7e21b4d58a6c13f0e9b2c47d18";
+
+#[test]
+fn scrub_labelled_digest_needs_the_right_size() {
+    let mut s = Scrubber::new();
+    // Issue 29 shape: `sha256:` in front of 48 hex characters is no digest.
+    let hex48 = format!("{HEX32}{}", &HEX32[..16]);
+    assert_eq!(s.clean(&format!("\"sha256:{hex48}")), "\"sha256:<secret>");
+    // Issue 30 shape: hex of a private key block behind the label.
+    let key = hex(fake_key_block().as_bytes());
+    assert_eq!(s.clean(&format!("\"sha256:{key}")), "\"sha256:<secret>");
+    // The right size, but hex of text: not a digest either.
+    let sk = fake_sk();
+    assert_eq!(sk.len(), 32);
+    let t = s.clean(&format!("pulled sha256:{}", hex(sk.as_bytes())));
+    assert_eq!(t, "pulled sha256:<secret>");
+    // Real-shaped digests stay: hex of the right size, and an SSH
+    // fingerprint (base64 of 32 bytes, 43 characters).
+    let hex40 = format!("{HEX32}{}", &HEX32[..8]);
+    for line in [
+        "pulled sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+            .to_string(),
+        "ED25519 SHA256:Zx9yW8vU7tS6rQ5pO4nM3lK2jI1hG0fEdCbAq7Rw3Tk".to_string(),
+        format!("file md5:{HEX32} ok"),
+        format!("object sha1={hex40}"),
+    ] {
+        assert_eq!(s.clean(&line), line);
+    }
+}
+
+#[test]
+fn scrub_base64_and_hex_of_any_secret() {
+    let mut s = Scrubber::new();
+    let pw = ["hun", "ter", "2xyzQ"].concat();
+    let secrets = [
+        fake_sk(),
+        fake_aws(),
+        fake_github(),
+        fake_slack(),
+        fake_jwt(),
+        fake_key_block(),
+        format!("password={pw}"),
+        format!("{{\"apiKey\": \"{pw}\"}}"),
+        format!("postgres://app:{pw}@db.example.org:5432/x"),
+        format!("Authorization: Bearer {}", fake_entropy()),
+    ];
+    for secret in &secrets {
+        let once = b64(secret.as_bytes());
+        for enc in [once.clone(), hex(secret.as_bytes()), b64(once.as_bytes())] {
+            for line in [
+                enc.clone(),
+                format!("cfg blob {enc} loaded"),
+                format!("\"sha256:{enc}"),
+                format!("{{\"blob\":\"{enc}\"}}"),
+            ] {
+                let out = s.scrub(&line);
+                assert!(!leaks(&out.text, &enc, 8), "{line} -> {}", out.text);
+                assert!(out.redactions.any_secret(), "{line}");
+            }
+        }
+    }
+    // Issue 31 shape: base64 of an `sk-` key, bare.
+    assert_eq!(s.clean(&b64(fake_sk().as_bytes())), "<secret>");
+}
+
+#[test]
+fn scrub_percent_encoded_and_look_alike_secrets() {
+    let mut s = Scrubber::new();
+    let pw = ["hun", "ter", "2xyzQ"].concat();
+    let url = format!("postgres://app:{pw}@db.example.org:5432/x");
+    for line in [
+        format!("dsn={}", pct(&url)),
+        pct(&url),
+        format!("GET /cb?next={} 302", pct(&url)),
+        format!("dsn={}", pct(&pct(&url))),
+        format!("q={}", pct(&format!("password={pw}!"))),
+    ] {
+        let out = s.scrub(&line);
+        assert!(!out.text.contains(&pw), "{line} -> {}", out.text);
+        assert!(out.redactions.any_secret(), "{line}");
+    }
+    let t = s.clean(&format!("dsn={}", pct(&url)));
+    assert_eq!(t, "dsn=postgres://<cred>@db.example.org:5432/x");
+    // Base64 with `+`, `/` and padding, percent-encoded: each piece is too
+    // short for rule 11 until the run is decoded.
+    let parts = ["Zq8Xv2Lm9N", "p4Rt6Yw1Ks", "3Jd5Hf7Gb0", "CaUe2Wq7Rt"];
+    let tok = format!("{}+{}/{}+{}==", parts[0], parts[1], parts[2], parts[3]);
+    let t = s.clean(&format!("blob {} end", pct(&tok)));
+    assert!(parts.iter().all(|p| !t.contains(p)), "{t}");
+    // Look-alike letters, full-width letters, zero-width characters and
+    // JSON `\u` escapes.
+    assert_eq!(
+        s.clean(&format!("key {} used", look_alike(&fake_sk()))),
+        "key <api-key> used"
+    );
+    assert_eq!(
+        s.clean(&format!("id {}", look_alike(&fake_aws()))),
+        "id <aws-key>"
+    );
+    let wide: String = fake_github()
+        .chars()
+        .map(|c| char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c))
+        .collect();
+    assert_eq!(s.clean(&format!("t={wide}")), "t=<github-token>");
+    let zw: String = fake_github()
+        .chars()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            if i % 4 == 3 {
+                vec![c, '\u{200B}']
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    assert_eq!(
+        s.clean(&format!("token {zw} ok")),
+        "token <github-token> ok"
+    );
+    let esc = fake_sk().replacen('k', "\\u006b", 1);
+    assert_eq!(
+        s.clean(&format!("{{\"key\":\"{esc}\"}}")),
+        "{\"key\":\"<api-key>\"}"
+    );
+    // Encoded or non-ASCII text with nothing secret in it stays as it is.
+    for line in [
+        "GET /search?q=hello%20world&page=2 200",
+        "progress 50% done",
+        "\u{041E}\u{0448}\u{0438}\u{0431}\u{043A}\u{0430}: no route",
+        "caf\u{00E9} opened",
+        "{\"msg\":\"caf\\u00e9\"}",
+        "path /srv/media/%E2%9C%93/file",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
+}
+
+#[test]
+fn scrub_escaped_json_secrets() {
+    let mut s = Scrubber::new();
+    let pw = ["hun", "ter", "2xyzQ"].concat();
+    let e1 = r#"\""#;
+    let e2 = r#"\\\""#;
+    for e in [e1, e2] {
+        let line = format!("{{{e}password{e}:{e}{pw}{e}}}");
+        assert_eq!(s.clean(&line), format!("{{{e}password{e}:{e}<secret>{e}}}"));
+        let line = format!("{{{e}apiKey{e}: {e}{pw}{e}, {e}user{e}: {e}x{e}}}");
+        let t = s.clean(&line);
+        assert!(!t.contains(&pw), "{t}");
+        assert!(t.contains(&format!("{e}user{e}: {e}x{e}")), "{t}");
+    }
+    let t = s.clean(&format!(r#"msg="{{\"token\":\"{pw}\"}}" level=info"#));
+    assert_eq!(t, r#"msg="{\"token\":\"<secret>\"}" level=info"#);
+    let benign = r#"{\"level\":\"info\",\"msg\":\"ok\"}"#;
+    assert_eq!(s.clean(benign), benign);
+}
+
+#[test]
+fn scrub_secret_after_password_in_prose() {
+    let mut s = Scrubber::new();
+    let tok = fake_entropy();
+    let t = s.clean(&format!(
+        "ERROR: failed to authenticate user svc-backup with password {tok} for host 192.0.2.45"
+    ));
+    assert_eq!(
+        t,
+        "ERROR: failed to authenticate user svc-backup with password <secret> for host <ip4:1>"
+    );
+    // Issue 28 shape: the same line after about 6 KiB of other fields.
+    let mut pad = String::new();
+    let mut i = 0;
+    while pad.len() < 6 * 1024 {
+        pad.push_str(&format!("f{i}=ok{} ", i % 1000));
+        i += 1;
+    }
+    let out = s.scrub(&format!("{pad}ERROR: login with password {tok} for host"));
+    assert_eq!(out.truncated_bytes, 0);
+    assert!(
+        !leaks(&out.text, &tok, 8),
+        "{}",
+        &out.text[out.text.len() - 80..]
+    );
+    let pw = ["hun", "ter", "2024x"].concat();
+    assert_eq!(
+        s.clean(&format!("user admin with password {pw} for host")),
+        "user admin with password <secret> for host"
+    );
+    // Ordinary prose stays.
+    for line in [
+        "password is incorrect for user admin",
+        "token expired, please log in again",
+        "Password reset requested for admin",
+        "secret store unlocked",
+        "api key rotated 3 days ago",
+        "token bucket refill rate 100/s",
+        "using token refresh2026 now",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
+}
+
+#[test]
+fn scrub_secret_split_across_lines() {
+    let mut s = Scrubber::new();
+    let pw = ["hun", "ter", "2xyzQ"].concat();
+    // A key with no value at the end of a line: the next line's first
+    // word is the value.
+    assert_eq!(s.clean("db connect password="), "db connect password=");
+    assert_eq!(s.clean(&format!("{pw} retry=3")), "<secret> retry=3");
+    // A header cut after its scheme.
+    let tok = fake_entropy();
+    s.clean("curl -H Authorization: Bearer");
+    assert_eq!(s.clean(&tok), "<secret>");
+    // A value cut in the middle (the Forge `split_lines` shape behind a key).
+    assert_eq!(s.clean(&format!("token={}", &tok[..16])), "token=<secret>");
+    let t = s.clean(&format!("{} rest", &tok[16..]));
+    assert_eq!(t, "<secret> rest");
+    // The next line keeps its first word when it reads as a new log line.
+    for next in [
+        "Started Daily apt download activities.",
+        "NetworkManager[801]: <info> state change",
+        "2026-12-17T10:00:00Z level=info msg=ok",
+        "user=admin level=info",
+        "sshd[2211]: Accepted publickey for admin",
+    ] {
+        assert_eq!(s.clean(&format!("token={pw}")), "token=<secret>");
+        assert_eq!(s.clean(next), next);
+    }
+    // A line that just ends in a redacted token does not carry over.
+    assert_eq!(s.clean(&format!("session id {tok}")), "session id <secret>");
+    assert_eq!(s.clean("Abc123 started"), "Abc123 started");
+}
+
+#[test]
+fn scrub_verification_run_leaks() {
+    // Leaks the Forge verification run for #767 still found.
+    let mut s = Scrubber::new();
+    let tok = fake_entropy();
+    // HTTP Basic: base64 of `user:password`, after `API key:`.
+    let basic = b64(["forge", "user:", "Ab12Cd34", "Ef56Gh78"]
+        .concat()
+        .as_bytes());
+    assert_eq!(s.clean(&basic), "<secret>");
+    let t = s.clean(&format!("Google Assistant API key: {basic} for admin"));
+    assert_eq!(t, "Google Assistant API key: <secret> for admin");
+    // `user:password@host` with no scheme, and a password with `/`.
+    let t = s.clean(&format!(
+        "pip install --index-url https://pypi.example.com/ alice:{tok}@pypi.example.com ok"
+    ));
+    assert!(!leaks(&t, &tok, 8), "{t}");
+    assert!(t.contains("<cred>@pypi.example.com ok"), "{t}");
+    let slashed = ["kBLYMuEj", "/", "xBb", "/", "n3YCcWrBmOkXq"].concat();
+    let t = s.clean(&format!(
+        "connect mysql://root:{slashed}@db.example.com/prod"
+    ));
+    assert_eq!(t, "connect mysql://<cred>@db.example.com/prod");
+    let t = s.clean(&format!(
+        "auth svc-backup:{slashed}@registry.example.com done"
+    ));
+    assert_eq!(t, "auth <cred>@registry.example.com done");
+    // Base64 glued straight onto a JWT goes with it.
+    let t = s.clean(&format!("{}/K6qq01tBkjKO1udm end", fake_jwt()));
+    assert_eq!(t, "<jwt> end");
+    // A look-alike token that reads as an e-mail address once folded.
+    let t = s.clean(&format!("alice:{}@pypi.example.com", look_alike(&tok)));
+    assert!(!t.contains("Zq8Xv2Lm"), "{t}");
+    // A look-alike key block on one line, header split by spaces.
+    let block = fake_key_block().replace('\n', "\\n");
+    let t = s.clean(&format!("got {}", look_alike(&block)));
+    assert_eq!(t, "got <private-key>");
+    // Ordinary values stay.
+    for line in [
+        "GET https://example.org:8443/api/v1/items 200",
+        "pulled lscr.io/linuxserver/radarr:5.2.6@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "listening on host:8080 as admin",
+        "time 10:30:45 user admin",
     ] {
         assert_eq!(s.clean(line), line);
     }

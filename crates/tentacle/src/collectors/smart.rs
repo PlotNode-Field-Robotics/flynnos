@@ -365,13 +365,32 @@ impl Poll for Smart {
                     .all(|b| b.is_ascii_alphanumeric() || b == b',' || b == b'_')
             {
                 argv.push("-d".into());
-                argv.push(kind);
+                argv.push(kind.clone());
             }
             argv.push("--".into());
             argv.push(dev.clone());
             // smartctl's exit code is a bit mask that is non-zero for
             // disk problems too; the JSON is what counts.
-            match run_cmd(&argv, t).and_then(|o| parse_report(&o.stdout)) {
+            let mut res = run_cmd(&argv, t).and_then(|o| parse_report(&o.stdout));
+            // A SATA disk behind a USB bridge or an HBA is scanned as
+            // `scsi` and then answers with no health data: ask it again
+            // as `-d sat`.
+            if kind == "scsi"
+                && res
+                    .as_ref()
+                    .is_ok_and(|r| r.passed.is_none() && r.model.is_none())
+            {
+                let mut sat = argv.clone();
+                if let Some(i) = sat.iter().position(|a| a == "scsi") {
+                    sat[i] = "sat".into();
+                }
+                if let Ok(r) = run_cmd(&sat, t).and_then(|o| parse_report(&o.stdout))
+                    && (r.passed.is_some() || r.model.is_some())
+                {
+                    res = Ok(r);
+                }
+            }
+            match res {
                 Ok(r) => {
                     out.extend(events(device, now_ms, &r, self.last.get(&dev)));
                     self.last.insert(dev, r);
