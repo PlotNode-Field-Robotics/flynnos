@@ -1372,11 +1372,6 @@ fn a_repeated_comment_in_one_batch_warns_and_pairs_ids_with_items() {
     assert_eq!(r["data"]["warnings"][0]["code"], "duplicate_comment", "{r}");
     assert_eq!(r["data"]["warnings"][0]["path"], "/comments/2", "{r}");
     assert_eq!(r["data"]["comment_items"][1]["item"], "FT-2", "{r}");
-    assert_eq!(
-        r["mws"]["items"][0]["comments"].as_array().unwrap().len(),
-        2,
-        "{r}"
-    );
 }
 
 /// FT-971: the same unlink twice in one plan is one unlink and a warning,

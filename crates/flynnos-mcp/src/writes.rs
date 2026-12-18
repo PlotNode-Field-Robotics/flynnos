@@ -658,8 +658,7 @@ where
                 let mut uniq = labels.clone();
                 uniq.sort();
                 uniq.dedup();
-                // each comment id with its item, in the order sent, and
-                // under its item in mws.items (FT-1063)
+                // each comment id with its item, in the order sent (FT-1063)
                 let pairs: Vec<Value> = ids
                     .iter()
                     .zip(&labels)
@@ -667,15 +666,7 @@ where
                     .collect();
                 let items: Vec<Value> = uniq
                     .iter()
-                    .map(|l| {
-                        let of: Vec<&String> = ids
-                            .iter()
-                            .zip(&labels)
-                            .filter(|(_, x)| *x == l)
-                            .map(|(c, _)| c)
-                            .collect();
-                        json!({"id": l, "outcome": "applied", "comments": of})
-                    })
+                    .map(|l| json!({"id": l, "outcome": "applied"}))
                     .collect();
                 // the same words twice on one item in one batch are both
                 // written; say so (FT-995)
