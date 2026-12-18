@@ -290,8 +290,12 @@ fn patterns() -> &'static Patterns {
         let value = r#"(\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
         // In front of a known token shape: a word boundary, or a short
         // option the token is glued to (`mysql -pAKIA...`), or `_`
-        // (`AWS_KEY_AKIA...`). Group 1 is kept, group 2 is the token.
-        let glued = |shape: &str| r(&format!(r"((?:^|[^A-Za-z0-9])(?:-[A-Za-z])?)({shape})"));
+        // (`AWS_KEY_AKIA...`), or a literal `\n`, `\r` or `\t` escape
+        // (a JSON string with a newline in it). Group 1 is kept, group 2
+        // is the token.
+        let glued = |shape: &str| {
+            r(&format!(r"((?:^|[^A-Za-z0-9]|\\[nrt])(?:-[A-Za-z])?)({shape})"))
+        };
         Patterns {
             // CSI, OSC (ended by BEL or ST) and two-byte escapes.
             ansi: r(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?"),
@@ -350,7 +354,7 @@ fn patterns() -> &'static Patterns {
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
             // `with password VALUE` in prose (judged in code, `prose_value`).
             prose: r(
-                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]*[:=][ \t]*|[ \t]+)([^\s"'<>,;]{8,256})"#,
+                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{8,256})"#,
             ),
             // A run of non-space text, for decoding (rule 1).
             run: r(r"\S+"),
@@ -1088,11 +1092,23 @@ impl Scrubber {
                 return Scan::Resume(m.end());
             }
             let out = scrub_token(tok, &mut n, depth);
-            if out == tok {
-                Scan::Resume(m.end())
-            } else {
-                Scan::Replace(out)
+            if out != tok {
+                return Scan::Replace(out);
             }
+            // A token glued to a literal `\n`, `\r` or `\t` escape starts
+            // with that letter (`\n<hex>` is `n<hex>` to the pattern):
+            // judge it again without the letter.
+            if tok.len() > 20
+                && src[..m.start()].ends_with('\\')
+                && matches!(tok.as_bytes()[0], b'n' | b'r' | b't')
+            {
+                let rest = &tok[1..];
+                let out = scrub_token(rest, &mut n, depth);
+                if out != rest {
+                    return Scan::Replace(format!("{}{out}", &tok[..1]));
+                }
+            }
+            Scan::Resume(m.end())
         });
         red.add("high_entropy", n);
 
@@ -1451,6 +1467,22 @@ fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
     if hides_secret(tok, depth) {
         *n += 1;
         return "<secret>".to_string();
+    }
+    // A base64 or hex segment of text with a secret in it
+    // (`/private/<base64 of an AWS key id>=`), also in a path.
+    if tok.contains('/') && tok.split('/').any(|seg| hides_secret(seg, depth)) {
+        let segs: Vec<&str> = tok
+            .split('/')
+            .map(|seg| {
+                if hides_secret(seg, depth) {
+                    *n += 1;
+                    "<secret>"
+                } else {
+                    seg
+                }
+            })
+            .collect();
+        return segs.join("/");
     }
     if tok.contains('/') && path_like(tok) {
         let secret: Vec<bool> = tok.split('/').map(looks_secret).collect();
@@ -2094,6 +2126,16 @@ fn identifier_like(tok: &str) -> bool {
 /// Most class runs per character an identifier has (see [`identifier_like`]).
 const MAX_IDENT_RUNS: f64 = 0.45;
 
+/// A long token that scores as an identifier only by chance: 32 or more
+/// characters, under 45% of them in word-like runs, near the entropy of a
+/// random token and changing class at least 0.4 times per character. A
+/// random 34 to 40 character token has a few word-like runs and about 0.42
+/// class changes, just under the identifier limit (`MAX_IDENT_RUNS`); a real
+/// identifier of that length is mostly words.
+fn random_long(tok: &str) -> bool {
+    tok.len() >= 32 && wordiness(tok) < 0.45 && entropy(tok) >= 4.4 && class_runs(tok) >= 0.4
+}
+
 /// Does a long token look like a secret?
 ///
 /// * Fewer than 20 characters, a UUID, or no digit or no letter: no.
@@ -2133,7 +2175,7 @@ pub fn looks_secret(tok: &str) -> bool {
     {
         return true;
     }
-    if identifier_like(core) || dashed_name(core) {
+    if (identifier_like(core) && !random_long(core)) || dashed_name(core) {
         return false;
     }
     let len = core.len() as f64;
