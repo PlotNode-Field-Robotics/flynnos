@@ -8,21 +8,27 @@
 //!    that holds percent-encoding (`%2F`), JSON `\uXXXX` escapes, Unicode
 //!    look-alike letters (Cyrillic `а` for `a`), full-width letters or
 //!    zero-width characters is decoded and folded to ASCII, scrubbed on its
-//!    own, and replaced by that scrubbed form when a secret rule fired on
-//!    it. A run with no secret in it stays as it was. Decoding nests at
+//!    own, and replaced by that scrubbed form when a rule other than the
+//!    address rules fired on it (a folded token read as an e-mail address
+//!    counts). A line with look-alikes is first folded whole, since a
+//!    secret may span spaces (`-----BEGIN PRIVАTE KEY-----`). Text with
+//!    nothing to hide stays as it was. Decoding nests at
 //!    most [`MAX_DEPTH`] levels (a percent-encoded base64 token, say);
 //! 2. private key blocks (`-----BEGIN ... PRIVATE KEY-----` to its end, or
 //!    to the end of the text when the block is cut off). The scrubber
 //!    remembers an open block across calls, so a caller that scrubs **line
 //!    by line** gets the BEGIN line, every body line and the END line
 //!    redacted (see [`Scrubber`]);
-//! 3. credentials in URLs (`scheme://user:pass@`, `scheme://:pass@`), and
+//! 3. credentials in URLs (`scheme://user:pass@`, `scheme://:pass@`; the
+//!    password may hold `/`, but `host:8443/path@x` is a port and path),
+//!    `user:pass@host.domain` with no scheme (pip, cargo and scp style), and
 //!    a credential-like token straight after `scheme://` in the host or
 //!    user part (`redis://<base64>`, `https://<token>@host`); a plain host
 //!    name and the URL path are kept;
 //! 4. JSON Web Tokens, GitHub tokens, AWS access key ids, Slack tokens and
 //!    `sk-` style API keys, also when glued to a short option
-//!    (`mysql -pAKIA...`) or after `_`;
+//!    (`mysql -pAKIA...`) or after `_`; base64 characters glued straight
+//!    on after one (`<jwt>/K6qq...`) go with it;
 //! 5. `Authorization:` header values (`Bearer`, `Basic`, `Token`, or no
 //!    scheme at all), and any other `Bearer` / `Basic` value;
 //! 6. secret key/value pairs: `password=`, `"accessToken": "..."`,
@@ -34,7 +40,7 @@
 //!    (`mysql -pVALUE`) goes after a password-taking command (`mysql`,
 //!    `mysqldump`, `sshpass` and kin), or anywhere when it looks like a
 //!    password rather than a compiler flag or a port (`-pthread`, `-p2222`
-//!    stay). In prose (`with password Xy7...`), the word after `password`,
+//!    stay). In prose (`with password Xy7...`, `API key: ...`), the word after `password`,
 //!    `secret`, `token` or `api key` goes when it has three or more letters
 //!    and a digit, or looks random;
 //! 7. e-mail addresses;
@@ -49,7 +55,8 @@
 //! 11. long high-entropy strings: hex of 32+ characters, and hex or
 //!     base64 / base64url tokens of 20+ characters with enough entropy
 //!     (see [`looks_secret`]), and base64 or hex that decodes to text in
-//!     which any secret rule fires (an AWS key id, an `sk-` key, a private
+//!     which any secret rule fires, or that is a `user:password` pair (HTTP
+//!     Basic; the password with a letter and a digit) (an AWS key id, an `sk-` key, a private
 //!     key block or `password=` in base64 or hex; base64 of upper-case
 //!     letters and digits has too little entropy on its own). UUIDs, paths
 //!     and ordinary identifiers are kept. A hash labelled with its
@@ -165,6 +172,16 @@ impl Redactions {
             .any(|k| self.counts.get(k).is_some_and(|n| *n > 0))
     }
 
+    /// Did a rule other than escapes and address placeholders fire? Used
+    /// for decoded text: an e-mail rule eating a folded token
+    /// (`tok@host` read as an address) still means the decoded form had
+    /// something to hide.
+    fn hides_something(&self) -> bool {
+        self.counts
+            .iter()
+            .any(|(k, n)| *n > 0 && !matches!(*k, "escape" | "ipv4" | "ipv6" | "mac"))
+    }
+
     fn merge(&mut self, other: &Redactions) {
         for (k, n) in &other.counts {
             self.add(k, *n);
@@ -189,6 +206,8 @@ struct Patterns {
     private_key_open: Regex,
     private_key_end: Regex,
     url_creds: Regex,
+    userinfo: Regex,
+    basic_pair: Regex,
     url_run: Regex,
     jwt: Regex,
     github: Regex,
@@ -244,7 +263,18 @@ fn patterns() -> &'static Patterns {
             private_key_open: r(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*"),
             private_key_end: r(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
             // The user part may be empty (`redis://:pass@host`).
-            url_creds: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:[^/\s@]{1,256}@"),
+            // The password may hold `/` (base64); a port and path
+            // (`host:8443/x@y`) is told apart in code (`port_path`).
+            url_creds: r(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,256})@"#),
+            // `user:password@host.domain` with no scheme (pip, cargo, scp
+            // style); group 1 is kept, group 3 is the password. The password
+            // never starts with `/` (`https://user@host` is a URL, not
+            // user `https`) and never holds `<` (an earlier placeholder).
+            userinfo: r(
+                r#"(^|[\s"'(\[{,;=])([A-Za-z0-9._\-]{1,64}):([^\s@:"'/<][^\s@:"'<]{5,255})@[A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+"#,
+            ),
+            // `user:password`, the text inside an HTTP Basic credential.
+            basic_pair: r(r"\A[A-Za-z0-9._@+\-]{1,64}:[^\s:]{6,256}\z"),
             // What follows `scheme://` up to the first character that is
             // not base64 (a host stops at `.` or `:`); judged in code
             // (`scrub_url_run`).
@@ -272,7 +302,7 @@ fn patterns() -> &'static Patterns {
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
             // `with password VALUE` in prose (judged in code, `prose_value`).
             prose: r(
-                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]+)([^\s"'<>,;]{8,256})"#,
+                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]*[:=][ \t]*|[ \t]+)([^\s"'<>,;]{8,256})"#,
             ),
             // A run of non-space text, for decoding (rule 1).
             run: r(r"\S+"),
@@ -534,6 +564,7 @@ impl Scrubber {
         // scrub the result on its own, and keep it (scrubbed) only when a
         // secret rule fired. Address placeholders are shared with this
         // scrubber so they stay stable.
+        let mut fold_opened_pem = false;
         if depth < MAX_DEPTH && needs_decode(&s) {
             let mut inner = Scrubber {
                 config: self.config.clone(),
@@ -542,6 +573,20 @@ impl Scrubber {
                 pem: None,
                 carry: None,
             };
+            // The whole line folded first: a look-alike secret may span
+            // spaces (`-----BEGIN PRIVАTE KEY-----`).
+            if !s.is_ascii() {
+                let folded: String = s.chars().filter_map(fold_char).collect();
+                if folded != s {
+                    let out = inner.scrub_inner(folded, 0, depth + 1);
+                    if out.redactions.hides_something() {
+                        red.merge(&out.redactions);
+                        fold_opened_pem = inner.pem.is_some();
+                        s = out.text;
+                    }
+                    inner.pem = None;
+                }
+            }
             let src = s;
             s = scan(&p.run, &src, |c| {
                 let Some(m) = c.get(0) else {
@@ -552,7 +597,7 @@ impl Scrubber {
                 };
                 inner.pem = None;
                 let out = inner.scrub_inner(dec, 0, depth + 1);
-                if out.redactions.any_secret() {
+                if out.redactions.hides_something() {
                     red.merge(&out.redactions);
                     Scan::Replace(out.text.replace(['\n', '\r'], " "))
                 } else {
@@ -590,16 +635,38 @@ impl Scrubber {
             );
             self.pem = Some(0);
         }
+        if fold_opened_pem {
+            self.pem = Some(0);
+        }
 
-        // 3. URL credentials (keep the scheme).
+        // 3. URL credentials (keep the scheme), then `user:pass@host` with
+        // no scheme.
         let mut n = 0u32;
-        s = p
-            .url_creds
-            .replace_all(&s, |c: &Captures| {
-                n += 1;
-                format!("{}<cred>@", &c[1])
-            })
-            .into_owned();
+        s = scan(&p.url_creds, &s, |c| {
+            let (Some(m), Some(scheme), Some(pass)) = (c.get(0), c.get(1), c.get(2)) else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            if port_path(pass.as_str()) {
+                return Scan::Resume(m.start() + 1);
+            }
+            n += 1;
+            Scan::Replace(format!("{}<cred>@", scheme.as_str()))
+        });
+        s = scan(&p.userinfo, &s, |c| {
+            let (Some(m), Some(lead), Some(user), Some(pass)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            let v = pass.as_str();
+            if is_placeholder(v) || port_path(v) || v.bytes().all(|b| b.is_ascii_digit()) {
+                return Scan::Resume(user.start().max(m.start() + 1));
+            }
+            n += 1;
+            // Keep the host: `pass.end() + 1` is just past the `@`.
+            let host = s.get(pass.end() + 1..m.end()).unwrap_or("");
+            Scan::Replace(format!("{}<cred>@{host}", lead.as_str()))
+        });
         // A credential-like token straight after `scheme://`, in the
         // host or user part (`redis://<base64>`, `https://<token>@host`).
         s = scan(&p.url_run, &s, |c| {
@@ -880,7 +947,8 @@ fn replace_count(
 }
 
 /// Replace the token (group 2) of a glued pattern, keeping what is in
-/// front of it (group 1).
+/// front of it (group 1). Base64 characters glued straight on after the
+/// token (`<jwt>/K6qq...`) are taken as part of it.
 fn replace_glued(
     re: &Regex,
     s: &str,
@@ -889,14 +957,27 @@ fn replace_glued(
     red: &mut Redactions,
 ) -> String {
     let mut n = 0u32;
-    let out = re
-        .replace_all(s, |c: &Captures| {
-            n += 1;
-            format!("{}{with}", &c[1])
-        })
-        .into_owned();
+    let out = scan(re, s, |c| {
+        let (Some(m), Some(lead)) = (c.get(0), c.get(1)) else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        n += 1;
+        let tail = s[m.end()..]
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || "+/=_-".contains(ch)))
+            .unwrap_or(s.len() - m.end());
+        Scan::ReplaceTo(format!("{}{with}", lead.as_str()), m.end() + tail)
+    });
     red.add(kind, n);
     out
+}
+
+/// Is what follows `host:` a port and a path (`8443/api`) rather than a
+/// password? Digits up to the first `/`.
+fn port_path(v: &str) -> bool {
+    match v.split_once('/') {
+        Some((port, _)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
 }
 
 fn placeholder(kind: &str, addr: &str, map: &mut BTreeMap<String, usize>, max: usize) -> String {
@@ -1317,11 +1398,22 @@ fn hides_secret(tok: &str, depth: u8) -> bool {
         return false;
     }
     decoded_text(tok).into_iter().any(|text| {
-        Scrubber::new()
-            .scrub_inner(text, 0, depth + 1)
-            .redactions
-            .any_secret()
+        basic_credential(&text)
+            || Scrubber::new()
+                .scrub_inner(text, 0, depth + 1)
+                .redactions
+                .any_secret()
     })
+}
+
+/// Is decoded text a `user:password` pair, what HTTP Basic carries? The
+/// password part needs a letter and a digit, so `host:8080` is not one.
+fn basic_credential(text: &str) -> bool {
+    if !patterns().basic_pair.is_match(text) {
+        return false;
+    }
+    let pass = text.split_once(':').map_or("", |(_, p)| p);
+    pass.bytes().any(|b| b.is_ascii_alphabetic()) && pass.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// What a token decodes to when that is text (UTF-8 with no control
