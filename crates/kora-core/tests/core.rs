@@ -1265,6 +1265,54 @@ fn scrub_secret_split_across_lines() {
 }
 
 #[test]
+fn scrub_verification_run_leaks() {
+    // Leaks the Forge verification run for #767 still found.
+    let mut s = Scrubber::new();
+    let tok = fake_entropy();
+    // HTTP Basic: base64 of `user:password`, after `API key:`.
+    let basic = b64(["forge", "user:", "Ab12Cd34", "Ef56Gh78"]
+        .concat()
+        .as_bytes());
+    assert_eq!(s.clean(&basic), "<secret>");
+    let t = s.clean(&format!("Google Assistant API key: {basic} for admin"));
+    assert_eq!(t, "Google Assistant API key: <secret> for admin");
+    // `user:password@host` with no scheme, and a password with `/`.
+    let t = s.clean(&format!(
+        "pip install --index-url https://pypi.example.com/ alice:{tok}@pypi.example.com ok"
+    ));
+    assert!(!leaks(&t, &tok, 8), "{t}");
+    assert!(t.contains("<cred>@pypi.example.com ok"), "{t}");
+    let slashed = ["kBLYMuEj", "/", "xBb", "/", "n3YCcWrBmOkXq"].concat();
+    let t = s.clean(&format!(
+        "connect mysql://root:{slashed}@db.example.com/prod"
+    ));
+    assert_eq!(t, "connect mysql://<cred>@db.example.com/prod");
+    let t = s.clean(&format!(
+        "auth svc-backup:{slashed}@registry.example.com done"
+    ));
+    assert_eq!(t, "auth <cred>@registry.example.com done");
+    // Base64 glued straight onto a JWT goes with it.
+    let t = s.clean(&format!("{}/K6qq01tBkjKO1udm end", fake_jwt()));
+    assert_eq!(t, "<jwt> end");
+    // A look-alike token that reads as an e-mail address once folded.
+    let t = s.clean(&format!("alice:{}@pypi.example.com", look_alike(&tok)));
+    assert!(!t.contains("Zq8Xv2Lm"), "{t}");
+    // A look-alike key block on one line, header split by spaces.
+    let block = fake_key_block().replace('\n', "\\n");
+    let t = s.clean(&format!("got {}", look_alike(&block)));
+    assert_eq!(t, "got <private-key>");
+    // Ordinary values stay.
+    for line in [
+        "GET https://example.org:8443/api/v1/items 200",
+        "pulled lscr.io/linuxserver/radarr:5.2.6@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "listening on host:8080 as admin",
+        "time 10:30:45 user admin",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
+}
+
+#[test]
 fn untrusted_times_never_overflow() {
     // Debug builds panic on overflow, so reaching the end is the test.
     for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, i64::MIN)] {
