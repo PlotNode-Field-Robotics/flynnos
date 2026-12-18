@@ -1390,14 +1390,14 @@ mod ledger_writes {
                 .iter()
                 .all(|(k, _)| !k.starts_with("live:"))
         );
-        // the new build does: both tickets go live, once
+        // the new build does: the followed ticket goes live, once
         let live = p.check_deployed(&mut gh, new, 7_000);
-        assert_eq!(live.len(), 2);
+        assert_eq!(live.len(), 1);
         assert!(p.check_deployed(&mut gh, new, 8_000).is_empty());
         let w = writes_for(&p, &[], None);
         let lives: Vec<&(String, Write)> =
             w.iter().filter(|(k, _)| k.starts_with("live:")).collect();
-        assert_eq!(lives.len(), 2);
+        assert_eq!(lives.len(), 1);
         assert_eq!(lives[0].0, "live:FT-5:example/app#1");
         assert!(matches!(&lives[0].1, Write::Comment { ticket, body }
             if ticket == "FT-5" && body.starts_with("live on ARCADE at sha 222222222222")));
