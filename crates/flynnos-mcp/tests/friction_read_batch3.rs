@@ -17,9 +17,9 @@ fn a_parent_typed_in_lower_case_with_spaces_resolves() {
         "plan",
         json!({"ops":[{"op":"create","kind":"task","parent":typed,"fields":{"title":"child"}}]}),
     );
-    let text = r.to_string();
-    assert!(!text.contains("unknown id prefix"), "{text}");
-    let _ = err;
+    assert!(!err, "{r}");
+    assert!(r["plan_id"].is_string(), "{r}");
+    assert_eq!(r["counts"]["create"], 1, "{r}");
 }
 
 #[test]
@@ -35,11 +35,12 @@ fn a_kind_in_the_wrong_case_names_the_right_one() {
 fn a_missing_skill_says_how_to_list_them() {
     let core = core_of(rich_schema());
     let a = RecordingDoor::new(&core, agent("a"));
-    let (r, _) = a.call("get", json!({"ids":["@skill/no-such-skill"]}));
-    let text = r.to_string();
-    // either the served:false answer with the pointer, or a plain not found
-    assert!(
-        text.contains("@skill") || text.contains("not_found"),
-        "{text}"
+    let r = a.ok("get", json!({"ids":["@skill/no-such-skill"]}));
+    let f = &r["items"][0]["fields"];
+    assert_eq!(f["served"], false, "{r}");
+    assert_eq!(f["reason"], "no procedure has this name", "{r}");
+    assert_eq!(
+        f["next"], "get {\"ids\":[\"@skill\"]} lists the procedures there are",
+        "{r}"
     );
 }
