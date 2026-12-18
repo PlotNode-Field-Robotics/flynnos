@@ -100,6 +100,14 @@ branch -> PR -> CI green -> review where it pays (RL-94) -> merge queue.
   independent review (a different agent, Sonnet, the diff only). A reviewer
   never waits on CI: it reviews and turns on auto-merge; the merge queue does
   the rest.
+- Security fixes go first (FT-1131). GitHub's merge queue is first in, first
+  out and has no priority setting (the `main` ruleset's `merge_queue` rule
+  only sets group size, build limits and the merge method), so a security PR
+  cannot jump the line by configuration. The honest way: give the PR the
+  `security` label, review it first, and if other PRs are queued ahead of it,
+  take them out of the queue (the Remove from queue button, or the
+  `dequeuePullRequest` GraphQL mutation), let the security PR merge, then
+  queue them again. Never use "merge immediately" to skip the queue's checks.
 - Background jobs (`virtual-arcade`, `nightly`) are never required checks. When
   one finds something it opens or updates an issue labelled `nightly`; triage
   those issues like any other work.
