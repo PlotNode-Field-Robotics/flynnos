@@ -1538,3 +1538,70 @@ fn ft637_undo_of_a_move_moves_back_and_of_a_create_voids() {
     assert!(r.problems[0].message.contains("was added on it"), "{r:?}");
     assert!(!voided("FT-7") && !voided("FT-9"));
 }
+
+// -------------------------------------------------------------- unvoid
+
+fn unvoid_plan<S: disc::Store>(
+    t: &Tron<S>,
+    who: &Principal,
+    item: &str,
+) -> Result<(), flynnos_items::Refused>
+where
+    S::Error: std::fmt::Debug,
+{
+    t.plan(
+        who,
+        &json!([{"op": "unvoid", "id": item, "expected_version": ver(t, item)}]),
+        None,
+    )
+    .map(|_| ())
+}
+
+fn void_by<S: disc::Store>(t: &Tron<S>, who: &Principal, item: &str)
+where
+    S::Error: std::fmt::Debug,
+{
+    run(
+        t,
+        who,
+        json!([{"op": "void", "id": item, "expected_version": ver(t, item)}]),
+    );
+}
+
+/// RL-55: an agent that takes the owner's name, or a person's, cannot bring
+/// back a void the owner or that person made: the role stamped on the void
+/// must match, not only the name.
+#[test]
+fn a_name_alone_does_not_unvoid_the_owners_or_a_persons_void() {
+    let (t, _) = boot();
+    seed(&t);
+    // the owner voids FT-1; an agent sending the owner's name is refused
+    let own = owner(&t);
+    void_by(&t, &own, "FT-1");
+    let copycat = Principal::mcp(own.agent().to_owned(), "s7");
+    let r = unvoid_plan(&t, &copycat, "FT-1").unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    // a person on the MCP door voids FT-2; an agent with that name is refused
+    let person = Principal::human("alice", "s5");
+    void_by(&t, &person, "FT-2");
+    let copycat = Principal::mcp("alice", "s6");
+    let r = unvoid_plan(&t, &copycat, "FT-2").unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    // the owner may still bring either back
+    assert!(unvoid_plan(&t, &own, "FT-1").is_ok());
+    assert!(unvoid_plan(&t, &own, "FT-2").is_ok());
+}
+
+/// The agent that voided an item takes it back inside the undo window, and
+/// not after it; another agent never does.
+#[test]
+fn the_voiding_agent_unvoids_within_the_window_only() {
+    let (t, clock) = boot();
+    seed(&t);
+    void_by(&t, &agent(), "FT-1");
+    assert!(unvoid_plan(&t, &other(), "FT-1").is_err());
+    assert!(unvoid_plan(&t, &agent(), "FT-1").is_ok());
+    clock.advance(flynnos_tron::UNDO_WINDOW_MS + 1_000);
+    let r = unvoid_plan(&t, &agent(), "FT-1").unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+}
