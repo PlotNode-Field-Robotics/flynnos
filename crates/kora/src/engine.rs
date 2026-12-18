@@ -101,12 +101,14 @@ fn clean(s: &str, max: usize) -> String {
 
 /// Playbook classes that only record (observe mode). The same one showing
 /// on several devices at once is not an outage, so it is low urgency: no
-/// phone alert and no ticket of its own (FT-1083).
+/// phone alert and no ticket of its own (FT-1083), unless the severity is
+/// Critical.
 pub const OBSERVE_ONLY_CLASSES: &[&str] = &["new_template"];
 
-/// How urgent the same class on several devices at once is.
-pub fn cross_urgency(class: &str) -> Urgency {
-    if OBSERVE_ONLY_CLASSES.contains(&class) {
+/// How urgent the same class on several devices at once is. A Critical
+/// severity keeps the normal urgency.
+pub fn cross_urgency(class: &str, severity: Severity) -> Urgency {
+    if OBSERVE_ONLY_CLASSES.contains(&class) && severity != Severity::Critical {
         Urgency::Low
     } else {
         Urgency::Urgent
@@ -392,6 +394,7 @@ impl Engine {
                 r.last_ms = r.last_ms.max(t);
                 r.count = r.count.saturating_add(1);
                 r.severity = r.severity.max(sev);
+                r.urgency = r.urgency.max(cross_urgency(class, r.severity));
                 r.title = cross_title(class, r.devices.len()).0;
                 let _ = title;
             }
@@ -411,7 +414,7 @@ impl Engine {
             kind: IncidentKind::Cross,
             devices: devices.clone(),
             title: title.clone(),
-            urgency: cross_urgency(class),
+            urgency: cross_urgency(class, sev),
             severity: sev,
             opened_ms: first,
             last_ms: t,

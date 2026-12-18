@@ -145,9 +145,15 @@ fn masks() -> &'static Masks {
                 // "don't" is left alone.
                 r(r#""[^"\n]*""#),
                 r(r"\B'[^'\n]{0,200}'\B"),
-                // Paths that end in a file name with an extension, spaces
-                // allowed (Jellyfin and ffmpeg lines).
-                r(r#"(?:/[^/\n"'<>|]+)*/[^/\n"'<>|]+?\.[A-Za-z0-9]{2,5}\b"#),
+                // A media or document path whose names hold spaces
+                // (Jellyfin and ffmpeg lines). It runs at most 120 characters
+                // and never crosses `;` `:` `,` `(` `)` or a quote, except a
+                // "(2001)" year in a folder name, so prose between a path
+                // and a later path is left alone.
+                r(r#"(?i)/(?:[^\n;:,()"'<>|]|\(\d{4}\)){1,120}?\.(?:mkv|mp4|m4v|avi|mov|webm|srt|ass|nfo|mp3|flac|m4a|aac|ogg|opus|jpe?g|png|gif|webp|iso|pdf|epub|cbz|cbr|txt)\b"#),
+                // Other paths that end in a file name with an extension: no
+                // spaces at all.
+                r(r#"(?:/[^\s/;:,()"'<>|]+)*/[^\s/;:,()"'<>|]+?\.[A-Za-z0-9]{2,5}\b"#),
                 // The scrubber's numbered address placeholders.
                 r(r"<ip[46]:(?:\d+|many)>"),
                 // UUIDs.

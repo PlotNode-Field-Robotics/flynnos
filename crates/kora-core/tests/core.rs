@@ -1159,6 +1159,17 @@ fn drain_masks_files_quotes_durations_ips_and_sudo_commands() {
         drain::mask("Transcoding /srv/media/My Movie (2001)/My Movie.mp4 now"),
         drain::mask("Transcoding /srv/media/Another Film/Another Film 2.mkv now")
     );
+    // prose between a path and a later path is not swallowed (FT-1083)
+    let a = drain::mask("open /var/log/syslog: Permission denied; see /etc/app.conf");
+    let b = drain::mask("open /var/log/syslog: No space left on device; see /etc/app.conf");
+    assert_ne!(a, b, "two reasons, two templates");
+    assert!(
+        !a.contains("/var") && !a.contains("app.conf") && a.contains("Permission denied"),
+        "{a}"
+    );
+    assert!(b.contains("No space left on device"), "{b}");
+    let c = drain::mask("read /srv/x: Input/output error, retry /srv/cfg.json");
+    assert!(c.contains("Input/output error"), "{c}");
     // quoted strings, uuids, hex ids, ips with ports, durations
     assert_eq!(
         drain::mask("opened \"a b c\" for 'x y'"),
