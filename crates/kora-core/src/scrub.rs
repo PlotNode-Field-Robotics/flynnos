@@ -76,9 +76,28 @@
 //! is; after a redacted value, it goes when it looks like token text (a
 //! letter and a digit, a symbol or mixed case, not identifier-like and
 //! not a date), so an ordinary next log line keeps its first word. A line
-//! that just ends in a redacted token does not carry over, and a secret
-//! split with nothing secret-looking before the break (half of a bare
-//! 32-character token on each line) is not caught.
+//! that just ends in a redacted token does not carry over by itself.
+//!
+//! A **bare token** split over lines is followed too, over at most
+//! 3 lines and 256 bytes: when a line ends in what
+//! reads as the start of a secret (an AWS key id prefix of 8 or more
+//! characters, or 12 to 63 random-looking characters), or in a token that
+//! was removed, that end is masked (it fails closed) and kept, and the
+//! start of the next line goes when the two joined are a secret (an AWS key
+//! id, a token [`looks_secret`] takes whole) and it reads as token text.
+//! The join goes on over lines that are one token. Hex of 12 to 31
+//! characters ending a line (a trace id, a short hash) is not taken as half
+//! of a secret, nor is a plain word.
+//!
+//! **A line cut at the input cap** in the middle of a token loses that
+//! partial token (5 bytes or more of it): a secret at the cap fails closed.
+//!
+//! **AWS keys.** An access key id (`AKIA`, `ASIA` and the other id
+//! prefixes, then 16 or more letters and digits) goes anywhere, also in
+//! front of or behind other letters (`AKIAAKIA...`, `AKIA` + hex); a bare
+//! 40-character base64 run goes (a secret access key) on a line with the
+//! word `aws`, a secret access key name or an id, and for the two lines
+//! after it.
 //!
 //! **What is not promised.** A correct-length labelled digest
 //! (`sha256:` and 64 hex) is kept even when it is really a secret: it
@@ -142,6 +161,23 @@ pub const SECRET_KINDS: &[&str] = &[
     "high_entropy",
     "split",
 ];
+
+/// Most bytes of a token end carried from one line to the next, to see a
+/// secret that was split over lines.
+const TAIL_MAX: usize = 128;
+/// Most bytes of a token (the carried end plus the start of the next line)
+/// judged as one.
+const JOIN_MAX: usize = 256;
+/// Most lines a split token is followed over (the line it starts on and
+/// the two after it).
+const JOIN_LINES: u8 = 3;
+/// A token cut by the input cap is masked from this many bytes: a shorter
+/// piece is too short to be a secret by itself.
+const CUT_MIN: usize = 5;
+
+/// Prefixes of AWS access key ids (`AKIA` long-term, `ASIA` temporary and
+/// the other documented kinds).
+const AWS_PREFIXES: &str = "AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|AROA";
 
 /// What the scrubber removed from one line, by kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -211,7 +247,9 @@ struct Patterns {
     url_run: Regex,
     jwt: Regex,
     github: Regex,
-    aws: Regex,
+    aws_any: Regex,
+    aws_ctx: Regex,
+    aws_secret: Regex,
     slack: Regex,
     sk: Regex,
     authorization: Regex,
@@ -281,12 +319,22 @@ fn patterns() -> &'static Patterns {
             url_run: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)"),
             jwt: glued(r"eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"),
             github: glued(r"(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b"),
-            aws: glued(r"(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b"),
+            // An access key id anywhere, with no word boundary in front or
+            // behind (`AKIAAKIA...`, `AKIA<40 hex>`): a prefix and 16 or
+            // more letters and digits; the end is extended in code.
+            aws_any: r(&format!(r"(?:{AWS_PREFIXES})[A-Za-z0-9]{{16,256}}")),
+            // What makes a bare 40-character run an AWS secret key: the
+            // word `aws`, a secret access key name, or an access key id.
+            aws_ctx: r(&format!(
+                r"(?i:(?:^|[^a-z])aws|secret[ _\-]?access[ _\-]?key)|(?:{AWS_PREFIXES})[A-Za-z0-9]{{16}}"
+            )),
+            // An AWS secret access key: exactly 40 base64 characters.
+            aws_secret: r(r"[A-Za-z0-9/+]{40}"),
             slack: glued(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
             sk: glued(r"sk-[A-Za-z0-9_\-]{20,}"),
             // `Authorization: <scheme> <value>` or `Authorization: <value>`.
             authorization: r(
-                r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]+)"#,
+                r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]*=["'][^\s"']{1,256}["']?|[^\s"',;]+)"#,
             ),
             auth_header: r(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=\-]{8,}"),
             // Any `name = value` / `name: value`; the name is judged in code
@@ -368,6 +416,24 @@ pub struct Scrubber {
     /// The last line ended inside a secret; the next line's start is
     /// its rest (see the module docs).
     carry: Option<Carry>,
+    /// Token ends carried between lines (see [`Join`]).
+    join: Join,
+}
+
+/// What the scrubber remembers of the lines before, to catch a bare token
+/// split over adjacent lines (window: 3 lines,
+/// 256 bytes).
+#[derive(Debug, Clone, Default)]
+struct Join {
+    /// The end of the last lines (the end of the first, then each line
+    /// that was one token), kept only while the last line ended in a token
+    /// that was removed or cut; empty otherwise.
+    tail: String,
+    /// Lines in `tail`.
+    lines: u8,
+    /// Lines left in which a bare 40-character run counts as an AWS secret
+    /// key (after the word `aws`, a secret access key name or a key id).
+    aws: u8,
 }
 
 /// How the last line ended (see [`Scrubber`]).
@@ -484,6 +550,7 @@ impl Scrubber {
             v6: BTreeMap::new(),
             pem: None,
             carry: None,
+            join: Join::default(),
         }
     }
 
@@ -497,7 +564,21 @@ impl Scrubber {
     pub fn scrub_bytes(&mut self, input: &[u8]) -> Scrubbed {
         let cap = self.config.max_bytes.min(input.len());
         let truncated_bytes = input.len() - cap;
-        let text = String::from_utf8_lossy(&input[..cap]).into_owned();
+        let mut text = String::from_utf8_lossy(&input[..cap]).into_owned();
+        // The cap fell inside a run of non-blank bytes: the end of the text
+        // is half a token, whatever it was. It is masked, so a secret at
+        // the cap fails closed.
+        if truncated_bytes > 0
+            && cap > 0
+            && !input[cap - 1].is_ascii_whitespace()
+            && !input[cap].is_ascii_whitespace()
+        {
+            let run = tail_run(&text, usize::MAX).len();
+            if run >= CUT_MIN {
+                text.truncate(text.len() - run);
+                text.push_str("<secret>");
+            }
+        }
         self.scrub_inner(text, truncated_bytes, 0)
     }
 
@@ -560,6 +641,36 @@ impl Scrubber {
             None => {}
         }
 
+        // A bare token split over lines: when the last line ended in what
+        // looks like the start of a secret (see rule 12), the start of this
+        // line is its rest if the two joined are a secret (an AWS key id, a
+        // long random token). The join goes on over a line that is one token.
+        let tail = if depth == 0 {
+            tail_run(&s, TAIL_MAX).to_string()
+        } else {
+            String::new()
+        };
+        let mut chain = None;
+        if depth == 0 {
+            let head = token_head(&s);
+            let head = &head[..head.len().min(JOIN_MAX)];
+            // The whole line is one token.
+            let whole = !s.is_empty() && token_head(&s).len() == s.len();
+            if !head.is_empty()
+                && !self.join.tail.is_empty()
+                && joined_secret(&self.join.tail, head)
+            {
+                s = format!("<secret>{}", &s[head.len()..]);
+                red.add("split", 1);
+                if whole
+                    && self.join.lines < JOIN_LINES
+                    && self.join.tail.len() + tail.len() <= JOIN_MAX
+                {
+                    chain = Some((format!("{}{tail}", self.join.tail), self.join.lines + 1));
+                }
+            }
+        }
+
         // Encoded runs: decode and fold each run that holds an encoding,
         // scrub the result on its own, and keep it (scrubbed) only when a
         // secret rule fired. Address placeholders are shared with this
@@ -572,6 +683,7 @@ impl Scrubber {
                 v6: std::mem::take(&mut self.v6),
                 pem: None,
                 carry: None,
+                join: Join::default(),
             };
             // The whole line folded first: a look-alike secret may span
             // spaces (`-----BEGIN PRIVАTE KEY-----`).
@@ -685,7 +797,70 @@ impl Scrubber {
         // 4. known token shapes, also glued to a short option.
         s = replace_glued(&p.jwt, &s, "<jwt>", "jwt", &mut red);
         s = replace_glued(&p.github, &s, "<github-token>", "github", &mut red);
-        s = replace_glued(&p.aws, &s, "<aws-key>", "aws", &mut red);
+        let aws_here = p.aws_ctx.is_match(&s);
+        let aws_ctx = aws_here || self.join.aws > 0;
+        if depth == 0 {
+            self.join.aws = if aws_here {
+                JOIN_LINES
+            } else {
+                self.join.aws.saturating_sub(1)
+            };
+        }
+        let mut n = 0u32;
+        s = scan(&p.aws_any, &s, |c| {
+            let Some(m) = c.get(0) else {
+                return Scan::Resume(0);
+            };
+            let rest = s[m.end()..]
+                .bytes()
+                .take_while(u8::is_ascii_alphanumeric)
+                .count();
+            // An id is 20 capitals and digits; anything longer or with small
+            // letters needs a digit, so a long word that starts with `AIDA`
+            // or `ASIA` stays.
+            let id = &s[m.start()..m.end() + rest];
+            let exact = id.len() == 20 && id.bytes().all(|b| !b.is_ascii_lowercase());
+            if !exact && !id.bytes().any(|b| b.is_ascii_digit()) {
+                return Scan::Resume(m.end());
+            }
+            n += 1;
+            // Something longer than an id is a token that starts with a
+            // prefix (`AKIA` and base64): all of it goes.
+            let end = if exact {
+                m.end() + rest
+            } else {
+                m.end()
+                    + s[m.end()..]
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || b"+/_-=".contains(b))
+                        .count()
+            };
+            Scan::ReplaceTo("<aws-key>".to_string(), end)
+        });
+        if aws_ctx {
+            // A bare 40-character run near an id or the word `aws`.
+            s = scan(&p.aws_secret, &s, |c| {
+                let Some(m) = c.get(0) else {
+                    return Scan::Resume(0);
+                };
+                let b = s.as_bytes();
+                let edge = |x: Option<&u8>| {
+                    x.is_some_and(|x| x.is_ascii_alphanumeric() || b"_-+/".contains(x))
+                };
+                let tok = m.as_str();
+                let letter = tok.bytes().any(|b| b.is_ascii_alphabetic());
+                let other = tok
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || b == b'/' || b == b'+');
+                let before = m.start().checked_sub(1).and_then(|i| b.get(i));
+                if edge(before) || edge(b.get(m.end())) || !(letter && other) {
+                    return Scan::Resume(m.start() + 1);
+                }
+                n += 1;
+                Scan::Replace("<secret>".to_string())
+            });
+        }
+        red.add("aws", n);
         s = replace_glued(&p.slack, &s, "<slack-token>", "slack", &mut red);
         s = replace_glued(&p.sk, &s, "<api-key>", "api_key", &mut red);
 
@@ -732,7 +907,13 @@ impl Scrubber {
                 // is matched whole. Each resume still moves forward by at
                 // least half the cap, so the scan stays linear.
                 let v = val.as_str();
-                return Scan::Resume(if v.contains(['=', ':']) {
+                // A bare value that is itself a name (`host: token = x`)
+                // starts the next pair.
+                let names_next = !v.starts_with(['"', '\'', '\\'])
+                    && s[val.end()..]
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with([':', '=']);
+                return Scan::Resume(if v.contains(['=', ':']) || names_next {
                     val.start()
                 } else if value_cut(&s, val.end()) {
                     let mut at = val.end().saturating_sub(MAX_NAME);
@@ -808,7 +989,14 @@ impl Scrubber {
                 return Scan::Resume(gap.end());
             }
             n += 1;
-            Scan::Replace(format!("{}<secret>", &c[0][..val.start() - m.start()]))
+            // A value longer than the pattern's cap goes whole.
+            let rest = s[val.end()..]
+                .find(|c: char| c.is_whitespace() || "\"'<>,;".contains(c))
+                .unwrap_or(s.len() - val.end());
+            Scan::ReplaceTo(
+                format!("{}<secret>", &c[0][..val.start() - m.start()]),
+                val.end() + rest,
+            )
         });
         red.add("key_value", n);
 
@@ -907,6 +1095,32 @@ impl Scrubber {
             }
         });
         red.add("high_entropy", n);
+
+        // Half a token at the end of a caller's line: the rest may follow on
+        // the next line, so an end that reads as the start of a secret goes
+        // (an AWS key id cut short, a random run of 8 to 19 characters).
+        if depth == 0 && truncated_bytes == 0 {
+            let run = tail_run(&s, TAIL_MAX).len();
+            let at = s.len() - run;
+            if run > 0 && partial_secret(&s[at..]) && labelled_hash(&s[..at]).is_none() {
+                s.truncate(at);
+                s.push_str("<secret>");
+                red.add("split", 1);
+            }
+        }
+        // The line ended in a removed token: its rest may start the next one.
+        if depth == 0 && truncated_bytes == 0 && chain.is_none() && !tail.is_empty() {
+            let gone = ["<secret>", "<aws-key>", "<jwt>", "<github-token>"]
+                .iter()
+                .chain(&["<slack-token>", "<api-key>"])
+                .any(|p| s.ends_with(p));
+            if gone {
+                chain = Some((tail.clone(), 1));
+            }
+        }
+        if depth == 0 {
+            (self.join.tail, self.join.lines) = chain.unwrap_or_default();
+        }
 
         // Does the line end inside a secret? Only for a caller's line, and
         // not when the input was cut (the rest of it is gone, not on the
@@ -1398,7 +1612,8 @@ fn hides_secret(tok: &str, depth: u8) -> bool {
         return false;
     }
     decoded_text(tok).into_iter().any(|text| {
-        basic_credential(&text)
+        text.starts_with("-----BEGIN ")
+            || basic_credential(&text)
             || Scrubber::new()
                 .scrub_inner(text, 0, depth + 1)
                 .redactions
@@ -1586,6 +1801,88 @@ fn prose_value(word: &str, v: &str) -> bool {
     let digit = v.bytes().any(|b| b.is_ascii_digit());
     let password = word.to_ascii_lowercase().starts_with("pass");
     letters >= 3 && digit && (password || !identifier_like(v))
+}
+
+/// The token characters at the end of `s` (a base64 `=` pad included),
+/// at most `max` bytes. Token characters are ASCII, so the cut is always
+/// on a character boundary.
+fn tail_run(s: &str, max: usize) -> &str {
+    let b = s.as_bytes();
+    let mut i = b.len();
+    while i > 0 && b[i - 1] == b'=' && b.len() - i < 2 {
+        i -= 1;
+    }
+    while i > 0
+        && b.len() - i < max
+        && (b[i - 1].is_ascii_alphanumeric() || b"+/_-".contains(&b[i - 1]))
+    {
+        i -= 1;
+    }
+    &s[i..]
+}
+
+/// Does a run at the end of a line look like the start of a secret whose
+/// rest is on the next line? An AWS key id prefix of 8 to 19 characters, or
+/// 12 to 63 random-looking characters with three kinds of character (not
+/// hex, not a path). Whole tokens of 20 or more were already judged by rule
+/// 11; a shorter one is judged here as it may be half of a longer one.
+fn partial_secret(run: &str) -> bool {
+    let core = run.trim_end_matches('=');
+    let n = core.len();
+    if !(8..64).contains(&n) {
+        return false;
+    }
+    let bytes = core.as_bytes();
+    if n < 20
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && AWS_PREFIXES.split('|').any(|p| core.starts_with(p))
+    {
+        return true;
+    }
+    if n < 12 {
+        return false;
+    }
+    let upper = bytes.iter().any(u8::is_ascii_uppercase);
+    let lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let digit = bytes.iter().any(u8::is_ascii_digit);
+    let symbol = bytes.contains(&b'+');
+    // Hex ends a line as a trace id or a short hash far more often than
+    // as half of a secret, so it is left to rule 11 and the join.
+    if bytes.iter().all(u8::is_ascii_hexdigit) || (core.contains('/') && path_like(core)) {
+        return false;
+    }
+    let kinds = [upper, lower, digit, symbol].iter().filter(|k| **k).count();
+    kinds >= 3 && entropy(core) >= 3.3 && !identifier_like(core) && !dashed_name(core)
+}
+
+/// Is the end of the lines before (`carry`) joined to the start of this
+/// one (`head`) a secret: an AWS key id that spans the break, or, when the
+/// start of this line reads as token text (`token_tail`), a token
+/// [`looks_secret`] takes whole or a `partial_secret` run?
+fn joined_secret(carry: &str, head: &str) -> bool {
+    // A path continues nothing: its parts are judged on their own.
+    if head.starts_with('/') || (head.contains('/') && path_like(head)) {
+        return false;
+    }
+    let joined = format!("{carry}{head}");
+    if patterns()
+        .aws_any
+        .find_iter(&joined)
+        .any(|m| m.start() < carry.len() && m.start() + 20 > carry.len())
+    {
+        return true;
+    }
+    if !token_tail(head) {
+        return false;
+    }
+    // A carried end that is a secret on its own does not pull the next
+    // word in, unless it is an id prefix and the rest is plain letters and
+    // digits (`AKIA` + 16 characters, then more of the same token).
+    let id_start = AWS_PREFIXES.split('|').any(|p| carry.starts_with(p))
+        && head.bytes().all(|b| b.is_ascii_alphanumeric());
+    (id_start || !looks_secret(carry)) && (looks_secret(&joined) || partial_secret(&joined))
 }
 
 /// Does the start of a line read as the rest of a token cut at the end of
