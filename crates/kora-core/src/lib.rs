@@ -36,7 +36,7 @@
 //!   from a playbook's fixed lists.
 //! * [`incident`]: the per-device dependency map and the grouper that turns
 //!   a drive drop and its follow-on errors into one incident with one cause.
-//! * [`pack`]: the starter pack of about 40 playbooks, embedded as TOML.
+//! * [`pack`]: the starter pack of about 60 playbooks, embedded as TOML.
 //!
 //! Log text is data, never instructions: no field of an event can choose an
 //! action outside a playbook's fixed remedy list (see [`planner`]).

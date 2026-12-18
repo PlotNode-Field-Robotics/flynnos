@@ -1152,11 +1152,17 @@ mod tests {
         save(json!({"op": "close", "id": b, "expected_version": page(&b)["v"]}));
         assert_eq!(page(&new)["blocked_by"], json!([]));
         assert_eq!(page(&new)["links"].as_array().unwrap().len(), 1);
-        // a closed blocker refuses the whole plan, in words
-        let r = send("plan", both(&b));
+        // a closed blocker takes no change but a move or a link (FT-1064)
+        let r = send(
+            "plan",
+            json!({"ops": [{"op": "update", "id": b, "expected_version": page(&b)["v"], "set": {"priority": "high"}}]}),
+        );
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
         let why = r.body["problems"][0]["message"].as_str().unwrap();
-        assert_eq!(why, format!("{b} is closed and cannot be changed"));
+        assert!(
+            why.starts_with(&format!("{b} is closed and cannot be changed")),
+            "{why}"
+        );
         save(json!({"op": "reopen", "id": b, "expected_version": page(&b)["v"]}));
         assert_eq!(page(&new)["blocked_by"][0]["id"], json!(b));
         save(json!({"op": "unlink", "link": page(&new)["links"][0]["link"]}));
@@ -1181,7 +1187,8 @@ mod tests {
         save(mv(Value::Null));
         assert_eq!(page(&a)["parent"], Value::Null);
 
-        // `fixes` closes nothing by itself; a closed ticket starts no link
+        // `fixes` closes nothing by itself; a closed ticket still takes a
+        // link and a move (FT-1064), and a link it has can be taken off
         save(json!({"op": "link", "from": a, "type": "fixes", "to": b}));
         save(json!({"op": "close", "id": a, "expected_version": page(&a)["v"]}));
         assert_eq!(page(&b)["closed"], Value::Null);
@@ -1189,14 +1196,9 @@ mod tests {
             "plan",
             json!({"ops": [{"op": "link", "from": a, "type": "relates", "to": b}]}),
         );
-        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
-        let why = r.body["problems"][0]["message"].as_str().unwrap();
-        assert!(why.contains("is closed"), "{why}");
-        // nor does it move; but a link it has can still be taken off
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let r = send("plan", json!({"ops": [mv(json!(epic))]}));
-        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
-        let why = r.body["problems"][0]["message"].as_str().unwrap();
-        assert!(why.contains("is closed"), "{why}");
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let links = page(&a)["links"].as_array().unwrap().clone();
         for l in links {
             save(json!({"op": "unlink", "link": l["link"]}));

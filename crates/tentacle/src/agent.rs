@@ -200,6 +200,7 @@ fn build_collectors(
                             .collect(),
                     )
                     .with_user_managers(c.journal.quiet_user_managers)
+                    .with_ha_app(cfg.platform == crate::config::Platform::HaApp)
                     .with_ssh_sources(c.journal.quiet_ssh_sources.clone())
                     .with_warn_only_apps(c.journal.warn_only_apps.clone()),
                 )

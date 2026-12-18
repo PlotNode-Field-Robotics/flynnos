@@ -1,0 +1,11 @@
+# Starter playbook: conflicting_packages (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); dpkg_configure and the dpkg confirm were dropped, apt_simulate only reads.
+[playbook.conflicting_packages]
+match     = { source = "journal", template = "*conflicting packages*" }
+severity  = "normal"
+explain   = "apt refuses an install because two packages conflict: {message}"
+remedy    = ["apt_simulate", "verify:simulation_clean"]
+expect    = "Flynn picks which package to keep"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

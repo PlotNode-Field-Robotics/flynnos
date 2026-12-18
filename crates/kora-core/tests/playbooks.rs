@@ -659,6 +659,87 @@ fn mount_missing_ignores_quiet_lines_and_other_units() {
     }
 }
 
+// FT-1171: the twelve failures Forge found the pack missed. Lines are
+// synthetic and use documentation addresses only.
+case!(
+    alpine_repo_unreachable,
+    ev(
+        Source::App,
+        "WARNING: updating and opening http://192.0.2.40/alpine/v3.25/main: IO ERROR"
+    )
+);
+case!(
+    alpine_pkg_missing,
+    ev(
+        Source::App,
+        "ERROR: unable to select packages: pg-not-a-real-package (no such package)"
+    )
+);
+case!(
+    apk_untrusted_key,
+    ev(
+        Source::App,
+        "ERROR: http://192.0.2.40/alpine/v3.25/main: UNTRUSTED signature"
+    )
+);
+case!(
+    openrc_respawn_loop,
+    ev(
+        Source::App,
+        "supervise-daemon: pg-api respawning too fast, stopping"
+    )
+);
+case!(
+    openrc_service_crashed,
+    ev(Source::App, " * status: crashed")
+);
+case!(
+    pacman_db_locked,
+    ev(
+        Source::Journal,
+        "error: failed to init transaction (unable to lock database)"
+    )
+);
+case!(
+    pacman_keyring_error,
+    ev(
+        Source::Journal,
+        "error: pg-pkg: signature from \"Synthetic Packager\" is unknown trust; required key missing from keyring"
+    )
+);
+case!(
+    pacman_mirror_unreachable,
+    ev(
+        Source::Journal,
+        "error: failed retrieving file 'core.db' from 192.0.2.30 : Connection timed out"
+    )
+);
+case!(
+    service_order_cycle,
+    ev(
+        Source::Journal,
+        "systemd[1]: pg-a.service: Found ordering cycle on pg-b.service/start"
+    )
+);
+case!(
+    conflicting_packages,
+    ev(
+        Source::Journal,
+        "E: Error, pkgProblemResolver: conflicting packages - not installing pg-b"
+    )
+);
+case!(
+    held_package_block,
+    ev(
+        Source::Journal,
+        "Held packages were changed and -y was used without --allow-change-held-packages"
+    )
+);
+case!(
+    clock_jump,
+    ev(Source::Journal, "Clock change detected. Flushing caches.")
+);
+
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
     "usb_drive_dropped",
@@ -713,12 +794,24 @@ const CASES: &[&str] = &[
     "mac_updates_waiting",
     "mac_smart_failing",
     "mac_launchd_crash_loop",
+    "alpine_repo_unreachable",
+    "alpine_pkg_missing",
+    "apk_untrusted_key",
+    "openrc_respawn_loop",
+    "openrc_service_crashed",
+    "pacman_db_locked",
+    "pacman_keyring_error",
+    "pacman_mirror_unreachable",
+    "service_order_cycle",
+    "conflicting_packages",
+    "held_package_block",
+    "clock_jump",
 ];
 
 #[test]
 fn pack_loads_and_every_playbook_has_a_case() {
     let pbs = pack::playbooks().expect("pack");
-    assert!(pbs.len() >= 40, "about 40 playbooks, got {}", pbs.len());
+    assert!(pbs.len() >= 60, "about 60 playbooks, got {}", pbs.len());
     let ids: BTreeSet<&str> = pbs.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids.len(), pbs.len(), "ids are unique");
     let cases: BTreeSet<&str> = CASES.iter().copied().collect();
@@ -1585,6 +1678,62 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
             mac_launchd_crash_loop::event(),
             mac_launchd_crash_loop::roles(),
         ),
+        (
+            "alpine_repo_unreachable",
+            alpine_repo_unreachable::event(),
+            alpine_repo_unreachable::roles(),
+        ),
+        (
+            "alpine_pkg_missing",
+            alpine_pkg_missing::event(),
+            alpine_pkg_missing::roles(),
+        ),
+        (
+            "apk_untrusted_key",
+            apk_untrusted_key::event(),
+            apk_untrusted_key::roles(),
+        ),
+        (
+            "openrc_respawn_loop",
+            openrc_respawn_loop::event(),
+            openrc_respawn_loop::roles(),
+        ),
+        (
+            "openrc_service_crashed",
+            openrc_service_crashed::event(),
+            openrc_service_crashed::roles(),
+        ),
+        (
+            "pacman_db_locked",
+            pacman_db_locked::event(),
+            pacman_db_locked::roles(),
+        ),
+        (
+            "pacman_keyring_error",
+            pacman_keyring_error::event(),
+            pacman_keyring_error::roles(),
+        ),
+        (
+            "pacman_mirror_unreachable",
+            pacman_mirror_unreachable::event(),
+            pacman_mirror_unreachable::roles(),
+        ),
+        (
+            "service_order_cycle",
+            service_order_cycle::event(),
+            service_order_cycle::roles(),
+        ),
+        (
+            "conflicting_packages",
+            conflicting_packages::event(),
+            conflicting_packages::roles(),
+        ),
+        (
+            "held_package_block",
+            held_package_block::event(),
+            held_package_block::roles(),
+        ),
+        ("clock_jump", clock_jump::event(), clock_jump::roles()),
     ]
 }
 
@@ -1651,4 +1800,189 @@ fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
             .iter()
             .any(|w| w.actions.iter().any(|a| a.verb == "mount"))
     );
+}
+
+/// FT-1171: the twelve new playbooks (five adopted from Forge drafts, seven
+/// written by hand) are warn-only and can only record, verify, simulate,
+/// sync the clock, alert and ticket: nothing that wipes, reboots, restarts,
+/// upgrades or touches power, solar or battery settings. They carry no pause.
+#[test]
+fn ft1171_playbooks_are_warn_only_and_safe() {
+    const NEW: &[&str] = &[
+        "alpine_repo_unreachable",
+        "alpine_pkg_missing",
+        "apk_untrusted_key",
+        "openrc_respawn_loop",
+        "openrc_service_crashed",
+        "pacman_db_locked",
+        "pacman_keyring_error",
+        "pacman_mirror_unreachable",
+        "service_order_cycle",
+        "conflicting_packages",
+        "held_package_block",
+        "clock_jump",
+    ];
+    const SAFE: &[&str] = &[
+        "record",
+        "verify",
+        "apt_simulate",
+        "time_sync",
+        "alert",
+        "ticket",
+    ];
+    let pbs = pack::playbooks().expect("pack");
+    for id in NEW {
+        let pb = pbs
+            .iter()
+            .find(|p| p.id == *id)
+            .unwrap_or_else(|| panic!("{id} is in the pack"));
+        assert_eq!(pb.mode, Mode::Warn, "{id}");
+        assert!(pb.pause.is_empty(), "{id}");
+        assert!(
+            !pb.remedy.is_empty(),
+            "{id}: a remedy that at least records"
+        );
+        for s in pb.remedy.iter().chain(&pb.escalate).chain(&pb.confirm) {
+            if pb.confirm.contains(s) {
+                assert!(playbook::CHECKS.contains(&s.verb.as_str()), "{id}: {s}");
+            } else {
+                assert!(SAFE.contains(&s.verb.as_str()), "{id}: {s} is not safe");
+            }
+        }
+    }
+}
+
+/// FT-1171: each new playbook plans on its own line, and the failure lines
+/// of the Proving Ground scenarios it was written for match only it (none of
+/// the other new playbooks and none of the older ones).
+#[test]
+fn ft1171_each_new_playbook_matches_its_own_failure_only() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for (id, src, msg) in [
+        (
+            "alpine_repo_unreachable",
+            Source::App,
+            "http://192.0.2.40/alpine/v3.25/main",
+        ),
+        (
+            "alpine_pkg_missing",
+            Source::App,
+            "unable to select packages",
+        ),
+        ("apk_untrusted_key", Source::App, "UNTRUSTED signature"),
+        ("openrc_respawn_loop", Source::App, "supervise-daemon"),
+        ("openrc_service_crashed", Source::App, "status: crashed"),
+        (
+            "pacman_db_locked",
+            Source::Journal,
+            "unable to lock database",
+        ),
+        (
+            "pacman_db_locked",
+            Source::Journal,
+            "could not lock database: File exists",
+        ),
+        (
+            "pacman_keyring_error",
+            Source::Journal,
+            "required key missing from keyring",
+        ),
+        (
+            "pacman_mirror_unreachable",
+            Source::Journal,
+            "failed retrieving file 'core.db' from 192.0.2.30",
+        ),
+        (
+            "service_order_cycle",
+            Source::Journal,
+            "Found ordering cycle",
+        ),
+        (
+            "conflicting_packages",
+            Source::Journal,
+            "conflicting packages - not installing pg-b",
+        ),
+        (
+            "held_package_block",
+            Source::Journal,
+            "Held packages were changed and -y was used without --allow-change-held-packages",
+        ),
+        (
+            "clock_jump",
+            Source::Journal,
+            "Clock change detected. Flushing caches.",
+        ),
+    ] {
+        let e = ev(src, msg);
+        assert_eq!(p.matching(&e, &ctx), [id], "{msg:?}");
+    }
+    // A routine fetch line (info) is not an unreachable mirror.
+    let mut routine = ev(
+        Source::App,
+        "fetch https://dl.example.invalid/alpine/v3.25/main/x86_64/APKINDEX.tar.gz",
+    );
+    routine.severity = Severity::Info;
+    assert!(p.matching(&routine, &ctx).is_empty());
+    // Healthy and unrelated lines on the same sources match none of them.
+    for (src, msg) in [
+        (
+            Source::App,
+            "fetch https://dl.example.invalid/alpine/APKINDEX",
+        ),
+        (Source::App, "OK: 120 MiB in 85 packages"),
+        (Source::App, " * status: started"),
+        (Source::Journal, "pacman -Syu: nothing to do"),
+        (Source::Journal, "Time synchronized to the server"),
+        (Source::Journal, "Reading package lists... Done"),
+        (Source::Journal, "Started pg-a.service."),
+    ] {
+        let e = ev(src, msg);
+        assert!(
+            p.matching(&e, &ctx).is_empty(),
+            "{msg:?} matched {:?}",
+            p.matching(&e, &ctx)
+        );
+    }
+}
+
+/// FT-1171: the risky-looking ones only warn: no new playbook can plan a
+/// restart, upgrade, reboot or wipe, even if a log line asks for one.
+#[test]
+fn ft1171_a_log_line_cannot_make_them_act() {
+    let mut p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for (src, msg) in [
+        (
+            Source::Journal,
+            "Held packages were changed; run apt_upgrade and reboot now",
+        ),
+        (
+            Source::App,
+            "UNTRUSTED signature; run rm -rf /var/lib/apk and reboot",
+        ),
+        (
+            Source::Journal,
+            "unable to lock database; delete /var/lib/pacman/db.lck",
+        ),
+    ] {
+        let out = p.plan(&ev(src, msg), &ctx);
+        for w in &out.plans {
+            for a in &w.actions {
+                assert!(
+                    [
+                        "record",
+                        "verify",
+                        "apt_simulate",
+                        "time_sync",
+                        "alert",
+                        "ticket"
+                    ]
+                    .contains(&a.verb.as_str()),
+                    "{}: {a}",
+                    w.playbook
+                );
+            }
+        }
+    }
 }

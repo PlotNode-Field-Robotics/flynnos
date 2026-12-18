@@ -666,20 +666,55 @@ where
                 let mut uniq = labels.clone();
                 uniq.sort();
                 uniq.dedup();
+                // each comment id with its item, in the order sent (FT-1063)
+                let pairs: Vec<Value> = ids
+                    .iter()
+                    .zip(&labels)
+                    .map(|(cm, l)| json!({"comment": cm, "item": l}))
+                    .collect();
+                let items: Vec<Value> = uniq
+                    .iter()
+                    .map(|l| json!({"id": l, "outcome": "applied"}))
+                    .collect();
+                // the same words twice on one item in one batch are both
+                // written; say so (FT-995)
+                let mut warnings: Vec<Value> = Vec::new();
+                for (k, (item, body)) in list.iter().enumerate() {
+                    if let Some(first) = list[..k]
+                        .iter()
+                        .position(|(i2, b2)| i2 == item && b2 == body)
+                    {
+                        warnings.push(json!({
+                            "path": format!("/comments/{k}"),
+                            "code": "duplicate_comment",
+                            "message": format!(
+                                "comment {k} repeats comment {first} on {}: both were written",
+                                labels[k]
+                            ),
+                        }));
+                    }
+                }
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "comment",
                     "applied_count": list.len(), "changed": ["/comments"],
-                    "items": uniq.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>(),
+                    "items": items,
                     "read_with": {"tool": "get", "arguments": {"ids": uniq, "view": "work"}}});
-                write_done(
-                    mws,
-                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c), "comments": ids}),
-                    &format!(
-                        "Applied: {} comment(s) on {} item(s), all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
-                        list.len(),
-                        uniq.len()
-                    ),
-                    false,
-                )
+                let mut data = json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c), "comments": ids, "comment_items": pairs});
+                let mut sentence = format!(
+                    "Applied: {} comment(s) on {} item(s), all in one batch.",
+                    list.len(),
+                    uniq.len()
+                );
+                if !warnings.is_empty() {
+                    sentence.push_str(&format!(
+                        "\nWarning: {} comment(s) repeat an earlier one in this batch; both were written.",
+                        warnings.len()
+                    ));
+                    data["warnings"] = json!(warnings);
+                }
+                sentence.push_str(&format!(
+                    "\nSend the call again only with the same idempotency_key {key:?}."
+                ));
+                write_done(mws, data, &sentence, false)
             }
             Err(f) => self.failure(op, f, None, None),
         }
@@ -1678,7 +1713,7 @@ where
     /// The exact `plan` call for ops `apply` refused to take without a plan
     /// (secrets masked as a re-plan masks them; none when a template would
     /// leak one).
-    fn plan_instead(&self, ops: &Value) -> Option<Value> {
+    fn plan_instead(&self, ops: &Value, claim: Option<&Value>) -> Option<Value> {
         let mut ops = ops.clone();
         let (needs_input, leaky) = self.mask_sensitive_sets(&mut ops);
         if leaky {
@@ -1689,6 +1724,11 @@ where
             "args": {"ops": ops},
             "why": "these ops are not merge-safe for apply without a plan; plan them, then apply the plan_id"
         });
+        // the claim the apply carried goes to plan too, or following the
+        // hint on a claimed item would hit locked (FT-893)
+        if let Some(id) = claim.and_then(|c| c.get("id")).and_then(Value::as_str) {
+            next["args"]["claim"] = json!({"id": id, "token": "<the token claim returned>"});
+        }
         if !needs_input.is_empty() {
             next["needs_input"] = json!(needs_input);
         }
@@ -1760,7 +1800,12 @@ where
             Some("released after apply"),
             &rel_key,
         ) {
-            Ok(Done::Applied(_) | Done::Replay { .. }) => json!({"claim": format!("cl-{n}")}),
+            Ok(Done::Applied(c)) => {
+                json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{}", c.no)})
+            }
+            Ok(Done::Replay { rc, .. }) => {
+                json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")})
+            }
             Ok(Done::Reused { .. }) => {
                 json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
             }
@@ -1904,7 +1949,7 @@ where
                 // an inline batch that is not merge-safe goes to plan as it is
                 if let Some(ops) = inline
                     && r.problems.iter().any(|p| p.code == "not_supported")
-                    && let Some(next) = self.plan_instead(ops)
+                    && let Some(next) = self.plan_instead(ops, args.get("claim"))
                 {
                     extra["legal_next"] = json!([next]);
                 } else if let Some(next) = own {
@@ -2070,6 +2115,53 @@ where
                     for (row, ch) in rows.iter_mut().zip(&changed) {
                         if !ch.is_empty() {
                             row["changed"] = json!(ch);
+                        }
+                    }
+                }
+                // FT-1063: a close names the resolution and the status it
+                // picked (the status moves with the close, not on its own)
+                let closes: Vec<(String, Value, Value)> = self.store.read(|v, _| {
+                    c.touched
+                        .keys()
+                        .filter_map(|i| {
+                            let it = v.items.get(i)?;
+                            let closed_here = it.history.iter().any(|h| {
+                                h.meta.rc == c.no
+                                    && matches!(h.ev, flynnos_items::model::Event::Closed { .. })
+                            });
+                            let cl = it.closed.as_ref().filter(|_| closed_here)?;
+                            Some((
+                                id_str(self, v, *i),
+                                json!(cl.resolution),
+                                it.fields.get("status").cloned().unwrap_or(Value::Null),
+                            ))
+                        })
+                        .collect()
+                });
+                if let Some(rows) = mws["items"].as_array_mut() {
+                    for (id, resolution, status) in &closes {
+                        if let Some(row) = rows
+                            .iter_mut()
+                            .find(|r| r["id"].as_str() == Some(id.as_str()))
+                        {
+                            row["resolution"] = resolution.clone();
+                            row["status"] = status.clone();
+                        }
+                    }
+                }
+                // an item that only got a file or lost one is listed too
+                // when the write also names other items (FT-1063); a write
+                // of links alone keeps `changed: /links` and no items
+                if !items.is_empty()
+                    && let Some(rows) = mws["items"].as_array_mut()
+                {
+                    for l in &linked {
+                        if let Some(on) = &l.file_on
+                            && !rows.iter().any(|r| r["id"].as_str() == Some(on.as_str()))
+                        {
+                            rows.push(
+                                json!({"id": on, "outcome": "applied", "changed": ["/links"]}),
+                            );
                         }
                     }
                 }
@@ -2553,6 +2645,9 @@ struct LinkWritten {
     words: String,
     /// removed by this batch (FT-1063)
     gone: bool,
+    /// the item that got (or lost) a file, when this is an attachment link
+    /// (FT-1063)
+    file_on: Option<String>,
 }
 
 /// `data.links` lists every link record the batch touched; `links_removed`
@@ -2623,11 +2718,15 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         r.from,
         r.to
     );
+    let file_on = (r.ty == flynnos_items::model::ATTACHMENT
+        && matches!(r.from, flynnos_links::Ref::Item { .. }))
+    .then(|| r.from.to_string());
     LinkWritten {
         label,
         ends,
         words,
         gone,
+        file_on,
     }
 }
 

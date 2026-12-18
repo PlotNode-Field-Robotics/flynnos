@@ -16,8 +16,32 @@ const EVENT_LINES: usize = 16;
 /// Would-have evidence lines per incident sent.
 const EVIDENCE_LINES: usize = 8;
 
+/// Most affected parts named to the model.
+const AFFECTED: usize = 8;
+
 const MIN_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MIN_MS;
+
+/// Where an incident is, from what Kora already knows (FT-1177): the
+/// devices it is on, the part that failed first (the suspect, else the
+/// cause's node on the device's dependency map) and the other nodes its
+/// events sit on. Names only; they are made plain and pseudonymised later.
+fn where_it_is(r: &IncidentRecord) -> (Vec<String>, Option<String>, Vec<String>) {
+    let failing = r
+        .cause
+        .suspect
+        .clone()
+        .or_else(|| r.cause.node.clone())
+        .filter(|f| !f.trim().is_empty());
+    let mut affected: Vec<String> = Vec::new();
+    for n in r.events.iter().filter_map(|e| e.node.as_ref()) {
+        if failing.as_deref() != Some(n.as_str()) && !affected.contains(n) {
+            affected.push(n.clone());
+        }
+    }
+    affected.truncate(AFFECTED);
+    (r.devices.clone(), failing, affected)
+}
 
 impl Kora {
     /// Is the explain line on?
@@ -92,12 +116,16 @@ impl Kora {
                 if lines.is_empty() {
                     lines.push(r.title.clone());
                 }
+                let (machines, failing, affected) = where_it_is(r);
                 (
                     r.id.clone(),
                     Input {
                         title: r.title.clone(),
                         lines,
                         known: Vec::new(),
+                        machines,
+                        failing,
+                        affected,
                     },
                 )
             })
@@ -236,5 +264,111 @@ impl Kora {
     /// The `explain` field of an incident (null when there is none).
     pub(crate) fn explain_field(&self, incident: &str) -> serde_json::Value {
         self.explain.view(incident)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::IncidentKind;
+    use kora_core::wire::{Cause, IncidentEvent, Severity, Urgency};
+
+    fn ev(node: Option<&str>, msg: &str) -> IncidentEvent {
+        IncidentEvent {
+            fingerprint: format!("fp-{msg}"),
+            node: node.map(str::to_string),
+            first_ms: 1,
+            last_ms: 1,
+            count: 1,
+            message: msg.into(),
+        }
+    }
+
+    fn record(
+        suspect: Option<&str>,
+        node: Option<&str>,
+        events: Vec<IncidentEvent>,
+    ) -> IncidentRecord {
+        IncidentRecord {
+            id: "inc-test".into(),
+            fingerprint: "fp-test".into(),
+            kind: IncidentKind::Events,
+            devices: vec!["DV-13".into()],
+            title: "media drive left USB".into(),
+            urgency: Urgency::High,
+            severity: Severity::Error,
+            opened_ms: 1,
+            last_ms: 1,
+            closed_ms: None,
+            count: 1,
+            cause: Cause {
+                fingerprint: "fp-cause".into(),
+                node: node.map(str::to_string),
+                message: "usb 2-1: USB disconnect".into(),
+                suspect: suspect.map(str::to_string),
+            },
+            events,
+            playbooks: Vec::new(),
+            would_haves: Vec::new(),
+            cross: None,
+            ticket: None,
+            alerted_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_failing_part_is_the_cause_node_and_the_rest_are_affected() {
+        let r = record(
+            None,
+            Some("media_drive"),
+            vec![
+                ev(Some("media_drive"), "usb 2-1: USB disconnect"),
+                ev(Some("media_mount"), "mnt-media.mount: Failed"),
+                ev(Some("jellyfin"), "files not found"),
+                ev(Some("jellyfin"), "files not found again"),
+                ev(None, "no node"),
+            ],
+        );
+        let (machines, failing, affected) = where_it_is(&r);
+        assert_eq!(machines, ["DV-13"]);
+        assert_eq!(failing.as_deref(), Some("media_drive"));
+        assert_eq!(affected, ["media_mount", "jellyfin"]);
+    }
+
+    #[test]
+    fn a_suspect_wins_over_the_cause_node_and_no_node_means_no_part() {
+        let r = record(Some("media_drive"), Some("media_mount"), vec![]);
+        assert_eq!(where_it_is(&r).1.as_deref(), Some("media_drive"));
+        let r = record(None, None, vec![ev(None, "x")]);
+        let (m, f, a) = where_it_is(&r);
+        assert_eq!(m, ["DV-13"]);
+        assert!(f.is_none() && a.is_empty());
+    }
+
+    #[test]
+    fn the_prompt_names_the_machine_by_placeholder_and_the_part_in_plain_words() {
+        let r = record(
+            None,
+            Some("media_drive"),
+            vec![ev(Some("jellyfin"), "files not found")],
+        );
+        let (machines, failing, affected) = where_it_is(&r);
+        let input = Input {
+            title: r.title.clone(),
+            lines: vec!["usb 2-1: USB disconnect, device number 4".into()],
+            known: vec![Known::new(Kind::Device, &["media box", "DV-13"])],
+            machines,
+            failing,
+            affected,
+        };
+        let p = prepare(&input).unwrap();
+        assert!(
+            p.prompt.user.contains("| machine: DEVICE_1\n"),
+            "{}",
+            p.prompt.user
+        );
+        assert!(p.prompt.user.contains("| failing part: media drive\n"));
+        assert!(p.prompt.user.contains("| also affected: jellyfin\n"));
+        assert!(!p.prompt.user.contains("DV-13") && !p.prompt.user.contains("media box"));
     }
 }

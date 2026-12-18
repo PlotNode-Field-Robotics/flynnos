@@ -86,3 +86,26 @@ fn a_rule_on_a_new_item_points_at_its_create() {
         .unwrap_or_else(|| panic!("{sc}"));
     assert!(p["path"].as_str().unwrap().starts_with("/ops/0"), "{sc}");
 }
+
+#[test]
+fn the_fix_for_a_rule_on_a_create_says_fields_not_set() {
+    let core = core();
+    let a = RecordingDoor::new(&core, agent("a"));
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"task","fields":{"subject":"waits","status":"waiting"}}
+        ]}),
+    );
+    assert!(err, "{sc}");
+    let p = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["message"].as_str().unwrap_or("").contains("waiting_on"))
+        .cloned()
+        .unwrap_or_else(|| panic!("{sc}"));
+    let fix = p["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("\"fields\":{"), "{fix}");
+    assert!(!fix.contains("\"set\""), "{fix}");
+}

@@ -417,6 +417,9 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             match (&fix, ruled) {
                 (Some(f), true) if owner_text => vec![only_owner(f.clone())],
                 (Some(f), true) => vec![json!({"tool": tool, "why": f})],
+                // an upload path refusal is the caller's to fix (a base64
+                // upload or another folder), not an owner matter (FT-1078)
+                (Some(f), false) if tool == "upload" => vec![json!({"tool": tool, "why": f})],
                 _ => vec![only_owner(
                     "only the owner can do this; ask the owner, or do something this connection may".into(),
                 )],
@@ -424,7 +427,15 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         }
         "illegal_state" | "cycle" | "not_supported" => {
             let mut v = Vec::new();
-            if let Some(f) = &fix {
+            // FT-1064: a closed item takes no change until it is reopened;
+            // the refusal carries the exact reopen op
+            if let Some(r) = problem.as_ref().and_then(|p| p.get("reopen")).filter(|r| r.is_object()) {
+                v.push(call(
+                    "plan",
+                    json!({"ops": [r]}),
+                    "reopen it first (a closed item keeps its close time and resolution), then plan the change and close it again".into(),
+                ));
+            } else if let Some(f) = &fix {
                 v.push(json!({"tool": if is_write {tool} else {"get"}, "why": f}));
             }
             // FT-586: nothing to read when the call names no existing item

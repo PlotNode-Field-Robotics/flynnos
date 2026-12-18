@@ -833,13 +833,32 @@ pub fn canon_ref(s: &str) -> std::borrow::Cow<'_, str> {
     s.into()
 }
 
-/// Store every ref field of `kind` in `fields` canonically (see [`canon_ref`]).
+/// Store every ref field of `kind` in `fields` canonically (see [`canon_ref`]);
+/// also a checklist given as strings and a slug given as `owner/name`.
 pub fn canon_refs(kind: &KindSpec, fields: &mut FieldMap) {
     fn walk(ty: &FieldType, v: &mut Value) {
         match (ty, v) {
             (FieldType::Ref { .. }, Value::String(s)) => {
                 if let std::borrow::Cow::Owned(c) = canon_ref(s) {
                     *s = c;
+                }
+            }
+            // FT-1064: a checklist sent as plain strings is the same list
+            // with nothing done yet
+            (FieldType::Checklist { .. }, Value::Array(a)) => {
+                for e in a.iter_mut() {
+                    if let Value::String(t) = e {
+                        *e = serde_json::json!({"text": std::mem::take(t), "done": false});
+                    }
+                }
+            }
+            // FT-1064: `owner/name` names the repository by its slug `name`
+            (FieldType::Slug, Value::String(s)) => {
+                if let Some((owner, name)) = s.split_once('/')
+                    && is_slug(&owner.to_lowercase())
+                    && is_slug(&name.to_lowercase())
+                {
+                    *s = name.to_lowercase();
                 }
             }
             (FieldType::Sensitive(t), v) => walk(t, v),
