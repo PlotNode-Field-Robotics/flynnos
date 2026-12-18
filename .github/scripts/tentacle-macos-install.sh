@@ -218,8 +218,13 @@ plutil -replace ProgramArguments.2 -string \
 plutil -replace ThrottleInterval -integer 2 "$w/test.plist"
 sudo install -o root -g wheel -m 0644 "$w/test.plist" "/Library/LaunchDaemons/$TEST_JOB.plist"
 sudo launchctl bootstrap system "/Library/LaunchDaemons/$TEST_JOB.plist"
-wait_for 30 "the test log job running" running "$TEST_JOB"
-tp1=$(job_field "$TEST_JOB" pid)
+# The job may already have started and been stopped again (it is killed at
+# the 64 KiB limit by design, and a loaded runner can be slow to show the
+# brief "running" state): it has started once launchd counts a run.
+started() { running "$1" || [ "$(job_field "$1" runs)" -ge 1 ] 2> /dev/null; }
+wait_for 60 "the test log job running (or run once)" started "$TEST_JOB"
+r1=$(job_field "$TEST_JOB" runs)
+r1=${r1:-0}
 sleep 2
 fill() { # fill UNTIL-COMMAND...: log 2 KiB lines until the command succeeds (90 s)
   local pad end=$((SECONDS + 90)) i=0
@@ -231,7 +236,8 @@ fill() { # fill UNTIL-COMMAND...: log 2 KiB lines until the command succeeds (90
     sleep 0.05
   done
 }
-fill bash -c "[ \"\$(sudo launchctl print system/$TEST_JOB | awk '\$1 == \"pid\" { print \$3; exit }')\" != '$tp1' ]"
+# The log job is stopped at the limit and launchd counts a new run.
+fill bash -c "[ \"\$(sudo launchctl print system/$TEST_JOB | awk '\$1 == \"runs\" { print \$3; exit }')\" -gt '$r1' ]"
 sudo launchctl print "system/$TEST_JOB" | grep -iE 'last exit|terminat|runs' || true
 grep -qiE 'file size|signal = 25|SIGXFSZ' <<< "$(sudo launchctl print "system/$TEST_JOB")" \
   || echo "note: launchd did not name SIGXFSZ as the last exit (see above)"
