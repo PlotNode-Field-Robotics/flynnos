@@ -287,11 +287,15 @@ fn edits(a: &str, b: &str) -> usize {
 /// A tag without hyphens and a trailing `s`.
 fn stem(t: &str) -> String {
     let x: String = t.chars().filter(|c| *c != '-').collect();
+    // plural endings: batteries and batterys both become battery (FT-996)
+    if let Some(r) = x.strip_suffix("ies").filter(|r| !r.is_empty()) {
+        return format!("{r}y");
+    }
     x.strip_suffix('s').map(str::to_owned).unwrap_or(x)
 }
 
 /// How alike two different tags are (§4.4): 0.95 when they match after
-/// dropping hyphens and a trailing `s`; else `1 - d/len` when within edit
+/// dropping hyphens and a plural ending (`s`, `ies` as `y`); else `1 - d/len` when within edit
 /// distance 2 (two edits only when the longer tag has 10+ letters) and the
 /// distance is under half the longer tag; else none.
 pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
@@ -962,6 +966,9 @@ mod tests {
         // FT-996: two real words nine letters long, two edits apart
         assert!(tag_similarity("analysis", "analytics").is_none());
         assert!(tag_similarity("analytics", "analytic").is_some());
+        // a plural typo of y-words still warns
+        assert!(tag_similarity("batterys", "batteries").is_some());
+        assert!(tag_similarity("batteries", "battery").is_some());
         assert!(tag_similarity("home", "vehicles").is_none());
         assert!(tag_similarity("home", "home").is_none());
     }
