@@ -878,12 +878,29 @@ where
             // itself, and the pages that mention it (FT-976)
             _ if id.starts_with("@rule/") || id.starts_with("@gem/rules/") => {
                 let want = id.rsplit('/').next().unwrap_or("");
-                let r = self
+                let Some(r) = self
                     .tron
                     .rules()
                     .rules()
                     .iter()
-                    .find(|r| r.id.eq_ignore_ascii_case(want))?;
+                    .find(|r| r.id.eq_ignore_ascii_case(want))
+                else {
+                    // not a clu rule: a rule record by its id (RL-49) or its
+                    // code (RULE-S-08), the ones other rules cite (FT-976)
+                    return self.store.read(|v, now| {
+                        let it = v.items.values().find(|it| {
+                            it.kind == "rule"
+                                && !it.voided
+                                && (id_str(self, v, it.id).eq_ignore_ascii_case(want)
+                                    || it
+                                        .fields
+                                        .get("code")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|c| c.eq_ignore_ascii_case(want)))
+                        })?;
+                        Some(self.item_json(v, it, "full", sel, now))
+                    });
+                };
                 let pages: Vec<String> = crate::gem_pages::all()
                     .iter()
                     .filter(|p| p.part_of.is_none() && p.body.contains(r.id))

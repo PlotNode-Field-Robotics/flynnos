@@ -1174,3 +1174,49 @@ fn void_with_unlink_takes_attachment_links_too() {
         .read(|v, _| (v.blob_attachments(&hash).len(), v.blobs.contains_key(&hash)));
     assert_eq!((links, stored), (0, true));
 }
+
+/// FT-893: attach adds one file link and edits nothing, so apply takes it
+/// without a plan; a version guard on it still needs a plan.
+#[test]
+fn an_attach_applies_inline_without_a_plan() {
+    let t = t_with("inline", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000070")["data"]["blobs"][0]["blob"].clone();
+    let r = t.ok(
+        "apply",
+        json!({"ops":[{"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"}],
+               "idempotency_key":"key-att-000070"}),
+    );
+    assert_eq!(r["mws"]["outcome"], "applied", "{r}");
+    let g = t.ok("get", json!({"ids": ["FT-3"], "view": "full"}));
+    assert_eq!(g["items"][0]["attachments"][0]["filename"], "a.png", "{g}");
+    // with an expected_version it is a guarded write: plan first
+    let (e, err, _) = t.call(
+        "apply",
+        json!({"ops":[{"op":"attach","id":"FT-3","blob":blob,"filename":"b.png","expected_version":"v:1"}],
+               "idempotency_key":"key-att-000071"}),
+    );
+    assert!(err, "{e}");
+}
+
+/// FT-1063: a link a batch removed is named in `links_removed`, not only
+/// listed beside the ones it added.
+#[test]
+fn a_detach_answer_names_the_removed_link() {
+    let t = t_with("gone", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000080")["data"]["blobs"][0]["blob"].clone();
+    let a = t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"}]),
+        "key-att-000080",
+    );
+    assert!(a["data"].get("links_removed").is_none(), "{a}");
+    let lk =
+        t.ok("get", json!({"ids": ["FT-3"], "view": "work"}))["items"][0]["attachments"][0]["lk"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let d = t.apply(json!([{"op":"detach","link":lk}]), "key-det-000080");
+    assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
+    assert_eq!(d["data"]["links"], json!([lk]), "{d}");
+}

@@ -1361,6 +1361,8 @@ where
             let ok = match name {
                 "capture" | "create" | "comment" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
+                // adds one file link and edits nothing (FT-893)
+                "attach" => !has("expected_version") && !has("targets") && !has("where"),
                 // one guarded field update (FT-343), close or reopen (FT-946)
                 "update" | "close" | "reopen" => Self::is_inline_update(ops),
                 // a plugin op on append-only kinds only (record_meter):
@@ -1393,7 +1395,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1454,6 +1456,10 @@ where
                         || (is_capture_op && flynnos_items::plan::is_capture_shape(schema, &so.op))
                 }
                 flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
+                // an attach is a link of type attachment to a blob (FT-893)
+                flynnos_items::plan::Op::Link { expected, ty, .. } => {
+                    expected.is_none() && ty == "attachment"
+                }
                 // the one guarded update the request check let through: the
                 // planner below still refuses a stale version, a held item,
                 // a rule break or a sensitive field exactly as plan does
