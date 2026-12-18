@@ -42,12 +42,17 @@ device_id: DV-0                                  # this device's FlynnOS id
 kora_url: https://kora.example.test:8443         # Kora's base URL, https only
 kora_public_key: 0000...0000                     # Kora's ed25519 public key, 64 hex
 kora_ca_cert: ""                                 # optional: Kora's CA certificate (PEM)
+quiet_ssh_sources: []                            # optional: peer addresses to ignore
 ```
 
 - `device_id`, `kora_url` and `kora_public_key` have no default: the app will not
   start until they are set.
 - `kora_public_key` and `kora_ca_cert` are **public values, not secrets**. Leave
   `kora_ca_cert` empty when Kora's certificate is from a public CA.
+- `quiet_ssh_sources` is a list of peer addresses (digits, hex, `.`, `:`, `*`)
+  whose SSH "Connection closed/reset by ADDR port N [preauth]" lines are
+  dropped: a health check that connects and leaves. Empty (the default) drops
+  nothing. Lines that name a user, and warnings, are always kept.
 - On start the app writes `/data/tentacle.toml` from these options and the
   shipped HA profile (`crates/tentacle/dist/ha-app/tentacle.ha-app.toml`), checks
   it, and stops with a clear log line if anything is wrong.
