@@ -1396,7 +1396,6 @@ mod ledger_writes {
         assert_eq!(rows[0]["pr"], 2);
         assert_eq!(rows[0]["state"], "conflicting");
         assert_eq!(rows[0]["ft"], json!(["FT-7"]));
-        assert_eq!(rows[0]["branch"], "b-2");
         assert_eq!(rows[0]["age_h"], 48);
         assert_eq!(rows[1]["pr"], 3);
         assert_eq!(rows[1]["state"], "behind");

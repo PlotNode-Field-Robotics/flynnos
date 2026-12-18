@@ -1221,8 +1221,7 @@ impl Periscope {
                                "title": clean(&p.title),
                                "state": if state == "dirty" { "conflicting" } else { "behind" },
                                "age_h": (now_ms - p.created_ms) / 3_600_000,
-                               "ft": p.refs.iter().take(5).map(|r| clean(r)).collect::<Vec<_>>(),
-                               "branch": clean(&p.branch)}),
+                               "ft": p.refs.iter().take(5).map(|r| clean(r)).collect::<Vec<_>>()}),
                     ));
                 }
             }
@@ -1365,7 +1364,7 @@ impl Periscope {
                         "open_prs": s.open.iter().map(|p| json!({
                             "pr": p.number, "title": p.title, "draft": p.draft,
                             "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
-                            "created": p.created_ms, "branch": p.branch,
+                            "created": p.created_ms,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
@@ -1490,11 +1489,7 @@ impl Periscope {
                         number: x["pr"].as_u64()?,
                         title: str_of(x, "title"),
                         author: String::new(),
-                        branch: x["branch"]
-                            .as_str()
-                            .filter(|b| valid_branch(b))
-                            .unwrap_or("")
-                            .to_string(),
+                        branch: String::new(),
                         draft: x["draft"].as_bool().unwrap_or(false),
                         state: "open",
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
