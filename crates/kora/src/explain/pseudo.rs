@@ -264,6 +264,39 @@ pub struct Pseudonymiser {
     names: Vec<(String, String)>,
 }
 
+/// A name as people and logs write it: `media box`, `media-box`, `media_box`,
+/// `media.box` and `mediabox` are all the same device. Lower case.
+fn name_variants(name: &str) -> Vec<String> {
+    let l = name.to_ascii_lowercase();
+    let words: Vec<&str> = l
+        .split([' ', '-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut v = vec![l.clone()];
+    if words.len() > 1 {
+        for sep in ["", " ", "-", "_", "."] {
+            v.push(words.join(sep));
+        }
+    }
+    v.retain(|n| n.len() >= MIN_NAME);
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// May a known name at `at..end` be taken as the name? A name of three
+/// characters or more counts wherever it stands, glued to anything
+/// (`zelda_backup`, `bench2`, `DV-97_x`): leaking a real name is worse than
+/// masking part of a longer word. A two-character name needs a non-letter
+/// on each side, so it does not hide inside ordinary words.
+fn name_hit(text: &str, at: usize, end: usize) -> bool {
+    if end - at >= 3 {
+        return true;
+    }
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphabetic());
+    !letter(text[..at].chars().next_back()) && !letter(text[end..].chars().next())
+}
+
 /// Debug shows how many placeholders there are, never what they stand for.
 impl std::fmt::Debug for Pseudonymiser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -283,9 +316,10 @@ impl Pseudonymiser {
             let Some(first) = names.first() else { continue };
             let ph = p.placeholder(k.kind, &first.to_ascii_lowercase(), Some(first.as_str()));
             for n in &names {
-                let l = n.trim().to_ascii_lowercase();
-                p.forward.insert((k.kind, l.clone()), ph.clone());
-                p.names.push((l, ph.clone()));
+                for l in name_variants(n.trim()) {
+                    p.forward.insert((k.kind, l.clone()), ph.clone());
+                    p.names.push((l, ph.clone()));
+                }
             }
         }
         p.names
@@ -438,10 +472,7 @@ impl Pseudonymiser {
                 for (name, ph) in &self.names {
                     if lower[i..].starts_with(name.as_str()) {
                         let end = i + name.len();
-                        if s.is_char_boundary(end)
-                            && !alnum_at(s, i, true)
-                            && !alnum_at(s, end, false)
-                        {
+                        if s.is_char_boundary(end) && name_hit(s, i, end) {
                             out.push_str(ph);
                             i = end;
                             continue 'scan;
@@ -491,13 +522,16 @@ impl Pseudonymiser {
         if p.token.find_iter(text).any(|m| serial_like(m.as_str())) {
             return Some("a serial-like token");
         }
+        // our own placeholders are not names, even if a name is a piece of one
+        let bare = p.placeholder_in.replace_all(text, " ");
+        let text = bare.as_ref();
         let lower = text.to_ascii_lowercase();
         for (name, _) in &self.names {
             let mut from = 0;
             while let Some(i) = lower[from..].find(name.as_str()) {
                 let at = from + i;
                 let end = at + name.len();
-                if !alnum_at(text, at, true) && !alnum_at(text, end, false) {
+                if name_hit(text, at, end) {
                     return Some("a known name");
                 }
                 from = at + 1;
@@ -654,6 +688,42 @@ mod tests {
                 .is_none()
         );
         assert!(p.leak("DEVICE_1 lost IP_2 at SERIAL_3").is_none());
+    }
+
+    #[test]
+    fn names_glued_to_underscores_and_digits_are_masked_and_caught() {
+        let mut p = Pseudonymiser::new(&[
+            Known::new(Kind::Device, &["media box", "DV-97"]),
+            Known::new(Kind::Device, &["bench", "DV-4"]),
+            Known::new(Kind::User, &["zelda"]),
+        ]);
+        let out = p.apply(
+            "zelda_backup bench_ssd media_box_2 DV-97_x mediabox Media-Box bench2 /mnt/zelda1",
+        );
+        for bad in ["zelda", "bench", "media", "DV-97", "Box"] {
+            assert!(!out.contains(bad), "{bad} in {out}");
+        }
+        assert_eq!(p.leak(&out), None, "{out}");
+        // what the leak check sees even if a rule missed it
+        for raw in [
+            "zelda_backup",
+            "bench_ssd",
+            "media_box_2",
+            "DV-97_x",
+            "xbench9",
+            "the Media-Box",
+        ] {
+            assert_eq!(p.leak(raw), Some("a known name"), "{raw}");
+        }
+        // placeholders are never taken for a name
+        let q = Pseudonymiser::new(&[Known::new(Kind::User, &["vice"])]);
+        assert_eq!(q.leak("DEVICE_1 and USER_2"), None);
+    }
+
+    #[test]
+    fn a_two_letter_name_does_not_hide_inside_words() {
+        let mut p = Pseudonymiser::new(&[Known::new(Kind::Device, &["pi"])]);
+        assert_eq!(p.apply("pipeline pi_2 api"), "pipeline DEVICE_1_2 api");
     }
 
     #[test]
