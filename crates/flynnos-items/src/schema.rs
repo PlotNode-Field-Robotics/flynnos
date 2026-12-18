@@ -396,6 +396,18 @@ pub trait Schema: Send + Sync {
     /// stands (with its history), `None` for an item made in this plan.
     /// Default: nothing.
     fn fill(&self, _kind: &KindSpec, _before: Option<&ItemState>, _fields: &mut FieldMap) {}
+    /// Like [`Schema::fill`] for an item a plan creates, with the time now
+    /// (ms): the model may set a field the caller left out and say so in a
+    /// warning (`path` points at the item's fields). Default: nothing.
+    fn fill_at(
+        &self,
+        _kind: &KindSpec,
+        _now: i64,
+        _fields: &mut FieldMap,
+        _path: &str,
+    ) -> Vec<Warning> {
+        Vec::new()
+    }
     /// The status a `reopen` puts back, if the kind keeps one (default none).
     fn reopen_status(&self, _kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         None

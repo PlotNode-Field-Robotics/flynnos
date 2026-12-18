@@ -4248,6 +4248,10 @@ impl<'a> Sim<'a> {
         }
         crate::schema::canon_refs(&ks, &mut with_defaults);
         self.schema.fill(&ks, None, &mut with_defaults);
+        let filled =
+            self.schema
+                .fill_at(&ks, self.now, &mut with_defaults, &format!("{path}/fields"));
+        self.warnings.extend(filled);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
         let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);

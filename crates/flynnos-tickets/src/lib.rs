@@ -233,6 +233,10 @@ fn handed_row(view: &View, it: &ItemState, prov: &str, now: i64) -> Value {
     r
 }
 
+/// The tag that puts a ticket on the 48 hour clock (FT-1126).
+pub const SECURITY_TAG: &str = "security";
+const SECURITY_DUE_MS: i64 = 48 * 3_600_000;
+
 /// Most stalled rows a brief lists (the total is always given).
 const STALLED_CAP: usize = 50;
 
@@ -780,6 +784,33 @@ impl Schema for TicketSchema {
                 .unwrap_or(d.open_status())
                 .to_owned(),
         )
+    }
+    /// FT-1126 (Bosun): a ticket tagged `security` made with no due date
+    /// gets one 48 hours out, and the plan says so.
+    fn fill_at(
+        &self,
+        kind: &KindSpec,
+        now: i64,
+        fields: &mut FieldMap,
+        path: &str,
+    ) -> Vec<Warning> {
+        let tagged = fields
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(SECURITY_TAG)));
+        let has_due = fields.get("due").is_some_and(|d| !d.is_null());
+        if !tagged || has_due || kind.field("due").is_none() || kinds::def(&kind.name).is_none() {
+            return Vec::new();
+        }
+        let due = (self.day)(now + SECURITY_DUE_MS);
+        fields.insert("due".into(), json!(due));
+        vec![Warning::new(
+            format!("{path}/due"),
+            "security_due_set",
+            format!(
+                "Bosun: a security ticket needs a due date; set to {due} (48 h out). Change it if it is wrong"
+            ),
+        )]
     }
     fn brief(&self, view: &View, now: i64, limit: usize, since: Option<u64>) -> FieldMap {
         let mut needs = Vec::new();
