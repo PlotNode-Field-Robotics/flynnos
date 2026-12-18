@@ -348,7 +348,11 @@ impl Schema for TicketSchema {
                     "invalid_argument",
                     format!("{c:?} is not a category code (area or area.sub)"),
                 )
-                .fix("see get @categories; unsorted is always allowed"),
+                .fix(if kinds::valid_code(&c.trim().to_ascii_lowercase()) {
+                    "codes are lower-case with no spaces: use the lower-case form (see get @categories)"
+                } else {
+                    "see get @categories; unsorted is always allowed"
+                }),
             );
         }
         if let Some(sub) = fields.get("subject").and_then(Value::as_str)

@@ -1093,7 +1093,11 @@ where
                             .iter()
                             .map(|k| k.name.as_str())
                             .collect();
-                        format!("unknown kind {x:?}; kinds: {}", names.join(", "))
+                        format!(
+                            "unknown kind {x:?}{}; kinds: {}",
+                            flynnos_items::query::kind_hint(&**self.store.schema(), x),
+                            names.join(", ")
+                        )
                     };
                     listed = true;
                     errs.push(aerr(&format!("/kinds/{i}"), msg));
