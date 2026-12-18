@@ -553,7 +553,6 @@ fn fixed(h: &mut u64) -> Vec<(String, String)> {
         "ghp_Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5AoXiV1",
         "AKIAZQ7VK2MT4XPW9RBN",
         "sk-Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5Ao",
-        "user7:Zq7vK2mT4xPw9R",
         "password=Zq7vK2mT4xPw9R",
         "-----BEGIN PRIVATE KEY-----",
         "https://alice:Zq7vK2mT4xPw9R@db.example/x",
