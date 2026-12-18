@@ -799,7 +799,12 @@ fn the_corpus_scrubs_the_way_it_did() {
     let got = corpus_digests();
     // Blessed from a run on the code at the time of FT-1170 (read through
     // for leaks first; see the leak checks above and in `fixed`).
-    let want: [u64; 4] = [0, 0, 0, 0];
+    let want: [u64; 4] = [
+        0xab63_7541_6861_d69e,
+        0x3ebd_9fd9_c7c9_da99,
+        0x431b_673b_50bd_af17,
+        0x9346_18f5_7437_0eab,
+    ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
 }
 
