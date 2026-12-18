@@ -246,6 +246,62 @@ pub fn github_block(state: &std::path::Path, since_ms: i64, now_ms: i64) -> Opti
     Some(p.brief_section(since_ms, now_ms, None))
 }
 
+/// The most rows `check_live` lists.
+pub const CHECK_LIVE_ROWS: usize = 10;
+
+/// Bosun's `check_live` block (FT-1123): the tickets whose merge the
+/// deployed build holds (PERISCOPE saw it) and that are still open, so the
+/// live check is still due. Each row shows the ticket's own acceptance items
+/// that are not ticked yet, as what to check. `None` when there are none.
+/// Closing is for an agent or Flynn, after the check.
+pub fn check_live_block(
+    v: &View,
+    schema: &dyn flynnos_items::schema::Schema,
+    state: &std::path::Path,
+) -> Option<Value> {
+    let saved: Value = serde_json::from_str(&read_periscope_state(state)?).ok()?;
+    let p = flynnos_periscope::Periscope::from_saved(&saved);
+    let mut rows: Vec<(i64, Value)> = Vec::new();
+    for t in p.tracks().iter().filter(|t| t.live_ms.is_some()) {
+        let Some(it) = parse_id(schema, &t.ticket)
+            .ok()
+            .and_then(|id| v.items.get(&id))
+            .filter(|it| it.closed.is_none() && !it.voided)
+        else {
+            continue;
+        };
+        let todo: Vec<String> = it
+            .fields
+            .get("acceptance")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|a| a["done"] != true)
+            .filter_map(|a| a["text"].as_str())
+            .take(3)
+            .map(flynnos_periscope::clean)
+            .collect();
+        let live = t.live_ms.unwrap_or(0);
+        rows.push((
+            live,
+            json!({"id": t.ticket, "title": title_of(it),
+                   "pr": format!("{}#{}", t.repo, t.pr),
+                   "live_at": live, "deployed": t.deployed,
+                   "check": todo}),
+        ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|(at, _)| *at);
+    let total = rows.len();
+    Some(json!({
+        "note": "Bosun: merged and live on ARCADE, not yet checked. Check each, then close it or say what failed. PERISCOPE never closes.",
+        "total": total,
+        "items": rows.into_iter().take(CHECK_LIVE_ROWS).map(|(_, r)| r).collect::<Vec<_>>(),
+    }))
+}
+
 /// The default `[records].rule_scopes`: the Claude surfaces that plan get the
 /// `pm` rules, the code surfaces get the `code` rules, everyone else `all`.
 pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
@@ -1030,6 +1086,13 @@ where
             .and_then(|p| github_block(p, prior_brief_ms.unwrap_or(0), g.now))
         {
             o.push("github", gh);
+        }
+        // Bosun (FT-1123): live on ARCADE, check due
+        if let Some(cl) = cfg.periscope_state.as_deref().and_then(|p| {
+            self.store
+                .read(|v, _| check_live_block(v, &**self.store.schema(), p))
+        }) {
+            o.push("check_live", cl);
         }
         // Kora (FT-793): open incidents, quiet devices, today's would-haves
         if let Some(k) = &cfg.kora {

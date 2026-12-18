@@ -1274,6 +1274,87 @@ mod ledger_writes {
     }
 
     #[test]
+    fn a_deploy_stamp_and_a_compare_reply_are_read_strictly() {
+        assert_eq!(
+            parse_stamp("DeadBeefCafe 1699000000\n").as_deref(),
+            Some("deadbeefcafe")
+        );
+        for bad in ["", "zz 1", "abc 1", "main 1", "\n"] {
+            assert_eq!(parse_stamp(bad), None, "{bad:?}");
+        }
+        assert_eq!(compare_holds(r#"{"status":"ahead"}"#), Some(true));
+        assert_eq!(compare_holds(r#"{"status":"identical"}"#), Some(true));
+        assert_eq!(compare_holds(r#"{"status":"behind"}"#), Some(false));
+        assert_eq!(compare_holds(r#"{"status":"diverged"}"#), Some(false));
+        assert_eq!(compare_holds("{}"), None);
+        assert_eq!(compare_holds("junk"), None);
+    }
+
+    #[test]
+    fn a_merge_is_followed_until_the_deployed_build_holds_it() {
+        let (mut p, ev) = watched();
+        assert_eq!(ev.len(), 2);
+        // PR 1 merged and names FT-5 and FT-7
+        let tracked: Vec<(&str, u64)> = p
+            .tracks()
+            .iter()
+            .map(|t| (t.ticket.as_str(), t.pr))
+            .collect();
+        assert_eq!(tracked, [("FT-5", 1), ("FT-7", 1)]);
+        let merge = format!("abc{:037x}", 1);
+        let (old, new) = ("1111111111111111", "2222222222222222");
+        let mut gh = Fake::default();
+        gh.put(
+            format!("/repos/example/app/compare/{merge}...{old}"),
+            json!({"status": "behind"}).to_string(),
+        );
+        gh.put(
+            format!("/repos/example/app/compare/{merge}...{new}"),
+            json!({"status": "ahead"}).to_string(),
+        );
+        // the old build does not hold it; asking again about the same build is free
+        assert!(p.check_deployed(&mut gh, old, 5_000).is_empty());
+        let calls = gh.calls;
+        assert!(p.check_deployed(&mut gh, old, 6_000).is_empty());
+        assert_eq!(gh.calls, calls);
+        assert!(
+            writes_for(&p, &[], None)
+                .iter()
+                .all(|(k, _)| !k.starts_with("live:"))
+        );
+        // the new build does: both tickets go live, once
+        let live = p.check_deployed(&mut gh, new, 7_000);
+        assert_eq!(live.len(), 2);
+        assert!(p.check_deployed(&mut gh, new, 8_000).is_empty());
+        let w = writes_for(&p, &[], None);
+        let lives: Vec<&(String, Write)> =
+            w.iter().filter(|(k, _)| k.starts_with("live:")).collect();
+        assert_eq!(lives.len(), 2);
+        assert_eq!(lives[0].0, "live:FT-5:example/app#1");
+        assert!(matches!(&lives[0].1, Write::Comment { ticket, body }
+            if ticket == "FT-5" && body.starts_with("live on ARCADE at sha 222222222222")));
+        // it survives a restart (brief reads the saved file)
+        let q = Periscope::from_saved(&p.to_json());
+        assert_eq!(q.tracks(), p.tracks());
+        assert!(q.tracks().iter().all(|t| t.live_ms == Some(7_000)));
+        // GitHub not knowing the commit (404) or failing does not make it live
+        let (mut p, _) = watched();
+        let mut none = Fake::default();
+        assert!(p.check_deployed(&mut none, new, 1).is_empty());
+        let mut down = Fake {
+            fail: Some("compare".into()),
+            ..Fake::default()
+        };
+        let (mut p2, _) = watched();
+        assert!(p2.check_deployed(&mut down, new, 1).is_empty());
+        assert!(
+            p2.tracks()
+                .iter()
+                .all(|t| t.live_ms.is_none() && t.deployed.is_none())
+        );
+    }
+
+    #[test]
     fn ticket_ids_are_checked() {
         for ok in ["FT-1", "FT-123456789"] {
             assert!(valid_ticket(ok), "{ok}");

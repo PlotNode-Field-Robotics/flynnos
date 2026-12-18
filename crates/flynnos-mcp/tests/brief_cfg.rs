@@ -570,3 +570,72 @@ fn the_portal_origin_survives_the_settings_file_and_only_a_valid_one() {
         assert_eq!(BriefFile::from_json(&j).portal_origin, None, "{bad}");
     }
 }
+
+/// Bosun (FT-1123): `check_live` lists a ticket whose merge the deployed
+/// build holds while it is open, and nothing for a ticket that is not there.
+#[test]
+fn brief_lists_open_tickets_that_are_live_and_not_checked() {
+    let data = tmp("check-live");
+    let state = data.join("state.json");
+    let mut st = periscope_state();
+    let track = |ticket: &str, pr: u64, live: Value| {
+        json!({"ticket": ticket, "repo": "example/app", "pr": pr,
+               "sha": "abc0000000000000000000000000000000000001", "merged": 9_000_000,
+               "live": live, "deployed": "def0000000000000000000000000000000000002"})
+    };
+    st["tracks"] = json!([
+        track("FT-1", 5, json!(9_500_000)),
+        // merged, deploy not there yet: not listed
+        track("FT-2", 6, Value::Null),
+        // live, but no such ticket: not listed
+        track("FT-9", 7, json!(9_600_000)),
+    ]);
+    std::fs::write(&state, st.to_string()).unwrap();
+    let f = BriefFile {
+        periscope_state: Some(state.clone()),
+        gate: GateMode::Off,
+        ..file()
+    };
+    let c = core(build(&f, None));
+    let who = Ident {
+        actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let p = c.call(
+        "plan",
+        json!({"ops": [
+            {"op": "create", "kind": "task", "fields": {"title": "one", "status": "todo"}},
+            {"op": "create", "kind": "task", "fields": {"title": "two", "status": "todo"}}
+        ]})
+        .as_object()
+        .cloned(),
+        &who,
+    );
+    assert_ne!(p.is_error, Some(true), "{:?}", p.structured_content);
+    let plan_id = p.structured_content.unwrap()["plan_id"].clone();
+    let a = c.call(
+        "apply",
+        json!({"plan_id": plan_id, "idempotency_key": "key-live-0001"})
+            .as_object()
+            .cloned(),
+        &who,
+    );
+    assert_ne!(a.is_error, Some(true), "{:?}", a.structured_content);
+    let sc = brief(&c, "desk-a");
+    let cl = &sc["check_live"];
+    assert_eq!(cl["total"], 1, "{sc}");
+    assert_eq!(cl["items"][0]["id"], "FT-1");
+    assert_eq!(cl["items"][0]["pr"], "example/app#5");
+    assert!(cl["note"].as_str().unwrap().contains("Bosun"));
+    // no state file configured: no block
+    assert!(
+        brief(&core(build(&file(), None)), "desk-a")
+            .get("check_live")
+            .is_none()
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}

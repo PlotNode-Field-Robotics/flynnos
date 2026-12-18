@@ -549,6 +549,7 @@ mod tests {
         cfg.ledger = Some(crate::config::LedgerCfg {
             door: vec!["/bin/false".into()],
             events_ticket: None,
+            deploy_state: None,
         });
         assert_eq!(queue(&cfg, &p, &[], 0), 1);
         assert_eq!(queue(&cfg, &p, &[], 0), 0, "already waiting");
