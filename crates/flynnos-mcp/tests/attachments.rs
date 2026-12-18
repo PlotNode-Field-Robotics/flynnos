@@ -1253,7 +1253,44 @@ fn a_detach_answer_names_the_removed_link() {
             .to_owned();
     let d = t.apply(json!([{"op":"detach","link":lk}]), "key-det-000080");
     assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
-    assert_eq!(d["data"]["links"], json!([lk]), "{d}");
+    // FT-1063: the removed link is in links_removed only, not in links
+    assert!(d["data"].get("links").is_none(), "{d}");
+}
+
+/// FT-1063: a batch that adds one link and removes another lists each once.
+#[test]
+fn links_lists_only_what_was_added() {
+    let t = t_with("addgone", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000081")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"}]),
+        "key-att-000081",
+    );
+    let lk =
+        t.ok("get", json!({"ids": ["FT-3"], "view": "work"}))["items"][0]["attachments"][0]["lk"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let second = t.ok(
+        "upload",
+        json!({"files": [{"text": "second file", "filename": "b.txt"}], "idempotency_key": "key-up-000082"}),
+    )["data"]["blobs"][0]["blob"]
+        .clone();
+    let p = t.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"attach","id":"FT-3","blob":second,"filename":"b.txt"},
+            {"op":"detach","link":lk}]}),
+    );
+    let d = t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-att-000082"}),
+    );
+    assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
+    let added = d["data"]["links"].as_array().unwrap();
+    assert_eq!(added.len(), 1, "{d}");
+    assert_ne!(added[0], json!(lk), "{d}");
 }
 
 /// FT-995: the attach row says attach, with the file name, and is not

@@ -71,3 +71,56 @@ fn a_claim_after_a_create_does_not_block_its_undo() {
     let (sc, err) = a.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
     assert!(!err, "{sc}");
 }
+
+/// FT-1004: a link someone already removed does not block the undo of the
+/// rest of the receipt; it is named under `skipped`.
+#[test]
+fn a_link_already_removed_does_not_block_the_rest_of_an_undo() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let x = a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo"}),
+        "k-uc-0001",
+    );
+    let y = a.make_item("task", json!({"title":"beta","status":"todo"}), "k-uc-0002");
+    let z = a.make_item(
+        "task",
+        json!({"title":"gamma","status":"todo"}),
+        "k-uc-0003",
+    );
+    let plan = a.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"link","from":x,"type":"blocks","to":y},
+            {"op":"link","from":x,"type":"relates","to":z}]}),
+    );
+    let made = a.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-uc-0004"}),
+    );
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_link = made["data"]["links"][0].as_str().unwrap().to_owned();
+    // someone else removes the first link before the undo
+    let b = RecordingDoor::new(&core, agent("b"));
+    let p = b.ok("plan", json!({"ops":[{"op":"unlink","link":first_link}]}));
+    b.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-uc-0005"}),
+    );
+    let (sc, err) = a.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    assert!(!err, "{sc}");
+    let row = sc["preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["op"] == "undo")
+        .cloned()
+        .unwrap_or_else(|| panic!("no undo row: {sc}"));
+    assert_eq!(row["skipped"].as_array().unwrap().len(), 1, "{sc}");
+    assert_eq!(row["skipped"][0]["link"], json!(first_link), "{sc}");
+    assert_eq!(row["inverse"].as_array().unwrap().len(), 1, "{sc}");
+}

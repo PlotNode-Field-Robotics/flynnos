@@ -1442,11 +1442,14 @@ where
         it.history.first().map(|h| &h.meta)
     }
 
-    /// The newest checkpoint of the focus project, else of the principal.
+    /// The newest checkpoint of the focus project, else this session's own
+    /// (FT-970: a fresh session of the same agent starts with none; a
+    /// principal without sessions is judged by its agent).
     pub(crate) fn card_checkpoint(
         &self,
         v: &View,
         agent: Option<&str>,
+        sid: Option<&str>,
         focus: Option<&str>,
     ) -> Option<String> {
         let newest = |keep: &dyn Fn(&ItemState) -> bool| {
@@ -1459,7 +1462,12 @@ where
         focus
             .and_then(|f| newest(&|i| i.fields.get("project").and_then(Value::as_str) == Some(f)))
             .or_else(|| {
-                agent.and_then(|a| newest(&|i| Self::creator(i).is_some_and(|m| m.agent == a)))
+                agent.and_then(|a| {
+                    newest(&|i| {
+                        Self::creator(i)
+                            .is_some_and(|m| m.agent == a && sid.is_none_or(|s| m.session == s))
+                    })
+                })
             })
     }
 
@@ -1994,7 +2002,7 @@ where
         // records for this principal, the focus project's last checkpoint
         let focus_id: Option<String> = focus.as_ref().and_then(|f| f.2.clone());
         you.extend(self.record_you_rows(v, now, agent, focus_id.as_deref()));
-        let checkpoint = self.card_checkpoint(v, agent, focus_id.as_deref());
+        let checkpoint = self.card_checkpoint(v, agent, sid, focus_id.as_deref());
 
         // every row that carries item text gets its `prov` label
         for (k, x) in needs.iter_mut() {

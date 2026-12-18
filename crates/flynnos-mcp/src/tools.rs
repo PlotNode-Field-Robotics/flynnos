@@ -207,12 +207,12 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-<new key>\"}. Batch, all or nothing under one key (one bad claim refuses all, naming each): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-<new key>\"}.".into(),
+            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. Say how you leave the work with disposition: done, waiting (reason carries WAKE: <condition> -> <next step>), blocked or yielded (reason says what is left); it is written in front of the reason in each item's history. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}; waiting: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"waiting\",\"reason\":\"WAKE: PR 7 green -> merge it\",\"idempotency_key\":\"k-<new key>\"}. Batch, all or nothing under one key (one bad claim refuses all, naming each): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-<new key>\"}.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
                 "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why. Kept on the ledger and shown in each item's history."},
-                "disposition":{"type":"string","description":"done|waiting|blocked|yielded; waiting: WAKE: <if> -> <step>"},
+                "disposition":{"type":"string","enum":["done","waiting","blocked","yielded"],"description":"How you leave the work. waiting needs reason: WAKE: <condition> -> <next step>; blocked and yielded need a reason. Written as [disposition] in front of the reason."},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },

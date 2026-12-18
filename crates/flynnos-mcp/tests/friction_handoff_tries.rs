@@ -66,3 +66,29 @@ fn going_doing_while_blocked_warns() {
     );
     assert!(!p["warnings"].to_string().contains("still_blocked"), "{p}");
 }
+
+/// FT-1078: the empty-set refusal's example names the item that was sent.
+#[test]
+fn an_empty_set_refusal_example_names_the_id_sent() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let _first = a.make_item(
+        "task",
+        json!({"title":"first","status":"todo"}),
+        "k-ht-0100",
+    );
+    let id = a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo"}),
+        "k-ht-0101",
+    );
+    assert_ne!(id, "FT-1");
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":id,"expected_version":"v:1","set":{}}]}),
+    );
+    assert!(err, "{sc}");
+    let text = sc["error"].to_string();
+    assert!(text.contains(&format!("\\\"id\\\":\\\"{id}\\\"")), "{sc}");
+    assert!(!text.contains("\\\"id\\\":\\\"FT-1\\\""), "{sc}");
+}

@@ -411,6 +411,53 @@ fn a_failed_query_of_a_find_batch_and_the_session_reach_the_feed() {
         "{f}"
     );
     assert!(!text.contains("SYNTHETIC-VAL"));
+    // FT-900: a short message with the problem, no value
+    let m = f["message"].as_str().unwrap_or("");
+    assert!(m.contains("unknown filter key"), "{f}");
+    assert!(m.len() <= 100, "{f}");
+}
+
+#[test]
+fn a_failed_kind_in_a_find_batch_is_logged_with_a_message_and_no_value() {
+    // FT-900: find kinds ["Rule"] fails alone; the line says why, not what was sent
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "find",
+        json!({"queries": [{"kinds": ["SYNTHETIC-KIND"]}, {"kinds": ["asset"]}]}),
+    );
+    assert!(!err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let entries = sc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{sc}");
+    let f = &entries[0]["fields"];
+    assert_eq!(f["tool"], "find");
+    assert!(
+        f["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("/queries/0/kinds")),
+        "{f}"
+    );
+    assert!(
+        f["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown kind")),
+        "{f}"
+    );
+    assert!(!text.contains("SYNTHETIC-KIND"), "{text}");
+}
+
+#[test]
+fn a_refused_write_logs_a_short_message() {
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "task", "bogus_key": "SYNTHETIC-VAL"}]}),
+    );
+    assert!(err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let m = sc["entries"][0]["fields"]["message"].as_str().unwrap_or("");
+    assert!(!m.is_empty() && m.len() <= 100, "{sc}");
+    assert!(!text.contains("SYNTHETIC-VAL"));
 }
 
 #[test]

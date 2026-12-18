@@ -2042,18 +2042,29 @@ where
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
                 // comments that rode in the batch (FT-467): their ids, as a
                 // comment batch answers them
-                let comment_ids: Vec<String> = self.store.read(|v, _| {
+                let comment_nos: Vec<u64> = self.store.read(|v, _| {
                     v.journal
                         .get(&c.no)
                         .and_then(|j| j.blob.get("comments"))
                         .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_u64)
-                                .map(|n| format!("cm-{n}"))
-                                .collect()
-                        })
+                        .map(|a| a.iter().filter_map(Value::as_u64).collect())
                         .unwrap_or_default()
+                });
+                let comment_ids: Vec<String> =
+                    comment_nos.iter().map(|n| format!("cm-{n}")).collect();
+                // each comment id with its item, in the order written (FT-1063)
+                let comment_pairs: Vec<Value> = self.store.read(|v, _| {
+                    comment_nos
+                        .iter()
+                        .filter_map(|n| {
+                            let item = v
+                                .comments
+                                .iter()
+                                .find(|(_, l)| l.iter().any(|x| x.no == *n))
+                                .map(|(i, _)| id_str(self, v, *i))?;
+                            Some(json!({"comment": format!("cm-{n}"), "item": item}))
+                        })
+                        .collect()
                 });
                 // the link records it added or removed (a link or attach
                 // moves no item's version, FT-602): `LK-n`, the item ends,
@@ -2184,6 +2195,7 @@ where
                 }
                 if !comment_ids.is_empty() {
                     data["comments"] = json!(comment_ids);
+                    data["comment_items"] = json!(comment_pairs);
                 }
                 if !done.warnings.is_empty() {
                     data["warnings"] = json!(done.warnings);
@@ -2650,13 +2662,20 @@ struct LinkWritten {
     file_on: Option<String>,
 }
 
-/// `data.links` lists every link record the batch touched; `links_removed`
-/// beside it says which of them it took away (FT-1063).
+/// `data.links` lists the link records the batch added; `links_removed`
+/// the ones it took away, each in one list only (FT-1063).
 fn put_links(data: &mut Value, linked: &[LinkWritten]) {
     if linked.is_empty() {
         return;
     }
-    data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+    let added: Vec<&str> = linked
+        .iter()
+        .filter(|l| !l.gone)
+        .map(|l| l.label.as_str())
+        .collect();
+    if !added.is_empty() {
+        data["links"] = json!(added);
+    }
     let gone: Vec<&str> = linked
         .iter()
         .filter(|l| l.gone)

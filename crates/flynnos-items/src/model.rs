@@ -113,6 +113,18 @@ fn is_false(b: &bool) -> bool {
 /// The link type that attaches a blob to an item (tickets-spec §6).
 pub const ATTACHMENT: &str = "attachment";
 
+/// True when `next` is the other half of one write that `prev` began on the
+/// same item in the same batch: a status patch then the close it goes with,
+/// or a reopen then the status it lands on (FT-1063). The pair is one
+/// version, not two.
+pub fn rides_with(prev: &Event, next: &Event) -> bool {
+    matches!(
+        (prev, next),
+        (Event::Patched { .. }, Event::Closed { .. })
+            | (Event::Reopened { .. }, Event::Patched { .. })
+    )
+}
+
 /// Stream number spaces, so an item's version counts only its own events.
 pub const CLAIM_BASE: u64 = 1 << 60;
 pub const COMMENT_BASE: u64 = 2 << 60;
@@ -996,7 +1008,15 @@ impl Projection for ItemsProjection {
                     v.bad.push(e.seq);
                     return;
                 };
-                it.version += 1;
+                // FT-1063: the status a close or reopen moves with it is part
+                // of that one write: the item's version moves once
+                let rides = it
+                    .history
+                    .last()
+                    .is_some_and(|h| h.meta.rc == m.rc && rides_with(&h.ev, &ev));
+                if !rides {
+                    it.version += 1;
+                }
                 it.updated = m.clone();
                 match &ev {
                     Event::Patched { set, unset, .. } => {

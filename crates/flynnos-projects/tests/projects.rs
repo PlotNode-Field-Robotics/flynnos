@@ -504,6 +504,27 @@ fn the_roadmap_registry_has_everything_the_lens_draws() {
 }
 
 #[test]
+fn the_roadmap_registry_leaves_out_default_valued_keys() {
+    // FT-952: no dropped:false, tracks:[], blocked_note:null
+    let t = boot();
+    roadmap(&t);
+    let r = t.registry("@roadmap");
+    let text = r.to_string();
+    assert!(!text.contains("\"blocked_note\":null"), "{text}");
+    assert!(!text.contains("\"dropped\":false"), "{text}");
+    assert!(!text.contains("\"tracks\":[]"), "{text}");
+    for stage in r["projects"][0]["stages"].as_array().unwrap() {
+        assert!(stage.get("blocked_note").is_none(), "{stage}");
+        for step in stage["steps"].as_array().into_iter().flatten() {
+            assert!(step.get("dropped").is_none(), "{step}");
+        }
+    }
+    // a key with a real value stays
+    let steps = &r["projects"][0]["stages"][1]["steps"][0];
+    assert_eq!(steps["tracks"][0]["id"], "FT-1");
+}
+
+#[test]
 fn the_roadmap_kinds_stay_out_of_the_ticket_lists() {
     let t = boot();
     roadmap(&t);
