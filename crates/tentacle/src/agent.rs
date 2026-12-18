@@ -199,7 +199,8 @@ fn build_collectors(
                             .cloned()
                             .collect(),
                     )
-                    .with_user_managers(c.journal.quiet_user_managers),
+                    .with_user_managers(c.journal.quiet_user_managers)
+                    .with_ssh_sources(c.journal.quiet_ssh_sources.clone()),
                 )
                 .with_rollup(collectors::rollup::Rollup::new(
                     c.journal.rollup_lines.clone(),

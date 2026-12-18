@@ -58,6 +58,21 @@ directory = "/var/log/journal"
 #   sample's cell volts, pack reading and timing at info (about 290 an
 #   hour); a failed read (ERROR or WARNING) is never counted.
 # - Mosquitto logs every local client's connect and clean close.
+# Peer addresses whose SSH "Connection closed by <addr> port N [preauth]"
+# lines are dropped: this home's own health check (FT-1134). The app's
+# `quiet_ssh_sources` option fills the list (tentacle-config.sh); the
+# shipped template leaves it empty, so no address is in the repository.
+quiet_ssh_sources = []
+# Routine lines from the HA containers, dropped at info and below (FT-1135).
+# Only known-routine patterns: warnings, errors and any line that mentions a
+# failure are always kept (collectors::quiet). The Supervisor logs every
+# poll the Tentacle itself makes of its info endpoints, and its app-store
+# refresh, at info.
+extra_quiet_lines = [
+  { identifier = "*", message = "*INFO (*) [supervisor.api.middleware.security] /* access from *_flynnos_tentacle" },
+  { identifier = "*", message = "*INFO (*) [supervisor.store.git] Update app * repository from *" },
+  { identifier = "*", message = "*INFO (*) [supervisor.store] Loading apps from store: *" },
+]
 rollup_window_s = 300
 rollup_lines = [
   { name = "bluetooth no matching connection", identifier = "bluetoothd", message = "No matching connection for device*", upto = "error", level = "warning" },

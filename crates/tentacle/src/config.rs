@@ -316,6 +316,10 @@ collector_cfg!(
             crate::collectors::quiet::default_lines(),
         /// More lines for this device, added to `quiet_lines`.
         extra_quiet_lines: Vec<crate::collectors::quiet::QuietLine> = Vec::new(),
+        /// Peer addresses (globs) whose SSH "Connection closed/reset by
+        /// <addr> port N [preauth]" lines are dropped: this box's own
+        /// health checks. Empty by default; set per device (FT-1134).
+        quiet_ssh_sources: Vec<String> = Vec::new(),
         /// Drop the routine lifecycle lines of per-user systemd managers
         /// (two dozen for every SSH login).
         quiet_user_managers: bool = true,

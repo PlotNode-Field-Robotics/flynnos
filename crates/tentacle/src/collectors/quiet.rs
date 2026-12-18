@@ -132,7 +132,12 @@ pub struct Quiet {
     units: Vec<String>,
     lines: Vec<QuietLine>,
     user_managers: bool,
+    ssh_sources: Vec<String>,
 }
+
+/// How an SSH daemon words a connection it ended before login, ahead of
+/// the peer address (FT-1134).
+const SSH_ENDED: &[&str] = &["Connection closed by ", "Connection reset by "];
 
 impl Quiet {
     /// A filter from the two lists (defaults plus extras, already joined).
@@ -141,7 +146,35 @@ impl Quiet {
             units,
             lines,
             user_managers: false,
+            ssh_sources: Vec::new(),
         }
+    }
+
+    /// Also drop the SSH "connection closed or reset before login" lines
+    /// from these peer addresses (globs), even though `[preauth]` normally
+    /// keeps them: a health check that connects and leaves (FT-1134). The
+    /// addresses come from the device's config, never from code. A line
+    /// that names a user ("authenticating user", "invalid user") is kept.
+    pub fn with_ssh_sources(mut self, sources: Vec<String>) -> Quiet {
+        self.ssh_sources = sources.into_iter().filter(|s| !s.is_empty()).collect();
+        self
+    }
+
+    fn is_quiet_ssh_source(&self, e: &Event) -> bool {
+        if self.ssh_sources.is_empty() {
+            return false;
+        }
+        let Some(ident) = e.fields.get("identifier") else {
+            return false;
+        };
+        if !matches("sshd*", ident) {
+            return false;
+        }
+        self.ssh_sources.iter().any(|src| {
+            SSH_ENDED
+                .iter()
+                .any(|p| matches(&format!("{p}{src} port *"), &e.message))
+        })
     }
 
     /// Also drop the lifecycle lines of per-user systemd managers.
@@ -154,6 +187,9 @@ impl Quiet {
     pub fn drops(&self, e: &Event) -> bool {
         if e.severity >= Severity::Warning {
             return false;
+        }
+        if self.is_quiet_ssh_source(e) {
+            return true;
         }
         let lower = e.message.to_ascii_lowercase();
         if NEVER_DROP.iter().any(|w| lower.contains(w)) {
@@ -329,6 +365,54 @@ mod tests {
             "sshd",
             Severity::Warning,
             "Connection closed by <ip4:1> port 5"
+        )));
+    }
+
+    #[test]
+    fn ssh_lines_from_a_configured_source_are_dropped_even_before_login() {
+        let q = quiet().with_ssh_sources(vec!["192.0.2.10".into()]);
+        for m in [
+            "Connection closed by 192.0.2.10 port 40222 [preauth]",
+            "Connection reset by 192.0.2.10 port 40223 [preauth]",
+            "Connection closed by 192.0.2.10 port 40224",
+        ] {
+            assert!(q.drops(&line("sshd-session", Severity::Info, m)), "{m}");
+        }
+        // Other peers, named users and worse severities are kept.
+        for (sev, m) in [
+            (
+                Severity::Info,
+                "Connection closed by 192.0.2.99 port 40222 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Connection closed by authenticating user root 192.0.2.10 port 5 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Connection closed by invalid user admin 192.0.2.10 port 5 [preauth]",
+            ),
+            (
+                Severity::Warning,
+                "Connection closed by 192.0.2.10 port 40222 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Accepted publickey for someone from 192.0.2.10 port 5 ssh2",
+            ),
+        ] {
+            assert!(!q.drops(&line("sshd-session", sev, m)), "{m}");
+        }
+        // Not sshd: kept. No sources configured: kept.
+        assert!(!q.drops(&line(
+            "other",
+            Severity::Info,
+            "Connection closed by 192.0.2.10 port 1 [preauth]"
+        )));
+        assert!(!quiet().drops(&line(
+            "sshd-session",
+            Severity::Info,
+            "Connection closed by 192.0.2.10 port 1 [preauth]"
         )));
     }
 

@@ -1708,6 +1708,62 @@ fn mac_system_events_match_the_mac_playbooks() {
 }
 
 #[test]
+fn the_ha_app_profile_drops_routine_supervisor_lines_and_keeps_the_rest() {
+    use kora_core::Event;
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::Config;
+
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    let j = &c.collectors.journal;
+    // The shipped template names no address.
+    assert!(j.quiet_ssh_sources.is_empty());
+    let q = Quiet::new(
+        j.quiet_units
+            .iter()
+            .chain(&j.extra_quiet_units)
+            .cloned()
+            .collect(),
+        j.quiet_lines
+            .iter()
+            .chain(&j.extra_quiet_lines)
+            .cloned()
+            .collect(),
+    );
+    let sup = |sev: Severity, msg: &str| {
+        Event::new("DV-0", Source::Journal, 1, sev, msg)
+            .with_field("identifier", "hassio_supervisor")
+    };
+    for m in [
+        "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle\u{1b}[0m",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from aaaa1111_flynnos_tentacle",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository from https://example.test/apps",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store] Loading apps from store: 9 all - 0 new - 0 remove",
+    ] {
+        assert!(q.drops(&sup(Severity::Info, m)), "{m}");
+    }
+    for (sev, m) in [
+        (
+            Severity::Warning,
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle",
+        ),
+        (
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_other_app",
+        ),
+        (
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository failed from https://example.test/apps",
+        ),
+        (
+            Severity::Error,
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.store] Loading apps from store: broken",
+        ),
+    ] {
+        assert!(!q.drops(&sup(sev, m)), "{m}");
+    }
+}
+
+#[test]
 fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     use kora_core::Event;
     use tentacle::collectors::rollup::Rollup;

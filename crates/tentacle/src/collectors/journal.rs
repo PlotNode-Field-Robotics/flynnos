@@ -85,12 +85,25 @@ fn field(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
 pub fn level_word(msg: &str) -> Option<Severity> {
     let plain = strip_ansi(msg);
     let mut toks = plain.split_whitespace().peekable();
+    // Tokens may sit in brackets (Jellyfin: `[2026-01-02 03:04:05.678
+    // +00:00] [INF] ...`), and a time zone offset may follow the time.
+    let bare = |t: &str| t.trim_start_matches('[').trim_end_matches(']').to_string();
     let is_clock = |t: &str| {
+        let t = bare(t);
         t.len() >= 5
             && t.starts_with(|c: char| c.is_ascii_digit())
             && t.chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ',' | '-' | 'T' | 'Z'))
             && (t.contains(':') || t.matches('-').count() == 2)
+    };
+    let is_offset = |t: &str| {
+        let t = bare(t);
+        t.len() == 6
+            && t.starts_with(['+', '-'])
+            && t.as_bytes()[3] == b':'
+            && t.chars()
+                .enumerate()
+                .all(|(i, c)| i == 0 || i == 3 || c.is_ascii_digit())
     };
     // Up to a date and a time.
     for _ in 0..2 {
@@ -98,15 +111,18 @@ pub fn level_word(msg: &str) -> Option<Severity> {
             toks.next();
         }
     }
+    if toks.peek().is_some_and(|t| is_offset(t)) {
+        toks.next();
+    }
     let t = toks.next()?;
     let t = t.trim_start_matches('[').trim_end_matches([']', ':']);
     Some(match t {
-        "TRACE" | "DEBUG" => Severity::Debug,
-        "INFO" => Severity::Info,
+        "TRACE" | "DEBUG" | "VRB" | "DBG" => Severity::Debug,
+        "INFO" | "INF" => Severity::Info,
         "NOTICE" => Severity::Notice,
-        "WARNING" | "WARN" => Severity::Warning,
-        "ERROR" => Severity::Error,
-        "CRITICAL" | "FATAL" => Severity::Critical,
+        "WARNING" | "WARN" | "WRN" => Severity::Warning,
+        "ERROR" | "ERR" => Severity::Error,
+        "CRITICAL" | "FATAL" | "FTL" => Severity::Critical,
         _ => return None,
     })
 }
@@ -442,6 +458,21 @@ mod level_tests {
             ("DEBUG: detail", Severity::Debug),
             ("[CRITICAL] down", Severity::Critical),
             ("INFO", Severity::Info),
+            // Jellyfin (Serilog) short levels, bracketed time and offset.
+            (
+                "[2026-01-02 03:04:05.678 -07:00] [INF] [12] App: started",
+                Severity::Info,
+            ),
+            (
+                "[2026-01-02 03:04:05.678 +00:00] [WRN] [3] App: slow",
+                Severity::Warning,
+            ),
+            (
+                "[2026-01-02 03:04:05.678 -07:00] [ERR] [3] App: boom",
+                Severity::Error,
+            ),
+            ("[03:04:05] [DBG] x", Severity::Debug),
+            ("[FTL] gone", Severity::Critical),
         ] {
             assert_eq!(level_word(m), Some(want), "{m}");
         }
