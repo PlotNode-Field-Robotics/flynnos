@@ -343,6 +343,15 @@ where
         self.interim.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The claim (id and token) the plan `n` of `who` was made with, if any
+    /// (FT-1062): `apply` with `release_after` releases that claim when the
+    /// call names none. Read before the apply, which spends the plan.
+    pub fn plan_claim(&self, who: &Principal, n: u64) -> Option<(u64, String)> {
+        let im = self.im();
+        let rec = im.plans.get(&n).filter(|p| p.who == *who)?;
+        rec.presented.as_ref().map(|p| (p.claim, p.token.clone()))
+    }
+
     /// Whether `agent`'s `key` would be known after a restart: the
     /// idempotency index rebuilt from the ledger alone (test builds only).
     #[cfg(feature = "conformance")]
@@ -1969,7 +1978,7 @@ where
                 // an attach with no filename takes the name the blob was
                 // uploaded under (FT-603)
                 if name == "attach" {
-                    self.default_filename(&mut op);
+                    self.default_filename(&mut op, who);
                 }
                 note_written(&mut written, &op);
                 out.push(op);
@@ -2028,21 +2037,30 @@ where
     /// Fill an `attach` op's missing `filename` with the newest name its
     /// blob was uploaded under (the upload batch's engine record keeps it);
     /// left as it is when the op names one or no upload named the blob.
-    fn default_filename(&self, op: &mut Value) {
+    fn default_filename(&self, op: &mut Value, who: &Principal) {
         if op.get("filename").is_some_and(|f| !f.is_null()) {
             return;
         }
         let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
             return;
         };
+        // FT-783: the name this caller uploaded the blob under comes first;
+        // only when it did not, the newest name anyone gave it
+        let me = who.actor().agent;
         let found = self.reader.read(|v, _| {
-            v.journal.values().rev().find_map(|j| {
+            let name_in = |j: &flynnos_items::model::JournalRec| {
                 j.blob
                     .get("names")
                     .and_then(|m| m.get(&blob))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-            })
+            };
+            v.journal
+                .values()
+                .rev()
+                .filter(|j| j.meta.agent == me)
+                .find_map(name_in)
+                .or_else(|| v.journal.values().rev().find_map(name_in))
         });
         if let (Some(n), Some(o)) = (found, op.as_object_mut()) {
             o.insert("filename".into(), json!(n));

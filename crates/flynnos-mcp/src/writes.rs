@@ -791,28 +791,66 @@ where
                 // The claim generation is not the item's version (FT-629):
                 // `version` is the item's own current v, the one a later
                 // write sends as expected_version; `generation` stays apart.
-                let (gens, rows) = self.store.read(|v, _| {
+                let (gens, rows, took) = self.store.read(|v, _| {
                     let mut gens = serde_json::Map::new();
                     let mut rows = Vec::new();
+                    let mut took = Vec::new();
                     for (i, n) in &g.items {
                         let label = id_str(self, v, *i);
                         let ver = v.items.get(i).map(|it| vtok(it.version));
                         rows.push(json!({"id": label, "version": ver, "generation": n, "outcome": "applied"}));
+                        // FT-1074: the last claim before this one, still not
+                        // released, is a lease that lapsed under another
+                        // session: its holder may have left work half done
+                        if let Some(prev) = v
+                            .claims
+                            .values()
+                            .filter(|c| c.no < g.claim && c.items.contains_key(i))
+                            .max_by_key(|c| c.no)
+                            && !prev.released
+                            && (prev.holder.agent != actor.agent
+                                || prev.holder.session != actor.session)
+                        {
+                            took.push(json!({"item": label, "claim": format!("cl-{}", prev.no),
+                                "agent": prev.holder.agent, "session": prev.holder.session,
+                                "lapsed_t_local": self.local(prev.expires_ms)}));
+                        }
                         gens.insert(label, json!(n));
                     }
-                    (gens, rows)
+                    (gens, rows, took)
                 });
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
                     "items": rows,
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
+                let mut data = json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
+                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed), "receipt": Self::receipt(&g.committed)});
+                let took_text = if took.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<String> = took
+                        .iter()
+                        .filter_map(|t| {
+                            Some(format!(
+                                "{} from {} (session {})",
+                                t["item"].as_str()?,
+                                t["claim"].as_str()?,
+                                t["session"].as_str()?
+                            ))
+                        })
+                        .collect();
+                    data["took_over"] = json!(took);
+                    format!(
+                        "\nThis took over a lapsed lease of another session: {}. Read the item (view work) for what it left.",
+                        names.join(", ")
+                    )
+                };
                 write_done(
                     mws,
-                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
-                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed), "receipt": Self::receipt(&g.committed)}),
+                    data,
                     &format!(
-                        "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: claimed {} as cl-{} for {} s.{took_text}\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
                         g.claim,
                         ttl_ms / 1000
@@ -980,6 +1018,13 @@ where
         }
         let key = Self::key_of(args);
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
+        // FT-1062: the claims released before this call are left out of it
+        let already: Vec<u64> = self.store.read(|v, _| {
+            ids.iter()
+                .copied()
+                .filter(|n| v.claims.get(n).is_some_and(|c| c.released))
+                .collect()
+        });
         match self
             .tron
             .release_many(&self.principal(actor), &list, args["reason"].as_str(), &key)
@@ -989,15 +1034,40 @@ where
             Ok(Done::Applied(c)) => {
                 let labels: Vec<String> = ids.iter().map(|n| format!("cl-{n}")).collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "release",
-                    "applied_count": ids.len(), "changed": ["/released"],
-                    "items": labels.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>()});
+                    "applied_count": ids.len() - already.len(), "changed": ["/released"],
+                    "items": ids.iter().map(|n| json!({"id": format!("cl-{n}"), "outcome": if already.contains(n) {"no_change"} else {"applied"}})).collect::<Vec<_>>()});
+                let note = if already.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({} was released already and was left out.)",
+                        already
+                            .iter()
+                            .map(|n| format!("cl-{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 write_done(
                     mws,
-                    json!({"released": labels, "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
+                    json!({"released": labels, "already_released": already.iter().map(|n| format!("cl-{n}")).collect::<Vec<_>>(), "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                     &format!(
-                        "Applied: released {}, all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: released {}, all in one batch.{note}\nSend the call again only with the same idempotency_key {key:?}.",
                         labels.join(", ")
                     ),
+                    false,
+                )
+            }
+            Err(f)
+                if f.code == "illegal_state"
+                    && f.message == "every claim named is already released" =>
+            {
+                let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key", "operation": "release", "already_released": true,
+                    "items": ids.iter().map(|n| json!({"id": format!("cl-{n}"), "outcome": "no_change"})).collect::<Vec<_>>()});
+                write_done(
+                    mws,
+                    json!({}),
+                    "No change: every claim named was already released; nothing was written.",
                     false,
                 )
             }
@@ -1110,12 +1180,26 @@ where
             }
             link_answer(&mut mws, read_ids, &linked);
             let mut data = json!({"ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key."});
+            // FT-1074: keys are shared by every chat of an agent, so a replay
+            // says whose call it describes
+            if let Some(j) = j {
+                data["first_call"] = json!({"agent": j.meta.agent, "session": j.meta.session, "t_local": self.local(j.meta.t)});
+            }
             // claim fields only where a claim was written (FT-593)
             if let Some(c) = &claim {
                 data["claim"] = json!(c);
             }
             if op == "claim" {
                 data["note"] = json!("this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted.");
+                // FT-1062: the claim of the first call may be over by now
+                if let Some(c) = v.claims.values().find(|c| c.rc == rc)
+                    && !c.live(now)
+                {
+                    let how = if c.released { "released" } else { "expired" };
+                    data["claim_state"] = json!(how);
+                    data["note"] = json!(format!("this call applied nothing; the claim of the first call with this key was {how} and holds nothing now. Claim again under a new idempotency_key."));
+                    mws["claim_state"] = json!(how);
+                }
             }
             if !created.is_empty() {
                 data["created"] = json!(created);
@@ -1499,23 +1583,42 @@ where
         if args.get("release_after") != Some(&json!(true)) {
             return self.apply_inner(args, who);
         }
-        let Some(n) = args
+        // FT-1062: a plan made with a claim carries it; the call need not
+        // send it again. Read now: the apply spends the plan.
+        let from_plan = who
+            .actor
+            .as_ref()
+            .zip(
+                args.get("plan_id")
+                    .and_then(Value::as_str)
+                    .and_then(|p| parse_prefixed(p, "pl-")),
+            )
+            .and_then(|(a, p)| self.tron.plan_claim(&self.principal(a), p));
+        let named = args
             .pointer("/claim/id")
             .and_then(Value::as_str)
-            .and_then(|c| parse_prefixed(c, "cl-"))
-        else {
-            return arg_refused(
-                self.def("apply"),
-                &[crate::validate::ArgError {
-                    argument: "/claim".into(),
-                    code: "invalid_argument",
-                    message:
-                        "release_after needs claim {id, token} (the claim you hold, id like cl-3)"
+            .and_then(|c| parse_prefixed(c, "cl-"));
+        let (n, token) = match (named, from_plan) {
+            (Some(n), _) => (
+                n,
+                args.pointer("/claim/token")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            (None, Some((n, t))) => (n, Some(t)),
+            (None, None) => {
+                return arg_refused(
+                    self.def("apply"),
+                    &[crate::validate::ArgError {
+                        argument: "/claim".into(),
+                        code: "invalid_argument",
+                        message: "release_after needs claim {id, token} (the claim you hold, id like cl-3), or a plan made with one"
                             .into(),
-                }],
-            );
+                    }],
+                );
+            }
         };
-        let token = args.pointer("/claim/token").and_then(Value::as_str);
+        let token = token.as_deref();
         let mut r = self.apply_inner(args, who);
         if r.is_error == Some(true) {
             return r;
