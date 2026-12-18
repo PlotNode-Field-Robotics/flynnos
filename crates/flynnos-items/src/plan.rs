@@ -531,15 +531,22 @@ pub fn fmt_id_kind(_schema: &dyn Schema, _kind: &str, id: u64) -> String {
 /// `FT-12` to the internal id, checking that the prefix is one this schema
 /// numbers under (or an old prefix it still accepts, like `T` for `FT`).
 pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
+    // an id as typed (` ft-336 `) reads as FT-336 everywhere (FT-940)
+    let s = s.trim();
     let Some((p, n)) = s.rsplit_once('-') else {
         return Err(format!(
             "{s:?} is not an item id like {}",
             example_id(schema)
         ));
     };
+    let upper = p.to_ascii_uppercase();
     let prefix = if schema.prefix_known(p) {
         p.to_owned()
+    } else if schema.prefix_known(&upper) {
+        upper
     } else if let Some(now) = schema.legacy_prefix(p) {
+        now
+    } else if let Some(now) = schema.legacy_prefix(&upper) {
         now
     } else {
         return Err(format!(
