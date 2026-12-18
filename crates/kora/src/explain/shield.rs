@@ -205,7 +205,7 @@ pub fn build_prompt_with(title: &str, facts: &Facts, lines: &[String]) -> (Promp
          written by the monitor, not copied from a log: the machine is the computer the problem \
          is on and the failing part is the thing that broke first. When they are there, the \
          WHAT sentence must name the machine exactly as given and the failing part in the same \
-         plain words, for example: DEVICE_1 lost its media drive. \
+         plain words, for example: DEVICE_1 lost its data disk. \
          Reply with exactly three lines and nothing else:\n\
          WHAT: one sentence saying what went wrong, naming the machine and the part that failed.\n\
          CAUSE: one sentence with the most likely cause.\n\
