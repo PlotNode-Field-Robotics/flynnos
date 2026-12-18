@@ -1771,7 +1771,10 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
             "usb 2-1: new high-speed USB device number 3 using xhci_hcd",
         ),
         (Source::Kmsg, "usb 2-1: USB disconnect, device number 3"),
-        (Source::Kmsg, "usb usb1: root hub lost power or was reset"),
+        (
+            Source::Kmsg,
+            "usb usb1: root hub device lost power or was reset",
+        ),
         (
             Source::Kmsg,
             "usb-storage 2-1:1.0: USB Mass Storage device detected",
@@ -1887,6 +1890,123 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
         for id in WORD_PLAYBOOKS {
             assert!(!m.contains(id), "{id} fired on the normal line {msg:?}");
         }
+    }
+}
+
+/// FT-1167: a user name is attacker-chosen, so no excluded phrase may be a
+/// word a user name can be. Users removeme, deleter, notinme, xremovex,
+/// pam_unix and sudoers, added to sudo, must all fire; real removals must not.
+#[test]
+fn new_sudo_user_fires_whatever_the_user_is_called() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for user in [
+        "removeme",
+        "deleter",
+        "notinme",
+        "xremovex",
+        "pam_unix",
+        "sudoers",
+        "from",
+        "group",
+        "gpasswd",
+        "nolonger",
+        "backupbot",
+    ] {
+        for msg in [
+            format!("useradd: add '{user}' to group 'sudo'"),
+            format!("Added '{user}' to the 'sudo' group"),
+            format!("Adding user `{user}' to group `sudo' ..."),
+            format!("gpasswd: user {user} added by root to group sudo"),
+            format!("Jan 15 10:23:45 host-01 usermod[99]: add '{user}' to group 'wheel'"),
+        ] {
+            assert!(
+                p.matching(&ev(Source::Journal, &msg), &ctx)
+                    .contains(&"new_sudo_user"),
+                "must fire on {msg:?}"
+            );
+        }
+    }
+    for msg in [
+        "deluser: removed 'bob' from group 'sudo' (member list updated)",
+        "usermod: removed 'bob' from group 'sudo'",
+        "gpasswd: user bob removed by root from group sudo",
+        "gpasswd: removing user bob from group sudo",
+        "deluser: Removing user `bob' from group `sudo' ...",
+        "delete user 'removeme' from group 'sudo'",
+        "Removed 'bob' from the 'sudo' group",
+        "groupadd: group added to /etc/group: name=sudoers, GID=27",
+    ] {
+        assert!(
+            !p.matching(&ev(Source::Journal, msg), &ctx)
+                .contains(&"new_sudo_user"),
+            "must not fire on {msg:?}"
+        );
+    }
+}
+
+/// Lines that pass `words` and are stopped only by `not_words`: dropping
+/// `not_words` from the pack's own matcher lets them through, the pack
+/// keeps them out.
+#[test]
+fn not_words_are_what_keeps_these_lines_out() {
+    let p = planner();
+    let none = BTreeSet::new();
+    let cases: &[(&str, Source, &str)] = &[
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb usb1: root hub device lost power or was reset",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "deluser: removed 'bob' from group 'sudo' (member list updated)",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "groupadd: group added to /etc/group: name=sudoers, GID=27",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container exec_die sonarr (exit 0)",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container sonarr is no longer unhealthy",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: Package temperature/speed normal, throttling stopped",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "EXT4-fs error (mmcblk0p2): ext4_find_entry:1455: inode #2",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "blk_update_request: I/O error, dev mmcblk0, sector 123456",
+        ),
+    ];
+    for (id, src, msg) in cases {
+        let pb = p.playbooks().iter().find(|b| b.id == *id).expect("in pack");
+        let e = ev(*src, msg);
+        let mut loose = pb.matcher.clone();
+        loose.not_words.clear();
+        assert!(
+            loose.matches(&e, &none),
+            "{id}: words alone should match {msg:?}"
+        );
+        assert!(
+            !pb.matcher.matches(&e, &none),
+            "{id}: not_words should stop {msg:?}"
+        );
     }
 }
 

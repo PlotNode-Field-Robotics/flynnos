@@ -3,7 +3,7 @@
 # and throttling or a reduced clock. The "temperature/speed normal" recovery line stays
 # out. Still needs the temperature confirm check.
 [playbook.thermal_throttle]
-match     = { source = "kernel", words = ["temperature|thermal|temp", "throttl|frequency reduced|frequency lowered|clock reduced|clock speed reduced"], not_words = ["normal", "no longer", "disabled"] }
+match     = { source = "kernel", words = ["temperature|thermal|temp", "throttl|frequency reduced|frequency lowered|clock reduced|clock speed reduced"], not_words = ["speed normal", "no longer", "throttling disabled"] }
 confirm   = ["temperature_above:85"]
 severity  = "normal"
 explain   = "The CPU is throttling from heat: {message}"
