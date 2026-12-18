@@ -267,9 +267,11 @@ fn patterns() -> &'static Patterns {
             // (`host:8443/x@y`) is told apart in code (`port_path`).
             url_creds: r(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,256})@"#),
             // `user:password@host.domain` with no scheme (pip, cargo, scp
-            // style); group 1 is kept, group 3 is the password.
+            // style); group 1 is kept, group 3 is the password. The password
+            // never starts with `/` (`https://user@host` is a URL, not
+            // user `https`) and never holds `<` (an earlier placeholder).
             userinfo: r(
-                r#"(^|[\s"'(\[{,;=])([A-Za-z0-9._\-]{1,64}):([^\s@:"']{6,256})@[A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+"#,
+                r#"(^|[\s"'(\[{,;=])([A-Za-z0-9._\-]{1,64}):([^\s@:"'/<][^\s@:"'<]{5,255})@[A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+"#,
             ),
             // `user:password`, the text inside an HTTP Basic credential.
             basic_pair: r(r"\A[A-Za-z0-9._@+\-]{1,64}:[^\s:]{6,256}\z"),
@@ -661,7 +663,9 @@ impl Scrubber {
                 return Scan::Resume(user.start().max(m.start() + 1));
             }
             n += 1;
-            Scan::ReplaceTo(format!("{}<cred>@", lead.as_str()), pass.end() + 1)
+            // Keep the host: `pass.end() + 1` is just past the `@`.
+            let host = s.get(pass.end() + 1..m.end()).unwrap_or("");
+            Scan::Replace(format!("{}<cred>@{host}", lead.as_str()))
         });
         // A credential-like token straight after `scheme://`, in the
         // host or user part (`redis://<base64>`, `https://<token>@host`).
