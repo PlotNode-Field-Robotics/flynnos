@@ -1264,6 +1264,33 @@ where
         if view == "work" && sel.is_none() {
             self.work_fields(it, &id, &mut o);
         }
+        if view == "summary" && sel.is_none() {
+            // a kind whose summary is empty shows what names it (FT-992)
+            if let Some(Value::Object(f)) = o.get_mut("fields")
+                && f.is_empty()
+            {
+                for k in ["code", "label", "name", "title", "health"] {
+                    if let Some(x) = it.fields.get(k) {
+                        f.insert(k.into(), self.shown(k, x.clone()));
+                    }
+                }
+            }
+            // a long text a summary leaves out says it exists and how to read it
+            if !it.fields.contains_key("subject")
+                && let Some(n) = it
+                    .fields
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(|b| b.chars().count())
+                    .filter(|n| *n > 0)
+            {
+                o.insert("body_chars".into(), json!(n));
+                o.insert(
+                    "body_more".into(),
+                    json!({"tool": "get", "arguments": {"ids": [id], "fields": ["body"]}}),
+                );
+            }
+        }
         if view == "summary" {
             if Self::want(sel, "state") || sel.is_none() {
                 o.insert(
@@ -1410,8 +1437,16 @@ where
             o.insert("attachments".into(), json!(att));
         }
         o.insert("claim".into(), self.claim_json(v, it.id, now));
-        let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
+        let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "status": c.fields.get("status").cloned().unwrap_or(Value::Null), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
         if !kids.is_empty() || view == "full" {
+            // how far an epic is: closed children of all (FT-1012)
+            if !kids.is_empty() {
+                let done = kids.iter().filter(|k| k["state"] == "closed").count();
+                o.insert(
+                    "children_progress".into(),
+                    json!({"done": done, "total": kids.len()}),
+                );
+            }
             o.insert("children".into(), json!(kids));
         }
         let blockers: Vec<String> = v
@@ -1424,6 +1459,26 @@ where
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
         self.notes_part(v, it, sel, &mut o);
+        // the work view leaves out what says "nothing here" (FT-1014): no
+        // links, backlinks, blockers, claim, parent or comments; full keeps all
+        if view == "work" {
+            for k in ["links", "linked_from", "blocked_by"] {
+                if o.get(k)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    o.remove(k);
+                }
+            }
+            for k in ["claim", "parent"] {
+                if o.get(k).is_some_and(Value::is_null) {
+                    o.remove(k);
+                }
+            }
+            if o.get("comments").and_then(|c| c["count"].as_u64()) == Some(0) {
+                o.remove("comments");
+            }
+        }
         if view == "full" {
             o.insert("created".into(), self.who_json(&it.created));
             o.insert("updated".into(), self.who_json(&it.updated));

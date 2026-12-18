@@ -555,10 +555,15 @@ impl Schema for TicketSchema {
     fn tag_warnings(
         &self,
         view: &View,
-        _kind: &KindSpec,
+        kind: &KindSpec,
         added: &[String],
         path: &str,
     ) -> Vec<Warning> {
+        // a Codex article's tags are judged against the Codex tags by the
+        // Codex plugin, not against ticket tags (FT-996)
+        if kind.name == "article" {
+            return Vec::new();
+        }
         let mut have: BTreeMap<String, usize> = BTreeMap::new();
         for it in Self::tickets(view) {
             for t in it

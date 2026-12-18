@@ -728,6 +728,11 @@ where
     ) -> Vec<String> {
         let mut known = self.scoped_filter_keys(kinds);
         known.extend(extra.iter().map(|s| (*s).to_owned()));
+        // `extra` holds a changed kind's old values and is readable (FT-1018);
+        // each name is listed once
+        known.push("extra".to_owned());
+        let mut seen = std::collections::BTreeSet::new();
+        known.retain(|k| seen.insert(k.clone()));
         let mut out = Vec::new();
         for f in sel.iter().filter(|f| !known.contains(f)) {
             out.push(match near_field(f, &known) {
