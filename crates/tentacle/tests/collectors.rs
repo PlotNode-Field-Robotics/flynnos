@@ -1729,6 +1729,62 @@ fn mac_system_events_match_the_mac_playbooks() {
 }
 
 #[test]
+fn the_ha_app_profile_drops_routine_supervisor_lines_and_keeps_the_rest() {
+    use kora_core::Event;
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::Config;
+
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    let j = &c.collectors.journal;
+    // The shipped template names no address.
+    assert!(j.quiet_ssh_sources.is_empty());
+    let q = Quiet::new(
+        j.quiet_units
+            .iter()
+            .chain(&j.extra_quiet_units)
+            .cloned()
+            .collect(),
+        j.quiet_lines
+            .iter()
+            .chain(&j.extra_quiet_lines)
+            .cloned()
+            .collect(),
+    );
+    let sup = |sev: Severity, msg: &str| {
+        Event::new("DV-0", Source::Journal, 1, sev, msg)
+            .with_field("identifier", "hassio_supervisor")
+    };
+    for m in [
+        "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle\u{1b}[0m",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /os/info access from aaaa1111_flynnos_tentacle",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository from https://example.test/apps",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store] Loading apps from store: 9 all - 0 new - 0 remove",
+    ] {
+        assert!(q.drops(&sup(Severity::Info, m)), "{m}");
+    }
+    for (sev, m) in [
+        (
+            Severity::Warning,
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle",
+        ),
+        (
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_other_app",
+        ),
+        (
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository failed from https://example.test/apps",
+        ),
+        (
+            Severity::Error,
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.store] Loading apps from store: broken",
+        ),
+    ] {
+        assert!(!q.drops(&sup(sev, m)), "{m}");
+    }
+}
+
+#[test]
 fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     use kora_core::Event;
     use tentacle::collectors::rollup::Rollup;
@@ -1960,4 +2016,51 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     assert!(!none.active());
     assert!(!none.add(&bt(), 1));
     assert!(!none.add(&line(bms, true, Severity::Error, "  File \"x\""), 1));
+}
+
+#[test]
+fn the_example_config_documents_warn_only_apps_and_journal_lines_follow_it() {
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::Config;
+
+    // The shipped files name no app; the example shows the key, commented.
+    let text = std::fs::read_to_string(dist("tentacle.example.toml")).unwrap();
+    assert!(text.contains("# warn_only_apps = [\"example-media-server\""));
+    for f in ["tentacle.example.toml", "ha-app/tentacle.ha-app.toml"] {
+        let c = Config::load(&dist(f)).unwrap();
+        assert!(c.collectors.journal.warn_only_apps.is_empty(), "{f}");
+    }
+    // A device that sets it parses.
+    let c = Config::parse(
+        "device = \"x\"\n[collectors.journal]\nwarn_only_apps = [\"example-app-*\"]\n",
+    )
+    .unwrap();
+    let q = Quiet::new(Vec::new(), Vec::new())
+        .with_warn_only_apps(c.collectors.journal.warn_only_apps.clone());
+
+    // Synthetic journal entries of a container using the journald driver:
+    // the stream is error level whatever the line says; the line's own
+    // level word decides.
+    let entry = |msg: &str| {
+        let j = serde_json::json!({
+            "MESSAGE": msg,
+            "PRIORITY": "3",
+            "CONTAINER_NAME": "example-app-one",
+            "SYSLOG_IDENTIFIER": "example-app-one",
+            "_TRANSPORT": "journal",
+            "__REALTIME_TIMESTAMP": "1767323045000000",
+        });
+        journal::parse_line("DV-0", j.to_string().as_bytes())
+            .unwrap()
+            .event
+    };
+    let info = entry("2026-01-02 03:04:05 INFO request served");
+    assert_eq!(info.severity, Severity::Info);
+    assert!(q.drops(&info));
+    let warn = entry("2026-01-02 03:04:05 WARNING queue is long");
+    assert_eq!(warn.severity, Severity::Warning);
+    assert!(!q.drops(&warn));
+    let err = entry("2026-01-02 03:04:05 ERROR cannot reach database");
+    assert_eq!(err.severity, Severity::Error);
+    assert!(!q.drops(&err));
 }

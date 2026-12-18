@@ -132,7 +132,36 @@ pub struct Quiet {
     units: Vec<String>,
     lines: Vec<QuietLine>,
     user_managers: bool,
+    ssh_sources: Vec<String>,
+    warn_only_apps: Vec<String>,
 }
+
+/// Routine Home Assistant Supervisor lines (identifier `hassio_supervisor`),
+/// dropped at info and below even when a check or endpoint name inside them
+/// holds a never-drop word ("Run check for dns_server_failed/dns_server",
+/// "/core/info access from ..._tentacle"). Only these fixed shapes: the
+/// periodic system checks, autofix and evaluation passes, host information
+/// reloads, update-data fetches, backup file counts and the Tentacle's own
+/// info polls. A restart, stop, download or any other Supervisor line is
+/// not here (FT-1135).
+pub const HA_SUPERVISOR_ROUTINE: &[&str] = &[
+    "*INFO (*) [supervisor.resolution.checks.base] Run check for *",
+    "*INFO (*) [supervisor.resolution.check] Starting system checks with state *",
+    "*INFO (*) [supervisor.resolution.check] System checks complete*",
+    "*INFO (*) [supervisor.resolution.evaluate] Starting system evaluation with state *",
+    "*INFO (*) [supervisor.resolution.evaluate] System evaluation complete*",
+    "*INFO (*) [supervisor.resolution.fixup] Starting system autofix at state *",
+    "*INFO (*) [supervisor.resolution.fixup] System autofix complete*",
+    "*INFO (*) [supervisor.host.*] Updating *information*",
+    "*INFO (*) [supervisor.host.manager] Host information reload completed*",
+    "*INFO (*) [supervisor.updater] Fetching update data from *",
+    "*INFO (*) [supervisor.backups.manager] Found * backup files*",
+    "*INFO (*) [supervisor.api.middleware.security] /*/info access from *_flynnos_tentacle*",
+];
+
+/// How an SSH daemon words a connection it ended before login, ahead of
+/// the peer address (FT-1134).
+const SSH_ENDED: &[&str] = &["Connection closed by ", "Connection reset by "];
 
 impl Quiet {
     /// A filter from the two lists (defaults plus extras, already joined).
@@ -141,7 +170,62 @@ impl Quiet {
             units,
             lines,
             user_managers: false,
+            ssh_sources: Vec::new(),
+            warn_only_apps: Vec::new(),
         }
+    }
+
+    /// Forward only warnings and worse from these apps (globs on the
+    /// container name or the syslog identifier): a media server or a
+    /// container whose info lines are noise (FT-1119). Everything below
+    /// warning is dropped, including lines that mention a failure at info.
+    /// Names come from the device's config, never from code.
+    pub fn with_warn_only_apps(mut self, apps: Vec<String>) -> Quiet {
+        self.warn_only_apps = apps.into_iter().filter(|s| !s.is_empty()).collect();
+        self
+    }
+
+    fn is_warn_only_app(&self, e: &Event) -> bool {
+        if self.warn_only_apps.is_empty() {
+            return false;
+        }
+        let ident = e.fields.get("identifier");
+        self.warn_only_apps.iter().any(|g| {
+            e.container.as_deref().is_some_and(|c| matches(g, c))
+                || ident.is_some_and(|i| matches(g, i))
+        })
+    }
+
+    fn is_ha_supervisor_routine(e: &Event) -> bool {
+        e.fields.get("identifier").map(String::as_str) == Some("hassio_supervisor")
+            && HA_SUPERVISOR_ROUTINE.iter().any(|g| matches(g, &e.message))
+    }
+
+    /// Also drop the SSH "connection closed or reset before login" lines
+    /// from these peer addresses (globs), even though `[preauth]` normally
+    /// keeps them: a health check that connects and leaves (FT-1134). The
+    /// addresses come from the device's config, never from code. A line
+    /// that names a user ("authenticating user", "invalid user") is kept.
+    pub fn with_ssh_sources(mut self, sources: Vec<String>) -> Quiet {
+        self.ssh_sources = sources.into_iter().filter(|s| !s.is_empty()).collect();
+        self
+    }
+
+    fn is_quiet_ssh_source(&self, e: &Event) -> bool {
+        if self.ssh_sources.is_empty() {
+            return false;
+        }
+        let Some(ident) = e.fields.get("identifier") else {
+            return false;
+        };
+        if !matches("sshd*", ident) {
+            return false;
+        }
+        self.ssh_sources.iter().any(|src| {
+            SSH_ENDED
+                .iter()
+                .any(|p| matches(&format!("{p}{src} port *"), &e.message))
+        })
     }
 
     /// Also drop the lifecycle lines of per-user systemd managers.
@@ -154,6 +238,12 @@ impl Quiet {
     pub fn drops(&self, e: &Event) -> bool {
         if e.severity >= Severity::Warning {
             return false;
+        }
+        if self.is_quiet_ssh_source(e)
+            || self.is_warn_only_app(e)
+            || Self::is_ha_supervisor_routine(e)
+        {
+            return true;
         }
         let lower = e.message.to_ascii_lowercase();
         if NEVER_DROP.iter().any(|w| lower.contains(w)) {
@@ -333,6 +423,54 @@ mod tests {
     }
 
     #[test]
+    fn ssh_lines_from_a_configured_source_are_dropped_even_before_login() {
+        let q = quiet().with_ssh_sources(vec!["192.0.2.10".into()]);
+        for m in [
+            "Connection closed by 192.0.2.10 port 40222 [preauth]",
+            "Connection reset by 192.0.2.10 port 40223 [preauth]",
+            "Connection closed by 192.0.2.10 port 40224",
+        ] {
+            assert!(q.drops(&line("sshd-session", Severity::Info, m)), "{m}");
+        }
+        // Other peers, named users and worse severities are kept.
+        for (sev, m) in [
+            (
+                Severity::Info,
+                "Connection closed by 192.0.2.99 port 40222 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Connection closed by authenticating user root 192.0.2.10 port 5 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Connection closed by invalid user admin 192.0.2.10 port 5 [preauth]",
+            ),
+            (
+                Severity::Warning,
+                "Connection closed by 192.0.2.10 port 40222 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Accepted publickey for someone from 192.0.2.10 port 5 ssh2",
+            ),
+        ] {
+            assert!(!q.drops(&line("sshd-session", sev, m)), "{m}");
+        }
+        // Not sshd: kept. No sources configured: kept.
+        assert!(!q.drops(&line(
+            "other",
+            Severity::Info,
+            "Connection closed by 192.0.2.10 port 1 [preauth]"
+        )));
+        assert!(!quiet().drops(&line(
+            "sshd-session",
+            Severity::Info,
+            "Connection closed by 192.0.2.10 port 1 [preauth]"
+        )));
+    }
+
+    #[test]
     fn user_manager_lifecycle_is_dropped_but_not_pid_1() {
         let q = quiet().with_user_managers(true);
         let user = |unit: &str, m: &str| sys(unit, Severity::Info, m).with_field("pid", "4242");
@@ -374,6 +512,106 @@ mod tests {
             "systemd-timedated.service",
             Severity::Info,
             "Started systemd-timedated.service."
+        )));
+    }
+
+    #[test]
+    fn warn_only_apps_forward_only_warnings_and_errors() {
+        let q = quiet().with_warn_only_apps(vec!["example-media".into(), "example-app-*".into()]);
+        let c = |name: &str, sev: Severity, m: &str| {
+            Event::new("DV-0", Source::Journal, 1, sev, m)
+                .with_container(name)
+                .with_field("identifier", name)
+        };
+        // Info and below are dropped, even with a failure word in them.
+        for (name, sev, m) in [
+            ("example-app-one", Severity::Info, "request served in 3 ms"),
+            ("example-app-two", Severity::Debug, "cache warm"),
+            ("example-app-one", Severity::Notice, "listening on :8080"),
+            (
+                "example-app-one",
+                Severity::Info,
+                "retry after failed fetch",
+            ),
+        ] {
+            assert!(q.drops(&c(name, sev, m)), "{m}");
+        }
+        // The identifier alone (a native service) matches too.
+        assert!(q.drops(&line("example-media", Severity::Info, "scan done")));
+        // Warnings and errors are forwarded.
+        for sev in [Severity::Warning, Severity::Error, Severity::Critical] {
+            assert!(!q.drops(&c("example-app-one", sev, "disk almost full")));
+            assert!(!q.drops(&line("example-media", sev, "transcode failed")));
+        }
+        // Other apps are untouched, and so is a box with no names set.
+        assert!(!q.drops(&c("other-app", Severity::Info, "request served")));
+        assert!(!quiet().drops(&c("example-app-one", Severity::Info, "request served")));
+    }
+
+    #[test]
+    fn routine_supervisor_lines_drop_but_restarts_and_failures_stay() {
+        let q = quiet();
+        let sup = |sev: Severity, m: &str| line("hassio_supervisor", sev, m);
+        for m in [
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.checks.base] Run check for dns_server_failed/dns_server",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] Starting system checks with state running",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] System checks complete",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.evaluate] Starting system evaluation with state running",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.evaluate] System evaluation complete",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.fixup] Starting system autofix at state running",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.fixup] System autofix complete",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.sound] Updating PulseAudio information",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.network] Updating local network information",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.manager] Host information reload completed",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.updater] Fetching update data from https://example.test/stable.json",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.backups.manager] Found 3 backup files",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from aaaa1111_flynnos_tentacle",
+            "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /os/info access from aaaa1111_flynnos_tentacle\u{1b}[0m",
+        ] {
+            assert!(q.drops(&sup(Severity::Info, m)), "{m}");
+        }
+        // Kept: restarts, stops, downloads, other apps' access, any
+        // warning or error, and the same text from another identifier.
+        for (sev, m) in [
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.docker.manager] Stopping homeassistant application",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.homeassistant.core] Restarting Home Assistant Core",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.homeassistant.core] Downloading Home Assistant Core image, 40%",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.apps.addon] Out of memory in app_example_one, OOM",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from core_example",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] System checks failed",
+            ),
+            (
+                Severity::Warning,
+                "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.resolution.checks.base] Run check for free_space/system",
+            ),
+            (
+                Severity::Error,
+                "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.resolution.fixup] System autofix complete",
+            ),
+        ] {
+            assert!(!q.drops(&sup(sev, m)), "{m}");
+        }
+        assert!(!q.drops(&line(
+            "other",
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] System checks complete"
         )));
     }
 }
