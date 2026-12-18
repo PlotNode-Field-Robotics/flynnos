@@ -46,6 +46,21 @@ fn a_git_commit_id_stays_after_a_commit_label() {
 }
 
 #[test]
+fn a_git_commit_id_at_the_end_of_a_url_path_stays() {
+    kept(&format!("web: GET /repo/commit/{SHA} 200"));
+    kept(&format!(
+        "runner: fetched https://git.example/org/repo/commit/{SHA}"
+    ));
+    // The path in front of the id is judged on its own: a secret segment in
+    // it is cut and the id is not kept for it.
+    let tok = "Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5Ao";
+    let out = clean(&format!("web: GET /commit/{tok}/commit/{SHA} 200"));
+    assert!(!out.contains(tok), "{out}");
+    // No commit label in front: the id is cut.
+    cut(&format!("web: GET /repo/blob/{SHA} 200"), SHA);
+}
+
+#[test]
 fn a_git_commit_id_at_the_end_of_a_line_stays() {
     // The end of a line is judged as half of a secret too.
     kept(&format!("checkout: commit {SHA}"));

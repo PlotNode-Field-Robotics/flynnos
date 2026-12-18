@@ -1104,6 +1104,21 @@ impl Scrubber {
             if visible_id(&src[..m.start()], tok) && !hides_secret(tok, depth) {
                 return Scan::Resume(m.end());
             }
+            // The id at the end of a path (`/org/repo/commit/<id>`): the
+            // token starts at the first `/`, so its label is the segment
+            // in front of it.
+            if let Some(i) = tok.rfind('/') {
+                let (head, seg) = tok.split_at(i + 1);
+                let mut head_cut = 0;
+                if visible_id(&format!("{}{head}", &src[..m.start()]), seg)
+                    && !hides_secret(seg, depth)
+                    && scrub_token(head.trim_end_matches('/'), &mut head_cut, depth)
+                        == head.trim_end_matches('/')
+                    && head_cut == 0
+                {
+                    return Scan::Resume(m.end());
+                }
+            }
             let out = scrub_token(tok, &mut n, depth);
             if out != tok {
                 return Scan::Replace(out);
