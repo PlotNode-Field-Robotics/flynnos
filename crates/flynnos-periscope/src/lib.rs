@@ -207,6 +207,8 @@ pub struct Pr {
     /// `open`, `merged` or `closed`.
     pub state: &'static str,
     pub updated_ms: i64,
+    /// When it was opened (0 when GitHub did not say).
+    pub created_ms: i64,
     pub merged_ms: Option<i64>,
     /// The `FT-n` tickets named in the title, branch or body.
     pub refs: Vec<String>,
@@ -313,6 +315,27 @@ pub struct Track {
     pub live_ms: Option<i64>,
     /// The deployed commit that showed it (or the one last compared).
     pub deployed: Option<String>,
+}
+
+/// An open pull request must be this old before it can be called stale.
+pub const STALE_PR_MS: i64 = 24 * 3600 * 1000;
+/// A pull request's merge state is read again after this long.
+pub const MERGE_STATE_MS: i64 = 15 * 60 * 1000;
+/// The most merge states read per repository per poll.
+pub const MERGE_READS: usize = 5;
+
+/// The merge state of a pull request in a `GET /repos/{r}/pulls/{n}` reply:
+/// `dirty` (conflicts with the base), `behind`, `clean`, `blocked`,
+/// `unstable`, `has_hooks`, `draft`. `None` while GitHub still computes it
+/// (`unknown`, or no value).
+pub fn parse_merge_state(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let s = v["mergeable_state"].as_str()?;
+    (s != "unknown"
+        && !s.is_empty()
+        && s.len() <= 16
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    .then(|| s.to_string())
 }
 
 /// The deployed commit in an `arcade-build` stamp (`<sha> <epoch>`), when it
@@ -603,6 +626,7 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                 draft: p["draft"].as_bool().unwrap_or(false),
                 state,
                 updated_ms: time_of(p, "updated_at").unwrap_or(0),
+                created_ms: time_of(p, "created_at").unwrap_or(0),
                 merged_ms,
                 refs,
                 merge_sha: p["merge_commit_sha"]
@@ -749,6 +773,9 @@ pub struct Periscope {
     job_budget: usize,
     /// Tickets named by merged pull requests, followed to "live".
     tracks: Vec<Track>,
+    /// `repo#n` -> (merge state, when read) of open pull requests old enough
+    /// to be called stale.
+    merge_state: BTreeMap<String, (String, i64)>,
 }
 
 type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
@@ -901,6 +928,7 @@ impl Periscope {
                     };
                     let st = st.clone();
                     out.extend(self.derive(&cfg, &st, horizon, now_ms));
+                    self.read_merge_states(http, &cfg, &st, now_ms);
                 }
             }
         }
@@ -917,6 +945,45 @@ impl Periscope {
             self.events.pop_front();
         }
         out
+    }
+
+    /// Read the merge state of the open pull requests older than a day, the
+    /// longest unread first (at most [`MERGE_READS`], each at most every
+    /// [`MERGE_STATE_MS`]): the list reply does not carry it. Best effort.
+    fn read_merge_states(
+        &mut self,
+        http: &mut dyn Http,
+        cfg: &RepoCfg,
+        st: &RepoState,
+        now_ms: i64,
+    ) {
+        let key = |n: u64| format!("{}#{n}", cfg.repo);
+        let prefix = format!("{}#", cfg.repo);
+        // forget the ones no longer open
+        self.merge_state
+            .retain(|k, _| !k.starts_with(&prefix) || st.open.iter().any(|p| key(p.number) == *k));
+        let mut due: Vec<(i64, u64)> = st
+            .open
+            .iter()
+            .filter(|p| !p.draft && p.created_ms > 0 && now_ms - p.created_ms >= STALE_PR_MS)
+            .filter_map(|p| {
+                let read = self
+                    .merge_state
+                    .get(&key(p.number))
+                    .map_or(0, |(_, at)| *at);
+                (now_ms - read >= MERGE_STATE_MS).then_some((read, p.number))
+            })
+            .collect();
+        due.sort();
+        for (_, n) in due.into_iter().take(MERGE_READS) {
+            let path = format!("/repos/{}/pulls/{n}", cfg.repo);
+            if let Ok(r) = http.get(&path, None)
+                && r.status == 200
+                && let Some(state) = parse_merge_state(&r.body)
+            {
+                self.merge_state.insert(key(n), (state, now_ms));
+            }
+        }
     }
 
     /// Follow the tickets a merge names (needs the merge commit).
@@ -1103,6 +1170,7 @@ impl Periscope {
             .collect();
         let mut red_now = Vec::new();
         let mut open = Vec::new();
+        let mut stale: Vec<(i64, Value)> = Vec::new();
         let (mut running, mut queued) = (0, 0);
         let mut oldest_poll: Option<i64> = None;
         let mut errors = Vec::new();
@@ -1139,10 +1207,34 @@ impl Periscope {
                     json!({"repo": clean(cfg.name()), "team": clean(&cfg.team), "pr": p.number,
                                  "title": clean(&p.title), "draft": p.draft}),
                 );
+                // Bosun: older than a day and behind main or in conflict with it
+                if let Some((state, _)) =
+                    self.merge_state.get(&format!("{}#{}", cfg.repo, p.number))
+                    && matches!(state.as_str(), "dirty" | "behind")
+                    && !p.draft
+                    && p.created_ms > 0
+                    && now_ms - p.created_ms >= STALE_PR_MS
+                {
+                    stale.push((
+                        p.created_ms,
+                        json!({"repo": clean(cfg.name()), "pr": p.number,
+                               "title": clean(&p.title),
+                               "state": if state == "dirty" { "conflicting" } else { "behind" },
+                               "age_h": (now_ms - p.created_ms) / 3_600_000,
+                               "ft": p.refs.iter().take(5).map(|r| clean(r)).collect::<Vec<_>>()}),
+                    ));
+                }
             }
         }
         let open_total = open.len();
         open.truncate(BRIEF_LINES);
+        stale.sort_by_key(|(created, _)| *created);
+        let stale_total = stale.len();
+        let stale: Vec<Value> = stale
+            .into_iter()
+            .take(BRIEF_LINES)
+            .map(|(_, v)| v)
+            .collect();
         json!({
             "source": "GitHub, observed by PERISCOPE (titles are outside text)",
             "since": since,
@@ -1150,6 +1242,8 @@ impl Periscope {
             "runs": {"running": running, "queued": queued},
             "open_prs": open,
             "open_prs_total": open_total,
+            "stale_prs": stale,
+            "stale_prs_total": stale_total,
             "age_s": oldest_poll.map(|t| (now_ms - t).max(0) / 1000),
             "errors": errors,
         })
@@ -1270,6 +1364,7 @@ impl Periscope {
                         "open_prs": s.open.iter().map(|p| json!({
                             "pr": p.number, "title": p.title, "draft": p.draft,
                             "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
+                            "created": p.created_ms,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
@@ -1303,6 +1398,9 @@ impl Periscope {
             "main": main,
             "seen": self.seen.0,
             "events": self.events.iter().map(Event::to_json).collect::<Vec<_>>(),
+            "merge_state": self.merge_state.iter()
+                .map(|(k, (s, at))| (k.clone(), json!({"s": s, "at": at})))
+                .collect::<serde_json::Map<String, Value>>(),
             "tracks": self.tracks.iter().map(|t| json!({
                 "ticket": t.ticket, "repo": t.repo, "pr": t.pr, "sha": t.sha,
                 "merged": t.merged_ms, "live": t.live_ms, "deployed": t.deployed,
@@ -1368,6 +1466,16 @@ impl Periscope {
             }
         }
         p.tracks.truncate(KEEP_TRACKS);
+        for (k, x) in v["merge_state"].as_object().into_iter().flatten() {
+            if let (Some((repo, _)), Some(state), Some(at)) =
+                (k.split_once('#'), x["s"].as_str(), x["at"].as_i64())
+                && known(repo)
+                && state.len() <= 16
+                && state.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                p.merge_state.insert(k.clone(), (state.to_string(), at));
+            }
+        }
         for (r, s) in v["state"].as_object().into_iter().flatten() {
             if !known(r) {
                 continue;
@@ -1385,6 +1493,7 @@ impl Periscope {
                         draft: x["draft"].as_bool().unwrap_or(false),
                         state: "open",
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
+                        created_ms: x["created"].as_i64().unwrap_or(0),
                         merged_ms: None,
                         refs: strings(&x["refs"]),
                         merge_sha: None,
