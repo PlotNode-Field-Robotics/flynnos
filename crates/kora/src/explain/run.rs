@@ -147,6 +147,7 @@ impl Kora {
                 Ok(p) => p,
                 Err(why) => {
                     // nothing is sent; remember it so it is not tried again
+                    self.explain_warn("leak_check", now_ms, "a request was not sent");
                     let reason = match why {
                         Refused::Leak(w) => format!("not sent: the leak check found {w}"),
                         Refused::Empty => "nothing to explain".to_string(),
@@ -181,9 +182,10 @@ impl Kora {
                             }
                         }
                         Err(rej) => {
-                            (self.log)(
-                                Level::Info,
-                                &format!("explain: an answer was dropped ({})", rej.as_str()),
+                            self.explain_warn(
+                                rej.class(),
+                                now_ms,
+                                "an answer was rejected (still counted against the day's calls)",
                             );
                             Entry {
                                 status: Status::Dropped,
@@ -200,18 +202,27 @@ impl Kora {
                     let wait = match e {
                         CallError::Auth => 6 * HOUR_MS,
                         CallError::Limited => HOUR_MS,
-                        CallError::Other(_) => 10 * MIN_MS,
+                        CallError::Http(_) | CallError::Shape | CallError::Other(_) => 10 * MIN_MS,
                     };
                     self.explain.pause_until(now_ms + wait);
-                    (self.log)(
-                        Level::Warn,
-                        &format!("explain: the model call failed ({e}); the incident is unchanged"),
+                    self.explain_warn(
+                        &e.class(),
+                        now_ms,
+                        "the model call failed; the incident is unchanged",
                     );
                     break;
                 }
             }
         }
         done
+    }
+
+    /// One warn line per reason class per hour: the class only, never model
+    /// text, prompt text, a URL or the token.
+    fn explain_warn(&self, class: &str, now_ms: i64, what: &str) {
+        if self.explain.warn_due(class, now_ms) {
+            (self.log)(Level::Warn, &format!("explain: {what} (reason: {class})"));
+        }
     }
 
     fn explain_own_devices(&self, incident: &str) -> Vec<String> {
