@@ -67,6 +67,16 @@
 //!     slashes is a path only when plain names hold at least half of it;
 //!     in a path, a secret segment takes the random-looking segments
 //!     around it along.
+//!     **Ids meant to be seen are kept (FT-1169)**, by their label: a git
+//!     commit id (40 hex digits) after `commit`, `commit hash`, `sha`,
+//!     `revision` or `HEAD is now at`; a request, trace or span id (16 or 32
+//!     hex digits) after `request_id`, `trace id`, `span-id` and the like,
+//!     and a W3C `traceparent`; a UUID without dashes after `id`, `item_id`,
+//!     `uuid`, `item` and the like (not `session_id`, `client_id` or any
+//!     name that says secret, token, key or auth); and a WireGuard **public**
+//!     key (44 characters) after `peer` or `public key`. The same digits
+//!     with no label, after a header-style name (`X-Request-ID:`), or after
+//!     `private key`, are still cut. Hex that decodes to text is cut anyway.
 //!
 //! **Lines split in the middle of a secret.** When a line ends inside the
 //! value of a secret key (`password=<secret>` or `Authorization: Bearer
@@ -1091,6 +1101,9 @@ impl Scrubber {
             {
                 return Scan::Resume(m.end());
             }
+            if visible_id(&src[..m.start()], tok) && !hides_secret(tok, depth) {
+                return Scan::Resume(m.end());
+            }
             let out = scrub_token(tok, &mut n, depth);
             if out != tok {
                 return Scan::Replace(out);
@@ -1118,7 +1131,11 @@ impl Scrubber {
         if depth == 0 && truncated_bytes == 0 {
             let run = tail_run(&s, TAIL_MAX).len();
             let at = s.len() - run;
-            if run > 0 && partial_secret(&s[at..]) && labelled_hash(&s[..at]).is_none() {
+            if run > 0
+                && partial_secret(&s[at..])
+                && labelled_hash(&s[..at]).is_none()
+                && !visible_id(&s[..at], &s[at..])
+            {
                 s.truncate(at);
                 s.push_str("<secret>");
                 red.add("split", 1);
@@ -1456,6 +1473,143 @@ fn digest_sized(tok: &str, bytes: usize) -> bool {
         return core.len() == 2 * bytes;
     }
     core.len() == (bytes * 4).div_ceil(3)
+}
+
+/// Labels that name a git commit (words in front of a 40-digit hex id, with
+/// `_` and `-` left out and lower case: `commit_hash`, `Commit hash`).
+const GIT_LABELS: &[&str] = &[
+    "commit",
+    "commits",
+    "commithash",
+    "commitid",
+    "commitsha",
+    "gitcommit",
+    "gitsha",
+    "githash",
+    "revision",
+    "sha",
+];
+
+/// Labels that name a request, trace or span id. A header-style name
+/// (`X-Request-ID:`) is left out: a secret put under a made-up header name
+/// cannot be told from a request id, so those stay cut.
+const TRACE_LABELS: &[&str] = &["requestid", "reqid", "traceid", "spanid", "correlationid"];
+
+/// Labels that name a WireGuard peer or its public key.
+const WG_LABELS: &[&str] = &[
+    "peer",
+    "publickey",
+    "pubkey",
+    "wgpublickey",
+    "peerpublickey",
+];
+
+/// Name parts that make an id label a secret after all (`session_id`,
+/// `client_id`, `api_id`): a dashless UUID under such a label is still cut.
+const SECRET_ID_PARTS: &[&str] = &[
+    "session", "sess", "sid", "token", "secret", "key", "auth", "cookie", "csrf", "nonce", "pass",
+    "cred", "otp", "salt", "seed", "sign", "login", "api", "client", "account",
+];
+
+/// The last two words in front of a token and the raw last word: lower
+/// case with `_` and `-` taken out for a label match (`commithash` and
+/// `hash` for `commit_hash=` and for `commit hash `), and as written (for
+/// `item_id` or `ItemId`). A word is letters, digits, `_` and `-`; what
+/// separates the token from its label (`=`, `:`, quotes, `[`, `(`, `/`,
+/// blanks) is skipped, and there must be at least one such character: a
+/// token glued to its label has none.
+fn id_label(before: &str) -> Option<(String, String, String)> {
+    let start = before.len().saturating_sub(64);
+    let start = (start..=before.len())
+        .find(|i| before.is_char_boundary(*i))
+        .unwrap_or(before.len());
+    let tail = &before[start..];
+    let label = tail.trim_end_matches([' ', '\t', '=', ':', '"', '\'', '\\', '[', '(', '/']);
+    if label.len() == tail.len() {
+        return None;
+    }
+    let mut words = label
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|w| !w.is_empty());
+    let norm = |w: &str| -> String {
+        w.chars()
+            .filter(|c| *c != '_' && *c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let raw = words.next()?;
+    let prev = words.next().map(norm).unwrap_or_default();
+    Some((norm(raw), prev, raw.to_string()))
+}
+
+/// A W3C `traceparent` value: `00-<32 hex>-<16 hex>-01`.
+fn traceparent(tok: &str) -> bool {
+    let parts: Vec<&str> = tok.split('-').collect();
+    parts.len() == 4
+        && [2, 32, 16, 2].iter().zip(&parts).all(|(n, p)| {
+            p.len() == *n && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Ids that are meant to be seen and are no use to anyone as a secret: a git
+/// commit id after `commit`, `HEAD is now at` and the like, a request, trace
+/// or span id after its name, a dashless UUID after an id label, a WireGuard
+/// **public** key after `peer` or `public key`. `before` is the text in front
+/// of the token. The label is part of the rule: the same hex with no label,
+/// or after `session_id`, `token` or `private key`, is still cut. A token that
+/// hides a secret when decoded is judged by the caller.
+fn visible_id(before: &str, tok: &str) -> bool {
+    let lower_hex = |t: &str| t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let any_hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some((last, prev, raw)) = id_label(before) else {
+        return false;
+    };
+    let both = format!("{prev}{last}");
+    let is = |set: &[&str]| set.contains(&last.as_str()) || set.contains(&both.as_str());
+    // A git commit id: 40 lower-case hex digits.
+    if tok.len() == 40 && lower_hex(tok) {
+        // `git: HEAD is now at <id> subject`.
+        return is(GIT_LABELS) || (prev == "now" && last == "at");
+    }
+    // A request or trace id in hex (32 digits; a 16-digit span id is shorter
+    // than a long token and never judged), or a W3C `traceparent`
+    // (`00-<32 hex>-<16 hex>-01`).
+    if tok.len() == 32 && any_hex(tok) && is(TRACE_LABELS) {
+        return true;
+    }
+    if last == "traceparent" && traceparent(tok) {
+        return true;
+    }
+    // A dashless UUID under an id label.
+    if tok.len() == 32 && any_hex(tok) {
+        let named = matches!(
+            last.as_str(),
+            "id" | "uuid" | "guid" | "item" | "entry" | "object"
+        ) || raw.ends_with("_id")
+            || raw.ends_with("-id")
+            || raw.ends_with("_ID")
+            || raw.ends_with("-ID")
+            || (raw.len() > 2 && raw.ends_with("Id"));
+        let words = if last == "id" {
+            both.clone()
+        } else {
+            last.clone()
+        };
+        // `X-Anything-ID:` is a made-up header name, not an id label.
+        let header = raw.len() > 2 && raw[..2].eq_ignore_ascii_case("x-");
+        return named && !header && !SECRET_ID_PARTS.iter().any(|p| words.contains(p));
+    }
+    // A WireGuard public key: 32 bytes in base64 (43 characters and one `=`,
+    // the last character with its two low bits clear).
+    if tok.len() == 44 && is(WG_LABELS) {
+        let core = &tok.as_bytes()[..43];
+        return tok.ends_with('=')
+            && core
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+            && b"AEIMQUYcgkosw048".contains(&core[42]);
+    }
+    false
 }
 
 /// Scrub one long token: whole if it looks secret or is base64 or hex of
@@ -2128,13 +2282,22 @@ const MAX_IDENT_RUNS: f64 = 0.45;
 
 /// A long token that scores as an identifier only by chance: 32 or more
 /// characters, under 45% of them in word-like runs, near the entropy of a
-/// random token and changing class at least 0.4 times per character. A
-/// random 34 to 40 character token has a few word-like runs and about 0.42
-/// class changes, just under the identifier limit (`MAX_IDENT_RUNS`); a real
-/// identifier of that length is mostly words.
+/// random token and changing class at least `MIN_RANDOM_RUNS` times per
+/// character. A random 34 to 40 character token has a few word-like runs and
+/// about 0.4 class changes, just under the identifier limit
+/// (`MAX_IDENT_RUNS`); a real identifier of that length is mostly words.
 fn random_long(tok: &str) -> bool {
-    tok.len() >= 32 && wordiness(tok) < 0.45 && entropy(tok) >= 4.4 && class_runs(tok) >= 0.4
+    tok.len() >= 32
+        && wordiness(tok) < 0.45
+        && entropy(tok) >= 4.4
+        && class_runs(tok) >= MIN_RANDOM_RUNS
 }
+
+/// Fewest class changes per character a long random token has (see
+/// [`random_long`]). A random 34 to 40 character token has 0.37 or more
+/// (FT-1169: a 37-character one with 0.378 and a 13-letter run read as an
+/// identifier and leaked); an identifier of that length has about 0.25.
+const MIN_RANDOM_RUNS: f64 = 0.35;
 
 /// Does a long token look like a secret?
 ///
