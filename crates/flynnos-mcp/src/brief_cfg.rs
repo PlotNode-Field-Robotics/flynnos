@@ -77,6 +77,8 @@ pub struct BriefFile {
     /// `[sextant].portal_origin` (FT-477): the origin the cockpit links to.
     /// Only a [`valid_origin`](crate::apps::valid_origin) is kept.
     pub portal_origin: Option<String>,
+    /// `[sextant].open_pr_cap` (FT-1130): `0` is off.
+    pub open_pr_cap: u32,
 }
 
 impl Default for BriefFile {
@@ -100,6 +102,7 @@ impl Default for BriefFile {
             keys: Vec::new(),
             periscope_state: None,
             portal_origin: None,
+            open_pr_cap: 0,
         }
     }
 }
@@ -136,6 +139,9 @@ impl BriefFile {
         // written only when set, so a file without it reads exactly as before
         if let Some(p) = &self.periscope_state {
             v["periscope_state"] = json!(p.to_string_lossy());
+        }
+        if self.open_pr_cap > 0 {
+            v["open_pr_cap"] = json!(self.open_pr_cap);
         }
         if let Some(o) = &self.portal_origin {
             v["portal_origin"] = json!(o);
@@ -239,6 +245,9 @@ impl BriefFile {
         {
             f.periscope_state = Some(p);
         }
+        if let Some(n) = v["open_pr_cap"].as_u64().filter(|n| *n <= 1000) {
+            f.open_pr_cap = n as u32;
+        }
         if let Some(o) = v["portal_origin"]
             .as_str()
             .filter(|o| crate::apps::valid_origin(o))
@@ -295,6 +304,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     };
     c.periscope_state = f.periscope_state.clone();
     c.portal_origin = f.portal_origin.clone();
+    c.open_pr_cap = f.open_pr_cap;
     c
 }
 

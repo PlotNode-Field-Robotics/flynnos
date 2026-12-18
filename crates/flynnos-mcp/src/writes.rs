@@ -9,6 +9,11 @@ use flynnos_tron::{ApplyErr, Done, Principal};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
+/// Whether `open` pull requests are over a cap of `cap` (0 is off) (FT-1130).
+pub(crate) fn over_cap(cap: u64, open: u64) -> bool {
+    cap > 0 && open > cap
+}
+
 fn code_of(c: &'static str) -> &'static str {
     if CODES.contains(&c) {
         c
@@ -784,6 +789,9 @@ where
                 Err(f) => self.failure(op, f, None, None),
             };
         }
+        if let Some(r) = self.open_pr_cap_refusal(&ids) {
+            return r;
+        }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
@@ -860,6 +868,45 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// The open-PR cap (FT-1130, Bosun): with `[sextant].open_pr_cap` set to N
+    /// above zero, a new claim on a build ticket is refused while PERISCOPE
+    /// sees more than N open pull requests, so work stops piling up
+    /// unmerged. Off (0) by default, and off when PERISCOPE is not set up or
+    /// its state cannot be read. Claims on other kinds and renewals pass.
+    fn open_pr_cap_refusal(&self, ids: &[u64]) -> Option<CallToolResult> {
+        let cap = u64::from(self.brief_cfg.open_pr_cap);
+        if cap == 0 {
+            return None;
+        }
+        let state = self.brief_cfg.periscope_state.as_deref()?;
+        let (build, now) = self.store.read(|v, now| {
+            (
+                ids.iter()
+                    .any(|i| v.items.get(i).is_some_and(|it| it.kind == "build")),
+                now,
+            )
+        });
+        if !build {
+            return None;
+        }
+        let open = crate::brief::github_block(state, 0, now)?["open_prs_total"].as_u64()?;
+        if !over_cap(cap, open) {
+            return None;
+        }
+        Some(write_refused(
+            "claim",
+            code_of("not_permitted"),
+            format!(
+                "{open} pull requests are open, more than the cap of {cap}: merge or close some before claiming new build work"
+            ),
+            json!({"open_prs": open, "cap": cap, "legal_next": [
+                {"tool": "brief", "why": "github.open_prs lists them; get the oldest ones merged or closed first"},
+                {"why": "a claim on a task, bug or other kind is not capped; the owner can raise or turn off [sextant].open_pr_cap"}
+            ]}),
+            json!({}),
+        ))
     }
 
     pub(crate) fn release(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -2948,4 +2995,17 @@ pub(crate) fn humanize_until(msg: &str, now: i64, local: impl Fn(i64) -> String)
         ((ms - now) / 1000).max(0),
         after
     ))
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::over_cap;
+
+    /// FT-1130: 0 is off, and the cap itself still passes.
+    #[test]
+    fn the_open_pr_cap_is_off_at_zero_and_refuses_only_past_n() {
+        assert!(!over_cap(0, 500));
+        assert!(!over_cap(3, 3));
+        assert!(over_cap(3, 4));
+    }
 }
