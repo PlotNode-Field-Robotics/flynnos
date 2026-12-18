@@ -61,13 +61,30 @@ fn a_rule_reads_by_its_id_and_its_gem_pointer() {
 /// code; an id that is neither stays not found.
 #[test]
 fn a_rule_record_reads_by_item_id_and_by_code() {
-    let core = core();
+    let zone = HomeZone::default();
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).unwrap(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_472_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    );
     let a = RecordingDoor::new(&core, agent("a"));
     let p = a.ok(
         "plan",
         json!({"ops":[{"op":"create","kind":"rule","fields":{
             "code":"RULE-Z-01","group":"S","text":"synthetic rule text",
-            "strength":"must","scope":"all","decisions":["F-001"]}}]}),
+            "strength":"must","scope":"all","decisions":["F-069.3"]}}]}),
     );
     let pid = p["plan_id"].as_str().unwrap().to_owned();
     let ap = a.ok(
