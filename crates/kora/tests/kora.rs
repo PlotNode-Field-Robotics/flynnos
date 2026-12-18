@@ -1741,3 +1741,66 @@ fn warn_mode_opens_no_ticket_and_records_an_open_ticket_would_have() {
     assert_eq!(rows.len(), 1, "once per incident: {wh}");
     assert!(rows[0]["issue"].as_str().unwrap().contains("Kora: "));
 }
+
+#[test]
+fn an_enforce_playbook_in_warn_mode_still_opens_no_ticket() {
+    let t = Tmp::new("warnenforce");
+    let maps = t.path().join("maps");
+    std::fs::create_dir_all(&maps).unwrap();
+    std::fs::write(maps.join("DV-13.toml"), MAP).unwrap();
+    let kora = open(t.path(), Some(&maps));
+    kora.set_act_mode(false);
+    let k = enrol(&kora, "DV-13", T0);
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-1", vec![usb_drop(T0)], vec![], T0),
+        T0,
+    );
+    // the playbook now runs for real; the incident is touched again
+    kora.with_real_mut(|e| e.set_would_have_modes(Mode::Enforce));
+    assert!(kora.with_real(|e| e.incidents().any(|r| e.acting(r))));
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-2", vec![usb_drop(T0 + 5000)], vec![], T0 + 5000),
+        T0 + 5000,
+    );
+    let sink = Sink::default();
+    let mut now = T0 + 10_000;
+    for _ in 0..4 {
+        kora.tick(now, Some(&sink));
+        now += 30_000;
+    }
+    assert!(
+        sink.calls.lock().unwrap().is_empty(),
+        "no ticket in warn mode, even for an enforce playbook"
+    );
+}
+
+#[test]
+fn draining_an_old_outbox_in_warn_mode_opens_no_ticket() {
+    let t = Tmp::new("warnoutbox");
+    let kora = open(t.path(), None);
+    // queued while acting (no sink yet), drained after the switch to warn
+    kora.set_act_mode(true);
+    let k4 = enrol(&kora, "DV-4", T0);
+    let late = go_silent(&kora, &k4, "DV-4", "a-1", T0);
+    kora.set_act_mode(false);
+    let sink = Sink::default();
+    let mut now = late + 1000;
+    for _ in 0..4 {
+        kora.tick(now, Some(&sink));
+        now += 30_000;
+    }
+    assert!(
+        sink.calls.lock().unwrap().is_empty(),
+        "an old outbox makes no ticket in warn mode"
+    );
+    let q = kora::views::WouldHaveQuery {
+        playbook: Some("open_ticket".into()),
+        ..kora::views::WouldHaveQuery::default()
+    };
+    let wh = kora.would_haves_view(&q);
+    assert_eq!(wh["would_haves"].as_array().unwrap().len(), 1, "{wh}");
+}

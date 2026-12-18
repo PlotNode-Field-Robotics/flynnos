@@ -237,8 +237,17 @@ impl Engine {
         self.keep_would_have(w);
     }
 
-    /// Does this incident's playbook run for real (`enforce` or `ask`)? Only
-    /// then may Kora open a ticket; in `warn` she only records it.
+    /// Set the mode of every would-have in memory. For tests: no playbook
+    /// the starter pack ships runs in `enforce` or `ask`.
+    #[doc(hidden)]
+    pub fn set_would_have_modes(&mut self, mode: Mode) {
+        for w in &mut self.would_haves {
+            w.plan.mode = mode;
+        }
+    }
+
+    /// Does this incident's playbook run for real (`enforce` or `ask`)? This
+    /// no longer decides tickets: in warn mode none is opened either way.
     pub fn acting(&self, rec: &IncidentRecord) -> bool {
         rec.would_haves.iter().any(|id| {
             self.would_have(id)
