@@ -1,0 +1,11 @@
+# Starter playbook: pacman_mirror_unreachable (Updates). FT-1171. Hand written.
+[playbook.pacman_mirror_unreachable]
+match     = { source = "journal", template = "*failed retrieving file*" }
+severity  = "normal"
+explain   = "pacman could not download from its mirror: {message}"
+remedy    = ["record:pacman_mirror_unreachable"]
+expect    = "Flynn fixes the mirror list or the network"
+cooldown  = "6h"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"
