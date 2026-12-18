@@ -292,7 +292,7 @@ fn stem(t: &str) -> String {
 
 /// How alike two different tags are (§4.4): 0.95 when they match after
 /// dropping hyphens and a trailing `s`; else `1 - d/len` when within edit
-/// distance 2 (two edits only when the longer tag has 7+ letters) and the
+/// distance 2 (two edits only when the longer tag has 10+ letters) and the
 /// distance is under half the longer tag; else none.
 pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     if a == b {
@@ -303,9 +303,9 @@ pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     }
     let d = edits(a, b);
     let n = a.chars().count().max(b.chars().count());
-    // Short words differ by chance: two edits need at least 7 letters (FT-364)
+    // Short words differ by chance: two edits need at least 10 letters (FT-364, FT-996: analysis and analytics are two words at nine)
     // and one edit at least 4 (sea and seo are two words, FT-996).
-    (d <= 2 && d * 2 < n && n >= 4 && (d < 2 || n >= 7)).then(|| 1.0 - d as f64 / n as f64)
+    (d <= 2 && d * 2 < n && n >= 4 && (d < 2 || n >= 10)).then(|| 1.0 - d as f64 / n as f64)
 }
 
 impl Schema for TicketSchema {
@@ -959,6 +959,9 @@ mod tests {
         assert!(tag_similarity("solarpanel", "solar-panel").is_some());
         assert!(tag_similarity("ui", "ux").is_none());
         assert!(tag_similarity("sea", "seo").is_none());
+        // FT-996: two real words nine letters long, two edits apart
+        assert!(tag_similarity("analysis", "analytics").is_none());
+        assert!(tag_similarity("analytics", "analytic").is_some());
         assert!(tag_similarity("home", "vehicles").is_none());
         assert!(tag_similarity("home", "home").is_none());
     }
