@@ -23,4 +23,84 @@ exclude_re = [
     'replace > with >= in Registry::add_step$',
     # State::reserve only pre-sizes two Vecs; it has no visible effect.
     'replace State::reserve with \(\)$',
+
+    # ---- crates/kora-core/src/scrub.rs (FT-1170) ----
+    # Each entry names `line:column` of the mutant; a change to scrub.rs that
+    # moves a line makes its entry stop matching (the mutant then shows up in
+    # the nightly issue, which is the cue to move the entry).
+    #
+    # Redactions::add only inserts a kind when n > 0, so no count is ever 0
+    # and `*n > 0` against `*n >= 0` cannot differ (any_secret, hides_something).
+    'scrub\.rs:(218:60|228:30): ',
+    # `scan` and `next_char`: none of the patterns given to `scan` can match
+    # the empty string and no callback returns `Resume` at or before the
+    # match start, so `m.end() > m.start()`, `at > m.start()` and every
+    # branch of `next_char` are never taken.
+    'scrub\.rs:(501:34|522:29|540:5|540:19|541:13|541:23|541:26|542:11): ',
+    # `scan`: a `ReplaceTo` end is always on a character boundary (every
+    # callback computes it from ASCII counts or `find` on characters), so the
+    # `while !is_char_boundary(end) { end += 1 }` loop never runs.
+    'scrub\.rs:510:25: ',
+    # `scrub_bytes`: with `input[cap / 1]` the check reads the same byte as
+    # the one after it; when the byte before the cut is a blank the text
+    # ends in that blank and `tail_run` is empty, so nothing is masked.
+    'scrub\.rs:587:27: replace - with /',
+    # The control-character test in step 1 only decides whether to run the
+    # `map` that follows, which applies the same test per character.
+    'scrub\.rs:625:(45|58): ',
+    # `Scan::Resume(m.start() + 1)` (and `.max(m.start() + 1)`): `scan` turns
+    # any resume point at or before the match start into the next character
+    # boundary, so `start * 1` and `start - 1` land on the same place.
+    'scrub\.rs:(776:47|789:64|871:51|937:38|960:64|989:47|1053:47|1057:47|1066:45): ',
+    # `m.end() + rest` after `exact` (an id of exactly 20 characters): the
+    # pattern is greedy, so `rest` is 0 there and `m.end() * 0` is clamped back.
+    'scrub\.rs:844:25: ',
+    # `command_at < m.start()`: a `-p` match and a password command cannot
+    # start on the same byte (one needs `-p` there, the other a letter).
+    'scrub\.rs:987:58: ',
+    # `s.len() - val.end()` with `+`: the end is clamped to the line.
+    'scrub\.rs:1009:36: replace - with \+',
+    # `tok.len() > 20` for a token glued to an escape: the 19 characters left
+    # at exactly 20 can never be a secret (secrets need 20).
+    'scrub\.rs:1129:26: ',
+    # `run > 0`: an empty run is never a partial secret.
+    'scrub\.rs:1149:20: ',
+    # replace_glued: the same clamp as above.
+    'scrub\.rs:1229:32: ',
+    # value_end: a bare value shorter than 256 stops at a delimiter, so the
+    # search for the next delimiter finds it at once either way.
+    'scrub\.rs:1266:49: ',
+    # secret_name: every suffix word is also in SECRET_PARTS, so a last part
+    # equal to the word is already a secret.
+    'scrub\.rs:1411:29: ',
+    # parse_ipv4 is only handed what the dotted-quad pattern matched: one to
+    # three digits per part.
+    'scrub\.rs:1443:(28|46): ',
+    # visible_id: a label of exactly `Id` or `x-` is the word `id` (named) or
+    # never named, so `len > 2` and `len >= 2` give the same answer.
+    'scrub\.rs:(1607:27|1614:32): ',
+    # base64_decode: the token pattern allows at most two `=`, so more than
+    # two can never be passed; `(acc << 6) | v` has no overlapping bits so
+    # `|` and `^` agree (also hex nibbles in decoded_text and percent_decode).
+    'scrub\.rs:(1780:41|1795:26|1847:43|1934:47): ',
+    # decoded_text: callers pass tokens of 20 or more characters, which decode
+    # to 10 or more bytes, so `raw.len() < 8` is never true.
+    'scrub\.rs:1852:18: ',
+    # needs_decode is a fast path: with nothing to decode, `decode_run` and
+    # the whole-line fold return `None` for every run anyway.
+    'scrub\.rs:1875:5: ',
+    # partial_secret: a 20-character key id was already taken by the key id
+    # rule, and in a join `joined_secret` has found it before this check.
+    'scrub\.rs:2037:10: ',
+    # wordiness: a run needs `vowels * 4 >= len` with len >= 4, which already
+    # needs a vowel; `i = j.max(start + 1)`: the run is at least one letter.
+    'scrub\.rs:(2243:43|2246:25): ',
+    # looks_secret: a part between separators is always shorter than the
+    # whole token, so `part.len() < core.len()` against `<=` cannot differ.
+    'scrub\.rs:2352:56: ',
+    # ---- crates/kora-core/src/drain.rs (FT-1170) ----
+    # Drain::tokenize: `toks.len() > max` against `>=`; at exactly `max` the
+    # split-off last token is the same token that is pushed back, so the
+    # result is identical.
+    'drain\.rs.*replace > with >= in Drain::tokenize$',
 ]
