@@ -151,3 +151,23 @@ fn a_locked_plan_offers_its_comment_alone() {
         "{sc}"
     );
 }
+
+/// FT-1074: a claim of yours that your own newer claim replaced is not a
+/// lost lease; the brief says nothing about it.
+#[test]
+fn the_brief_does_not_call_a_joined_claim_a_lost_lease() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let one = a.make_item("task", json!({"title":"One"}), "k-b6-0501");
+    let two = a.make_item("task", json!({"title":"Two"}), "k-b6-0502");
+    a.ok(
+        "claim",
+        json!({"ids":[one],"ttl_s":600,"idempotency_key":"k-b6-0503"}),
+    );
+    a.ok(
+        "claim",
+        json!({"ids":[one, two],"ttl_s":600,"idempotency_key":"k-b6-0504"}),
+    );
+    let b = a.ok("brief", json!({}));
+    assert!(b.get("lost_leases").is_none(), "{b}");
+}

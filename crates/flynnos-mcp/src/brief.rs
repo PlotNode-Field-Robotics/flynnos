@@ -1096,7 +1096,11 @@ where
                         else {
                             continue;
                         };
-                        if now_c.no == c.no {
+                        // the same agent and session taking its own item again
+                        // (a claim joined, FT-1062) is not a lost lease
+                        if now_c.no == c.no
+                            || (now_c.holder.agent == a && now_c.holder.session == s)
+                        {
                             continue;
                         }
                         let mut r = json!({"item": id_str(self, v, *item), "your_claim": format!("cl-{}", c.no),
