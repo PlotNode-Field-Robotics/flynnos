@@ -69,7 +69,7 @@ quiet_ssh_sources = []
 # poll the Tentacle itself makes of its info endpoints, and its app-store
 # refresh, at info.
 extra_quiet_lines = [
-  { identifier = "*", message = "*INFO (*) [supervisor.api.middleware.security] /* access from *_flynnos_tentacle" },
+  { identifier = "*", message = "*INFO (*) [supervisor.api.middleware.security] /* access from *_flynnos_tentacle*" },
   { identifier = "*", message = "*INFO (*) [supervisor.store.git] Update app * repository from *" },
   { identifier = "*", message = "*INFO (*) [supervisor.store] Loading apps from store: *" },
 ]
