@@ -2215,6 +2215,9 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         "due_soon",
         "stalled",
         "overdue",
+        "you",
+        "others",
+        "needs_flynn",
     ] {
         if !over(o) {
             return;
@@ -2228,6 +2231,22 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         if empty && zero {
             o.remove(key);
             o.remove(&total);
+        }
+    }
+    // nothing counted: the whole part says nothing
+    for key in ["counts", "new_ideas", "unsorted"] {
+        if !over(o) {
+            return;
+        }
+        let nothing = o.get(key).is_some_and(|v| {
+            v.as_u64() == Some(0)
+                || v.as_object().is_some_and(|m| {
+                    m.is_empty() || m.get("count").and_then(Value::as_u64) == Some(0)
+                })
+        });
+        if nothing {
+            o.remove(key);
+            cut.push(format!("{key} (empty)"));
         }
     }
 }
