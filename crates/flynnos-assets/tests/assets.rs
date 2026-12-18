@@ -273,7 +273,7 @@ fn readings_must_fit_the_meter() {
         &agent(),
         json!([{"op":"record_meter","asset":a,"meter":"odometer","value":"lots"}]),
     );
-    assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
+    assert!(mentions(&r, "counter meter"), "{:?}", r.problems);
     // the same check holds for a plain create, which skips the op's help
     let r = t.refused(
         &agent(),

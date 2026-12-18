@@ -2072,7 +2072,23 @@ where
                 )]);
             }
         }
-        let kind: Option<String> = match (op.get("id").and_then(Value::as_str), op.get("kind")) {
+        // FT-1019: an op that is only about assets may name its item `asset`,
+        // as record_meter and locate do
+        let alias = if op.get("id").is_none()
+            && self
+                .plugins
+                .ops()
+                .iter()
+                .any(|o| o.op == name && o.kinds == ["asset"])
+        {
+            op.get("asset").and_then(Value::as_str)
+        } else {
+            None
+        };
+        let kind: Option<String> = match (
+            op.get("id").and_then(Value::as_str).or(alias),
+            op.get("kind"),
+        ) {
             (Some(id), _) if id.starts_with('$') => all
                 .iter()
                 .find(|o| o.get("as").and_then(Value::as_str) == Some(id))
