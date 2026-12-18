@@ -863,10 +863,15 @@ pub(crate) fn expand(
     ops.extend(voids);
     if ops.is_empty() {
         let p = if kept.is_empty() {
+            let why = skipped
+                .first()
+                .and_then(|x| x["why"].as_str())
+                .map(|w| format!(": {w}"))
+                .unwrap_or_default();
             Problem::new(
                 &at,
                 "illegal_state",
-                format!("rc-{rc} changed nothing that can be undone"),
+                format!("rc-{rc} changed nothing that can be undone{why}"),
             )
         } else {
             Problem::new(

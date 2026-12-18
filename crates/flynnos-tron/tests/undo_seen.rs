@@ -547,8 +547,9 @@ fn undo_of_a_link_already_removed_or_an_unlink_relinked_is_refused() {
         json!([{"op": "link", "from": "FT-1", "type": "blocks", "to": "FT-2"}]),
     );
     run(&t, &other(), json!([{"op": "unlink", "link": "LK-1"}]));
+    // FT-1004: nothing left to undo, and it says which link was gone
     let r = refusal(&t, &agent(), rc);
-    assert_eq!(r.problems[0].code, "conflict");
+    assert_eq!(r.problems[0].code, "illegal_state");
     assert!(r.problems[0].message.contains("already removed"), "{r:?}");
     // an unlink whose link was made again by someone else
     run(
