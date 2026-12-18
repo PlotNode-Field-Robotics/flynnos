@@ -39,6 +39,7 @@ pub mod batch;
 pub mod config;
 pub mod engine;
 pub mod enrol;
+pub mod explain;
 pub mod files;
 pub mod grants;
 pub mod http;

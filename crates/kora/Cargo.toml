@@ -39,6 +39,10 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # Kora's key and the lab token file (std has no binding), as in
 # flynnos-ha-export. Already in the tree.
 libc = "0.2"
+# Pseudonymising incident text before it is sent anywhere (FT-1144): the
+# same linear-time regex crate kora-core's scrubber uses, so a hostile log
+# line cannot stall it. Already in the tree.
+regex = "1"
 # HTTPS to api.github.com for the lab pull, as in flynnos-periscope and
 # eero-reader: ureq with rustls on the ring provider and webpki roots, no
 # openssl and no aws-lc. Both already in the tree. `net` feature only.
