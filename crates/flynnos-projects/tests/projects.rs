@@ -270,6 +270,11 @@ fn progress_is_the_finished_effort_of_the_steps() {
     // the project adds it up: 2 stages of steps, 5 of 8 effort... steps 2+?
     let p = t.computed("PJ-1");
     assert_eq!(p["steps_total"], 4);
+    // FT-1012: the number says what it counts
+    let b = &p["progress_basis"];
+    assert!(b["effort_total"].as_i64().unwrap() >= 4, "{b}");
+    assert!(b["rule"].as_str().unwrap().contains("effort"), "{b}");
+    assert_eq!(t.computed("ST-1")["progress_basis"]["effort_total"], 4);
 }
 
 #[test]
@@ -606,4 +611,41 @@ fn a_ticket_closed_as_done_still_finishes_its_step() {
     );
     assert_eq!(t.computed("SP-3")["finished"], true);
     assert_eq!(t.computed("SP-3")["dropped"], false);
+}
+
+/// FT-1012: a step done by hand that tracks an open ticket, and a stage that
+/// needs a deferred stage, are accepted with a warning each.
+#[test]
+fn a_hand_done_tracking_step_and_a_need_on_a_deferred_stage_warn() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    let p = t
+        .tron
+        .plan(
+            &o,
+            &json!([
+                {"op":"create","kind":"step","as":"$s","parent":"ST-2","fields":{"text":"Paint it","done":true}},
+                {"op":"create","kind":"task","as":"$t","fields":{"subject":"Buy paint"}},
+                {"op":"track","step":"$s","item":"$t"}
+            ]),
+            None,
+        )
+        .unwrap();
+    let w = format!("{:?}", p.planned.warnings);
+    assert!(w.contains("PJ-004"), "{w}");
+    let p = t
+        .tron
+        .plan(
+            &o,
+            &json!([
+                {"op":"create","kind":"stage","as":"$d","parent":"PJ-1","fields":{"name":"Later","status":"deferred"}},
+                {"op":"create","kind":"stage","as":"$n","parent":"PJ-1","fields":{"name":"Next"}},
+                {"op":"depend","stage":"$n","on":"$d"}
+            ]),
+            None,
+        )
+        .unwrap();
+    let w = format!("{:?}", p.planned.warnings);
+    assert!(w.contains("PJ-005"), "{w}");
 }

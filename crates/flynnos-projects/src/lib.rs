@@ -147,10 +147,18 @@ impl Schema for ProjectSchema {
     }
     fn computes(&self, kind: &str, field: &str) -> bool {
         match kind {
-            PROJECT => ["stages", "progress", "steps_done", "steps_total"].contains(&field),
+            PROJECT => [
+                "stages",
+                "progress",
+                "progress_basis",
+                "steps_done",
+                "steps_total",
+            ]
+            .contains(&field),
             STAGE => [
                 "effective",
                 "progress",
+                "progress_basis",
                 "steps_done",
                 "steps_total",
                 "effort_total",

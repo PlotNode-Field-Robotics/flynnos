@@ -208,3 +208,40 @@ fn an_inline_batch_keeps_its_comment_when_a_tag_is_locked() {
         "{again} {after}"
     );
 }
+
+/// FT-1012: a blocks link at a closed ticket warns, and a closed ticket does
+/// not read as blocked.
+#[test]
+fn blocks_at_a_closed_ticket_warns_and_a_closed_ticket_is_not_blocked() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let one = d.make_item("task", json!({"title":"One"}), "k-b6-0701");
+    let two = d.make_item("task", json!({"title":"Two"}), "k-b6-0702");
+    // open one blocks two, then two is closed
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":one,"type":"blocks","to":two}]}),
+    );
+    assert!(!p.to_string().contains("blocks_closed"), "{p}");
+    d.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-b6-0703"}),
+    );
+    let v2 = d.ok("get", json!({"ids":[two]}))["items"][0]["v"].clone();
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"close","id":two,"expected_version":v2}],"idempotency_key":"k-b6-0704"}),
+    );
+    let f = d.ok(
+        "find",
+        json!({"queries":[{"filter":{"id":two},"state":"any","fields":["blocked"]}]}),
+    );
+    assert!(f.to_string().contains("\"blocked\":false"), "{f}");
+    // a link from the closed ticket warns that it blocks nothing
+    let three = d.make_item("task", json!({"title":"Three"}), "k-b6-0705");
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":two,"type":"blocks","to":three}]}),
+    );
+    assert!(p.to_string().contains("blocks_closed"), "{p}");
+}

@@ -1863,13 +1863,29 @@ where
             if projects.len() >= LIST_ROWS {
                 continue;
             }
-            let progress = if schema.computes(&it.kind, "progress") {
-                schema.computed(v, it, now).get("progress").cloned()
+            let comp = if schema.computes(&it.kind, "progress") {
+                Some(schema.computed(v, it, now))
             } else {
                 None
             };
-            projects.push(json!({"id": id_str(self, v, it.id), "name": title_of(it),
-                "status": status_of(it), "progress": progress.unwrap_or(Value::Null)}));
+            let progress = comp.as_ref().and_then(|c| c.get("progress").cloned());
+            // FT-1012: what the number counts, short (the rule is in get)
+            let basis = comp
+                .as_ref()
+                .and_then(|c| c.get("progress_basis"))
+                .map(|b| {
+                    format!(
+                        "effort {} of {}",
+                        b["effort_done"].as_i64().unwrap_or(0),
+                        b["effort_total"].as_i64().unwrap_or(0)
+                    )
+                });
+            let mut row = json!({"id": id_str(self, v, it.id), "name": title_of(it),
+                "status": status_of(it), "progress": progress.unwrap_or(Value::Null)});
+            if let Some(b) = basis {
+                row["progress_basis"] = json!(b);
+            }
+            projects.push(row);
         }
 
         // focus: an id, or a name matched case-insensitively

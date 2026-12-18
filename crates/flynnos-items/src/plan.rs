@@ -5986,6 +5986,27 @@ impl<'a> Sim<'a> {
                 });
             }
         }
+        // FT-1012: a blocks link at a closed ticket holds nothing back: a
+        // closed blocker blocks nothing, and a closed ticket is not blocked
+        if ty == "blocks"
+            && let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t)
+        {
+            for (end, id, what) in [
+                ("from", fid, "it blocks nothing until it is reopened"),
+                ("to", tid, "it is already done, so nothing is held back"),
+            ] {
+                if self.view.items.get(&id).is_some_and(|x| x.closed.is_some()) || self.closed(id) {
+                    self.warnings.push(Warning {
+                        path: format!("{path}/{end}"),
+                        code: "blocks_closed",
+                        message: format!("{} is closed: {what}", self.id_s(id)),
+                        score: None,
+                        rule: None,
+                        gem: None,
+                    });
+                }
+            }
+        }
         if ext.is_none() {
             if let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t) {
                 // a symmetric link is stored on the lower end: that end gets
