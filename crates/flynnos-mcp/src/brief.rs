@@ -1681,19 +1681,31 @@ where
         for (k, x) in sections {
             if matches!(
                 k.as_str(),
-                "needs_flynn_total" | "needs_flynn" | "stalled" | "stalled_total"
+                "needs_flynn_total"
+                    | "needs_flynn"
+                    | "stalled"
+                    | "stalled_total"
+                    | "overdue_loops"
+                    | "overdue_loops_total"
+                    | "overdue"
+                    | "overdue_total"
             ) {
                 needs.push((k, x));
             } else {
                 tail.push((k, x));
             }
         }
-        // FT-1122: stalled work first, ahead of everything, never cut
+        // FT-1122/FT-1125: stalled work, then overdue loops and overdue items,
+        // ahead of everything else and never cut
         needs.sort_by_key(|(k, _)| match k.as_str() {
             "stalled_total" => 0,
             "stalled" => 1,
-            "needs_flynn_total" => 2,
-            _ => 3,
+            "overdue_loops_total" => 2,
+            "overdue_loops" => 3,
+            "overdue_total" => 4,
+            "overdue" => 5,
+            "needs_flynn_total" => 6,
+            _ => 7,
         });
 
         // open projects (FT-472): the projects plugin lists no kind in the
