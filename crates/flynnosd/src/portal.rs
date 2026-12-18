@@ -1156,7 +1156,10 @@ mod tests {
         let r = send("plan", both(&b));
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
         let why = r.body["problems"][0]["message"].as_str().unwrap();
-        assert_eq!(why, format!("{b} is closed and cannot be changed"));
+        assert!(
+            why.starts_with(&format!("{b} is closed and cannot be changed")),
+            "{why}"
+        );
         save(json!({"op": "reopen", "id": b, "expected_version": page(&b)["v"]}));
         assert_eq!(page(&new)["blocked_by"][0]["id"], json!(b));
         save(json!({"op": "unlink", "link": page(&new)["links"][0]["link"]}));

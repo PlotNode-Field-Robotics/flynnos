@@ -4049,6 +4049,25 @@ impl<'a> Sim<'a> {
         out
     }
 
+    /// The refusal of a change to a closed item (FT-1064): why the rule
+    /// stands, and the exact reopen call as a machine-readable `reopen`.
+    fn closed_refusal(&mut self, id: u64, path: &str) -> Problem {
+        let label = self.id_s(id);
+        let v = self.state(id).map(|s| s.version).unwrap_or(0);
+        let reopen = json!({"op": "reopen", "id": label, "expected_version": format!("v:{v}")});
+        Problem::new(
+            format!("{path}/id"),
+            "illegal_state",
+            format!(
+                "{label} is closed and cannot be changed: a closed item keeps its close time and resolution, so only a reopen lifts the lock"
+            ),
+        )
+        .fix(format!(
+            "reopen it first (plan {{\"ops\":[{reopen}]}}), make the change, then close it again"
+        ))
+        .extra(json!({"reopen": reopen}))
+    }
+
     /// Guard for an op that takes no version: exists, writable, nothing read.
     fn target_free(&mut self, id: u64, path: &str, allow_closed: bool) -> bool {
         if !self.exists_r(id, &format!("{path}/id"), false) {
@@ -4056,10 +4075,8 @@ impl<'a> Sim<'a> {
         }
         let _ = self.state(id);
         if !allow_closed && self.closed(id) {
-            self.errp(
-                Problem::new(format!("{path}/id"), "illegal_state", format!("{} is closed and cannot be changed", self.id_s(id)))
-                    .fix("reopen it first: {\"op\":\"reopen\",\"id\":\"..\",\"expected_version\":\"..\"}"),
-            );
+            let p = self.closed_refusal(id, path);
+            self.errp(p);
             return false;
         }
         self.gate(id, &format!("{path}/id"))
@@ -4082,10 +4099,8 @@ impl<'a> Sim<'a> {
             return false;
         }
         if !allow_closed && self.closed(id) {
-            self.errp(
-                Problem::new(format!("{path}/id"), "illegal_state", format!("{} is closed and cannot be changed", self.id_s(id)))
-                    .fix("reopen it first: {\"op\":\"reopen\",\"id\":\"..\",\"expected_version\":\"..\"}"),
-            );
+            let p = self.closed_refusal(id, path);
+            self.errp(p);
             return false;
         }
         self.gate(id, &format!("{path}/id"))
