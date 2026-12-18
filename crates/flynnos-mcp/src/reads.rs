@@ -1078,19 +1078,24 @@ where
         );
         let mut errs = Vec::new();
         if let Some(k) = &kinds {
+            // the kinds list is printed once per answer, with the first bad kind
+            let mut listed = false;
             for (i, x) in k.iter().enumerate() {
                 if self.store.schema().kind(x).is_none() {
-                    let names: Vec<&str> = self
-                        .store
-                        .schema()
-                        .kinds()
-                        .iter()
-                        .map(|k| k.name.as_str())
-                        .collect();
-                    errs.push(aerr(
-                        &format!("/kinds/{i}"),
-                        format!("unknown kind {x:?}; kinds: {}", names.join(", ")),
-                    ));
+                    let msg = if listed {
+                        format!("unknown kind {x:?}; kinds are listed above")
+                    } else {
+                        let names: Vec<&str> = self
+                            .store
+                            .schema()
+                            .kinds()
+                            .iter()
+                            .map(|k| k.name.as_str())
+                            .collect();
+                        format!("unknown kind {x:?}; kinds: {}", names.join(", "))
+                    };
+                    listed = true;
+                    errs.push(aerr(&format!("/kinds/{i}"), msg));
                 }
             }
         }
@@ -1166,6 +1171,11 @@ where
                 }
             }
         }
+        let null_keys: Vec<String> = filter
+            .iter()
+            .filter(|(_, w)| w.is_null())
+            .map(|(k, _)| k.clone())
+            .collect();
         let known = self.known_filter_keys();
         let scoped = self.scoped_filter_keys(kinds.as_deref());
         let link_table = self.store.schema().link_table();
@@ -1561,6 +1571,12 @@ where
                 } else {
                     "nothing in that window".to_owned()
                 });
+            }
+            if !null_keys.is_empty() {
+                o["note"] = json!(format!(
+                    "{}: null means not set; use {{exists:true}} for items that have a value",
+                    null_keys.join(", ")
+                ));
             }
             if count_only {
                 return Ok(o);
