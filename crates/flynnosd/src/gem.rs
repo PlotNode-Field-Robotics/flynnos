@@ -746,6 +746,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute path, required with explain; a file holding only a Cloudflare API token for Workers AI, not readable by group or others",
     ),
     (
+        "kora.explain_users",
+        "list of names, default empty; the household's user names, which are always masked before any text is sent to Workers AI (every device name in FlynnOS is masked too)",
+    ),
+    (
         "kora.explain_model",
         "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
     ),

@@ -25,6 +25,38 @@ impl Kora {
         self.cfg.explain && self.cfg.explain_token_file.is_some()
     }
 
+    /// Everything private that must be masked in text sent out: every
+    /// device in the household (name and id, retired ones too) and the
+    /// configured user names. `Err` when the device list cannot be loaded:
+    /// the pass then sends nothing.
+    fn explain_known(&self, own: &[String]) -> Result<Vec<Known>, String> {
+        let all = self.directory.all()?;
+        let mut known: Vec<Known> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        // the incident's own devices first, so their placeholders come first
+        let mut ids: Vec<String> = own.to_vec();
+        ids.extend(all.iter().map(|d| d.id.clone()));
+        for id in ids {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id.clone());
+            let name = all
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.name.trim().to_string())
+                .filter(|n| !n.is_empty());
+            known.push(match name {
+                Some(n) => Known::new(Kind::Device, &[n.as_str(), id.as_str()]),
+                None => Known::new(Kind::Device, &[id.as_str()]),
+            });
+        }
+        for u in &self.cfg.explain_users {
+            known.push(Known::new(Kind::User, &[u.as_str()]));
+        }
+        Ok(known)
+    }
+
     /// The incidents still to explain, most urgent first, with their input.
     fn explain_candidates(&self, limit: usize) -> Vec<(String, Input)> {
         let g = lock(&self.inner);
@@ -60,22 +92,12 @@ impl Kora {
                 if lines.is_empty() {
                     lines.push(r.title.clone());
                 }
-                let known = r
-                    .devices
-                    .iter()
-                    .map(|d| match self.directory.device(d) {
-                        Some(i) if !i.name.trim().is_empty() => {
-                            Known::new(Kind::Device, &[i.name.as_str(), d.as_str()])
-                        }
-                        _ => Known::new(Kind::Device, &[d.as_str()]),
-                    })
-                    .collect();
                 (
                     r.id.clone(),
                     Input {
                         title: r.title.clone(),
                         lines,
-                        known,
+                        known: Vec::new(),
                     },
                 )
             })
@@ -107,7 +129,20 @@ impl Kora {
         let limit = self.cfg.explain_calls_per_day;
         let model = self.cfg.explain_model.clone();
         let mut done = 0;
-        for (id, input) in self.explain_candidates(PER_PASS) {
+        for (id, mut input) in self.explain_candidates(PER_PASS) {
+            // the whole household's names, or nothing is sent
+            let own = self.explain_own_devices(&id);
+            match self.explain_known(&own) {
+                Ok(k) => input.known = k,
+                Err(e) => {
+                    self.explain.pause_until(now_ms + 10 * MIN_MS);
+                    (self.log)(
+                        Level::Warn,
+                        &format!("explain: nothing sent, {e}; the incident is unchanged"),
+                    );
+                    break;
+                }
+            }
             let prepared = match prepare(&input) {
                 Ok(p) => p,
                 Err(why) => {
@@ -177,6 +212,14 @@ impl Kora {
             }
         }
         done
+    }
+
+    fn explain_own_devices(&self, incident: &str) -> Vec<String> {
+        lock(&self.inner)
+            .real
+            .incident(incident)
+            .map(|r| r.devices.clone())
+            .unwrap_or_default()
     }
 
     /// The `explain` field of an incident (null when there is none).

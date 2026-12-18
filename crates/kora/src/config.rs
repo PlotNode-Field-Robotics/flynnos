@@ -110,6 +110,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute path, required with explain; a file holding only a Cloudflare API token for Workers AI, not readable by group or others",
     ),
     (
+        "kora.explain_users",
+        "list of names, default empty; the household's user names, which are always masked before any text is sent to Workers AI (every device name in FlynnOS is masked too)",
+    ),
+    (
         "kora.explain_model",
         "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
     ),
@@ -174,6 +178,8 @@ pub struct KoraConfig {
     /// The hosted explain line (FT-1144). Off by default.
     pub explain: bool,
     pub explain_token_file: Option<PathBuf>,
+    /// User names that are always masked in text sent out.
+    pub explain_users: Vec<String>,
     pub explain_model: String,
     pub explain_calls_per_day: u32,
     pub explain_timeout_s: u32,
@@ -222,6 +228,7 @@ impl Default for KoraConfig {
             lab_max_bundles: 20,
             explain: false,
             explain_token_file: None,
+            explain_users: Vec::new(),
             explain_model: DEFAULT_EXPLAIN_MODEL.to_string(),
             explain_calls_per_day: 50,
             explain_timeout_s: 20,
@@ -373,6 +380,37 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     c.maps_dir = abs_path(&mut t, "maps_dir")?;
     c.lab_token_file = abs_path(&mut t, "lab_token_file")?;
     c.explain_token_file = abs_path(&mut t, "explain_token_file")?;
+    match t.remove("explain_users") {
+        None => {}
+        Some(toml::Value::Array(a)) if a.len() <= MAX_SLEEPY => {
+            for v in a {
+                match v {
+                    toml::Value::String(u)
+                        if (2..=40).contains(&u.len())
+                            && u.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                            }) =>
+                    {
+                        if !c.explain_users.contains(&u) {
+                            c.explain_users.push(u);
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "explain_users",
+                            "a list of user names of 2 to 40 letters, digits, . _ or -",
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(invalid(
+                "explain_users",
+                "a list of user names such as \"zelda\"",
+            ));
+        }
+    }
     match t.remove("explain_model") {
         None => {}
         Some(toml::Value::String(m)) if valid_model(&m) => c.explain_model = m,
@@ -453,6 +491,14 @@ mod tests {
         assert!(p("explain_model = \"@cf/a/b/c\"").is_err());
         assert!(p("explain_model = \"gpt-4\"").is_err());
         assert!(p("explain_model = \"@cf/../x\"").is_err());
+        assert_eq!(
+            p("explain_users = [\"ab\", \"cd\", \"ab\"]")
+                .unwrap()
+                .explain_users,
+            ["ab", "cd"]
+        );
+        assert!(p("explain_users = [\"a b\"]").is_err());
+        assert!(p("explain_users = \"ab\"").is_err());
         assert!(p("explain_calls_per_day = 0").is_err());
         assert!(p("explain_timeout_s = 1").is_err());
         assert!(p("explain_token_file = \"rel\"").is_err());
@@ -460,7 +506,7 @@ mod tests {
 
     #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {

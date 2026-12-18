@@ -92,6 +92,14 @@ pub struct DeviceInfo {
 /// The FlynnOS device records (flynnosd reads them from the ledger).
 pub trait DeviceDirectory: Send + Sync {
     fn device(&self, id: &str) -> Option<DeviceInfo>;
+
+    /// Every device record in the household, retired ones too (their names
+    /// are as private as the rest). The hosted explain line needs it so a
+    /// log line naming any device is masked; the default is an error, and
+    /// the explain pass then sends nothing (fail closed).
+    fn all(&self) -> Result<Vec<DeviceInfo>, String> {
+        Err("the device list is not available".into())
+    }
 }
 
 /// One ticket to write or update: one per incident fingerprint.

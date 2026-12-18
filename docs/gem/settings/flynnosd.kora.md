@@ -289,6 +289,18 @@ Only the path is written here, never the token. The token is read from this file
 explain_token_file = "/etc/flynnos/secrets/cloudflare-workers-ai"
 ```
 
+### kora.explain_users
+<!-- gem: config-key/flynnosd.kora.explain_users | b16a6838076131ef -->
+
+Value: list of names, default empty; the household's user names, which are always masked before any text is sent to Workers AI (every device name in FlynnOS is masked too)
+
+User names in log text are not always written as "user X" or in a home path, so list the people on your devices here. Each name is swapped for a stand-in such as USER_1 wherever it appears, even stuck to other text like `zelda_backup`. Every device in FlynnOS (name and id, retired ones too) is masked the same way without being listed. If the device list cannot be read, nothing is sent.
+
+```toml
+[kora]
+explain_users = ["zelda"]
+```
+
 ### kora.explain_model
 <!-- gem: config-key/flynnosd.kora.explain_model | 9871c98db782d71b -->
 

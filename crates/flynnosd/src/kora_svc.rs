@@ -34,6 +34,8 @@ pub const AGENT: &str = "kora";
 pub const TICK: Duration = Duration::from_secs(30);
 /// How often the explain pass looks for incidents to explain (FT-1144).
 pub const EXPLAIN_EVERY: Duration = Duration::from_secs(120);
+/// How long the pass leaves a refused token file alone before reading it again.
+pub const EXPLAIN_RETRY_AFTER_REFUSAL: Duration = Duration::from_secs(3600);
 
 fn now_ms() -> i64 {
     crate::up::now_ms()
@@ -64,6 +66,23 @@ impl kora::DeviceDirectory for Directory {
                     }
                 })
         })
+    }
+
+    fn all(&self) -> Result<Vec<kora::DeviceInfo>, String> {
+        Ok(self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| it.kind == flynnos_records::kinds::DEVICE)
+                .map(|it| {
+                    let f = |k: &str| it.fields.get(k).and_then(Value::as_str).unwrap_or("");
+                    kora::DeviceInfo {
+                        id: display(it.id),
+                        name: f("name").to_string(),
+                        ready: f("state") == "ready",
+                    }
+                })
+                .collect()
+        }))
     }
 }
 
@@ -267,7 +286,14 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             std::thread::Builder::new()
                 .name("kora-explain".into())
                 .spawn(move || {
+                    // a refused token file or model is logged once per
+                    // distinct reason and then left alone for an hour
+                    let mut last_err = String::new();
+                    let mut quiet_until: Option<std::time::Instant> = None;
                     while !stop.sleep(EXPLAIN_EVERY) {
+                        if quiet_until.is_some_and(|t| std::time::Instant::now() < t) {
+                            continue;
+                        }
                         // a client (and so the token read and the account
                         // lookup) only when something is waiting and the
                         // day's calls are not used up
@@ -276,12 +302,24 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                         }
                         match kora::explain::WorkersAi::new(&token, &model, timeout) {
                             Ok(mut ai) => {
+                                last_err.clear();
+                                quiet_until = None;
                                 let n = k.explain_pass(&mut ai, now_ms());
                                 if n > 0 {
                                     logging::info("kora explain", &[("explained", &n.to_string())]);
                                 }
                             }
-                            Err(e) => logging::warn("kora explain off this pass", &[("error", &e)]),
+                            Err(e) => {
+                                if e != last_err {
+                                    logging::warn(
+                                        "kora explain off (retrying hourly, quietly)",
+                                        &[("error", &e)],
+                                    );
+                                    last_err = e;
+                                }
+                                quiet_until =
+                                    Some(std::time::Instant::now() + EXPLAIN_RETRY_AFTER_REFUSAL);
+                            }
                         }
                     }
                 })

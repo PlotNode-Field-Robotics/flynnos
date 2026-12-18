@@ -44,7 +44,10 @@ impl Drop for Tmp {
     }
 }
 
-struct Dir;
+/// The household: two devices. `fail` makes the full list unavailable.
+struct Dir {
+    fail: bool,
+}
 
 impl DeviceDirectory for Dir {
     fn device(&self, id: &str) -> Option<DeviceInfo> {
@@ -59,9 +62,23 @@ impl DeviceDirectory for Dir {
             ready: true,
         })
     }
+
+    fn all(&self) -> Result<Vec<DeviceInfo>, String> {
+        if self.fail {
+            return Err("the ledger cannot be read".into());
+        }
+        Ok(["DV-13", "DV-4"]
+            .iter()
+            .filter_map(|i| self.device(i))
+            .collect())
+    }
 }
 
 fn open(dir: &Path, tweak: impl FnOnce(&mut KoraConfig)) -> Kora {
+    open_with(dir, Dir { fail: false }, tweak)
+}
+
+fn open_with(dir: &Path, devices: Dir, tweak: impl FnOnce(&mut KoraConfig)) -> Kora {
     let log: kora::Log = Arc::new(|_: Level, _: &str| {});
     let mut c = KoraConfig {
         enabled: true,
@@ -71,7 +88,7 @@ fn open(dir: &Path, tweak: impl FnOnce(&mut KoraConfig)) -> Kora {
     Kora::open(
         c,
         &dir.join("kora"),
-        Arc::new(Dir),
+        Arc::new(devices),
         Arc::new(kora::store::utc_day),
         log,
         T0,
@@ -236,6 +253,46 @@ fn only_pseudonymised_text_is_sent_and_the_answer_gets_its_names_back() {
             assert!(r["explain"].is_null(), "{r}");
         }
     }
+}
+
+#[test]
+fn every_household_device_and_user_is_masked_even_glued_to_other_text() {
+    let t = Tmp::new("household");
+    let kora = open(t.path(), |c| {
+        on(c);
+        c.explain_users = vec!["zelda".into()];
+    });
+    // DV-13's incident names another device, a user and the device itself in
+    // the shapes a log writes them
+    incident_on(
+        &kora,
+        "DV-13",
+        "usb 2-1: disconnect on media-box while copying to bench_ssd, zelda_backup and DV-4_x (media_box)",
+    );
+    let (mut m, seen) = mock(Ok(GOOD.into()));
+    assert_eq!(kora.explain_pass(&mut m, T0), 1);
+    let sent = seen.lock().unwrap();
+    let body = format!("{}\n{}", sent[0].system, sent[0].user);
+    for bad in ["media", "bench", "zelda", "DV-4", "DV-13", "Media"] {
+        assert!(!body.contains(bad), "{bad} was sent:\n{body}");
+    }
+    assert!(
+        body.contains("DEVICE_1") && body.contains("DEVICE_2") && body.contains("USER_1"),
+        "{body}"
+    );
+}
+
+#[test]
+fn if_the_device_list_cannot_be_read_nothing_is_sent() {
+    let t = Tmp::new("failclosed");
+    let kora = open_with(t.path(), Dir { fail: true }, on);
+    incident_on(&kora, "DV-13", "usb 2-1: USB disconnect on media box");
+    let (mut m, seen) = mock(Ok(GOOD.into()));
+    assert_eq!(kora.explain_pass(&mut m, T0), 0);
+    assert!(seen.lock().unwrap().is_empty());
+    let v = kora.incidents_view(true, REAL, 10, T0);
+    assert!(v["incidents"][0]["explain"].is_null());
+    assert_eq!(v["total"], 1);
 }
 
 #[test]
