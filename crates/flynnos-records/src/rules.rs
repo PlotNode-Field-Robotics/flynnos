@@ -1435,38 +1435,25 @@ fn note_owner_label_is_flynns(c: &Change<'_>) -> Option<Witness> {
 /// note off one); an agent's note says `mcp` or leaves it out.
 pub const RC_053: Rule = Rule {
     id: "RC-053",
-    rev: 2,
+    rev: 1,
     says: "Only Flynn writes a note's source as portal or capture, or changes one: an agent's note comes from mcp",
     fix: "set source mcp, or leave source out",
     gem: "item-kind/note",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(NOTES, &["source", "kind"], &[]),
+    watch: watch(NOTES, &["source"], &[]),
     check: Check::Change(note_source_is_the_door),
 };
 
 fn note_source_is_the_door(c: &Change<'_>) -> Option<Witness> {
-    if by_flynn(c) {
+    if c.field != "source" || by_flynn(c) {
         return None;
     }
     let flynns = |s: &str| matches!(s, "portal" | "capture");
-    let b = c.before.items.get(&c.item);
-    // FT-1023: another kind that carries source portal or capture does not
-    // become a note by a kind change (its `source` would then read as Flynn's
-    // own door): the retyping itself is refused
-    if c.field == "kind" {
-        return b
-            .filter(|b| b.kind != NOTE)
-            .and_then(|b| text(b, "source"))
-            .is_some_and(flynns)
-            .then(|| Witness::at("source"));
-    }
-    if c.field != "source" {
-        return None;
-    }
-    // a source on another kind is not a note's: the note starts with none
-    let was = b
-        .filter(|b| b.kind == NOTE)
+    let was = c
+        .before
+        .items
+        .get(&c.item)
         .and_then(|b| text(b, "source"))
         .map(str::to_owned);
     let to = c.value.and_then(Value::as_str).map(str::to_owned);

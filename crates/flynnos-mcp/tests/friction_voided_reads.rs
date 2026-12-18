@@ -48,7 +48,7 @@ fn a_child_marks_its_voided_parent() {
     let p = a.ok(
         "plan",
         json!({"ops":[
-            {"op":"create","kind":"task","as":"$p","fields":{"title":"parent","status":"todo"}},
+            {"op":"create","kind":"epic","as":"$p","fields":{"title":"parent","status":"todo"}},
             {"op":"create","kind":"task","fields":{"title":"child","status":"todo"},"parent":"$p"}
         ]}),
     );

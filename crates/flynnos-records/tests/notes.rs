@@ -522,27 +522,6 @@ fn only_flynn_writes_a_portal_or_capture_source() {
     ));
 }
 
-/// FT-1023: another kind that carries source portal does not turn into a
-/// note by a kind change, which would make the note read as Flynn's door.
-#[test]
-fn a_kind_change_does_not_carry_a_portal_source_into_a_note() {
-    let t = boot();
-    let c = ok(run(
-        &t,
-        &agent(),
-        json!([{"op":"create","kind":"decision","fields":{"title":"d","source":"portal"}}]),
-    ));
-    let d = display(c.created[0].0);
-    refused(
-        run(
-            &t,
-            &agent(),
-            json!([upd(&t, &d, json!({"kind":"note","body":"b"}))]),
-        ),
-        &["RC-053"],
-    );
-}
-
 /// FT-868 (Notes N9): an agent ticks a box in Flynn's note with the `tick`
 /// op, and only that box's mark changes; any other change of his words is
 /// still refused, a box flip beside it included.

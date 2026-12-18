@@ -60,7 +60,14 @@ fn a_claim_after_a_create_does_not_block_its_undo() {
         .as_str()
         .unwrap()
         .to_owned();
-    a.ok("claim", json!({"ids":[id],"idempotency_key":"k-ub-0002"}));
+    let c = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-ub-0002"}),
+    );
+    a.ok(
+        "release",
+        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-ub-0003"}),
+    );
     let (sc, err) = a.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
     assert!(!err, "{sc}");
 }

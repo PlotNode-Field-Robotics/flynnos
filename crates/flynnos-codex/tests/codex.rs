@@ -709,7 +709,8 @@ fn an_agent_cannot_drop_or_edit_a_flynn_saw_claim() {
     // keeping it as it is, while changing its other claims, is fine
     t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
         "set":{"claims":[{"text":"mine, edited","mark":"tested"},
-            {"text":"Fan is loud","mark":"flynn-saw","source":"bench"}]}}]));
+            {"text":"Fan is loud","mark":"flynn-saw","source":"bench"}]},
+        "reason":"tidy my claim"}]));
     assert_eq!(t.item(&id).fields["claims"].as_array().unwrap().len(), 2);
 }
 

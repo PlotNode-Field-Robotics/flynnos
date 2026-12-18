@@ -253,14 +253,14 @@ fn undo_is_offered_only_where_it_works() {
         .unwrap()
         .to_owned();
     plan_apply(&c, json!([{"op":"undo","receipt":made_rc}]), "k-undo-0006");
-    // a void is never offered undo
+    // a void is offered undo now (FT-1003)
     let v = ok(&c, "get", json!({"ids":["FT-1"]}))["items"][0]["v"].clone();
     let gone = plan_apply(
         &c,
         json!([{"op":"void","id":"FT-1","expected_version":v,"reason":"test"}]),
         "k-undo-0004",
     );
-    assert!(gone["data"].get("undo").is_none(), "{gone}");
+    assert!(gone["data"].get("undo").is_some(), "{gone}");
 }
 
 /// FT-355: a refusal's `legal_next` names a tool and does not send a
