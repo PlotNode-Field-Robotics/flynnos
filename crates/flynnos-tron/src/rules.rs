@@ -211,8 +211,18 @@ pub(crate) fn unvoid_problems(
                 .rev()
                 .find(|h| matches!(h.ev, Event::Voided {}))
                 .is_some_and(|h| {
+                    // the same agent name *and* the role TRON stamped on the
+                    // void (names are self-asserted, so a name alone never
+                    // reaches a void stamped as a person's or the owner's);
+                    // a void with no stamped role is nobody's but the owner's
+                    let wrote_as = view
+                        .journal
+                        .get(&h.meta.rc)
+                        .and_then(|j| j.blob.get("role"))
+                        .and_then(|r| r.as_str());
                     !who.agent().is_empty()
                         && h.meta.agent == who.agent()
+                        && wrote_as == Some(who.role().as_str())
                         && now - h.meta.t <= crate::undo::UNDO_WINDOW_MS
                 })
         });
