@@ -223,7 +223,7 @@ fn similar_tags_warn() {
         .tron
         .plan(
             &who,
-            &json!([{"op":"tag","id":id,"tags":["batterys"],"reason":"x"}]),
+            &json!([{"op":"tag","id":id,"tags":["batteris"],"reason":"x"}]),
             None,
         )
         .unwrap();
