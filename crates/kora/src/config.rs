@@ -221,14 +221,20 @@ pub fn valid_cidr(s: &str) -> bool {
     let Ok(ip) = addr.parse::<IpAddr>() else {
         return false;
     };
+    if ip.is_unspecified() {
+        return false;
+    }
     match prefix {
         None => true,
         Some(p) => {
-            let max = if ip.is_ipv4() { 32 } else { 128 };
+            // no wide prefixes: shorter than /8 (v4) or /16 (v6) would open
+            // most of the internet, so `0.0.0.0/0` and `::/0` are refused
+            let (min, max) = if ip.is_ipv4() { (8, 32) } else { (16, 128) };
             !p.is_empty()
                 && p.len() <= 3
                 && p.bytes().all(|b| b.is_ascii_digit())
-                && p.parse::<u32>().is_ok_and(|n| n <= max)
+                && !(p.len() > 1 && p.starts_with('0'))
+                && p.parse::<u32>().is_ok_and(|n| (min..=max).contains(&n))
         }
     }
 }
@@ -515,6 +521,8 @@ mod tests {
             p("explain_allow_addresses = [\"192.0.2.0/24\", \"2001:db8::/32\", \"198.51.100.7\"]")
                 .unwrap();
         assert_eq!(c.explain_allow_addresses.len(), 3);
+        // the edges of the allowed prefix range
+        assert!(p("explain_allow_addresses = [\"198.51.100.0/8\", \"2001:db8::/16\"]").is_ok());
         for bad in [
             "\"any\"",
             "\"192.0.2.0/33\"",
@@ -524,6 +532,15 @@ mod tests {
             "\"example.com\"",
             "\"192.0.2.0/24 \"",
             "\"0.0.0.0/0x\"",
+            "\"0.0.0.0/0\"",
+            "\"::/0\"",
+            "\"10.0.0.0/7\"",
+            "\"2001:db8::/15\"",
+            "\"0.0.0.0\"",
+            "\"::\"",
+            "\"192.0.2.0/024\"",
+            "\"192.0.2.0/24\\n\"",
+            "\"192.0.2.0 = x\"",
             "5",
         ] {
             assert!(
