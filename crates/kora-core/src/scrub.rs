@@ -1862,12 +1862,27 @@ fn partial_secret(run: &str) -> bool {
 /// start of this line reads as token text (`token_tail`), a token
 /// [`looks_secret`] takes whole or a `partial_secret` run?
 fn joined_secret(carry: &str, head: &str) -> bool {
+    // A path continues nothing: its parts are judged on their own.
+    if head.starts_with('/') || (head.contains('/') && path_like(head)) {
+        return false;
+    }
     let joined = format!("{carry}{head}");
-    patterns()
+    if patterns()
         .aws_any
         .find_iter(&joined)
         .any(|m| m.start() < carry.len() && m.start() + 20 > carry.len())
-        || (token_tail(head) && (looks_secret(&joined) || partial_secret(&joined)))
+    {
+        return true;
+    }
+    if !token_tail(head) {
+        return false;
+    }
+    // A carried end that is a secret on its own does not pull the next
+    // word in, unless it is an id prefix and the rest is plain letters and
+    // digits (`AKIA` + 16 characters, then more of the same token).
+    let id_start = AWS_PREFIXES.split('|').any(|p| carry.starts_with(p))
+        && head.bytes().all(|b| b.is_ascii_alphanumeric());
+    (id_start || !looks_secret(carry)) && (looks_secret(&joined) || partial_secret(&joined))
 }
 
 /// Does the start of a line read as the rest of a token cut at the end of
