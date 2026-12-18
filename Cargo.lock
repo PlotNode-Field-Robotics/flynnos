@@ -2014,6 +2014,7 @@ dependencies = [
  "flate2",
  "kora-core",
  "libc",
+ "regex",
  "ring",
  "rustls",
  "serde",
