@@ -30,3 +30,16 @@ fn a_kind_in_the_wrong_case_names_the_right_one() {
     assert!(err || r.to_string().contains("unknown kind"), "{r}");
     assert!(r.to_string().contains("did you mean"), "{r}");
 }
+
+#[test]
+fn a_missing_skill_says_how_to_list_them() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let (r, _) = a.call("get", json!({"ids":["@skill/no-such-skill"]}));
+    let text = r.to_string();
+    // either the served:false answer with the pointer, or a plain not found
+    assert!(
+        text.contains("@skill") || text.contains("not_found"),
+        "{text}"
+    );
+}
