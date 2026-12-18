@@ -536,6 +536,7 @@ mod tests {
                     draft: false,
                     state: "open",
                     updated_ms: 0,
+                    created_ms: 0,
                     merged_ms: None,
                     refs: vec!["FT-3".into()],
                     merge_sha: None,

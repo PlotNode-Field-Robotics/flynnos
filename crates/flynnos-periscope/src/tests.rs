@@ -1355,6 +1355,74 @@ mod ledger_writes {
     }
 
     #[test]
+    fn open_prs_over_a_day_old_that_are_behind_or_in_conflict_show_in_the_brief() {
+        let old = |mut p: Value, created: &str| {
+            p["created_at"] = json!(created);
+            p
+        };
+        let mut gh = Fake::default();
+        gh.set(
+            "example/app",
+            json!([
+                // old and conflicting, names FT-7 through its body
+                old(
+                    own(pr(2, "conflicts", "open", None)),
+                    "2026-01-08T12:00:00Z"
+                ),
+                // old and behind
+                old(own(pr(3, "behind", "open", None)), "2026-01-09T08:00:00Z"),
+                // old but clean
+                old(own(pr(4, "clean", "open", None)), "2026-01-07T08:00:00Z"),
+                // conflicting but new (under a day)
+                old(own(pr(5, "fresh", "open", None)), "2026-01-10T11:00:00Z"),
+                // no created_at: never called stale
+                own(pr(6, "undated", "open", None)),
+            ]),
+            json!([]),
+            json!([]),
+        );
+        let state = |s: &str| json!({"mergeable_state": s, "number": 1}).to_string();
+        gh.put("/repos/example/app/pulls/2".into(), state("dirty"));
+        gh.put("/repos/example/app/pulls/3".into(), state("behind"));
+        gh.put("/repos/example/app/pulls/4".into(), state("clean"));
+        gh.put("/repos/example/app/pulls/5".into(), state("dirty"));
+        gh.put("/repos/example/app/pulls/6".into(), state("dirty"));
+        let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+        p.poll(&mut gh, ms(T0));
+        let b = p.brief_section(0, ms(T0), None);
+        assert_eq!(b["stale_prs_total"], 2, "{b}");
+        let rows = b["stale_prs"].as_array().unwrap();
+        // the oldest first
+        assert_eq!(rows[0]["pr"], 2);
+        assert_eq!(rows[0]["state"], "conflicting");
+        assert_eq!(rows[0]["ft"], json!(["FT-7"]));
+        assert_eq!(rows[0]["branch"], "b-2");
+        assert_eq!(rows[0]["age_h"], 48);
+        assert_eq!(rows[1]["pr"], 3);
+        assert_eq!(rows[1]["state"], "behind");
+        // a young or undated PR was never even read
+        assert!(!gh.pages.is_empty());
+        // read again only after a while
+        let calls = gh.calls;
+        p.poll(&mut gh, ms(T0) + 60_000);
+        let reads = |g: &Fake| g.calls;
+        assert!(reads(&gh) > calls);
+        assert_eq!(p.brief_section(0, ms(T0), None)["stale_prs_total"], 2);
+        // it survives a restart, since brief reads the saved file
+        let q = Periscope::from_saved(&p.to_json());
+        let b2 = q.brief_section(0, ms(T0), None);
+        assert_eq!(b2["stale_prs"], b["stale_prs"]);
+        // GitHub still computing it ("unknown"): nothing stored, asked again next poll
+        assert_eq!(parse_merge_state(r#"{"mergeable_state":"unknown"}"#), None);
+        assert_eq!(
+            parse_merge_state(r#"{"mergeable_state":"dirty"}"#).as_deref(),
+            Some("dirty")
+        );
+        assert_eq!(parse_merge_state("{}"), None);
+        assert_eq!(parse_merge_state(r#"{"mergeable_state":"Dirty\n"}"#), None);
+    }
+
+    #[test]
     fn ticket_ids_are_checked() {
         for ok in ["FT-1", "FT-123456789"] {
             assert!(valid_ticket(ok), "{ok}");

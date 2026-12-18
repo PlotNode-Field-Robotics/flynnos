@@ -2029,7 +2029,8 @@ fn cut_read(part: &str) -> Option<Value> {
         }
         "devices.list" => json!({"tool": "get", "arguments": {"ids": ["@devices"]}}),
         "others" => json!({"tool": "get", "arguments": {"ids": ["@sessions"]}}),
-        "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs" => {
+        "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs"
+        | "github.stale_prs" => {
             json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}})
         }
         _ => return None,
@@ -2084,6 +2085,7 @@ fn cut_to_budget(
         ("projects", 0),
         ("others", 0),
         ("github.open_prs", 0),
+        ("github.stale_prs", 0),
         ("github.since", 0),
         // the older ones go, the newest stays (its body shortened if it must)
         ("status_updates.recent", 1),
