@@ -361,7 +361,14 @@ impl Schema for AssetSchema {
                     "auto_confirm_min": rules::AUTO_CONFIRM_MIN,
                     "count": meters.len(),
                     "meters": meters,
-                    "record": "apply {\"ops\":[{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}]}"
+                    "record": "apply {\"ops\":[{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}]}",
+                    "shapes": {
+                        "note": "every asset op takes asset (id also works); an asset made in the same plan is its $handle",
+                        "add_meter": {"asset": "AS-7", "meter": "odometer", "unit": "mi", "kind": "counter"},
+                        "assess": {"asset": "AS-7", "confidence": 0.95, "reason": "serial matches the receipt"},
+                        "confirm": {"asset": "AS-7"},
+                        "ignore": {"asset": "AS-7", "reason": "a phone of a guest, seen once"}
+                    }
                 }))
             }
             _ => None,

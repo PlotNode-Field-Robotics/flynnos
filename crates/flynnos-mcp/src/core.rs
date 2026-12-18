@@ -529,7 +529,8 @@ where
             .unwrap_or_default();
         let r = self.dispatch_inner(name, args, who, &mut note);
         let r = result::refine(name, &named, r);
-        self.log_refused(name, who, &r);
+        let session = note.session.clone().or_else(|| note.handle.clone());
+        self.log_refused(name, who, &r, session.as_deref());
         (r, note)
     }
 
@@ -702,25 +703,38 @@ where
 
     /// A refused call goes to the log feed as one `mcp` line: tool, agent and
     /// error code only, never the arguments.
-    fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult) {
+    fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult, session: Option<&str>) {
+        let sc = r.structured_content.as_ref();
         if r.is_error != Some(true) {
+            // FT-900: find answers a batch; a query of it that failed is
+            // logged like a refused call, with the path of its first
+            // argument error
+            let rows = sc
+                .and_then(|v| v.get("results"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            for e in rows.filter_map(|row| row.get("error")).take(8) {
+                let code = e.get("code").and_then(Value::as_str).unwrap_or("unknown");
+                let path = e
+                    .pointer("/argument_errors/0/argument")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.note_refused_at(name, who, code, path, session);
+            }
             return;
         }
-        let code = r
-            .structured_content
-            .as_ref()
+        let code = sc
             .and_then(|v| v.pointer("/error/code"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         // FT-900: where in the arguments it failed (a JSON pointer: names of
         // fields, never their values)
-        let path = r
-            .structured_content
-            .as_ref()
+        let path = sc
             .and_then(|v| v.pointer("/error/problems/0/path"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.note_refused_at(name, who, code, path);
+        self.note_refused_at(name, who, code, path, session);
     }
 
     /// May this connection read the resource `uri`? Without a narrow door
@@ -737,10 +751,17 @@ where
     /// Record a refused call on the log feed: tool, agent and code only.
     /// The transport calls this for a tool name it does not know.
     pub fn note_refused(&self, name: &str, who: &Ident, code: &str) {
-        self.note_refused_at(name, who, code, "");
+        self.note_refused_at(name, who, code, "", None);
     }
 
-    fn note_refused_at(&self, name: &str, who: &Ident, code: &str, path: &str) {
+    fn note_refused_at(
+        &self,
+        name: &str,
+        who: &Ident,
+        code: &str,
+        path: &str,
+        session: Option<&str>,
+    ) {
         // a made-up tool name is shown short and cleaned, never in full
         let shown: String = name
             .chars()
@@ -754,9 +775,19 @@ where
             .take(80)
             .map(|c| if c.is_ascii_graphic() { c } else { '?' })
             .collect();
+        // FT-900: the caller's session, so a refusal can be traced
+        let session: String = session
+            .unwrap_or("")
+            .chars()
+            .take(40)
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+            .collect();
         let mut fields = vec![("tool", name), ("agent", agent), ("code", code)];
         if !path.is_empty() {
             fields.push(("path", path.as_str()));
+        }
+        if !session.is_empty() {
+            fields.push(("session", session.as_str()));
         }
         self.logs
             .log("mcp", iotower::Level::Warn, "tool call refused", &fields);
