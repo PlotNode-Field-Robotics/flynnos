@@ -232,6 +232,18 @@ The address of your Portal that the cockpit card in Claude's apps links to, such
 portal_origin = "https://portal.example"
 ```
 
+### sextant.open_pr_cap
+<!-- gem: config-key/flynnosd.sextant.open_pr_cap | 84a901a90b2fcc13 -->
+
+Value: 0..1000, default 0 (off): when more than this many pull requests are open, brief-checked claims on build tickets are refused until some merge
+
+Stops unmerged work piling up (Bosun). When it is above 0 and PERISCOPE sees more than this many open pull requests across the repositories it watches (drafts and bot PRs count), a `claim` that includes a ticket of kind `build` is refused with `not_permitted`, naming the count and the cap. Claims on other kinds, renewals and releases are never affected. Default 0, which is off, so nothing is blocked. It needs `periscope_state`; without it the cap does nothing. The service writes it into the settings file the shared MCP hub reads, so a hub takes a new value when it next starts.
+
+```toml
+[sextant]
+open_pr_cap = 12
+```
+
 ## See also
 
 - [flynnosd.records](../settings/flynnosd.records.md): the checkpoints and rules the sessions work with

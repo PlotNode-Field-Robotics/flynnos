@@ -162,6 +162,10 @@ pub struct BriefCfg {
     /// The Portal origin the MCP Apps cockpit links to
     /// (`[sextant].portal_origin`, FT-477). `None`: no links.
     pub portal_origin: Option<String>,
+    /// FT-1130 (Bosun): while more than this many pull requests are open
+    /// (PERISCOPE's count), a new claim on a build ticket is refused. `0`:
+    /// off.
+    pub open_pr_cap: u32,
     /// Kora's short block (FT-793): open incidents, quiet devices, today's
     /// would-haves, given the time now (ms). `None`: no `kora` block.
     pub kora: Option<KoraBlock>,
@@ -195,6 +199,7 @@ impl Default for BriefCfg {
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
             portal_origin: None,
+            open_pr_cap: 0,
             kora: None,
             kora_read: None,
             model_sent: Arc::default(),

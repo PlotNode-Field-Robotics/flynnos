@@ -28,11 +28,14 @@ struct T {
 }
 
 fn boot() -> T {
+    boot_in(flynnos_assets::computed::utc())
+}
+
+fn boot_in(off: flynnos_assets::computed::OffsetFn) -> T {
     let mut b = flynnos_tron::Plugins::builder();
     b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
         .unwrap();
-    b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
-        .unwrap();
+    b.add(flynnos_assets::plugin(off)).unwrap();
     let tron = Tron::boot(
         MemStore::new(),
         b.build(),
@@ -270,7 +273,7 @@ fn readings_must_fit_the_meter() {
         &agent(),
         json!([{"op":"record_meter","asset":a,"meter":"odometer","value":"lots"}]),
     );
-    assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
+    assert!(mentions(&r, "counter meter"), "{:?}", r.problems);
     // the same check holds for a plain create, which skips the op's help
     let r = t.refused(
         &agent(),
@@ -305,28 +308,23 @@ fn readings_must_fit_the_meter() {
 }
 
 #[test]
-fn a_counter_going_down_warns_unless_reset() {
+fn a_counter_going_down_is_refused_unless_reset_or_corrected() {
     let t = boot();
     let a = t.kia();
     t.run(
         &agent(),
         json!([{"op":"record_meter","asset":a,"meter":"odometer","value":500}]),
     );
-    let p = t
-        .tron
-        .plan(
-            &agent(),
-            &json!([{"op":"record_meter","asset":a,"meter":"odometer","value":400}]),
-            None,
-        )
-        .unwrap();
-    assert!(
-        p.planned
-            .warnings
-            .iter()
-            .any(|w| w.code == "meter_went_backwards"),
-        "{:?}",
-        p.planned.warnings
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":400}]),
+    );
+    assert_eq!(codes(&r), vec!["invalid_argument"]);
+    assert!(mentions(&r, "only goes up"), "{:?}", r.problems);
+    // equal is fine; a reset is fine
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":500}]),
     );
     let p = t
         .tron
@@ -337,6 +335,68 @@ fn a_counter_going_down_warns_unless_reset() {
         )
         .unwrap();
     assert!(p.planned.warnings.is_empty(), "{:?}", p.planned.warnings);
+}
+
+#[test]
+fn asset_times_show_in_the_home_zone() {
+    let phx: flynnos_assets::computed::OffsetFn = Arc::new(|_| -7 * 3600);
+    let t = boot_in(phx);
+    let a = t.kia();
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":5,"at":"2026-12-06T18:30:00+09:00"}]),
+    );
+    assert_eq!(
+        t.computed(&a)["meters"]["odometer"]["at"],
+        json!("2026-12-06T02:30:00-07:00")
+    );
+    // FT-961: the stored at is the same instant in UTC, whatever offset was typed
+    let stored = t.computed(&a)["meters"]["odometer"]["reading"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(t.item(&stored).fields["at"], json!("2026-12-06T09:30:00Z"));
+    // a reading with no at takes the record time, also in home time
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":6}]),
+    );
+    assert_eq!(
+        t.computed(&a)["meters"]["odometer"]["at"],
+        json!("2026-12-06T05:00:00-07:00")
+    );
+}
+
+#[test]
+fn asset_ops_take_asset_and_meter_names_like_record_meter() {
+    let t = boot();
+    let o = t.owner();
+    let a = t.create(&o, "asset", json!({"name":"Test pump","type":"appliance"}));
+    t.run(
+        &o,
+        json!([
+            {"op":"add_meter","asset":a,"meter":"hours","unit":"h","kind":"counter"},
+            {"op":"confirm","asset":a}
+        ]),
+    );
+    t.run(
+        &o,
+        json!([{"op":"record_meter","asset":a,"meter":"hours","value":3}]),
+    );
+    assert_eq!(t.computed(&a)["meters"]["hours"]["value"], json!(3));
+}
+
+#[test]
+fn a_wrong_value_type_names_the_meter_kind() {
+    let t = boot();
+    let a = t.kia();
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":"abc"}]),
+    );
+    assert_eq!(codes(&r), vec!["invalid_argument"]);
+    assert!(mentions(&r, "counter meter"), "{:?}", r.problems);
+    assert!(!mentions(&r, "add the meter first"), "{:?}", r.problems);
 }
 
 #[test]
@@ -992,6 +1052,20 @@ fn an_agent_does_not_vouch_for_its_own_asset_or_location() {
     assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
 }
 
+/// FT-1023: a write with no agent name cannot show it is not the creator, so
+/// it is stopped the same way (AS-011 is no longer skipped without a name).
+#[test]
+fn a_write_with_no_agent_name_does_not_vouch_for_an_asset() {
+    let t = boot();
+    let a = t.create(&agent(), "asset", json!({"name":"Test lamp","type":"tool"}));
+    let nameless = Principal::mcp("", "s3");
+    let r = t.refused(
+        &nameless,
+        json!([{"op":"assess","id":a,"confidence":0.95,"reason":"no name"}]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+}
+
 /// FT-958 review: an agent's own import is its own suggestion too, and
 /// setting `import` by hand does not make it someone else's.
 #[test]
@@ -1010,4 +1084,63 @@ fn an_agents_own_import_is_still_its_own() {
         ]),
     );
     assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+}
+
+#[test]
+fn asset_ops_use_plan_handles_for_an_item_made_in_the_same_plan() {
+    // FT-959: one plan sets up an asset with a meter, a reading and a place
+    let t = boot();
+    let o = t.owner();
+    let c = t.run(
+        &o,
+        json!([
+            {"op":"create","kind":"asset","as":"$a","fields":{"name":"Handle car","type":"vehicle","confirm":"confirmed"}},
+            {"op":"create","kind":"place","as":"$p","fields":{"name":"Handle garage","type":"building"}},
+            {"op":"add_meter","asset":"$a","meter":"odometer","unit":"mi","kind":"counter"},
+            {"op":"add_meter","asset":"$a","meter":"hours","unit":"h","kind":"counter"},
+            {"op":"record_meter","asset":"$a","meter":"odometer","value":120},
+            {"op":"locate","asset":"$a","place":"$p"}
+        ]),
+    );
+    let ids: Vec<String> = c
+        .created
+        .iter()
+        .map(|(id, _)| flynnos_items::ids::display(*id))
+        .collect();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    let a = ids[0].clone();
+    let p = ids[1].clone();
+    let asset = t.item(&a);
+    let defs = asset.fields["meter_defs"].as_array().unwrap();
+    assert_eq!(defs.len(), 2, "both meters: {defs:?}");
+    let odo = t.item(&ids[2]);
+    assert_eq!(odo.fields["asset"], json!(a));
+    assert_eq!(odo.fields["value"], json!(120));
+    let loc = t.item(&ids[3]);
+    assert_eq!(loc.fields["asset"], json!(a));
+    assert_eq!(loc.fields["place"], json!(p));
+}
+
+#[test]
+fn a_handle_that_is_not_an_asset_made_earlier_is_refused() {
+    let t = boot();
+    let r = t.refused(
+        &t.owner(),
+        json!([
+            {"op":"add_meter","asset":"$nope","meter":"odometer","unit":"mi","kind":"counter"}
+        ]),
+    );
+    assert!(!r.problems.is_empty());
+}
+
+#[test]
+fn the_meters_registry_gives_the_shape_of_each_asset_op() {
+    // FT-1019: one asset name on every op, and the shapes of the ops the
+    // brief names without one
+    let t = boot();
+    let m = t.registry("@meters");
+    for op in ["add_meter", "assess", "confirm", "ignore"] {
+        assert_eq!(m["shapes"][op]["asset"], json!("AS-7"), "{op}: {m}");
+    }
+    assert!(m["shapes"]["note"].as_str().unwrap().contains("$handle"));
 }

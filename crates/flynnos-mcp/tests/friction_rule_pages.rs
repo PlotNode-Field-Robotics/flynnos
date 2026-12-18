@@ -56,3 +56,48 @@ fn a_rule_reads_by_its_id_and_its_gem_pointer() {
     assert!(err, "{sc}");
     assert!(sc.to_string().contains("@rule/TK-001"), "{sc}");
 }
+
+/// FT-976: a rule that is not a CLU rule reads too, by its item id or its
+/// code; an id that is neither stays not found.
+#[test]
+fn a_rule_record_reads_by_item_id_and_by_code() {
+    let zone = HomeZone::default();
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).unwrap(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_472_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    );
+    let a = RecordingDoor::new(&core, agent("a"));
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"rule","fields":{
+            "code":"RULE-Z-01","group":"S","text":"synthetic rule text",
+            "strength":"must","scope":"all","decisions":["F-069.3"]}}]}),
+    );
+    let pid = p["plan_id"].as_str().unwrap().to_owned();
+    let ap = a.ok(
+        "apply",
+        json!({"plan_id": pid, "idempotency_key": "k-rule-0001"}),
+    );
+    let id = ap["mws"]["items"][0]["id"].as_str().unwrap().to_owned();
+    for want in [id.as_str(), "RULE-Z-01"] {
+        let g = a.ok("get", json!({"ids": [format!("@rule/{want}")]}));
+        let it = &g["items"][0];
+        assert_eq!(it["id"], json!(id), "{g}");
+        assert_eq!(it["fields"]["code"], json!("RULE-Z-01"), "{g}");
+    }
+    let (g, _) = a.call("get", json!({"ids": ["@rule/RULE-Z-99"]}));
+    assert!(g.to_string().contains("not_found"), "{g}");
+}

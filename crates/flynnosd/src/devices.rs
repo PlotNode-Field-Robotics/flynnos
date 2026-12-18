@@ -132,6 +132,10 @@ fn canon_lossy(p: &Path) -> PathBuf {
 /// is warned about: list its address in `[ssh].allow_addresses`.
 pub fn allowed_addresses(config: &Config) -> Vec<String> {
     let mut out: Vec<String> = config.ssh.allow_addresses.clone();
+    // the hosted explain line (Kora, FT-1144) calls out only when it is on
+    if config.kora.explain {
+        out.extend(config.kora.explain_allow_addresses.iter().cloned());
+    }
     for d in &config.devices {
         let mut hosts: Vec<(String, u16)> = Vec::new();
         if let Some(s) = &d.ssh {
@@ -324,6 +328,33 @@ mod tests {
             vec!["10.1.0.0/24", "127.0.0.1", "192.168.1.20"]
         );
         assert!(Config::parse("[ssh]\nallow_addresses = [\"a b\"]").is_err());
+    }
+
+    const EXPLAIN: &str = "[kora]\nenabled = true\nexplain_token_file = \"/etc/t\"\nexplain_allow_addresses = [\"203.0.113.0/24\", \"2001:db8::/32\"]\n";
+
+    #[test]
+    fn explain_addresses_are_added_only_when_explain_is_on() {
+        // listed but explain off: the unit is as it was
+        let off = Config::parse(EXPLAIN).unwrap();
+        assert!(allowed_addresses(&off).is_empty());
+        // explain on with no list: as it was
+        let none = Config::parse(
+            "[kora]\nenabled = true\nexplain = true\nexplain_token_file = \"/etc/t\"\n",
+        )
+        .unwrap();
+        assert!(allowed_addresses(&none).is_empty());
+        // on with a list: the CIDRs are added
+        let on = Config::parse(&format!("{EXPLAIN}explain = true\n")).unwrap();
+        assert_eq!(
+            allowed_addresses(&on),
+            vec!["2001:db8::/32", "203.0.113.0/24"]
+        );
+    }
+
+    #[test]
+    fn a_bad_explain_address_is_refused_by_the_config() {
+        let bad = "[kora]\nenabled = true\nexplain = true\nexplain_token_file = \"/etc/t\"\nexplain_allow_addresses = [\"203.0.113.0/99\"]\n";
+        assert!(Config::parse(bad).is_err());
     }
 
     #[test]

@@ -329,6 +329,16 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                 ),
             ]
         }
+        // FT-1062: the claim ended and nobody else holds the item: the write
+        // needs no claim at all, so say that before "claim again"
+        "claim_expired" if is_write && tool != "claim" => vec![
+            retry("nobody holds the item now: send the same call again without the claim argument".into()),
+            call(
+                "claim",
+                json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
+                "or claim the item again and write with the new token".into(),
+            ),
+        ],
         "stale_generation" | "claim_expired" => {
             // a renew names no items: take them from the problem's text
             // rather than a placeholder (FT-1074)

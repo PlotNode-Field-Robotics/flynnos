@@ -288,6 +288,20 @@ fn version_rows_carry_t_local() {
     assert!(row["t_local"].is_string(), "{r}");
 }
 
+#[test]
+fn landing_recent_rows_carry_t_local() {
+    // FT-961: the landing's recent rows give the time in the home zone too
+    let t = boot("rtl");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-rtl001",
+    );
+    let l = get(&t, "@codex", "full");
+    let row = &l["fields"]["recent"][0];
+    assert!(row["at"].is_number(), "{l}");
+    assert!(row["t_local"].is_string(), "{l}");
+}
+
 /// FT-1072: the work view, the read apply offers after writing a page,
 /// carries the article's claims (counted by mark) and why.
 #[test]

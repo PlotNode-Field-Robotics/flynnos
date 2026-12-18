@@ -366,6 +366,54 @@ fn log_reads_work_read_only_and_refused_calls_reach_the_feed_without_arguments()
 }
 
 #[test]
+fn a_refused_call_with_a_problem_logs_its_argument_path_not_the_value() {
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "task", "bogus_key": "SYNTHETIC-VAL"}]}),
+    );
+    assert!(err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let f = &sc["entries"][0]["fields"];
+    assert_eq!(f["tool"], "plan");
+    assert!(
+        f["path"].as_str().is_some_and(|p| p.starts_with("/ops")),
+        "{f}"
+    );
+    assert!(!text.contains("SYNTHETIC-VAL"));
+}
+
+#[test]
+fn a_failed_query_of_a_find_batch_and_the_session_reach_the_feed() {
+    // FT-900: the call itself succeeds, one query of it does not
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "find",
+        json!({
+            "session": "s-test-1",
+            "queries": [
+                {"kinds": ["asset"]},
+                {"filter": {"no_such_key": "SYNTHETIC-VAL"}}
+            ]
+        }),
+    );
+    assert!(!err, "the batch is answered");
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let entries = sc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{sc}");
+    let f = &entries[0]["fields"];
+    assert_eq!(f["tool"], "find");
+    assert_eq!(f["session"], "s-test-1");
+    assert!(
+        f["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("/queries/1")),
+        "{f}"
+    );
+    assert!(!text.contains("SYNTHETIC-VAL"));
+}
+
+#[test]
 fn no_new_tools() {
     let t = t(false);
     let names: Vec<&str> = t.core.catalog.iter().map(|d| d.name).collect();

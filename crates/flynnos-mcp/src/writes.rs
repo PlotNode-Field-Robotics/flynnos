@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 /// How a holder leaves work when it releases a claim (FT-1129).
 pub const RELEASE_DISPOSITIONS: [&str; 4] = ["done", "waiting", "blocked", "yielded"];
 
+/// Whether `open` pull requests are over a cap of `cap` (0 is off) (FT-1130).
+pub(crate) fn over_cap(cap: u64, open: u64) -> bool {
+    cap > 0 && open > cap
+}
+
 fn code_of(c: &'static str) -> &'static str {
     if CODES.contains(&c) {
         c
@@ -787,6 +792,9 @@ where
                 Err(f) => self.failure(op, f, None, None),
             };
         }
+        if let Some(r) = self.open_pr_cap_refusal(&ids) {
+            return r;
+        }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
@@ -794,28 +802,66 @@ where
                 // The claim generation is not the item's version (FT-629):
                 // `version` is the item's own current v, the one a later
                 // write sends as expected_version; `generation` stays apart.
-                let (gens, rows) = self.store.read(|v, _| {
+                let (gens, rows, took) = self.store.read(|v, _| {
                     let mut gens = serde_json::Map::new();
                     let mut rows = Vec::new();
+                    let mut took = Vec::new();
                     for (i, n) in &g.items {
                         let label = id_str(self, v, *i);
                         let ver = v.items.get(i).map(|it| vtok(it.version));
                         rows.push(json!({"id": label, "version": ver, "generation": n, "outcome": "applied"}));
+                        // FT-1074: the last claim before this one, still not
+                        // released, is a lease that lapsed under another
+                        // session: its holder may have left work half done
+                        if let Some(prev) = v
+                            .claims
+                            .values()
+                            .filter(|c| c.no < g.claim && c.items.contains_key(i))
+                            .max_by_key(|c| c.no)
+                            && !prev.released
+                            && (prev.holder.agent != actor.agent
+                                || prev.holder.session != actor.session)
+                        {
+                            took.push(json!({"item": label, "claim": format!("cl-{}", prev.no),
+                                "agent": prev.holder.agent, "session": prev.holder.session,
+                                "lapsed_t_local": self.local(prev.expires_ms)}));
+                        }
                         gens.insert(label, json!(n));
                     }
-                    (gens, rows)
+                    (gens, rows, took)
                 });
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
                     "items": rows,
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
+                let mut data = json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
+                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed), "receipt": Self::receipt(&g.committed)});
+                let took_text = if took.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<String> = took
+                        .iter()
+                        .filter_map(|t| {
+                            Some(format!(
+                                "{} from {} (session {})",
+                                t["item"].as_str()?,
+                                t["claim"].as_str()?,
+                                t["session"].as_str()?
+                            ))
+                        })
+                        .collect();
+                    data["took_over"] = json!(took);
+                    format!(
+                        "\nThis took over a lapsed lease of another session: {}. Read the item (view work) for what it left.",
+                        names.join(", ")
+                    )
+                };
                 write_done(
                     mws,
-                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
-                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed), "receipt": Self::receipt(&g.committed)}),
+                    data,
                     &format!(
-                        "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: claimed {} as cl-{} for {} s.{took_text}\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
                         g.claim,
                         ttl_ms / 1000
@@ -825,6 +871,45 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// The open-PR cap (FT-1130, Bosun): with `[sextant].open_pr_cap` set to N
+    /// above zero, a new claim on a build ticket is refused while PERISCOPE
+    /// sees more than N open pull requests, so work stops piling up
+    /// unmerged. Off (0) by default, and off when PERISCOPE is not set up or
+    /// its state cannot be read. Claims on other kinds and renewals pass.
+    fn open_pr_cap_refusal(&self, ids: &[u64]) -> Option<CallToolResult> {
+        let cap = u64::from(self.brief_cfg.open_pr_cap);
+        if cap == 0 {
+            return None;
+        }
+        let state = self.brief_cfg.periscope_state.as_deref()?;
+        let (build, now) = self.store.read(|v, now| {
+            (
+                ids.iter()
+                    .any(|i| v.items.get(i).is_some_and(|it| it.kind == "build")),
+                now,
+            )
+        });
+        if !build {
+            return None;
+        }
+        let open = crate::brief::github_block(state, 0, now)?["open_prs_total"].as_u64()?;
+        if !over_cap(cap, open) {
+            return None;
+        }
+        Some(write_refused(
+            "claim",
+            code_of("not_permitted"),
+            format!(
+                "{open} pull requests are open, more than the cap of {cap}: merge or close some before claiming new build work"
+            ),
+            json!({"open_prs": open, "cap": cap, "legal_next": [
+                {"tool": "brief", "why": "github.open_prs lists them; get the oldest ones merged or closed first"},
+                {"why": "a claim on a task, bug or other kind is not capped; the owner can raise or turn off [sextant].open_pr_cap"}
+            ]}),
+            json!({}),
+        ))
     }
 
     pub(crate) fn release(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -1058,6 +1143,13 @@ where
             Ok(r) => r,
             Err(r) => return r,
         };
+        // FT-1062: the claims released before this call are left out of it
+        let already: Vec<u64> = self.store.read(|v, _| {
+            ids.iter()
+                .copied()
+                .filter(|n| v.claims.get(n).is_some_and(|c| c.released))
+                .collect()
+        });
         match self
             .tron
             .release_many(&self.principal(actor), &list, reason.as_deref(), &key)
@@ -1067,15 +1159,40 @@ where
             Ok(Done::Applied(c)) => {
                 let labels: Vec<String> = ids.iter().map(|n| format!("cl-{n}")).collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "release",
-                    "applied_count": ids.len(), "changed": ["/released"],
-                    "items": labels.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>()});
+                    "applied_count": ids.len() - already.len(), "changed": ["/released"],
+                    "items": ids.iter().map(|n| json!({"id": format!("cl-{n}"), "outcome": if already.contains(n) {"no_change"} else {"applied"}})).collect::<Vec<_>>()});
+                let note = if already.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({} was released already and was left out.)",
+                        already
+                            .iter()
+                            .map(|n| format!("cl-{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 write_done(
                     mws,
-                    json!({"released": labels, "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
+                    json!({"released": labels, "already_released": already.iter().map(|n| format!("cl-{n}")).collect::<Vec<_>>(), "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                     &format!(
-                        "Applied: released {}, all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: released {}, all in one batch.{note}\nSend the call again only with the same idempotency_key {key:?}.",
                         labels.join(", ")
                     ),
+                    false,
+                )
+            }
+            Err(f)
+                if f.code == "illegal_state"
+                    && f.message == "every claim named is already released" =>
+            {
+                let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key", "operation": "release", "already_released": true,
+                    "items": ids.iter().map(|n| json!({"id": format!("cl-{n}"), "outcome": "no_change"})).collect::<Vec<_>>()});
+                write_done(
+                    mws,
+                    json!({}),
+                    "No change: every claim named was already released; nothing was written.",
                     false,
                 )
             }
@@ -1188,12 +1305,26 @@ where
             }
             link_answer(&mut mws, read_ids, &linked);
             let mut data = json!({"ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key."});
+            // FT-1074: keys are shared by every chat of an agent, so a replay
+            // says whose call it describes
+            if let Some(j) = j {
+                data["first_call"] = json!({"agent": j.meta.agent, "session": j.meta.session, "t_local": self.local(j.meta.t)});
+            }
             // claim fields only where a claim was written (FT-593)
             if let Some(c) = &claim {
                 data["claim"] = json!(c);
             }
             if op == "claim" {
                 data["note"] = json!("this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted.");
+                // FT-1062: the claim of the first call may be over by now
+                if let Some(c) = v.claims.values().find(|c| c.rc == rc)
+                    && !c.live(now)
+                {
+                    let how = if c.released { "released" } else { "expired" };
+                    data["claim_state"] = json!(how);
+                    data["note"] = json!(format!("this call applied nothing; the claim of the first call with this key was {how} and holds nothing now. Claim again under a new idempotency_key."));
+                    mws["claim_state"] = json!(how);
+                }
             }
             if !created.is_empty() {
                 data["created"] = json!(created);
@@ -1201,9 +1332,7 @@ where
             if !created_ids.is_empty() {
                 data["created_ids"] = json!(created_ids);
             }
-            if !linked.is_empty() {
-                data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
-            }
+            put_links(&mut data, &linked);
             let data = {
                 let mut d = data;
                 if !released.is_empty() {
@@ -1579,23 +1708,42 @@ where
         if args.get("release_after") != Some(&json!(true)) {
             return self.apply_inner(args, who);
         }
-        let Some(n) = args
+        // FT-1062: a plan made with a claim carries it; the call need not
+        // send it again. Read now: the apply spends the plan.
+        let from_plan = who
+            .actor
+            .as_ref()
+            .zip(
+                args.get("plan_id")
+                    .and_then(Value::as_str)
+                    .and_then(|p| parse_prefixed(p, "pl-")),
+            )
+            .and_then(|(a, p)| self.tron.plan_claim(&self.principal(a), p));
+        let named = args
             .pointer("/claim/id")
             .and_then(Value::as_str)
-            .and_then(|c| parse_prefixed(c, "cl-"))
-        else {
-            return arg_refused(
-                self.def("apply"),
-                &[crate::validate::ArgError {
-                    argument: "/claim".into(),
-                    code: "invalid_argument",
-                    message:
-                        "release_after needs claim {id, token} (the claim you hold, id like cl-3)"
+            .and_then(|c| parse_prefixed(c, "cl-"));
+        let (n, token) = match (named, from_plan) {
+            (Some(n), _) => (
+                n,
+                args.pointer("/claim/token")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            (None, Some((n, t))) => (n, Some(t)),
+            (None, None) => {
+                return arg_refused(
+                    self.def("apply"),
+                    &[crate::validate::ArgError {
+                        argument: "/claim".into(),
+                        code: "invalid_argument",
+                        message: "release_after needs claim {id, token} (the claim you hold, id like cl-3), or a plan made with one"
                             .into(),
-                }],
-            );
+                    }],
+                );
+            }
         };
-        let token = args.pointer("/claim/token").and_then(Value::as_str);
+        let token = token.as_deref();
         let mut r = self.apply_inner(args, who);
         if r.is_error == Some(true) {
             return r;
@@ -1955,10 +2103,7 @@ where
                 if let Some(h) = undo_hint {
                     data["undo"] = h;
                 }
-                if !linked.is_empty() {
-                    data["links"] =
-                        json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
-                }
+                put_links(&mut data, &linked);
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
                     .would_assign
@@ -2406,6 +2551,25 @@ struct LinkWritten {
     ends: Vec<String>,
     /// "linked FT-1 -> FT-2 (LK-3)" or "unlinked ..."
     words: String,
+    /// removed by this batch (FT-1063)
+    gone: bool,
+}
+
+/// `data.links` lists every link record the batch touched; `links_removed`
+/// beside it says which of them it took away (FT-1063).
+fn put_links(data: &mut Value, linked: &[LinkWritten]) {
+    if linked.is_empty() {
+        return;
+    }
+    data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+    let gone: Vec<&str> = linked
+        .iter()
+        .filter(|l| l.gone)
+        .map(|l| l.label.as_str())
+        .collect();
+    if !gone.is_empty() {
+        data["links_removed"] = json!(gone);
+    }
 }
 
 /// Records in a batch that wrote nothing but itself: its journal record and
@@ -2459,7 +2623,12 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         r.from,
         r.to
     );
-    LinkWritten { label, ends, words }
+    LinkWritten {
+        label,
+        ends,
+        words,
+        gone,
+    }
 }
 
 /// The link records a batch added or removed, in ledger order: a replay
@@ -2513,7 +2682,8 @@ fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
             | Effect::Reopen { id }
             | Effect::KindChange { id, .. }
             | Effect::Tag { id, .. }
-            | Effect::Void { id } => direct.push(*id),
+            | Effect::Void { id }
+            | Effect::Unvoid { id } => direct.push(*id),
         }
     }
     ids.extend(direct);
@@ -2857,9 +3027,9 @@ mod compact_tests {
     }
 }
 
-/// Can `undo` take back this write? It covers update, close, reopen, tag,
-/// untag, link and unlink; a write that created, moved, voided or re-kinded
-/// an item, or changed a claim, is refused by it, so no hint is offered.
+/// Can `undo` take back this write? It covers create, update, move, close,
+/// reopen, void, tag, untag, link and unlink; a write that re-kinded an
+/// item, or changed a claim, is refused by it, so no hint is offered.
 fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Committed) -> bool {
     use flynnos_items::model::Event;
     // FT-1063: undo voids what a receipt created and moves back what it
@@ -2877,6 +3047,7 @@ fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Co
                         | Event::LinkRemoved { .. }
                         | Event::Created { .. }
                         | Event::Moved { .. }
+                        | Event::Voided {}
                 )
             })
         })
@@ -2902,4 +3073,17 @@ pub(crate) fn humanize_until(msg: &str, now: i64, local: impl Fn(i64) -> String)
         ((ms - now) / 1000).max(0),
         after
     ))
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::over_cap;
+
+    /// FT-1130: 0 is off, and the cap itself still passes.
+    #[test]
+    fn the_open_pr_cap_is_off_at_zero_and_refuses_only_past_n() {
+        assert!(!over_cap(0, 500));
+        assert!(!over_cap(3, 3));
+        assert!(over_cap(3, 4));
+    }
 }
