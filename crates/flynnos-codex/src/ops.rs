@@ -143,14 +143,14 @@ fn prune_files(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         .map(|n| format!("LK-{n}"))
         .collect();
     if links.is_empty() {
-        return Err(vec![
-            Problem::new(
-                format!("{}/id", ctx.path),
-                "illegal_state",
-                "nothing to prune: no file has versions past the last 5",
-            )
-            .fix("drop this op; prune_files is only needed once a file has a 6th version"),
-        ]);
+        // nothing past the last 5 is not a mistake: the plan answers
+        // no_change for this op and the rest of it still runs (FT-1064). The
+        // stand-in is an update that sets the title to what it is now.
+        let title = it.fields.get("title").cloned().unwrap_or(Value::Null);
+        return Ok(
+            json!({"op": "update", "id": flynnos_items::ids::display(it.id),
+            "expected_version": format!("v:{}", it.version), "set": {"title": title}}),
+        );
     }
     Ok(json!({"op": "for_each", "values": links,
         "template": {"op": "detach", "link": "{value}"}}))

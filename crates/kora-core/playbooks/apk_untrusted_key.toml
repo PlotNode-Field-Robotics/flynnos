@@ -1,0 +1,11 @@
+# Starter playbook: apk_untrusted_key (Updates). FT-1171. Hand written. Never trusts a key by itself.
+[playbook.apk_untrusted_key]
+match     = { source = "app", template = "*UNTRUSTED signature*" }
+severity  = "high"
+explain   = "apk rejected a repository index because its signing key is not trusted: {message}"
+remedy    = ["record:apk_untrusted_key"]
+expect    = "Flynn checks the mirror and reinstalls the Alpine signing keys by hand"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

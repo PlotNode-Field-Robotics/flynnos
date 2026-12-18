@@ -827,6 +827,8 @@ impl Finding {
             _ => step,
         };
         let st = b.steps.get(step);
+        // a create has fields, not set: the fix says so (FT-1013)
+        let on_create = matches!(b.recs.get(step), Some(WriteRec::Create { .. }));
         let base = st.map(|s| s.at.clone()).unwrap_or_default();
         let at = match (&witness, st.and_then(|s| s.fields)) {
             (Some(w), Some(k)) if !w.at.is_empty() => format!("{base}/{k}/{}", w.at),
@@ -881,7 +883,13 @@ impl Finding {
             panicked,
             at,
             message,
-            fix: rule.fix.to_owned(),
+            fix: if on_create {
+                rule.fix
+                    .replace("in the same set", "in the same fields")
+                    .replace("\"set\":{", "\"fields\":{")
+            } else {
+                rule.fix.to_owned()
+            },
             gem: rule.gem,
         }
     }

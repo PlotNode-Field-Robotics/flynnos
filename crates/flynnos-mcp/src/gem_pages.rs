@@ -149,6 +149,85 @@ pub fn index() -> Value {
     })
 }
 
+/// Rows in one `@gem/<kind>` listing before it says where the next begins.
+const KIND_PAGE: usize = 100;
+/// Rows in one `@gem/search/<words>` answer.
+const SEARCH_ROWS: usize = 20;
+
+/// One row of a listing or a search: where to read it and what it is.
+fn row(p: &Page) -> Value {
+    let mut r = json!({"id": format!("{PAGE_PREFIX}{}/{}", p.kind, p.slug), "slug": p.slug, "summary": p.summary});
+    if let Some(home) = &p.part_of {
+        r["part_of"] = json!(home);
+    }
+    r
+}
+
+/// `get @gem/<kind>` (FT-976): the pages and sections of one kind, from the
+/// start; `@gem/<kind>@<n>` goes on from row n. `None` when no page has that
+/// kind.
+pub fn kind_list(id: &str) -> Option<Value> {
+    let rest = id.strip_prefix(PAGE_PREFIX)?;
+    let (kind, from) = match rest.split_once('@') {
+        Some((k, n)) => (k, n.parse::<usize>().ok()?),
+        None => (rest, 0),
+    };
+    if kind.is_empty() || kind.contains('/') {
+        return None;
+    }
+    let rows: Vec<&Page> = ALL.iter().filter(|p| p.kind == kind).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let total = rows.len();
+    let shown: Vec<Value> = rows
+        .iter()
+        .skip(from)
+        .take(KIND_PAGE)
+        .map(|p| row(p))
+        .collect();
+    let end = from + shown.len();
+    let mut v = json!({"kind": kind, "count": total, "from": from, "pages": shown});
+    if end < total {
+        v["next"] = json!(format!("{PAGE_PREFIX}{kind}@{end}"));
+    }
+    Some(v)
+}
+
+/// `get @gem/search/<words>` (FT-976): the pages and sections whose slug,
+/// summary or text hold every word (case ignored); a slug or summary hit
+/// comes before a text hit. The words are split on spaces and `+`.
+pub fn search(id: &str) -> Option<Value> {
+    let words = id.strip_prefix("@gem/search/")?;
+    let words: Vec<String> = words
+        .split(|c: char| c == '+' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut hits: Vec<(bool, &Page)> = ALL
+        .iter()
+        .filter_map(|p| {
+            let head = format!("{} {}", p.slug, p.summary).to_lowercase();
+            let body = p.body.to_lowercase();
+            words
+                .iter()
+                .all(|w| head.contains(w) || body.contains(w))
+                .then(|| (words.iter().all(|w| head.contains(w)), p))
+        })
+        .collect();
+    hits.sort_by_key(|(in_head, _)| !*in_head);
+    let total = hits.len();
+    let rows: Vec<Value> = hits.iter().take(SEARCH_ROWS).map(|(_, p)| row(p)).collect();
+    let mut v = json!({"words": words, "count": total, "pages": rows});
+    if total > SEARCH_ROWS {
+        v["more"] = json!("add a word to narrow it; only the first 20 are listed");
+    }
+    Some(v)
+}
+
 /// The key (`kind/slug`) of the page that holds `kind/slug`: the page itself,
 /// or the page a section is part of. A name that is no page at all is its own
 /// home, so a mark on a page that is gone can still be told apart. Marks sit
@@ -212,6 +291,27 @@ pub fn page(id: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kind_lists_and_search_finds() {
+        let l = kind_list("@gem/mcp-tool").unwrap();
+        assert!(l["count"].as_u64().unwrap() > 1, "{l}");
+        assert!(
+            l["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "@gem/mcp-tool/get")
+        );
+        assert!(kind_list("@gem/nokind").is_none());
+        assert!(kind_list("@gem/mcp-tool/get").is_none());
+        let past = kind_list("@gem/mcp-tool@99999").unwrap();
+        assert_eq!(past["pages"], json!([]));
+        let s = search("@gem/search/get+items").unwrap();
+        assert!(s["count"].as_u64().unwrap() >= 1, "{s}");
+        assert!(search("@gem/search/").is_none());
+        assert_eq!(search("@gem/search/zzqxnotaword").unwrap()["count"], 0);
+    }
 
     #[test]
     fn parses_front_matter_and_body() {

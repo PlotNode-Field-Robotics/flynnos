@@ -12,6 +12,7 @@ Removes an attachment from an item. The file itself stays.
 ## What it needs
 
 - `link`: the attachment's record, like `LK-41`. It is the `lk` of the row under `attachments` in `get {"ids":["FT-12"],"view":"work"}`.
+- or `id` and `blob` (or `filename`), the way `attach` names the file: `{"op":"detach","id":"FT-12","blob":"blob:sha256:<64 hex>"}`. More than one match is refused with the LK ids to pick from.
 
 ## What comes back
 

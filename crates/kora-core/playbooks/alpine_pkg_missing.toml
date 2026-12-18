@@ -1,0 +1,11 @@
+# Starter playbook: alpine_pkg_missing (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); its unrelated confirm check was dropped.
+[playbook.alpine_pkg_missing]
+match     = { source = "app", template = "*unable to select packages*" }
+severity  = "normal"
+explain   = "Alpine apk cannot find a package the system asks for: {message}"
+remedy    = ["record:alpine_pkg_missing"]
+expect    = "Flynn removes the missing package from /etc/apk/world or fixes the repository list"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"
