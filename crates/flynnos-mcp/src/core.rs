@@ -698,6 +698,11 @@ where
             let recorded = ctx.who.actor.as_ref().map(|a| a.session.as_str());
             crate::sessions::warn_bad_handle(&mut r, code, h, recorded);
         }
+        // FT-1062: a claim with no session says so in the answer
+        if name == "claim" && self.sextant.is_some() && handle.is_none() && ctx.session.is_none() {
+            let recorded = ctx.who.actor.as_ref().map(|a| a.session.as_str());
+            crate::sessions::warn_no_session_claim(&mut r, recorded);
+        }
         r
     }
 
@@ -1482,6 +1487,32 @@ where
         if view == "full" {
             o.insert("created".into(), self.who_json(&it.created));
             o.insert("updated".into(), self.who_json(&it.updated));
+        }
+        // fields narrows the blocks too (FT-1050): only the ones it names
+        if let Some(l) = sel {
+            let named = |k: &str| {
+                l.iter().any(|f| {
+                    f == k
+                        || (k == "attachments" && f == "files")
+                        || (k == "children_progress" && f == "children")
+                })
+            };
+            for k in [
+                "links",
+                "linked_from",
+                "attachments",
+                "claim",
+                "children",
+                "children_progress",
+                "blocked_by",
+                "comments",
+                "created",
+                "updated",
+            ] {
+                if !named(k) {
+                    o.remove(k);
+                }
+            }
         }
         Value::Object(o)
     }

@@ -1080,6 +1080,43 @@ where
         }
         o.push("you", json!(g.you));
         o.push("others", json!(g.others));
+        // FT-1074: a lease of this session that lapsed and was claimed again
+        // is said here, so its holder knows work may be overwritten
+        if let (Some(a), Some(s)) = (agent.as_deref(), sid.as_deref()) {
+            let lost = self.store.read(|v, now| {
+                let mut rows = Vec::new();
+                for c in v.claims.values().filter(|c| {
+                    c.holder.agent == a && c.holder.session == s && !c.released
+                }) {
+                    for (item, held_gen) in &c.items {
+                        if v.item_gen.get(item) == Some(held_gen) {
+                            continue;
+                        }
+                        let Some(now_c) = v.item_claim.get(item).and_then(|n| v.claims.get(n))
+                        else {
+                            continue;
+                        };
+                        if now_c.no == c.no {
+                            continue;
+                        }
+                        let mut r = json!({"item": id_str(self, v, *item), "your_claim": format!("cl-{}", c.no),
+                            "taken_by": now_c.holder.agent, "session": now_c.holder.session,
+                            "claim": format!("cl-{}", now_c.no)});
+                        if now_c.live(now) {
+                            r["until"] = json!(self.local(now_c.expires_ms));
+                        }
+                        rows.push(r);
+                    }
+                }
+                rows
+            });
+            if !lost.is_empty() {
+                o.push(
+                    "lost_leases",
+                    json!({"items": lost, "note": "your claim on these lapsed and another claim took them: read the item (get view work) before writing, and comment to the holder"}),
+                );
+            }
+        }
         for (k, x) in &g.needs {
             o.push(k.clone(), x.clone());
         }
@@ -1179,6 +1216,23 @@ where
                 );
                 cut.insert(0, "rules".to_owned());
                 rules_cut = true;
+                // FT-887: a budget so small that even the first words do not
+                // fit gets the ids alone (no rule disappears, FT-800); one
+                // rule is read with get @rule/<id>
+                if tokens_of(&o.to_text()) > budget {
+                    let mut sorted = others.clone();
+                    flynnos_sextant::rules::sort_rules(&mut sorted);
+                    let ids: Vec<Value> = sorted.iter().map(|r| json!(r.id())).collect();
+                    o.push("rules_short", Value::Array(ids));
+                    insert_after(
+                        &mut o,
+                        "rules_short",
+                        "rules_note",
+                        json!(format!(
+                            "rules cut to fit budget {budget}: safety rules in full, the rest as ids only in rules_short (get @rule/<id> reads one); brief again with budget >= {need} and no rules_v for all of them in full"
+                        )),
+                    );
+                }
             }
         }
         if model_deferred {

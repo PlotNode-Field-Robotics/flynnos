@@ -5190,6 +5190,12 @@ impl<'a> Sim<'a> {
             if let (Some(m), Some(row)) = (&mapped, self.preview.last_mut()) {
                 row["mapped"] = json!([m]);
             }
+            // FT-1018: the old status stays in extra on purpose; say why
+            if let (Some((old_s, _)), Some(row)) = (&p.status, self.preview.last_mut()) {
+                row["extra_note"] = json!(format!(
+                    "the old status {old_s} is kept in extra.status so a change back restores it"
+                ));
+            }
         } else {
             self.effects.push(Effect::Patch {
                 id,
@@ -5839,7 +5845,12 @@ impl<'a> Sim<'a> {
                 // an item this same plan closes (open in the store) still
                 // takes links: a plan's order must not matter, and a close
                 // as duplicate wants its duplicates link (FT-611)
-                let open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
+                let mut open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
+                // a file is not attached to an item this plan closed first:
+                // for it the plan's order counts (FT-1005)
+                if ty == crate::model::ATTACHMENT && self.closed(*id) {
+                    open_in_store = false;
+                }
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
@@ -5933,6 +5944,48 @@ impl<'a> Sim<'a> {
                 .push(json!({"i": i, "op": "link", "at": path, "no_change": true}));
             return;
         }
+        // two different files of one name on one ticket both stay; on a
+        // Codex page the same name is a new version (FT-1005)
+        if ty == crate::model::ATTACHMENT
+            && let Some(name) = extra
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("filename"))
+                .and_then(Value::as_str)
+            && let Tgt::Item(fid) = f
+            && self
+                .view
+                .items
+                .get(&fid)
+                .is_some_and(|x| x.kind != "article")
+            && let Some(fr) = ref_of_id(fid)
+        {
+            let new_to = ext.map(str::to_owned);
+            let clash = self.view.links.out_of(&fr).into_iter().any(|l| {
+                l.live()
+                    && !self.unlinked.contains(&l.no)
+                    && l.ty == ty
+                    && l.meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str)
+                        == Some(name)
+                    && Some(l.to.to_string()) != new_to
+            });
+            if clash {
+                self.warnings.push(Warning {
+                    path: path.to_owned(),
+                    code: "same_filename",
+                    message: format!(
+                        "{} already has a different file named {name}; both stay attached: rename this one (a Codex page takes a same name as a new version)",
+                        self.name_t(f)
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
         if ext.is_none() {
             if let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t) {
                 // a symmetric link is stored on the lower end: that end gets
@@ -5980,6 +6033,16 @@ impl<'a> Sim<'a> {
         }
         if ext.is_some() {
             row["unverified"] = json!(true);
+        }
+        // the name an attach will show the file under (FT-783)
+        if ty == crate::model::ATTACHMENT
+            && let Some(n) = extra
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("filename"))
+                .and_then(Value::as_str)
+        {
+            row["filename"] = json!(n);
         }
         self.preview.push(row);
     }

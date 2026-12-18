@@ -438,3 +438,31 @@ fn a_small_codex_landing_keeps_its_examples_whole() {
     assert!(shown < 20, "{r}");
     assert_eq!(f["needs"]["waiting_count"], 25, "{r}");
 }
+
+/// FT-996: a change that puts an earlier version's text back is named in
+/// the version rows; the landing says how a page's text is read.
+#[test]
+fn a_restoring_change_is_named_in_the_version_rows() {
+    let t = boot("restores");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-rs0001",
+    );
+    t.apply(
+        json!([{"op":"update","id":"CDX-1","expected_version":"v:1","set":{"title":"Firmware notes"}}]),
+        "key-apply-rs0002",
+    );
+    t.apply(
+        json!([{"op":"update","id":"CDX-1","expected_version":"v:2","set":{"title":"Firmware"}}]),
+        "key-apply-rs0003",
+    );
+    let r = get(&t, "@codex/versions/CDX-1", "summary");
+    let rows = r["fields"]["versions"].as_array().unwrap();
+    assert!(rows[1].get("restores").is_none(), "{r}");
+    assert_eq!(rows[2]["restores"], "v:1", "{r}");
+    let l = get(&t, "@codex", "summary");
+    assert!(
+        l["fields"]["read"].as_str().unwrap().contains("body"),
+        "{l}"
+    );
+}

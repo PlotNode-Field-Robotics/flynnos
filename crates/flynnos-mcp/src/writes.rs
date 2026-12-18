@@ -259,6 +259,8 @@ where
         }
         if let Some(next) = own {
             extra["legal_next"] = next;
+        } else if let Some(next) = locked_comment_next(&problems, ops) {
+            extra["legal_next"] = next;
         }
         // the problems are in `error.problems` once; `mws` repeats only the
         // argument errors its shape names
@@ -1269,7 +1271,18 @@ where
                 }
                 d
             };
-            (mws, data, format!("Replayed: this key was already applied as rc-{rc}; nothing new was written."))
+            // FT-1074: whose call the key first belonged to is in the words too,
+            // since every remote chat of an agent shares its keys
+            let text = match data.get("first_call") {
+                Some(f) => format!(
+                    "Replayed: this key was already applied as rc-{rc} by {} (session {}) at {}; nothing new was written. If that call was not yours, the key is shared: send your own call with a new idempotency_key.",
+                    f["agent"].as_str().unwrap_or(""),
+                    f["session"].as_str().unwrap_or(""),
+                    f["t_local"].as_str().unwrap_or("")
+                ),
+                None => format!("Replayed: this key was already applied as rc-{rc}; nothing new was written."),
+            };
+            (mws, data, text)
         });
         if mws["object"].is_null() {
             mws.as_object_mut().map(|m| m.remove("object"));
@@ -1526,6 +1539,8 @@ where
         if let Some(next) = comment_hint(&r.problems, ops) {
             extra["legal_next"] = next;
         } else if let Some(next) = own {
+            extra["legal_next"] = next;
+        } else if let Some(next) = locked_comment_next(&problems, Some(ops)) {
             extra["legal_next"] = next;
         } else if let Some(next) = too_many_hint(&r.problems, ops) {
             extra["legal_next"] = json!([next]);
@@ -1831,6 +1846,8 @@ where
                     extra["legal_next"] = json!([next]);
                 } else if let Some(next) = own {
                     extra["legal_next"] = next;
+                } else if let Some(next) = locked_comment_next(&problems, inline) {
+                    extra["legal_next"] = next;
                 }
                 return write_refused(
                     op,
@@ -2090,7 +2107,7 @@ where
         }
     }
 
-    /// A lock the caller itself holds (same agent and session, FT-596):
+    /// A lock the caller itself holds (same agent; FT-596, FT-1062):
     /// rewrite each such problem's fix to "pass your claim", and return the
     /// `legal_next` that says how, the call first. `apply_inline` is true for
     /// one guarded inline update, which takes the claim on apply itself;
@@ -2104,15 +2121,24 @@ where
         let a = caller?;
         let mut claims: Vec<String> = Vec::new();
         for p in problems.iter_mut() {
-            if p["code"] != "locked"
-                || p["holder"].as_str() != Some(a.agent.as_str())
-                || p["session"].as_str() != Some(a.session.as_str())
-            {
+            if p["code"] != "locked" || p["holder"].as_str() != Some(a.agent.as_str()) {
                 continue;
             }
             let Some(cl) = p["claim"].as_str().map(str::to_owned) else {
                 continue;
             };
+            // the holder has this agent's name but another session (FT-1062):
+            // every remote chat is one agent, so it may be this caller's own
+            // earlier call (a claim made with no session) or another chat
+            if let Some(s) = p["session"].as_str().map(str::to_owned)
+                && s != a.session
+            {
+                p["same_agent"] = json!(true);
+                p["fix"] = json!(format!(
+                    "{cl} is held under your agent name but session {s}, not the one of this call: if that was you (a claim made with no session), send the same call with claim {{\"id\":\"{cl}\",\"token\":\"<the token claim returned>\"}}; if it is another chat, comment, or wait for the lease to end"
+                ));
+                continue;
+            }
             p["fix"] = json!(format!(
                 "you hold {cl} (this session): send the same call with claim {{\"id\":\"{cl}\",\"token\":\"<the token claim returned>\"}}; lost the token? send your claim call again with the same idempotency_key"
             ));
@@ -2177,6 +2203,26 @@ fn lean_receipt(mut r: Value) -> Value {
         o.remove("checkpoint");
     }
     r
+}
+
+/// A batch refused as locked loses its comments with the rest, though a
+/// comment is never locked (FT-1074): each one is offered as its own call.
+fn locked_comment_next(problems: &[Value], ops: Option<&Value>) -> Option<Value> {
+    if !problems.iter().any(|p| p["code"] == "locked") {
+        return None;
+    }
+    let key = "k-<8 to 128 characters, new for each call>";
+    let rows: Vec<Value> = ops?
+        .as_array()?
+        .iter()
+        .filter(|o| o["op"] == "comment")
+        .filter_map(|o| {
+            Some(json!({"tool": "comment",
+                "why": "comments are never locked: the refusal took yours with the rest; send it on its own",
+                "args": {"id": o["id"].as_str()?, "body": o["body"].as_str()?, "idempotency_key": key}}))
+        })
+        .collect();
+    (!rows.is_empty()).then(|| json!(rows))
 }
 
 /// A plan of only `comment` ops has nothing to preview (comments are never

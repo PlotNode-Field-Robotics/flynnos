@@ -1255,3 +1255,111 @@ fn a_detach_answer_names_the_removed_link() {
     assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
     assert_eq!(d["data"]["links"], json!([lk]), "{d}");
 }
+
+fn upload_text(t: &T, name: &str, text: &str, key: &str) -> String {
+    t.ok(
+        "upload",
+        json!({"files": [{"text": text, "filename": name}], "idempotency_key": key}),
+    )["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// FT-1005: an upload is an entry of the history feed, and a file's own
+/// history says who sent it and where it was attached and detached.
+#[test]
+fn an_upload_is_in_the_feed_and_a_file_has_its_own_history() {
+    let t = t_with("b6hist", true);
+    t.seed();
+    let blob = upload_text(&t, "notes.txt", "alpha", "key-b6h-00001");
+    let feed = t.ok("history", json!({"limit": 50}));
+    let rows = feed["entries"].as_array().unwrap();
+    let up = rows
+        .iter()
+        .find(|r| r["op"] == "upload")
+        .unwrap_or_else(|| panic!("no upload row: {feed}"));
+    assert_eq!(up["blob"], json!(blob), "{up}");
+    assert_eq!(up["agent"], "a", "{up}");
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob,"filename":"notes.txt"}]),
+        "key-b6h-00002",
+    );
+    let h = t.ok("history", json!({"id": blob}));
+    let ops: Vec<&str> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["op"].as_str())
+        .collect();
+    assert_eq!(ops, ["upload", "attach"], "{h}");
+    assert_eq!(h["entries"][1]["filename"], "notes.txt", "{h}");
+    // a hash nobody uploaded is not found, not "not an item id"
+    let (sc, err, _) = t.call(
+        "history",
+        json!({"id": format!("blob:sha256:{}", "0".repeat(64))}),
+    );
+    assert!(err, "{sc}");
+}
+
+/// FT-1005: a second, different file of the same name on a ticket warns;
+/// an op that was already true does not count in applied_count.
+#[test]
+fn same_names_warn_and_no_change_ops_are_not_counted() {
+    let t = t_with("b6same", true);
+    t.seed();
+    let one = upload_text(&t, "n.txt", "alpha", "key-b6s-00001");
+    let two = upload_text(&t, "n2.txt", "beta", "key-b6s-00002");
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":one,"filename":"notes.txt"}]),
+        "key-b6s-00003",
+    );
+    let p = t.ok(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-1","blob":two,"filename":"notes.txt"}]}),
+    );
+    assert!(p.to_string().contains("same_filename"), "{p}");
+    // the same attach again is already true; the other one is a change
+    let p = t.ok(
+        "plan",
+        json!({"ops": [
+            {"op":"attach","id":"FT-1","blob":one,"filename":"notes.txt"},
+            {"op":"attach","id":"FT-1","blob":two,"filename":"other.txt"}
+        ]}),
+    );
+    let a = t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-b6s-00004"}),
+    );
+    assert_eq!(a["mws"]["applied_count"], 1, "{a}");
+}
+
+/// FT-783: the attach preview shows the name the file will carry.
+#[test]
+fn the_attach_preview_shows_the_filename() {
+    let t = t_with("b6name", true);
+    t.seed();
+    let blob = upload_text(&t, "first.txt", "alpha", "key-b6n-00001");
+    let p = t.ok(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-1","blob":blob}]}),
+    );
+    assert!(p.to_string().contains("first.txt"), "{p}");
+}
+
+/// FT-1005: for a file the plan's order counts: an item closed earlier in
+/// the same plan takes no attachment.
+#[test]
+fn a_file_is_not_attached_to_an_item_closed_earlier_in_the_plan() {
+    let t = t_with("b6close", true);
+    t.seed();
+    let blob = upload_text(&t, "a.txt", "alpha", "key-b6c-00001");
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [
+            {"op":"close","id":"FT-3","expected_version":"v:1"},
+            {"op":"attach","id":"FT-3","blob":blob,"filename":"a.txt"}
+        ]}),
+    );
+    assert!(err, "{sc}");
+}

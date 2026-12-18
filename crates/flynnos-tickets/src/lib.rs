@@ -303,8 +303,9 @@ pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     }
     let d = edits(a, b);
     let n = a.chars().count().max(b.chars().count());
-    // Short words differ by chance: two edits need at least 7 letters (FT-364).
-    (d <= 2 && d * 2 < n && (d < 2 || n >= 7)).then(|| 1.0 - d as f64 / n as f64)
+    // Short words differ by chance: two edits need at least 7 letters (FT-364)
+    // and one edit at least 4 (sea and seo are two words, FT-996).
+    (d <= 2 && d * 2 < n && n >= 4 && (d < 2 || n >= 7)).then(|| 1.0 - d as f64 / n as f64)
 }
 
 impl Schema for TicketSchema {
@@ -957,6 +958,7 @@ mod tests {
         assert!(tag_similarity("solar-panel", "solar-panels").is_some());
         assert!(tag_similarity("solarpanel", "solar-panel").is_some());
         assert!(tag_similarity("ui", "ux").is_none());
+        assert!(tag_similarity("sea", "seo").is_none());
         assert!(tag_similarity("home", "vehicles").is_none());
         assert!(tag_similarity("home", "home").is_none());
     }

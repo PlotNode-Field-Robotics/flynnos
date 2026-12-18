@@ -124,7 +124,7 @@ pub struct PlanOut {
 #[derive(Debug)]
 pub struct ApplyOk {
     pub committed: Committed,
-    /// How many ops the plan had.
+    /// How many ops of the plan changed something.
     pub ops: usize,
     pub warnings: Vec<Value>,
     /// The ids the plan said it would assign (advisory), in creation order;
@@ -162,6 +162,18 @@ pub const MAX_INLINE_COMMENT_CHARS: usize = 4000;
 /// answers `no_change` again until the server restarts.
 pub const NOTHING_RC: u64 = 0;
 
+/// The ops of a plan that change something: an op the preview marks
+/// `no_change` (a link already there, a tag already on) is not counted
+/// (FT-1005).
+fn acting_ops(planned: &Planned) -> usize {
+    let idle = planned
+        .preview
+        .iter()
+        .filter(|r| r["no_change"] == true)
+        .count();
+    planned.ops.len().saturating_sub(idle)
+}
+
 /// Does a planned batch write nothing at all (FT-597): every op was already
 /// true (a tag already there, an untag of a tag that is not), with no
 /// comment, plugin op or undo riding in it.
@@ -185,7 +197,7 @@ fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
             t,
             replanned: Vec::new(),
         },
-        ops: planned.ops.len() + comments,
+        ops: acting_ops(planned) + comments,
         warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
         would_assign: Vec::new(),
     }
@@ -514,12 +526,13 @@ where
         }
         let mut blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
             "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
-        let named: Map<String, Value> = blobs
-            .iter()
-            .zip(names)
-            .filter(|(_, n)| !n.is_empty())
-            .map(|(b, n)| (format!("blob:sha256:{}", b.hash), json!(n)))
-            .collect();
+        // the same bytes sent twice in one call keep the first name (FT-783)
+        let mut named: Map<String, Value> = Map::new();
+        for (b, n) in blobs.iter().zip(names).filter(|(_, n)| !n.is_empty()) {
+            named
+                .entry(format!("blob:sha256:{}", b.hash))
+                .or_insert_with(|| json!(n));
+        }
         if !named.is_empty() {
             blob["names"] = Value::Object(named);
         }
@@ -1204,7 +1217,7 @@ where
                 im.note_spent_rc(n, &actor.agent, "applied", Some(c.no));
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: rec.planned.ops.len() + rec.comments.len(),
+                    ops: acting_ops(&rec.planned) + rec.comments.len(),
                     warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: rec.planned.would_assign.clone(),
                 }))
@@ -1567,7 +1580,7 @@ where
                 im.bind(&actor.agent, key, &hash, c.no);
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: planned.ops.len() + comments.len(),
+                    ops: acting_ops(&planned) + comments.len(),
                     warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: Vec::new(),
                 }))
@@ -2038,8 +2051,8 @@ where
         }
     }
 
-    /// Fill an `attach` op's missing `filename` with the newest name its
-    /// blob was uploaded under (the upload batch's engine record keeps it);
+    /// Fill an `attach` op's missing `filename` with the name its blob was
+    /// uploaded under (the upload batch's engine record keeps it);
     /// left as it is when the op names one or no upload named the blob.
     fn default_filename(&self, op: &mut Value, who: &Principal) {
         if op.get("filename").is_some_and(|f| !f.is_null()) {
@@ -2048,8 +2061,10 @@ where
         let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
             return;
         };
-        // FT-783: the name this caller uploaded the blob under comes first;
-        // only when it did not, the newest name anyone gave it
+        // FT-783: the first name this caller uploaded the blob under comes
+        // first (a later upload of the same bytes does not rename it; name
+        // the attach to choose another); only when it never did, the newest
+        // name anyone gave it
         let me = who.actor().agent;
         let found = self.reader.read(|v, _| {
             let name_in = |j: &flynnos_items::model::JournalRec| {
@@ -2061,7 +2076,6 @@ where
             };
             v.journal
                 .values()
-                .rev()
                 .filter(|j| j.meta.agent == me)
                 .find_map(name_in)
                 .or_else(|| v.journal.values().rev().find_map(name_in))
