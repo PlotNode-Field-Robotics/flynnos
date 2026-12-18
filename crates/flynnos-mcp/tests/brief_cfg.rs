@@ -639,3 +639,58 @@ fn brief_lists_open_tickets_that_are_live_and_not_checked() {
     );
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// FT-1130 (Bosun): the open-PR cap reaches the hub's settings file, is off
+/// by default, and only a claim on a build ticket is refused (a task still
+/// claims over the cap).
+#[test]
+fn the_open_pr_cap_survives_the_settings_file_and_spares_other_kinds() {
+    assert_eq!(BriefFile::default().open_pr_cap, 0);
+    assert!(!BriefFile::default().to_json().contains("open_pr_cap"));
+    let data = tmp("pr-cap");
+    let state = data.join("state.json");
+    let mut st = periscope_state();
+    let pr = |n: u64| {
+        json!({"pr": n, "title": "t", "author": "bot", "branch": format!("b-{n}"),
+                              "draft": false, "updated": 9_000_000, "refs": []})
+    };
+    st["state"]["example/app"]["open_prs"] = json!([pr(4), pr(5), pr(6)]);
+    std::fs::write(&state, st.to_string()).unwrap();
+    let f = BriefFile {
+        periscope_state: Some(state),
+        open_pr_cap: 1,
+        ..file()
+    };
+    assert_eq!(BriefFile::from_json(&f.to_json()), f);
+    let cfg = build(&f, None);
+    assert_eq!(cfg.open_pr_cap, 1);
+    let c = core(cfg);
+    let who = Ident {
+        actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let call = |tool: &str, args: Value| {
+        c.call(tool, args.as_object().cloned(), &who)
+            .structured_content
+            .unwrap()
+    };
+    let p = call(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"alpha"}}]}),
+    );
+    let a = call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-cap-0001"}),
+    );
+    let id = a["data"]["created_ids"][0].clone();
+    let r = call(
+        "claim",
+        json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-cap-0002"}),
+    );
+    assert!(r["data"]["claim"].is_string(), "{r}");
+    let _ = std::fs::remove_dir_all(&data);
+}
