@@ -2751,10 +2751,9 @@ fn only_the_owner_drops_the_security_tag() {
         json!([{"op":"untag","id":id,"expected_version":t.v(&id),"tags":["security"]}]),
     );
     assert!(
-        !t.item(&id).fields["tags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x == "security")
+        t.item(&id)
+            .fields
+            .get("tags")
+            .is_none_or(|v| { !v.as_array().unwrap().iter().any(|x| x == "security") })
     );
 }
