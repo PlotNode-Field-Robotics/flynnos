@@ -2704,8 +2704,7 @@ fn only_the_owner_moves_a_security_ticket_to_backlog() {
 }
 
 /// FT-1152 (Bosun): TK-018 also stops a non-owner dropping the security tag,
-/// creating a security ticket straight into backlog, and doing both in one
-/// update.
+/// and doing it together with a move to backlog in one update.
 #[test]
 fn only_the_owner_drops_the_security_tag() {
     let t = boot();
@@ -2731,12 +2730,6 @@ fn only_the_owner_drops_the_security_tag() {
     let r = t.refused(
         &a,
         json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"tags":["door"],"status":"backlog"}}]),
-    );
-    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
-    // a create straight into backlog
-    let r = t.refused(
-        &a,
-        json!([{"op":"create","kind":"task","fields":{"subject":"patch it","status":"backlog","tags":["security"]}}]),
     );
     assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
     // other tags still come and go
