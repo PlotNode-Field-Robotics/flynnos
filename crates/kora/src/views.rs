@@ -18,7 +18,7 @@ pub const PROVENANCE: &str =
 /// Most rows a list view gives.
 pub const MAX_ROWS: usize = 500;
 
-fn incident_json(r: &IncidentRecord, now_ms: i64) -> Value {
+fn incident_json(r: &IncidentRecord, now_ms: i64, explain: Value) -> Value {
     json!({
         "id": r.id,
         "fingerprint": r.fingerprint,
@@ -40,6 +40,7 @@ fn incident_json(r: &IncidentRecord, now_ms: i64) -> Value {
         "cross": r.cross,
         "ticket": r.ticket,
         "alerted_ms": r.alerted_ms,
+        "explain": explain,
     })
 }
 
@@ -306,7 +307,15 @@ impl Kora {
         let rows: Vec<Value> = v
             .into_iter()
             .take(limit.min(MAX_ROWS))
-            .map(|r| incident_json(r, now_ms))
+            .map(|r| {
+                // explanations are only made for real incidents
+                let ex = if ns == LAB {
+                    Value::Null
+                } else {
+                    self.explain_field(&r.id)
+                };
+                incident_json(r, now_ms, ex)
+            })
             .collect();
         json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,
                "total": total, "incidents": rows, "provenance": PROVENANCE})
@@ -370,7 +379,7 @@ impl Kora {
             id if ["inc-", "xinc-", "sinc-"].iter().any(|p| id.starts_with(p)) => {
                 let g = lock(&self.inner);
                 let r = g.real.incident(id)?;
-                let mut v = incident_json(r, now_ms);
+                let mut v = incident_json(r, now_ms, self.explain_field(&r.id));
                 v["title"] = json!(crate::enrol_safe(&r.title, 200));
                 v["provenance"] = json!(PROVENANCE);
                 Some(v)
@@ -401,7 +410,13 @@ impl Kora {
             }
             total += 1;
             if rows.len() < limit {
-                rows.push(would_have_row(w, marks.get(&w.plan.id)));
+                let mut row = would_have_row(w, marks.get(&w.plan.id));
+                // the explain line of the incident it belongs to
+                row["explain"] = match w.incident.as_deref() {
+                    Some(i) if ns != LAB => self.explain_field(i),
+                    _ => Value::Null,
+                };
+                rows.push(row);
             }
         }
         json!({"ns": if ns == LAB { LAB } else { REAL }, "mode": "warn", "total": total,

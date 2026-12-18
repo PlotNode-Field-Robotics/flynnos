@@ -737,4 +737,28 @@ pub const KEYS: &[(&str, &str)] = &[
         "kora.lab_max_bundles",
         "integer 1 to 200, default 20; most new bundles scored in one pull",
     ),
+    (
+        "kora.explain",
+        "true or false, default false; add an AI-written plain-words explain line to incidents, written by Cloudflare Workers AI from pseudonymised, scrubbed log text (needs explain_token_file; warn only, never changes anything)",
+    ),
+    (
+        "kora.explain_token_file",
+        "absolute path, required with explain; a file holding only a Cloudflare API token for Workers AI, not readable by group or others",
+    ),
+    (
+        "kora.explain_users",
+        "list of names, default empty; the household's user names, which are always masked before any text is sent to Workers AI (every device name in FlynnOS is masked too)",
+    ),
+    (
+        "kora.explain_model",
+        "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
+    ),
+    (
+        "kora.explain_calls_per_day",
+        "integer 1 to 10000, default 50; most Workers AI calls Kora makes per UTC day (an incident is explained once, so this is also the most new incidents explained per day)",
+    ),
+    (
+        "kora.explain_timeout_s",
+        "integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
+    ),
 ];

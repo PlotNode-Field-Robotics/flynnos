@@ -4,9 +4,15 @@
 //! job K). Off unless the `[kora]` setting turns it on; the explain line is
 //! optional and an incident is unchanged without it.
 
+pub mod client;
 pub mod pseudo;
+pub mod run;
 pub mod shield;
+pub mod store;
 
+#[cfg(feature = "net")]
+pub use client::WorkersAi;
+pub use client::{CallError, Completer};
 pub use pseudo::{Kind, Known, Pseudonymiser};
 pub use shield::{Answer, Prompt, Reject};
 

@@ -92,6 +92,14 @@ pub struct DeviceInfo {
 /// The FlynnOS device records (flynnosd reads them from the ledger).
 pub trait DeviceDirectory: Send + Sync {
     fn device(&self, id: &str) -> Option<DeviceInfo>;
+
+    /// Every device record in the household, retired ones too (their names
+    /// are as private as the rest). The hosted explain line needs it so a
+    /// log line naming any device is masked; the default is an error, and
+    /// the explain pass then sends nothing (fail closed).
+    fn all(&self) -> Result<Vec<DeviceInfo>, String> {
+        Err("the device list is not available".into())
+    }
 }
 
 /// One ticket to write or update: one per incident fingerprint.
@@ -272,6 +280,8 @@ pub struct Kora {
     /// default and not settable from the config file: in warn mode she only
     /// records an `open_ticket` would-have (Flynn, 12-17).
     act_mode: std::sync::atomic::AtomicBool,
+    /// The hosted explain line's cache and call counter (FT-1144).
+    explain: explain::store::Store,
 }
 
 impl std::fmt::Debug for Kora {
@@ -491,6 +501,7 @@ impl Kora {
             }),
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
+            explain: explain::store::Store::open(dir),
         };
         Ok(kora)
     }
