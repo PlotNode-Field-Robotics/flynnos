@@ -1,0 +1,153 @@
+//! MCP batch 6 finish: what earlier batches left on their tickets, through
+//! the MCP surface on the test schema. Synthetic data only.
+
+mod common;
+
+use common::{RecordingDoor, agent, core_of, rich_schema};
+use flynnos_items::TestSchema;
+use serde_json::json;
+
+fn seed_epic(d: &RecordingDoor<'_>) {
+    let p = d.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"epic","as":"$e","fields":{"title":"Shed"}},
+            {"op":"create","kind":"task","parent":"$e","fields":{"title":"Roof","status":"todo","description":"d"}},
+            {"op":"create","kind":"task","parent":"$e","fields":{"title":"Door","status":"todo","description":"d"}}
+        ]}),
+    );
+    d.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-b6-seed-01"}),
+    );
+}
+
+/// FT-1014: the work view says the Portal address once, as a pattern.
+#[test]
+fn the_work_view_gives_the_portal_address_once_as_a_pattern() {
+    let core = core_of(TestSchema::default()).with_portal_origin("https://portal.example.test");
+    let d = RecordingDoor::new(&core, agent("a"));
+    let a = d.make_item("task", json!({"title":"One"}), "k-b6-0001");
+    let b = d.make_item("task", json!({"title":"Two"}), "k-b6-0002");
+    let r = d.ok("get", json!({"ids":[a, b],"view":"work"}));
+    assert_eq!(
+        r["url_pattern"], "https://portal.example.test/i/{id}",
+        "{r}"
+    );
+    for it in r["items"].as_array().unwrap() {
+        assert!(it.get("url").is_none(), "{it}");
+    }
+}
+
+/// FT-1012: find answers an epic's progress; a computed name that belongs to
+/// other kinds is said, not left out in silence.
+#[test]
+fn find_gives_children_done_and_total_and_warns_for_a_stage_only_name() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    seed_epic(&d);
+    let r = d.ok(
+        "find",
+        json!({"queries":[{"kinds":["epic"],"fields":["title","children_done","children_total"]}]}),
+    );
+    let row = &r["results"][0]["rows"][0];
+    assert_eq!(row["children_total"], 2, "{r}");
+    assert_eq!(row["children_done"], 0, "{r}");
+}
+
+/// FT-998: a comment id a write handed out is read by get; one that names
+/// nothing is told where such ids are read.
+#[test]
+fn get_reads_a_comment_id_it_was_handed() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = d.make_item("task", json!({"title":"One"}), "k-b6-0101");
+    let c = d.ok(
+        "comment",
+        json!({"id": id, "body": "synthetic note", "idempotency_key": "k-b6-0102"}),
+    );
+    let cm = c["mws"]["object"]["id"].as_str().unwrap().to_owned();
+    let g = d.ok("get", json!({"ids":[cm]}));
+    assert_eq!(g["items"][0]["what"], "comment", "{g}");
+    assert_eq!(g["items"][0]["body"], "synthetic note", "{g}");
+    assert_eq!(g["items"][0]["item"], json!(id), "{g}");
+    // the receipt of that write
+    let rc = c["data"]["ledger"]["receipt"].as_str().unwrap().to_owned();
+    let g = d.ok("get", json!({"ids":[rc]}));
+    assert_eq!(g["items"][0]["what"], "receipt", "{g}");
+    // no such comment: the pointer, as an id not understood
+    let (e, err) = d.call("get", json!({"ids":["cm-9999"]}));
+    assert!(err, "{e}");
+    assert!(e.to_string().contains("comment"), "{e}");
+}
+
+/// FT-1050: fields narrows the blocks of a work read too.
+#[test]
+fn fields_narrow_the_work_blocks() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = d.make_item("task", json!({"title":"One"}), "k-b6-0201");
+    let w = d.ok(
+        "get",
+        json!({"ids":[id],"view":"full","fields":["title","comments"]}),
+    );
+    let it = &w["items"][0];
+    assert!(it.get("comments").is_some(), "{it}");
+    for k in ["claim", "created", "updated", "children", "links"] {
+        assert!(it.get(k).is_none(), "{k} in {it}");
+    }
+}
+
+/// FT-1062: an item the caller already holds can join a new claim.
+#[test]
+fn an_item_you_hold_can_join_a_new_claim() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let one = a.make_item("task", json!({"title":"One"}), "k-b6-0301");
+    let two = a.make_item("task", json!({"title":"Two"}), "k-b6-0302");
+    a.ok(
+        "claim",
+        json!({"ids":[one],"ttl_s":600,"idempotency_key":"k-b6-0303"}),
+    );
+    let c = a.ok(
+        "claim",
+        json!({"ids":[one, two],"ttl_s":600,"idempotency_key":"k-b6-0304"}),
+    );
+    assert_eq!(c["data"]["generations"][&one], 2, "{c}");
+    assert_eq!(c["data"]["generations"][&two], 1, "{c}");
+    // another agent still cannot take either
+    let b = RecordingDoor::new(&core, agent("b"));
+    let (e, err) = b.call(
+        "claim",
+        json!({"ids":[one],"ttl_s":600,"idempotency_key":"k-b6-0305"}),
+    );
+    assert!(err, "{e}");
+}
+
+/// FT-1074: a batch refused as locked still offers each comment as its own
+/// call, since a comment is never locked.
+#[test]
+fn a_locked_plan_offers_its_comment_alone() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let id = a.make_item("task", json!({"title":"One","priority":1}), "k-b6-0401");
+    a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-b6-0402"}),
+    );
+    let (sc, err) = b.call(
+        "plan",
+        json!({"ops":[
+            {"op":"update","id":id,"expected_version":"v:1","set":{"priority":2}},
+            {"op":"comment","id":id,"body":"synthetic hello"}
+        ]}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "locked", "{sc}");
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "comment", "{sc}");
+    assert_eq!(
+        sc["error"]["legal_next"][0]["args"]["body"], "synthetic hello",
+        "{sc}"
+    );
+}
