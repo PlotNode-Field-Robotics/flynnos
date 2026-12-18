@@ -527,7 +527,7 @@ fn encoded_secrets() {
             b64(bytes, true, false),
         ];
         let nopad = b64(bytes, false, false);
-        if nopad.len() % 4 == 0 {
+        if nopad.len().is_multiple_of(4) {
             // One character too many: not base64 at all.
             for extra in ["A", "Q"] {
                 let t = format!("{nopad}{extra}");
@@ -783,7 +783,8 @@ fn classes(h: &mut u64) {
         }
         t.extend(chars);
         if rng.below(3) == 0 {
-            t.push_str(&tok(&mut rng, ALNUM, rng.below(12)));
+            let k = rng.below(12);
+            t.push_str(&tok(&mut rng, ALNUM, k));
         }
         let r = looks_secret(&t);
         entropies += entropy(&t);
