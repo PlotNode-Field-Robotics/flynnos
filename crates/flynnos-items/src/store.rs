@@ -1520,6 +1520,10 @@ where
             ));
         }
         let mut problems = Vec::new();
+        // FT-1062: a claim already released is not a fault of the batch (a
+        // single release of it answers no_change): it is left out, once its
+        // token has been checked like any other
+        let mut already = Vec::new();
         for (i, (claim, token)) in claims.iter().enumerate() {
             if claims[..i].iter().any(|(c, _)| c == claim) {
                 problems.push(Problem::new(
@@ -1528,16 +1532,27 @@ where
                     format!("cl-{claim} appears twice in this call"),
                 ));
             } else if let Err(f) = self.release_check(&g, *claim, token.as_deref(), how) {
-                problems.push(Problem::new(format!("/claims/{i}"), f.code, f.message));
+                if f.code == "illegal_state" && f.message.ends_with("is already released") {
+                    already.push(*claim);
+                } else {
+                    problems.push(Problem::new(format!("/claims/{i}"), f.code, f.message));
+                }
             }
         }
         if !problems.is_empty() {
             return Err(batch_failure(problems));
         }
-        let evs = claims
+        let evs: Vec<_> = claims
             .iter()
+            .filter(|(c, _)| !already.contains(c))
             .map(|(c, _)| (CLAIM_BASE + c, Self::release_event(*c, how)))
             .collect();
+        if evs.is_empty() {
+            return Err(Failure::new(
+                "illegal_state",
+                "every claim named is already released",
+            ));
+        }
         self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
 

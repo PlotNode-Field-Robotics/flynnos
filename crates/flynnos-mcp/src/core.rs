@@ -1612,6 +1612,42 @@ where
             }
             LinkAdded { link } | LinkRemoved { link } => {
                 o["link"] = json!({"type": link.ty, "to": link.to});
+                // FT-1005: a file's link row says which file it is and what
+                // was done: attach, detach, or revise (a new version of the
+                // same name: one unlink and one link in the same write)
+                if link.ty == flynnos_items::model::ATTACHMENT {
+                    let name = link
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str);
+                    if let Some(n) = name {
+                        o["link"]["filename"] = json!(n);
+                    }
+                    let added = matches!(h.ev, LinkAdded { .. });
+                    let paired = v.items.get(&id).is_some_and(|it| {
+                        it.history.iter().any(|x| {
+                            x.meta.rc == h.meta.rc
+                                && match &x.ev {
+                                    LinkAdded { link: l } | LinkRemoved { link: l } => {
+                                        l.ty == link.ty
+                                            && matches!(x.ev, LinkAdded { .. }) != added
+                                            && l.meta
+                                                .as_ref()
+                                                .and_then(|m| m.get("filename"))
+                                                .and_then(Value::as_str)
+                                                == name
+                                    }
+                                    _ => false,
+                                }
+                        })
+                    });
+                    o["action"] = json!(match (paired, added) {
+                        (true, _) => "revise",
+                        (false, true) => "attach",
+                        (false, false) => "detach",
+                    });
+                }
                 if let Some(r) = v
                     .links
                     .records()
