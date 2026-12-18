@@ -458,10 +458,25 @@ where
         list: &[(u64, String)],
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
+        self.comment_many_h(who, list, key, None)
+    }
+
+    /// `comment_many`; `hash_of` names the whole request when these comments
+    /// are what an inline batch kept after its locked ops were set aside.
+    fn comment_many_h(
+        &self,
+        who: &Principal,
+        list: &[(u64, String)],
+        key: &str,
+        hash_of: Option<&Value>,
+    ) -> Result<Done<Committed>, Failure> {
         let ids: Vec<u64> = list.iter().map(|(i, _)| *i).collect();
         self.refuse_marks(who, &ids)?;
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "comment", "comments": list}));
+        let hash = match hash_of {
+            Some(o) => hash_value(&json!({"op": "apply", "ops": o})),
+            None => hash_value(&json!({"op": "comment", "comments": list})),
+        };
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -1331,6 +1346,73 @@ where
         key: &str,
         presented: Option<Presented>,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
+        let first = self.apply_inline_with(who, ops, key, presented.clone(), None);
+        // FT-1074: a batch with a comment, refused only because some ops hit
+        // another session's lock, applies the rest: the comment is never
+        // locked, so it is not lost with the locked ops
+        let locked = match &first {
+            Err(ApplyErr::Refused(r)) => Some(&r.problems),
+            Err(ApplyErr::Failed { failure, .. }) if failure.conflicts.is_empty() => {
+                Some(&failure.problems)
+            }
+            _ => None,
+        };
+        let Some(problems) =
+            locked.filter(|p| !p.is_empty() && p.iter().all(|p| p.code == "locked"))
+        else {
+            return first;
+        };
+        let Some(list) = ops.as_array() else {
+            return first;
+        };
+        let mut drop_at: Vec<usize> = Vec::new();
+        for p in problems {
+            let n = p
+                .path
+                .strip_prefix("/ops/")
+                .and_then(|r| r.split('/').next())
+                .and_then(|n| n.parse::<usize>().ok());
+            match n {
+                Some(n) if n < list.len() && !drop_at.contains(&n) => drop_at.push(n),
+                Some(_) => {}
+                None => return first,
+            }
+        }
+        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        let kept: Vec<Value> = list
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop_at.contains(i))
+            .map(|(_, o)| o.clone())
+            .collect();
+        if drop_at.iter().any(|i| is_comment(&list[*i])) || !kept.iter().any(is_comment) {
+            return first;
+        }
+        let kept = Value::Array(kept);
+        match self.apply_inline_with(who, &kept, key, presented, Some(ops)) {
+            Ok(Done::Applied(mut a)) => {
+                for p in problems {
+                    let mut w = p.to_json();
+                    w["code"] = json!("op_refused_locked");
+                    a.warnings.push(w);
+                }
+                Ok(Done::Applied(a))
+            }
+            other => other,
+        }
+    }
+
+    /// `apply_inline_claimed` on `ops`; `hash_of` is the request the key
+    /// stands for when `ops` is what is left of it after locked ops were set
+    /// aside, so a retry of the whole request is a replay.
+    fn apply_inline_with(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+        presented: Option<Presented>,
+        hash_of: Option<&Value>,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
         let presented = presented.filter(|_| Self::is_inline_update(ops));
         let refuse = |path: String, code: &'static str, msg: String, fix: &str| {
             ApplyErr::Refused(Refused::one(Problem::new(path, code, msg).fix(fix)))
@@ -1366,11 +1448,11 @@ where
         // only comments: their own append-only batch, as before; comments
         // beside merge-safe ops ride in the ops' batch (FT-467)
         if list.iter().all(is_comment) {
-            return self.inline_comments(who, list, key);
+            return self.inline_comments(who, list, key, hash_of);
         }
         let schema = &**self.plugins.schema();
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
+        let hash = hash_value(&json!({"op": "apply", "ops": hash_of.unwrap_or(ops)}));
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -1595,6 +1677,7 @@ where
         who: &Principal,
         list: &[Value],
         key: &str,
+        hash_of: Option<&Value>,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
         let mut problems = Vec::new();
         let mut out: Vec<(u64, String)> = Vec::new();
@@ -1610,7 +1693,7 @@ where
                 ..Default::default()
             }));
         }
-        match self.comment_many(who, &out, key) {
+        match self.comment_many_h(who, &out, key, hash_of) {
             Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
                 committed: c,
                 ops: out.len(),

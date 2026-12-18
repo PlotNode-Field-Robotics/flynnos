@@ -171,3 +171,40 @@ fn the_brief_does_not_call_a_joined_claim_a_lost_lease() {
     let b = a.ok("brief", json!({}));
     assert!(b.get("lost_leases").is_none(), "{b}");
 }
+
+/// FT-1074: an inline [tag, comment] on an item another session holds
+/// applies the comment and refuses only the locked tag.
+#[test]
+fn an_inline_batch_keeps_its_comment_when_a_tag_is_locked() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let id = a.make_item("task", json!({"title":"One"}), "k-b6-0601");
+    a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-b6-0602"}),
+    );
+    let ops = json!([
+        {"op":"tag","id":id,"tags":["synthetic"]},
+        {"op":"comment","id":id,"body":"synthetic note"}
+    ]);
+    let r = b.ok("apply", json!({"ops":ops,"idempotency_key":"k-b6-0603"}));
+    assert_eq!(r["data"]["applied_count"], 1, "{r}");
+    let w = r["data"]["warnings"].to_string();
+    assert!(w.contains("op_refused_locked"), "{w}");
+    let h = b.ok("get", json!({"ids":[id],"view":"work"}));
+    let seen = h.to_string();
+    assert!(seen.contains("synthetic note"), "{seen}");
+    assert!(
+        !seen.contains("\"synthetic\""),
+        "the tag was refused: {seen}"
+    );
+    // the same request again is a replay, not a second comment
+    let again = b.ok("apply", json!({"ops":ops,"idempotency_key":"k-b6-0603"}));
+    let after = b.ok("get", json!({"ids":[id],"view":"work"})).to_string();
+    assert_eq!(
+        after.matches("synthetic note").count(),
+        seen.matches("synthetic note").count(),
+        "{again} {after}"
+    );
+}
