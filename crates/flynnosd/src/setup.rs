@@ -30,9 +30,24 @@ pub struct Desk<S: disc::Store> {
 /// A name or a job: letters, digits, spaces and a few signs, so it is safe
 /// inside the script's line and the card file.
 fn plain(s: &str, max: usize) -> bool {
-    s.chars().count() <= max
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || " ._-,()+/".contains(c))
+    s.chars().count() <= max && s.chars().all(plain_char)
+}
+
+fn plain_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " ._-,()+/:".contains(c)
+}
+
+/// Which rule a name, job or system text breaks, in words (FT-870).
+fn plain_problem(field: &str, s: &str, max: usize) -> Option<String> {
+    let n = s.chars().count();
+    if n > max {
+        return Some(format!("the {field} is {n} characters; the most is {max}"));
+    }
+    s.chars().find(|c| !plain_char(*c)).map(|c| {
+        format!(
+            "the {field} has {c:?}, which is not allowed; letters, digits, space and . _ - , ( ) + / : are"
+        )
+    })
 }
 
 fn get<'a>(form: &'a [(String, String)], k: &str) -> &'a str {
@@ -112,10 +127,17 @@ where
     fn join(&self, form: &[(String, String)]) -> Result<String, String> {
         let (name, job, system) = (get(form, "name"), get(form, "job"), get(form, "system"));
         let (login, host_key) = (get(form, "login"), get(form, "host_key"));
-        if name.is_empty() || !plain(name, NAME_MAX) || !plain(job, JOB_MAX) || !plain(system, 80) {
-            return Err(format!(
-                "plain letters and digits only, the name up to {NAME_MAX} and what it is for up to {JOB_MAX}"
-            ));
+        let why = if name.is_empty() {
+            Some("the name is empty".to_owned())
+        } else {
+            plain_problem("name", name, NAME_MAX)
+                .or_else(|| plain_problem("job", job, JOB_MAX))
+                .or_else(|| plain_problem("system", system, 80))
+        };
+        if let Some(why) = why {
+            // the field and the rule, never the value
+            eprintln!("setup: a join was refused: {why}");
+            return Err(why);
         }
         if name.to_ascii_uppercase().starts_with("DV-") {
             return Err("a name cannot look like a device number".into());
@@ -328,6 +350,33 @@ mod tests {
             assert_eq!(it.fields["addresses"].as_array().unwrap().len(), 8);
             flynnos_tron::device_accept::fully_shown(it).unwrap();
         });
+    }
+
+    #[test]
+    fn a_refused_join_names_the_field_and_the_rule() {
+        let d = desk("named");
+        let mut f = form("bench two", "ssh-ed25519 AAAA2");
+        for (k, v) in f.iter_mut() {
+            if k == "job" {
+                *v = "x".repeat(JOB_MAX + 1);
+            }
+        }
+        let e = d.join(&f).unwrap_err();
+        assert!(e.contains("job") && e.contains("most is 60"), "{e}");
+        for (k, v) in f.iter_mut() {
+            if k == "job" {
+                *v = "lab: bench; probe".into();
+            }
+        }
+        let e = d.join(&f).unwrap_err();
+        assert!(e.contains("job") && e.contains("';'"), "{e}");
+        // dots, colons and commas are fine in the job
+        for (k, v) in f.iter_mut() {
+            if k == "job" {
+                *v = "lab v2.1: bench, probe".into();
+            }
+        }
+        d.join(&f).unwrap();
     }
 
     #[test]

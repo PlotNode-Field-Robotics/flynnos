@@ -535,6 +535,22 @@ fn leases_expire_and_stale_generations_are_refused() {
     t.clock.advance(31_000);
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "claim_expired");
+    // FT-1062: nobody holds the item now, so the first way on is to drop the claim
+    assert!(
+        sc["error"]["legal_next"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("without the claim"),
+        "{sc}"
+    );
+    // a replay of the claim call after the lease ended says so
+    let late = t.ok(
+        "claim",
+        json!({"ids": ["FT-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
+        &a,
+    );
+    assert_eq!(late["data"]["claim_state"], "expired", "{late}");
+    assert!(late["data"].get("token").is_none(), "{late}");
     // B takes it over: generation 2
     let c2 = t.ok(
         "claim",
@@ -542,6 +558,19 @@ fn leases_expire_and_stale_generations_are_refused() {
         &b,
     );
     assert_eq!(c2["data"]["generations"]["FT-1"], 2);
+    // FT-1074: B is told it took over another session's lapsed lease
+    assert_eq!(c2["data"]["took_over"][0]["claim"], "cl-1", "{c2}");
+    assert_eq!(c2["data"]["took_over"][0]["item"], "FT-1", "{c2}");
+    // and a replay says whose call it describes
+    let again = t.ok(
+        "claim",
+        json!({"ids": ["FT-1"], "idempotency_key": "key-claim-b1"}),
+        &b,
+    );
+    assert!(
+        again["data"]["first_call"]["session"].is_string(),
+        "{again}"
+    );
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "stale_generation");
     // FT-1074: the holder block as locked gives it, and no plain claim again
@@ -1113,7 +1142,8 @@ fn claim_three(t: &T, a: &Ident) -> Vec<(String, String)> {
 fn release_batch_is_all_or_nothing() {
     let (t, a) = seeded();
     let cl = claim_three(&t, &a);
-    // the middle one is already released: nothing else may be released
+    // the middle one is already released (FT-1062: that alone is not a
+    // fault); the wrong token and the repeat still refuse the whole batch
     t.ok(
         "release",
         json!({"claim": cl[1].0, "token": cl[1].1, "idempotency_key": "key-rbatch-001"}),
@@ -1138,7 +1168,7 @@ fn release_batch_is_all_or_nothing() {
         .iter()
         .map(|p| p["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, ["/claims/1", "/claims/2", "/claims/3"]);
+    assert_eq!(paths, ["/claims/2", "/claims/3"]);
     assert_eq!(t.ok("brief", json!({}), &a)["marker"], m0);
     let g = t.ok("get", json!({"ids": ["FT-2", "FT-4"], "view": "work"}), &a);
     assert!(

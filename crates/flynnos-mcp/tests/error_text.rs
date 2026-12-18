@@ -253,14 +253,14 @@ fn undo_is_offered_only_where_it_works() {
         .unwrap()
         .to_owned();
     plan_apply(&c, json!([{"op":"undo","receipt":made_rc}]), "k-undo-0006");
-    // a void is never offered undo
+    // a void is offered undo now (FT-1003)
     let v = ok(&c, "get", json!({"ids":["FT-1"]}))["items"][0]["v"].clone();
     let gone = plan_apply(
         &c,
         json!([{"op":"void","id":"FT-1","expected_version":v,"reason":"test"}]),
         "k-undo-0004",
     );
-    assert!(gone["data"].get("undo").is_none(), "{gone}");
+    assert!(gone["data"].get("undo").is_some(), "{gone}");
 }
 
 /// FT-355: a refusal's `legal_next` names a tool and does not send a
@@ -336,4 +336,26 @@ fn output_nits_are_fixed() {
     assert!(err, "{r}");
     let m = r["error"]["problems"][0]["message"].as_str().unwrap();
     assert!(m.contains(" s left)") && !m.contains(" ms ("), "{m}");
+}
+
+/// FT-1078: a kind with the wrong case or a stray space names the kind it
+/// meant, and the flat fields are not reported as a second problem.
+#[test]
+fn a_kind_slip_of_case_or_space_points_at_the_kind() {
+    let c = core();
+    for bad in ["Task", "task ", " TASK"] {
+        let (r, err) = call(
+            &c,
+            "plan",
+            json!({"ops":[{"op":"create","kind":bad,"subject":"synthetic"}]}),
+        );
+        assert!(err, "{r}");
+        let ps = r["error"]["problems"].as_array().unwrap();
+        assert_eq!(ps.len(), 1, "{r}");
+        assert_eq!(ps[0]["path"], json!("/ops/0/kind"), "{r}");
+        assert!(
+            ps[0]["fix"].as_str().unwrap().contains("use \"task\""),
+            "{r}"
+        );
+    }
 }

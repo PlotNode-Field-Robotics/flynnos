@@ -118,6 +118,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
     ),
     (
+        "kora.explain_allow_addresses",
+        "list of IPs or CIDRs, default empty, at most 64; with explain on, the service unit may reach these addresses (IPAddressAllow) so it can call Workers AI; Cloudflare's published ranges and the resolver are the usual value; the unit changes at the next flynnosd install",
+    ),
+    (
         "kora.explain_calls_per_day",
         "integer 1 to 10000, default 50; most Workers AI calls Kora makes per UTC day (an incident is explained once, so this is also the most new incidents explained per day)",
     ),
@@ -181,6 +185,9 @@ pub struct KoraConfig {
     /// User names that are always masked in text sent out.
     pub explain_users: Vec<String>,
     pub explain_model: String,
+    /// IPs or CIDRs added to the service unit's `IPAddressAllow=` when
+    /// `explain` is on, so the sandbox lets the Workers AI call out.
+    pub explain_allow_addresses: Vec<String>,
     pub explain_calls_per_day: u32,
     pub explain_timeout_s: u32,
 }
@@ -198,6 +205,38 @@ pub fn valid_model(s: &str) -> bool {
             if [v, m].iter().all(|p| !p.is_empty()
                 && !p.starts_with('.')
                 && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))))
+}
+
+/// The most addresses `explain_allow_addresses` takes.
+pub const MAX_ALLOW: usize = 64;
+
+/// Is `s` an IP address or an `address/prefix` CIDR, exactly as written
+/// (no spaces, prefix in range)? Fit for `IPAddressAllow=`.
+pub fn valid_cidr(s: &str) -> bool {
+    use std::net::IpAddr;
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let Ok(ip) = addr.parse::<IpAddr>() else {
+        return false;
+    };
+    if ip.is_unspecified() {
+        return false;
+    }
+    match prefix {
+        None => true,
+        Some(p) => {
+            // no wide prefixes: shorter than /8 (v4) or /16 (v6) would open
+            // most of the internet, so `0.0.0.0/0` and `::/0` are refused
+            let (min, max) = if ip.is_ipv4() { (8, 32) } else { (16, 128) };
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && !(p.len() > 1 && p.starts_with('0'))
+                && p.parse::<u32>().is_ok_and(|n| (min..=max).contains(&n))
+        }
+    }
 }
 
 /// The default listen address: loopback, so only Caddy (on the same box)
@@ -230,6 +269,7 @@ impl Default for KoraConfig {
             explain_token_file: None,
             explain_users: Vec::new(),
             explain_model: DEFAULT_EXPLAIN_MODEL.to_string(),
+            explain_allow_addresses: Vec::new(),
             explain_calls_per_day: 50,
             explain_timeout_s: 20,
         }
@@ -421,6 +461,28 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
             ));
         }
     }
+    match t.remove("explain_allow_addresses") {
+        None => {}
+        Some(toml::Value::Array(a)) if a.len() <= MAX_ALLOW => {
+            for v in a {
+                match v {
+                    toml::Value::String(x) if valid_cidr(&x) => c.explain_allow_addresses.push(x),
+                    _ => {
+                        return Err(invalid(
+                            "explain_allow_addresses",
+                            "a list of IPs or CIDRs such as \"192.0.2.0/24\"",
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(invalid(
+                "explain_allow_addresses",
+                "a list of at most 64 IPs or CIDRs such as \"192.0.2.0/24\"",
+            ));
+        }
+    }
     if c.explain && c.explain_token_file.is_none() {
         return Err(invalid(
             "explain_token_file",
@@ -451,6 +513,42 @@ mod tests {
 
     fn p(s: &str) -> Result<KoraConfig, ConfigError> {
         parse(s.parse::<toml::Table>().unwrap())
+    }
+
+    #[test]
+    fn allow_addresses_must_be_ips_or_cidrs() {
+        let c =
+            p("explain_allow_addresses = [\"192.0.2.0/24\", \"2001:db8::/32\", \"198.51.100.7\"]")
+                .unwrap();
+        assert_eq!(c.explain_allow_addresses.len(), 3);
+        // the edges of the allowed prefix range
+        assert!(p("explain_allow_addresses = [\"198.51.100.0/8\", \"2001:db8::/16\"]").is_ok());
+        for bad in [
+            "\"any\"",
+            "\"192.0.2.0/33\"",
+            "\"2001:db8::/129\"",
+            "\"192.0.2.0/\"",
+            "\"192.0.2.0/-1\"",
+            "\"example.com\"",
+            "\"192.0.2.0/24 \"",
+            "\"0.0.0.0/0x\"",
+            "\"0.0.0.0/0\"",
+            "\"::/0\"",
+            "\"10.0.0.0/7\"",
+            "\"2001:db8::/15\"",
+            "\"0.0.0.0\"",
+            "\"::\"",
+            "\"192.0.2.0/024\"",
+            "\"192.0.2.0/24\\n\"",
+            "\"192.0.2.0 = x\"",
+            "5",
+        ] {
+            assert!(
+                p(&format!("explain_allow_addresses = [{bad}]")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(p("explain_allow_addresses = \"192.0.2.0/24\"").is_err());
     }
 
     #[test]
@@ -506,7 +604,7 @@ mod tests {
 
     #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_allow_addresses = [\"192.0.2.0/24\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {

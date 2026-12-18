@@ -153,6 +153,36 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// The path a `*.mount` unit name stands for: `mnt-media.mount` is
+/// `/mnt/media`, `-.mount` is `/`, and `\x2d` is a literal dash (systemd's
+/// own escaping). None for any other unit, or an escape it cannot read.
+pub fn mount_path(unit: &str) -> Option<String> {
+    let name = unit.strip_suffix(".mount")?;
+    if name.is_empty() {
+        return None;
+    }
+    if name == "-" {
+        return Some("/".to_string());
+    }
+    let mut out = String::from("/");
+    let mut it = name.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '-' => out.push('/'),
+            '\\' => {
+                if it.next() != Some('x') {
+                    return None;
+                }
+                let hex: String = it.by_ref().take(2).collect();
+                let b = u8::from_str_radix(&hex, 16).ok().filter(u8::is_ascii)?;
+                out.push(char::from(b));
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
 pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -195,6 +225,10 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
         cut(&message, kora_core::wire::MAX_MESSAGE),
     );
     if let Some(u) = unit.filter(|u| !u.is_empty() && u.len() <= kora_core::wire::MAX_ID) {
+        // A mount unit names its path (FT-1160): the playbooks need `mount`.
+        if let Some(path) = mount_path(&u) {
+            e = e.with_field("mount", cut(&path, 200));
+        }
         e = e.with_unit(u);
     }
     if let Some(c) =
@@ -425,6 +459,50 @@ impl Drop for ChildGuard {
             let _ = ch.kill();
             let _ = ch.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn mount_units_name_their_path() {
+        assert_eq!(mount_path("mnt-media.mount").as_deref(), Some("/mnt/media"));
+        assert_eq!(mount_path("-.mount").as_deref(), Some("/"));
+        assert_eq!(
+            mount_path("mnt-my\\x2ddisk.mount").as_deref(),
+            Some("/mnt/my-disk")
+        );
+        assert_eq!(mount_path("nginx.service"), None);
+        assert_eq!(mount_path(".mount"), None);
+        assert_eq!(mount_path("a\\y41.mount"), None);
+        assert_eq!(mount_path("a\\xzz.mount"), None);
+    }
+
+    #[test]
+    fn a_mount_failure_from_systemd_carries_the_mount() {
+        let line = serde_json::json!({
+            "MESSAGE": "Failed to mount /mnt/media.", "PRIORITY": "3",
+            "SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "UNIT": "mnt-media.mount",
+            "_SYSTEMD_UNIT": "init.scope",
+        });
+        let e = parse_line("DV-0", line.to_string().as_bytes())
+            .unwrap()
+            .event;
+        assert_eq!(e.unit.as_deref(), Some("mnt-media.mount"));
+        assert_eq!(
+            e.fields.get("mount").map(String::as_str),
+            Some("/mnt/media")
+        );
+        // not a mount unit: no mount field
+        let other = serde_json::json!({
+            "MESSAGE": "boom", "SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "UNIT": "ssh.service",
+        });
+        let e = parse_line("DV-0", other.to_string().as_bytes())
+            .unwrap()
+            .event;
+        assert!(!e.fields.contains_key("mount"));
     }
 }
 

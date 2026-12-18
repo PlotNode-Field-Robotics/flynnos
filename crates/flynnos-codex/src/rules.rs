@@ -235,7 +235,7 @@ fn file_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// `source-says` with the source; claims already marked stay as they are.
 pub const CDX_014: Rule = Rule {
     id: "CDX-014",
-    rev: 1,
+    rev: 2,
     says: "Only Flynn marks a claim flynn-saw: it says he saw it himself",
     fix: "mark it source-says and name the source (\"Flynn, in chat\"); Flynn marks it flynn-saw from PORTAL",
     gem: "rules/CDX-014",
@@ -250,13 +250,18 @@ pub const CDX_014: Rule = Rule {
     check: Check::Change(flynn_saw_is_flynns),
 };
 
-/// The texts of the `flynn-saw` claims in a claims list.
-fn saw_texts(v: Option<&Value>) -> Vec<&str> {
+/// The `flynn-saw` claims in a claims list: (text, source).
+fn saw_claims(v: Option<&Value>) -> Vec<(&str, Option<&Value>)> {
     v.and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|c| c.get("mark").and_then(Value::as_str) == Some("flynn-saw"))
-        .map(|c| c.get("text").and_then(Value::as_str).unwrap_or("").trim())
+        .map(|c| {
+            (
+                c.get("text").and_then(Value::as_str).unwrap_or("").trim(),
+                c.get("source").filter(|s| !s.is_null()),
+            )
+        })
         .collect()
 }
 
@@ -269,17 +274,22 @@ fn flynn_saw_is_flynns(c: &Change<'_>) -> Option<Witness> {
         .items
         .get(&c.item)
         .and_then(|b| b.fields.get("claims"));
-    // each flynn-saw claim already there may stay once; any more is new
-    let mut had = saw_texts(before);
-    for t in saw_texts(c.value) {
-        match had.iter().position(|h| *h == t) {
+    let had = saw_claims(before);
+    let now = saw_claims(c.value);
+    // FT-1023: each flynn-saw claim already there stays, with its text,
+    // mark and source as he left them: an agent neither drops one nor edits
+    // its source (an edit of the text or the mark shows as a drop)
+    let mut left = now.clone();
+    for h in &had {
+        match left.iter().position(|n| n == h) {
             Some(i) => {
-                had.swap_remove(i);
+                left.swap_remove(i);
             }
             None => return Some(Witness::at("claims")),
         }
     }
-    None
+    // and any more than were there is new (only Flynn marks one)
+    (!left.is_empty()).then(|| Witness::at("claims"))
 }
 
 /// CDX-015: the review receipt (`reviewed`, FT-1031) says Flynn read this

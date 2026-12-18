@@ -1329,7 +1329,7 @@ fn changed_fields<'r>(before: &View, r: &'r WriteRec) -> Vec<Changed<'r>> {
         WriteRec::Tag { id, .. } => vec![(*id, "tags", None, None)],
         WriteRec::Move { id, .. } => vec![(*id, "parent", None, None)],
         WriteRec::Close { id, .. } | WriteRec::Reopen { id } => vec![(*id, "closed", None, None)],
-        WriteRec::Void { id } => vec![(*id, "voided", None, None)],
+        WriteRec::Void { id } | WriteRec::Unvoid { id } => vec![(*id, "voided", None, None)],
         WriteRec::Unlink { id, ty, to, lk } => {
             let rec = match lk {
                 Some(l) => before.links.get(flynnos_items::ids::num_of(*l)),
@@ -1424,7 +1424,7 @@ fn touches(b: &Batch<'_>) -> BTreeMap<ItemId, Touch> {
                     .facets
                     .insert("closed".into());
             }
-            WriteRec::Void { .. } => {
+            WriteRec::Void { .. } | WriteRec::Unvoid { .. } => {
                 touch(&mut t, id, i);
                 t.get_mut(&id)
                     .expect("touched")

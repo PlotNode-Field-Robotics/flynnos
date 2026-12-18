@@ -596,6 +596,69 @@ fn mac_events_match_only_their_mac_playbook_and_only_record() {
     );
 }
 
+/// FT-1160: mount_missing keys on the unit and the severity, not on one
+/// wording, so other systemd versions, distros, locales and prefixes still match.
+#[test]
+fn mount_missing_survives_other_wording() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for msg in [
+        "Failed to mount mnt-media.mount - /mnt/media.",
+        "Failed to mount /mnt/media.",
+        "Failed to start unit mnt-media.mount: /mnt/media.",
+        "Oct 24 12:34:56 host systemd[1]: Failed to mount mnt-media.mount - /mnt/media.",
+        "Dependency failed for /mnt/media.",
+        "mnt-media.mount: Mount process exited, code=exited, status=32/n/a",
+        "Einhaengen von /mnt/media fehlgeschlagen.",
+    ] {
+        let e = ev(Source::Systemd, msg)
+            .with_unit("mnt-media.mount")
+            .with_field("mount", "/mnt/media");
+        assert!(
+            p.matching(&e, &ctx).contains(&"mount_missing"),
+            "should match {msg:?}"
+        );
+    }
+}
+
+/// FT-1160: the wider rule stays out of the way of routine mount lines and
+/// of other units.
+#[test]
+fn mount_missing_ignores_quiet_lines_and_other_units() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let quiet =
+        |sev, msg: &str, unit: &str| Event::new(DEV, Source::Systemd, T0, sev, msg).with_unit(unit);
+    for e in [
+        quiet(Severity::Info, "Mounted /mnt/media.", "mnt-media.mount"),
+        quiet(
+            Severity::Warning,
+            "mnt-media.mount: Directory /mnt/media to mount over is not empty, mounting anyway.",
+            "mnt-media.mount",
+        ),
+        quiet(
+            Severity::Error,
+            "Failed to mount /mnt/media.",
+            "media-sync.service",
+        ),
+        Event::new(
+            DEV,
+            Source::Journal,
+            T0,
+            Severity::Error,
+            "Failed to mount /mnt/media.",
+        )
+        .with_unit("mnt-media.mount"),
+    ] {
+        assert!(
+            !p.matching(&e, &ctx).contains(&"mount_missing"),
+            "should not match {:?} ({:?})",
+            e.message,
+            e.unit
+        );
+    }
+}
+
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
     "usb_drive_dropped",

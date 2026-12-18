@@ -204,7 +204,7 @@ Every computed field can be filtered, sorted and grouped like a stored one.
          receiver?:"AS-3", rssi_dbm?:-87, snr_db?:7.5, gps?:{lat,lon,acc_m}},
  by:actor, note?:≤300, blob?:"blob:sha256:…", confidence?:0..1, corrects?:"RD-n"}
 ```
-A wrong reading is fixed by a new one with `corrects`; reads then skip the old one. A `counter` that goes down warns `meter_went_backwards` unless `reset:true`.
+A wrong reading is fixed by a new one with `corrects`; reads then skip the old one. A `counter` that goes down is refused by `record_meter` unless `reset:true` or `corrects` (a reading made another way still warns `meter_went_backwards`). Computed meter and location times are shown in the home zone.
 
 ### 5.2 Location history
 

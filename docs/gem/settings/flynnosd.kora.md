@@ -313,6 +313,28 @@ The Workers AI model that writes the explain line. The default is a small Qwen, 
 explain_model = "@cf/qwen/qwen3-30b-a3b-fp8"
 ```
 
+### kora.explain_allow_addresses
+<!-- gem: config-key/flynnosd.kora.explain_allow_addresses | 35fa3b55310066a0 -->
+
+Value: list of IPs or CIDRs, default empty, at most 64; with explain on, the service unit may reach these addresses (IPAddressAllow) so it can call Workers AI; Cloudflare's published ranges and the resolver are the usual value; the unit changes at the next flynnosd install
+
+The flynnosd service unit blocks all outgoing traffic except loopback and the addresses it is told about. Without this key the explain call to api.cloudflare.com is refused by that sandbox and every try fails with a network error. The addresses are added to the unit only when explain is on and the list is not empty; with explain off, or an empty list, the unit is exactly as it was. Each entry must be an IP or an address/prefix CIDR; anything else (a name, a space, a prefix out of range) is refused when the config is read. Run `flynnosd install` again after changing it so the unit is rewritten.
+
+The suggested value is Cloudflare's published list (cloudflare.com/ips-v4 and cloudflare.com/ips-v6), checked 2026-12-18; look at those pages again before copying, because Cloudflare can change them. The name lookup also has to get out: the unit allows only loopback and the local network, so if the box's resolver (see /etc/resolv.conf) is outside those, add it here as a /32 (or /128), or the name api.cloudflare.com will not resolve. Nothing else is opened.
+
+```toml
+[kora]
+explain_allow_addresses = [
+  "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+  "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+  "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+  "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+  "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+  "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+  "192.0.2.53/32",  # your resolver, if it is outside the local network
+]
+```
+
 ### kora.explain_calls_per_day
 <!-- gem: config-key/flynnosd.kora.explain_calls_per_day | 5e1512bb18506bfe -->
 

@@ -183,7 +183,8 @@ where
             Ok(x) => x,
             Err(miss) => {
                 return Some(json!({"id": id, "kind": "registry", "fields": {
-                    "served": false, "name": name, "reason": miss.as_str()}}));
+                    "served": false, "name": name, "reason": miss.as_str(),
+                    "next": "get {\"ids\":[\"@skill\"]} lists the procedures there are"}}));
             }
         };
         let refuse = |reason: String| {

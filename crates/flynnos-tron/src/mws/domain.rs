@@ -805,6 +805,12 @@ where
                         flynnos_items::MARK_KIND,
                         "it is Flynn's own highlight or note on a page",
                     ));
+                    tag.extend(crate::rules::unvoid_problems(
+                        &who,
+                        &s.planned,
+                        view,
+                        ms(ctx.now_ms),
+                    ));
                     if !tag.is_empty() {
                         return refused(problems_of(tag, None));
                     }

@@ -119,6 +119,8 @@ struct Net {
     moved: Option<(Option<u64>, Option<u64>)>,
     /// the receipt created the item
     created: bool,
+    /// the receipt voided the item (FT-1003: undo takes it back)
+    voided: bool,
 }
 
 /// The conflicts an undo found, collected so every one is reported at once.
@@ -264,7 +266,7 @@ fn may_undo<'a>(
             at,
             "not_supported",
             format!(
-                "rc-{rc} is {what}; undo covers create, update, move, close, reopen, tag, untag, link and unlink"
+                "rc-{rc} is {what}; undo covers create, update, move, close, reopen, void, tag, untag, link and unlink"
             ),
         )));
     }
@@ -415,7 +417,10 @@ pub(crate) fn expand(
                     m.1 = *to;
                 }
                 Event::Voided {} => {
-                    unsupported.insert("void");
+                    net.voided = true;
+                }
+                Event::Unvoided {} => {
+                    unsupported.insert("an unvoid");
                 }
                 _ => {
                     unsupported.insert("a claim");
@@ -449,7 +454,7 @@ pub(crate) fn expand(
                 &at,
                 "not_supported",
                 format!(
-                    "rc-{rc} has {}, which undo cannot reverse; undo covers create, update, move, close, reopen, tag, untag, link and unlink, and nothing was undone",
+                    "rc-{rc} has {}, which undo cannot reverse; undo covers create, update, move, close, reopen, void, tag, untag, link and unlink, and nothing was undone",
                     list.join(", ")
                 ),
             )
@@ -467,12 +472,49 @@ pub(crate) fn expand(
     let (mut reopen, mut update, mut tags, mut links, mut close) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut moves, mut voids) = (Vec::new(), Vec::new());
+    let mut unvoids: Vec<Value> = Vec::new();
     let mut restored: Vec<(u64, String)> = Vec::new();
     let mut relinked: Vec<(String, String, String)> = Vec::new();
     for (id, net) in &nets {
         let Some(it) = view.items.get(id) else {
             continue;
         };
+        let ver = format!("v:{}", it.version);
+        let name = display(*id);
+        // FT-1003: the receipt voided it; undo brings it back (links the void
+        // removed are put back by the link branch below). A void that came
+        // with other changes to the item is not one undo can take back whole.
+        if net.voided {
+            let only_void = !net.created
+                && net.fields.is_empty()
+                && net.closed.is_none()
+                && net.tags_added.is_empty()
+                && net.tags_removed.is_empty()
+                && net.moved.is_none();
+            if !only_void {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/voided",
+                    last_seq,
+                    format!("{name} was voided with other changes in rc-{rc}; undo takes back a void on its own"),
+                );
+            } else if !it.voided {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/voided",
+                    last_seq,
+                    format!("{name} is not voided now"),
+                );
+            } else {
+                restored.push((*id, "/voided".to_owned()));
+                unvoids.push(json!({"op": "unvoid", "id": name, "expected_version": ver}));
+            }
+            continue;
+        }
         if it.voided {
             moved.add(
                 view,
@@ -480,12 +522,10 @@ pub(crate) fn expand(
                 j,
                 "/voided",
                 last_seq,
-                format!("{} was voided", display(*id)),
+                format!("{name} was voided"),
             );
             continue;
         }
-        let ver = format!("v:{}", it.version);
-        let name = display(*id);
         // an item the receipt made is voided whole, if nobody changed it
         // since (its other changes in the receipt go with it)
         if net.created {
@@ -542,7 +582,14 @@ pub(crate) fn expand(
                 });
                 continue;
             }
-            match it.history.iter().rev().find(|h| h.seq > last_seq) {
+            // FT-1004: only a change of the item counts; a claim, an
+            // attachment or a journal line after it leaves the item as made
+            match it
+                .history
+                .iter()
+                .rev()
+                .find(|h| h.seq > last_seq && !h.ev.changed().is_empty())
+            {
                 Some(h) => {
                     let ptr = h.ev.changed().first().cloned().unwrap_or_default();
                     moved.add(
@@ -812,7 +859,10 @@ pub(crate) fn expand(
     }
     // reopen first (fields of a closed item cannot change), close and void
     // last (a created item's links go before it does)
-    let mut ops = reopen;
+    // a voided item comes back first: what the void took off it goes on
+    // after (a link to a hidden item is refused)
+    let mut ops = unvoids;
+    ops.extend(reopen);
     ops.extend(update);
     ops.extend(moves);
     ops.extend(tags);

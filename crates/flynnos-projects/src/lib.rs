@@ -189,10 +189,20 @@ impl Schema for ProjectSchema {
     }
     fn registry(&self, view: &View, _now: i64, name: &str) -> Option<Value> {
         match name {
-            "@roadmap" => {
+            // `@roadmap/PJ-n`: one project (FT-952)
+            n if n == "@roadmap" || n.starts_with("@roadmap/") => {
+                let only = n.strip_prefix("@roadmap/").map(str::to_ascii_uppercase);
                 let projects: Vec<Value> = computed::projects(view)
+                    .filter(|p| {
+                        only.as_deref().is_none_or(|o| {
+                            flynnos_items::ids::display(p.id).eq_ignore_ascii_case(o)
+                        })
+                    })
                     .map(|p| computed::roadmap_of(view, p))
                     .collect();
+                if only.is_some() && projects.is_empty() {
+                    return None;
+                }
                 Some(json!({
                     "count": projects.len(),
                     "projects": projects,

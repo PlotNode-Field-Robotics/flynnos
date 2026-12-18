@@ -23,7 +23,7 @@ use std::sync::Arc;
 /// The op names the item planner handles itself; a plugin op may not reuse them.
 pub const CORE_OPS: &[&str] = &[
     "create", "update", "move", "link", "unlink", "attach", "detach", "revise", "close", "reopen",
-    "void", "tag", "untag", "for_each",
+    "void", "unvoid", "tag", "untag", "for_each",
 ];
 
 /// The op names TRON itself handles before the planner (`undo`); a plugin
@@ -46,6 +46,9 @@ pub struct OpCtx<'a> {
     /// The time the op is planned (ms since 1970 UTC), from the kernel's
     /// clock: a handler stamps with it, never with its own.
     pub now: i64,
+    /// The core ops the batch has turned into so far (FT-959): a handler
+    /// reads an item an earlier op creates (a `$handle`) from them.
+    pub done: &'a [Value],
 }
 
 /// An op handler: the plugin op in, the one core op it stands for out (same
