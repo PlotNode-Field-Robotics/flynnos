@@ -2345,11 +2345,16 @@ fn ft611_a_duplicates_link_after_the_close_in_the_same_plan_works() {
                {"op":"link","from":again,"type":"duplicates","to":first}]),
     );
     assert_eq!(t.status(&again), "canceled");
-    // an item closed before this plan still takes no new link
+    // an item closed before this plan takes a link too (FT-1064), but no
+    // other change
     let other = t.create(&a, "task", json!({"subject":"gate"}));
-    let r = t.refused(
+    t.run(
         &a,
         json!([{"op":"link","from":again,"type":"relates","to":other}]),
+    );
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":again,"expected_version":t.v(&again),"set":{"priority":"high"}}]),
     );
     assert_eq!(codes(&r), ["illegal_state"], "{:?}", r.problems);
 }

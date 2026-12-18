@@ -402,6 +402,8 @@ const WORK_ONLY: &[&str] = &[
     "claim",
     "children",
     "blocked_by",
+    "blocker_lanes",
+    "blocks_open",
     "comments",
     "attachments",
 ];

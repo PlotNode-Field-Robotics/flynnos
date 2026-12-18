@@ -261,11 +261,21 @@ pub fn lane_of(view: &View, it: &ItemState) -> Option<&'static str> {
     if !view.open_blockers(it.id).is_empty() || g == Group::Waiting {
         return Some("blocked_waiting");
     }
-    Some(match g {
+    Some(match effective_group(view, it, g) {
         Group::Backlog => "ideas",
         Group::Todo => "todo",
         _ => "in_progress",
     })
+}
+
+/// The group a ticket works as (FT-1073): a new bug that holds up an open
+/// ticket is work to do, not an idea in the backlog.
+fn effective_group(view: &View, it: &ItemState, g: Group) -> Group {
+    if g == Group::Backlog && it.kind == "bug" && blocks_open(view, it) {
+        Group::Todo
+    } else {
+        g
+    }
 }
 
 /// Does the ticket block an open one?
@@ -298,7 +308,7 @@ pub fn computed(
         !finished && !overdue && due.is_some_and(|d| days_until(d, today, now) <= w.warn_days);
     let ready = !finished
         && !it.voided
-        && g == Group::Todo
+        && effective_group(view, it, g) == Group::Todo
         && !blocked
         && start.is_none_or(|s| has_begun(s, today, now))
         && view.live_claim(it.id, now).is_none();

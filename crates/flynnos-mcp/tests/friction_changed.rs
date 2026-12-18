@@ -58,3 +58,31 @@ fn changed_names_every_field_of_every_op() {
         );
     }
 }
+
+/// FT-1063: a close answer shows the item's new version and the paths the
+/// close changed.
+#[test]
+fn a_close_answer_shows_the_version_and_changed_paths() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo","priority":2}),
+        "k-cl-0001",
+    );
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"close","id":id,"expected_version":"v:1"}]}),
+    );
+    let done = a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-cl-0002"}),
+    );
+    let row = &done["mws"]["items"][0];
+    assert!(
+        row["version"].as_str().is_some_and(|v| v != "v:1"),
+        "{done}"
+    );
+    let ch = done["mws"]["changed"].as_array().expect("changed");
+    assert!(ch.contains(&json!("/closed")), "{done}");
+}
