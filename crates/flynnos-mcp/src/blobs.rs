@@ -739,13 +739,28 @@ where
         }
         if let Some(e) = errs.iter().find(|e| e.code != "invalid_argument") {
             let code = e.code;
-            return write_refused(
-                op,
-                code,
-                e.message.clone(),
-                json!({"problems": errs.iter().map(|e| json!({"path": e.argument, "code": e.code, "message": e.message})).collect::<Vec<_>>()}),
-                json!({}),
-            );
+            // a long help text is printed once per answer: the first problem
+            // carries it, later ones point back at it
+            let mut first: std::collections::BTreeMap<&str, &str> = Default::default();
+            let problems: Vec<Value> = errs
+                .iter()
+                .map(|e| {
+                    let message = match first.get(e.message.as_str()) {
+                        Some(at) => format!("same as {at}"),
+                        None => {
+                            first.insert(e.message.as_str(), e.argument.as_str());
+                            e.message.clone()
+                        }
+                    };
+                    json!({"path": e.argument, "code": e.code, "message": message})
+                })
+                .collect();
+            let top = if errs.len() > 1 {
+                format!("{} files refused; see problems", errs.len())
+            } else {
+                e.message.clone()
+            };
+            return write_refused(op, code, top, json!({"problems": problems}), json!({}));
         }
         if !errs.is_empty() {
             return arg_refused(self.def(op), &errs);

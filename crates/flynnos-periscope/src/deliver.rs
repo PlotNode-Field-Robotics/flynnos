@@ -3,11 +3,12 @@
 //! The door is a child process speaking MCP on its stdio, normally `ssh` to
 //! this machine's own sshd with a key whose forced command is `flynnos-mcp
 //! --data … --agent periscope --allow-tools brief,get,comment,plan,apply
-//! --allow-ops link` (a narrow door, FT-452: the server refuses anything
-//! else). So PERISCOPE opens no listener (RL-57), it
+//! --allow-ops link,update` (a narrow door, FT-452: the server refuses
+//! anything else; `update` is for the one move of FT-1123). So PERISCOPE opens no listener (RL-57), it
 //! never touches the store itself, and every write goes through the normal
 //! write path stamped with its own agent name. It sends only `brief` (for a
-//! session), `get`, `comment`, and a `plan` of `link` ops with its `apply`.
+//! session), `get`, `comment`, and a `plan` of one `link` or one `update`
+//! op (a status move, never a close) with its `apply`.
 //!
 //! The outbox lives in `state_dir/outbox.json` (mode 0640): new writes are
 //! queued right after each poll, and the queue is sent after it, a bounded
@@ -102,6 +103,33 @@ pub fn send_one(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) 
                 return Outcome::Done;
             }
             let plan = match call("plan", calls::plan_link(ticket, repo, *pr)) {
+                Ok(r) => r,
+                Err(_) => return Outcome::Unreachable,
+            };
+            let Some(id) = plan.body["plan_id"].as_str().filter(|_| !plan.is_error) else {
+                return judge(&plan.body, session);
+            };
+            match call("apply", calls::apply(id, &p.key)) {
+                Ok(r) if !r.is_error => Outcome::Done,
+                Ok(r) => judge(&r.body, session),
+                Err(_) => Outcome::Unreachable,
+            }
+        }
+        Write::Move { ticket } => {
+            let r = match call("get", calls::read_ticket(ticket)) {
+                Ok(r) => r,
+                Err(_) => return Outcome::Unreachable,
+            };
+            if r.is_error {
+                return judge(&r.body, session);
+            }
+            if !calls::found(&r.body) {
+                return Outcome::Refused { gone: true };
+            }
+            let Some(plan_ops) = calls::move_set(&r.body) else {
+                return Outcome::Done;
+            };
+            let plan = match call("plan", plan_ops) {
                 Ok(r) => r,
                 Err(_) => return Outcome::Unreachable,
             };
@@ -259,6 +287,10 @@ mod tests {
                     Some(id @ ("FT-2" | "FT-3" | "FT-4")) => {
                         ok(json!({"items": [{"id": id, "links": []}]}))
                     }
+                    Some("FT-5") => ok(json!({"items": [{"id": "FT-5", "kind": "build",
+                        "state": "open", "v": "v:2", "fields": {"status": "doing"}}]})),
+                    Some("FT-6") => ok(json!({"items": [{"id": "FT-6", "kind": "build",
+                        "state": "closed", "v": "v:9", "fields": {"status": "done"}}]})),
                     _ => err("not_found"),
                 },
                 "plan" if from == Some("FT-4") => Ok(Reply {
@@ -339,6 +371,41 @@ mod tests {
         // a second turn sends nothing: all done or dropped
         o.offer("l2".into(), link("FT-2", 1), 0);
         assert_eq!(o.pending().count(), 0);
+    }
+
+    #[test]
+    fn a_move_updates_an_open_ticket_and_leaves_a_closed_one() {
+        let mut o = Outbox::default();
+        o.offer(
+            "m5".into(),
+            Write::Move {
+                ticket: "FT-5".into(),
+            },
+            0,
+        );
+        o.offer(
+            "m6".into(),
+            Write::Move {
+                ticket: "FT-6".into(),
+            },
+            0,
+        );
+        o.offer(
+            "m9".into(),
+            Write::Move {
+                ticket: "FT-9".into(),
+            },
+            0,
+        );
+        let mut d = Fake::default();
+        let sent = deliver(&mut d, &mut o, &mut None, 0);
+        assert_eq!((sent.done, sent.dropped), (2, 1), "{sent:?}");
+        let tools: Vec<&str> = d.calls.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(tools, ["brief", "get", "plan", "apply", "get", "get"]);
+        let op = &d.calls[2].1["ops"][0];
+        assert_eq!(op["op"], "update");
+        assert_eq!(op["set"], json!({"status": "review"}));
+        assert_eq!(op["expected_version"], "v:2");
     }
 
     #[test]
@@ -471,6 +538,7 @@ mod tests {
                     updated_ms: 0,
                     merged_ms: None,
                     refs: vec!["FT-3".into()],
+                    merge_sha: None,
                     trusted: true,
                 }],
                 ..crate::RepoState::default()

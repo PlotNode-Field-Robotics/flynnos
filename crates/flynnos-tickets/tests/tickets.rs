@@ -2623,3 +2623,82 @@ fn a_doing_ticket_whose_claim_expired_is_stalled_in_the_brief() {
     );
     assert_eq!(brief(&t)["stalled_total"], json!(0));
 }
+
+/// FT-1126 (Bosun): a security ticket made with no due date gets one 48 h
+/// out and the plan says so; one with a due date, or without the tag, does not.
+#[test]
+fn a_security_ticket_with_no_due_date_gets_one_48_hours_out() {
+    let t = boot();
+    let a = agent();
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"patch the gate","tags":["security"]}}]),
+            None,
+        )
+        .unwrap();
+    let w: Vec<_> = p
+        .planned
+        .warnings
+        .iter()
+        .filter(|w| w.code == "security_due_set")
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", p.planned.warnings);
+    assert!(w[0].message.contains("2026-12-07"), "{}", w[0].message);
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"patch the door","tags":["security"]}),
+    );
+    assert_eq!(t.item(&id).fields["due"], json!("2026-12-07"));
+    // a due date given is kept, and says nothing
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"patch the lock","tags":["security"],"due":"2026-12-20"}}]),
+            None,
+        )
+        .unwrap();
+    assert!(
+        p.planned
+            .warnings
+            .iter()
+            .all(|w| w.code != "security_due_set")
+    );
+    // no tag, no due date
+    let id = t.create(&a, "task", json!({"subject":"plain work"}));
+    assert!(t.item(&id).fields.get("due").is_none());
+}
+
+/// FT-1126 (Bosun): only the owner moves a security ticket to backlog.
+#[test]
+fn only_the_owner_moves_a_security_ticket_to_backlog() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"rotate the lock","status":"todo","tags":["security"]}),
+    );
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"backlog"}}]),
+    );
+    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
+    assert_eq!(t.status(&id), "todo");
+    // an untagged ticket moves as before
+    let plain = t.create(&a, "task", json!({"subject":"plain","status":"todo"}));
+    t.run(
+        &a,
+        json!([{"op":"update","id":plain,"expected_version":t.v(&plain),"set":{"status":"backlog"}}]),
+    );
+    // the owner may
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"backlog"}}]),
+    );
+    assert_eq!(t.status(&id), "backlog");
+}

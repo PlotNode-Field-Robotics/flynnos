@@ -1715,6 +1715,110 @@ fn a_refused_ticket_write_is_said_once_and_backs_off() {
 }
 
 #[test]
+fn new_template_on_two_devices_is_a_quiet_cross_incident() {
+    let t = Tmp::new("xnewtemplate");
+    let kora = open(t.path(), None);
+    let ka = enrol(&kora, "DV-4", T0);
+    let kb = enrol(&kora, "DV-6", T0);
+    let nt = |d: &str, t: i64| {
+        Event::new(
+            d,
+            Source::Metrics,
+            t,
+            Severity::Notice,
+            "new template t-0000000000000001: something <*> never seen",
+        )
+        .with_field("detector", "new_template")
+        .with_field("template_id", "t-0000000000000001")
+    };
+    assert_eq!(
+        post(
+            &kora,
+            &ka,
+            &batch_of("DV-4", "b-1", vec![nt("DV-4", T0)], vec![], T0),
+            T0
+        )
+        .status,
+        200
+    );
+    let t1 = T0 + 30_000;
+    assert_eq!(
+        post(
+            &kora,
+            &kb,
+            &batch_of("DV-6", "b-1", vec![nt("DV-6", t1)], vec![], t1),
+            t1
+        )
+        .status,
+        200
+    );
+    let inc = kora.incidents_view(true, REAL, 10, t1);
+    let cross: Vec<&serde_json::Value> = inc["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "cross")
+        .collect();
+    assert_eq!(cross.len(), 1, "{inc}");
+    assert_eq!(cross[0]["urgency"], "low", "not urgent: {inc}");
+    assert_eq!(kora.take_alerts(), 0, "no phone alert for a new template");
+    let sink = Sink::default();
+    kora.tick(t1 + 1000, Some(&sink));
+    assert!(
+        sink.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, j)| !j.subject.contains("new_template")),
+        "no ticket for the cross incident"
+    );
+}
+
+#[test]
+fn a_critical_new_template_on_two_devices_keeps_its_normal_urgency() {
+    let t = Tmp::new("xnewtemplatecrit");
+    let kora = open(t.path(), None);
+    let ka = enrol(&kora, "DV-4", T0);
+    let kb = enrol(&kora, "DV-6", T0);
+    let nt = |d: &str, t: i64| {
+        Event::new(
+            d,
+            Source::Metrics,
+            t,
+            Severity::Critical,
+            "new template t-0000000000000002: something <*> never seen",
+        )
+        .with_field("detector", "new_template")
+        .with_field("template_id", "t-0000000000000002")
+    };
+    post(
+        &kora,
+        &ka,
+        &batch_of("DV-4", "b-1", vec![nt("DV-4", T0)], vec![], T0),
+        T0,
+    );
+    let t1 = T0 + 30_000;
+    post(
+        &kora,
+        &kb,
+        &batch_of("DV-6", "b-1", vec![nt("DV-6", t1)], vec![], t1),
+        t1,
+    );
+    let inc = kora.incidents_view(true, REAL, 10, t1);
+    let cross: Vec<&serde_json::Value> = inc["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "cross")
+        .collect();
+    assert_eq!(cross.len(), 1, "{inc}");
+    assert_eq!(
+        cross[0]["urgency"], "urgent",
+        "critical stays urgent: {inc}"
+    );
+}
+
+#[test]
 fn warn_mode_opens_no_ticket_and_records_an_open_ticket_would_have() {
     let t = Tmp::new("warnnoticket");
     let kora = open(t.path(), None);

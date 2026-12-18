@@ -369,6 +369,13 @@ impl Kora {
                 limit: Some(50),
                 ..WouldHaveQuery::default()
             })),
+            // FT-1126: the would-have tickets, newest first, for the brief
+            "open-ticket-would-haves" => Some(self.would_haves_view(&WouldHaveQuery {
+                ns: Some(REAL.to_string()),
+                playbook: Some("open_ticket".to_string()),
+                limit: Some(5),
+                ..WouldHaveQuery::default()
+            })),
             id if ["inc-", "xinc-", "sinc-"].iter().any(|p| id.starts_with(p)) => {
                 let g = lock(&self.inner);
                 let r = g.real.incident(id)?;

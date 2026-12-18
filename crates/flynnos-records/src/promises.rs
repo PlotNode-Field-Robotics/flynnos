@@ -1,0 +1,148 @@
+//! FT-1125: promises become loops. A status update line that says "later",
+//! "tomorrow", "next session", "will do" or "TODO" without an FT-/OL- id on
+//! that line gets a plan warning (never a refusal), and open loops past their
+//! due date are listed in the brief.
+
+use crate::kinds::OPEN_LOOP;
+use flynnos_items::model::{ItemState, View};
+use serde_json::{Value, json};
+
+/// Words and phrases that put work off.
+const LATER_WORDS: &[&str] = &["later", "tomorrow", "todo"];
+const LATER_PHRASES: &[&[&str]] = &[&["next", "session"], &["next", "time"], &["will", "do"]];
+
+/// The lines of `body` that put work off with no FT-/OL- id on the line,
+/// trimmed, in order.
+pub fn later_lines(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let words: Vec<String> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let later = words.iter().any(|w| LATER_WORDS.contains(&w.as_str()))
+            || words.windows(2).any(|p| {
+                LATER_PHRASES
+                    .iter()
+                    .any(|ph| p[0] == ph[0] && p[1] == ph[1])
+            });
+        // an id is `FT` or `OL` then a number (FT-12, ol 3)
+        let has_id = words.windows(2).any(|p| {
+            (p[0] == "ft" || p[0] == "ol")
+                && !p[1].is_empty()
+                && p[1].bytes().all(|b| b.is_ascii_digit())
+        });
+        if later && !has_id {
+            out.push(line.trim().to_owned());
+        }
+    }
+    out
+}
+
+/// The plan warning text for `lines`, at most five quoted.
+pub fn later_message(lines: &[String]) -> String {
+    let shown: Vec<String> = lines
+        .iter()
+        .take(5)
+        .map(|l| {
+            let l: String = l.chars().take(100).collect();
+            format!("\"{l}\"")
+        })
+        .collect();
+    let more = lines.len().saturating_sub(5);
+    let tail = if more > 0 {
+        format!(" (and {more} more)")
+    } else {
+        String::new()
+    };
+    format!(
+        "Bosun: {} line(s) put work off with no FT- or OL- id: {}{tail}. Link a ticket, or an open_loop with a due date, so it does not get dropped",
+        lines.len(),
+        shown.join("; ")
+    )
+}
+
+/// The `YYYY-MM-DD` of `ms` since 1970 UTC.
+fn date_of(ms: i64) -> String {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn text(it: &ItemState, f: &str) -> Option<String> {
+    it.fields.get(f).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Open loops whose due date is before today (UTC), oldest due first.
+pub fn overdue_loops(view: &View, now: i64) -> Vec<Value> {
+    let today = date_of(now);
+    let mut rows: Vec<(String, Value)> = view
+        .items
+        .values()
+        .filter(|i| i.kind == OPEN_LOOP && !i.voided && i.closed.is_none())
+        .filter(|i| text(i, "state").is_none_or(|s| s == "open"))
+        .filter_map(|i| {
+            let due = text(i, "due")?;
+            let day = due.get(0..10)?.to_owned();
+            (day < today).then(|| {
+                let mut r = json!({"id": flynnos_items::ids::display(i.id),
+                    "text": text(i, "text"), "due": due});
+                if let Some(o) = text(i, "owes") {
+                    r["owes"] = json!(o);
+                }
+                (day, r)
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_putting_off_line_with_no_id_is_found() {
+        let body = "Done: the thing.\nWill do the rest tomorrow.\nTODO: check the logs\nNext session we look at it\nfine, next time FT-12 covers it\nlater, see OL-4";
+        let got = later_lines(body);
+        assert_eq!(
+            got,
+            vec![
+                "Will do the rest tomorrow.",
+                "TODO: check the logs",
+                "Next session we look at it",
+            ]
+        );
+    }
+
+    #[test]
+    fn words_inside_other_words_do_not_count() {
+        assert!(later_lines("Wrote a translater and a todos list, nothing to do").is_empty());
+        assert!(later_lines("nothing said about next week").is_empty());
+    }
+
+    #[test]
+    fn the_message_lists_lines_and_says_what_to_do() {
+        let m = later_message(&["a tomorrow".to_owned(), "b later".to_owned()]);
+        assert!(
+            m.contains("\"a tomorrow\"") && m.contains("\"b later\""),
+            "{m}"
+        );
+        assert!(m.contains("open_loop with a due date"), "{m}");
+    }
+
+    #[test]
+    fn dates_are_utc_days() {
+        assert_eq!(date_of(0), "1970-01-01");
+        assert_eq!(date_of(1_796_558_400_000), "2026-12-06");
+    }
+}

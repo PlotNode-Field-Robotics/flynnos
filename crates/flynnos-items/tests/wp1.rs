@@ -59,6 +59,7 @@ impl Tix {
                 tags(),
                 FieldSpec::new("estimate", FieldType::Int { min: 0, max: 100 }, false, ""),
                 text("body", 500, false),
+                FieldSpec::new("due", FieldType::When, false, ""),
                 FieldSpec::new(
                     "see",
                     FieldType::Ref {
@@ -992,6 +993,29 @@ fn registry_is_one_schema_for_the_planner_and_routes_hooks_to_the_owner() {
         )
         .unwrap();
     assert!(p.warnings.iter().any(|w| w.code == "likely_duplicate"));
+}
+
+#[test]
+fn a_far_future_date_gets_a_warning_and_a_near_one_does_not() {
+    let s = mem();
+    let a = actor("a");
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"create","kind":"task","fields":{"subject":"sort the shed","due":"9999-12-31"}},
+                {"op":"create","kind":"task","fields":{"subject":"tidy the garage","due":"2027-01-15"}}
+            ]),
+        )
+        .unwrap();
+    let far: Vec<_> = p
+        .warnings
+        .iter()
+        .filter(|w| w.code == "far_future_date")
+        .collect();
+    assert_eq!(far.len(), 1, "{:?}", p.warnings);
+    assert!(far[0].path.ends_with("/fields/due"));
 }
 
 #[test]
