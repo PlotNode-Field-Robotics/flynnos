@@ -1526,10 +1526,8 @@ where
         });
         // the claim the apply carried goes to plan too, or following the
         // hint on a claimed item would hit locked (FT-893)
-        if let Some(c) = claim {
-            if let Some(id) = c.get("id").and_then(Value::as_str) {
-                next["args"]["claim"] = json!({"id": id, "token": "<the token claim returned>"});
-            }
+        if let Some(id) = claim.and_then(|c| c.get("id")).and_then(Value::as_str) {
+            next["args"]["claim"] = json!({"id": id, "token": "<the token claim returned>"});
         }
         if !needs_input.is_empty() {
             next["needs_input"] = json!(needs_input);
