@@ -607,8 +607,8 @@ fn brief_lists_open_tickets_that_are_live_and_not_checked() {
     let p = c.call(
         "plan",
         json!({"ops": [
-            {"op": "create", "kind": "task", "fields": {"title": "one"}},
-            {"op": "create", "kind": "task", "fields": {"title": "two"}}
+            {"op": "create", "kind": "task", "fields": {"subject": "one"}},
+            {"op": "create", "kind": "task", "fields": {"subject": "two"}}
         ]})
         .as_object()
         .cloned(),
