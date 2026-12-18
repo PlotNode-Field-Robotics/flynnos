@@ -9,6 +9,9 @@ use flynnos_tron::{ApplyErr, Done, Principal};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
+/// How a holder leaves work when it releases a claim (FT-1129).
+pub const RELEASE_DISPOSITIONS: [&str; 4] = ["done", "waiting", "blocked", "yielded"];
+
 fn code_of(c: &'static str) -> &'static str {
     if CODES.contains(&c) {
         c
@@ -856,11 +859,15 @@ where
             );
         };
         let key = Self::key_of(args);
+        let reason = match self.release_reason_of(args) {
+            Ok(r) => r,
+            Err(r) => return r,
+        };
         match self.tron.release(
             &self.principal(&actor),
             n,
             args["token"].as_str(),
-            args["reason"].as_str(),
+            reason.as_deref(),
             &key,
         ) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
@@ -892,6 +899,73 @@ where
                 )
             }
             Err(f) => self.failure(op, f, None, None),
+        }
+    }
+
+    /// The reason a release is recorded with (FT-1129, Bosun). `disposition`
+    /// says how the holder leaves the work: `done`, `waiting`, `blocked` or
+    /// `yielded`. It is written in front of the reason, `[waiting] ...`, so
+    /// it shows in each item's history and the scorecard can count it.
+    /// `waiting` needs a wake note in the reason (`WAKE: <condition> ->
+    /// <next step>`), `blocked` and `yielded` need a reason. A release that
+    /// names no disposition still works (older callers), and is recorded as
+    /// it was sent.
+    fn release_reason_of(&self, args: &Value) -> Result<Option<String>, CallToolResult> {
+        let reason = args["reason"].as_str();
+        let Some(d) = args.get("disposition") else {
+            return Ok(reason.map(str::to_owned));
+        };
+        let bad = |code: &'static str, argument: &str, message: String| {
+            arg_refused(
+                self.def("release"),
+                &[crate::validate::ArgError {
+                    argument: argument.into(),
+                    code,
+                    message,
+                }],
+            )
+        };
+        let d = d.as_str().unwrap_or("");
+        if !RELEASE_DISPOSITIONS.contains(&d) {
+            return Err(bad(
+                "invalid_argument",
+                "/disposition",
+                "disposition is one of done, waiting, blocked, yielded".into(),
+            ));
+        }
+        let text = reason.map(str::trim).filter(|r| !r.is_empty());
+        match (d, text) {
+            ("waiting", Some(r)) if !r.contains("WAKE:") => Err(bad(
+                "invalid_argument",
+                "/reason",
+                "waiting needs a wake note in the reason: WAKE: <condition> -> <next step>".into(),
+            )),
+            ("waiting" | "blocked" | "yielded", None) => Err(bad(
+                "invalid_argument",
+                "/reason",
+                format!(
+                    "{d} needs a reason{}",
+                    if d == "waiting" {
+                        ": WAKE: <condition> -> <next step>"
+                    } else {
+                        " that says what is left and what comes next"
+                    }
+                ),
+            )),
+            _ => {
+                let tag = format!("[{d}]");
+                if text.map_or(0, |r| r.chars().count()) + tag.len() + 1 > 500 {
+                    return Err(bad(
+                        "invalid_argument",
+                        "/reason",
+                        "with a disposition the reason is at most 480 characters".into(),
+                    ));
+                }
+                Ok(Some(match text {
+                    Some(r) => format!("{tag} {r}"),
+                    None => tag,
+                }))
+            }
         }
     }
 
@@ -980,9 +1054,13 @@ where
         }
         let key = Self::key_of(args);
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
+        let reason = match self.release_reason_of(args) {
+            Ok(r) => r,
+            Err(r) => return r,
+        };
         match self
             .tron
-            .release_many(&self.principal(actor), &list, args["reason"].as_str(), &key)
+            .release_many(&self.principal(actor), &list, reason.as_deref(), &key)
         {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
