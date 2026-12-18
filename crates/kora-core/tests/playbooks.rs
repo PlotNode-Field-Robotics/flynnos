@@ -1817,10 +1817,6 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
         (Source::Journal, "useradd: new group: name=bob, GID=1001"),
         (
             Source::Journal,
-            "groupadd: group added to /etc/group: name=sudoers, GID=27",
-        ),
-        (
-            Source::Journal,
             "sshd: Accepted publickey for admin from <ip4:1> port 22 ssh2",
         ),
         (Source::Journal, "Started Sudo logging daemon."),
@@ -1893,9 +1889,9 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
     }
 }
 
-/// FT-1167: a user name is attacker-chosen, so no excluded phrase may be a
-/// word a user name can be. Users removeme, deleter, notinme, xremovex,
-/// pam_unix and sudoers, added to sudo, must all fire; real removals must not.
+/// FT-1167: a user name is attacker-chosen and can hold spaces and phrases
+/// (`useradd --badname`, LDAP, sssd), so no value may satisfy `not_words`.
+/// Every one of these users, added to sudo, must fire; real removals must not.
 #[test]
 fn new_sudo_user_fires_whatever_the_user_is_called() {
     let p = planner();
@@ -1907,18 +1903,24 @@ fn new_sudo_user_fires_whatever_the_user_is_called() {
         "xremovex",
         "pam_unix",
         "sudoers",
-        "from",
-        "group",
-        "gpasswd",
-        "nolonger",
+        "bob from group",
+        "x no longer y",
+        "gpasswd -d",
+        "from the start",
+        "user not in",
+        "removed from group",
+        "removing user x from group",
+        "a b c",
         "backupbot",
     ] {
         for msg in [
             format!("useradd: add '{user}' to group 'sudo'"),
             format!("Added '{user}' to the 'sudo' group"),
             format!("Adding user `{user}' to group `sudo' ..."),
+            format!("usermod: add \"{user}\" to group \"wheel\""),
+            format!("Jan 15 10:23:45 host-01 usermod[99]: add '{user}' to group 'sudo' (member)"),
             format!("gpasswd: user {user} added by root to group sudo"),
-            format!("Jan 15 10:23:45 host-01 usermod[99]: add '{user}' to group 'wheel'"),
+            format!("useradd: new user: name={user}, add to group sudo"),
         ] {
             assert!(
                 p.matching(&ev(Source::Journal, &msg), &ctx)
@@ -1927,15 +1929,19 @@ fn new_sudo_user_fires_whatever_the_user_is_called() {
             );
         }
     }
+    // An unclosed quote hides nothing either.
+    assert!(
+        p.matching(
+            &ev(Source::Journal, "add 'removed 'x' from group to group sudo"),
+            &ctx
+        )
+        .contains(&"new_sudo_user")
+    );
     for msg in [
         "deluser: removed 'bob' from group 'sudo' (member list updated)",
+        "deluser: Removing user `bob' from group `sudo' (member)",
         "usermod: removed 'bob' from group 'sudo'",
         "gpasswd: user bob removed by root from group sudo",
-        "gpasswd: removing user bob from group sudo",
-        "deluser: Removing user `bob' from group `sudo' ...",
-        "delete user 'removeme' from group 'sudo'",
-        "Removed 'bob' from the 'sudo' group",
-        "groupadd: group added to /etc/group: name=sudoers, GID=27",
     ] {
         assert!(
             !p.matching(&ev(Source::Journal, msg), &ctx)
@@ -1943,6 +1949,69 @@ fn new_sudo_user_fires_whatever_the_user_is_called() {
             "must not fire on {msg:?}"
         );
     }
+}
+
+/// FT-1167: the same holds for every playbook with `not_words`: a quoted or
+/// `key=value` value never stops a match, and plain text still does.
+#[test]
+fn quoted_values_never_satisfy_not_words() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let fires: &[(&str, Source, &str)] = &[
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device 'root hub'",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device name=root hub",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die \"container exec_die\" (exit 1)",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die name=container exec_die (exit 1)",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container 'no longer' is unhealthy",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container \"was unhealthy\" health_status: unhealthy",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: 'speed normal' temperature above threshold, throttled",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "mmc0: error on 'I/O error' card",
+        ),
+        ("mmc_errors", Source::Kmsg, "mmc0: error 'xfs (' timeout"),
+    ];
+    for (id, src, msg) in fires {
+        assert!(
+            p.matching(&ev(*src, msg), &ctx).contains(id),
+            "{id} must fire on {msg:?}"
+        );
+    }
+    // The private-use mask character in a log line is neutralised.
+    let sneaky = "usermod: removed \u{E000} from group \u{E000} add member sudo";
+    assert!(
+        p.matching(&ev(Source::Journal, sneaky), &ctx)
+            .contains(&"new_sudo_user")
+    );
 }
 
 /// Lines that pass `words` and are stopped only by `not_words`: dropping
@@ -1962,11 +2031,6 @@ fn not_words_are_what_keeps_these_lines_out() {
             "new_sudo_user",
             Source::Journal,
             "deluser: removed 'bob' from group 'sudo' (member list updated)",
-        ),
-        (
-            "new_sudo_user",
-            Source::Journal,
-            "groupadd: group added to /etc/group: name=sudoers, GID=27",
         ),
         (
             "container_died",

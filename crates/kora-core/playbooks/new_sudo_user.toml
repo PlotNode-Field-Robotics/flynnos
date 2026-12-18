@@ -1,12 +1,12 @@
 # Starter playbook: new_sudo_user (Security). Design v2 section 4.
 # Matches on meaning, not one wording (FT-1167): an add or grant, the sudo (or wheel)
-# group, and the word group. Removals ("from group", "gpasswd -d"), sudo's own
-# session lines and group creation stay out. The excluded phrases all hold spaces,
-# which a user name cannot, so a user called removeme, deleter or pam_unix never
-# hides an added sudo user. Still urgent only after the confirm check proves the user
-# really is in the group on the device, so a stray wording cannot page anyone.
+# group, and the word group. It fails safe: a line that could be an add alerts. Only
+# fixed shape is excluded, a removal with the verb before the quoted name
+# (removed 'x' from group). Quoted names and key=value values are
+# masked before not_words, so a user called "bob from group" cannot hide. Urgent only
+# after the confirm check proves the user really is in the group on the device.
 [playbook.new_sudo_user]
-match     = { source = "journal", words = ["add|grant|joined|member", "sudo|wheel", "group"], not_words = ["from group", "from the", "gpasswd -d", "group added to", "session opened for user", "session closed for user", "user not in", "no longer"] }
+match     = { source = "journal", words = ["add|grant|joined|member", "sudo|wheel", "group"], not_words = ["removed {q} from group", "removing user {q} from group"] }
 confirm   = ["sudo_user_new:yes"]
 severity  = "urgent"
 explain   = "A user was given sudo: {message}"

@@ -32,7 +32,10 @@
 //! `died` but not `exec_die` or `studied`. `not_words` rejects the event if
 //! any of its alternatives is present. Words work with or without a
 //! `template` glob, and a prefix, a timestamp, extra `pid=` fields or a
-//! different word order do not stop them.
+//! different word order do not stop them. Before `not_words` is checked, every
+//! quoted span and every `key=value` value is replaced by a placeholder
+//! (`{q}` in a `not_words` entry), so a value an attacker chooses, such as a
+//! user name with spaces and phrases in it, can never hide an event.
 //!
 //! **Actions** are written `verb:arg:arg`. The verb must be on the fixed
 //! allowlist [`ACTION_VERBS`] and a confirm check on [`CHECKS`]; this is
@@ -421,11 +424,69 @@ impl Match {
             .take(glob::MAX_TEXT)
             .collect::<String>()
             .to_lowercase();
-        self.words
+        if !self
+            .words
             .iter()
             .all(|alts| alts.iter().any(|w| has_word(&text, w)))
-            && !self.not_words.iter().any(|w| has_word(&text, w))
+        {
+            return false;
+        }
+        if self.not_words.is_empty() {
+            return true;
+        }
+        // Values a log line quotes or names (user and container names, `k=v`)
+        // can be chosen by an attacker, so they never count for `not_words`.
+        let masked = mask_values(&text);
+        !self.not_words.iter().any(|w| has_word(&masked, w))
     }
+}
+
+/// The stand-in for a masked value. A private-use character, scrubbed from
+/// the text first so a log line cannot contain one itself; write it `{q}` in
+/// a `not_words` entry.
+pub const MASK: char = '\u{E000}';
+
+/// Replace every quoted span (`'x'`, `"x"`, `` `x' ``; an unclosed quote runs
+/// to the end) and every `key=value` value with [`MASK`], so a value with
+/// spaces and phrases in it can never satisfy a `not_words` entry.
+fn mask_values(text: &str) -> String {
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| if c == MASK { ' ' } else { c })
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            let close = |x: char| x == c || (c == '`' && x == '\'');
+            let end = chars[i + 1..]
+                .iter()
+                .position(|&x| close(x))
+                .map_or(chars.len(), |p| i + 1 + p + 1);
+            out.push(MASK);
+            i = end;
+        } else if c == '=' {
+            out.push('=');
+            i += 1;
+            if !chars
+                .get(i)
+                .is_some_and(|&n| n == '\'' || n == '"' || n == '`')
+            {
+                while chars
+                    .get(i)
+                    .is_some_and(|&n| !n.is_whitespace() && n != ',' && n != ')')
+                {
+                    i += 1;
+                }
+                out.push(MASK);
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Is `word` (lower case) in `text` (lower case) starting at the start of a
@@ -450,7 +511,10 @@ pub const MAX_WORD_LEN: usize = 64;
 
 /// Split one `a|b|c` entry into trimmed, lower-case alternatives.
 fn parse_alts(entry: &str, what: &str) -> Result<Vec<String>, String> {
-    let alts: Vec<String> = entry.split('|').map(|a| a.trim().to_lowercase()).collect();
+    let alts: Vec<String> = entry
+        .split('|')
+        .map(|a| a.trim().to_lowercase().replace("{q}", &MASK.to_string()))
+        .collect();
     if alts.len() > MAX_WORD_ALTS {
         return Err(format!(
             "{what} {entry:?}: more than {MAX_WORD_ALTS} alternatives"
