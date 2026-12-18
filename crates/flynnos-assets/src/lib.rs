@@ -361,7 +361,14 @@ impl Schema for AssetSchema {
                     "auto_confirm_min": rules::AUTO_CONFIRM_MIN,
                     "count": meters.len(),
                     "meters": meters,
-                    "record": "apply {\"ops\":[{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}]}"
+                    "record": "apply {\"ops\":[{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}]}",
+                    "shapes": {
+                        "note": "every asset op takes asset (id also works); an asset made in the same plan is its $handle",
+                        "add_meter": {"asset": "AS-7", "meter": "odometer", "unit": "mi", "kind": "counter"},
+                        "assess": {"asset": "AS-7", "confidence": 0.95, "reason": "serial matches the receipt"},
+                        "confirm": {"asset": "AS-7"},
+                        "ignore": {"asset": "AS-7", "reason": "a phone of a guest, seen once"}
+                    }
                 }))
             }
             _ => None,
@@ -403,7 +410,7 @@ impl Schema for AssetSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Assets AS-N: name*, handle, type ({}), lifecycle, make, model, notes, meter_defs; confirm unconfirmed|confirmed|ignored (unconfirmed hidden unless filter confirm). Places PL-N (get @places). Readings RD-N are append-only: apply {{\"ops\":[{{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}}]}}; locate {{asset, place}}; fix one with corrects. Ops (asset or id both work; an asset made in the same plan is its $handle): add_meter {{asset, meter, unit, kind}}, record_meter, locate, record_location, assess {{asset, confidence, reason}}, confirm {{asset}}, ignore {{asset, reason}}, import_asset. Computed: meters, location, log. Tickets link with about.",
+            "Model {}. Assets AS-N: name*, handle, type ({}), lifecycle, make, model, notes, meter_defs; confirm unconfirmed|confirmed|ignored (unconfirmed hidden unless filter confirm). Places PL-N (get @places). Readings RD-N are append-only: apply {{\"ops\":[{{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}}]}}; locate {{asset, place}}; fix one with corrects. Ops: add_meter, record_meter, locate, record_location, assess (confidence + reason), confirm, ignore, import_asset. Computed: meters, location, log. Tickets link with about.",
             self.name(),
             kinds::TYPES.join("|")
         )

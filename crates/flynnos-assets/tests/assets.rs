@@ -1118,3 +1118,15 @@ fn a_handle_that_is_not_an_asset_made_earlier_is_refused() {
     );
     assert!(!r.problems.is_empty());
 }
+
+#[test]
+fn the_meters_registry_gives_the_shape_of_each_asset_op() {
+    // FT-1019: one asset name on every op, and the shapes of the ops the
+    // brief names without one
+    let t = boot();
+    let m = t.registry("@meters");
+    for op in ["add_meter", "assess", "confirm", "ignore"] {
+        assert_eq!(m["shapes"][op]["asset"], json!("AS-7"), "{op}: {m}");
+    }
+    assert!(m["shapes"]["note"].as_str().unwrap().contains("$handle"));
+}
