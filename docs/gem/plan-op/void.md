@@ -2,7 +2,7 @@
 id: void
 kind: plan-op
 summary: Hide an item as a mistake; it is not erased
-spec_hash: 445463d45553c01c
+spec_hash: 2384f0989d0d1323
 ---
 
 # void
