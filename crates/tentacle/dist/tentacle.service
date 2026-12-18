@@ -9,8 +9,8 @@
 # root-equivalent. The Docker collector is off by default; to use it, run a
 # read-only socket proxy that allows only GET /events and give this user
 # that socket alone.
-# smartctl needs raw disk access, which this user does not have: the SMART
-# collector reports itself idle unless a capability rule is added by hand.
+# smartctl needs raw disk access, which this user does not have: see
+# tentacle-smart.conf, a drop-in that grants it (the SMART collector fails without).
 #
 # Acting: this unit sets NoNewPrivileges and a one-capability bounding set,
 # so the Tentacle can never use sudo. When act is ever enabled it hands an

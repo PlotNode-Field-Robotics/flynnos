@@ -2619,7 +2619,7 @@ fn a_doing_ticket_whose_claim_expired_is_stalled_in_the_brief() {
     // finishing it clears the row
     t.run(
         &a,
-        json!([{"op":"update","id":held,"expected_version":t.v(&held),"set":{"status":"done"}}]),
+        json!([{"op":"close","id":held,"expected_version":t.v(&held)}]),
     );
     assert_eq!(brief(&t)["stalled_total"], json!(0));
 }

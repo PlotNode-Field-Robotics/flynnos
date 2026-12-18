@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planner::{PlanContext, Planner, PlannerState};
-use kora_core::wire::{Cause, Event, Severity, Source, Urgency, WouldHave};
+use kora_core::wire::{
+    Cause, Event, Evidence, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V, WouldHave,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
@@ -97,6 +99,22 @@ fn clean(s: &str, max: usize) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)
         .collect()
+}
+
+/// Playbook classes that only record (observe mode). The same one showing
+/// on several devices at once is not an outage, so it is low urgency: no
+/// phone alert and no ticket of its own (FT-1083), unless the severity is
+/// Critical.
+pub const OBSERVE_ONLY_CLASSES: &[&str] = &["new_template"];
+
+/// How urgent the same class on several devices at once is. A Critical
+/// severity keeps the normal urgency.
+pub fn cross_urgency(class: &str, severity: Severity) -> Urgency {
+    if OBSERVE_ONLY_CLASSES.contains(&class) && severity != Severity::Critical {
+        Urgency::Low
+    } else {
+        Urgency::Urgent
+    }
 }
 
 /// The title of a cross-device incident for a playbook class.
@@ -230,6 +248,75 @@ impl Engine {
             received_ms: now_ms,
             incident: None,
             evidence: Vec::new(),
+            plan,
+        };
+        self.keep_would_have(w);
+    }
+
+    /// Set the mode of every would-have in memory. For tests: no playbook
+    /// the starter pack ships runs in `enforce` or `ask`.
+    #[doc(hidden)]
+    pub fn set_would_have_modes(&mut self, mode: Mode) {
+        for w in &mut self.would_haves {
+            w.plan.mode = mode;
+        }
+    }
+
+    /// Does this incident's playbook run for real (`enforce` or `ask`)? This
+    /// no longer decides tickets: in warn mode none is opened either way.
+    pub fn acting(&self, rec: &IncidentRecord) -> bool {
+        rec.would_haves.iter().any(|id| {
+            self.would_have(id)
+                .is_some_and(|w| matches!(w.plan.mode, Mode::Enforce | Mode::Ask))
+        })
+    }
+
+    /// Warn mode: record that Kora WOULD have opened a ticket, once per
+    /// incident, as an `open_ticket` would-have with the subject she would
+    /// have used. Nothing is written to FlynnOS.
+    pub fn record_open_ticket(&mut self, rec: &IncidentRecord, subject: &str, now_ms: i64) {
+        let id = hash::id("wh-ticket-", &[&rec.id]);
+        if self.would_have(&id).is_some() {
+            return;
+        }
+        let device = rec.devices.first().cloned().unwrap_or_default();
+        let plan = WouldHave {
+            v: WOULD_HAVE_V,
+            id,
+            device,
+            playbook: "open_ticket".into(),
+            mode: Mode::Warn,
+            at_ms: now_ms,
+            key: rec.fingerprint.clone(),
+            urgency: rec.urgency,
+            explain: format!("Warn mode: Kora would have opened a ticket: {subject}"),
+            trigger: Evidence {
+                fingerprint: rec.cause.fingerprint.clone(),
+                source: Source::Metrics,
+                template: None,
+                message: rec.cause.message.clone(),
+                time_ms: rec.last_ms,
+                count: rec.count,
+                unit: None,
+                container: None,
+            },
+            preconditions: Vec::new(),
+            actions: vec![Step {
+                verb: "open_ticket".into(),
+                args: Vec::new(),
+            }],
+            expected: format!("a ticket \"{subject}\" exists"),
+            attempt: 1,
+            escalated: false,
+            blocked: Vec::new(),
+            notes: Vec::new(),
+        };
+        let w = StoredWouldHave {
+            ns: self.cfg.ns.to_string(),
+            origin: Origin::Kora,
+            received_ms: now_ms,
+            incident: Some(rec.id.clone()),
+            evidence: Self::evidence_of(rec),
             plan,
         };
         self.keep_would_have(w);
@@ -378,6 +465,7 @@ impl Engine {
                 r.last_ms = r.last_ms.max(t);
                 r.count = r.count.saturating_add(1);
                 r.severity = r.severity.max(sev);
+                r.urgency = r.urgency.max(cross_urgency(class, r.severity));
                 r.title = cross_title(class, r.devices.len()).0;
                 let _ = title;
             }
@@ -397,7 +485,7 @@ impl Engine {
             kind: IncidentKind::Cross,
             devices: devices.clone(),
             title: title.clone(),
-            urgency: Urgency::Urgent,
+            urgency: cross_urgency(class, sev),
             severity: sev,
             opened_ms: first,
             last_ms: t,
