@@ -179,8 +179,16 @@ impl<'v> Index<'v> {
         // a query is a few words, not a document
         let query: String = query.chars().take(300).collect();
         let mut q = Query::parse(&query);
-        q.words.truncate(12);
+        if q.words.len() > 12 {
+            let extra = q.words.split_off(12);
+            q.dropped.extend(extra);
+        }
         q.not.truncate(12);
+        // only dropped words and no filter: nothing to match, so no hits
+        // (not every page at score 0)
+        let nothing = q.words.is_empty()
+            && (!q.dropped.is_empty() || !q.unknown.is_empty())
+            && !q.has_filter();
         let last = q.words.len().saturating_sub(1);
         let groups: Vec<Vec<&str>> = q
             .words
@@ -198,6 +206,9 @@ impl<'v> Index<'v> {
                 };
                 if !q.passes(self.view, it) || excluded.iter().any(|g| self.weight(d, g).is_some())
                 {
+                    continue;
+                }
+                if nothing {
                     continue;
                 }
                 if q.words.is_empty() {
@@ -257,6 +268,13 @@ impl<'v> Index<'v> {
             })
             .collect();
         let mut o = json!({"query": query, "count": total, "hits": rows});
+        if !q.dropped.is_empty() {
+            q.dropped.sort();
+            q.dropped.dedup();
+            o["dropped_words"] = json!(q.dropped);
+            o["dropped_note"] =
+                json!("these words were left out of the search: too short, too common, or past 12");
+        }
         if partial {
             o["partial"] = json!("no article has every word; these have some of them");
         }
@@ -291,12 +309,27 @@ struct Query {
     ignored: Vec<String>,
     /// `key:value` terms of no known key: searched as words (FT-607)
     unknown: Vec<String>,
+    /// Words left out of the match: too short, a stop word, or past the cap.
+    dropped: Vec<String>,
 }
 
 /// The filters a search takes, for the warning on one it did not understand.
 const FILTERS: &str = "tag:<t> area:<a> type:<t> claim:<mark> asset:<AS-n> has:file pinned:yes|no";
 
 impl Query {
+    /// True when the query carries a filter, not only words.
+    fn has_filter(&self) -> bool {
+        !(self.not.is_empty()
+            && self.tag.is_empty()
+            && self.area.is_empty()
+            && self.ty.is_empty()
+            && self.claim.is_empty()
+            && self.asset.is_empty()
+            && self.ids.is_empty()
+            && !self.has_file
+            && self.pinned.is_none())
+    }
+
     fn parse(q: &str) -> Query {
         let mut o = Query {
             words: vec![],
@@ -311,6 +344,7 @@ impl Query {
             pinned: None,
             ignored: vec![],
             unknown: vec![],
+            dropped: vec![],
         };
         for w in q.split_whitespace() {
             if let Some((k, v)) = w
@@ -342,11 +376,13 @@ impl Query {
             } else if let Some(n) = w.strip_prefix('-').filter(|n| !n.is_empty()) {
                 o.not.extend(tokens(n));
             } else {
-                o.words.extend(
-                    tokens(w)
-                        .into_iter()
-                        .filter(|t| t.len() > 1 && !STOP.contains(&t.as_str())),
-                );
+                for t in tokens(w) {
+                    if t.len() > 1 && !STOP.contains(&t.as_str()) {
+                        o.words.push(t);
+                    } else {
+                        o.dropped.push(t);
+                    }
+                }
             }
         }
         o

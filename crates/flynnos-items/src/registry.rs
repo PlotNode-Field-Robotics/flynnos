@@ -271,6 +271,18 @@ impl Schema for Registry {
             p.fill(kind, before, fields);
         }
     }
+    fn fill_at(
+        &self,
+        kind: &KindSpec,
+        now: i64,
+        fields: &mut FieldMap,
+        path: &str,
+    ) -> Vec<Warning> {
+        match self.plugin_of(kind) {
+            Some(p) => p.fill_at(kind, now, fields, path),
+            None => Vec::new(),
+        }
+    }
     fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.reopen_status(kind, fields)
     }

@@ -549,3 +549,65 @@ fn a_long_rule_text_says_how_long() {
     let fix = p[0].fix.clone().unwrap_or_default();
     assert!(fix.contains("350 characters, 50 over"), "{fix}");
 }
+
+/// FT-1125: a status update that puts work off with no ticket id on the line
+/// is warned (the plan still stands); a line with an id is not.
+#[test]
+fn a_status_update_that_puts_work_off_gets_a_warning_not_a_refusal() {
+    let t = boot();
+    let who = Principal::mcp("claude", "s1");
+    let plan = |body: &str| {
+        t.plan(
+            &who,
+            &json!([{"op":"create","kind":"status_update","fields":{
+                "title":"Done today","body":body}}]),
+            None,
+        )
+        .expect("a warning never refuses")
+    };
+    let p = plan(
+        "Fixed the pump test.\nWill do the rest tomorrow.\nLater: FT-9 covers the logs.\nTODO check the fan",
+    );
+    let w: Vec<_> = p
+        .planned
+        .warnings
+        .iter()
+        .filter(|w| w.code == "promise_without_ticket")
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", p.planned.warnings);
+    assert!(w[0].message.contains("Will do the rest tomorrow."));
+    assert!(w[0].message.contains("TODO check the fan"));
+    assert!(!w[0].message.contains("FT-9"));
+    let p = plan("Fixed the pump test.\nNext session is FT-9.");
+    assert!(
+        p.planned
+            .warnings
+            .iter()
+            .all(|w| w.code != "promise_without_ticket")
+    );
+}
+
+/// FT-1125: an open loop past its due date is in the brief; a future one and
+/// a closed one are not.
+#[test]
+fn overdue_open_loops_are_in_the_brief() {
+    let t = boot();
+    let who = Principal::mcp("claude", "s1");
+    let mk = |text: &str, due: &str| {
+        let p = t
+            .plan(
+                &who,
+                &json!([{"op":"create","kind":"open_loop","fields":{"text":text,"due":due}}]),
+                None,
+            )
+            .unwrap();
+        t.apply(&who, p.n, &format!("k-loop-{text}")).unwrap();
+    };
+    // the clock reads 2026-12-06
+    mk("past due", "2026-12-01");
+    mk("future", "2026-12-20");
+    let schema = t.reader().schema().clone();
+    let b = t.reader().read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["overdue_loops_total"], json!(1));
+    assert_eq!(b["overdue_loops"][0]["text"], json!("past due"));
+}

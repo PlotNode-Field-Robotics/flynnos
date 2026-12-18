@@ -73,6 +73,46 @@ pub fn coerce_integers(schema: &Value, v: &mut Value) {
     }
 }
 
+/// Read a `fields` argument sent as text ("subject,status") as a list, the way
+/// a digit string is read as an integer: both are taken, neither is refused.
+/// Only a property named `fields` whose schema is a list of strings.
+pub fn coerce_field_lists(schema: &Value, v: &mut Value) {
+    match v {
+        Value::Array(a) => {
+            if let Some(items) = schema.get("items") {
+                for x in a {
+                    coerce_field_lists(items, x);
+                }
+            }
+        }
+        Value::Object(o) => {
+            let props = schema.get("properties").and_then(Value::as_object);
+            let rest = schema.get("additionalProperties").filter(|a| a.is_object());
+            for (k, x) in o.iter_mut() {
+                let Some(s) = props.and_then(|p| p.get(k)).or(rest) else {
+                    continue;
+                };
+                let list_of_text = s.get("type").and_then(Value::as_str) == Some("array")
+                    && s.pointer("/items/type").and_then(Value::as_str) == Some("string");
+                if k == "fields"
+                    && list_of_text
+                    && let Some(t) = x.as_str()
+                {
+                    let l: Vec<Value> = t
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|w| !w.is_empty())
+                        .map(Value::from)
+                        .collect();
+                    *x = Value::Array(l);
+                } else {
+                    coerce_field_lists(s, x);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
     let shown = if path.is_empty() { "arguments" } else { path };
     if let Some(t) = schema.get("type") {
@@ -255,6 +295,12 @@ mod tests {
             assert_eq!(out[0].argument, "/budget");
             assert!(out[0].message.contains("a number"), "{}", out[0].message);
         }
+        // a fields string is read as a list, like a digit string as a number
+        let fs = json!({"type":"object","properties":{"fields":{"type":"array","items":{"type":"string"}},
+            "q":{"type":"array","items":{"type":"object","properties":{"fields":{"type":"array","items":{"type":"string"}}}}}}});
+        let mut v = json!({"q":[{"fields":"subject, status"}]});
+        coerce_field_lists(&fs, &mut v);
+        assert_eq!(v, json!({"q":[{"fields":["subject","status"]}]}));
         // coerced values still meet the bounds
         let mut v = json!({"budget": "9999"});
         coerce_integers(&s, &mut v);

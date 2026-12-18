@@ -40,7 +40,7 @@ pub mod types;
 
 use flynnos_items::ids::{MAX_NUM, make_id};
 use flynnos_items::model::{Event, ItemState, Meta, View};
-use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
+use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::{
     CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, DEVICE_STATES, GOES_LIVE, HANDOFF,
     HANDOFF_STATES, INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, NOTE, OPEN_LOOP, PERSON,
@@ -49,6 +49,7 @@ use kinds::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub mod promises;
 pub use source::RecordRules;
 pub use types::{RECORD_TYPES, check_registry, class_of, type_of};
 
@@ -557,6 +558,40 @@ impl Schema for RecordSchema {
         let mut m = FieldMap::new();
         if it.kind == NOTE {
             m.insert("author".into(), json!(note_author(view, it)));
+        }
+        m
+    }
+    /// FT-1125: a status update that puts work off with no ticket gets a
+    /// warning (never a refusal) naming the lines.
+    fn create_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        if kind.name != STATUS_UPDATE {
+            return Vec::new();
+        }
+        let lines = promises::later_lines(
+            fields
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        vec![Warning::new(
+            format!("{path}/body"),
+            "promise_without_ticket",
+            promises::later_message(&lines),
+        )]
+    }
+    /// FT-1125: open loops past their due date head the brief.
+    fn brief(&self, view: &View, now: i64, limit: usize, _since: Option<u64>) -> FieldMap {
+        let mut m = FieldMap::new();
+        let rows = promises::overdue_loops(view, now);
+        if !rows.is_empty() {
+            m.insert("overdue_loops_total".into(), json!(rows.len()));
+            m.insert(
+                "overdue_loops".into(),
+                json!(rows.into_iter().take(limit).collect::<Vec<_>>()),
+            );
         }
         m
     }

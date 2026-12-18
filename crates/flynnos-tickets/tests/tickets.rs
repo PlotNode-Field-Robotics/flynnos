@@ -2575,3 +2575,130 @@ fn a_bare_close_names_a_status_that_claims_more_than_done() {
         p.planned.warnings
     );
 }
+
+/// FT-1122: doing work whose claim has run out is stalled in the brief, with
+/// its last holder and how long ago the lease ended.
+#[test]
+fn a_doing_ticket_whose_claim_expired_is_stalled_in_the_brief() {
+    let t = boot();
+    let a = agent();
+    let held = t.create(&a, "task", json!({"subject":"held work","status":"doing"}));
+    let loose = t.create(
+        &a,
+        "task",
+        json!({"subject":"never claimed","status":"doing"}),
+    );
+    let schema = t.tron.reader().schema().clone();
+    let n = flynnos_items::plan::parse_id(&*schema, &held).unwrap();
+    t.tron
+        .claim(&a, &[n], 60_000, None, &t.key())
+        .unwrap_or_else(|_| panic!("claim refused"));
+    let brief = |t: &T| {
+        t.tron
+            .reader()
+            .read(|v, now| t.tron.reader().schema().brief(v, now, 10, None))
+    };
+    // a live claim: nothing is stalled
+    assert_eq!(brief(&t)["stalled_total"], json!(0));
+    t.clock.advance(120_000);
+    let b = brief(&t);
+    assert_eq!(b["stalled_total"], json!(1));
+    let row = &b["stalled"][0];
+    assert_eq!(row["id"], json!(held));
+    assert_eq!(row["title"], json!("held work"));
+    assert_eq!(row["last_holder"], json!("claude"));
+    assert_eq!(row["age_s"], json!(60));
+    // a doing ticket nobody ever claimed is not claimed work that dropped
+    assert!(
+        b["stalled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != json!(loose))
+    );
+    // finishing it clears the row
+    t.run(
+        &a,
+        json!([{"op":"close","id":held,"expected_version":t.v(&held)}]),
+    );
+    assert_eq!(brief(&t)["stalled_total"], json!(0));
+}
+
+/// FT-1126 (Bosun): a security ticket made with no due date gets one 48 h
+/// out and the plan says so; one with a due date, or without the tag, does not.
+#[test]
+fn a_security_ticket_with_no_due_date_gets_one_48_hours_out() {
+    let t = boot();
+    let a = agent();
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"patch the gate","tags":["security"]}}]),
+            None,
+        )
+        .unwrap();
+    let w: Vec<_> = p
+        .planned
+        .warnings
+        .iter()
+        .filter(|w| w.code == "security_due_set")
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", p.planned.warnings);
+    assert!(w[0].message.contains("2026-12-07"), "{}", w[0].message);
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"patch the door","tags":["security"]}),
+    );
+    assert_eq!(t.item(&id).fields["due"], json!("2026-12-07"));
+    // a due date given is kept, and says nothing
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"patch the lock","tags":["security"],"due":"2026-12-20"}}]),
+            None,
+        )
+        .unwrap();
+    assert!(
+        p.planned
+            .warnings
+            .iter()
+            .all(|w| w.code != "security_due_set")
+    );
+    // no tag, no due date
+    let id = t.create(&a, "task", json!({"subject":"plain work"}));
+    assert!(t.item(&id).fields.get("due").is_none());
+}
+
+/// FT-1126 (Bosun): only the owner moves a security ticket to backlog.
+#[test]
+fn only_the_owner_moves_a_security_ticket_to_backlog() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"rotate the lock","status":"todo","tags":["security"]}),
+    );
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"backlog"}}]),
+    );
+    assert!(has_rule(&r, "TK-018"), "{:?}", r.problems);
+    assert_eq!(t.status(&id), "todo");
+    // an untagged ticket moves as before
+    let plain = t.create(&a, "task", json!({"subject":"plain","status":"todo"}));
+    t.run(
+        &a,
+        json!([{"op":"update","id":plain,"expected_version":t.v(&plain),"set":{"status":"backlog"}}]),
+    );
+    // the owner may
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"backlog"}}]),
+    );
+    assert_eq!(t.status(&id), "backlog");
+}
