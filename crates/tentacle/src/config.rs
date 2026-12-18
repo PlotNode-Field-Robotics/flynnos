@@ -320,6 +320,10 @@ collector_cfg!(
         /// <addr> port N [preauth]" lines are dropped: this box's own
         /// health checks. Empty by default; set per device (FT-1134).
         quiet_ssh_sources: Vec<String> = Vec::new(),
+        /// Apps (globs on the container name or syslog identifier) that
+        /// forward only warnings and errors; their info and debug lines
+        /// are dropped. Empty by default; set per device (FT-1119).
+        warn_only_apps: Vec<String> = Vec::new(),
         /// Drop the routine lifecycle lines of per-user systemd managers
         /// (two dozen for every SSH login).
         quiet_user_managers: bool = true,
