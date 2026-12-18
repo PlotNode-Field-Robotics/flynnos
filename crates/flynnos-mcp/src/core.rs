@@ -1211,6 +1211,10 @@ where
             }
             if let Some(p) = it.parent {
                 o.insert("parent".into(), json!(id_str(self, v, p)));
+                // FT-1061: a parent that was voided is hidden; say so
+                if v.items.get(&p).is_some_and(|x| x.voided) {
+                    o.insert("parent_voided".into(), json!(true));
+                }
             }
             if let Some(c) = v.live_claim(it.id, now) {
                 o.insert("held_by".into(), json!(c.holder.agent));
@@ -1249,6 +1253,13 @@ where
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
         );
+        if it
+            .parent
+            .and_then(|p| v.items.get(&p))
+            .is_some_and(|x| x.voided)
+        {
+            o.insert("parent_voided".into(), json!(true));
+        }
         let table = self.store.schema().link_table();
         // judged per link, so a read of one item does not scan every link
         let is_gone = |no: u64| v.links.get(no).is_some_and(|r| v.link_dangles(r));

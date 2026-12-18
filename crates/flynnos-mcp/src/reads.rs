@@ -229,6 +229,7 @@ impl Touched {
                     "close" => "closed",
                     "reopen" => "reopened",
                     "void" => "voided",
+                    "unvoid" => "unvoided",
                     "link" => "linked",
                     "unlink" => "unlinked",
                     "comment" => "commented",
@@ -2546,6 +2547,10 @@ where
                         }
                         Event::Voided {} => {
                             r.insert("voided".into(), json!(true));
+                        }
+                        Event::Unvoided {} => {
+                            r.remove("voided");
+                            r.insert("unvoided".into(), json!(true));
                         }
                         Event::Reopened { .. } => {
                             r.remove("closed");
