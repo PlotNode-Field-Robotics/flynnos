@@ -1,15 +1,3 @@
-        // `fixes` closes nothing by itself; a closed ticket still takes a
-        // link and a move (FT-1064), and a link it has can be taken off
-        save(json!({"op": "link", "from": a, "type": "fixes", "to": b}));
-        save(json!({"op": "close", "id": a, "expected_version": page(&a)["v"]}));
-        assert_eq!(page(&b)["closed"], Value::Null);
-        let r = send(
-            "plan",
-            json!({"ops": [{"op": "link", "from": a, "type": "relates", "to": b}]}),
-        );
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        let r = send("plan", json!({"ops": [mv(json!(epic))]}));
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 //! The Portal's API listener: `[portal] listen = "127.0.0.1:PORT"`, off when
 //! the section is absent. The router, the command envelope and the `/events`
 //! stream live in `flynnos-portal-api`; this file starts it and feeds the
@@ -1199,7 +1187,8 @@ mod tests {
         save(mv(Value::Null));
         assert_eq!(page(&a)["parent"], Value::Null);
 
-        // `fixes` closes nothing by itself; a closed ticket starts no link
+        // `fixes` closes nothing by itself; a closed ticket still takes a
+        // link and a move (FT-1064), and a link it has can be taken off
         save(json!({"op": "link", "from": a, "type": "fixes", "to": b}));
         save(json!({"op": "close", "id": a, "expected_version": page(&a)["v"]}));
         assert_eq!(page(&b)["closed"], Value::Null);
@@ -1207,14 +1196,9 @@ mod tests {
             "plan",
             json!({"ops": [{"op": "link", "from": a, "type": "relates", "to": b}]}),
         );
-        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
-        let why = r.body["problems"][0]["message"].as_str().unwrap();
-        assert!(why.contains("is closed"), "{why}");
-        // nor does it move; but a link it has can still be taken off
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let r = send("plan", json!({"ops": [mv(json!(epic))]}));
-        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
-        let why = r.body["problems"][0]["message"].as_str().unwrap();
-        assert!(why.contains("is closed"), "{why}");
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let links = page(&a)["links"].as_array().unwrap().clone();
         for l in links {
             save(json!({"op": "unlink", "link": l["link"]}));
