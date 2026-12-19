@@ -266,9 +266,13 @@ fn a_later_link_does_not_block_the_undo_of_a_create() {
         .to_owned();
     // someone links it afterwards (links never change the item's version)
     let b = RecordingDoor::new(&core, agent("b"));
+    let lp = b.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":other,"type":"relates","to":id}]}),
+    );
     b.ok(
         "apply",
-        json!({"ops":[{"op":"link","from":other,"type":"relates","to":id}],"idempotency_key":"k-ud-0003"}),
+        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-ud-0003"}),
     );
     let p = a.ok("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
     let text = p.to_string();
