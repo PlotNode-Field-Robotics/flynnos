@@ -584,12 +584,11 @@ pub(crate) fn expand(
             }
             // FT-1004: only a change of the item counts; a claim, an
             // attachment or a journal line after it leaves the item as made
-            match it
-                .history
-                .iter()
-                .rev()
-                .find(|h| h.seq > last_seq && !h.ev.changed().is_empty())
-            {
+            match it.history.iter().rev().find(|h| {
+                h.seq > last_seq
+                    && !matches!(h.ev, Event::LinkAdded { .. } | Event::LinkRemoved { .. })
+                    && !h.ev.changed().is_empty()
+            }) {
                 Some(h) => {
                     let ptr = h.ev.changed().first().cloned().unwrap_or_default();
                     moved.add(
@@ -602,6 +601,65 @@ pub(crate) fn expand(
                     );
                 }
                 None => {
+                    // a link made on it since (an attachment, a note about
+                    // it) is not a change of the item. One the caller made
+                    // itself is taken away first, by its own unlink op; one
+                    // someone else made is never detached by this undo: it is
+                    // named, with ready ops for the caller to send
+                    let later: Vec<&LinkRecord> = view
+                        .links
+                        .records()
+                        .filter(|r| {
+                            r.live()
+                                && r.seq > last_seq
+                                && !in_batch(r.seq)
+                                && (r.from.to_string() == name || r.to.to_string() == name)
+                        })
+                        .collect();
+                    let (mine, theirs): (Vec<&LinkRecord>, Vec<&LinkRecord>) = later
+                        .into_iter()
+                        .partition(|r| r.by == who.agent() && r.session == who.session());
+                    if theirs.is_empty() {
+                        for r in mine {
+                            links.push(json!({"op": "unlink", "link": format!("LK-{}", r.no)}));
+                        }
+                    } else {
+                        let mut ready: Vec<Value> = mine
+                            .iter()
+                            .chain(theirs.iter())
+                            .map(|r| json!({"op": "unlink", "link": format!("LK-{}", r.no)}))
+                            .collect();
+                        ready.push(json!({"op": "undo", "receipt": format!("rc-{rc}")}));
+                        let named: Vec<String> = theirs
+                            .iter()
+                            .map(|r| {
+                                format!("LK-{} ({} {} {}, by {})", r.no, r.from, r.ty, r.to, r.by)
+                            })
+                            .collect();
+                        moved.problems.push(
+                            Problem::new(
+                                &moved.path,
+                                "conflict",
+                                format!(
+                                    "{name} has a link made after rc-{rc} by someone else: {}; undo detaches only links you made, so nothing was undone",
+                                    named.join("; ")
+                                ),
+                            )
+                            .fix("unlink them yourself (the owner of each link may be needed), then undo again")
+                            .extra(json!({"ready": ready})),
+                        );
+                        moved.conflicts.push(Conflict {
+                            id: *id,
+                            path: moved.path.clone(),
+                            expected: j.touched.get(id).copied().unwrap_or(it.version),
+                            current: it.version,
+                            changed_by: json!({"agent": theirs[0].by}),
+                            changed: vec!["/links".into()],
+                            wanted: vec!["/voided".into()],
+                            overlap: vec![],
+                        });
+                        continue;
+                    }
                     voids.push(json!({"op": "void", "id": name, "expected_version": ver}));
                 }
             }

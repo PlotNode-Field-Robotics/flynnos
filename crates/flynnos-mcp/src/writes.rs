@@ -526,6 +526,12 @@ where
                 next.push(json!({"tool": "plan", "args": {"ops": put_back},
                     "why": "partial undo: puts back only the parts nobody changed since the receipt; the changed parts are left as they are"}));
             }
+            // links someone else made on a created item: the unlinks to send
+            // (each link's own owner guard applies), then the undo again
+            if let Some(ready) = problems.iter().find_map(|p| p["ready"].as_array().cloned()) {
+                next.push(json!({"tool": "plan", "args": {"ops": ready},
+                    "why": "unlink what was made after the receipt (links made by someone else may need their writer or the owner), then undo again"}));
+            }
             let extra = json!({
                 "conflicts": list, "problems": problems, "partial": !put_back.is_empty(),
                 "replan_note": "undo takes only a receipt and puts back all or nothing; what changed after the receipt is not put back by undo",
@@ -2175,12 +2181,11 @@ where
                         }
                     }
                 }
-                // an item that only got a file or lost one is listed too
-                // when the write also names other items (FT-1063); a write
-                // of links alone keeps `changed: /links` and no items
-                if !items.is_empty()
-                    && let Some(rows) = mws["items"].as_array_mut()
-                {
+                // an item that only got a file or lost one is listed too,
+                // also when it is the only thing the write touched
+                // (FT-1063); a write of links between items keeps
+                // `changed: /links` and no items
+                if let Some(rows) = mws["items"].as_array_mut() {
                     for l in &linked {
                         if let Some(on) = &l.file_on
                             && !rows.iter().any(|r| r["id"].as_str() == Some(on.as_str()))
