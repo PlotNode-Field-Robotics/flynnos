@@ -78,8 +78,12 @@ fn world_with_reach(tune: impl FnOnce(&mut BriefCfg), reach: Option<Arc<Reach>>)
     let clock = Arc::new(ManualClock::new(T0));
     let zone = HomeZone::default();
     let z = zone.clone();
-    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms)))
-        .expect("the tickets plugin loads");
+    let plugins = if reach.is_some() {
+        flynnos_mcp::default_plugins(&zone).expect("the plugins load")
+    } else {
+        flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms)))
+            .expect("the tickets plugin loads")
+    };
     let tron = Arc::new(
         Tron::boot(
             MemStore::new(),
