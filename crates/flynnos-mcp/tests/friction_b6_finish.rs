@@ -307,7 +307,7 @@ fn a_released_claim_is_said_on_replay_and_its_write_drops_the_claim() {
     // a write presenting the released claim, on an item nobody holds
     let (e, err) = a.call(
         "plan",
-        json!({"ops":[{"op":"update","id":id,"set":{"title":"Uno"}}],"claim":claim}),
+        json!({"ops":[{"op":"update","id":id,"expected_version":"v:1","set":{"title":"Uno"}}],"claim":claim}),
     );
     assert!(err, "{e}");
     assert_eq!(e["error"]["problems"][0]["code"], "claim_expired", "{e}");

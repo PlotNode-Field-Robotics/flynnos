@@ -539,6 +539,8 @@ fn insert_after(o: &mut Ordered, after: &str, key: &str, value: Value) {
 /// A budget at or under this is a small one: the rules after the safety
 /// ones come as ids alone (FT-887).
 const SMALL_BUDGET: usize = 1000;
+/// Tokens the `cut` and `cut_read` notes take after the floor trim (FT-887).
+const CUT_NOTES_RESERVE: usize = 150;
 
 fn tokens_of(text: &str) -> usize {
     (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
@@ -1370,7 +1372,9 @@ where
                 o.push("card", c.to_value());
                 cut.push("card.rules_top".to_owned());
             }
-            floor_trim(&mut o, budget, &mut cut);
+            // the cut list and the calls that read each cut part come after
+            // this and cost tokens too: keep room for them
+            floor_trim(&mut o, budget.saturating_sub(CUT_NOTES_RESERVE), &mut cut);
         }
         o.push("cut", json!(cut));
         // FT-1048: each cut part that has a read of its own says which call
