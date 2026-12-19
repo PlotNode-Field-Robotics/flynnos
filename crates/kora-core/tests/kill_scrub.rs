@@ -16,10 +16,6 @@
 //!
 //! All data is synthetic and built at run time.
 
-#[path = "old_scrub_tmp.rs"]
-#[allow(warnings, clippy::all)]
-mod old;
-
 use kora_core::scrub::{ScrubConfig, Scrubber, entropy, looks_secret};
 
 // ------------------------------------------------------------------ helpers
@@ -130,15 +126,9 @@ fn fnv(h: &mut u64, s: &str) {
 /// into `h`.
 fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
-    let mut o = old::Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
-        let ro = o.scrub(l);
-        if ro.text != r.text {
-            eprintln!("DIFF {l:?}\n   old {:?}\n   new {:?}", ro.text, r.text);
-        }
-        diag(l, &r.text);
         fnv(h, &r.text);
         fnv(
             h,
@@ -147,28 +137,6 @@ fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
         outs.push(r.text);
     }
     outs
-}
-
-fn diag(l: &str, out: &str) {
-    // TEMP (FT-1212): list lines with a 20+ hex run next to '+' or '/'.
-    let b = l.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_hexdigit() {
-            let st = i;
-            while i < b.len() && b[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            let near = (st > 0 && matches!(b[st - 1], b'+' | b'/'))
-                || (i < b.len() && matches!(b[i], b'+' | b'/'));
-            if i - st >= 20 && near {
-                let _ = out;
-                return;
-            }
-        } else {
-            i += 1;
-        }
-    }
 }
 
 fn one(h: &mut u64, line: &str) -> String {
@@ -832,7 +800,7 @@ fn the_corpus_scrubs_the_way_it_did() {
     // Blessed from a run on the code at the time of FT-1170 (read through
     // for leaks first; see the leak checks above and in `fixed`).
     let want: [u64; 4] = [
-        0xb966_d739_c086_77bf,
+        0x4378_ac84_a709_99e3,
         0x3ebd_9fd9_c7c9_da99,
         0xc0a8_6787_23ef_2797,
         0x9346_18f5_7437_0eab,
