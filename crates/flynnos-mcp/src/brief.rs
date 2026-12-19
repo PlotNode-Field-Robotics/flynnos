@@ -1309,7 +1309,7 @@ where
                         "rules_short",
                         "rules_note",
                         json!(format!(
-                            "rules cut to fit budget {budget}: safety in full, the rest ids only (get @rule/<id>); budget >= {need}, no rules_v, brings all"
+                            "rules cut to fit budget {budget}: safety in full, the rest ids only in rules_short (get @rule/<id>); budget >= {need}, no rules_v, brings all"
                         )),
                     );
                 }
@@ -2260,6 +2260,8 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         ("devices", "use"),
         ("codex", "read_first"),
         ("door", "other"),
+        ("next_action", "steps"),
+        ("next_action", "why"),
     ] {
         if !over(o) {
             return;

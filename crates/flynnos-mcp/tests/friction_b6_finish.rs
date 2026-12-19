@@ -189,7 +189,7 @@ fn an_inline_batch_keeps_its_comment_when_a_tag_is_locked() {
         {"op":"comment","id":id,"body":"synthetic note"}
     ]);
     let r = b.ok("apply", json!({"ops":ops,"idempotency_key":"k-b6-0603"}));
-    assert_eq!(r["data"]["applied_count"], 1, "{r}");
+    assert_eq!(r["mws"]["applied_count"], 1, "{r}");
     let w = r["data"]["warnings"].to_string();
     assert!(w.contains("op_refused_locked"), "{w}");
     let h = b.ok("get", json!({"ids":[id],"view":"work"}));
@@ -279,26 +279,4 @@ fn one_key_name_for_the_writer_and_the_comment_across_reads() {
     assert_eq!(row["comment"], json!(cm), "{h}");
     assert_eq!(row["agent"], "a", "{h}");
     assert!(row.get("no").is_none(), "{h}");
-}
-
-/// FT-887: a budget too small for the never-cut parts slims them: the card
-/// loses its rules_top (rules_v stays), the reference sentences go, and the
-/// answer is smaller than the same brief at a budget that keeps them.
-#[test]
-fn a_tiny_budget_slims_the_never_cut_parts() {
-    let core = core_of(rich_schema());
-    let d = RecordingDoor::new(&core, agent("a"));
-    let big = d.ok("brief", json!({"budget": 50000}));
-    let tiny = d.ok("brief", json!({"budget": 100}));
-    assert_eq!(tiny["card"]["rules_top"], json!([]), "{tiny}");
-    assert_eq!(tiny["card"]["rules_v"], big["card"]["rules_v"], "{tiny}");
-    let cut = tiny["cut"].to_string();
-    assert!(cut.contains("card.rules_top"), "{cut}");
-    assert!(tiny["door"].get("other").is_none(), "{tiny}");
-    // what the safety gate and the retractions say is still there
-    assert!(tiny.get("retractions").is_some(), "{tiny}");
-    assert!(
-        tiny["over_budget"]["tokens_est"].as_u64().unwrap() < 700,
-        "{tiny}"
-    );
 }

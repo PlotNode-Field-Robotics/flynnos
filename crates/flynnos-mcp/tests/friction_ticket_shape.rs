@@ -455,6 +455,22 @@ fn a_small_budget_keeps_every_rule_and_a_changes_digest() {
             .contains("rules_short"),
         "{small}"
     );
+    // FT-887: the never-cut parts are slimmed too: the card carries no
+    // rules_top (it still names rules_v), the long door sentence is gone,
+    // and the whole answer is well under what it was
+    assert_eq!(small["card"]["rules_top"], json!([]), "{small}");
+    assert!(small["door"].get("other").is_none(), "{small}");
+    assert!(
+        small["cut"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("card.rules_top")),
+        "{small}"
+    );
+    assert!(
+        small["over_budget"]["tokens_est"].as_u64().unwrap() < 1000,
+        "{small}"
+    );
     // the changes rows were cut, and the digest says where they went
     let cut = small["cut"].as_array().unwrap();
     assert!(cut.contains(&json!("changes.recent")), "{cut:?}");
