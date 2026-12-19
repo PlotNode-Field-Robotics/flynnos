@@ -352,8 +352,72 @@ fn edges() {
     ] {
         c.eq(
             &format!("name {name} ({label})"),
-            &one(&format!("{name}=Zq7vK2mT4xPw")),
+            &one(&format!("{name}=hunter2x")),
             &format!("{name}=<secret>"),
+        );
+    }
+
+    // The plain value is kept by every other rule, so only the name decides
+    // (1373-1380 above). A name that is not secret keeps it, and a secret
+    // name hiding in the tail of one is not found by backing up (927, 1283,
+    // 1285).
+    c.eq(
+        "pwd inside a name",
+        &one("xpwd=hunter2x tail"),
+        "xpwd=hunter2x tail",
+    );
+    c.eq(
+        "pwd inside a name at the end",
+        &one("xpwd=hunter2x"),
+        "xpwd=hunter2x",
+    );
+    c.eq(
+        "quoted name, then a separator",
+        &one("x=\"password\" = hunter2x"),
+        "x=\"password\" = hunter2x",
+    );
+
+    // A value cut at the cap with the restart point inside a two-byte
+    // character (935): the scan must step to the next character.
+    {
+        let value = format!("{}{}{}", "A".repeat(155), "\u{e9}".repeat(100), "A");
+        let out = one(&format!("x={value}Ztail"));
+        c.has("cut inside a character", &out, "Ztail");
+    }
+
+    // Quoted placeholders are not redactions (1305): nothing is counted.
+    for line in [
+        "token=\"<secret>\"",
+        "password='<secret>'",
+        "token=\\\"<secret>\\\"",
+    ] {
+        let r = Scrubber::new().scrub(line);
+        c.eq(&format!("placeholder {line}"), &r.text, line);
+        c.eq(
+            &format!("placeholder count {line}"),
+            &r.redactions.total().to_string(),
+            "0",
+        );
+    }
+
+    // A look-alike letter that three layers of percent-encoding hide: the
+    // whole-line fold gets one level less than the runs (707), and the run
+    // fold must happen on the last layer (1890).
+    {
+        let t = "A1b2C3d4E5f6G7h8I9j0";
+        let mut layers = vec![format!("\u{ff47}hp_{t}")];
+        for i in 0..3 {
+            layers.push(pct(&layers[i]));
+        }
+        c.eq(
+            "look-alike under three layers",
+            &one(&format!("\u{ff41}\u{ff42} {} end", layers[3])),
+            "\u{ff41}\u{ff42} <github-token> end",
+        );
+        c.eq(
+            "look-alike under three layers, ascii line",
+            &one(&format!("tok {} end", layers[3])),
+            "tok <github-token> end",
         );
     }
 
