@@ -2662,3 +2662,111 @@ fn words_load_and_match_at_word_starts() {
     // Hostile text never panics a words match.
     assert!(!hit(&"\u{0}é\u{1F600}".repeat(9000)));
 }
+
+/// FT-1167: every way of putting a user into (or taking one out of) sudo,
+/// wheel or admin fires new_sudo_user, as a bare line and inside a sudo log
+/// line; creating a group or a user, or touching another group, does not.
+#[test]
+fn new_sudo_user_catches_every_membership_command() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let fires = |msg: &str| {
+        p.matching(&ev(Source::Journal, msg), &ctx)
+            .contains(&"new_sudo_user")
+    };
+    for g in ["sudo", "wheel", "admin"] {
+        for cmd in [
+            format!("useradd -m -G docker,{g} bob"),
+            format!("usermod -aG docker,{g} bob"),
+            format!("usermod -aG {g} bob"),
+            format!("usermod -G {g},docker bob"),
+            format!("usermod --append --groups {g} bob"),
+            format!("usermod --append --groups docker,{g} bob"),
+            format!("adduser bob {g}"),
+            format!("gpasswd -a bob {g}"),
+            format!("gpasswd -M bob,eve {g}"),
+            format!("gpasswd --add bob {g}"),
+            format!("gpasswd --members bob,eve {g}"),
+            format!("op=add-user-to-group acct=\"bob\" grp=\"{g}\""),
+            format!("gpasswd -d bob {g}"),
+            format!("gpasswd --delete bob {g}"),
+            format!("deluser bob {g}"),
+            format!("op=delete-user-from-group acct=\"bob\" grp=\"{g}\""),
+            format!("op=del-user-from-group acct=\"bob\" grp=\"{g}\""),
+        ] {
+            assert!(fires(&cmd), "must fire on {cmd:?}");
+            let logged = format!(
+                "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
+            );
+            assert!(fires(&logged), "must fire on {logged:?}");
+        }
+    }
+    for cmd in [
+        "groupadd x",
+        "groupadd docker",
+        "useradd -m carol",
+        "useradd -m -G docker carol",
+        "usermod -aG docker bob",
+        "usermod --append --groups docker bob",
+        "adduser carol",
+        "adduser bob docker",
+        "gpasswd -a bob docker",
+        "gpasswd -M bob,eve docker",
+        "op=add-user-to-group acct=\"bob\" grp=\"docker\"",
+        "apt update",
+    ] {
+        assert!(!fires(cmd), "must not fire on {cmd:?}");
+        let logged = format!(
+            "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
+        );
+        assert!(!fires(&logged), "must not fire on {logged:?}");
+    }
+}
+
+/// The wildcard and `vars` syntax of `words`, and what is refused at load.
+#[test]
+fn words_wildcards_and_vars() {
+    let toml = |m: &str| {
+        format!(
+            "[playbook.t]\nmatch = {m}\nseverity = \"low\"\nexplain = \"x\"\nremedy = [\"record:t\"]\nmode = \"observe\"\n"
+        )
+    };
+    let load = |m: &str| playbook::parse(&toml(m));
+    let pb = load(
+        r#"{ source = "kernel", vars = { g = ["qq", "zz"] }, words = ["go * {g}|spin ** {g}"] }"#,
+    )
+    .expect("loads")
+    .remove(0);
+    let roles = BTreeSet::new();
+    let hit = |msg: &str| pb.matcher.matches(&ev(Source::Kmsg, msg), &roles);
+    assert!(hit("go home qq"));
+    assert!(hit("Please GO x,y zz now"));
+    assert!(hit("spin round and round zz"));
+    assert!(hit("spin x 'qq'"), "quotes are ignored");
+    assert!(!hit("go qq"), "a token is needed between");
+    assert!(!hit("go home and away qq"), "* is one token");
+    assert!(!hit("go home c"));
+    assert!(
+        !hit(&format!("spin {} a", "x".repeat(400))),
+        "** reaches 256"
+    );
+    assert!(!hit(&"go ".repeat(9000)));
+    assert!(load(r#"{ words = ["* a"] }"#).is_err());
+    assert!(load(r#"{ words = ["a *"] }"#).is_err());
+    assert!(load(r#"{ words = ["a *b"] }"#).is_err());
+    assert!(load(r#"{ words = ["a***b"] }"#).is_err());
+    assert!(load(r#"{ words = ["a****b"] }"#).is_err());
+    assert!(load(r#"{ words = ["a * * b"] }"#).is_ok());
+    assert!(load(r#"{ vars = { g = [] }, words = ["{g} x"] }"#).is_err());
+    assert!(load(r#"{ vars = { G = ["a"] }, words = ["{g} x"] }"#).is_err());
+    assert!(load(r#"{ vars = { g = ["a|b"] }, words = ["{g} x"] }"#).is_err());
+    let many: Vec<String> = (0..9).map(|i| format!("v{i}")).collect();
+    let alts = "{g} {h}";
+    assert!(
+        load(&format!(
+            r#"{{ vars = {{ g = {many:?}, h = {many:?} }}, words = ["{alts}"] }}"#
+        ))
+        .is_err(),
+        "81 expanded alternatives are too many"
+    );
+}
