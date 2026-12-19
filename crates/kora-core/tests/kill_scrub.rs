@@ -129,6 +129,7 @@ fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        diag(l, &r.text);
         fnv(h, &r.text);
         fnv(
             h,
@@ -137,6 +138,28 @@ fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
         outs.push(r.text);
     }
     outs
+}
+
+fn diag(l: &str, out: &str) {
+    // TEMP (FT-1212): list lines with a 20+ hex run next to '+' or '/'.
+    let b = l.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_hexdigit() {
+            let st = i;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            let near = (st > 0 && matches!(b[st - 1], b'+' | b'/'))
+                || (i < b.len() && matches!(b[i], b'+' | b'/'));
+            if i - st >= 20 && near {
+                eprintln!("DIAG {l:?} -> {out:?}");
+                return;
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn one(h: &mut u64, line: &str) -> String {
