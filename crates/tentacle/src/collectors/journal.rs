@@ -114,8 +114,31 @@ pub fn level_word(msg: &str) -> Option<Severity> {
     if toks.peek().is_some_and(|t| is_offset(t)) {
         toks.next();
     }
-    let t = toks.next()?;
-    let t = t.trim_start_matches('[').trim_end_matches([']', ':']);
+    let raw = toks.next()?;
+    // Servarr file-style lines: `2026-01-02 03:04:05.6|Warn|Component|msg`.
+    if let Some((first, rest)) = raw.split_once('|')
+        && is_clock(first)
+        && let Some(level) = rest.split('|').next()
+    {
+        return servarr_level(level);
+    }
+    let bracketed = raw.starts_with('[') && raw.trim_end_matches(':').ends_with(']');
+    let t = raw.trim_start_matches('[').trim_end_matches([']', ':']);
+    // Servarr (Sonarr, Radarr, Prowlarr) console lines: `[Warn] HttpClient: ...`.
+    // Title case, in brackets only, so prose never matches.
+    if bracketed && let Some(s) = servarr_level(t) {
+        return Some(s);
+    }
+    // qBittorrent: `(W) 2026-01-02T03:04:05 - ...` (N normal, I info, W warning,
+    // C critical). The level comes first, in parentheses.
+    if let Some(c) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        match c {
+            "I" | "N" => return Some(Severity::Info),
+            "W" => return Some(Severity::Warning),
+            "C" => return Some(Severity::Critical),
+            _ => {}
+        }
+    }
     Some(match t {
         "TRACE" | "DEBUG" | "VRB" | "DBG" => Severity::Debug,
         "INFO" | "INF" => Severity::Info,
@@ -123,6 +146,18 @@ pub fn level_word(msg: &str) -> Option<Severity> {
         "WARNING" | "WARN" | "WRN" => Severity::Warning,
         "ERROR" | "ERR" => Severity::Error,
         "CRITICAL" | "FATAL" | "FTL" => Severity::Critical,
+        _ => return None,
+    })
+}
+
+/// A Servarr level name (`Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal`).
+fn servarr_level(t: &str) -> Option<Severity> {
+    Some(match t {
+        "Trace" | "Debug" => Severity::Debug,
+        "Info" => Severity::Info,
+        "Warn" => Severity::Warning,
+        "Error" => Severity::Error,
+        "Fatal" => Severity::Critical,
         _ => return None,
     })
 }
@@ -650,6 +685,33 @@ mod level_tests {
         assert_eq!(
             entry("syslog", "3", false, "INFO fake").event.severity,
             Severity::Error
+        );
+    }
+
+    #[test]
+    fn app_level_forms_set_the_forwarded_severity() {
+        for (m, want) in [
+            ("[Error] Cardigann: indexer failed", Severity::Error),
+            ("[Warn] HttpClient: HTTP Error", Severity::Warning),
+            ("[Fatal] Bootstrap: dead", Severity::Critical),
+            ("[Info] Bootstrap: started", Severity::Info),
+            ("[Debug] x", Severity::Debug),
+            ("2026-01-02 03:04:05.6|Warn|Comp|msg", Severity::Warning),
+            ("(W) 2026-01-02T03:04:05 - banned", Severity::Warning),
+            ("(C) 2026-01-02T03:04:05 - io", Severity::Critical),
+            ("(N) 2026-01-02T03:04:05 - started", Severity::Info),
+            (
+                "2026-01-02T03:04:05Z WARN [dns] retrying",
+                Severity::Warning,
+            ),
+            ("2026-01-02T03:04:05Z ERROR [vpn] down", Severity::Error),
+        ] {
+            // The docker journald driver: priority 6 for every line.
+            assert_eq!(entry("journal", "6", true, m).event.severity, want, "{m}");
+        }
+        assert_eq!(
+            entry("journal", "6", true, "Warn me later").event.severity,
+            Severity::Info
         );
     }
 }

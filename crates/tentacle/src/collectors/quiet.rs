@@ -299,14 +299,19 @@ impl Quiet {
                     .is_some_and(|i| HA_CONTAINER_IDENTIFIERS.iter().any(|g| matches(g, i))))
     }
 
-    /// The severity the drop checks use. Outside an HA app it is the
-    /// event's own. In one, a container line at error (the stream's level,
-    /// which every stdout and stderr line gets) counts as the level the
-    /// message names, or info when it names none. Anything else, including
-    /// a real warning, keeps its level.
+    /// The severity the drop checks use. In an HA app a container line at
+    /// error (the stream's level, which every stdout and stderr line gets)
+    /// counts as the level the message names, or info when it names none.
+    /// On any platform a container line or a warn-only app's line takes the
+    /// level its message names, and keeps the event's own level when it
+    /// names none (FT-1119: Servarr `[Warn]`, qBittorrent `(W)`, gluetun
+    /// `WARN` on a plain Linux box). Anything else, including a real
+    /// warning from another source, keeps its level.
     fn effective_severity(&self, e: &Event) -> Severity {
         if self.ha_app && e.severity == Severity::Error && Self::is_container_line(e) {
             level_word(&e.message).unwrap_or(Severity::Info)
+        } else if Self::is_container_line(e) || self.is_warn_only_app(e) {
+            level_word(&e.message).unwrap_or(e.severity)
         } else {
             e.severity
         }
@@ -991,5 +996,87 @@ mod tests {
         ] {
             assert!(!q.drops(&sup(sev, m)), "{m}");
         }
+    }
+
+    /// A warn-only container line as the NUC's journald driver writes it:
+    /// priority 6 whatever the line says.
+    fn nuc(name: &str, msg: &str) -> Event {
+        Event::new("DV-0", Source::Journal, 1, Severity::Info, msg)
+            .with_container(name)
+            .with_field("identifier", name)
+            .with_field("transport", "journal")
+    }
+
+    #[test]
+    fn warn_only_containers_keep_their_named_warnings_on_a_plain_box() {
+        let q = quiet().with_warn_only_apps(
+            [
+                "jellyfin",
+                "qbittorrent",
+                "sonarr",
+                "radarr",
+                "gluetun",
+                "prowlarr",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        let kept = [
+            ("prowlarr", "[Error] Cardigann: indexer failed"),
+            ("prowlarr", "[Warn] HttpClient: HTTP Error - Res: 503"),
+            ("sonarr", "[Warn] DownloadClientCheck: slow"),
+            ("radarr", "[Fatal] Bootstrap: cannot start"),
+            ("sonarr", "2026-01-02 03:04:05.6|Warn|ImportDecisionMaker|x"),
+            ("qbittorrent", "(W) 2026-01-02T03:04:05 - Peer banned"),
+            ("qbittorrent", "(C) 2026-01-02T03:04:05 - I/O error"),
+            ("gluetun", "2026-01-02T03:04:05Z WARN [dns] retrying"),
+            ("gluetun", "2026-01-02T03:04:05Z ERROR [vpn] tunnel down"),
+            (
+                "jellyfin",
+                "[2026-01-02 03:04:05.678 +00:00] [WRN] [3] App: slow",
+            ),
+            (
+                "jellyfin",
+                "[2026-01-02 03:04:05.678 +00:00] [ERR] [3] App: boom",
+            ),
+        ];
+        for (app, m) in kept {
+            assert!(!q.drops(&nuc(app, m)), "{m}");
+        }
+        let dropped = [
+            ("prowlarr", "[Info] Bootstrap: started"),
+            ("prowlarr", "[Debug] x"),
+            ("sonarr", "[Trace] x"),
+            ("radarr", "2026-01-02 03:04:05.6|Info|Housekeeper|ran"),
+            ("qbittorrent", "(N) 2026-01-02T03:04:05 - WebUI started"),
+            ("qbittorrent", "(I) 2026-01-02T03:04:05 - detail"),
+            ("gluetun", "2026-01-02T03:04:05Z INFO [vpn] connected"),
+            ("gluetun", "2026-01-02T03:04:05Z DEBUG [x] y"),
+            (
+                "jellyfin",
+                "[2026-01-02 03:04:05.678 +00:00] [INF] [3] App: ok",
+            ),
+            // No level word: the stream's level (info here) stands.
+            ("sonarr", "plain text, no level"),
+        ];
+        for (app, m) in dropped {
+            assert!(q.drops(&nuc(app, m)), "{m}");
+        }
+        // Prose that merely starts with the word is not a level.
+        assert_eq!(level_word("Warn me later"), None);
+        assert_eq!(level_word("Error budget left"), None);
+    }
+
+    #[test]
+    fn the_named_level_wins_on_a_plain_box_for_events_not_yet_re_levelled() {
+        let q = quiet().with_warn_only_apps(vec!["sonarr".into()]);
+        // An event whose stream level is error but whose line says Info.
+        let mut e = nuc("sonarr", "[Info] Housekeeping done");
+        e.severity = Severity::Error;
+        assert!(q.drops(&e));
+        // A level-less error line stays an error.
+        let mut e = nuc("sonarr", "boom");
+        e.severity = Severity::Error;
+        assert!(!q.drops(&e));
     }
 }
