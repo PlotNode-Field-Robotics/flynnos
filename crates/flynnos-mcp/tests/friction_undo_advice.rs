@@ -332,3 +332,52 @@ fn another_agents_later_link_refuses_the_undo_of_a_create_and_stays() {
     let g = a.ok("get", json!({"ids":[other], "view":"work"}));
     assert!(g.to_string().contains(&lk), "{g}");
 }
+
+/// FT-1004: the later-link check judges the session as well as the agent:
+/// the same agent in another session made the link, so the undo of the
+/// create is refused naming that link, and the link stays.
+#[test]
+fn the_same_agents_other_session_link_refuses_the_undo_of_a_create() {
+    let core = core_of(rich_schema());
+    let session = |n: &str| flynnos_mcp::Ident {
+        actor: Some(flynnos_items::model::Actor {
+            agent: "a".into(),
+            session: n.into(),
+        }),
+        door: flynnos_sextant::Door::Local,
+        scopes: None,
+    };
+    let s1 = RecordingDoor::new(&core, session("a-s1"));
+    let s2 = RecordingDoor::new(&core, session("a-s2"));
+    let other = s1.make_item("task", json!({"title":"beta","status":"todo"}), "k-uf-0001");
+    let plan = s1.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"alpha","status":"todo"}}]}),
+    );
+    let made = s1.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-uf-0002"}),
+    );
+    let id = first_created(&made);
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let lp = s2.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":other,"type":"relates","to":id}]}),
+    );
+    let lk = s2.ok(
+        "apply",
+        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-uf-0003"}),
+    )["data"]["links_added"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (sc, err) = s1.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "conflict", "{sc}");
+    assert!(sc.to_string().contains(&lk), "{sc}");
+    let g = s1.ok("get", json!({"ids":[other], "view":"work"}));
+    assert!(g.to_string().contains(&lk), "{g}");
+}
