@@ -1386,6 +1386,7 @@ where
         // (`github`, not its three lists) and one read covers them all
         let floor = real_ledger;
         if floor {
+            final_trims(&mut o, &mut cut);
             let mut seen = BTreeSet::new();
             cut = cut
                 .iter()
@@ -1436,7 +1437,7 @@ where
                 // is bigger than the budget: say so instead of hiding it
                 o.push(
                     "over_budget",
-                    json!({"tokens_est": used, "why": "the parts never cut (header, safety rules, card) need more than the budget"}),
+                    json!({"tokens_est": used, "why": over_budget_why(&o, budget)}),
                 );
             }
         }
@@ -2509,6 +2510,85 @@ fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, 
     }
 }
 
+/// FT-887: the last trims at a small budget on a big ledger. Devices are two
+/// numbers; empty lists, zeros and empty strings go; so do the sentences and
+/// blocks that only repeat what the card or one read says. The card, the
+/// safety rules, the needs-Flynn rows and the retractions that wait for an
+/// ack are not touched. Each name goes in the cut list.
+fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
+    if let Some(d) = o.get("devices").cloned() {
+        let off = d.get("off").and_then(Value::as_array).map_or(0, Vec::len);
+        let up = d.get("up").cloned().unwrap_or(json!(0));
+        o.push("devices", json!({"up": up, "off_total": off}));
+    }
+    // health keeps only `safe`, and only when the card does not say it
+    let card_safe = o.get("card").and_then(|c| c.get("safe")).cloned();
+    if let Some(h) = o.get("health").cloned() {
+        if card_safe.is_some() && h.get("safe") == card_safe.as_ref() {
+            o.remove("health");
+        } else if let Some(sf) = h.get("safe") {
+            o.push("health", json!({"safe": sf}));
+        }
+        cut.push("health".to_owned());
+    }
+    for k in [
+        "model",
+        "model_v",
+        "door",
+        "home_zone",
+        "now_local",
+        "rules_note",
+    ] {
+        if o.remove(k).is_some() {
+            cut.push(k.to_owned());
+        }
+    }
+    let empty: Vec<String> = o
+        .keys()
+        .filter(|k| {
+            // the card and the rules are whole whatever they hold
+            !matches!(
+                *k,
+                "card" | "rules" | "needs_flynn" | "retractions" | "cut_read" | "cut"
+            ) && o.get(k).is_some_and(|v| {
+                v.as_array().is_some_and(Vec::is_empty)
+                    || v.as_str() == Some("")
+                    || (k.ends_with("_total") && v.as_u64() == Some(0))
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    for k in empty {
+        o.remove(&k);
+    }
+    // an empty retraction list says nothing; one with an id stays whole
+    if o.get("retractions")
+        .is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
+    {
+        o.remove("retractions");
+    }
+}
+
+/// What overflowed a budget that the never-cut parts exceed: each of them
+/// with its size, biggest first.
+fn over_budget_why(o: &Ordered, budget: usize) -> String {
+    let mut sizes: Vec<(String, usize)> = o
+        .keys()
+        .filter(|k| !matches!(*k, "cut" | "cut_read" | "over_budget"))
+        .filter_map(|k| o.get(k).map(|v| (k.to_owned(), tokens_of(&v.to_string()))))
+        .collect();
+    sizes.sort_by_key(|s| std::cmp::Reverse(s.1));
+    let top: Vec<String> = sizes
+        .iter()
+        .take(4)
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect();
+    format!(
+        "never cut, in tokens (budget {budget}): {}; the rest is one brief call away",
+        top.join(", ")
+    )
+}
+
 /// The parts [`compact_sections`] turns into counts; they share one read.
 const COMPACTED: &[&str] = &[
     "retractions",
@@ -2996,5 +3076,110 @@ mod tests {
             assert_eq!(cfg.prov_of(Some("connector"), "desk-a"), "outside");
             assert_eq!(cfg.prov_of(Some("connector"), "conn:x"), "outside");
         }
+    }
+
+    /// FT-887, from the shape of the live brief at budget 800: 13 devices (4
+    /// off) with 3 past-limit jobs, 196 dangling links, 4 blocked, the empty
+    /// lists and zeros, the model sentence, door, health and the clock.
+    #[test]
+    fn the_live_shape_loses_devices_empties_and_the_repeats() {
+        let rule = |id: &str, n: usize| {
+            json!({"id": id, "scope": "all", "src": "F-1", "str": "safety",
+                "text": "synthetic safety rule text ".repeat(n)})
+        };
+        let rules = json!([
+            rule("RL-49", 10),
+            rule("RL-51", 9),
+            rule("RL-52", 12),
+            rule("RL-55", 9),
+            rule("RL-60", 12)
+        ]);
+        let needs = json!([
+            {"id": "FT-111", "title": "synthetic ticket one: a long title that waits for the owner to decide"},
+            {"id": "FT-121", "title": "synthetic ticket two: another long title that waits for the owner"},
+            {"id": "FT-787", "title": "synthetic ticket three: a third long title that waits for the owner"},
+            {"id": "FT-859", "title": "synthetic ticket four: a fourth long title that waits for the owner"}]);
+        let card = json!({"actor": "desk-a", "card": "flynnos-card/1", "checkpoint": null,
+            "focus": null, "goal": "", "kid": "k-synth001", "marker": "m:100",
+            "rules_top": [], "rules_v": "r-synth001", "safe": "yes", "session": "s-1-synth",
+            "sig": "c3ludGhldGljLXNpZ25hdHVyZS1zeW50aGV0aWMtc2lnbmF0dXJlLXN5bnRoZXRpYy1zaWduYXR1cmUtc3ludGhldGljLXNpZ25hdHVyZQ==",
+            "t": 1_796_472_000_000_i64});
+        let jobs: Vec<Value> = (0..3)
+            .map(|i| {
+                json!({"job": format!("J-{i}"), "device": "DV-1", "state": "past_limit",
+                "exit": null, "age": "3d", "session": format!("s-{i}-synthetic")})
+            })
+            .collect();
+        let mut o = Ordered::new();
+        o.push("v", json!("brief/2"));
+        o.push("home_zone", json!("America/Phoenix"));
+        o.push("model_v", json!("mv-synth001"));
+        o.push("model", json!("model cut: get @kinds reads it; brief with budget >= 15936 brings it with every list"));
+        o.push("rules", rules.clone());
+        o.push("rules_note", json!("rules cut to fit budget 800: safety in full, the rest ids only in rules_short (get @rule/<id>); budget >= 9849, no rules_v, brings all"));
+        o.push("card", card.clone());
+        o.push("goal", json!(""));
+        o.push("health", json!({"card": "signed", "gate_mode": "warn", "safe": "yes", "verified_to": null, "why": []}));
+        o.push("door", json!({"lacks": ["upload by path (files on the box, not yours): send base64"], "this": "remote"}));
+        o.push("now_local", json!("2026-12-05T05:00:00.000-07:00"));
+        o.push("needs_flynn", needs.clone());
+        o.push("needs_flynn_total", json!(4));
+        o.push("retractions", json!(["r:12:FT-1", "r:15:FT-2"]));
+        o.push("blocked", json!([]));
+        o.push("blocked_total", json!(4));
+        o.push("dangling", json!([]));
+        o.push("dangling_total", json!(196));
+        o.push("next", json!([]));
+        o.push("stalled_total", json!(0));
+        o.push("devices", json!({"off": ["DV-4 synth-a (a long synthetic job; Synthetic Linux): off", "DV-5 synth-b", "DV-8 synth-c", "DV-14 synth-d"],
+            "total": 13, "up": 9, "your_jobs": jobs,
+            "your_jobs_use": "running ones: {\"do\":\"check\",\"job\":\"J-41\"} waits up to wait_s (default 30, at most 45) for the end"}));
+        o.push(
+            "counts",
+            json!({"idea": {"open": 30, "closed": 9}, "task": {"open": 100, "closed": 40},
+            "bug": {"open": 40, "closed": 12}}),
+        );
+        let mut cut = vec!["model".to_owned(), "rules".to_owned(), "devices".to_owned()];
+        let mut real = false;
+        drop_for_real_ledgers(&mut o, 800, &mut cut, &mut real);
+        assert!(real);
+        final_trims(&mut o, &mut cut);
+        // devices are two numbers
+        assert_eq!(o.get("devices"), Some(&json!({"up": 9, "off_total": 4})));
+        // no empty list, empty string, zero total or repeat is left
+        for k in [
+            "blocked",
+            "dangling",
+            "next",
+            "goal",
+            "health",
+            "stalled_total",
+            "model",
+            "model_v",
+            "door",
+            "home_zone",
+            "now_local",
+            "rules_note",
+        ] {
+            assert!(o.get(k).is_none(), "{k} is still there: {}", o.to_text());
+        }
+        // what stays whole: the totals that are not zero, the card, the
+        // safety rules, the needs-Flynn rows, the ack retractions
+        assert_eq!(o.get("dangling_total"), Some(&json!(196)));
+        assert_eq!(o.get("blocked_total"), Some(&json!(4)));
+        assert_eq!(o.get("card"), Some(&card));
+        assert_eq!(o.get("rules"), Some(&rules));
+        assert_eq!(o.get("needs_flynn"), Some(&needs));
+        assert_eq!(
+            o.get("retractions"),
+            Some(&json!(["r:12:FT-1", "r:15:FT-2"]))
+        );
+        // what is left is the never-cut parts plus a few lines: the rules,
+        // card and needs-Flynn rows alone are most of 1000 tokens, so the
+        // honest bound is their size and the why names them
+        let used = tokens_of(&o.to_text());
+        assert!(used <= 1500, "{used} tokens: {}", o.to_text());
+        let why = over_budget_why(&o, 800);
+        assert!(why.contains("rules") && why.contains("budget 800"), "{why}");
     }
 }
