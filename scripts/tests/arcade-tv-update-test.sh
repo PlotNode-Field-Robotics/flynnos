@@ -16,6 +16,7 @@ printf 'unsigned apk bytes\n' > "$w/apk/flynnos-tv-unsigned.apk"
 printf '2500\n' > "$w/apk/version.txt"
 printf 'synthetic keystore\n' > "$w/ks"
 printf 'synthetic-password\n' > "$w/ks.pass"
+printf 'synthetic-token\n' > "$w/gh-token"
 
 # apksigner: copies the input to --out and logs its arguments
 cat > "$w/stub/apksigner" << 'STUB'
@@ -55,6 +56,8 @@ cat > "$w/stub/gh" << 'STUB'
 #!/usr/bin/env bash
 echo "gh $*" >> "$STUB_LOG"
 [ "$1 $2" = "attestation verify" ] || exit 2
+# the real gh needs the token to verify an attestation (FT-773 review)
+[ -n "${GH_TOKEN:-}" ] || { echo "gh: no GH_TOKEN" >> "$STUB_LOG"; exit 4; }
 [ "${GH_FAIL:-0}" != 1 ]
 STUB
 chmod +x "$w/stub/apksigner" "$w/stub/adb" "$w/stub/gh"
@@ -102,7 +105,7 @@ head -n 7 "$w/tvs.list" > "$w/good.list"
 run() { # list file
   PATH="$w/stub:$PATH" ADB="$w/stub/adb" APKSIGNER="$w/stub/apksigner" GH="$w/stub/gh" STATE_DIR="$w/state" TV_LIST_FILE="$1" \
     TV_APK_DIR="$w/apk" TV_KEYSTORE="$w/ks" TV_KEYSTORE_PASS="$w/ks.pass" TV_KEY_ALIAS=synthetic \
-    TV_LISTEN_PORT="$port" LISTEN_TRIES=2 LISTEN_WAIT=0 bash "$S"
+    TV_GH_TOKEN_FILE="$w/gh-token" TV_LISTEN_PORT="$port" LISTEN_TRIES=2 LISTEN_WAIT=0 bash "$S"
 }
 
 : > "$STUB_LOG"
@@ -139,6 +142,9 @@ grep -q 'tv-kilo (refused: bad port)' <<< "$out" || no "a bad port was not refus
 ! grep -q 'touch-x\|127.0.0.9' "$STUB_LOG" || no "a refused host reached adb"
 # the build was verified (attestation) before it was signed
 grep -q 'gh attestation verify .*flynnos-tv-unsigned.apk --repo .* --signer-workflow .*firetv.yml' "$STUB_LOG" || no "the APK's attestation was not verified"
+# the token is still set when gh verifies (the fake gh fails without it), and
+# is dropped only after the verify loop
+! grep -q 'gh: no GH_TOKEN' "$STUB_LOG" || no "gh attestation verify ran without GH_TOKEN"
 # reached: alpha, bravo, delta, echo, foxtrot, juliet (six); charlie was not
 grep -q 'build 0.1.2500: reached 6, updated 2, skipped 4, failed 5' <<< "$out" || no "the result line is wrong"
 [ -s "$w/state/tv-update.log" ] || no "no log line was written"

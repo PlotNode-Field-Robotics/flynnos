@@ -82,19 +82,20 @@ flock -n 9 || { say "another run holds the lock"; exit 0; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# 1. the build: fetched, or the folder TV_APK_DIR names
+# 1. the build: fetched, or the folder TV_APK_DIR names. The token is needed by
+# gh for the download and for `gh attestation verify`; it is dropped after the
+# verify loop below, before anything is signed or sent to a TV.
+TV_GH_TOKEN_FILE=${TV_GH_TOKEN_FILE:-${CREDENTIALS_DIRECTORY:+$CREDENTIALS_DIRECTORY/gh-token}}
+if [ -n "${TV_GH_TOKEN_FILE:-}" ] && [ -f "$TV_GH_TOKEN_FILE" ]; then GH_TOKEN=$(cat "$TV_GH_TOKEN_FILE"); export GH_TOKEN; fi
 if [ -n "$TV_APK_DIR" ]; then
   src=$TV_APK_DIR
 else
   src="$work/dl"
   mkdir -p "$src"
-  TV_GH_TOKEN_FILE=${TV_GH_TOKEN_FILE:-${CREDENTIALS_DIRECTORY:+$CREDENTIALS_DIRECTORY/gh-token}}
-  if [ -n "${TV_GH_TOKEN_FILE:-}" ] && [ -f "$TV_GH_TOKEN_FILE" ]; then GH_TOKEN=$(cat "$TV_GH_TOKEN_FILE"); export GH_TOKEN; fi
   run=$("$GH" run list --repo "$REPO" --workflow firetv.yml --branch main --event push \
     --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty') || die "could not list the firetv runs"
   [ -n "$run" ] || { say "no successful firetv run on main yet"; exit 0; }
   "$GH" run download "$run" --repo "$REPO" -n flynnos-tv-unsigned -D "$src" > /dev/null || die "could not download the TV app build (run $run)"
-  unset GH_TOKEN
 fi
 [ -f "$src/flynnos-tv-unsigned.apk" ] || die "the build has no flynnos-tv-unsigned.apk"
 code=$(tr -d '[:space:]' < "$src/version.txt" 2> /dev/null || true)
@@ -109,6 +110,7 @@ for f in flynnos-tv-unsigned.apk version.txt; do
     --signer-workflow "$REPO/.github/workflows/firetv.yml" --source-ref refs/heads/main > /dev/null 2>&1 \
     || die "the TV build's attestation check failed for $f: nothing is signed or installed"
 done
+unset GH_TOKEN
 
 # 2. sign (same key as every earlier build)
 sign_args=(sign --ks "$TV_KEYSTORE" --ks-pass "file:$TV_KEYSTORE_PASS")

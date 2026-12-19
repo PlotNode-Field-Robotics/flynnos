@@ -621,7 +621,7 @@ jobs:
           if [ -n "$BASE" ]; then
             git fetch --no-tags --depth=1 origin "$BASE"
             changed=$(git diff --no-renames --name-only "$BASE" HEAD)
-            if ! grep -qE '^(apps/firetv/|\.github/workflows/(firetv|ci)\.yml$)' <<< "$changed"; then
+            if ! grep -qE '^(apps/firetv/|\.github/workflows/(firetv|firetv-build|ci)\.yml$)' <<< "$changed"; then
               firetv=false
             fi
           fi
@@ -631,13 +631,9 @@ jobs:
   firetv:
     needs: firetv-changes
     if: ${{ needs.firetv-changes.outputs.firetv == 'true' && github.event_name != 'push' }}
-    uses: ./.github/workflows/firetv.yml
-    # firetv.yml's job asks for these to attest a main build; a called workflow
-    # may not ask for more than its caller grants. Pull request builds are not attested.
+    uses: ./.github/workflows/firetv-build.yml
     permissions:
       contents: read
-      id-token: write
-      attestations: write
 
   # Pull requests run chromium-1440 and chromium-390 (no webkit); the merge queue
   # and manual runs run all four Playwright projects. Not on a push to main: the
