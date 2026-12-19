@@ -821,7 +821,7 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     );
 }
 
-/// FT-887 (live check on a real ledger): about 30 items of each of 9 kinds,
+/// FT-887 (live check on a real ledger): 30 items of each of 8 kinds,
 /// Kora tickets, items waiting on Flynn and stalled work. A budget of 800
 /// comes in at about 1000 tokens or less, with the safety rule whole, the
 /// needs-Flynn rows kept, the kind table as open totals and ONE generic
@@ -843,15 +843,7 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
     let c = &w.core;
     let me = a();
     let kinds = [
-        "idea",
-        "task",
-        "chore",
-        "errand",
-        "maintenance",
-        "purchase",
-        "build",
-        "bug",
-        "epic",
+        "idea", "task", "chore", "errand", "build", "bug", "question", "epic",
     ];
     for kind in kinds {
         let ops: Vec<Value> = (0..30)

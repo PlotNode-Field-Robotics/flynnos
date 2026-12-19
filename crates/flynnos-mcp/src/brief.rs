@@ -2446,7 +2446,17 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, real: &mut 
 /// in the cut list and all of it is one `brief` call away.
 fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, real: &mut bool) {
     let tight = |o: &Ordered| tokens_of(&o.to_text()) > budget + budget / 4;
-    if !tight(o) {
+    // only a big ledger (100 or more open items) gets this
+    let open: u64 = o
+        .get("counts")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.values()
+                .map(|v| v.get("open").and_then(Value::as_u64).unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0);
+    if open < 100 || !tight(o) {
         return;
     }
     *real = true;
