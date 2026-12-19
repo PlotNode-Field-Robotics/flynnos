@@ -17,6 +17,8 @@ pub enum CallError {
     Auth,
     /// 429, or Workers AI's daily free allowance is used up.
     Limited,
+    /// 410: Cloudflare retired the model.
+    Retired,
     /// Any other HTTP status.
     Http(u16),
     /// The answer was JSON but held no reply text in a shape we read.
@@ -31,6 +33,7 @@ impl CallError {
         match self {
             CallError::Auth => "http 401/403".into(),
             CallError::Limited => "http 429".into(),
+            CallError::Retired => "model retired by Cloudflare: set kora.explain_model".into(),
             CallError::Http(c) => format!("http {c}"),
             CallError::Shape => "shape".into(),
             CallError::Other(m) if m.starts_with("network error") => "network".into(),
@@ -44,6 +47,7 @@ impl std::fmt::Display for CallError {
         match self {
             CallError::Auth => f.write_str("the token was refused"),
             CallError::Limited => f.write_str("rate limited"),
+            CallError::Retired => f.write_str("model retired by Cloudflare"),
             CallError::Http(c) => write!(f, "HTTP {c}"),
             CallError::Shape => f.write_str("reply has no text"),
             CallError::Other(m) => f.write_str(m),
@@ -56,38 +60,75 @@ pub trait Completer {
     fn complete(&mut self, prompt: &Prompt) -> Result<String, CallError>;
 }
 
-/// The reply text out of a Workers AI JSON answer. The API answers
-/// `{"result":{"response":"..."}}` for older models and an OpenAI-style
-/// `{"result":{"choices":[{"message":{"content":"..."}}]}}` for newer ones.
-pub fn reply_text(body: &serde_json::Value) -> Option<String> {
-    let r = body.get("result")?;
-    let text = |v: &serde_json::Value| -> Option<String> {
-        v.as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
+/// The text of one message `content`: a string, or a list of parts
+/// (`"text"` strings or `{"type":"text","text":"..."}` objects). Parts whose
+/// type names reasoning or thinking are dropped, so they never reach an
+/// incident.
+fn content_text(v: &serde_json::Value) -> Option<String> {
+    let s = match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                match p {
+                    serde_json::Value::String(t) => out.push_str(t),
+                    serde_json::Value::Object(o) => {
+                        let ty = o.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                        let ty = ty.to_ascii_lowercase();
+                        if ty.contains("reason") || ty.contains("think") || ty.contains("thought") {
+                            continue;
+                        }
+                        if let Some(t) = o.get("text").and_then(|t| t.as_str()) {
+                            out.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => return None,
     };
-    if let Some(s) = r.get("response").and_then(text) {
+    if s.trim().is_empty() { None } else { Some(s) }
+}
+
+/// The reply text out of a Workers AI JSON answer. Documented shapes: the
+/// OpenAI-style `{"result":{"choices":[{"message":{"content":...}}]}}` that
+/// gemma-4-26b-a4b-it answers (REST wraps the model output in `result`; the
+/// bare model output without the wrapper is read too), and
+/// `{"result":{"response":"..."}}` for older models. `content` may be a
+/// string or a list of parts. Reasoning fields (`reasoning`,
+/// `reasoning_content`) are never read, and think blocks inside the text are
+/// stripped later by the answer check.
+pub fn reply_text(body: &serde_json::Value) -> Option<String> {
+    let r = body.get("result").unwrap_or(body);
+    if let Some(s) = r.get("response").and_then(content_text) {
         return Some(s);
     }
-    // a reasoning model may put its thinking in `reasoning_content` or
-    // `reasoning`; only `content` (or `text`) is the answer
     let c = r.get("choices")?.get(0)?;
     c.get("message")
         .and_then(|m| m.get("content"))
-        .and_then(text)
-        .or_else(|| c.get("text").and_then(text))
+        .and_then(content_text)
+        .or_else(|| c.get("text").and_then(content_text))
 }
 
-/// The request body for one call.
-pub fn request_body(prompt: &Prompt) -> serde_json::Value {
-    serde_json::json!({
+/// The request body for one call. A gemma-4 model reasons by default and the
+/// thinking can use the whole token allowance, leaving no answer (a "shape"
+/// failure), so thinking is turned off for it (the documented
+/// `chat_template_kwargs.enable_thinking`).
+pub fn request_body(prompt: &Prompt, model: &str) -> serde_json::Value {
+    let mut b = serde_json::json!({
         "messages": [
             {"role": "system", "content": prompt.system},
             {"role": "user", "content": prompt.user},
         ],
         "max_tokens": 1024,
         "temperature": 0.2,
-    })
+    });
+    if model.contains("gemma-4") {
+        b["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
+    b
 }
 
 /// An account id as the API gives it: 32 hex characters. Anything else is
@@ -225,6 +266,7 @@ mod net {
         fn status_error(status: u16) -> CallError {
             match status {
                 401 | 403 => CallError::Auth,
+                410 => CallError::Retired,
                 429 => CallError::Limited,
                 s => CallError::Http(s),
             }
@@ -277,7 +319,7 @@ mod net {
     impl Completer for WorkersAi {
         fn complete(&mut self, prompt: &Prompt) -> Result<String, CallError> {
             let account = self.account_id()?;
-            let body = serde_json::to_vec(&request_body(prompt))
+            let body = serde_json::to_vec(&request_body(prompt, &self.model))
                 .map_err(|_| CallError::Other("request not built".into()))?;
             let resp = self
                 .agent
@@ -315,6 +357,44 @@ mod tests {
         // thinking only, no answer: not a reply
         let t = json!({"result": {"choices": [{"message": {"content": null, "reasoning_content": "hm"}}]}});
         assert_eq!(reply_text(&t), None);
+        // bare model output without the REST wrapper
+        let bare = json!({"id": "x", "choices": [{"message": {"content": "bare"}}]});
+        assert_eq!(reply_text(&bare).as_deref(), Some("bare"));
+    }
+
+    #[test]
+    fn content_parts_are_joined_and_reasoning_parts_are_dropped() {
+        let p = json!({"result": {"choices": [{"message": {"content": [
+            {"type": "reasoning", "text": "secret thinking"},
+            {"type": "text", "text": "WHAT: a. "},
+            "CAUSE: b.",
+            {"type": "thinking", "text": "more thinking"}
+        ], "reasoning": "also thinking"}}]}});
+        assert_eq!(reply_text(&p).as_deref(), Some("WHAT: a. CAUSE: b."));
+        let only = json!({"result": {"choices": [{"message": {"content": [
+            {"type": "reasoning", "text": "x"}
+        ]}}]}});
+        assert_eq!(reply_text(&only), None);
+    }
+
+    #[test]
+    fn gemma_4_gets_thinking_off_and_others_do_not() {
+        let p = Prompt {
+            system: "s".into(),
+            user: "u".into(),
+        };
+        let g = request_body(&p, "@cf/google/gemma-4-26b-a4b-it");
+        assert_eq!(g["chat_template_kwargs"]["enable_thinking"], false);
+        let o = request_body(&p, "@cf/meta/llama-3.1-8b-instruct");
+        assert!(o.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn a_410_is_the_retired_model_reason() {
+        assert_eq!(
+            CallError::Retired.class(),
+            "model retired by Cloudflare: set kora.explain_model"
+        );
     }
 
     #[test]

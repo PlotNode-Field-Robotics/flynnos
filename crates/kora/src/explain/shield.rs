@@ -250,14 +250,27 @@ impl Reject {
     }
 }
 
+/// Think blocks a model may put in its text: `<think>`, `<thinking>`,
+/// `<thought>` and gemma's `<|channel>thought ... <channel|>`.
+const THINK_PAIRS: [(&str, &str); 4] = [
+    ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
+    ("<thought>", "</thought>"),
+    ("<|channel>", "<channel|>"),
+];
+
 fn strip_think(s: &str) -> String {
     let mut out = s.to_string();
-    while let Some(a) = out.find("<think>") {
-        match out[a..].find("</think>") {
-            Some(b) => out.replace_range(a..a + b + "</think>".len(), ""),
-            None => {
-                out.truncate(a);
-            }
+    // the earliest opening tag of any kind, until none is left
+    while let Some((a, close)) = THINK_PAIRS
+        .iter()
+        .filter_map(|(o, c)| out.find(o).map(|a| (a, *c)))
+        .min_by_key(|(a, _)| *a)
+    {
+        match out[a..].find(close) {
+            Some(b) => out.replace_range(a..a + b + close.len(), ""),
+            // never closed: the rest is thinking, fail closed
+            None => out.truncate(a),
         }
     }
     out
