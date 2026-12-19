@@ -714,4 +714,34 @@ mod level_tests {
             Severity::Info
         );
     }
+
+    #[test]
+    fn a_plain_unit_stdout_line_takes_its_bracketed_level_like_any_level_word() {
+        // Chosen behaviour: any service's own stdout (not only a container's)
+        // takes the level it names, as upper-case words already do. The
+        // stream level stands when no level is named, and kernel and syslog
+        // lines never take it.
+        assert_eq!(
+            entry("stdout", "6", false, "[Warn] cache is cold")
+                .event
+                .severity,
+            Severity::Warning
+        );
+        assert_eq!(
+            entry("stdout", "3", false, "[Info] cache warmed")
+                .event
+                .severity,
+            Severity::Info
+        );
+        assert_eq!(
+            entry("stdout", "3", false, "cache is cold").event.severity,
+            Severity::Error
+        );
+        assert_eq!(
+            entry("syslog", "6", false, "[Warn] cache is cold")
+                .event
+                .severity,
+            Severity::Info
+        );
+    }
 }
