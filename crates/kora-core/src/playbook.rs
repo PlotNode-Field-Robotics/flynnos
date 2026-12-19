@@ -25,6 +25,25 @@
 //! must not match (an event with no unit passes), and `not_device_role`, a
 //! role the device and the things the event is about must not have.
 //!
+//! **Words** (FT-1167, FT-1168) match meaning instead of exact wording:
+//! `words` is a list, every entry must be present in the message, and an
+//! entry may offer alternatives split by `|` (`"die|died|exit"`). A word is
+//! found regardless of case and only at the start of a word, so `die` finds
+//! `died` but not `exec_die` or `studied`. `not_words` rejects the event if
+//! any of its alternatives is present. Words work with or without a
+//! `template` glob, and a prefix, a timestamp, extra `pid=` fields or a
+//! different word order do not stop them. Quote marks are ignored for `words`.
+//! A word may end in `$` (the group name must be a whole word: `sudo$` is not
+//! `sudoers`), hold `*` (one to four tokens) and `**` (anything, up to 256
+//! characters),
+//! and a match may declare `vars = { g = ["sudo", "wheel"] }`, in which `{g}`
+//! stands for each value in turn. A container's own name is blanked
+//! out of the line first, as a whole token (a container called `die-x` is not
+//! a die, and one called `ex` does not eat `exited`), and
+//! `not_words` sees only what comes before the first quote, with every
+//! `key=value` value blanked (`{q}` in a `not_words` entry stands for a
+//! blanked part), so a value an attacker chooses can never hide an event.
+//!
 //! **Actions** are written `verb:arg:arg`. The verb must be on the fixed
 //! allowlist [`ACTION_VERBS`] and a confirm check on [`CHECKS`]; this is
 //! checked when the playbook loads. Arguments may hold `{field}`
@@ -332,6 +351,11 @@ pub struct Match {
     pub source: Option<Source>,
     /// A glob on the scrubbed message.
     pub template: Option<String>,
+    /// Words every one of which must be in the message (lower case; each
+    /// entry is a list of alternatives, one of which must be there).
+    pub words: Vec<Vec<String>>,
+    /// Words none of which may be in the message (lower case).
+    pub not_words: Vec<String>,
     /// A glob on the unit.
     pub unit: Option<String>,
     /// A glob on the container.
@@ -392,10 +416,340 @@ impl Match {
         {
             return false;
         }
+        if (!self.words.is_empty() || !self.not_words.is_empty()) && !self.words_hold(e) {
+            return false;
+        }
         self.fields
             .iter()
             .all(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
     }
+
+    /// Do `words` and `not_words` hold for the event's message? The event's
+    /// container name is blanked first (a container may be called `die-x`
+    /// or `unhealthy-app`), so only the line's own wording counts.
+    fn words_hold(&self, e: &Event) -> bool {
+        let mut text: String = e
+            .message
+            .chars()
+            .take(glob::MAX_TEXT)
+            .map(|c| if c == MASK { ' ' } else { c })
+            .collect::<String>()
+            .to_lowercase();
+        if let Some(name) = e.container.as_deref().map(str::to_lowercase) {
+            blank_name(&mut text, &name);
+        }
+        // Quote marks are not wording: `add 'bob' to group 'sudo'` and
+        // `add bob to group sudo` are the same line for `words`.
+        let plain: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\'' | '"' | '`'))
+            .collect();
+        if !self
+            .words
+            .iter()
+            .all(|alts| alts.iter().any(|w| has_word(&plain, w)))
+        {
+            return false;
+        }
+        if self.not_words.is_empty() {
+            return true;
+        }
+        // Whatever follows a quote, and every `key=value` value, can be
+        // chosen by an attacker, so `not_words` never sees it.
+        let masked = mask_values(&text);
+        !self.not_words.iter().any(|w| has_word(&masked, w))
+    }
+}
+
+/// Blank the last whole-token occurrence of a container `name` in `text`
+/// (the event's own `container <action> <name>` puts the name after the
+/// action). A token is delimited by anything but a letter, digit, `_`, `-`
+/// or `.`, so a container called `ex`, `it`, `health` or `die` never eats
+/// part of `exited`, `unhealthy` or `died`.
+fn blank_name(text: &mut String, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let last = text
+        .rmatch_indices(name)
+        .find(|(i, _)| {
+            !text[..*i].chars().next_back().is_some_and(name_char)
+                && !text[i + name.len()..].chars().next().is_some_and(name_char)
+        })
+        .map(|(i, _)| i);
+    if let Some(i) = last {
+        text.replace_range(i..i + name.len(), &MASK.to_string());
+    }
+}
+
+/// The stand-in for a masked value. A private-use character, scrubbed from
+/// the text first so a log line cannot contain one itself; write it `{q}` in
+/// a `not_words` entry.
+pub const MASK: char = '\u{E000}';
+
+/// What `not_words` may see of a line: everything before the first quote
+/// (`'`, `"` or a backtick; the rest, balanced or not, is replaced by one
+/// [`MASK`]) with every `key=value` value replaced by [`MASK`]. A value an
+/// attacker chooses, with quotes, spaces or phrases in it, therefore can
+/// never forge or satisfy an exclusion.
+fn mask_values(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            out.push(MASK);
+            break;
+        } else if c == '=' {
+            out.push('=');
+            i += 1;
+            while chars.get(i).is_some_and(|&n| {
+                !n.is_whitespace() && n != ',' && n != ')' && n != '\'' && n != '"' && n != '`'
+            }) {
+                i += 1;
+            }
+            out.push(MASK);
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Is `word` (lower case) in `text` (lower case) starting at the start of a
+/// word? A word starts after anything that is not a letter, a digit or `_`.
+fn has_word(text: &str, word: &str) -> bool {
+    let (word, end_b) = split_end(word);
+    if word.contains('*') {
+        return has_pattern(text, word, end_b);
+    }
+    let needs_boundary = word.chars().next().is_some_and(|c| c.is_alphanumeric());
+    text.match_indices(word).any(|(i, _)| {
+        (!needs_boundary
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_')))
+            && (!end_b || ends_word(text, i + word.len()))
+    })
+}
+
+/// A word ending in `$` must also end a word: the next character is not a
+/// letter, a digit, `_` or `-` (so `sudo$` is `sudo` but not `sudoers`).
+fn split_end(word: &str) -> (&str, bool) {
+    match word.strip_suffix('$') {
+        Some(w) if !w.is_empty() => (w, true),
+        _ => (word, false),
+    }
+}
+
+fn ends_word(text: &str, pos: usize) -> bool {
+    text[pos..]
+        .chars()
+        .next()
+        .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
+}
+
+/// One piece of a word with wildcards.
+#[derive(Debug, PartialEq, Eq)]
+enum Seg {
+    /// Literal text.
+    Lit(String),
+    /// `*`: one to four tokens, each a run of characters that are not white
+    /// space, one space apart.
+    Tok,
+    /// `**`: anything, up to [`ANY_WINDOW`] characters before the next literal.
+    Any,
+}
+
+/// How far `**` may reach.
+const ANY_WINDOW: usize = 256;
+
+/// Split a word with `*` and `**` into segments, and check its shape: it
+/// starts and ends with a literal, wildcards are never adjacent, and a `*`
+/// is followed by a literal that starts with white space (so a token is
+/// always one whole token).
+fn compile_word(word: &str) -> Result<Vec<Seg>, String> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut segs = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            if !lit.is_empty() {
+                segs.push(Seg::Lit(std::mem::take(&mut lit)));
+            }
+            if chars.get(i + 1) == Some(&'*') {
+                segs.push(Seg::Any);
+                i += 2;
+            } else {
+                segs.push(Seg::Tok);
+                i += 1;
+            }
+        } else {
+            lit.push(chars[i]);
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        segs.push(Seg::Lit(lit));
+    }
+    let bad = |m: &str| Err(format!("word {word:?}: {m}"));
+    if !matches!(segs.first(), Some(Seg::Lit(_))) || !matches!(segs.last(), Some(Seg::Lit(_))) {
+        return bad("a wildcard word starts and ends with text");
+    }
+    for w in segs.windows(2) {
+        match (&w[0], &w[1]) {
+            (Seg::Lit(_), Seg::Lit(_)) => return bad("two pieces of text in a row"),
+            (Seg::Tok | Seg::Any, Seg::Tok | Seg::Any) => return bad("two wildcards in a row"),
+            (Seg::Tok, Seg::Lit(l)) if !l.starts_with(char::is_whitespace) => {
+                return bad("text after * must start with a space");
+            }
+            _ => {}
+        }
+    }
+    Ok(segs)
+}
+
+/// Does a word with wildcards occur in `text`, starting at the start of a word?
+fn has_pattern(text: &str, word: &str, end_b: bool) -> bool {
+    let Ok(segs) = compile_word(word) else {
+        return false;
+    };
+    let Some(Seg::Lit(first)) = segs.first() else {
+        return false;
+    };
+    let needs_boundary = first.chars().next().is_some_and(|c| c.is_alphanumeric());
+    text.match_indices(first.as_str()).any(|(i, _)| {
+        (!needs_boundary
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_')))
+            && seg_match(text, i + first.len(), &segs[1..], end_b)
+    })
+}
+
+fn seg_match(text: &str, pos: usize, segs: &[Seg], end_b: bool) -> bool {
+    match segs.first() {
+        None => !end_b || ends_word(text, pos),
+        Some(Seg::Lit(l)) => {
+            text[pos..].starts_with(l.as_str()) && seg_match(text, pos + l.len(), &segs[1..], end_b)
+        }
+        Some(Seg::Tok) => {
+            // One to four tokens, one space apart; try each length.
+            let mut end = pos;
+            for n in 0..MAX_TOK_RUN {
+                if n > 0 {
+                    // One space, then the next token must start.
+                    if !text[end..].starts_with(' ')
+                        || text[end + 1..]
+                            .chars()
+                            .next()
+                            .is_none_or(char::is_whitespace)
+                    {
+                        return false;
+                    }
+                    end += 1;
+                }
+                let run = text[end..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(text.len() - end);
+                if run == 0 {
+                    return false;
+                }
+                end += run;
+                if seg_match(text, end, &segs[1..], end_b) {
+                    return true;
+                }
+            }
+            false
+        }
+        Some(Seg::Any) => {
+            let Some(Seg::Lit(l)) = segs.get(1) else {
+                return false;
+            };
+            let mut end = (pos + ANY_WINDOW).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[pos..]
+                .match_indices(l.as_str())
+                .take_while(|(j, _)| pos + j <= end)
+                .any(|(j, _)| seg_match(text, pos + j + l.len(), &segs[2..], end_b))
+        }
+    }
+}
+
+/// Most tokens one `*` stands for.
+const MAX_TOK_RUN: usize = 4;
+
+/// Most `words` entries, alternatives per entry and characters per word.
+pub const MAX_WORD_GROUPS: usize = 16;
+/// Most alternatives in one entry of `words` or `not_words`.
+pub const MAX_WORD_ALTS: usize = 32;
+/// Most alternatives in one entry once `vars` are expanded.
+pub const MAX_WORD_EXPANDED: usize = 64;
+/// Most values in one `vars` list.
+pub const MAX_VAR_VALUES: usize = 16;
+/// Longest single word.
+pub const MAX_WORD_LEN: usize = 64;
+
+/// Split one `a|b|c` entry into trimmed, lower-case alternatives.
+fn parse_alts(
+    entry: &str,
+    what: &str,
+    vars: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let raw: Vec<String> = entry
+        .split('|')
+        .map(|a| a.trim().to_lowercase().replace("{q}", &MASK.to_string()))
+        .collect();
+    if raw.len() > MAX_WORD_ALTS {
+        return Err(format!(
+            "{what} {entry:?}: more than {MAX_WORD_ALTS} alternatives"
+        ));
+    }
+    // `{name}` becomes each value of the match's `vars.name` in turn.
+    let mut alts = raw;
+    for (name, values) in vars {
+        let key = format!("{{{}}}", name.to_lowercase());
+        alts = alts
+            .into_iter()
+            .flat_map(|a| {
+                if a.contains(&key) {
+                    values
+                        .iter()
+                        .map(|v| a.replace(&key, &v.to_lowercase()))
+                        .collect()
+                } else {
+                    vec![a]
+                }
+            })
+            .collect();
+    }
+    if alts.len() > MAX_WORD_EXPANDED {
+        return Err(format!(
+            "{what} {entry:?}: more than {MAX_WORD_EXPANDED} alternatives once vars are expanded"
+        ));
+    }
+    for a in &alts {
+        if a.contains('*') {
+            compile_word(split_end(a).0).map_err(|e| format!("{what} {entry:?}: {e}"))?;
+        }
+        if a.is_empty() {
+            return Err(format!("{what} {entry:?}: an empty word"));
+        }
+        if a.chars().count() > MAX_WORD_LEN {
+            return Err(format!(
+                "{what} {entry:?}: a word over {MAX_WORD_LEN} characters"
+            ));
+        }
+    }
+    Ok(alts)
 }
 
 /// `incident = "group by uuid for 30m"`: follow-on events with the same
@@ -472,6 +826,12 @@ impl Playbook {
 struct RawMatch {
     source: Option<String>,
     template: Option<String>,
+    #[serde(default)]
+    words: Vec<String>,
+    #[serde(default)]
+    not_words: Vec<String>,
+    #[serde(default)]
+    vars: BTreeMap<String, Vec<String>>,
     unit: Option<String>,
     container: Option<String>,
     #[serde(default)]
@@ -540,9 +900,43 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
         None => None,
         Some(s) => Some(Source::parse(s).ok_or_else(|| err(format!("unknown source {s:?}")))?),
     };
+    if r.matcher.words.len() > MAX_WORD_GROUPS || r.matcher.not_words.len() > MAX_WORD_GROUPS {
+        return Err(err(format!(
+            "words and not_words take at most {MAX_WORD_GROUPS} entries each"
+        )));
+    }
+    for (name, values) in &r.matcher.vars {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            || values.is_empty()
+            || values.len() > MAX_VAR_VALUES
+            || values
+                .iter()
+                .any(|v| v.trim().is_empty() || v.contains(['|', '{', '}']))
+        {
+            return Err(err(format!(
+                "vars.{name}: a name of a-z 0-9 _ and 1 to {MAX_VAR_VALUES} plain values"
+            )));
+        }
+    }
+    let vars = &r.matcher.vars;
+    let words = r
+        .matcher
+        .words
+        .iter()
+        .map(|w| parse_alts(w, "words", vars).map_err(&err))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut not_words = Vec::new();
+    for w in &r.matcher.not_words {
+        not_words.extend(parse_alts(w, "not_words", vars).map_err(&err)?);
+    }
     let matcher = Match {
         source,
         template: r.matcher.template,
+        words,
+        not_words,
         unit: r.matcher.unit,
         container: r.matcher.container,
         fields: r.matcher.fields,
