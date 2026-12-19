@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 struct T {
+    clock: Arc<ManualClock>,
     core: Core<MemStore>,
     sx: Arc<Sextant>,
     ops: MemOpStore,
@@ -33,7 +34,7 @@ fn t(with_sextant: bool) -> T {
     let sx = Arc::new(
         Sextant::open(
             Box::new(ops.clone()),
-            clock,
+            clock.clone(),
             Arc::new(CounterRng::default()),
             SextantConfig::default(),
         )
@@ -51,7 +52,12 @@ fn t(with_sextant: bool) -> T {
     if with_sextant {
         core = core.with_sextant(sx.clone());
     }
-    T { core, sx, ops }
+    T {
+        clock,
+        core,
+        sx,
+        ops,
+    }
 }
 
 fn who(n: &str) -> Ident {
@@ -364,6 +370,62 @@ fn get_sessions_lists_live_and_idle_sessions() {
     // no sextant: the registry is there and says so
     let sc = self::t(false).ok("get", json!({"ids":["@sessions"]}), &a);
     assert_eq!(sc["items"][0]["fields"]["enabled"], false);
+}
+
+/// FT-952: a row leaves out a key that holds nothing (null, false or an
+/// empty list): a session with no brief has no cursor and no focus.
+#[test]
+fn session_rows_carry_no_empty_keys() {
+    let t = t(true);
+    let a = who("desk-a");
+    let fresh = t.sx.mint("desk-a", Door::Ssh, "c");
+    let briefed = t.sx.mint("desk-b", Door::Ssh, "c");
+    t.sx.record_brief(&briefed.id, 7, Some("wp-d"), None);
+    for id in ["@sessions", "@sessions/live"] {
+        let sc = t.ok("get", json!({"ids":[id]}), &a);
+        let rows = sc["items"][0]["fields"]["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{id}: {sc}");
+        for row in rows {
+            for (k, v) in row.as_object().unwrap() {
+                assert!(
+                    !(v.is_null() || *v == json!(false) || v.as_array().is_some_and(Vec::is_empty)),
+                    "{id}: {k} holds nothing in {row}"
+                );
+            }
+        }
+        let bare = rows.iter().find(|r| r["id"] == json!(fresh.id)).unwrap();
+        assert!(
+            bare.get("cursor").is_none() && bare.get("focus").is_none(),
+            "{bare}"
+        );
+        let kept = rows.iter().find(|r| r["id"] == json!(briefed.id)).unwrap();
+        assert_eq!(kept["cursor"], "m:7", "{kept}");
+        assert_eq!(kept["focus"], "wp-d", "{kept}");
+    }
+}
+
+/// FT-952: `@sessions/live` lists only the live sessions and counts the
+/// rest as `not_live`; `@sessions` lists them all and has no such count.
+#[test]
+fn sessions_live_lists_only_live_ones_and_counts_the_rest() {
+    let t = t(true);
+    let a = who("desk-a");
+    let old = t.sx.mint("desk-old", Door::Ssh, "c");
+    // 31 minutes on: the first is idle, the second is live
+    t.clock.advance(31 * 60_000);
+    let now = t.sx.mint("desk-new", Door::Ssh, "c");
+    let all = t.ok("get", json!({"ids":["@sessions"]}), &a);
+    let f = &all["items"][0]["fields"];
+    assert_eq!(f["sessions"].as_array().unwrap().len(), 2, "{all}");
+    assert!(f.get("not_live").is_none(), "{all}");
+    let live = t.ok("get", json!({"ids":["@sessions/live"]}), &a);
+    let f = &live["items"][0]["fields"];
+    let rows = f["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{live}");
+    assert_eq!(rows[0]["id"], json!(now.id), "{live}");
+    assert_eq!(rows[0]["status"], "live", "{live}");
+    assert_eq!(f["not_live"], 1, "{live}");
+    assert!(rows.iter().all(|r| r["id"] != json!(old.id)), "{live}");
 }
 
 // FT-440 (owner decision FT-458): a release always needs its token. No
