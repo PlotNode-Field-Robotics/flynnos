@@ -1098,6 +1098,52 @@ fn a_write_with_no_agent_name_does_not_vouch_for_an_asset() {
     assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
 }
 
+/// FT-1023: a second name in the creator's own session is still the creator:
+/// it cannot assess or confirm the asset either. Another session (another
+/// agent) and the owner still can.
+#[test]
+fn an_agent_under_a_second_name_in_its_session_does_not_vouch_for_its_asset() {
+    let t = boot();
+    let a = t.create(&agent(), "asset", json!({"name":"Test vise","type":"tool"}));
+    // the same session ("s1"), another name
+    let second = Principal::mcp("claude-b", "s1");
+    let r = t.refused(
+        &second,
+        json!([
+            {"op":"assess","id":a,"confidence":0.95,"reason":"second name"},
+            {"op":"confirm","id":a}
+        ]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+    let r = t.refused(
+        &second,
+        json!([{"op":"assess","id":a,"confidence":0.5,"reason":"second name"}]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+    // nothing was written
+    assert_ne!(t.item(&a).fields.get("confirm"), Some(&json!("confirmed")));
+    // another session may, and so may the owner
+    let other = Principal::mcp("claude-c", "s9");
+    t.run(
+        &other,
+        json!([
+            {"op":"assess","id":a,"confidence":0.95,"reason":"box label matches"},
+            {"op":"confirm","id":a}
+        ]),
+    );
+    assert_eq!(t.item(&a).fields["confirm"], json!("confirmed"));
+    let b = t.create(
+        &agent(),
+        "asset",
+        json!({"name":"Test clamp","type":"tool"}),
+    );
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":b,"expected_version":t.v(&b),"set":{"review":{"confidence":0.95,"reason":"seen it"}}}]),
+    );
+    t.run(&second, json!([{"op":"confirm","id":b}]));
+}
+
 /// FT-958 review: an agent's own import is its own suggestion too, and
 /// setting `import` by hand does not make it someone else's.
 #[test]

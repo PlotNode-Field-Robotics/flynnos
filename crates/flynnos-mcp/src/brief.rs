@@ -1574,9 +1574,13 @@ where
         it.history.first().map(|h| &h.meta)
     }
 
-    /// The newest checkpoint of the focus project, else this session's own
+    /// The newest checkpoint of the caller's own chain, for the signed card:
+    /// the focus project's when it has one, else the newest of the chain
     /// (FT-970: a fresh session of the same agent starts with none; a
-    /// principal without sessions is judged by its agent).
+    /// principal without sessions is judged by its agent). FT-1023: the chain
+    /// is the caller's own either way, so another agent's checkpoint on the
+    /// focus project never reaches this card, and a caller with no agent name
+    /// gets none.
     pub(crate) fn card_checkpoint(
         &self,
         v: &View,
@@ -1584,6 +1588,7 @@ where
         sid: Option<&str>,
         focus: Option<&str>,
     ) -> Option<String> {
+        let agent = agent?;
         let newest = |keep: &dyn Fn(&ItemState) -> bool| {
             v.items
                 .values()
@@ -1591,16 +1596,14 @@ where
                 .max_by_key(|i| i.history.first().map_or(0, |h| h.seq))
                 .map(|i| id_str(self, v, i.id))
         };
+        let own = |i: &ItemState| {
+            Self::creator(i).is_some_and(|m| m.agent == agent && sid.is_none_or(|s| m.session == s))
+        };
         focus
-            .and_then(|f| newest(&|i| i.fields.get("project").and_then(Value::as_str) == Some(f)))
-            .or_else(|| {
-                agent.and_then(|a| {
-                    newest(&|i| {
-                        Self::creator(i)
-                            .is_some_and(|m| m.agent == a && sid.is_none_or(|s| m.session == s))
-                    })
-                })
+            .and_then(|f| {
+                newest(&|i| own(i) && i.fields.get("project").and_then(Value::as_str) == Some(f))
             })
+            .or_else(|| newest(&own))
     }
 
     /// The typed `you` rows from records: loops the principal owes or

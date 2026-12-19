@@ -163,3 +163,99 @@ fn focus_by_name_finds_a_project() {
     assert_eq!(brief["focus"]["id"], json!(id));
     assert_eq!(brief["focus"]["kind"], json!("project"));
 }
+
+fn other() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "desk-b".into(),
+            session: "desk-b-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    }
+}
+
+/// One checkpoint on `project`, written by `by`: its id.
+fn checkpoint(core: &Core<MemStore>, by: &Ident, project: &str, key: &str) -> String {
+    let p = core.call(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"checkpoint",
+            "fields":{"project":project,"summary":"synthetic checkpoint"}}]})
+        .as_object()
+        .cloned(),
+        by,
+    );
+    assert!(!p.is_error.unwrap_or(false), "{p:?}");
+    let plan = p.structured_content.unwrap();
+    let r = core.call(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":key})
+            .as_object()
+            .cloned(),
+        by,
+    );
+    assert!(!r.is_error.unwrap_or(false), "{r:?}");
+    common::first_created(&r.structured_content.unwrap())
+}
+
+/// FT-1023: the signed card's checkpoint is the caller's own chain. Another
+/// agent's checkpoint on the focus project never reaches it; the caller's own
+/// does.
+#[test]
+fn the_card_checkpoint_is_the_callers_own_chain_not_another_agents() {
+    let core = core();
+    let pj = make(
+        &core,
+        json!({"name":"Synthetic Barn","confirm":"confirmed"}),
+        "k-proj-cp1",
+    );
+    // desk-b's checkpoint on the project: not desk-a's
+    let theirs = checkpoint(&core, &other(), &pj, "k-cp-theirs");
+    let brief = call(&core, "brief", json!({"focus": pj}));
+    assert_eq!(brief["card"]["focus"], json!(pj), "{brief}");
+    assert!(
+        brief["card"]["checkpoint"].is_null(),
+        "another agent's checkpoint is on desk-a's card: {brief}"
+    );
+    // desk-b's own card does hold it
+    let r = core.call("brief", json!({"focus": pj}).as_object().cloned(), &other());
+    let theirs_card = r.structured_content.unwrap();
+    assert_eq!(
+        theirs_card["card"]["checkpoint"],
+        json!(theirs),
+        "{theirs_card}"
+    );
+    // desk-a's own checkpoint on the project is on its card, and is the one
+    // that shows even though desk-b's is newer
+    let mine = checkpoint(&core, &who(), &pj, "k-cp-mine");
+    checkpoint(&core, &other(), &pj, "k-cp-theirs-2");
+    let brief = call(&core, "brief", json!({"focus": pj}));
+    assert_eq!(brief["card"]["checkpoint"], json!(mine), "{brief}");
+}
+
+/// FT-1023: a caller with no agent name has no chain of its own, so the
+/// signed card carries no checkpoint, even when an agent wrote one on the
+/// focus project.
+#[test]
+fn a_caller_with_no_agent_name_gets_no_checkpoint_on_the_card() {
+    let core = core();
+    let pj = make(
+        &core,
+        json!({"name":"Synthetic Barn","confirm":"confirmed"}),
+        "k-proj-cp2",
+    );
+    let written = checkpoint(&core, &who(), &pj, "k-cp-written");
+    let unnamed = Ident {
+        actor: None,
+        door: Door::Local,
+        scopes: None,
+    };
+    let r = core.call("brief", json!({"focus": pj}).as_object().cloned(), &unnamed);
+    assert!(!r.is_error.unwrap_or(false), "brief failed: {r:?}");
+    let brief = r.structured_content.unwrap();
+    assert_eq!(brief["card"]["focus"], json!(pj), "{brief}");
+    assert!(
+        brief["card"]["checkpoint"].is_null(),
+        "an unnamed caller got a checkpoint ({written}) on its card: {brief}"
+    );
+}
