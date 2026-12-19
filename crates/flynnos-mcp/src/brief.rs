@@ -1384,6 +1384,8 @@ where
             .collect();
         // FT-887: the sections turned into counts share one read
         if cut.iter().any(|k| COMPACTED.contains(&k.as_str())) {
+            // the one read covers these
+            reads.remove("working_on.items");
             reads.insert(
                 "sections".into(),
                 json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}}),
@@ -2442,10 +2444,18 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
     if let Some(Value::Array(rows)) = o.get("retractions").cloned()
         && rows.iter().any(|r| r.is_object())
     {
-        let acks = rows.iter().filter(|r| r["ack"] == true).count();
-        let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        // the rows that wait for an ack keep their ids; the ones shown once
+        // (already closed) are a count, their text is in the history
+        let ids: Vec<Value> = rows
+            .iter()
+            .filter(|r| r["ack"] == true)
+            .map(|r| r["id"].clone())
+            .collect();
+        let info = rows.len() - ids.len();
         o.push("retractions", json!(ids));
-        o.push("retractions_ack", json!(acks));
+        if info > 0 {
+            o.push("retractions_info", json!(info));
+        }
         o.remove("retractions_note");
         cut.push("retractions".to_owned());
     }
