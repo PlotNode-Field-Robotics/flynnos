@@ -244,42 +244,91 @@ fn an_undo_conflict_gives_ready_ops_for_what_can_still_go_back() {
     );
 }
 
-/// FT-1004: a link made on a created item afterwards is not a change of the
-/// item: the undo of the create succeeds, taking that link away first.
+/// FT-1004: a link the caller itself made on a created item afterwards is
+/// taken away by the undo of the create.
 #[test]
-fn a_later_link_does_not_block_the_undo_of_a_create() {
+fn the_callers_own_later_link_is_taken_away_by_the_undo_of_a_create() {
     let core = core_of(rich_schema());
     let a = RecordingDoor::new(&core, agent("a"));
     let other = a.make_item("task", json!({"title":"beta","status":"todo"}), "k-ud-0001");
+    let id = a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo"}),
+        "k-ud-0002",
+    );
+    let _ = id;
     let plan = a.ok(
         "plan",
-        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"alpha","status":"todo"}}]}),
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"gamma","status":"todo"}}]}),
     );
     let made = a.ok(
         "apply",
-        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-ud-0002"}),
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-ud-0003"}),
     );
     let id = first_created(&made);
     let rc = made["data"]["ledger"]["receipt"]
         .as_str()
         .unwrap()
         .to_owned();
-    // someone links it afterwards (links never change the item's version)
+    let lp = a.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":other,"type":"relates","to":id}]}),
+    );
+    a.ok(
+        "apply",
+        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-ud-0004"}),
+    );
+    let p = a.ok("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    assert!(p.to_string().contains("unlink"), "{p}");
+    let done = a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-ud-0005"}),
+    );
+    assert!(done.to_string().contains(&id), "{done}");
+}
+
+/// FT-1004: a link someone else made on a created item afterwards is never
+/// detached by the undo: it is refused naming the LK id and who made it,
+/// with ready ops, and the link is still there.
+#[test]
+fn another_agents_later_link_refuses_the_undo_of_a_create_and_stays() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let other = a.make_item("task", json!({"title":"beta","status":"todo"}), "k-ue-0001");
+    let plan = a.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"alpha","status":"todo"}}]}),
+    );
+    let made = a.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-ue-0002"}),
+    );
+    let id = first_created(&made);
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let b = RecordingDoor::new(&core, agent("b"));
     let lp = b.ok(
         "plan",
         json!({"ops":[{"op":"link","from":other,"type":"relates","to":id}]}),
     );
-    b.ok(
+    let lk = b.ok(
         "apply",
-        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-ud-0003"}),
-    );
-    let p = a.ok("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
-    let text = p.to_string();
-    assert!(text.contains("unlink"), "{p}");
-    let done = a.ok(
-        "apply",
-        json!({"plan_id":p["plan_id"],"idempotency_key":"k-ud-0004"}),
-    );
-    assert!(done.to_string().contains(&id), "{done}");
+        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-ue-0003"}),
+    )["data"]["links_added"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (sc, err) = a.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "conflict", "{sc}");
+    let text = sc.to_string();
+    assert!(text.contains(&lk), "{sc}");
+    assert!(text.contains("by b"), "{sc}");
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(next.contains("unlink") && next.contains("undo"), "{sc}");
+    // the link is still live and the item is not voided
+    let g = a.ok("get", json!({"ids":[other], "view":"work"}));
+    assert!(g.to_string().contains(&lk), "{g}");
 }
