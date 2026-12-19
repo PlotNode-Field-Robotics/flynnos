@@ -302,15 +302,15 @@ explain_users = ["zelda"]
 ```
 
 ### kora.explain_model
-<!-- gem: config-key/flynnosd.kora.explain_model | 9871c98db782d71b -->
+<!-- gem: config-key/flynnosd.kora.explain_model | c1f0c75d019acead -->
 
-Value: Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line
+Value: Workers AI model name such as @cf/google/gemma-4-26b-a4b-it, default @cf/google/gemma-4-26b-a4b-it; the hosted model that writes the explain line
 
-The Workers AI model that writes the explain line. The default is a small Qwen, the nearest hosted match to the model that scored best in the Proving Ground lab. A name that is not of the form @cf/vendor/model is refused.
+The Workers AI model that writes the explain line. The default is Gemma 4 26B, the replacement Cloudflare names for the retired Qwen3 30B. The reply is read in either Workers AI shape (a `response` string or OpenAI-style `choices`, with `content` as text or as parts); reasoning text is dropped and never reaches an incident, and thinking is switched off for Gemma 4. If Cloudflare retires a model, the call fails with HTTP 410 and Kora logs "model retired by Cloudflare: set kora.explain_model"; set another model here. A name that is not of the form @cf/vendor/model is refused.
 
 ```toml
 [kora]
-explain_model = "@cf/qwen/qwen3-30b-a3b-fp8"
+explain_model = "@cf/google/gemma-4-26b-a4b-it"
 ```
 
 ### kora.explain_allow_addresses
@@ -348,15 +348,15 @@ explain_calls_per_day = 50
 ```
 
 ### kora.explain_timeout_s
-<!-- gem: config-key/flynnosd.kora.explain_timeout_s | 123011df5b28a3b0 -->
+<!-- gem: config-key/flynnosd.kora.explain_timeout_s | dde98bdd25500cc2 -->
 
-Value: integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)
+Value: integer 2 to 120, default 60; seconds one Workers AI call may take before it is given up (the incident is left as it is)
 
-How long one request to Workers AI may take, from connecting to the last byte. A call that takes longer is given up and the incident is left without an explain line.
+How long one request to Workers AI may take, from connecting to the last byte. A 26B model can need a while on the free tier, so the default is 60 seconds. A call that takes longer is given up, counted as one call for the day, and the incident is left without an explain line; Kora then waits ten minutes before another try.
 
 ```toml
 [kora]
-explain_timeout_s = 20
+explain_timeout_s = 60
 ```
 
 ## See also
