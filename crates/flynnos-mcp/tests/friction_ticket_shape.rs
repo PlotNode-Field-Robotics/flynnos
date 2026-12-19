@@ -716,7 +716,11 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     let b = who("desk-b", Door::Local);
     // ten items desk-b made, that desk-a reads, then desk-b changes
     let ops: Vec<Value> = (0..10)
-        .map(|i| json!({"op":"create","kind":"task","fields":{"subject":format!("shared item {i}")}}))
+        .map(|i| {
+            // the first two are safety items: their retractions need an ack
+            let tags = if i < 2 { json!(["safety"]) } else { json!([]) };
+            json!({"op":"create","kind":"task","fields":{"subject":format!("shared item {i}"),"tags":tags}})
+        })
         .collect();
     let made = apply(c, &b, json!(ops), "k-ft887-busy-mk");
     let ids: Vec<String> = made["data"]["created_ids"]
@@ -765,17 +769,17 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     }
     w.clock.advance(3600 * 1000);
     let small = ok(c, &a, "brief", json!({"budget": 800, "session": sess}));
-    // no overrun, or at most about 900 tokens (1000 asserted) (the safety rules and the card
+    // no overrun, or at most about 900 tokens (the safety rules and the card
     // are never cut)
     let text = small.to_string();
     assert!(
         small
             .get("over_budget")
-            .is_some_and(|o| o["tokens_est"].as_u64().unwrap() <= 1000)
+            .is_some_and(|o| o["tokens_est"].as_u64().unwrap() <= 900)
             || small.get("over_budget").is_none(),
         "{small}"
     );
-    assert!(text.len() / 4 <= 1000, "{} tokens: {text}", text.len() / 4);
+    assert!(text.len() / 4 <= 900, "{} tokens: {text}", text.len() / 4);
     // the safety rule is whole
     let rules = small["rules"].as_array().unwrap();
     assert!(
@@ -790,6 +794,18 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     let rows = small["retractions"].as_array().unwrap();
     let info = small["retractions_info"].as_u64().unwrap_or(0) as usize;
     assert_eq!(rows.len() + info, 10, "{small}");
+    // exactly the two safety items' retractions survive, by id; the other
+    // eight are the count
+    assert_eq!(rows.len(), 2, "{small}");
+    assert_eq!(info, 8, "{small}");
+    let kept: Vec<&str> = rows.iter().filter_map(Value::as_str).collect();
+    assert!(
+        kept.iter().any(|r| r.ends_with(":FT-1")) && kept.iter().any(|r| r.ends_with(":FT-2")),
+        "{kept:?}"
+    );
+    // what waits on Flynn is never cut: its rows stay
+    assert_eq!(small["needs_flynn_total"], 4, "{small}");
+    assert_eq!(small["needs_flynn"].as_array().unwrap().len(), 4, "{small}");
     assert!(
         rows.iter()
             .all(|r| r["id"].is_string() && r.get("ack").is_some() && r.get("was").is_none()),

@@ -2414,7 +2414,6 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
 const COMPACTED: &[&str] = &[
     "retractions",
     "stalled",
-    "needs_flynn",
     "in_progress",
     "kora_would_tickets",
     "new_ideas",
@@ -2441,6 +2440,18 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
     if !over(o) {
         return;
     }
+    // what waits on Flynn is never cut: its rows stay, each as id and title
+    if let Some(Value::Array(rows)) = o.get("needs_flynn").cloned()
+        && rows
+            .iter()
+            .any(|r| r.as_object().is_some_and(|m| m.len() > 2))
+    {
+        let short: Vec<Value> = rows
+            .iter()
+            .map(|r| json!({"id": r["id"], "title": r["title"]}))
+            .collect();
+        o.push("needs_flynn", json!(short));
+    }
     if let Some(Value::Array(rows)) = o.get("retractions").cloned()
         && rows.iter().any(|r| r.is_object())
     {
@@ -2460,7 +2471,7 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
         cut.push("retractions".to_owned());
     }
     // lists that have a total beside them become the total
-    for key in ["stalled", "needs_flynn", "in_progress"] {
+    for key in ["stalled", "in_progress"] {
         if !over(o) {
             return;
         }
