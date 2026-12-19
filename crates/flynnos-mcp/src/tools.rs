@@ -207,12 +207,12 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. disposition is required. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}. Batch, all or nothing: {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"}],\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}.".into(),
+            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. disposition is required. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}. Batch: {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"}],\"disposition\":\"done\",...}.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
                 "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why; shown in each item's history. waiting needs WAKE: <if> -> <step>."},
-                "disposition":{"type":"string","enum":["done","waiting","blocked","yielded"]},
+                "disposition":{"type":"string","enum":crate::writes::RELEASE_DISPOSITIONS},
                 "idempotency_key": key_prop()}), vec!["disposition","idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },

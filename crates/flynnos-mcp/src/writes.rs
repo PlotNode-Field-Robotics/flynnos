@@ -1065,7 +1065,7 @@ where
             return Err(bad(
                 "invalid_argument",
                 "/disposition",
-                "release needs a disposition: done, waiting, blocked or yielded".into(),
+                "release needs a disposition: one of done, waiting, blocked, yielded. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}".into(),
             ));
         };
         let d = d.as_str().unwrap_or("");
@@ -1073,7 +1073,7 @@ where
             return Err(bad(
                 "invalid_argument",
                 "/disposition",
-                "disposition is one of done, waiting, blocked, yielded".into(),
+                "disposition is one of done, waiting, blocked, yielded. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}".into(),
             ));
         }
         let text = reason.map(str::trim).filter(|r| !r.is_empty());
