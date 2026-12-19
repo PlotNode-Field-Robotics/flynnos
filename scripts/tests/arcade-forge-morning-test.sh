@@ -211,8 +211,51 @@ bad "truncated JSON"
 note 2026-12-22 '["alpha-key"]' "[$a]"
 jq '.v = 2' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
 bad "schema v2"
-note 2026-12-22 '["alpha-key"]' "[$(find_of 'has space;touch-x' regression)]"
-bad "a key outside the allowed characters"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = "alpha`touch-x`key"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key with a backtick"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = "alpha\nforge-key: evil"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key with a newline"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = "alpha-key\n"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key with a trailing newline"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = "alpha\u0001key"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key with a control character"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = "alpha\u007fkey"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key with DEL"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = "alpha-k\u00e9y"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key that is not ASCII"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = ("k" * 301)' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a key over 300 characters"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].key = ""' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "an empty key"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.open_keys = ["alpha-key\nforge-key: evil"]' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "an open key with a newline"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.jobs[0].score = {"a b": 1}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a score object with a key outside the word characters"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.jobs[0].change = {"a": {"b": 1}}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a score object with a nested object"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.jobs[0].prev_score = {"a": null}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a score object with a null value"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.jobs[0].score = ([range(0; 21) | {key: "k\(.)", value: .}] | from_entries)' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a score object with 21 entries"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.jobs[0].score = {"a": ("x" * 41)}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a score object with a long string value"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.jobs[0].score = [1]' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+bad "a score that is a list"
 note 2026-12-22 '["alpha-key"]' "[$a]"
 jq '.finds[0].title = ("x" * 300)' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
 bad "a title over the cap"
@@ -264,5 +307,65 @@ out=$(run 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "the retry after a refusal should succeed"
 grep -q 'delta-key' "$w/db"/tickets/*.json || no "the retry did not make the ticket"
 [ "$(sus)" -eq $((sus_before + 1)) ] || no "the retry should leave exactly one status update for the date"
+
+# the real producer's shape (kora-proving-ground forge/morning.py): object
+# scores (also an empty one), an empty sha, and finds whose keys hold '+', '::',
+# spaces, parentheses and more. All synthetic.
+k1='forge-scrub-redteam:leak:b64_secret+hex+bare'
+k2='forge-mutant-killers:survivor:nonce.rs::NonceStore::open::FnValue::Ok(Default::default())'
+# shellcheck disable=SC2016  # literal text, not an expansion
+k3='forge-mutant-killers:survivor:a.rs::f<T>::BinaryOperator::&& x, *y (z) | $HOME [0] ~ #'
+real_note() { # date open_keys-json finds-json
+  jq -nc --arg d "$1" --argjson ok "$2" --argjson f "$3" '{
+    v: 1, date: $d, flynnos_sha: "0123456789abcdef0123456789abcdef01234567", open_keys: $ok, finds: $f,
+    jobs: [
+      {name: "forge-scrub-redteam", conclusion: "success", status: "completed",
+       score: {in_scope_leaks: 4, in_scope_cases: 8184, out_of_scope_leaks: 489},
+       prev_score: {in_scope_leaks: 0, in_scope_cases: 8191, out_of_scope_leaks: 456},
+       change: "worse", run_id: "50540308828", flynnos_sha: "0123456789abcdef0123456789abcdef01234567"},
+      {name: "forge-mutant-killers", conclusion: "success", status: "completed",
+       score: {killed_rate: 0.1818, killed: 2, tasks: 11}, prev_score: {}, change: "new",
+       run_id: "50540286158", flynnos_sha: ""},
+      {name: "forge-explain-lab", conclusion: "success", status: "completed",
+       score: {pass_rate: 1.0, pass: 48, n: 48}, prev_score: {pass_rate: 1.0}, change: "same",
+       run_id: "50540278483", flynnos_sha: "0123456789abcdef"},
+      {name: "forge-tiny-classifier", conclusion: "success", status: "completed",
+       score: 0.25, prev_score: "n/a", change: null, run_id: null, flynnos_sha: null}]}' > "$w/fix/forge-morning.json"
+  printf '# Forge morning %s\n\nsynthetic real-shape note\n' "$1" > "$w/fix/forge-morning.md"
+}
+rf() { # key job kind
+  jq -nc --arg k "$1" --arg j "$2" --arg kind "$3" '{key: $k, job: $j, kind: $kind,
+    title: "Synthetic real-shape problem", detail: "synthetic detail", run_id: "50540308828"}'
+}
+f1=$(rf "$k1" forge-scrub-redteam leak)
+f2=$(rf "$k2" forge-mutant-killers survivor)
+f3=$(rf "$k3" forge-mutant-killers survivor)
+# alpha-key is still open from the nights above, so it is not "dropped" here
+open3=$(jq -nc --arg a "$k1" --arg b "$k2" --arg c "$k3" '["alpha-key", $a, $b, $c]')
+tickets_before=$(tickets)
+comments_before=$(wc -l < "$w/db/comments/log")
+real_note 2027-01-10 "$open3" "[$f1,$f2,$f3]"
+out=$(TODAY=2027-01-10 run 2>&1); rc=$?
+echo "$out"
+[ "$rc" -eq 0 ] || no "the real-shape note should be accepted (rc $rc)"
+[ "$(tickets)" -eq $((tickets_before + 3)) ] || no "the real-shape note should make 3 tickets (have $(tickets), before $tickets_before)"
+for k in "$k1" "$k2" "$k3"; do
+  jq -s -e --arg k "$k" 'any(.[]; .body | split("\n") | index("forge-key: " + $k) != null)' "$w/db"/tickets/*.json > /dev/null || no "no ticket body carries the key: $k"
+done
+grep -q 'tickets made 3, already open 0, not seen 0, failed 0' <<< "$out" || no "the real-shape result line is wrong"
+# the done mark lost: the keys are read back from the ticket bodies, so no second ticket
+rm "$w/state/done-2027-01-10" "$w/state/open_keys"
+out=$(TODAY=2027-01-10 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the real-shape rerun should succeed"
+[ "$(tickets)" -eq $((tickets_before + 3)) ] || no "the real-shape rerun made a second ticket for a key (have $(tickets))"
+grep -q 'tickets made 0, already open 3' <<< "$out" || no "the real-shape rerun result line is wrong"
+# next night: k3 left open_keys, so its own ticket (and only that one) gets the comment
+real_note 2027-01-11 "$(jq -nc --arg a "$k1" --arg b "$k2" '["alpha-key", $a, $b]')" "[]"
+out=$(TODAY=2027-01-11 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the real-shape night 2 should succeed"
+grep -q 'not seen 1, failed 0' <<< "$out" || no "the real-shape night 2 result line is wrong"
+[ "$(wc -l < "$w/db/comments/log")" -eq $((comments_before + 1)) ] || no "one comment expected for the dropped key"
+k3_id=$(jq -s -r --arg k "$k3" '.[] | select(.body | split("\n") | index("forge-key: " + $k) != null) | .id' "$w/db"/tickets/*.json)
+grep -q "^$k3_id Forge: not seen on 2027-01-11" <<< "$(tail -n 1 "$w/db/comments/log")" || no "the comment is not on the dropped key's ticket"
 
 exit "$fail"
