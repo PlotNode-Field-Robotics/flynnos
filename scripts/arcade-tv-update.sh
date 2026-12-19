@@ -30,7 +30,10 @@
 #   TV_KEYSTORE         the signing keystore (a path)
 #   TV_KEYSTORE_PASS    a file holding the keystore's password
 #   TV_KEY_ALIAS        the key's alias (optional)
-#   TV_GH_TOKEN_FILE    a file holding a read-only GitHub token (optional)
+#   TV_GH_TOKEN_FILE    a file holding a read-only GitHub token. Default: the
+#                       update's own token, handed over by systemd as the
+#                       credential gh-token ($CREDENTIALS_DIRECTORY/gh-token,
+#                       from /etc/flynnos/secrets/gh-token): no new token.
 #   STATE_DIR           default ~/.flynnos-tv
 #   TV_APK_DIR          use this folder (flynnos-tv-unsigned.apk, version.txt)
 #                       instead of fetching one; for tests
@@ -81,7 +84,8 @@ if [ -n "$TV_APK_DIR" ]; then
 else
   src="$work/dl"
   mkdir -p "$src"
-  if [ -n "${TV_GH_TOKEN_FILE:-}" ]; then GH_TOKEN=$(cat "$TV_GH_TOKEN_FILE"); export GH_TOKEN; fi
+  TV_GH_TOKEN_FILE=${TV_GH_TOKEN_FILE:-${CREDENTIALS_DIRECTORY:+$CREDENTIALS_DIRECTORY/gh-token}}
+  if [ -n "${TV_GH_TOKEN_FILE:-}" ] && [ -f "$TV_GH_TOKEN_FILE" ]; then GH_TOKEN=$(cat "$TV_GH_TOKEN_FILE"); export GH_TOKEN; fi
   run=$("$GH" run list --repo "$REPO" --workflow firetv.yml --branch main --event push \
     --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty') || die "could not list the firetv runs"
   [ -n "$run" ] || { say "no successful firetv run on main yet"; exit 0; }

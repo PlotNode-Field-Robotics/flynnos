@@ -83,16 +83,17 @@ A merged TV app (`apps/firetv`) does not reach the TVs by itself unless this ste
 
 There is no FlynnOS ticket hook in a shell script, so the result is in the journal and the log only.
 
-Setup (once, on ARCADE; Flynn creates and places the key and token himself, Claude never reads them):
+Secrets: none are new. The unit reads only existing files, by path: the update's GitHub token `/etc/flynnos/secrets/gh-token` (systemd hands it over as a credential), and the keystore `/home/claude/tv-trial/sign.p12` with its password file `/home/claude/tv-trial/sign.pass`, the ones every earlier TV build was signed with; plus `~claude/.android` (adb's key the TVs already trust) and the TV list. Claude never reads the key, password or token.
+
+Setup (once, on ARCADE; adb is not installed there yet: `sudo apt install adb`; `~claude/.android` must exist):
 
 ```sh
 sudo install -m 0755 -o root -g root scripts/arcade-tv-update.sh /usr/local/sbin/flynnos-arcade-tv-update
 # /etc/flynnos/tv-update.env names files only:
 #   TV_LIST_FILE=/home/claude/.flynnos-tv/tvs        lines: name host[:adb port]
-#   TV_KEYSTORE=<the signing keystore path>
-#   TV_KEYSTORE_PASS=<a file holding its password>
+#   TV_KEYSTORE=/home/claude/tv-trial/sign.p12
+#   TV_KEYSTORE_PASS=/home/claude/tv-trial/sign.pass
 #   TV_KEY_ALIAS=<alias, if the keystore has several>
-#   TV_GH_TOKEN_FILE=<a file holding a read-only GitHub token>
 #   PATH=<a PATH that has adb and apksigner>
 sudo install -m 0644 deploy/arcade-update/flynnos-tv-update.service deploy/arcade-update/flynnos-tv-update.timer /etc/systemd/system/
 sudo systemctl daemon-reload

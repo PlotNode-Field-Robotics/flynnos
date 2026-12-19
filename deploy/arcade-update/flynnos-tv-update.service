@@ -6,7 +6,7 @@
 # It runs as `claude`, the user that keeps the TV keys and the signing key, so
 # no key is ever readable by the root update unit. The config
 # /etc/flynnos/tv-update.env names files only (TV_LIST_FILE, TV_KEYSTORE,
-# TV_KEYSTORE_PASS, optional TV_KEY_ALIAS and TV_GH_TOKEN_FILE): no key or
+# TV_KEYSTORE_PASS, optional TV_KEY_ALIAS): no key or
 # password is in the repository or in the unit. One result line per run
 # (reached, updated, skipped, failed) goes to the journal:
 #   journalctl --namespace=flynnos -u flynnos-tv-update
@@ -23,6 +23,9 @@ ConditionPathExists=/etc/flynnos/tv-update.env
 Type=oneshot
 User=claude
 EnvironmentFile=/etc/flynnos/tv-update.env
+# the same token file the ARCADE update uses (root-only); systemd hands it to this
+# run as $CREDENTIALS_DIRECTORY/gh-token. No new token.
+LoadCredential=gh-token:/etc/flynnos/secrets/gh-token
 ExecStart=/usr/local/sbin/flynnos-arcade-tv-update
 LogNamespace=flynnos
 TimeoutStartSec=15min
