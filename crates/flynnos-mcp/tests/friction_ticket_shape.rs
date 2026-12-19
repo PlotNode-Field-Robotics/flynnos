@@ -897,7 +897,7 @@ fn thirteen_devices(w: &World, reach: &Reach) {
     reach.look(&list, w.core.tron.reader().now_ms());
 }
 
-fn big_world(items_per_kind: usize) -> World {
+fn big_world(items_per_kind: usize) -> (World, String) {
     let fake = Arc::new(Fake::default());
     *fake.up.lock().unwrap() = (1..=13u32)
         .filter(|n| ![4, 5, 8, 12].contains(n))
@@ -921,6 +921,37 @@ fn big_world(items_per_kind: usize) -> World {
     );
     let c = &w.core;
     let me = a();
+    // ten items desk-b made (the first two safety-tagged), that desk-a reads,
+    // then desk-b changes: ten retractions, two of them wait for an ack
+    let b = who("desk-b", Door::Local);
+    let ops: Vec<Value> = (0..10)
+        .map(|i| {
+            let tags = if i < 2 { json!(["safety"]) } else { json!([]) };
+            json!({"op":"create","kind":"task","fields":{"subject":format!("shared item {i}"),"tags":tags}})
+        })
+        .collect();
+    let made = apply(c, &b, json!(ops), "k-ft887-real-mk");
+    let ids: Vec<String> = made["data"]["created_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    let first = ok(c, &me, "brief", json!({}));
+    let sess = first["session"].as_str().unwrap().to_owned();
+    ok(c, &me, "get", json!({"ids": ids, "session": sess}));
+    for (i, id) in ids.iter().enumerate() {
+        let v = ok(c, &b, "get", json!({"ids":[id]}))["items"][0]["v"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        apply(
+            c,
+            &b,
+            json!([{"op":"update","id":id,"expected_version":v,"set":{"subject":format!("shared item {i} changed")}}]),
+            &format!("k-ft887-real-up{i}"),
+        );
+    }
     for kind in [
         "idea", "task", "chore", "errand", "build", "bug", "question", "epic",
     ] {
@@ -953,24 +984,32 @@ fn big_world(items_per_kind: usize) -> World {
     }
     thirteen_devices(&w, &reach);
     w.clock.advance(3600 * 1000);
-    w
+    (w, sess)
 }
 
-/// FT-887 (live check on a real ledger): 30 items of each of 8 kinds, 13
-/// devices (4 off, long descriptions), Kora tickets, items waiting on Flynn
-/// and stalled work. A budget of 800 comes in at about 1000 tokens or less,
-/// with the safety rule whole, the needs-Flynn rows kept, the kind table as
-/// open totals and ONE generic read instead of a call per cut part.
+/// FT-887 (live check on a real ledger): 30 items of each of 8 kinds
+/// (about 260 open), 13 devices (4 off, long descriptions), Kora tickets,
+/// 10 retractions (2 safety ones wait for an ack), items waiting on Flynn
+/// and stalled work. A budget of 800 comes in at 1000 tokens or less by the
+/// service's own estimate, with the safety rule whole, the needs-Flynn rows
+/// and ack ids kept, the kind table as open totals and ONE generic read.
 #[test]
 fn a_budget_of_800_fits_a_ledger_of_270_items() {
-    let w = big_world(30);
-    let small = ok(&w.core, &a(), "brief", json!({"budget": 800}));
-    let text = small.to_string();
-    let tokens = text.len() as f64 / 2.19;
-    assert!(tokens <= 1000.0, "{tokens:.0} tokens: {text}");
-    if let Some(o) = small.get("over_budget") {
-        assert!(o["tokens_est"].as_u64().unwrap() <= 1000, "{small}");
-    }
+    let (w, sess) = big_world(30);
+    let small = ok(
+        &w.core,
+        &a(),
+        "brief",
+        json!({"budget": 800, "session": sess}),
+    );
+    // the service's own estimate: absent (it fits) or at most 1000
+    assert!(
+        small
+            .get("over_budget")
+            .is_none_or(|o| o["tokens_est"].as_u64().unwrap() <= 1000),
+        "{small}"
+    );
+    assert!(small.to_string().len() as f64 / 2.19 <= 1000.0, "{small}");
     // the safety rule is whole, what waits on Flynn stays
     assert!(
         small["rules"]
@@ -981,10 +1020,27 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
         "{small}"
     );
     assert_eq!(small["needs_flynn"].as_array().unwrap().len(), 4, "{small}");
-    // the kind table is open totals, one read covers every cut part
-    if let Some(counts) = small.get("counts") {
-        assert!(counts["task"].is_u64(), "{small}");
-    }
+    // both ack:true retractions survive by id; the other eight are a count
+    assert_eq!(small["retractions_total"], 10, "{small}");
+    let rows = small["retractions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{small}");
+    assert_eq!(small["retractions_info"], 8, "{small}");
+    let kept: Vec<&str> = rows.iter().filter_map(Value::as_str).collect();
+    assert!(
+        kept.iter().any(|r| r.ends_with(":FT-1")) && kept.iter().any(|r| r.ends_with(":FT-2")),
+        "{kept:?}"
+    );
+    // the kind table was shrunk (said in the cut list), and what is left of
+    // it is open totals
+    assert!(
+        small["cut"].as_array().unwrap().contains(&json!("counts")),
+        "{small}"
+    );
+    assert!(
+        small.get("counts").is_none_or(|c| c["task"].is_u64()),
+        "{small}"
+    );
+    // one read covers every cut part
     let reads = small["cut_read"].as_object().unwrap();
     assert_eq!(reads.len(), 1, "{small}");
     assert_eq!(reads["all"]["arguments"]["budget"], 50000, "{small}");
@@ -995,8 +1051,13 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
 /// generic read.
 #[test]
 fn a_small_ledger_at_800_keeps_its_kind_table_and_per_part_reads() {
-    let w = big_world(5);
-    let small = ok(&w.core, &a(), "brief", json!({"budget": 800}));
+    let (w, sess) = big_world(5);
+    let small = ok(
+        &w.core,
+        &a(),
+        "brief",
+        json!({"budget": 800, "session": sess}),
+    );
     if let Some(counts) = small.get("counts") {
         assert!(counts["task"].is_object(), "{small}");
     }
