@@ -1378,10 +1378,19 @@ where
         }
         o.push("cut", json!(cut));
         // FT-1048: each cut part that has a read of its own says which call
-        let reads: serde_json::Map<String, Value> = cut
+        let mut reads: serde_json::Map<String, Value> = cut
             .iter()
             .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
             .collect();
+        // FT-887: at a floor budget the model and rules notes already name
+        // their read, so the second copy goes
+        if count_rules
+            && tokens_of(&o.to_text()) + tokens_of(&Value::Object(reads.clone()).to_string())
+                > budget
+        {
+            reads.remove("model");
+            reads.remove("rules");
+        }
         if !reads.is_empty() {
             o.push("cut_read", Value::Object(reads));
         }
@@ -2357,6 +2366,7 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         "you",
         "others",
         "needs_flynn",
+        "retractions",
     ] {
         if !over(o) {
             return;
