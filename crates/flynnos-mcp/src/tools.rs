@@ -207,7 +207,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. disposition is required. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}. Batch (all or nothing): claims instead of claim and token.".into(),
+            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. disposition is required. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"disposition\":\"done\",\"idempotency_key\":\"k-<new key>\"}. Batch: {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"}],\"disposition\":\"done\",...}.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
