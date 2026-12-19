@@ -1427,6 +1427,73 @@ fn drain_masks_variables() {
 }
 
 #[test]
+fn drain_masks_leading_time_prefixes() {
+    // FT-1083: the same message with a different leading time is one line.
+    let forms = [
+        (
+            "{} ERROR [sampling] Error reading BMS",
+            "10:15:03",
+            "23:36:55",
+        ),
+        (
+            "{} ERROR [sampling] Error reading BMS",
+            "10:15:03.123",
+            "23:36:55.007",
+        ),
+        (
+            "[{}] ERROR [sampling] Error reading BMS",
+            "10:15:03",
+            "23:36:55",
+        ),
+        (
+            "{} [sampling] Error reading BMS",
+            "10:15:03,456",
+            "23:36:55,001",
+        ),
+        (
+            "{} ERROR [sampling] Error reading BMS",
+            "2026-12-18 10:15:03.123",
+            "2026-12-19 23:36:55.987",
+        ),
+        (
+            "{} ERROR [sampling] Error reading BMS",
+            "2026-12-18T10:15:03Z",
+            "2026-12-19T23:36:55+0100",
+        ),
+        (
+            "{} host1 app: Error reading BMS",
+            "Dec 18 10:15:03",
+            "Jan  9 23:36:55",
+        ),
+        ("ERROR {} Error reading BMS", "10:15:03", "23:36:55"),
+        ("[WARNING] {} Error reading BMS", "10:15:03.1", "23:36:55.9"),
+    ];
+    for (shape, a, b) in forms {
+        let la = shape.replace("{}", a);
+        let lb = shape.replace("{}", b);
+        assert_eq!(drain::mask(&la), drain::mask(&lb), "{la} vs {lb}");
+        assert!(drain::mask(&la).contains("<*>"), "{la}");
+        let mut d = Drain::default();
+        assert_eq!(d.add(&la).id, d.add(&lb).id, "{la} vs {lb}");
+    }
+    assert_eq!(drain::mask("10:15:03.123 ERROR boom"), "<*> ERROR boom");
+    assert_eq!(drain::mask("Dec 18 10:15:03 host1 x"), "<*> host1 x");
+}
+
+#[test]
+fn drain_mid_line_time_is_masked_as_a_duration() {
+    // A time inside a message is not a prefix: it keeps its place in the
+    // line and is masked by the clock-duration mask, the same as before.
+    assert_eq!(drain::mask("job took 00:01:30"), "job took <*>");
+    assert_eq!(
+        drain::mask("10:15:03 job took 00:01:30 total"),
+        "<*> job took <*> total"
+    );
+    // A bare number after the prefix is still a number, not eaten by it.
+    assert_eq!(drain::mask("12:00:01 retry 3 of 5"), "<*> retry <*> of <*>");
+}
+
+#[test]
 fn drain_state_round_trips() {
     let mut d = Drain::default();
     for l in [

@@ -131,15 +131,34 @@ impl Default for Drain {
 }
 
 struct Masks {
+    /// A time-of-day or date-time stamp at the start of a line (FT-1083).
+    lead: Regex,
     list: Vec<Regex>,
 }
+
+/// Log-level words that may sit before a leading time stamp.
+const LEVELS: &str =
+    r"(?i:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|CRIT|CRITICAL|FATAL|SEVERE)";
 
 fn masks() -> &'static Masks {
     static M: OnceLock<Masks> = OnceLock::new();
     M.get_or_init(|| {
         let r = |s: &str| Regex::new(s).expect("drain mask compiles");
+        // The stamp: an optional date (ISO, slashed, or syslog `Mon DD`), then
+        // HH:MM:SS with an optional fraction and zone. It is masked only at
+        // the start of the line, or right after a leading log-level word,
+        // so a time in the middle of a message ("took 00:01:30") is left to
+        // the ordinary clock-duration mask below.
+        let date = r"(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]|(?i:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,?\s+\d{4})?\s+)?";
+        let time = r"\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:\s?(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}))?";
+        let lead = format!(
+            r"^(\s*(?:[\[(]?{LEVELS}[\])]?:?\s+)?)[\[(]?{date}{time}[\])]?"
+        );
         Masks {
+            lead: Regex::new(&lead).expect("drain lead mask compiles"),
             list: vec![
+                // ISO date-time with a `T` (no word boundary before the hour).
+                r(r"\b\d{4}-\d{2}-\d{2}T\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
                 // Quoted strings (file names and arguments in quotes). A
                 // single quote only opens one after a non-word character, so
                 // "don't" is left alone.
@@ -193,7 +212,11 @@ fn mask_sudo(line: &str) -> String {
 /// Mask the variable parts of a line.
 pub fn mask(line: &str) -> String {
     let mut s = mask_sudo(line);
-    for re in &masks().list {
+    let m = masks();
+    if m.lead.is_match(&s) {
+        s = m.lead.replace(&s, "${1}<*>").into_owned();
+    }
+    for re in &m.list {
         if re.is_match(&s) {
             s = re.replace_all(&s, WILDCARD).into_owned();
         }
