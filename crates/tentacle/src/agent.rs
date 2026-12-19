@@ -184,26 +184,10 @@ fn build_collectors(
                     journal_cursor,
                     Arc::clone(&kmsg_live),
                 )
-                .with_quiet(
-                    collectors::quiet::Quiet::new(
-                        c.journal
-                            .quiet_units
-                            .iter()
-                            .chain(&c.journal.extra_quiet_units)
-                            .cloned()
-                            .collect(),
-                        c.journal
-                            .quiet_lines
-                            .iter()
-                            .chain(&c.journal.extra_quiet_lines)
-                            .cloned()
-                            .collect(),
-                    )
-                    .with_user_managers(c.journal.quiet_user_managers)
-                    .with_ha_app(cfg.platform == crate::config::Platform::HaApp)
-                    .with_ssh_sources(c.journal.quiet_ssh_sources.clone())
-                    .with_warn_only_apps(c.journal.warn_only_apps.clone()),
-                )
+                .with_quiet(collectors::quiet::Quiet::from_config(
+                    &c.journal,
+                    cfg.platform == crate::config::Platform::HaApp,
+                ))
                 .with_rollup(collectors::rollup::Rollup::new(
                     c.journal.rollup_lines.clone(),
                     c.journal.rollup_tracebacks,

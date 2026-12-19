@@ -232,6 +232,28 @@ fn ssh_ended_from(msg: &str, src: &str) -> bool {
 }
 
 impl Quiet {
+    /// The filter the agent runs: the journal section's lists, its quiet
+    /// options, and the HA app rules when the platform is `ha_app`. The
+    /// agent and the tests build it the same way (FT-1134).
+    pub fn from_config(j: &crate::config::JournalCfg, ha_app: bool) -> Quiet {
+        Quiet::new(
+            j.quiet_units
+                .iter()
+                .chain(&j.extra_quiet_units)
+                .cloned()
+                .collect(),
+            j.quiet_lines
+                .iter()
+                .chain(&j.extra_quiet_lines)
+                .cloned()
+                .collect(),
+        )
+        .with_user_managers(j.quiet_user_managers)
+        .with_ha_app(ha_app)
+        .with_ssh_sources(j.quiet_ssh_sources.clone())
+        .with_warn_only_apps(j.warn_only_apps.clone())
+    }
+
     /// A filter from the two lists (defaults plus extras, already joined).
     pub fn new(units: Vec<String>, lines: Vec<QuietLine>) -> Quiet {
         Quiet {
