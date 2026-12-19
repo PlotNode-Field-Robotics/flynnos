@@ -207,12 +207,15 @@ fn an_undo_conflict_gives_ready_ops_for_what_can_still_go_back() {
         "k-up-0001",
     );
     let y = a.make_item("task", json!({"title":"beta","status":"todo"}), "k-up-0002");
-    let made = a.ok(
-        "apply",
+    let plan = a.ok(
+        "plan",
         json!({"ops":[
             {"op":"update","id":x,"expected_version":"v:1","set":{"title":"alpha 2"}},
-            {"op":"update","id":y,"expected_version":"v:1","set":{"title":"beta 2"}}],
-            "idempotency_key":"k-up-0003"}),
+            {"op":"update","id":y,"expected_version":"v:1","set":{"title":"beta 2"}}]}),
+    );
+    let made = a.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-up-0003"}),
     );
     let rc = made["data"]["ledger"]["receipt"]
         .as_str()
