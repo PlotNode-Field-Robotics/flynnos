@@ -4,6 +4,7 @@
 //! Through the MCP surface on the tickets model. Synthetic data only.
 
 use disc_store_file::MemStore;
+use flynnos_devices::reach::{Carry, Raw, Reach};
 use flynnos_items::View;
 use flynnos_items::model::Actor;
 use flynnos_items::store::{CounterRng, ManualClock};
@@ -14,7 +15,8 @@ use flynnos_sextant::rules::{OwnerToken, Provenance, RuleRow, RuleSource, RuleSt
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
 use flynnos_tron::{Tron, TronConfig};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// 2026-12-05T05:00 in the default home zone.
 const T0: i64 = 1_796_472_000_000;
@@ -54,6 +56,25 @@ fn world() -> World {
 }
 
 fn world_with(tune: impl FnOnce(&mut BriefCfg)) -> World {
+    world_with_reach(tune, None)
+}
+
+/// Devices that answer when their address is in `up`.
+#[derive(Default)]
+struct Fake {
+    up: Mutex<Vec<String>>,
+}
+
+impl Carry for Fake {
+    fn answers(&self, address: &str, _: u16) -> bool {
+        self.up.lock().unwrap().iter().any(|a| a == address)
+    }
+    fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+        Err("no ssh in this test".into())
+    }
+}
+
+fn world_with_reach(tune: impl FnOnce(&mut BriefCfg), reach: Option<Arc<Reach>>) -> World {
     let clock = Arc::new(ManualClock::new(T0));
     let zone = HomeZone::default();
     let z = zone.clone();
@@ -93,6 +114,10 @@ fn world_with(tune: impl FnOnce(&mut BriefCfg)) -> World {
     )
     .with_sextant(sx)
     .with_brief_cfg(b);
+    let core = match reach {
+        Some(r) => core.with_reach(Some(r)),
+        None => core,
+    };
     World { core, clock }
 }
 
@@ -821,32 +846,81 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     );
 }
 
-/// FT-887 (live check on a real ledger): 30 items of each of 8 kinds,
-/// Kora tickets, items waiting on Flynn and stalled work. A budget of 800
-/// comes in at about 1000 tokens or less, with the safety rule whole, the
-/// needs-Flynn rows kept, the kind table as open totals and ONE generic
-/// read instead of a call per cut part.
-#[test]
-fn a_budget_of_800_fits_a_ledger_of_270_items() {
-    let w = world_with(|b| {
-        b.kora_read = Some(Arc::new(|path: &str, _now: i64| {
-            (path == "open-ticket-would-haves").then(|| {
-                let rows: Vec<Value> = (0..23)
-                    .map(|i| json!({"id": format!("wh-ticket-{i:016x}"), "playbook": "open_ticket",
-                        "device": "DV-1", "time": "2026-12-05 03:40",
-                        "issue": format!("Warn mode: synthetic trend {i} reaches the limit in 2.8h")}))
-                    .collect();
-                json!({"total": 23, "would_haves": rows})
-            })
-        }));
-    });
+/// 13 ready devices, 4 of them off, with long synthetic descriptions; the
+/// service has looked at them. Returns the world's reach too.
+fn thirteen_devices(w: &World, reach: &Reach) {
+    let me = a();
+    let mut up = Vec::new();
+    for n in 1..=13u32 {
+        let off = [4, 5, 8, 12].contains(&n);
+        let host = format!("host-{n}.example");
+        apply(
+            &w.core,
+            &me,
+            json!([{"op":"create","kind":"device","fields":{"name":format!("synthetic-device-{n}"),
+                "job":"a long synthetic description of what this machine does for the house",
+                "system":"Synthetic Linux 12 on a small synthetic board with 8 GB of memory",
+                "addresses":[host.clone()]}}]),
+            &format!("k-ft887-dev-{n}"),
+        );
+        let id = format!("DV-{n}");
+        let ops = w
+            .core
+            .tron
+            .reader()
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, &id, None))
+            .expect("an accept");
+        let p = flynnos_tron::principal::Principal::mcp_accept("desk-a", "s-accept");
+        let plan = w
+            .core
+            .tron
+            .plan(&p, &ops.1, None)
+            .expect("the accept's plan");
+        w.core
+            .tron
+            .apply(&p, plan.n, &format!("k-ft887-acc-{n}"))
+            .expect("the accept");
+        if !off {
+            up.push(host);
+        }
+    }
+    let _ = up;
+    let list = w
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+    reach.look(&list, w.core.tron.reader().now_ms());
+}
+
+fn big_world(items_per_kind: usize) -> World {
+    let fake = Arc::new(Fake::default());
+    *fake.up.lock().unwrap() = (1..=13u32)
+        .filter(|n| ![4, 5, 8, 12].contains(n))
+        .map(|n| format!("host-{n}.example"))
+        .collect();
+    let reach = Arc::new(Reach::with_carry(std::path::Path::new("/nowhere"), fake));
+    let w = world_with_reach(
+        |b| {
+            b.kora_read = Some(Arc::new(|path: &str, _now: i64| {
+                (path == "open-ticket-would-haves").then(|| {
+                    let rows: Vec<Value> = (0..23)
+                        .map(|i| json!({"id": format!("wh-ticket-{i:016x}"), "playbook": "open_ticket",
+                            "device": "DV-1", "time": "2026-12-05 03:40",
+                            "issue": format!("Warn mode: synthetic trend {i} reaches the limit in 2.8h")}))
+                        .collect();
+                    json!({"total": 23, "would_haves": rows})
+                })
+            }));
+        },
+        Some(reach.clone()),
+    );
     let c = &w.core;
     let me = a();
-    let kinds = [
+    for kind in [
         "idea", "task", "chore", "errand", "build", "bug", "question", "epic",
-    ];
-    for kind in kinds {
-        let ops: Vec<Value> = (0..30)
+    ] {
+        let ops: Vec<Value> = (0..items_per_kind)
             .map(|i| json!({"op":"create","kind":kind,"fields":{"subject":format!("{kind} number {i}")}}))
             .collect();
         apply(c, &me, json!(ops), &format!("k-ft887-real-{kind}"));
@@ -873,8 +947,20 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
             json!({"ids":[created(&r)],"ttl_s":60,"idempotency_key":format!("k-ft887-real-cl{i}")}),
         );
     }
+    thirteen_devices(&w, &reach);
     w.clock.advance(3600 * 1000);
-    let small = ok(c, &me, "brief", json!({"budget": 800}));
+    w
+}
+
+/// FT-887 (live check on a real ledger): 30 items of each of 8 kinds, 13
+/// devices (4 off, long descriptions), Kora tickets, items waiting on Flynn
+/// and stalled work. A budget of 800 comes in at about 1000 tokens or less,
+/// with the safety rule whole, the needs-Flynn rows kept, the kind table as
+/// open totals and ONE generic read instead of a call per cut part.
+#[test]
+fn a_budget_of_800_fits_a_ledger_of_270_items() {
+    let w = big_world(30);
+    let small = ok(&w.core, &a(), "brief", json!({"budget": 800}));
     let text = small.to_string();
     let tokens = text.len() as f64 / 2.19;
     assert!(tokens <= 1000.0, "{tokens:.0} tokens: {text}");
@@ -898,4 +984,21 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
     let reads = small["cut_read"].as_object().unwrap();
     assert_eq!(reads.len(), 1, "{small}");
     assert_eq!(reads["all"]["arguments"]["budget"], 50000, "{small}");
+}
+
+/// A small ledger (under 100 open items) with the same 13 devices keeps the
+/// way it was: the kind table is not shrunk to totals and there is no
+/// generic read.
+#[test]
+fn a_small_ledger_at_800_keeps_its_kind_table_and_per_part_reads() {
+    let w = big_world(5);
+    let small = ok(&w.core, &a(), "brief", json!({"budget": 800}));
+    if let Some(counts) = small.get("counts") {
+        assert!(counts["task"].is_object(), "{small}");
+    }
+    assert!(
+        small.get("cut_read").and_then(|r| r.get("all")).is_none(),
+        "{small}"
+    );
+    assert!(!small["cut"].to_string().contains("\"counts\""), "{small}");
 }
