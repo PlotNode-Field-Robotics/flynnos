@@ -414,7 +414,7 @@ const WORK_CHILDREN: usize = 20;
 /// Cap an item's children in the work view at [`WORK_CHILDREN`], open
 /// ones first, with the total and the find that lists them all (FT-630).
 fn cap_children(j: &mut Value, id: &str, kinds: &[&str]) {
-    let Some(kids) = j["children"].as_array_mut() else {
+    let Some(kids) = j.get_mut("children").and_then(Value::as_array_mut) else {
         return;
     };
     let total = kids.len();
@@ -2161,6 +2161,7 @@ where
                             // permanent Portal address (FT-284), only when configured
                             // (the work view says it once for the answer, FT-1014)
                             if view != "work"
+                                && view != "full"
                                 && let Some(u) = self.portal_url(&label)
                             {
                                 j["url"] = json!(u);
@@ -2209,7 +2210,7 @@ where
             let any_items = !items.is_empty();
             let mut o = json!({"view": view, "items": items});
             // FT-1014: an item's address is the pattern with its id put in
-            if view == "work"
+            if (view == "work" || view == "full")
                 && any_items
                 && let Some(u) = self.portal_url("{id}")
             {
@@ -2637,9 +2638,9 @@ where
             }
             // an upload is an entry of the whole feed too (FT-1005)
             if id.is_none() {
-                for b in v.blobs.values() {
-                    if in_range(b.seq) {
-                        all.push((b.seq, self.upload_row(b)));
+                for (seq, row) in self.upload_rows(v, None) {
+                    if in_range(seq) {
+                        all.push((seq, row));
                     }
                 }
             }
@@ -2714,12 +2715,63 @@ where
             "t": b.meta.t, "t_local": self.local(b.meta.t), "receipt": format!("rc-{}", b.meta.rc)})
     }
 
+    /// Every upload as feed rows (FT-1005): one row per file per upload
+    /// call, with the name it was sent under, so a second upload of the same
+    /// bytes under a new name leaves its own row (`reupload`). `only` keeps
+    /// the rows of one file. A file recorded without such a call keeps its
+    /// own row.
+    fn upload_rows(&self, v: &View, only: Option<&str>) -> Vec<(u64, Value)> {
+        let mut rows = Vec::new();
+        let mut covered = std::collections::BTreeSet::new();
+        for j in v.journal.values() {
+            if j.blob.get("op").and_then(Value::as_str) != Some("upload") {
+                continue;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for uri in j.blob["blobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let hash = uri.strip_prefix("blob:sha256:").unwrap_or(uri);
+                if only.is_some_and(|h| h != hash) || !seen.insert(hash.to_owned()) {
+                    continue;
+                }
+                let Some(b) = v.blobs.get(hash) else { continue };
+                covered.insert(hash.to_owned());
+                let new_here = b.meta.rc == j.no;
+                let mut row = self.upload_row(b);
+                row["seq"] = json!(if new_here { b.seq } else { j.first_seq });
+                if let Some(n) = j.blob.get("names").and_then(|m| m.get(uri)) {
+                    row["filename"] = n.clone();
+                }
+                if !new_here {
+                    row["reupload"] = json!(true);
+                    row["agent"] = json!(j.meta.agent);
+                    row["session"] = json!(j.meta.session);
+                    row["t"] = json!(j.meta.t);
+                    row["t_local"] = json!(self.local(j.meta.t));
+                    row["receipt"] = json!(format!("rc-{}", j.no));
+                }
+                let seq = row["seq"].as_u64().unwrap_or(0);
+                rows.push((seq, row));
+            }
+        }
+        for b in v.blobs.values().filter(|b| !covered.contains(&b.hash)) {
+            if only.is_none_or(|h| h == b.hash) {
+                rows.push((b.seq, self.upload_row(b)));
+            }
+        }
+        rows
+    }
+
     /// `history {id:"blob:sha256:<hex>"}`: the upload, then each attach and
     /// detach of that file, oldest first (FT-1005).
     fn blob_history(&self, hash: &str, limit: usize) -> CallToolResult {
         let out = self.store.read(|v, _| {
-            let b = v.blobs.get(hash)?;
-            let mut rows: Vec<(u64, Value)> = vec![(b.seq, self.upload_row(b))];
+            v.blobs.get(hash)?;
+            let mut rows: Vec<(u64, Value)> = self.upload_rows(v, Some(hash));
             for r in v.links.records().filter(|r| {
                 r.ty == flynnos_items::model::ATTACHMENT
                     && matches!(&r.to, flynnos_links::Ref::Blob(h) if h == hash)

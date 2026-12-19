@@ -1382,6 +1382,15 @@ where
             .iter()
             .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
             .collect();
+        // FT-887: the sections turned into counts share one read
+        if cut.iter().any(|k| COMPACTED.contains(&k.as_str())) {
+            // the one read covers these
+            reads.remove("working_on.items");
+            reads.insert(
+                "sections".into(),
+                json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}}),
+            );
+        }
         // FT-887: at a floor budget the model and rules notes already name
         // their read, so the second copy goes
         if count_rules
@@ -2355,6 +2364,7 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         o.push("changes", ch);
         cut.push("changes.digest".to_owned());
     }
+    compact_sections(o, &over, cut);
     for key in [
         "decisions_since",
         "projects",
@@ -2397,6 +2407,126 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
             o.remove(key);
             cut.push(format!("{key} (empty)"));
         }
+    }
+}
+
+/// The parts [`compact_sections`] turns into counts; they share one read.
+const COMPACTED: &[&str] = &[
+    "retractions",
+    "stalled",
+    "in_progress",
+    "kora_would_tickets",
+    "new_ideas",
+    "status_updates",
+    "review",
+    "kora",
+    "working_on",
+    "check_live",
+    "github",
+];
+
+/// Whether `x` is big enough that turning it into a count pays for the
+/// words that say so.
+fn worth_counting(x: &Value) -> bool {
+    tokens_of(&x.to_string()) > 40
+}
+
+/// FT-887: under a small budget the sections that hold rows become their
+/// counts, one read away (the cut list says which, `cut_read` gives the
+/// call). The retractions keep their ids and a count of the ones that wait
+/// for an ack, so none goes unsignalled; the safety rules, header and card
+/// are not touched here.
+fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut Vec<String>) {
+    if !over(o) {
+        return;
+    }
+    // what waits on Flynn is never cut: its rows stay, each as id and title
+    if let Some(Value::Array(rows)) = o.get("needs_flynn").cloned()
+        && rows
+            .iter()
+            .any(|r| r.as_object().is_some_and(|m| m.len() > 2))
+    {
+        let short: Vec<Value> = rows
+            .iter()
+            .map(|r| json!({"id": r["id"], "title": r["title"]}))
+            .collect();
+        o.push("needs_flynn", json!(short));
+    }
+    if let Some(Value::Array(rows)) = o.get("retractions").cloned()
+        && rows.iter().any(|r| r.is_object())
+    {
+        // the rows that wait for an ack keep their ids; the ones shown once
+        // (already closed) are a count, their text is in the history
+        let ids: Vec<Value> = rows
+            .iter()
+            .filter(|r| r["ack"] == true)
+            .map(|r| r["id"].clone())
+            .collect();
+        let info = rows.len() - ids.len();
+        o.push("retractions", json!(ids));
+        if info > 0 {
+            o.push("retractions_info", json!(info));
+        }
+        o.remove("retractions_note");
+        cut.push("retractions".to_owned());
+    }
+    // lists that have a total beside them become the total
+    for key in ["stalled", "in_progress"] {
+        if !over(o) {
+            return;
+        }
+        let total = format!("{key}_total");
+        let n = o.get(key).and_then(Value::as_array).map(Vec::len);
+        if let Some(n) = n.filter(|n| *n > 0) {
+            if o.get(&total).is_none() {
+                o.push(&total, json!(n));
+            }
+            o.remove(key);
+            cut.push(key.to_owned());
+        }
+    }
+    // blocks whose rows go and whose count stays
+    for (key, drop) in [
+        ("kora_would_tickets", vec!["top", "note", "src"]),
+        ("new_ideas", vec!["newest"]),
+        ("review", vec!["top", "all"]),
+        ("kora", vec!["top", "more"]),
+        ("working_on", vec!["items"]),
+        ("check_live", vec!["items"]),
+        ("github", vec!["open_prs", "stale_prs", "since"]),
+    ] {
+        if !over(o) {
+            return;
+        }
+        if let Some(mut h) = o.get(key).cloned()
+            && worth_counting(&h)
+            && let Some(m) = h.as_object_mut()
+        {
+            let mut any = false;
+            for d in drop {
+                any |= m.remove(d).is_some();
+            }
+            if any {
+                o.push(key, h);
+                cut.push(key.to_owned());
+            }
+        }
+    }
+    // the newest status update stays as an id and a title
+    if over(o)
+        && let Some(mut s) = o.get("status_updates").cloned()
+        && worth_counting(&s)
+        && let Some(m) = s.as_object_mut()
+        && let Some(Value::Array(rows)) = m.remove("recent")
+    {
+        let one: Vec<Value> = rows
+            .iter()
+            .take(1)
+            .map(|r| json!({"id": r["id"], "title": r["title"]}))
+            .collect();
+        m.insert("recent".into(), json!(one));
+        o.push("status_updates", s);
+        cut.push("status_updates".to_owned());
     }
 }
 

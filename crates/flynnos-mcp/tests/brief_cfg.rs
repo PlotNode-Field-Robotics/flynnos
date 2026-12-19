@@ -540,7 +540,7 @@ fn a_small_budget_trims_the_github_lists() {
     );
     let sc = r.structured_content.unwrap();
     assert!(
-        sc["github"]["open_prs"].as_array().unwrap().len() < 10,
+        sc["github"]["open_prs"].as_array().map_or(0, Vec::len) < 10,
         "{}",
         sc["github"]
     );
