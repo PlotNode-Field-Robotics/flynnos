@@ -301,7 +301,7 @@ fn history_rows_of_a_file_say_its_name_and_what_was_done() {
         .filter(|e| e["link"]["type"] == "attachment")
         .collect();
     assert_eq!(rows.len(), 2, "{h}");
-    let actions: Vec<&str> = rows.iter().map(|r| r["action"].as_str().unwrap()).collect();
+    let actions: Vec<&str> = rows.iter().map(|r| r["op"].as_str().unwrap()).collect();
     assert!(
         actions.contains(&"attach") && actions.contains(&"detach"),
         "{h}"
@@ -1665,4 +1665,67 @@ fn an_attach_alone_lists_the_item_that_got_the_file() {
         .filter_map(|i| i["id"].as_str())
         .collect();
     assert!(ids.contains(&"FT-3") && ids.contains(&"FT-2"), "{r}");
+}
+
+/// FT-1005 (live check): the upload entry in the history feed carries the
+/// filename and size; the same bytes sent again under a new name leave their
+/// own entry; item history rows say attach, detach or revise as their op.
+#[test]
+fn the_feed_names_each_upload_and_item_rows_use_attach_and_detach() {
+    let t = t_with("feed-names", true);
+    t.seed();
+    let first = upload_png(&t, "key-feed-000001");
+    let blob = first["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let again = t.ok(
+        "upload",
+        json!({"files": [{"base64": PNG_1X1, "filename": "renamed.png"}], "idempotency_key": "key-feed-000002"}),
+    );
+    assert_eq!(again["data"]["blobs"][0]["existed"], true, "{again}");
+    let feed = t.ok("history", json!({"since": "m:0", "limit": 50}));
+    let ups: Vec<&Value> = feed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "upload")
+        .collect();
+    assert_eq!(ups.len(), 2, "{feed}");
+    assert_eq!(ups[0]["filename"], "dot.jpg", "{feed}");
+    assert!(ups[0]["size"].as_u64().unwrap() > 0, "{feed}");
+    assert_eq!(ups[0]["blob"], json!(blob), "{feed}");
+    assert_eq!(ups[1]["filename"], "renamed.png", "{feed}");
+    assert_eq!(ups[1]["reupload"], true, "{feed}");
+    assert!(ups[1]["size"].as_u64().unwrap() > 0, "{feed}");
+    // one file's own history: both uploads
+    let h = t.ok("history", json!({"id": blob}));
+    let n = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "upload")
+        .count();
+    assert_eq!(n, 2, "{h}");
+    // attach then detach: the item's rows use those names as their op
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob,"filename":"dot.jpg"}]),
+        "key-feed-000003",
+    );
+    let lk =
+        t.ok("get", json!({"ids": ["FT-1"], "view": "work"}))["items"][0]["attachments"][0]["lk"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    t.apply(json!([{"op":"detach","link":lk}]), "key-feed-000004");
+    let h = t.ok("history", json!({"id": "FT-1", "limit": 20}));
+    let ops: Vec<&str> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["link"]["type"] == "attachment")
+        .map(|e| e["op"].as_str().unwrap())
+        .collect();
+    assert!(ops.contains(&"attach") && ops.contains(&"detach"), "{h}");
+    assert!(!ops.contains(&"link") && !ops.contains(&"unlink"), "{h}");
 }

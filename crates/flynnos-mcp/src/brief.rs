@@ -2355,6 +2355,7 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         o.push("changes", ch);
         cut.push("changes.digest".to_owned());
     }
+    compact_sections(o, &over, cut);
     for key in [
         "decisions_since",
         "projects",
@@ -2400,6 +2401,83 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
     }
 }
 
+/// FT-887: under a small budget the sections that hold rows become their
+/// counts, each one read away (the cut list says which, and `cut_read` the
+/// call). The retractions keep their ids, so a row that waits for an ack is
+/// still signalled; the safety rules, header and card are not touched here.
+fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut Vec<String>) {
+    if !over(o) {
+        return;
+    }
+    // retractions: one short row each (id, item, ack), the rest is one read away
+    if let Some(Value::Array(rows)) = o.get("retractions").cloned()
+        && rows
+            .iter()
+            .any(|r| r.as_object().is_some_and(|m| m.len() > 3))
+    {
+        let short: Vec<Value> = rows
+            .iter()
+            .map(|r| json!({"id": r["id"], "item": r["item"], "ack": r["ack"]}))
+            .collect();
+        o.push("retractions", json!(short));
+        o.remove("retractions_note");
+        cut.push("retractions".to_owned());
+    }
+    // lists that have a total beside them become the total
+    for key in ["stalled", "needs_flynn", "in_progress"] {
+        if !over(o) {
+            return;
+        }
+        let total = format!("{key}_total");
+        let n = o.get(key).and_then(Value::as_array).map(Vec::len);
+        if let Some(n) = n.filter(|n| *n > 0) {
+            if o.get(&total).is_none() {
+                o.push(&total, json!(n));
+            }
+            o.remove(key);
+            cut.push(key.to_owned());
+        }
+    }
+    // blocks whose rows go and whose count stays
+    for (key, drop) in [
+        ("kora_would_tickets", vec!["top", "note"]),
+        ("new_ideas", vec!["newest"]),
+        ("status_updates", vec!["recent"]),
+        ("review", vec!["top", "all"]),
+        ("kora", vec!["top", "more"]),
+        ("working_on", vec!["items"]),
+        ("check_live", vec!["items"]),
+    ] {
+        if !over(o) {
+            return;
+        }
+        if let Some(mut h) = o.get(key).cloned()
+            && let Some(m) = h.as_object_mut()
+        {
+            let mut any = false;
+            for d in drop {
+                any |= m.remove(d).is_some();
+            }
+            if any {
+                o.push(key, h);
+                cut.push(key.to_owned());
+            }
+        }
+    }
+    for key in ["github", "counts"] {
+        if !over(o) {
+            return;
+        }
+        if let Some(h) = o.get(key)
+            && !h.is_null()
+            && !(h.as_array().is_some_and(Vec::is_empty))
+        {
+            o.remove(key);
+            cut.push(key.to_owned());
+        }
+    }
+}
+
 /// The call that reads a part the budget cut in full (FT-1048), for the
 /// parts that have one.
 fn cut_read(part: &str) -> Option<Value> {
@@ -2417,7 +2495,9 @@ fn cut_read(part: &str) -> Option<Value> {
         "devices.list" => json!({"tool": "get", "arguments": {"ids": ["@devices"]}}),
         "others" => json!({"tool": "get", "arguments": {"ids": ["@sessions"]}}),
         "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs"
-        | "github.stale_prs" | "check_live.items" => {
+        | "github.stale_prs" | "check_live.items" | "retractions" | "stalled" | "needs_flynn"
+        | "in_progress" | "kora_would_tickets" | "new_ideas" | "status_updates" | "review"
+        | "kora" | "working_on" | "check_live" | "github" | "counts" => {
             json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}})
         }
         _ => return None,

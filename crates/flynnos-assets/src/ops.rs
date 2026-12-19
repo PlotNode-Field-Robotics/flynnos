@@ -50,6 +50,28 @@ fn alias_asset(op: &Value, meter_too: bool) -> Value {
     o
 }
 
+/// FT-1019: the other way round, for the ops that name the asset `asset`
+/// (record_meter, locate, record_location): `id` also names it, and
+/// record_meter takes `name` for `meter`. A call that sends both keeps its
+/// `asset` and `meter`.
+fn alias_to_asset(op: &Value, meter_too: bool) -> Value {
+    let mut o = op.clone();
+    if let Some(m) = o.as_object_mut() {
+        if !m.contains_key("asset")
+            && let Some(a) = m.remove("id")
+        {
+            m.insert("asset".into(), a);
+        }
+        if meter_too
+            && !m.contains_key("meter")
+            && let Some(x) = m.remove("name")
+        {
+            m.insert("meter".into(), x);
+        }
+    }
+    o
+}
+
 fn bad(path: String, msg: impl Into<String>) -> Problem {
     Problem::new(path, "invalid_argument", msg)
 }
@@ -315,7 +337,10 @@ fn create_reading(f: Map<String, Value>) -> Value {
 
 fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = op.as_object().cloned().unwrap_or_default();
+    let o = alias_to_asset(op, true)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[
@@ -447,7 +472,10 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 
 fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = op.as_object().cloned().unwrap_or_default();
+    let o = alias_to_asset(op, false)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[
@@ -501,7 +529,10 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 
 fn record_location(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = op.as_object().cloned().unwrap_or_default();
+    let o = alias_to_asset(op, false)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[

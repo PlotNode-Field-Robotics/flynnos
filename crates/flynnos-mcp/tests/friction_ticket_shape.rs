@@ -50,6 +50,10 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(|_| {})
+}
+
+fn world_with(tune: impl FnOnce(&mut BriefCfg)) -> World {
     let clock = Arc::new(ManualClock::new(T0));
     let zone = HomeZone::default();
     let z = zone.clone();
@@ -77,6 +81,7 @@ fn world() -> World {
     let mut b = BriefCfg::default();
     b.principals = vec!["desk-a".into(), "desk-b".into()];
     b.rules = Arc::new(ThreeRules);
+    tune(&mut b);
     let core = Core::new(
         tron,
         Config {
@@ -686,4 +691,110 @@ fn a_budget_of_800_gives_a_brief_of_about_800_with_the_safety_rules_whole() {
     );
     let text = serde_json::to_string(&small).unwrap();
     assert!(text.len() < 1800, "{} bytes", text.len());
+}
+
+/// FT-887 (live check): the small budget holds with a busy fixture too: ten
+/// retractions, stalled work, Kora tickets, items waiting on Flynn. Those
+/// become counts (retractions keep their ids and ack flag) and the answer
+/// has no over_budget, with the safety rule whole.
+#[test]
+fn a_budget_of_800_holds_with_a_busy_fixture() {
+    let w = world_with(|b| {
+        b.kora_read = Some(Arc::new(|path: &str, _now: i64| {
+            (path == "open-ticket-would-haves").then(|| {
+                let rows: Vec<Value> = (0..17)
+                    .map(|i| json!({"id": format!("wh-ticket-{i:016x}"), "playbook": "open_ticket",
+                        "device": "DV-1", "time": "2026-12-05 03:40",
+                        "issue": format!("Warn mode: Kora would have opened a ticket: Kora: DV-1: synthetic trend {i} reaches the limit in 2.8h")}))
+                    .collect();
+                json!({"total": 17, "would_haves": rows})
+            })
+        }));
+    });
+    let c = &w.core;
+    let a = a();
+    let b = who("desk-b", Door::Local);
+    // ten items desk-b made, that desk-a reads, then desk-b changes
+    let ops: Vec<Value> = (0..10)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"subject":format!("shared item {i}")}}))
+        .collect();
+    let made = apply(c, &b, json!(ops), "k-ft887-busy-mk");
+    let ids: Vec<String> = made["data"]["created_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    let first = ok(c, &a, "brief", json!({}));
+    let sess = first["session"].as_str().unwrap().to_owned();
+    ok(c, &a, "get", json!({"ids": ids, "session": sess}));
+    for (i, id) in ids.iter().enumerate() {
+        let v = ok(c, &b, "get", json!({"ids":[id]}))["items"][0]["v"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        apply(
+            c,
+            &b,
+            json!([{"op":"update","id":id,"expected_version":v,"set":{"subject":format!("shared item {i} changed")}}]),
+            &format!("k-ft887-busy-up{i}"),
+        );
+    }
+    // five items that are doing with a claim that lapsed, four waiting on Flynn
+    for i in 0..5 {
+        let r = apply(
+            c,
+            &b,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("stalled item {i}"),"status":"doing"}}]),
+            &format!("k-ft887-busy-st{i}"),
+        );
+        ok(
+            c,
+            &b,
+            "claim",
+            json!({"ids":[created(&r)],"ttl_s":60,"idempotency_key":format!("k-ft887-busy-cl{i}")}),
+        );
+    }
+    for i in 0..4 {
+        apply(
+            c,
+            &b,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("needs Flynn {i}"),"status":"waiting","waiting_on":"owner"}}]),
+            &format!("k-ft887-busy-nf{i}"),
+        );
+    }
+    w.clock.advance(3600 * 1000);
+    let small = ok(c, &a, "brief", json!({"budget": 800, "session": sess}));
+    assert!(small.get("over_budget").is_none(), "{small}");
+    let text = small.to_string();
+    assert!(text.len() / 4 <= 900, "{} tokens: {text}", text.len() / 4);
+    // the safety rule is whole
+    let rules = small["rules"].as_array().unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["id"] == "RL-1" && r["text"].as_str().unwrap().len() > 10),
+        "{small}"
+    );
+    // every retraction is still signalled by its id, with its ack flag
+    assert_eq!(small["retractions_total"], 10, "{small}");
+    let rows = small["retractions"].as_array().unwrap();
+    assert_eq!(rows.len(), 10, "{small}");
+    assert!(
+        rows.iter()
+            .all(|r| r["id"].is_string() && r.get("ack").is_some() && r.get("was").is_none()),
+        "{small}"
+    );
+    // the cut parts are counts, and each says what reads it
+    assert_eq!(small["stalled_total"], 5, "{small}");
+    assert_eq!(small["kora_would_tickets"]["count"], 17, "{small}");
+    assert!(small["kora_would_tickets"].get("top").is_none(), "{small}");
+    assert!(
+        small["cut"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("retractions")),
+        "{small}"
+    );
+    assert!(small["cut_read"]["stalled"].is_object(), "{small}");
 }
