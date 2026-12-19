@@ -25,7 +25,7 @@ Searches and counts items by kind, state, filter or words, and returns short row
   - `count_only`: true returns only the counts.
   - `seen`: true adds `unseen` and your `seen` marker to each row (needs an identity). A row you have never seen has no `seen` key. To list only what changed since you looked, filter `{"unseen":true}`: items you have never seen, or that someone else changed after your marker (`apply` op `mark_seen` moves it).
   - `label`: up to 80 characters, repeated in the result so you can tell the queries apart.
-  - `view`: `logs` reads the log feed instead of items. It takes `filter` keys `source`, `level`, `since`, `unacked` and `text`, plus `limit` and `count_only`.
+  - `view`: `logs` reads the log feed instead of items. It takes `filter` keys `source`, `level`, `since`, `unacked` and `text`, plus `limit` and `count_only`. Each line carries a short `message`. A query of a batch that failed is logged with its message and no value.
 - `max_bytes`: 500 to 200000, default 24000, shared by all queries.
 - `cost_hint`: true adds `cost`, the size of the answer and two cheaper ways to ask (`fields` names the field that names those rows, such as `subject` for tickets).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).

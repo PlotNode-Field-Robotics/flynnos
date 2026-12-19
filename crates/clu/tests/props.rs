@@ -434,6 +434,7 @@ fn meta(v: &View) -> Meta {
         t: 2_000,
         agent: "p".into(),
         session: "s".into(),
+        wv: 0,
     }
 }
 

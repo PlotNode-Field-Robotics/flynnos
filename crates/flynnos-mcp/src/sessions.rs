@@ -267,7 +267,7 @@ where
             .iter()
             .filter(|(_, st)| !live_only || st.as_str() == "live")
             .map(|(s, st)| {
-                json!({
+                let mut row = json!({
                     "id": s.id,
                     "agent": s.agent,
                     "door": s.door.as_str(),
@@ -277,7 +277,12 @@ where
                     "focus": s.focus,
                     "briefs": s.briefs,
                     "writes": s.writes,
-                })
+                });
+                // FT-952: a key that holds nothing (cursor, focus) is left out
+                if let Some(m) = row.as_object_mut() {
+                    m.retain(|_, v| !v.is_null());
+                }
+                row
             })
             .collect();
         let c = sx.counters();

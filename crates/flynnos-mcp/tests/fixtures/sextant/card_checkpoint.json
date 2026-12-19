@@ -147,6 +147,17 @@
      "eq": "CP-2"
     }
    ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "expect": [
+    {
+     "ptr": "/card/checkpoint",
+     "eq": null
+    }
+   ]
   }
  ]
 }

@@ -449,6 +449,7 @@ mod tests {
             t: 1_000,
             agent: "claude".into(),
             session: "s".into(),
+            wv: 0,
         }
     }
 

@@ -1552,6 +1552,9 @@ where
         }
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
+        planned
+            .warnings
+            .extend(duplicate_comment_warnings(&comments, &comment_paths));
         let now = self.reader.now_ms();
         // every op already true: commit nothing (FT-597)
         if writes_nothing(&planned, comments.len(), plugin_ops.len(), 0) {
@@ -1638,7 +1641,15 @@ where
             Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
                 committed: c,
                 ops: out.len(),
-                warnings: Vec::new(),
+                warnings: duplicate_comment_warnings(
+                    &out,
+                    &(0..out.len())
+                        .map(|i| format!("/ops/{i}"))
+                        .collect::<Vec<_>>(),
+                )
+                .iter()
+                .map(|w| w.to_json())
+                .collect(),
                 would_assign: Vec::new(),
             })),
             Ok(Done::Replay { rc, token }) => Ok(Done::Replay { rc, token }),
@@ -2413,7 +2424,36 @@ fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Re
     }
 }
 
+/// The same words twice on one item in one batch are both written; say so
+/// (FT-995), naming the repeat and the one it repeats.
+fn duplicate_comment_warnings(
+    comments: &[(u64, String)],
+    at: &[String],
+) -> Vec<flynnos_items::schema::Warning> {
+    let mut out = Vec::new();
+    for (k, (item, body)) in comments.iter().enumerate() {
+        if let Some(first) = comments[..k]
+            .iter()
+            .position(|(i2, b2)| i2 == item && b2 == body)
+        {
+            let name = |n: usize| at.get(n).cloned().unwrap_or_else(|| format!("/ops/{n}"));
+            out.push(flynnos_items::schema::Warning::new(
+                name(k),
+                "duplicate_comment",
+                format!(
+                    "the comment at {} repeats the one at {} on {}: both are written",
+                    name(k),
+                    name(first),
+                    flynnos_items::ids::display(*item)
+                ),
+            ));
+        }
+    }
+    out
+}
+
 fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
+    p.warnings.extend(duplicate_comment_warnings(comments, at));
     if !comments.is_empty() {
         *p.counts.entry("comment").or_default() += comments.len();
     }

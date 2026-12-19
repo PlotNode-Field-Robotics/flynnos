@@ -328,6 +328,7 @@ mod tests {
             t,
             agent: "desk-a".into(),
             session: "s".into(),
+            wv: 0,
         };
         ItemState {
             id: n,

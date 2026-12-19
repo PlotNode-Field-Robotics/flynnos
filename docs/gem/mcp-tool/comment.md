@@ -23,7 +23,7 @@ Send `id` with `body`, or `comments`, not both.
 
 ## What comes back
 
-The write result and `receipt` as in [apply](../mcp-tool/apply.md). One comment returns its `object` (`cm-N`) and the item to read back. A batch returns `comments`, the list of `cm-N` ids.
+The write result and `receipt` as in [apply](../mcp-tool/apply.md). One comment returns its `object` (`cm-N`) and the item to read back. A batch returns `comments`, the list of `cm-N` ids, and `comment_items`, each id paired with its item (`{"comment":"cm-3","item":"FT-12"}`). The same body twice on one item in a batch still goes in, with a `duplicate_comment` warning.
 
 ## When it fails
 

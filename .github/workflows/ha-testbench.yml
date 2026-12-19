@@ -279,6 +279,9 @@ jobs:
       - name: Build the fake Supervisor, the TLS Kora and the checker
         run: cargo build --locked -p ha-testbench
 
+      - name: run.sh reads the quiet_ssh_sources list (2, 0 and 0 entries; FT-1134)
+        run: ci/ha-testbench/tentacle/test-options.sh
+
       - name: Build the app image (addons/tentacle/Dockerfile, from the repository root as addon-images.yml does)
         run: docker build -f addons/tentacle/Dockerfile -t tentacle-app:testbench .
 

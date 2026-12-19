@@ -299,7 +299,12 @@ fn inherit_at(ctx: &OpCtx<'_>, f: &mut Map<String, Value>) {
         .and_then(Value::as_str)
         .and_then(|c| ref_id(c, READING_PREFIX))
         .and_then(|id| ctx.view.items.get(&id));
-    if let Some(at) = old.and_then(|r| text(r, "at")) {
+    if let Some(r) = old {
+        // FT-960: a reading with no `at` was taken when it was recorded; the
+        // correction takes that instant, not the time it is itself recorded
+        let at = text(r, "at")
+            .map(str::to_owned)
+            .unwrap_or_else(|| when_text(r.created.t));
         f.insert("at".into(), json!(at));
     }
 }
