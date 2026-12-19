@@ -86,3 +86,29 @@ fn a_close_answer_shows_the_version_and_changed_paths() {
     let ch = done["mws"]["changed"].as_array().expect("changed");
     assert!(ch.contains(&json!("/closed")), "{done}");
 }
+
+/// FT-1063: the version a close answers is the one get returns, and the
+/// one an immediate update must send (a status with its close is one
+/// version, so the answer must not count two).
+#[test]
+fn a_close_answers_the_version_get_returns() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo","priority":2}),
+        "k-cv-0001",
+    );
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"close","id":id,"expected_version":"v:1"}]}),
+    );
+    let done = a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-cv-0002"}),
+    );
+    let said = done["mws"]["items"][0]["version"].clone();
+    let got = a.ok("get", json!({"ids":[id]}));
+    assert_eq!(said, got["items"][0]["v"], "{done} {got}");
+    assert_eq!(said, "v:2", "{done}");
+}

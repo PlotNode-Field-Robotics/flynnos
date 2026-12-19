@@ -1469,3 +1469,47 @@ fn a_repeated_unlink_warns_and_names_the_link() {
         "{p}"
     );
 }
+
+/// FT-1078: a NUL in an upload path is named, whether or not the path is
+/// under an upload root, never "must be absolute".
+#[test]
+fn a_nul_in_an_upload_path_is_named() {
+    let t = t_with("nulpath", true);
+    let inside = format!("{}/root/a\u{0}b.txt", t.dir.display());
+    for (i, p) in ["/home/claude/files/DV-7/\u{0}x".to_owned(), inside]
+        .into_iter()
+        .enumerate()
+    {
+        let (sc, err, _) = t.call(
+            "upload",
+            json!({"files": [{"path": p}], "idempotency_key": format!("key-up-00019{i}")}),
+        );
+        assert!(err, "{sc}");
+        let text = sc.to_string();
+        assert!(text.contains("NUL byte"), "{text}");
+        assert!(!text.contains("must be absolute"), "{text}");
+    }
+}
+
+/// FT-1063: a write that only attaches files to existing items still lists
+/// those items in mws.items.
+#[test]
+fn an_attach_alone_lists_the_item_that_got_the_file() {
+    let t = t_with("attachonly", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000095")["data"]["blobs"][0]["blob"].clone();
+    let r = t.apply(
+        json!([
+            {"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"},
+            {"op":"attach","id":"FT-2","blob":blob,"filename":"b.png"}
+        ]),
+        "key-att-000095",
+    );
+    let ids: Vec<&str> = r["mws"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"FT-3") && ids.contains(&"FT-2"), "{r}");
+}

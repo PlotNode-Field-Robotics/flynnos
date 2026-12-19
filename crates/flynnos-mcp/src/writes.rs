@@ -2175,12 +2175,11 @@ where
                         }
                     }
                 }
-                // an item that only got a file or lost one is listed too
-                // when the write also names other items (FT-1063); a write
-                // of links alone keeps `changed: /links` and no items
-                if !items.is_empty()
-                    && let Some(rows) = mws["items"].as_array_mut()
-                {
+                // an item that only got a file or lost one is listed too,
+                // also when it is the only thing the write touched
+                // (FT-1063); a write of links between items keeps
+                // `changed: /links` and no items
+                if let Some(rows) = mws["items"].as_array_mut() {
                     for l in &linked {
                         if let Some(on) = &l.file_on
                             && !rows.iter().any(|r| r["id"].as_str() == Some(on.as_str()))

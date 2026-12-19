@@ -584,12 +584,11 @@ pub(crate) fn expand(
             }
             // FT-1004: only a change of the item counts; a claim, an
             // attachment or a journal line after it leaves the item as made
-            match it
-                .history
-                .iter()
-                .rev()
-                .find(|h| h.seq > last_seq && !h.ev.changed().is_empty())
-            {
+            match it.history.iter().rev().find(|h| {
+                h.seq > last_seq
+                    && !matches!(h.ev, Event::LinkAdded { .. } | Event::LinkRemoved { .. })
+                    && !h.ev.changed().is_empty()
+            }) {
                 Some(h) => {
                     let ptr = h.ev.changed().first().cloned().unwrap_or_default();
                     moved.add(
@@ -602,6 +601,17 @@ pub(crate) fn expand(
                     );
                 }
                 None => {
+                    // a link made on it since (an attachment, a note about
+                    // it) is not a change of the item: it is taken away
+                    // first, by its own unlink op, then the item is voided
+                    for r in view.links.records().filter(|r| {
+                        r.live()
+                            && r.seq > last_seq
+                            && !in_batch(r.seq)
+                            && (r.from.to_string() == name || r.to.to_string() == name)
+                    }) {
+                        links.push(json!({"op": "unlink", "link": format!("LK-{}", r.no)}));
+                    }
                     voids.push(json!({"op": "void", "id": name, "expected_version": ver}));
                 }
             }

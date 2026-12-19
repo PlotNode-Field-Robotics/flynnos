@@ -243,3 +243,39 @@ fn an_undo_conflict_gives_ready_ops_for_what_can_still_go_back() {
         "{sc}"
     );
 }
+
+/// FT-1004: a link made on a created item afterwards is not a change of the
+/// item: the undo of the create succeeds, taking that link away first.
+#[test]
+fn a_later_link_does_not_block_the_undo_of_a_create() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let other = a.make_item("task", json!({"title":"beta","status":"todo"}), "k-ud-0001");
+    let plan = a.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"alpha","status":"todo"}}]}),
+    );
+    let made = a.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-ud-0002"}),
+    );
+    let id = first_created(&made);
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // someone links it afterwards (links never change the item's version)
+    let b = RecordingDoor::new(&core, agent("b"));
+    b.ok(
+        "apply",
+        json!({"ops":[{"op":"link","from":other,"type":"relates","to":id}],"idempotency_key":"k-ud-0003"}),
+    );
+    let p = a.ok("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    let text = p.to_string();
+    assert!(text.contains("unlink"), "{p}");
+    let done = a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-ud-0004"}),
+    );
+    assert!(done.to_string().contains(&id), "{done}");
+}
