@@ -7,14 +7,13 @@ fn clean(line: &str) -> String {
     Scrubber::new().clean(line)
 }
 
-/// 48 hex characters, made up.
-const HEX48: &str = "9f3a7c1e5b2d8046a1c3e5f7092b4d6e8a0c2e4f61739b5d";
-/// 32 hex characters, made up.
-const HEX32: &str = "5d41402abc4b2a76b9719d911017c592";
-
-fn hex_of(text: &str) -> String {
-    text.bytes().map(|b| format!("{b:02x}")).collect()
-}
+/// The four secrets Forge run 50540308828 leaked (canaries): 48 hex, hex of a
+/// base64 text, 32 hex, hex of a JWT.
+const HEX48: &str = "2e17d8980eb00e9198a1179bd1d0536b31a39aa2334f2967";
+const ENC_B64: &str =
+    "466b6b617337564e55694734714c6d2b65436f4a38732f576f65516d355862775a7656434f586773795843563d";
+const HEX32: &str = "901e09afdfbab53987eff6b954d431c7";
+const ENC_JWT: &str = "65794a68624763694f694a49557a49314e694973496e523563434936496b705856434973496d74705a434936496d5a76636d646c4c574e68626d467965534a392e65794a7a645749694f694a6d62334a6e5a53316a59573568636e6b694c434a7164476b694f694a5a57455a4265575273536b647a656c4d694c434a6c654841694f6a51784d4449304e4451344d4442392e4b6371706d4d546337527463564f4574546d4776644d763870665977516538576c6f7568594e575553356b";
 
 fn cut(line: &str, secret: &str) {
     let out = clean(line);
@@ -50,17 +49,12 @@ fn the_plus_and_the_text_after_it_stay() {
 
 #[test]
 fn hex_encoded_base64_before_a_plus_is_cut() {
-    // Base64 of a made-up credential line, then hex of that text.
-    let b64 = "dXNlcjEyMzpwYXNzd29yZC1leGFtcGxlLXZhbHVlLTAwMQ==";
-    let enc = hex_of(b64);
-    cut(&format!("{P1}{enc}+{A1}"), &enc);
+    cut(&format!("{P1}{ENC_B64}+{A1}"), ENC_B64);
 }
 
 #[test]
 fn hex_encoded_jwt_before_a_plus_is_cut() {
-    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzdmMtZXhhbXBsZSIsInJvbGUiOiJhZG1pbiJ9.c2lnbmF0dXJlLWV4YW1wbGUtb25seS0wMDAwMDAwMQ";
-    let enc = hex_of(jwt);
-    cut(&format!("{P2}{enc}+{A2}"), &enc);
+    cut(&format!("{P2}{ENC_JWT}+{A2}"), ENC_JWT);
 }
 
 #[test]

@@ -1690,8 +1690,9 @@ fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
 }
 
 /// A token is cut at its `+` and `/` (base64 characters, so the token
-/// pattern keeps them) and each piece of 20 or more characters is judged on
-/// its own. A hex secret with a `+` glued to it (`<hex>+ from`,
+/// pattern keeps them) and each hex piece of 20 or more characters is judged
+/// on its own (only hex: a base64 piece of a longer token is left to the
+/// whole-token rules, `+` and `/` being part of base64). A hex secret with a `+` glued to it (`<hex>+ from`,
 /// `<hex>+secret`) is not hex as a whole, and a base64 judge asks more
 /// entropy than hex can reach, so as one token it was kept (FT-1212). The
 /// separators stay; `None` when no piece is a secret.
@@ -1707,7 +1708,10 @@ fn cut_pieces(tok: &str, n: &mut u32, depth: u8) -> Option<String> {
             continue;
         }
         let piece = &tok[start..i];
-        if piece.len() >= 20 && (looks_secret(piece) || hides_secret(piece, depth)) {
+        if piece.len() >= 20
+            && piece.bytes().all(|b| b.is_ascii_hexdigit())
+            && (looks_secret(piece) || hides_secret(piece, depth))
+        {
             *n += 1;
             changed = true;
             out.push_str("<secret>");
