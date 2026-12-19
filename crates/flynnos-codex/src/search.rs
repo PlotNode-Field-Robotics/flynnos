@@ -30,6 +30,13 @@ const STOP: &[&str] = &[
     "has", "have", "its", "into", "then", "when", "will", "can", "all", "any",
 ];
 
+/// Words every page has, left out when pages are matched by their words
+/// (`@codex/related`, FT-996); search still finds them.
+const RELATED_STOP: &[&str] = &[
+    "article", "note", "body", "first", "one", "two", "page", "also", "see", "use", "used", "new",
+    "flynno", "flynnos",
+];
+
 /// Lower-cased, lightly stemmed words of `s`.
 pub fn tokens(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
@@ -463,7 +470,12 @@ pub fn related(view: &View, id: u64, limit: usize) -> Value {
         .map(|(t, f)| (t, idx.idf(t) * f.min(8.0)))
         .collect();
     mine.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
-    let key_words: Vec<&String> = mine.iter().take(25).map(|(t, _)| *t).collect();
+    let key_words: Vec<&String> = mine
+        .iter()
+        .map(|(t, _)| *t)
+        .filter(|t| !RELATED_STOP.contains(&t.as_str()))
+        .take(25)
+        .collect();
     let mut out: Vec<(f64, Value)> = Vec::new();
     for d in idx.docs.iter().filter(|d| d.id != id) {
         let it = &view.items[&d.id];

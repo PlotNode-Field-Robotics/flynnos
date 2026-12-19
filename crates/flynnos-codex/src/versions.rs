@@ -27,9 +27,30 @@ pub fn list(view: &View, it: &ItemState) -> Value {
         if !reasons.is_empty() {
             j["reasons"] = json!(reasons);
         }
+        // a change that puts back what an earlier version said is named
+        // (FT-996): the rollback op is an update, so it is read from the text
+        if let Some(w) = restores(it, h) {
+            j["restores"] = json!(format!("v:{w}"));
+        }
         rows.push(j);
     }
     json!({"id": flynnos_items::ids::display(it.id), "current": it.version, "versions": rows})
+}
+
+/// The newest earlier version (before the one just ahead of `h`) whose
+/// fields are the ones `h` leaves, on every field `h` touched.
+fn restores(it: &ItemState, h: &flynnos_items::model::HistEntry) -> Option<u32> {
+    let Event::Patched { set, unset, .. } = &h.ev else {
+        return None;
+    };
+    if h.version < 3 {
+        return None;
+    }
+    let now = fields_at(it, h.version)?;
+    let keys: Vec<&String> = set.keys().chain(unset.iter()).collect();
+    (1..h.version - 1).rev().find(|w| {
+        fields_at(it, *w).is_some_and(|then| keys.iter().all(|k| then.get(*k) == now.get(*k)))
+    })
 }
 
 /// The fields as they stood at version `v`: later changes undone, newest first.

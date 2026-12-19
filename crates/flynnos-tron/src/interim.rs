@@ -124,7 +124,7 @@ pub struct PlanOut {
 #[derive(Debug)]
 pub struct ApplyOk {
     pub committed: Committed,
-    /// How many ops the plan had.
+    /// How many ops of the plan changed something.
     pub ops: usize,
     pub warnings: Vec<Value>,
     /// The ids the plan said it would assign (advisory), in creation order;
@@ -162,6 +162,18 @@ pub const MAX_INLINE_COMMENT_CHARS: usize = 4000;
 /// answers `no_change` again until the server restarts.
 pub const NOTHING_RC: u64 = 0;
 
+/// The ops of a plan that change something: an op the preview marks
+/// `no_change` (a link already there, a tag already on) is not counted
+/// (FT-1005).
+fn acting_ops(planned: &Planned) -> usize {
+    let idle = planned
+        .preview
+        .iter()
+        .filter(|r| r["no_change"] == true)
+        .count();
+    planned.ops.len().saturating_sub(idle)
+}
+
 /// Does a planned batch write nothing at all (FT-597): every op was already
 /// true (a tag already there, an untag of a tag that is not), with no
 /// comment, plugin op or undo riding in it.
@@ -185,7 +197,7 @@ fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
             t,
             replanned: Vec::new(),
         },
-        ops: planned.ops.len() + comments,
+        ops: acting_ops(planned) + comments,
         warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
         would_assign: Vec::new(),
     }
@@ -446,10 +458,25 @@ where
         list: &[(u64, String)],
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
+        self.comment_many_h(who, list, key, None)
+    }
+
+    /// `comment_many`; `hash_of` names the whole request when these comments
+    /// are what an inline batch kept after its locked ops were set aside.
+    fn comment_many_h(
+        &self,
+        who: &Principal,
+        list: &[(u64, String)],
+        key: &str,
+        hash_of: Option<&Value>,
+    ) -> Result<Done<Committed>, Failure> {
         let ids: Vec<u64> = list.iter().map(|(i, _)| *i).collect();
         self.refuse_marks(who, &ids)?;
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "comment", "comments": list}));
+        let hash = match hash_of {
+            Some(o) => hash_value(&json!({"op": "apply", "ops": o})),
+            None => hash_value(&json!({"op": "comment", "comments": list})),
+        };
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -514,12 +541,13 @@ where
         }
         let mut blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
             "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
-        let named: Map<String, Value> = blobs
-            .iter()
-            .zip(names)
-            .filter(|(_, n)| !n.is_empty())
-            .map(|(b, n)| (format!("blob:sha256:{}", b.hash), json!(n)))
-            .collect();
+        // the same bytes sent twice in one call keep the first name (FT-783)
+        let mut named: Map<String, Value> = Map::new();
+        for (b, n) in blobs.iter().zip(names).filter(|(_, n)| !n.is_empty()) {
+            named
+                .entry(format!("blob:sha256:{}", b.hash))
+                .or_insert_with(|| json!(n));
+        }
         if !named.is_empty() {
             blob["names"] = Value::Object(named);
         }
@@ -1204,7 +1232,7 @@ where
                 im.note_spent_rc(n, &actor.agent, "applied", Some(c.no));
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: rec.planned.ops.len() + rec.comments.len(),
+                    ops: acting_ops(&rec.planned) + rec.comments.len(),
                     warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: rec.planned.would_assign.clone(),
                 }))
@@ -1318,6 +1346,73 @@ where
         key: &str,
         presented: Option<Presented>,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
+        let first = self.apply_inline_with(who, ops, key, presented.clone(), None);
+        // FT-1074: a batch with a comment, refused only because some ops hit
+        // another session's lock, applies the rest: the comment is never
+        // locked, so it is not lost with the locked ops
+        let locked = match &first {
+            Err(ApplyErr::Refused(r)) => Some(&r.problems),
+            Err(ApplyErr::Failed { failure, .. }) if failure.conflicts.is_empty() => {
+                Some(&failure.problems)
+            }
+            _ => None,
+        };
+        let Some(problems) =
+            locked.filter(|p| !p.is_empty() && p.iter().all(|p| p.code == "locked"))
+        else {
+            return first;
+        };
+        let Some(list) = ops.as_array() else {
+            return first;
+        };
+        let mut drop_at: Vec<usize> = Vec::new();
+        for p in problems {
+            let n = p
+                .path
+                .strip_prefix("/ops/")
+                .and_then(|r| r.split('/').next())
+                .and_then(|n| n.parse::<usize>().ok());
+            match n {
+                Some(n) if n < list.len() && !drop_at.contains(&n) => drop_at.push(n),
+                Some(_) => {}
+                None => return first,
+            }
+        }
+        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        let kept: Vec<Value> = list
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop_at.contains(i))
+            .map(|(_, o)| o.clone())
+            .collect();
+        if drop_at.iter().any(|i| is_comment(&list[*i])) || !kept.iter().any(is_comment) {
+            return first;
+        }
+        let kept = Value::Array(kept);
+        match self.apply_inline_with(who, &kept, key, presented, Some(ops)) {
+            Ok(Done::Applied(mut a)) => {
+                for p in problems {
+                    let mut w = p.to_json();
+                    w["code"] = json!("op_refused_locked");
+                    a.warnings.push(w);
+                }
+                Ok(Done::Applied(a))
+            }
+            other => other,
+        }
+    }
+
+    /// `apply_inline_claimed` on `ops`; `hash_of` is the request the key
+    /// stands for when `ops` is what is left of it after locked ops were set
+    /// aside, so a retry of the whole request is a replay.
+    fn apply_inline_with(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+        presented: Option<Presented>,
+        hash_of: Option<&Value>,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
         let presented = presented.filter(|_| Self::is_inline_update(ops));
         let refuse = |path: String, code: &'static str, msg: String, fix: &str| {
             ApplyErr::Refused(Refused::one(Problem::new(path, code, msg).fix(fix)))
@@ -1353,11 +1448,11 @@ where
         // only comments: their own append-only batch, as before; comments
         // beside merge-safe ops ride in the ops' batch (FT-467)
         if list.iter().all(is_comment) {
-            return self.inline_comments(who, list, key);
+            return self.inline_comments(who, list, key, hash_of);
         }
         let schema = &**self.plugins.schema();
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
+        let hash = hash_value(&json!({"op": "apply", "ops": hash_of.unwrap_or(ops)}));
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -1607,7 +1702,7 @@ where
                 im.bind(&actor.agent, key, &hash, c.no);
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: planned.ops.len() + comments.len(),
+                    ops: acting_ops(&planned) + comments.len(),
                     warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: Vec::new(),
                 }))
@@ -1622,6 +1717,7 @@ where
         who: &Principal,
         list: &[Value],
         key: &str,
+        hash_of: Option<&Value>,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
         let mut problems = Vec::new();
         let mut out: Vec<(u64, String)> = Vec::new();
@@ -1637,7 +1733,7 @@ where
                 ..Default::default()
             }));
         }
-        match self.comment_many(who, &out, key) {
+        match self.comment_many_h(who, &out, key, hash_of) {
             Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
                 committed: c,
                 ops: out.len(),
@@ -2088,8 +2184,8 @@ where
         }
     }
 
-    /// Fill an `attach` op's missing `filename` with the newest name its
-    /// blob was uploaded under (the upload batch's engine record keeps it);
+    /// Fill an `attach` op's missing `filename` with the name its blob was
+    /// uploaded under (the upload batch's engine record keeps it);
     /// left as it is when the op names one or no upload named the blob.
     fn default_filename(&self, op: &mut Value, who: &Principal) {
         if op.get("filename").is_some_and(|f| !f.is_null()) {
@@ -2103,8 +2199,11 @@ where
         }
     }
 
-    /// The name the blob was uploaded under (FT-783): this caller's own
-    /// upload first, else the newest name anyone gave it.
+    /// The name the blob was uploaded under (FT-783): the first name this
+    /// caller uploaded it under (a later upload of the same bytes does not
+    /// rename it; name the attach to choose another). A caller that never
+    /// uploaded the blob gets no default: another caller's name is not
+    /// theirs, so the attach names the file itself.
     fn upload_name(&self, blob: &str, who: &Principal) -> Option<String> {
         let me = who.actor().agent;
         self.reader.read(|v, _| {
@@ -2117,10 +2216,8 @@ where
             };
             v.journal
                 .values()
-                .rev()
                 .filter(|j| j.meta.agent == me)
                 .find_map(name_in)
-                .or_else(|| v.journal.values().rev().find_map(name_in))
         })
     }
 

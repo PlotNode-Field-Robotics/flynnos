@@ -592,6 +592,8 @@ const PSEUDO: &[&str] = &[
     "claimed",
     "blocked",
     "has_children",
+    "children_done",
+    "children_total",
     "updated",
     "created",
     "created_by",
@@ -603,6 +605,73 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// What a comment (`cm-n`), link (`LK-n`), receipt (`rc-n`) or claim
+    /// (`cl-n`) id says, as one row (FT-998). `None` when no such record.
+    fn resolve_other(&self, v: &View, raw: &str, now: i64) -> Option<Value> {
+        let (p, n) = raw.trim().split_once('-')?;
+        let n: u64 = n.parse().ok()?;
+        let ids = |m: &dyn Fn(&mut Vec<Value>)| {
+            let mut l = Vec::new();
+            m(&mut l);
+            l
+        };
+        match p.to_ascii_lowercase().as_str() {
+            "lk" => {
+                let r = v.links.get(n)?;
+                let mut j = json!({"id": r.display(), "what": "link", "type": r.ty,
+                    "from": r.from.to_string(), "to": r.to.to_string(),
+                    "agent": r.by, "t": r.at, "t_local": self.local(r.at), "live": r.live()});
+                if let Some(x) = &r.note {
+                    j["note"] = json!(x);
+                }
+                Some(j)
+            }
+            "cm" => {
+                let c = v.comments.values().flatten().find(|c| c.no == n)?;
+                Some(
+                    json!({"id": format!("cm-{n}"), "what": "comment", "item": id_str(self, v, c.item),
+                    "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}),
+                )
+            }
+            "rc" => {
+                let j = v.journal.get(&n)?;
+                let items = ids(&|l| {
+                    for id in j.touched.keys() {
+                        l.push(json!(id_str(self, v, *id)));
+                    }
+                });
+                Some(
+                    json!({"id": format!("rc-{n}"), "what": "receipt", "agent": j.meta.agent,
+                    "session": j.meta.session, "t": j.meta.t, "t_local": self.local(j.meta.t),
+                    "items": items}),
+                )
+            }
+            "cl" => {
+                let c = v.claims.get(&n)?;
+                let items: Vec<Value> = c
+                    .items
+                    .keys()
+                    .map(|id| json!(id_str(self, v, *id)))
+                    .collect();
+                Some(
+                    json!({"id": format!("cl-{n}"), "what": "claim", "holder": c.holder.agent,
+                    "session": c.holder.session, "items": items, "released": c.released,
+                    "live": c.live(now), "t": c.acquired_ms, "t_local": self.local(c.acquired_ms)}),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn live_children<'a>(&self, v: &'a View, id: u64) -> impl Iterator<Item = &'a ItemState> {
+        v.children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| v.items.get(c))
+            .filter(|c| !c.voided)
+    }
+
     fn pseudo(&self, v: &View, it: &ItemState, key: &str, now: i64) -> Value {
         match key {
             "kind" => json!(it.kind),
@@ -613,8 +682,19 @@ where
                 .unwrap_or(Value::Null),
             "closed" => json!(it.closed.is_some() || self.store.schema().settled(it)),
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
-            "blocked" => json!(!v.open_blockers(it.id).is_empty()),
+            "blocked" => json!(
+                it.closed.is_none()
+                    && !self.store.schema().settled(it)
+                    && !v.open_blockers(it.id).is_empty()
+            ),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
+            // how far an epic is, counted over its live children (FT-1012)
+            "children_done" => json!(
+                self.live_children(v, it.id)
+                    .filter(|c| c.closed.is_some())
+                    .count()
+            ),
+            "children_total" => json!(self.live_children(v, it.id).count()),
             "updated" => json!(it.updated.t),
             "created" => json!(it.created.t),
             // who wrote it (FT-1071): the writer of the first and last
@@ -671,8 +751,18 @@ where
     fn scoped_filter_keys(&self, kinds: Option<&[String]>) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
-        k.extend(self.store.schema().computed_fields());
         let schema = self.store.schema();
+        // a computed name belongs to the kinds that compute it (FT-1018): a
+        // task is not offered a stage's steps or an asset's meters
+        k.extend(
+            schema
+                .computed_fields()
+                .into_iter()
+                .filter(|f| match kinds {
+                    Some(ks) if !ks.is_empty() => ks.iter().any(|kd| schema.computes(kd, f)),
+                    _ => true,
+                }),
+        );
         for kind in schema.kinds() {
             let in_scope = match kinds {
                 Some(ks) if !ks.is_empty() => ks.contains(&kind.name),
@@ -1671,6 +1761,53 @@ where
                 }
             }
             let end = offset + taken;
+            // a computed name that none of the rows' kinds has is said, not
+            // left out in silence (FT-1012)
+            if let Some(l) = &sel {
+                let shown: Vec<&ItemState> = hits.iter().skip(offset).take(limit).copied().collect();
+                let mut late: Vec<String> = Vec::new();
+                for f in l {
+                    if computed_names.contains(f)
+                        && !PSEUDO.contains(&f.as_str())
+                        && !shown.is_empty()
+                        && !shown.iter().any(|it| schema.computes(&it.kind, f))
+                    {
+                        let mut m = format!(
+                            "{f} is computed for other kinds, not for these rows: left out"
+                        );
+                        if shown.iter().any(|it| v.children.get(&it.id).is_some_and(|c| !c.is_empty())) {
+                            m.push_str("; an item with children has children_done and children_total");
+                        }
+                        late.push(m);
+                    }
+                }
+                // any other field a row's kind does not have is said too: the
+                // kinds it does not apply to, not a silent gap (FT-1012)
+                let known = self.scoped_filter_keys(kinds.as_deref());
+                for f in l {
+                    if computed_names.contains(f)
+                        || PSEUDO.contains(&f.as_str())
+                        || LINK_KEYS.contains(&f.as_str())
+                        || !known.contains(f)
+                    {
+                        continue;
+                    }
+                    let lacking: std::collections::BTreeSet<&str> = shown
+                        .iter()
+                        .filter(|it| schema.kind(&it.kind).is_some_and(|k| k.field(f).is_none()))
+                        .map(|it| it.kind.as_str())
+                        .collect();
+                    if !lacking.is_empty() {
+                        late.push(format!(
+                            "{f} does not apply to {}: those rows leave it out",
+                            lacking.into_iter().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                }
+                if !late.is_empty() {
+                    o["warnings"] = json!(late);
+                }
+            }
             o["rows"] = json!(rows);
             o["shown"] = json!(taken);
             if end < total
@@ -1701,7 +1838,11 @@ where
                 .is_some_and(|k| k.iter().any(|k| k == "decision"));
         out.map(|mut o| {
             if !warnings.is_empty() {
-                o["warnings"] = json!(warnings);
+                let mut all: Vec<Value> = warnings.iter().map(|w| json!(w)).collect();
+                if let Some(Value::Array(late)) = o.get("warnings") {
+                    all.extend(late.iter().cloned());
+                }
+                o["warnings"] = json!(all);
             }
             if decisions {
                 o["state_note"] = json!(
@@ -1750,6 +1891,8 @@ where
         enum Target {
             Item(u64),
             Registry(String),
+            // a comment, link, receipt or claim id a write handed out (FT-998)
+            Other(String),
         }
         let mut targets = Vec::new();
         let mut errs = Vec::new();
@@ -1766,6 +1909,7 @@ where
                 Some(crate::wake::GUIDE_URI) => {
                     targets.push(Target::Registry(crate::wake::GUIDE_ID.to_owned()))
                 }
+                Some(r) if is_other_id(r) => targets.push(Target::Other(r.to_owned())),
                 _ => match self.id_arg(x, &format!("/ids/{i}")) {
                     Ok(n) => targets.push(Target::Item(n)),
                     Err(mut e) => {
@@ -1785,7 +1929,38 @@ where
         targets.retain(|t| match t {
             Target::Item(n) => seen_items.insert(*n),
             Target::Registry(r) => seen_regs.insert(r.clone()),
+            Target::Other(r) => seen_regs.insert(r.to_ascii_lowercase()),
         });
+        // a comment, link, receipt or claim id that names no record is told
+        // where such ids are read, as an id not understood
+        let others: Vec<String> = targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::Other(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        if !others.is_empty() {
+            let gone: Vec<String> = self.store.read(|v, now| {
+                others
+                    .iter()
+                    .filter(|r| self.resolve_other(v, r, now).is_none())
+                    .cloned()
+                    .collect()
+            });
+            for r in gone {
+                targets.retain(|t| !matches!(t, Target::Other(x) if *x == r));
+                let hint = other_id_pointer(&r).unwrap_or_default();
+                errs.push((
+                    json!(r),
+                    ArgError {
+                        argument: "/ids".into(),
+                        code: "invalid_argument",
+                        message: format!("no such record; {hint}"),
+                    },
+                ));
+            }
+        }
         // one id that is not understood no longer refuses the whole batch
         // (FT-579): the others are answered and it is listed under
         // invalid_ids; only a call with nothing understood is refused
@@ -1825,7 +2000,7 @@ where
                     r.as_str(),
                     self.registry_item(r, view, &sel, who, max_bytes),
                 )),
-                Target::Item(_) => None,
+                Target::Item(_) | Target::Other(_) => None,
             })
             .collect();
         let mut warnings: Vec<String> = Vec::new();
@@ -1918,6 +2093,13 @@ where
                             (r.clone(), j)
                         }
                     },
+                    Target::Other(raw) => match self.resolve_other(v, raw, now) {
+                        Some(j) => (raw.clone(), j),
+                        None => {
+                            missing.push(json!(raw));
+                            continue;
+                        }
+                    },
                     Target::Item(id) => match v.items.get(id) {
                         None => {
                             missing.push(json!(id_label(self, v, *id)));
@@ -1977,7 +2159,10 @@ where
                                 }
                             }
                             // permanent Portal address (FT-284), only when configured
-                            if let Some(u) = self.portal_url(&label) {
+                            // (the work view says it once for the answer, FT-1014)
+                            if view != "work"
+                                && let Some(u) = self.portal_url(&label)
+                            {
                                 j["url"] = json!(u);
                             }
                             (label, j)
@@ -2021,7 +2206,15 @@ where
                 items.push(j);
             }
             cut |= used > max_bytes;
+            let any_items = !items.is_empty();
             let mut o = json!({"view": view, "items": items});
+            // FT-1014: an item's address is the pattern with its id put in
+            if view == "work"
+                && any_items
+                && let Some(u) = self.portal_url("{id}")
+            {
+                o["url_pattern"] = json!(u);
+            }
             if !warnings.is_empty() {
                 o["warnings"] = json!(warnings);
             }
@@ -2324,6 +2517,15 @@ where
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(DEFAULT_MAX_BYTES);
+        // a stored file's own history: who sent it, when, where it is attached
+        // (FT-1005)
+        if let Some(h) = args
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(blob_hash_of)
+        {
+            return self.blob_history(&h, limit);
+        }
         let id = match args.get("id") {
             None => None,
             Some(x) => match self.id_arg(x, "/id") {
@@ -2433,6 +2635,14 @@ where
                     all.push((seq, j));
                 }
             }
+            // an upload is an entry of the whole feed too (FT-1005)
+            if id.is_none() {
+                for b in v.blobs.values() {
+                    if in_range(b.seq) {
+                        all.push((b.seq, self.upload_row(b)));
+                    }
+                }
+            }
             let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
             for c in comments {
                 if in_range(c.seq) {
@@ -2497,6 +2707,54 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// The feed row of one stored file (FT-1005).
+    fn upload_row(&self, b: &flynnos_items::model::BlobState) -> Value {
+        json!({"seq": b.seq, "op": "upload", "blob": format!("blob:sha256:{}", b.hash),
+            "size": b.size, "mime": b.mime, "agent": b.meta.agent, "session": b.meta.session,
+            "t": b.meta.t, "t_local": self.local(b.meta.t), "receipt": format!("rc-{}", b.meta.rc)})
+    }
+
+    /// `history {id:"blob:sha256:<hex>"}`: the upload, then each attach and
+    /// detach of that file, oldest first (FT-1005).
+    fn blob_history(&self, hash: &str, limit: usize) -> CallToolResult {
+        let out = self.store.read(|v, _| {
+            let b = v.blobs.get(hash)?;
+            let mut rows: Vec<(u64, Value)> = vec![(b.seq, self.upload_row(b))];
+            for r in v.links.records().filter(|r| {
+                r.ty == flynnos_items::model::ATTACHMENT
+                    && matches!(&r.to, flynnos_links::Ref::Blob(h) if h == hash)
+            }) {
+                let name = r
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("filename"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                rows.push((r.seq, json!({"seq": r.seq, "op": "attach", "item": r.from.to_string(),
+                    "filename": name, "lk": r.display(), "agent": r.by, "session": r.session,
+                    "t": r.at, "t_local": self.local(r.at)})));
+                if let Some(x) = &r.removed {
+                    rows.push((x.seq, json!({"seq": x.seq, "op": "detach", "item": r.from.to_string(),
+                        "filename": name, "lk": r.display(), "agent": x.by,
+                        "t": x.at, "t_local": self.local(x.at)})));
+                }
+            }
+            rows.sort_by_key(|(s, _)| *s);
+            let total = rows.len();
+            let entries: Vec<Value> = rows.into_iter().take(limit).map(|(_, j)| j).collect();
+            Some(json!({"blob": format!("blob:sha256:{hash}"), "total": total, "shown": entries.len(), "entries": entries}))
+        });
+        match out {
+            Some(o) => read_ok(o),
+            None => error(
+                "not_found",
+                "no file with that hash was ever uploaded",
+                json!({}),
+                &[],
+            ),
+        }
+    }
+
     /// `history {digest:true}` (FT-947): what changed since a marker,
     /// one row per item (subject, how many entries, which ops, status from
     /// and to, closed or created), newest change last. Checkpoints and
@@ -2744,7 +3002,7 @@ where
     /// A comment as a history entry (FT-580): the same shape brief's
     /// changes show, with its number and receipt; `cut` shortens the body.
     fn comment_row(&self, v: &View, c: &Comment, cut: Option<usize>) -> Value {
-        let mut o = json!({"seq": c.seq, "op": "comment", "no": c.no, "t": c.meta.t,
+        let mut o = json!({"seq": c.seq, "op": "comment", "comment": format!("cm-{}", c.no), "t": c.meta.t,
             "t_local": self.local(c.meta.t), "agent": c.meta.agent, "session": c.meta.session,
             "receipt": format!("rc-{}", c.meta.rc), "id": id_str(self, v, c.item), "body": c.body});
         if let Some(n) = cut
@@ -2785,7 +3043,7 @@ where
                     let mut r = json!({"seq": e.seq, "op": "release", "t": e.meta.t,
                         "t_local": self.local(e.meta.t), "agent": e.meta.agent,
                         "session": e.meta.session, "receipt": format!("rc-{}", e.meta.rc),
-                        "id": id_str(self, v, item), "claim": claim, "by": e.meta.agent});
+                        "id": id_str(self, v, item), "claim": claim});
                     if let Some(x) = &e.reason {
                         r["reasons"] = json!([x]);
                     }
@@ -2822,6 +3080,21 @@ where
         }
         o
     }
+}
+
+/// The hash of a file id, `blob:sha256:<64 hex>` or the bare hex (FT-1005).
+fn blob_hash_of(s: &str) -> Option<String> {
+    let h = s.trim().strip_prefix("blob:sha256:").unwrap_or(s.trim());
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
+}
+
+/// `cm-n`, `LK-n`, `rc-n` or `cl-n`: an id a write hands out (FT-998).
+fn is_other_id(raw: &str) -> bool {
+    raw.trim().split_once('-').is_some_and(|(p, n)| {
+        !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && ["cm", "lk", "rc", "cl"].contains(&p.to_ascii_lowercase().as_str())
+    })
 }
 
 fn id_label<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String

@@ -43,6 +43,31 @@ pub(crate) struct CallCtx {
 /// FT-994: say on a successful answer that the `session` sent was not one
 /// of the caller's, and which session the call was recorded under, so a
 /// typo or a handle kept from before a compaction does not go unseen.
+/// FT-1062: a claim made with no session is recorded under the connection's
+/// own handle; the answer says so, in the body and not only the footer, and
+/// how to avoid it.
+pub(crate) fn warn_no_session_claim(r: &mut CallToolResult, recorded: Option<&str>) {
+    if r.is_error == Some(true) {
+        return;
+    }
+    let Some(Value::Object(m)) = r.structured_content.as_mut() else {
+        return;
+    };
+    if m.contains_key("session_warning") {
+        return;
+    }
+    m.insert(
+        "session_warning".into(),
+        json!({
+            "code": "no_session",
+            "recorded_session": recorded,
+            "fix": "this claim is recorded under the connection, not under a session of yours: later writes from your session still pass with the claim token; to claim under your session, call brief and pass the session it gives on every call",
+        }),
+    );
+    let text = Value::Object(m.clone()).to_string();
+    r.content = vec![rmcp::model::ContentBlock::text(text)];
+}
+
 pub(crate) fn warn_bad_handle(
     r: &mut CallToolResult,
     code: &str,

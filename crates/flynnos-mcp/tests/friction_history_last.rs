@@ -128,7 +128,7 @@ fn history_shows_claims_and_releases_with_their_reasons() {
         let e = h["entries"].as_array().unwrap();
         assert_eq!(e[0]["op"], "release", "{h}");
         assert_eq!(e[0]["claim"], json!(cl), "{h}");
-        assert_eq!(e[0]["by"], "a", "{h}");
+        assert_eq!(e[0]["agent"], "a", "{h}");
         assert_eq!(e[0]["reasons"], json!(["[done] wired and tested"]), "{h}");
         assert_eq!(e[1]["op"], "claim", "{h}");
         assert_eq!(e[1]["note"], "wiring the shed", "{h}");

@@ -645,4 +645,48 @@ mod tests {
         let held = view_with(&[HANDOFF]);
         assert!(check(&Principal::mcp("a", "s"), &off, &held, HANDOFF, purpose).is_empty());
     }
+
+    /// RL-55: a void whose journal entry carries no role is nobody's but the
+    /// owner's: even the agent of that name cannot take it back.
+    #[test]
+    fn a_void_with_no_role_in_the_journal_is_not_taken_back_by_name() {
+        use super::unvoid_problems;
+        use flynnos_items::model::{Event, HistEntry, JournalRec};
+        let meta = Meta {
+            rc: 5,
+            t: 1_000,
+            agent: "claude".into(),
+            session: "s".into(),
+            wv: 0,
+        };
+        let mut v = view_with(&[]);
+        let it = v.items.get_mut(&1).unwrap();
+        it.voided = true;
+        it.history.push(HistEntry {
+            version: 2,
+            seq: 9,
+            meta: meta.clone(),
+            ev: Event::Voided {},
+        });
+        let journal = |blob: serde_json::Value| JournalRec {
+            no: 5,
+            meta: meta.clone(),
+            blob,
+            touched: Default::default(),
+            first_seq: 9,
+            count: 3,
+        };
+        let who = Principal::mcp("claude", "s");
+        let p = planned_with(vec![Effect::Unvoid { id: 1 }]);
+        // no journal entry, and an entry with no role: refused
+        assert_eq!(unvoid_problems(&who, &p, &v, 2_000).len(), 1);
+        v.journal.insert(5, journal(json!({"op": "void"})));
+        assert_eq!(unvoid_problems(&who, &p, &v, 2_000).len(), 1);
+        // a role that is not the caller's: refused
+        v.journal.insert(5, journal(json!({"role": "owner"})));
+        assert_eq!(unvoid_problems(&who, &p, &v, 2_000).len(), 1);
+        // the caller's own role, inside the window: allowed
+        v.journal.insert(5, journal(json!({"role": "agent"})));
+        assert!(unvoid_problems(&who, &p, &v, 2_000).is_empty());
+    }
 }

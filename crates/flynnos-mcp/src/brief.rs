@@ -536,6 +536,12 @@ fn insert_after(o: &mut Ordered, after: &str, key: &str, value: Value) {
     *o = n;
 }
 
+/// A budget at or under this is a small one: the rules after the safety
+/// ones come as ids alone (FT-887).
+const SMALL_BUDGET: usize = 1000;
+/// Tokens the `cut` and `cut_read` notes take after the floor trim (FT-887).
+const CUT_NOTES_RESERVE: usize = 150;
+
 fn tokens_of(text: &str) -> usize {
     (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
 }
@@ -1155,6 +1161,47 @@ where
         }
         o.push("you", json!(g.you));
         o.push("others", json!(g.others));
+        // FT-1074: a lease of this session that lapsed and was claimed again
+        // is said here, so its holder knows work may be overwritten
+        if let (Some(a), Some(s)) = (agent.as_deref(), sid.as_deref()) {
+            let lost = self.store.read(|v, now| {
+                let mut rows = Vec::new();
+                for c in v.claims.values().filter(|c| {
+                    c.holder.agent == a && c.holder.session == s && !c.released
+                }) {
+                    for (item, held_gen) in &c.items {
+                        if v.item_gen.get(item) == Some(held_gen) {
+                            continue;
+                        }
+                        let Some(now_c) = v.item_claim.get(item).and_then(|n| v.claims.get(n))
+                        else {
+                            continue;
+                        };
+                        // the same agent and session taking its own item again
+                        // (a claim joined, FT-1062) is not a lost lease
+                        if now_c.no == c.no
+                            || (now_c.holder.agent == a && now_c.holder.session == s)
+                        {
+                            continue;
+                        }
+                        let mut r = json!({"item": id_str(self, v, *item), "your_claim": format!("cl-{}", c.no),
+                            "taken_by": now_c.holder.agent, "session": now_c.holder.session,
+                            "claim": format!("cl-{}", now_c.no)});
+                        if now_c.live(now) {
+                            r["until"] = json!(self.local(now_c.expires_ms));
+                        }
+                        rows.push(r);
+                    }
+                }
+                rows
+            });
+            if !lost.is_empty() {
+                o.push(
+                    "lost_leases",
+                    json!({"items": lost, "note": "your claim on these lapsed and another claim took them: read the item (get view work) before writing, and comment to the holder"}),
+                );
+            }
+        }
         for (k, x) in &g.needs {
             o.push(k.clone(), x.clone());
         }
@@ -1260,6 +1307,23 @@ where
                 );
                 cut.insert(0, "rules".to_owned());
                 rules_cut = true;
+                // FT-887: a budget so small that even the first words do not
+                // fit gets the ids alone (no rule disappears, FT-800); one
+                // rule is read with get @rule/<id>
+                if budget <= SMALL_BUDGET || tokens_of(&o.to_text()) > budget {
+                    let mut sorted = others.clone();
+                    flynnos_sextant::rules::sort_rules(&mut sorted);
+                    let ids: Vec<Value> = sorted.iter().map(|r| json!(r.id())).collect();
+                    o.push("rules_short", Value::Array(ids));
+                    insert_after(
+                        &mut o,
+                        "rules_short",
+                        "rules_note",
+                        json!(format!(
+                            "rules cut to fit budget {budget}: safety in full, the rest ids only in rules_short (get @rule/<id>); budget >= {need}, no rules_v, brings all"
+                        )),
+                    );
+                }
             }
         }
         if model_deferred {
@@ -1294,12 +1358,39 @@ where
         if model_cut {
             cut.insert(0, "model".to_owned());
         }
+        // FT-887: a budget so small that the never-cut parts alone do not fit
+        // gets them slimmed: the card without its rules_top (it is signed
+        // again over what it carries), the long reference sentences, the
+        // empty lists
+        if count_rules && tokens_of(&o.to_text()) > budget {
+            let slim = match cfg.card_key.as_deref() {
+                Some(k) => Card::build_signed_top(&input, k, 0),
+                None => Card::build_unsigned_top(&input, 0),
+            }
+            .or_else(|_| Card::build_unsigned_top(&input, 0));
+            if let Ok(c) = slim {
+                o.push("card", c.to_value());
+                cut.push("card.rules_top".to_owned());
+            }
+            // the cut list and the calls that read each cut part come after
+            // this and cost tokens too: keep room for them
+            floor_trim(&mut o, budget.saturating_sub(CUT_NOTES_RESERVE), &mut cut);
+        }
         o.push("cut", json!(cut));
         // FT-1048: each cut part that has a read of its own says which call
-        let reads: serde_json::Map<String, Value> = cut
+        let mut reads: serde_json::Map<String, Value> = cut
             .iter()
             .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
             .collect();
+        // FT-887: at a floor budget the model and rules notes already name
+        // their read, so the second copy goes
+        if count_rules
+            && tokens_of(&o.to_text()) + tokens_of(&Value::Object(reads.clone()).to_string())
+                > budget
+        {
+            reads.remove("model");
+            reads.remove("rules");
+        }
         if !reads.is_empty() {
             o.push("cut_read", Value::Object(reads));
         }
@@ -1774,7 +1865,7 @@ where
             .dangling()
             .into_iter()
             .map(|d| {
-                json!({"link": format!("LK-{}", d.no), "type": d.ty,
+                json!({"lk": format!("LK-{}", d.no), "type": d.ty,
                     "from": d.from.to_string(), "to": d.to.to_string(), "gone": d.end.to_string(),
                     "fix": {"op": "unlink", "link": format!("LK-{}", d.no)}})
             })
@@ -1934,13 +2025,29 @@ where
             if projects.len() >= LIST_ROWS {
                 continue;
             }
-            let progress = if schema.computes(&it.kind, "progress") {
-                schema.computed(v, it, now).get("progress").cloned()
+            let comp = if schema.computes(&it.kind, "progress") {
+                Some(schema.computed(v, it, now))
             } else {
                 None
             };
-            projects.push(json!({"id": id_str(self, v, it.id), "name": title_of(it),
-                "status": status_of(it), "progress": progress.unwrap_or(Value::Null)}));
+            let progress = comp.as_ref().and_then(|c| c.get("progress").cloned());
+            // FT-1012: what the number counts, short (the rule is in get)
+            let basis = comp
+                .as_ref()
+                .and_then(|c| c.get("progress_basis"))
+                .map(|b| {
+                    format!(
+                        "effort {} of {}",
+                        b["effort_done"].as_i64().unwrap_or(0),
+                        b["effort_total"].as_i64().unwrap_or(0)
+                    )
+                });
+            let mut row = json!({"id": id_str(self, v, it.id), "name": title_of(it),
+                "status": status_of(it), "progress": progress.unwrap_or(Value::Null)});
+            if let Some(b) = basis {
+                row["progress_basis"] = json!(b);
+            }
+            projects.push(row);
         }
 
         // focus: an id, or a name matched case-insensitively
@@ -2212,6 +2319,87 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
     cut
 }
 
+/// FT-887: what a budget too small for the never-cut parts still drops, one
+/// step at a time until the answer fits: the long reference sentences (each
+/// one call from being read), the changes digest down to three, and lists
+/// that are empty with a total of nothing. Retractions, the safety rules,
+/// the header and the lists the caller reads stay.
+fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
+    let over = |o: &Ordered| tokens_of(&o.to_text()) > budget;
+    for (block, sub) in [
+        ("devices", "use"),
+        ("codex", "read_first"),
+        ("door", "other"),
+        ("next_action", "steps"),
+        ("next_action", "why"),
+    ] {
+        if !over(o) {
+            return;
+        }
+        if let Some(mut h) = o.get(block).cloned()
+            && let Some(m) = h.as_object_mut()
+            && m.remove(sub).is_some()
+        {
+            o.push(block, h);
+            cut.push(format!("{block}.{sub}"));
+        }
+    }
+    if !over(o) {
+        return;
+    }
+    if let Some(mut ch) = o.get("changes").cloned()
+        && let Some(d) = ch.get_mut("digest").and_then(Value::as_array_mut)
+        && d.len() > 3
+    {
+        d.truncate(3);
+        o.push("changes", ch);
+        cut.push("changes.digest".to_owned());
+    }
+    for key in [
+        "decisions_since",
+        "projects",
+        "in_progress",
+        "dangling",
+        "due_soon",
+        "stalled",
+        "overdue",
+        "you",
+        "others",
+        "needs_flynn",
+        "retractions",
+    ] {
+        if !over(o) {
+            return;
+        }
+        let total = format!("{key}_total");
+        let empty = o
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+        let zero = o.get(&total).is_none_or(|t| t.as_u64() == Some(0));
+        if empty && zero {
+            o.remove(key);
+            o.remove(&total);
+        }
+    }
+    // nothing counted: the whole part says nothing
+    for key in ["counts", "new_ideas", "unsorted"] {
+        if !over(o) {
+            return;
+        }
+        let nothing = o.get(key).is_some_and(|v| {
+            v.as_u64() == Some(0)
+                || v.as_object().is_some_and(|m| {
+                    m.is_empty() || m.get("count").and_then(Value::as_u64) == Some(0)
+                })
+        });
+        if nothing {
+            o.remove(key);
+            cut.push(format!("{key} (empty)"));
+        }
+    }
+}
+
 /// The call that reads a part the budget cut in full (FT-1048), for the
 /// parts that have one.
 fn cut_read(part: &str) -> Option<Value> {
@@ -2303,6 +2491,46 @@ fn cut_to_budget(
                 cut.push(name.to_owned());
             }
             continue;
+        }
+        // FT-887: the device lines shrink to a count and the ones that are
+        // off (all one call away); the jobs that are done go before the rest
+        if name == "devices.list" {
+            if let Some(mut d) = o.get("devices").cloned()
+                && let Some(m) = d.as_object_mut()
+                && let Some(Value::Array(lines)) = m.remove("list")
+            {
+                let off: Vec<Value> = lines
+                    .iter()
+                    .filter(|l| {
+                        l.as_str().is_some_and(|t| {
+                            t.ends_with(": off") || t.contains("waiting for Flynn")
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                m.insert("up".into(), json!(lines.len() - off.len()));
+                m.insert("off".into(), json!(off));
+                o.push("devices", d);
+                cut.push(name.to_owned());
+            }
+            continue;
+        }
+        if name == "devices.your_jobs"
+            && let Some(mut d) = o.get("devices").cloned()
+            && let Some(m) = d.as_object_mut()
+            && let Some(rows) = m.get_mut("your_jobs").and_then(Value::as_array_mut)
+        {
+            let n = rows.len();
+            rows.retain(|r| matches!(r["state"].as_str(), Some("running" | "past_limit")));
+            if rows.len() != n {
+                if rows.is_empty() {
+                    m.remove("your_jobs");
+                    m.remove("your_jobs_use");
+                }
+                o.push("devices", d);
+                cut.push(name.to_owned());
+                continue;
+            }
         }
         // `block.list`: a list inside an object (changes.recent, github.since)
         let (key, sub) = match name.split_once('.') {
