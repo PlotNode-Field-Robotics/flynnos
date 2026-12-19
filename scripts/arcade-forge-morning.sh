@@ -104,13 +104,20 @@ md="$src/forge-morning.md"
 VALID='
 def s($n): type == "string" and length <= $n;
 def sn($n): . == null or s($n);
-def keyok: type == "string" and test("^[A-Za-z0-9._:-]{1,80}$");
-def idok: (type == "number" and . == floor and . >= 0) or (type == "string" and test("^[0-9]{1,20}$"));
+# a key is printable ASCII (space to ~), no backtick, no control character or
+# newline, 1 to 300 long. \A and \z, not ^ and $: $ would let a trailing newline in.
+def keyok: type == "string" and test("\\A[ -_a-~]{1,300}\\z");
+def idok: (type == "number" and . == floor and . >= 0) or (type == "string" and test("\\A[0-9]{1,20}\\z"));
 def idn: . == null or idok;
-def val: . == null or type == "number" or s(40);
+def scalar: type == "number" or s(40);
+# a score is null, a number, a short string, or a flat object of at most 20
+# entries (keys of word characters, values numbers or short strings)
+def val: . == null or scalar
+  or (type == "object" and length <= 20
+      and all(to_entries[]; (.key | test("\\A[A-Za-z0-9_]{1,40}\\z")) and (.value | scalar)));
 type == "object"
 and .v == 1
-and (.date | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+and (.date | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}\\z"))
 and (.flynnos_sha | sn(64))
 and (.jobs | type == "array" and length <= 100 and all(.[]; type == "object"
     and (.name | s(80)) and (.conclusion | sn(40)) and (.status | sn(40))
@@ -142,6 +149,8 @@ fi
 
 # clean text for tickets: no control characters, capped
 clean() { head -c "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177'; }
+# the same key shape as the jq check: printable ASCII, no backtick, 1 to 300
+keyok_sh() { [ "${#1}" -ge 1 ] && [ "${#1}" -le 300 ] && [ "$(printf '%sx' "$1" | LC_ALL=C tr -d ' -_a-~')" = x ]; }
 hash16() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 # 3. the FlynnOS door: one stdio session for the whole run
@@ -197,15 +206,18 @@ fi
 # 5. the open forge-find tickets under FT-812: key -> ticket id
 tool find "$(jq -nc --arg p "$PARENT" '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: "open", fields: ["id", "body"], limit: 200}]}')" || die "could not search the open forge tickets"
 jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more open forge tickets than one search returns"
+# The table is indexed by a hash of the key, never by the key itself: a key may
+# hold any printable character, and a shell array subscript must not see it.
 declare -A open_ticket=()
 while IFS=$'\t' read -r id k; do
-  [ -n "$k" ] && open_ticket[$k]=$id
-done < <(jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | [$id, $k] | @tsv' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[A-Za-z0-9._:-]{1,80}$' || true)
+  [ -n "$k" ] && open_ticket[$(hash16 "$k")]=$id
+done < <(jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | [$id, $k] | @tsv' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[ -_a-~]{1,300}$' || true)
 
 # 6. a ticket for each new find
 while IFS= read -r f; do
   k=$(jq -r '.key' <<< "$f")
-  if [ -n "${open_ticket[$k]:-}" ]; then
+  kh=$(hash16 "$k")
+  if [ -n "${open_ticket[$kh]:-}" ]; then
     had=$((had + 1))
     continue
   fi
@@ -222,16 +234,16 @@ while IFS= read -r f; do
     "$k" "$date" "$fjob" "$fkind" "$runlink" "$sha" "$detail")
   ops=$(jq -nc --arg kind "$kind" --arg s "Forge: $subject" --arg b "$tbody" --arg p "$PARENT" \
     '[{op: "create", kind: $kind, subject: $s, body: $b, category: "flynnos.qa", tags: ["forge-find", "kora-forge"], priority: "normal", parent: $p}]')
-  if write "forge-find-$date-$(hash16 "$k")" "$ops"; then made=$((made + 1)); open_ticket[$k]=new; else failed=$((failed + 1)); fi
+  if write "forge-find-$date-$(hash16 "$k")" "$ops"; then made=$((made + 1)); open_ticket[$kh]=new; else failed=$((failed + 1)); fi
 done < <(jq -c '.finds[]' "$note")
 
 # 7. a key that dropped out of open_keys gets a comment on its ticket
 prev="$STATE_DIR/open_keys"
 if [ -f "$prev" ]; then
   while IFS= read -r k; do
-    [[ $k =~ ^[A-Za-z0-9._:-]{1,80}$ ]] || continue
+    keyok_sh "$k" || continue
     jq -e --arg k "$k" '(.open_keys | index($k)) != null or ([.finds[].key] | index($k)) != null' "$note" > /dev/null && continue
-    id=${open_ticket[$k]:-}
+    id=${open_ticket[$(hash16 "$k")]:-}
     case "$id" in '' | new) continue ;; esac
     ops=$(jq -nc --arg id "$id" --arg d "$date" \
       '[{op: "comment", id: $id, body: ("Forge: not seen on " + $d + " (the key is no longer in open_keys). Not closed automatically: check it, then close it if it is really fixed.")}]')
