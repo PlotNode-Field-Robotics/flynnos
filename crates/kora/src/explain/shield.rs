@@ -205,7 +205,8 @@ pub fn build_prompt_with(title: &str, facts: &Facts, lines: &[String]) -> (Promp
          written by the monitor, not copied from a log: the machine is the computer the problem \
          is on and the failing part is the thing that broke first. When they are there, the \
          WHAT sentence must name the machine exactly as given and the failing part in the same \
-         plain words, for example: DEVICE_1 lost its data disk. \
+         plain words. {EXACT_WORDS_RULE} The example only shows the shape of the sentence and \
+         its part is made up: {EXAMPLE_WHAT} \
          Reply with exactly three lines and nothing else:\n\
          WHAT: one sentence saying what went wrong, naming the machine and the part that failed.\n\
          CAUSE: one sentence with the most likely cause.\n\
@@ -215,6 +216,14 @@ pub fn build_prompt_with(title: &str, facts: &Facts, lines: &[String]) -> (Promp
     let user = format!("{BEGIN}\n{data}{END}\nExplain this incident in the three-line format.");
     (Prompt { system, user }, kept)
 }
+
+/// The rule that keeps the failing part's own words in the WHAT sentence.
+const EXACT_WORDS_RULE: &str = "Name the failing part with the exact words from the facts: \
+     do not swap them for a synonym, a comparison or a description.";
+
+/// The prompt's example sentence. Its part is invented, so a model that copies it
+/// onto a real incident gets it wrong in a way anyone can see (FT-1177).
+const EXAMPLE_WHAT: &str = "DEVICE_1 lost its label printer.";
 
 /// Why an answer was dropped. Never carries the answer's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +461,34 @@ mod tests {
         // echo check see them too
         assert!(kept.contains(&"media drive".to_string()));
         assert!(kept.contains(&"DEVICE_1".to_string()));
+    }
+
+    #[test]
+    fn the_prompt_says_to_keep_the_failing_parts_exact_words_and_the_example_is_made_up() {
+        let (p, _) = build_prompt_with("t", &Facts::default(), &["x".into()]);
+        assert!(p.system.contains(EXACT_WORDS_RULE));
+        assert!(p.system.contains("exact words from the facts"));
+        assert!(p.system.contains(EXAMPLE_WHAT));
+        assert!(!p.system.contains("data disk"));
+        // every failing part the explain lab uses, in plain words, and the single
+        // words in them: none may appear in the example
+        let parts = [
+            "database memory",
+            "dns resolver",
+            "media drive",
+            "recordings disk",
+            "sd card",
+            "system clock",
+            "tls certificate",
+            "vpn container",
+        ];
+        let example = EXAMPLE_WHAT.to_lowercase();
+        for part in parts {
+            assert!(!example.contains(part), "{part}");
+            for w in part.split(' ') {
+                assert!(!example.contains(w), "{w} from {part}");
+            }
+        }
     }
 
     #[test]
