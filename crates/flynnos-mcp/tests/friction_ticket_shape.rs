@@ -806,11 +806,7 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     // what waits on Flynn is never cut: its rows stay
     assert_eq!(small["needs_flynn_total"], 4, "{small}");
     assert_eq!(small["needs_flynn"].as_array().unwrap().len(), 4, "{small}");
-    assert!(
-        rows.iter()
-            .all(|r| r["id"].is_string() && r.get("ack").is_some() && r.get("was").is_none()),
-        "{small}"
-    );
+    assert!(rows.iter().all(Value::is_string), "{small}");
     // the cut parts are counts, and each says what reads it
     assert_eq!(small["stalled_total"], 5, "{small}");
     assert_eq!(small["kora_would_tickets"]["count"], 17, "{small}");
