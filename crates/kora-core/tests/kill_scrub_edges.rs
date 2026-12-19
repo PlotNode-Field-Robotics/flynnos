@@ -421,6 +421,15 @@ fn edges() {
         );
     }
 
+    // A replaced match is followed straight away by the next one (501): the
+    // second scheme must not lose its first letter.
+    {
+        let out = one("http://a:b@ftp://c:d@host");
+        c.lacks("first credential", &out, "a:b");
+        c.lacks("second credential", &out, "c:d");
+        c.has("both schemes stay", &out, "ftp://");
+    }
+
     // plausible_ipv6 (1424), port_path (788, 1239), prose (1995), -p (2145).
     c.eq("v4 in v6", &one("see ::1.2.3.4 end"), "see <ip6:1> end");
     c.lacks(
