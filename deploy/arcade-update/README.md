@@ -76,9 +76,9 @@ A download retries inside the run (3 tries with backoff, 60 seconds at most). If
 
 A merged TV app (`apps/firetv`) does not reach the TVs by itself unless this step is on. `flynnos-tv-update.service` runs `scripts/arcade-tv-update.sh` as `claude` (the user that keeps the TV keys and the signing key); `scripts/arcade-update.sh` starts it after every install, and `flynnos-tv-update.timer` repeats it every 30 minutes, because the TV build (`firetv` workflow) and the ARCADE build finish at different times. A run:
 
-1. fetches the newest successful `firetv` run on `main` (the `flynnos-tv-unsigned` artifact: the unsigned APK and `version.txt`, its Android versionCode) and signs it with the keystore the config names (the same key as every earlier build, so `install -r` keeps each TV's pairing);
+1. fetches the newest successful `firetv` run on `main` (the `flynnos-tv-unsigned` artifact: the unsigned APK and `version.txt`, its Android versionCode), runs `gh attestation verify` on both (build provenance from `firetv.yml` on `main`; a run with no attestation is refused and nothing is signed), and signs it with the keystore the config names (the same key as every earlier build, so `install -r` keeps each TV's pairing);
 2. for each TV in the TV list: `adb connect`, reads `versionName` from `dumpsys package`, and only when the build is newer runs `install -r`, starts the listener (it stays stopped after an install until it is started), checks the new `versionName` and that the listener's port answers;
-3. skips a TV that does not answer without failing; a TV that fails is named, and the others go on;
+3. refuses a TV list name or host that starts with `-` or has a character outside `A-Za-z0-9._:-`, never installs on a TV that is already newer than the build, and skips a TV that does not answer without failing; a TV that fails is named, and the others go on;
 4. writes one line (reached, updated, skipped, failed, with the TV names) to the journal and to `~claude/.flynnos-tv/tv-update.log`.
 
 There is no FlynnOS ticket hook in a shell script, so the result is in the journal and the log only.

@@ -30,6 +30,8 @@ STUB
 cat > "$w/stub/adb" << 'STUB'
 #!/usr/bin/env bash
 echo "adb $*" >> "$STUB_LOG"
+# a real adb shell reads stdin: it must not be able to eat the TV list
+cat > /dev/null
 serial=""
 if [ "$1" = "-s" ]; then serial=$2; shift 2; fi
 host=${serial%%:*}
@@ -48,7 +50,14 @@ case "$1" in
     echo "0.1.2500" > "$TVDIR/$host/version"; rm -f "$TVDIR/$host/started"; echo Success ;;
 esac
 STUB
-chmod +x "$w/stub/apksigner" "$w/stub/adb"
+# gh: only `attestation verify` is used here; GH_FAIL=1 makes it refuse
+cat > "$w/stub/gh" << 'STUB'
+#!/usr/bin/env bash
+echo "gh $*" >> "$STUB_LOG"
+[ "$1 $2" = "attestation verify" ] || exit 2
+[ "${GH_FAIL:-0}" != 1 ]
+STUB
+chmod +x "$w/stub/apksigner" "$w/stub/adb" "$w/stub/gh"
 
 # a listener on every loopback address, standing in for the TV app's port
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
@@ -72,6 +81,8 @@ mk 127.0.0.3 0.1.2500 up               # tv-bravo: same version: skipped
 mk 127.0.0.4 0.1.2400                  # tv-charlie: unreachable: skipped
 mk 127.0.0.5 0.1.2400 up refuse        # tv-delta: install refused: failed
 mk 127.0.0.6 "" up                     # tv-echo: no TV app: skipped
+mk 127.0.0.7 0.1.2600 up               # tv-foxtrot: newer than the build: skipped, not downgraded
+mk 127.0.0.8 0.1.2400 up               # tv-juliet: listed after the bad lines: must still be updated
 cat > "$w/tvs.list" << 'LIST'
 # synthetic TVs
 tv-alpha 127.0.0.2
@@ -79,10 +90,17 @@ tv-bravo 127.0.0.3:5556
 tv-charlie 127.0.0.4
 tv-delta 127.0.0.5
 tv-echo 127.0.0.6
+tv-foxtrot 127.0.0.7
+tv-golf -127.0.0.9
+-tv-hotel 127.0.0.9
+tv-india 127.0.0.9;touch-x
+tv-kilo 127.0.0.9:5x
+tv-juliet 127.0.0.8
 LIST
+head -n 7 "$w/tvs.list" > "$w/good.list"
 
 run() { # list file
-  PATH="$w/stub:$PATH" ADB="$w/stub/adb" APKSIGNER="$w/stub/apksigner" STATE_DIR="$w/state" TV_LIST_FILE="$1" \
+  PATH="$w/stub:$PATH" ADB="$w/stub/adb" APKSIGNER="$w/stub/apksigner" GH="$w/stub/gh" STATE_DIR="$w/state" TV_LIST_FILE="$1" \
     TV_APK_DIR="$w/apk" TV_KEYSTORE="$w/ks" TV_KEYSTORE_PASS="$w/ks.pass" TV_KEY_ALIAS=synthetic \
     TV_LISTEN_PORT="$port" LISTEN_TRIES=2 LISTEN_WAIT=0 bash "$S"
 }
@@ -107,10 +125,24 @@ grep -q 'tv-echo (TV app not installed' <<< "$out" || no "a TV with no app was n
 grep -q 'failed: tv-delta (install refused' <<< "$out" || no "a refused install was not failed"
 [ "$rc" -ne 0 ] || no "a failed TV should make the run exit non-zero"
 [ ! -f "$TVDIR/127.0.0.5/started" ] || no "the listener was started after a refused install"
-# reached: alpha, bravo, delta, echo (four); charlie was not
-grep -q 'build 0.1.2500: reached 4, updated 1, skipped 3, failed 1' <<< "$out" || no "the result line is wrong"
+# the list is read to the end although adb reads stdin: tv-juliet comes last
+grep -q 'adb -s 127.0.0.8:5555 install -r' "$STUB_LOG" || no "the TV after the bad lines was not updated (adb ate the list?)"
+grep -q 'updated: tv-alpha.*tv-juliet' <<< "$out" || no "alpha and juliet should both be updated"
+# a TV already newer than the build is skipped, never downgraded
+grep -q 'tv-foxtrot (newer than this build' <<< "$out" || no "a newer TV was not skipped"
+! grep -q 'adb -s 127.0.0.7:5555 install' "$STUB_LOG" || no "a newer TV was downgraded"
+# bad names and hosts are refused and never reach adb
+grep -q 'refused: host starts with -' <<< "$out" || no "a host starting with - was not refused"
+grep -q 'refused: name starts with -' <<< "$out" || no "a name starting with - was not refused"
+grep -q 'refused: name or host has a character' <<< "$out" || no "a host with a bad character was not refused"
+grep -q 'tv-kilo (refused: bad port)' <<< "$out" || no "a bad port was not refused"
+! grep -q 'touch-x\|127.0.0.9' "$STUB_LOG" || no "a refused host reached adb"
+# the build was verified (attestation) before it was signed
+grep -q 'gh attestation verify .*flynnos-tv-unsigned.apk --repo .* --signer-workflow .*firetv.yml' "$STUB_LOG" || no "the APK's attestation was not verified"
+# reached: alpha, bravo, delta, echo, foxtrot, juliet (six); charlie was not
+grep -q 'build 0.1.2500: reached 6, updated 2, skipped 4, failed 5' <<< "$out" || no "the result line is wrong"
 [ -s "$w/state/tv-update.log" ] || no "no log line was written"
-[ "$(grep -c 'install -r' "$STUB_LOG")" = 2 ] || no "only alpha and delta should be installed"
+[ "$(grep -c 'install -r' "$STUB_LOG")" = 3 ] || no "only alpha, delta and juliet should be installed"
 # the key is only named by file, and the password never appears
 grep -q 'apksigner sign --ks .* --ks-pass file:' "$STUB_LOG" || no "the build was not signed with the keystore files"
 ! grep -q 'synthetic-password' "$STUB_LOG" "$w/state/tv-update.log" || no "the password reached a command or the log"
@@ -119,9 +151,18 @@ grep -q 'apksigner sign --ks .* --ks-pass file:' "$STUB_LOG" || no "the build wa
 rm -f "$TVDIR/127.0.0.5/refuse" "$TVDIR/127.0.0.5/version"
 echo 0.1.2500 > "$TVDIR/127.0.0.5/version"
 : > "$STUB_LOG"
-out=$(run "$w/tvs.list" 2>&1); rc=$?
+out=$(run "$w/good.list" 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "a run with nothing to update should succeed"
 ! grep -q 'install -r' "$STUB_LOG" || no "a current TV was installed again"
+
+# an attestation failure installs nothing: no signing, no adb at all
+: > "$STUB_LOG"
+mk 127.0.0.2 0.1.2400 up
+out=$(GH_FAIL=1 run "$w/good.list" 2>&1); rc=$?
+[ "$rc" -ne 0 ] || no "a failed attestation should fail the run"
+grep -q 'attestation check failed' <<< "$out" || no "the attestation failure was not reported"
+! grep -q '^adb \|^apksigner' "$STUB_LOG" || no "something was signed or sent to a TV after a failed attestation"
+[ "$(cat "$TVDIR/127.0.0.2/version")" = 0.1.2400 ] || no "a TV changed after a failed attestation"
 
 # a missing keystore stops the run before adb is touched
 : > "$STUB_LOG"

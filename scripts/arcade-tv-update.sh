@@ -11,6 +11,8 @@
 #   2. fetches the newest `firetv` workflow run on main that succeeded
 #      (artifact flynnos-tv-unsigned: the aligned unsigned APK and
 #      version.txt, the Android versionCode of that build);
+#   2b. verifies the build's attestation (`gh attestation verify`, signer
+#      firetv.yml on main) and refuses the whole run on failure;
 #   3. signs the APK with the keystore the config names (the same key as every
 #      earlier build, so `install -r` keeps the TV's pairing and sign-ins);
 #   4. for each TV in the TV list: `adb connect`; reads versionName from
@@ -65,7 +67,9 @@ die() {
   exit 1
 }
 
-adb() { timeout "$ADB_TIMEOUT" "$ADB" "$@"; }
+# stdin from /dev/null: a real `adb shell` reads stdin and would swallow the
+# rest of the TV list the loop below is reading
+adb() { timeout "$ADB_TIMEOUT" "$ADB" "$@" < /dev/null; }
 
 [ -n "${TV_KEYSTORE:-}" ] && [ -n "${TV_KEYSTORE_PASS:-}" ] || die "TV_KEYSTORE and TV_KEYSTORE_PASS (file names) are not set"
 [ -f "$TV_KEYSTORE" ] && [ -f "$TV_KEYSTORE_PASS" ] || die "the keystore or its password file is missing"
@@ -97,6 +101,15 @@ code=$(tr -d '[:space:]' < "$src/version.txt" 2> /dev/null || true)
 case "$code" in '' | *[!0-9]*) die "the build's version.txt is not a number" ;; esac
 want="0.1.$code"
 
+# 1b. the build must carry a build-provenance attestation from this repo's
+# firetv workflow on main (the APK and version.txt both); anything else, or an
+# older run with no attestation, is refused before anything is signed
+for f in flynnos-tv-unsigned.apk version.txt; do
+  "$GH" attestation verify "$src/$f" --repo "$REPO" \
+    --signer-workflow "$REPO/.github/workflows/firetv.yml" --source-ref refs/heads/main > /dev/null 2>&1 \
+    || die "the TV build's attestation check failed for $f: nothing is signed or installed"
+done
+
 # 2. sign (same key as every earlier build)
 sign_args=(sign --ks "$TV_KEYSTORE" --ks-pass "file:$TV_KEYSTORE_PASS")
 [ -z "${TV_KEY_ALIAS:-}" ] || sign_args+=(--ks-key-alias "$TV_KEY_ALIAS")
@@ -104,7 +117,9 @@ signed="$work/flynnos-tv.apk"
 "$APKSIGNER" "${sign_args[@]}" --out "$signed" "$src/flynnos-tv-unsigned.apk" > "$work/sign.out" 2>&1 || die "apksigner failed to sign the build"
 [ -s "$signed" ] || die "apksigner made no APK"
 
-# 3. each TV
+# 3. each TV. No `set -e` on purpose: one TV's failure is recorded and the loop
+# goes on to the next, so every TV is tried and the run's result is the final
+# failed-list check, not the first error.
 reached=() updated=() skipped=() failed=()
 installed_version() { # $1 serial: the versionName, empty when none
   adb -s "$1" shell dumpsys package "$PKG" 2> /dev/null | tr -d '\r' | sed -n 's/^ *versionName=//p' | head -n 1
@@ -123,6 +138,13 @@ while read -r name addr _; do
   host=${addr%%:*}
   port=5555
   case "$addr" in *:*) port=${addr##*:} ;; esac
+  # names and hosts reach adb and /dev/tcp: refuse a leading "-" or anything
+  # outside letters, digits and . _ : -
+  case "$name$addr" in *[!A-Za-z0-9._:-]*) failed+=("a TV list line (refused: name or host has a character outside A-Za-z0-9._:-)"); continue ;; esac
+  case "$name" in -*) failed+=("a TV list line (refused: name starts with -)"); continue ;; esac
+  case "$addr" in -*) failed+=("$name (refused: host starts with -)"); continue ;; esac
+  case "$port" in '' | *[!0-9]*) failed+=("$name (refused: bad port)"); continue ;; esac
+  [ -n "$host" ] || { failed+=("$name (refused: no host)"); continue; }
   serial="$host:$port"
   out=$(adb connect "$serial" 2>&1 | tr -d '\r')
   case "$out" in
@@ -137,7 +159,11 @@ while read -r name addr _; do
   fi
   have_code=${have##*.}
   case "$have_code" in '' | *[!0-9]*) failed+=("$name (unreadable version $have)"); continue ;; esac
-  if [ "$have_code" -ge "$code" ]; then
+  if [ "$have_code" -gt "$code" ]; then
+    skipped+=("$name (newer than this build: $have, not downgraded)")
+    continue
+  fi
+  if [ "$have_code" -eq "$code" ]; then
     skipped+=("$name (already $have)")
     continue
   fi

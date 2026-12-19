@@ -23,6 +23,11 @@ jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # the attestation of the push-to-main build (ARCADE's TV updater verifies it)
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     env:
       # android.jar of platforms;android-25 (revision 3, the only one Google
       # serves), checked so a changed download cannot pass the API check.
@@ -76,3 +81,14 @@ jobs:
             apps/firetv/build/version.txt
           retention-days: 14
           if-no-files-found: error
+
+      # Only main's build is attested; ARCADE's TV updater refuses any APK
+      # without this attestation (FT-773). version.txt is attested too, so the
+      # version the updater trusts cannot be swapped.
+      - name: Attest the build
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            apps/firetv/build/flynnos-tv-unsigned.apk
+            apps/firetv/build/version.txt
