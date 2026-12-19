@@ -2295,3 +2295,121 @@ fn ha_profile_keeps_core_errors_warnings_and_bluetooth_warnings() {
         assert!(!q.drops(&ha_entry(ident, m)), "{ident} {m}");
     }
 }
+
+/// FT-1134, end to end on synthetic data: the app's real `tentacle-config.sh`
+/// writes the profile with a `quiet_ssh_sources` option, the agent's own
+/// filter is built from that file, and the journal collector (a fake
+/// `journalctl` standing in for the host journal) reads SSH app lines shaped
+/// like the live ones: error priority, the container's name as identifier,
+/// and a MESSAGE that ends in a carriage return, which journalctl sends as a
+/// byte array. The health check's closes must not reach the sink.
+#[test]
+fn the_ha_app_config_script_and_journal_drop_the_health_checks_ssh_closes() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex, mpsc};
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::collectors::{Collector, Sink};
+    use tentacle::config::{Config, Platform};
+
+    let dir = std::env::temp_dir().join(format!("tentacle-ft1134-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. The real script, on the options an operator would set.
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../addons/tentacle/tentacle-config.sh");
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(dist("ha-app/tentacle.ha-app.toml"))
+        .arg(&dir)
+        .args(["DV-0", "https://kora.example.test:8443"])
+        .arg("0".repeat(64))
+        .args(["", "192.0.2.10"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let toml = std::fs::read_to_string(dir.join("tentacle.toml")).unwrap();
+    assert!(
+        toml.lines()
+            .any(|l| l == "quiet_ssh_sources = [\"192.0.2.10\"]"),
+        "line not written"
+    );
+
+    // 2. The agent's filter, from that file.
+    let c = Config::load(&dir.join("tentacle.toml")).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    assert_eq!(c.collectors.journal.quiet_ssh_sources, ["192.0.2.10"]);
+    let q = Quiet::from_config(&c.collectors.journal, c.platform == Platform::HaApp);
+
+    // 3. Journal entries as journalctl -o json writes them.
+    let bytes = |m: &str| {
+        m.bytes()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let entry = |ident: &str, message_json: &str, n: u32| {
+        format!(
+            "{{\"MESSAGE\":{message_json},\"PRIORITY\":\"3\",\"SYSLOG_IDENTIFIER\":\"{ident}\",\
+             \"CONTAINER_NAME\":\"{ident}\",\"_SYSTEMD_UNIT\":\"docker.service\",\"_PID\":\"646\",\
+             \"_TRANSPORT\":\"journal\",\"__CURSOR\":\"s=1;i={n}\",\"__REALTIME_TIMESTAMP\":\"1767323045000000\"}}"
+        )
+    };
+    let closed = "Connection closed by 192.0.2.10 port 41548 [preauth]";
+    let lines = [
+        // The live shape: bytes, ending in CR.
+        entry(
+            "app_core_ssh",
+            &format!("[{}]", bytes(&format!("{closed}\r"))),
+            1,
+        ),
+        // Text, ending in a space.
+        entry("app_core_ssh", &format!("\"{closed} \""), 2),
+        // Text, no trailing character.
+        entry("app_core_ssh", &format!("\"{closed}\""), 3),
+        // Another peer: kept.
+        entry(
+            "app_core_ssh",
+            "\"Connection closed by 192.0.2.99 port 41548 [preauth] \"",
+            4,
+        ),
+    ];
+    let fake = dir.join("journalctl");
+    let mut body = String::from("#!/bin/sh\n");
+    for l in &lines {
+        body.push_str(&format!("echo '{l}'\n"));
+    }
+    std::fs::write(&fake, body).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (tx, rx) = mpsc::sync_channel(16);
+    let mut sink = Sink::new(
+        "journal",
+        "DV-0",
+        600,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::default()),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut j = journal::Journal::new(
+        fake.display().to_string(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_quiet(q);
+    assert_eq!(j.run(&mut sink).unwrap_err(), "journalctl exited");
+    let got: Vec<String> = rx.try_iter().map(|r| r.event.message).collect();
+    assert_eq!(
+        got,
+        ["Connection closed by 192.0.2.99 port 41548 [preauth] "],
+        "only the other peer's line is forwarded, text unchanged"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
