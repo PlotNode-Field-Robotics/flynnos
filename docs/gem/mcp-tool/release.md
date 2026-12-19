@@ -2,7 +2,7 @@
 id: release
 kind: mcp-tool
 summary: Release claims (one or many, all or nothing)
-spec_hash: f0a97ec1f70baf1a
+spec_hash: d2a6dd24c1366b5c
 ---
 
 # release
@@ -18,7 +18,7 @@ Send `claim`, or `claims`, not both.
 - `claim`: one claim id, like `cl-3`.
 - `token`: its token. Over MCP each claim needs its token.
 - `claims`: 1 to 50 objects `{"claim":"cl-3","token":"..."}`. All or nothing: one bad or repeated claim refuses the whole batch and names each problem.
-- `disposition` (required, FT-1129; Bosun, so no work is dropped): how you leave the work, one of `done`, `waiting`, `blocked`, `yielded`. A release without it is refused. It is written in front of the reason (`[waiting] ...`) in the history, and the brief shows your own recent releases under `you` as `type: released` rows with `disposition` and `reason`.
+- `disposition` (required, FT-1129; Bosun, so no work is dropped): how you leave the work, one of `done`, `waiting`, `blocked`, `yielded`. A release without it is refused, and the refusal names the four values and shows an example call. The schema lists the same values the server checks (FT-1205). It is written in front of the reason (`[waiting] ...`) in the history, and the brief shows your own recent releases under `you` as `type: released` rows with `disposition` and `reason`.
 - `reason`: 1 to 500 characters, kept on the ledger with the release and shown with it in each item's [history](../mcp-tool/history.md). With a `disposition` at most 480.
 `waiting` needs a wake note in the `reason`: `WAKE: <condition> -> <next step>`. `blocked` and `yielded` need a `reason` that says what is left and what comes next. The tool's schema lists the four values.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).

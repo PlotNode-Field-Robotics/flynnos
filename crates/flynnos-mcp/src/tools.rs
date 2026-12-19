@@ -212,7 +212,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
                 "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why; shown in each item's history. waiting needs WAKE: <if> -> <step>."},
-                "disposition":{"type":"string","enum":["done","waiting","blocked","yielded"]},
+                "disposition":{"type":"string","enum":crate::writes::RELEASE_DISPOSITIONS,"description":"How you leave the work. waiting needs reason: WAKE: <if> -> <step>."},
                 "idempotency_key": key_prop()}), vec!["disposition","idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },

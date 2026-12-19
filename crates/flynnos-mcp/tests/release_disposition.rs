@@ -146,6 +146,12 @@ fn the_advertised_release_spec_has_disposition() {
         serde_json::json!(["done", "waiting", "blocked", "yielded"]),
         "{schema}"
     );
+    // FT-1205: the advertised values are the ones the server accepts.
+    assert_eq!(
+        d["enum"],
+        serde_json::json!(flynnos_mcp::writes::RELEASE_DISPOSITIONS),
+        "{schema}"
+    );
     let req = schema["required"].as_array().expect("required list");
     assert!(req.iter().any(|r| r == "disposition"), "{schema}");
     assert!(
