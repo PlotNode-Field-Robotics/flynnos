@@ -657,6 +657,7 @@ mod tests {
             t: 1_000,
             agent: "claude".into(),
             session: "s".into(),
+            wv: 0,
         };
         let mut v = view_with(&[]);
         let it = v.items.get_mut(&1).unwrap();
