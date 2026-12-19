@@ -44,6 +44,8 @@ on:
       - "scripts/tests/arcade-update*"
       - "scripts/arcade-tv-update.sh"
       - "scripts/tests/arcade-tv-update*"
+      - "scripts/arcade-forge-morning.sh"
+      - "scripts/tests/arcade-forge-morning*"
       - "deploy/arcade-update/**"
   workflow_dispatch:
 
@@ -261,6 +263,23 @@ jobs:
           done
           bash scripts/tests/arcade-update-test.sh
           bash scripts/tests/arcade-tv-update-test.sh
+          # the Forge morning note (FT-1209): its unit keeps the narrow guards, and its tests run
+          u=deploy/arcade-update/flynnos-forge-morning.service
+          for d in Type=oneshot User=flynnos \
+                   LoadCredential=gh-token:/etc/flynnos/secrets/gh-token \
+                   ExecStart=/usr/local/sbin/flynnos-forge-morning \
+                   ProtectSystem=strict ProtectHome=yes PrivateTmp=yes NoNewPrivileges=yes \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' TimeoutStartSec=10min; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
+          if grep -qE '^(User=root|ReadWritePaths=)' "$u"; then echo "$u must not run as root or widen its writable paths" >&2; exit 1; fi
+          for d in 'AGENT=forge' '--allow-tools find,plan,apply' '--allow-ops create,comment' '--join'; do
+            n=$(grep -cF -- "$d" scripts/arcade-forge-morning.sh || true)
+            if [ "$n" -lt 1 ]; then echo "scripts/arcade-forge-morning.sh lost its narrow door flag '$d'" >&2; exit 1; fi
+          done
+          bash scripts/tests/arcade-forge-morning-test.sh
 
       - name: Fetch and check the pinned libpdfium
         run: |

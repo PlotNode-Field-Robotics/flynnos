@@ -1,0 +1,44 @@
+# Puts the Kora Forge's morning note into FlynnOS (FT-1209): a status update
+# "Forge morning DATE" and a ticket under FT-812 for each new find (deduped on
+# the find's key). flynnos-forge-morning.timer starts it after the Forge's own
+# `forge-morning` workflow (13:20 UTC) and again later as a retry; a run for a
+# date that is already done changes nothing. Install steps:
+# deploy/arcade-update/README.md.
+#
+# It runs as `flynnos`, the service user, because the local door
+# (`flynnos-mcp ... --join`) only talks to a ledger service of the same user.
+# The door is narrow and named `forge`: it can search, plan, apply create and
+# comment ops, nothing else, and never as the owner. The GitHub token is the
+# update's existing one, handed over by systemd as a credential; no new token.
+# One result line per run goes to the journal:
+#   journalctl --namespace=flynnos -u flynnos-forge-morning
+# and to /var/lib/flynnos-forge/forge-morning.log.
+[Unit]
+Description=FlynnOS: put the Forge morning note into FlynnOS
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/deploy/arcade-update
+After=network-online.target flynnosd.service
+Wants=network-online.target
+ConditionPathExists=/usr/local/sbin/flynnos-forge-morning
+
+[Service]
+Type=oneshot
+User=flynnos
+# optional: FORGE_REPO, FLYNNOS_DATA and the other names the script documents
+EnvironmentFile=-/etc/flynnos/forge-morning.env
+# the same token file the ARCADE update uses (root-only); systemd hands it to this
+# run as $CREDENTIALS_DIRECTORY/gh-token. No new token.
+LoadCredential=gh-token:/etc/flynnos/secrets/gh-token
+ExecStart=/usr/local/sbin/flynnos-forge-morning
+LogNamespace=flynnos
+StateDirectory=flynnos-forge
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
