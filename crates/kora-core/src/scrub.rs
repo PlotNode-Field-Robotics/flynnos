@@ -1658,7 +1658,10 @@ fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
         return segs.join("/");
     }
     if tok.contains('/') && path_like(tok) {
-        let secret: Vec<bool> = tok.split('/').map(looks_secret).collect();
+        let secret: Vec<bool> = tok
+            .split('/')
+            .map(|seg| looks_secret(seg) || cut_pieces(seg, &mut 0, depth).is_some())
+            .collect();
         if !secret.contains(&true) {
             return tok.to_string();
         }
@@ -1679,9 +1682,44 @@ fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
     if looks_secret(tok) {
         *n += 1;
         "<secret>".to_string()
+    } else if let Some(out) = cut_pieces(tok, n, depth) {
+        out
     } else {
         tok.to_string()
     }
+}
+
+/// A token is cut at its `+` and `/` (base64 characters, so the token
+/// pattern keeps them) and each piece of 20 or more characters is judged on
+/// its own. A hex secret with a `+` glued to it (`<hex>+ from`,
+/// `<hex>+secret`) is not hex as a whole, and a base64 judge asks more
+/// entropy than hex can reach, so as one token it was kept (FT-1212). The
+/// separators stay; `None` when no piece is a secret.
+fn cut_pieces(tok: &str, n: &mut u32, depth: u8) -> Option<String> {
+    if !tok.contains(['+', '/']) {
+        return None;
+    }
+    let mut out = String::with_capacity(tok.len());
+    let mut changed = false;
+    let mut start = 0;
+    for (i, c) in tok.char_indices().chain([(tok.len(), '+')]) {
+        if c != '+' && c != '/' {
+            continue;
+        }
+        let piece = &tok[start..i];
+        if piece.len() >= 20 && (looks_secret(piece) || hides_secret(piece, depth)) {
+            *n += 1;
+            changed = true;
+            out.push_str("<secret>");
+        } else {
+            out.push_str(piece);
+        }
+        if i < tok.len() {
+            out.push(c);
+        }
+        start = i + 1;
+    }
+    changed.then_some(out)
 }
 
 /// Judge what follows `scheme://` (`run`, up to the first character that
