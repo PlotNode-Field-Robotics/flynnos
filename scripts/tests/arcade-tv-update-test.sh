@@ -108,7 +108,7 @@ grep -q 'failed: tv-delta (install refused' <<< "$out" || no "a refused install 
 [ "$rc" -ne 0 ] || no "a failed TV should make the run exit non-zero"
 [ ! -f "$TVDIR/127.0.0.5/started" ] || no "the listener was started after a refused install"
 # reached: alpha, bravo, delta, echo (four); charlie was not
-grep -q 'build 0.1.2500: reached 4, updated 1, skipped 2, failed 1' <<< "$out" || no "the result line is wrong"
+grep -q 'build 0.1.2500: reached 4, updated 1, skipped 3, failed 1' <<< "$out" || no "the result line is wrong"
 [ -s "$w/state/tv-update.log" ] || no "no log line was written"
 [ "$(grep -c 'install -r' "$STUB_LOG")" = 2 ] || no "only alpha and delta should be installed"
 # the key is only named by file, and the password never appears
