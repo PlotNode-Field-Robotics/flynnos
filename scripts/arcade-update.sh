@@ -670,4 +670,10 @@ printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$STATE_DIR/arcade-build" > 
 [ "$WEB" != 1 ] || say "Portal web build now served: $web_id (previous kept for rollback)"
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
 journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}"
+# The TV app (FT-773): a new build may carry a new TV app. The TV updater is its
+# own unit (it runs as the user that keeps the signing key); starting it is
+# best effort and never part of this update's result.
+if systemctl cat flynnos-tv-update.service > /dev/null 2>&1; then
+  sudo systemctl start --no-block flynnos-tv-update.service || err "note: flynnos-tv-update.service did not start"
+fi
 say "Previews: after a first install of the preview units (sudo $BIN_DIR/flynnosd install), check them with scripts/arcade-preview-smoke.sh --unit"
