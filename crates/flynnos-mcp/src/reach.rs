@@ -37,6 +37,39 @@ fn texts(it: &ItemState, f: &str) -> Vec<String> {
         .collect()
 }
 
+/// What to call after a refused `accept`. It takes no idempotency_key, so
+/// the generic "send it again under a new key" never helps (FT-739): a
+/// name taken by a listed device names the accept with `replaces` the
+/// message gives; anything else points at the list and the same accept.
+pub(crate) fn accept_next(message: &str, want: &str, replaces: Option<&str>) -> Value {
+    let list = json!({"tool": "device", "args": {"do": "list"},
+        "why": "see the waiting and listed devices and their ids"});
+    // "... accept DV-2 with replaces DV-1 ..."
+    let named = message.split_once("accept ").and_then(|(_, rest)| {
+        let (new, rest) = rest.split_once(" with replaces ")?;
+        let old = rest.split(|c: char| c == '.' || c.is_whitespace()).next()?;
+        let ok = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+        (ok(new) && ok(old)).then(|| (new.to_owned(), old.to_owned()))
+    });
+    if let Some((new, old)) = named {
+        return json!([
+            {"tool": "device", "args": {"do": "accept", "device": new, "replaces": old},
+             "why": "the same device set up again: accept it with replaces (accept takes no idempotency_key)"},
+            {"tool": "device", "args": {"do": "list"},
+             "why": "another device with the same name: it needs a new name first; the list shows both"},
+        ]);
+    }
+    let mut again = json!({"do": "accept", "device": if want.is_empty() { "<waiting device id>" } else { want }});
+    if let Some(r) = replaces {
+        again["replaces"] = json!(r);
+    }
+    json!([
+        list,
+        {"tool": "device", "args": again,
+         "why": "fix what the message says, then send accept again (it takes no idempotency_key)"},
+    ])
+}
+
 /// A device item as something to reach.
 pub(crate) fn machine(it: &ItemState) -> Machine {
     Machine {
@@ -254,7 +287,7 @@ where
             .collect();
         let mut o = json!({
             "count": rows.len(), "devices": rows, "running_jobs": jobs,
-            "note": "waiting: a new device says this about itself and nobody checked it. Only Flynn accepts it, on the Portal's Devices page behind his passkey; a chat cannot (do accept is refused). Change a name, job or notes with plan and apply; a new address, login, host key or port is a new join (setup line, then Flynn's yes; RC-042). State retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
+            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job or notes with plan and apply; a new address, login, host key or port is a new join (setup line, then Flynn's yes; RC-042). State retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
         });
         if let Some(p) = self.portal.as_ref().and_then(Option::as_ref) {
             o["add_a_device"] = json!({
@@ -304,8 +337,8 @@ where
             Some((m, state)) if state != "ready" => Err(error(
                 "illegal_state",
                 format!(
-                    "{} ({}) is waiting for Flynn's yes. He accepts it on the Portal's Devices page, behind his passkey",
-                    m.name, m.id
+                    "{} ({}) is waiting for Flynn's yes. Ask him, then {{\"do\":\"accept\",\"device\":\"{}\"}}",
+                    m.name, m.id, m.id
                 ),
                 json!({"device": m.id}),
                 &[],
@@ -340,21 +373,73 @@ where
         })
     }
 
-    /// A chat cannot make a device ready (FT-1023, RL-55): an agent's word
-    /// that Flynn said yes is not owner proof, so `accept` always says no and
-    /// names where Flynn says yes himself: the Portal's Devices page, behind
-    /// his passkey. The same write is made there, with `replaces` for a
-    /// device set up again.
-    fn device_accept(&self, _args: &Value, who: &Ident) -> CallToolResult {
-        if let Err(r) = self.writer("device", who, true) {
-            return r;
+    /// Flynn said yes to a waiting device. With `replaces`, it is a device of
+    /// the list that was set up again: that record takes over the new identity
+    /// and address, and keeps its name, notes and history.
+    fn device_accept(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let actor = match self.writer("device", who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let want = args["device"].as_str().unwrap_or("").trim();
+        let old = args["replaces"].as_str().map(str::trim);
+        // accept takes no idempotency_key: say what to send instead (FT-739)
+        let bad = |code, m: String| {
+            let next = accept_next(&m, want, old);
+            error(code, m, json!({"legal_next": next}), &[])
+        };
+        let pick = self
+            .store
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, old));
+        let (id, ops) = match pick {
+            Ok(p) => p,
+            Err((c, m)) => return bad(c, m),
+        };
+        // the waiting device accept_ops matched: the update's target, or the void's
+        let waiting = ops
+            .as_array()
+            .and_then(|l| l.last())
+            .and_then(|o| o["id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let screen = self.store.read(|v, _| {
+            v.items
+                .values()
+                .any(|it| listed(it) && is_screen(it) && id_str(self, v, it.id) == waiting)
+        });
+        if screen {
+            return error(
+                "not_permitted",
+                "only Flynn approves a screen: on the Portal's Devices page, behind his passkey. Ask him to open it there",
+                json!({"reach": "screen", "portal": "/devices"}),
+                &[],
+            );
         }
-        error(
-            "not_permitted",
-            "only Flynn accepts a waiting device: on the Portal's Devices page, behind his passkey. A chat cannot say his yes for him. Ask him to open it there",
-            json!({"portal": "/devices"}),
-            &[],
-        )
+        // the accept's own principal: the only non-owner write RC-042 lets
+        // make an SSH device ready (a plan of the same ops is refused)
+        let p = flynnos_tron::principal::Principal::mcp_accept(
+            actor.agent.clone(),
+            actor.session.clone(),
+        );
+        let done = self
+            .tron
+            .plan(&p, &ops, None)
+            .map_err(|r| {
+                r.problems
+                    .first()
+                    .map_or("refused".to_owned(), |x| x.message.clone())
+            })
+            .and_then(|plan| {
+                self.tron
+                    .apply(&p, plan.n, &format!("accept-{}-{}", id, plan.n))
+                    .map_err(|_| "it changed at the same moment; try again".to_owned())
+            });
+        match done {
+            Ok(_) => read_ok(json!({"device": id, "state": "ready",
+                "next_call": {"tool": "device", "arguments": {"do": "run", "device": id,
+                    "command": "uptime", "why": "first contact"}}})),
+            Err(m) => bad("conflict", m),
+        }
     }
 
     pub(crate) fn trouble(&self, m: &Machine, no: Option<u64>, f: &Failed) -> CallToolResult {

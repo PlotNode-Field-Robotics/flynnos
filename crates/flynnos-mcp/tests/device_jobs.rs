@@ -72,9 +72,9 @@ fn rig() -> Rig {
             "job": "test bench", "system": "Synthetic Linux", "addresses": ["bench.example"]}}),
         "k-create-bench",
     );
-    // Flynn's yes, on the Portal (RC-042: no plan makes it ready; a chat's
-    // accept is refused, FT-1023)
-    common::flynn_accepts(&r.core, "DV-1", None);
+    // Flynn's yes, relayed by the chat (RC-042: no plan makes it ready)
+    let (v, err) = r.call("device", json!({"do": "accept", "device": "DV-1"}));
+    assert!(!err, "{v}");
     *r.fake.up.lock().unwrap() = true;
     r
 }

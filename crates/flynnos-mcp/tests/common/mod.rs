@@ -151,21 +151,3 @@ pub fn first_created(apply_result: &Value) -> String {
         .unwrap_or_else(|| panic!("no created id in {apply_result}"))
         .to_owned()
 }
-
-/// Flynn's yes to a waiting device, as the Portal makes it behind his passkey
-/// (FT-1023: a chat's accept is refused, so a test makes a device ready this
-/// way). `want` is a name or an id; `replaces` for the same device set up
-/// again.
-pub fn flynn_accepts(core: &Core<MemStore>, want: &str, replaces: Option<&str>) {
-    let ops = core
-        .tron
-        .reader()
-        .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, replaces))
-        .unwrap_or_else(|e| panic!("an accept of {want}: {e:?}"))
-        .1;
-    let me = flynnos_tron::principal::Principal::web_owner("flynn", "portal:1", "pk-synthetic");
-    let plan = core.tron.plan(&me, &ops, None).expect("Flynn's plan");
-    core.tron
-        .apply(&me, plan.n, &format!("k-flynn-accepts-{want}-{}", plan.n))
-        .expect("Flynn's apply");
-}
