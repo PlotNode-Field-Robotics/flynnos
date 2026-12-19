@@ -511,14 +511,25 @@ where
                 }
             }
             let first = ids.first().cloned().unwrap_or_default();
+            // the parts that can still go back, as ready ops (FT-1004)
+            let put_back: Vec<Value> = problems
+                .iter()
+                .find_map(|p| p["put_back"].as_array().cloned())
+                .unwrap_or_default();
+            let mut next = vec![
+                json!({"tool": "history", "args": {"id": first}, "why": "see what changed after the receipt (changed_by names it)"}),
+            ];
+            if put_back.is_empty() {
+                next.push(json!({"tool": "get", "args": {"ids": ids, "view": "full"},
+                    "why": "nothing of this receipt can still be put back as it stands; read what the items hold now and plan the change you want"}));
+            } else {
+                next.push(json!({"tool": "plan", "args": {"ops": put_back},
+                    "why": "partial undo: puts back only the parts nobody changed since the receipt; the changed parts are left as they are"}));
+            }
             let extra = json!({
-                "conflicts": list, "problems": problems,
+                "conflicts": list, "problems": problems, "partial": !put_back.is_empty(),
                 "replan_note": "undo takes only a receipt and puts back all or nothing; what changed after the receipt is not put back by undo",
-                "legal_next": [
-                    {"tool": "history", "args": {"id": first}, "why": "see what changed after the receipt (changed_by names it)"},
-                    {"tool": "plan", "args": {"ops": "<ordinary ops (update, unlink, move, ...) for the parts still to put back>"},
-                        "why": "put back by hand what can still go back; read each item first for its expected_version"}
-                ]
+                "legal_next": next
             });
             let mws_extra = json!({
                 "items": items,
@@ -1132,7 +1143,7 @@ where
             held.dedup();
             extra["yours"] = json!(held);
             extra["legal_next"] = json!([
-                {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
                     "why": format!("you hold {cl}: send it again with the token your claim call returned")},
                 {"tool": "claim", "args": {"ids": ids, "idempotency_key": "<the key of your claim call>"},
                     "why": format!("lost the token? your claim call sent again with the same ids, ttl_s and idempotency_key returns it while the lease is live and the server has not restarted; or let the lease run out ({left} s left)")},
@@ -1814,7 +1825,7 @@ where
                 json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
             }
             Err(f) => json!({"failed": {"code": code_of(f.code), "message": f.message,
-                "next": {"tool": "release", "args": {"claim": format!("cl-{n}"), "token": "<your claim token>", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
+                "next": {"tool": "release", "args": {"claim": format!("cl-{n}"), "token": "<your claim token>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
         };
         let Some(sc) = r.structured_content.clone() else {
             return r;
@@ -2320,7 +2331,7 @@ where
             first,
             {"tool": "claim", "args": {"ids": "<the ids of your claim call>", "idempotency_key": "<the key of your claim call>"},
                 "why": "lost the token? your claim call sent again with its idempotency_key returns it while the lease is live and the server has not restarted"},
-            {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+            {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
                 "why": "or release the claim when you no longer need it"}
         ]))
     }
@@ -2666,8 +2677,9 @@ struct LinkWritten {
     file_on: Option<String>,
 }
 
-/// `data.links` lists the link records the batch added; `links_removed`
-/// the ones it took away, each in one list only (FT-1063).
+/// `data.links_added` lists the link records the batch added (`data.links`
+/// says the same for one more release); `links_removed` the ones it took
+/// away, each in one list only (FT-1063).
 fn put_links(data: &mut Value, linked: &[LinkWritten]) {
     if linked.is_empty() {
         return;
@@ -2678,6 +2690,8 @@ fn put_links(data: &mut Value, linked: &[LinkWritten]) {
         .map(|l| l.label.as_str())
         .collect();
     if !added.is_empty() {
+        // `links_added` is the name; `links` stays for one release (FT-1063)
+        data["links_added"] = json!(added);
         data["links"] = json!(added);
     }
     let gone: Vec<&str> = linked

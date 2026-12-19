@@ -525,6 +525,32 @@ fn the_roadmap_registry_leaves_out_default_valued_keys() {
 }
 
 #[test]
+fn the_roadmap_has_a_stages_only_shape_and_a_per_project_read() {
+    // FT-952: @roadmap/stages and @roadmap/PJ-n/stages leave the steps out
+    let t = boot();
+    roadmap(&t);
+    let full = t.registry("@roadmap");
+    let pj = full["projects"][0]["id"].as_str().unwrap().to_owned();
+    for name in [
+        "@roadmap/stages".to_owned(),
+        format!("@roadmap/{pj}/stages"),
+    ] {
+        let r = t.registry(&name);
+        assert_eq!(r["count"], 1, "{name}");
+        let stages = r["projects"][0]["stages"].as_array().unwrap();
+        assert_eq!(stages.len(), 3, "{name}");
+        for st in stages {
+            assert!(st.get("steps").is_none(), "{name}: {st}");
+            assert!(st.get("steps_total").is_some(), "{name}: {st}");
+        }
+    }
+    // @roadmap/PJ-n is one project, with its steps
+    let one = t.registry(&format!("@roadmap/{pj}"));
+    assert_eq!(one["count"], 1);
+    assert!(one["projects"][0]["stages"][1].get("steps").is_some());
+}
+
+#[test]
 fn the_roadmap_kinds_stay_out_of_the_ticket_lists() {
     let t = boot();
     roadmap(&t);

@@ -36,6 +36,7 @@ fn an_undo_conflict_gives_undo_advice() {
     assert!(!text.contains("expected_version as"), "{sc}");
     assert!(!text.contains("new expected_version"), "{sc}");
     assert_eq!(sc["error"]["legal_next"][0]["tool"], "history", "{sc}");
+    assert!(!text.contains("<ordinary"), "{sc}");
     for c in sc["error"]["conflicts"].as_array().unwrap() {
         assert!(c.get("expected_version").is_none(), "{sc}");
     }
@@ -192,4 +193,50 @@ fn a_link_made_again_after_an_unlink_does_not_block_the_rest_of_an_undo() {
         "{sc}"
     );
     assert_eq!(row["inverse"].as_array().unwrap().len(), 1, "{sc}");
+}
+
+/// FT-1004: when only some parts of an undo conflict, the refusal gives the
+/// rest as ready ops (a real plan call), not a placeholder.
+#[test]
+fn an_undo_conflict_gives_ready_ops_for_what_can_still_go_back() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let x = a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo"}),
+        "k-up-0001",
+    );
+    let y = a.make_item("task", json!({"title":"beta","status":"todo"}), "k-up-0002");
+    let made = a.ok(
+        "apply",
+        json!({"ops":[
+            {"op":"update","id":x,"expected_version":"v:1","set":{"title":"alpha 2"}},
+            {"op":"update","id":y,"expected_version":"v:1","set":{"title":"beta 2"}}],
+            "idempotency_key":"k-up-0003"}),
+    );
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // someone else changes only the second one afterwards
+    let b = RecordingDoor::new(&core, agent("b"));
+    b.ok(
+        "apply",
+        json!({"ops":[{"op":"update","id":y,"expected_version":"v:2","set":{"title":"beta 3"}}],"idempotency_key":"k-up-0004"}),
+    );
+    let (sc, err) = a.call("plan", json!({"ops":[{"op":"undo","receipt":rc}]}));
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "conflict", "{sc}");
+    assert_eq!(sc["error"]["partial"], true, "{sc}");
+    let next = &sc["error"]["legal_next"][1];
+    assert_eq!(next["tool"], "plan", "{sc}");
+    let ops = next["args"]["ops"].as_array().expect("ready ops");
+    assert_eq!(ops.len(), 1, "{sc}");
+    assert_eq!(ops[0]["op"], "update", "{sc}");
+    assert_eq!(ops[0]["id"], json!(x), "{sc}");
+    assert_eq!(ops[0]["set"]["title"], "alpha", "{sc}");
+    assert!(
+        !sc["error"]["legal_next"].to_string().contains("<ordinary"),
+        "{sc}"
+    );
 }

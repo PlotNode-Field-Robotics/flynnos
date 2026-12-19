@@ -1254,7 +1254,10 @@ fn a_detach_answer_names_the_removed_link() {
     let d = t.apply(json!([{"op":"detach","link":lk}]), "key-det-000080");
     assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
     // FT-1063: the removed link is in links_removed only, not in links
-    assert!(d["data"].get("links").is_none(), "{d}");
+    assert!(
+        d["data"].get("links").is_none() && d["data"].get("links_added").is_none(),
+        "{d}"
+    );
 }
 
 /// FT-1063: a batch that adds one link and removes another lists each once.
@@ -1288,8 +1291,9 @@ fn links_lists_only_what_was_added() {
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-att-000082"}),
     );
     assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
-    let added = d["data"]["links"].as_array().unwrap();
+    let added = d["data"]["links_added"].as_array().unwrap();
     assert_eq!(added.len(), 1, "{d}");
+    assert_eq!(d["data"]["links"], d["data"]["links_added"], "{d}");
     assert_ne!(added[0], json!(lk), "{d}");
 }
 

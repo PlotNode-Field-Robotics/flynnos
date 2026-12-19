@@ -828,8 +828,19 @@ pub(crate) fn expand(
         }
     }
     if !moved.problems.is_empty() {
+        // FT-1004: what can still be put back, as ready ops: the inverse ops
+        // of every part that did not conflict, each pinned to the item's
+        // current version
+        let mut put_back = unvoids;
+        for part in [&reopen, &update, &moves, &tags, &links, &close] {
+            put_back.extend(part.iter().cloned());
+        }
+        let mut problems = moved.problems;
+        if !put_back.is_empty() {
+            problems[0] = problems[0].clone().extra(json!({"put_back": put_back}));
+        }
         return Err(Refused {
-            problems: moved.problems,
+            problems,
             conflicts: moved.conflicts,
             lead: Some("conflict"),
         });
