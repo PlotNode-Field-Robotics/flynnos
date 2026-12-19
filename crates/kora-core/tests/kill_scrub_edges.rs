@@ -819,7 +819,7 @@ fn families() {
         0xa6d2_c9b6_5109_39ae,
         0x602c_60d6_f572_82a0,
         0x0d03_d50b_2fc0_ef60,
-        0,
+        0xf443_5fd5_0b32_a229,
         0x4d65_48c3_d7b5_becb,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
