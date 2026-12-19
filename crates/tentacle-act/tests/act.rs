@@ -414,6 +414,35 @@ fn containers_must_be_on_the_list() {
 }
 
 #[test]
+fn uuids_must_be_well_formed() {
+    let c = cfg("enabled");
+    let long = "a".repeat(65);
+    let bad = [
+        "",
+        "-leading-dash",
+        "has space",
+        "semi;colon",
+        "slash/inside",
+        "dot.inside",
+        "../etc",
+        "uuid\n",
+        "caf\u{e9}-0000",
+        long.as_str(),
+    ];
+    for b in bad {
+        assert!(!allow::uuid_ok(b), "{b:?}");
+        assert!(
+            allow::plan(&Step::new("wait_for_device", &[b, "5m"]), &c).is_err(),
+            "{b:?}"
+        );
+    }
+    let good = "0a1b2c3d-0000-4000-8000-0123456789ab";
+    assert!(allow::uuid_ok(good));
+    assert!(allow::plan(&Step::new("wait_for_device", &[good, "5m"]), &c).is_ok());
+    assert!(allow::uuid_ok(&"a".repeat(64)));
+}
+
+#[test]
 fn argument_counts_are_checked() {
     let c = cfg("enabled");
     assert!(allow::plan(&Step::new("restart_unit", &[]), &c).is_err());
