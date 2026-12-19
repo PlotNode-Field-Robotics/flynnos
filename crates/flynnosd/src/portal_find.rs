@@ -501,6 +501,7 @@ mod tests {
             t,
             agent: "flynn".into(),
             session: "s".into(),
+            wv: 0,
         }
     }
 
