@@ -101,3 +101,33 @@ sudo systemctl start flynnos-tv-update.service
 sudo journalctl --namespace=flynnos -u flynnos-tv-update -n 5 --no-pager
 sudo systemctl enable --now flynnos-tv-update.timer
 ```
+
+## The Forge morning note (FT-1209)
+
+The Kora Forge (`rafe-walker/kora-proving-ground`) runs a `forge-morning` workflow every day at 13:20 UTC. It writes the artifact `forge-morning` (`forge-morning.json`, schema v1, and `forge-morning.md`). `flynnos-forge-morning.service` runs `scripts/arcade-forge-morning.sh`, and `flynnos-forge-morning.timer` starts it at 14:30, 17:30 and 21:30 UTC (the later two are retries). A run:
+
+1. downloads the artifact of the newest successful `forge-morning` run with the update's existing GitHub token (systemd hands it over as the credential `gh-token`, like the TV updater);
+2. validates the JSON before anything else. It is outside data: schema `v == 1`, every field's type, length caps (a key is 1-80 characters of `A-Za-z0-9._:-`, a title 200, a detail 4000), at most 100 jobs, 100 finds and 500 open keys, a run id that is a number, a real date. One bad field refuses the whole file and nothing is written to FlynnOS;
+3. stops quietly if that date is already done (`/var/lib/flynnos-forge/done-DATE`);
+4. writes to FlynnOS through the existing local door, `flynnos-mcp ... --agent forge --allow-tools find,plan,apply --allow-ops create,comment --join`: the same stdio client every local agent uses, narrowed so it can only search, create and comment, never as the owner, with no new GitHub secret and no new key. It runs as `flynnos` because the door only joins a ledger service of the same user;
+5. writes, once per date: one status update "Forge morning DATE" (the md text, capped); a bug or task under FT-812 for each find whose key has no open ticket yet (category `flynnos.qa`, tags `forge-find` and `kora-forge`, priority normal, a body with a `forge-key: KEY` line, why, and the run link; the search is over the open `forge-find` tickets under FT-812); a comment "not seen on DATE" on the ticket of a key that dropped out of `open_keys` (never a close). Every write has a fixed idempotency key made from the date and the key, so a rerun or a run that stopped half way never writes twice;
+6. writes one result line to the journal and to `/var/lib/flynnos-forge/forge-morning.log`.
+
+Secrets: none are new. The unit reads only `/etc/flynnos/secrets/gh-token`, as a credential. Claude never reads the token. The Forge repository is public, so a token with no permissions can download its artifacts.
+
+Setup (once, on ARCADE; needs `gh`, `jq` and `flock`, which the other updaters already need, and a running `flynnosd`):
+
+```sh
+sudo install -m 0755 -o root -g root scripts/arcade-forge-morning.sh /usr/local/sbin/flynnos-forge-morning
+# the door must exist, and /var/lib/flynnos/disc.seg is the ledger (set FLYNNOS_DATA in
+# /etc/flynnos/forge-morning.env only if it is somewhere else; the file is optional)
+test -x /usr/local/bin/flynnos-mcp
+sudo install -m 0644 deploy/arcade-update/flynnos-forge-morning.service deploy/arcade-update/flynnos-forge-morning.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start flynnos-forge-morning.service
+sudo journalctl --namespace=flynnos -u flynnos-forge-morning -n 5 --no-pager
+sudo systemctl enable --now flynnos-forge-morning.timer
+systemctl list-timers flynnos-forge-morning.timer
+```
+
+The first run sees the newest finished `forge-morning` run, so it makes that date's status update and tickets at once. To try it again, delete `/var/lib/flynnos-forge/done-DATE`: the status update and tickets are found by search and not made twice. Stop it: `sudo systemctl disable --now flynnos-forge-morning.timer`.
