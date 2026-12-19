@@ -1362,6 +1362,7 @@ where
         // gets them slimmed: the card without its rules_top (it is signed
         // again over what it carries), the long reference sentences, the
         // empty lists
+        let mut real_ledger = false;
         if count_rules && tokens_of(&o.to_text()) > budget {
             let slim = match cfg.card_key.as_deref() {
                 Some(k) => Card::build_signed_top(&input, k, 0),
@@ -1374,7 +1375,23 @@ where
             }
             // the cut list and the calls that read each cut part come after
             // this and cost tokens too: keep room for them
-            floor_trim(&mut o, budget.saturating_sub(CUT_NOTES_RESERVE), &mut cut);
+            floor_trim(
+                &mut o,
+                budget.saturating_sub(CUT_NOTES_RESERVE),
+                &mut cut,
+                &mut real_ledger,
+            );
+        }
+        // FT-887: at a floor budget the cut list names each part once
+        // (`github`, not its three lists) and one read covers them all
+        let floor = real_ledger;
+        if floor {
+            let mut seen = BTreeSet::new();
+            cut = cut
+                .iter()
+                .map(|k| k.split(['.', ' ']).next().unwrap_or(k).to_owned())
+                .filter(|k| seen.insert(k.clone()))
+                .collect();
         }
         o.push("cut", json!(cut));
         // FT-1048: each cut part that has a read of its own says which call
@@ -1399,6 +1416,15 @@ where
         {
             reads.remove("model");
             reads.remove("rules");
+        }
+        // FT-887: over the budget with the parts that are never cut: one
+        // generic read, not a call per part
+        if floor && !reads.is_empty() {
+            reads = serde_json::Map::new();
+            reads.insert(
+                "all".into(),
+                json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}}),
+            );
         }
         if !reads.is_empty() {
             o.push("cut_read", Value::Object(reads));
@@ -2333,7 +2359,7 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
 /// one call from being read), the changes digest down to three, and lists
 /// that are empty with a total of nothing. Retractions, the safety rules,
 /// the header and the lists the caller reads stay.
-fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
+fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, real: &mut bool) {
     let over = |o: &Ordered| tokens_of(&o.to_text()) > budget;
     for (block, sub) in [
         ("devices", "use"),
@@ -2406,6 +2432,69 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>) {
         if nothing {
             o.remove(key);
             cut.push(format!("{key} (empty)"));
+        }
+    }
+    drop_for_real_ledgers(o, budget, cut, real);
+}
+
+/// FT-887: a real ledger is far over a small budget even after the steps
+/// above (30 open items of 9 kinds, 13 devices, a long cut list). When the
+/// answer is still a quarter over, the kind table shrinks to open totals,
+/// the device lines to their names, and what is left that is not the
+/// header, the safety rules, the card, the needs-Flynn rows or the
+/// retractions that wait for an ack goes, least useful first. Each name is
+/// in the cut list and all of it is one `brief` call away.
+fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, real: &mut bool) {
+    let tight = |o: &Ordered| tokens_of(&o.to_text()) > budget + budget / 4;
+    if !tight(o) {
+        return;
+    }
+    *real = true;
+    if let Some(Value::Object(m)) = o.get("counts").cloned() {
+        let open: serde_json::Map<String, Value> = m
+            .iter()
+            .map(|(k, v)| (k.clone(), v.get("open").cloned().unwrap_or(json!(0))))
+            .collect();
+        o.push("counts", Value::Object(open));
+        cut.push("counts".to_owned());
+    }
+    if let Some(mut d) = o.get("devices").cloned()
+        && let Some(Value::Array(off)) = d.get_mut("off")
+    {
+        for l in off.iter_mut() {
+            if let Some(t) = l.as_str()
+                && let Some(i) = t.find(" (")
+            {
+                *l = json!(t[..i]);
+            }
+        }
+        o.push("devices", d);
+    }
+    for key in [
+        "rules_scopes",
+        "codex",
+        "drift",
+        "kora",
+        "github",
+        "review",
+        "working_on",
+        "projects",
+        "projects_total",
+        "unsorted",
+        "status_updates",
+        "next_action",
+        "check_live",
+        "new_ideas",
+        "kora_would_tickets",
+        "counts",
+        "changes",
+        "rules_short",
+    ] {
+        if !tight(o) {
+            return;
+        }
+        if o.remove(key).is_some() {
+            cut.push(key.to_owned());
         }
     }
 }

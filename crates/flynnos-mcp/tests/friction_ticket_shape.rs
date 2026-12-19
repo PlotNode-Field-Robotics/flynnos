@@ -820,3 +820,90 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
         "{small}"
     );
 }
+
+/// FT-887 (live check on a real ledger): about 30 items of each of 9 kinds,
+/// Kora tickets, items waiting on Flynn and stalled work. A budget of 800
+/// comes in at about 1000 tokens or less, with the safety rule whole, the
+/// needs-Flynn rows kept, the kind table as open totals and ONE generic
+/// read instead of a call per cut part.
+#[test]
+fn a_budget_of_800_fits_a_ledger_of_270_items() {
+    let w = world_with(|b| {
+        b.kora_read = Some(Arc::new(|path: &str, _now: i64| {
+            (path == "open-ticket-would-haves").then(|| {
+                let rows: Vec<Value> = (0..23)
+                    .map(|i| json!({"id": format!("wh-ticket-{i:016x}"), "playbook": "open_ticket",
+                        "device": "DV-1", "time": "2026-12-05 03:40",
+                        "issue": format!("Warn mode: synthetic trend {i} reaches the limit in 2.8h")}))
+                    .collect();
+                json!({"total": 23, "would_haves": rows})
+            })
+        }));
+    });
+    let c = &w.core;
+    let me = a();
+    let kinds = [
+        "idea",
+        "task",
+        "chore",
+        "errand",
+        "maintenance",
+        "purchase",
+        "build",
+        "bug",
+        "epic",
+    ];
+    for kind in kinds {
+        let ops: Vec<Value> = (0..30)
+            .map(|i| json!({"op":"create","kind":kind,"fields":{"subject":format!("{kind} number {i}")}}))
+            .collect();
+        apply(c, &me, json!(ops), &format!("k-ft887-real-{kind}"));
+    }
+    for i in 0..4 {
+        apply(
+            c,
+            &me,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("needs Flynn {i}"),"status":"waiting","waiting_on":"owner"}}]),
+            &format!("k-ft887-real-nf{i}"),
+        );
+    }
+    for i in 0..3 {
+        let r = apply(
+            c,
+            &me,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("stalled {i}"),"status":"doing"}}]),
+            &format!("k-ft887-real-st{i}"),
+        );
+        ok(
+            c,
+            &me,
+            "claim",
+            json!({"ids":[created(&r)],"ttl_s":60,"idempotency_key":format!("k-ft887-real-cl{i}")}),
+        );
+    }
+    w.clock.advance(3600 * 1000);
+    let small = ok(c, &me, "brief", json!({"budget": 800}));
+    let text = small.to_string();
+    let tokens = text.len() as f64 / 2.19;
+    assert!(tokens <= 1000.0, "{tokens:.0} tokens: {text}");
+    if let Some(o) = small.get("over_budget") {
+        assert!(o["tokens_est"].as_u64().unwrap() <= 1000, "{small}");
+    }
+    // the safety rule is whole, what waits on Flynn stays
+    assert!(
+        small["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "RL-1" && r["text"].as_str().unwrap().len() > 10),
+        "{small}"
+    );
+    assert_eq!(small["needs_flynn"].as_array().unwrap().len(), 4, "{small}");
+    // the kind table is open totals, one read covers every cut part
+    if let Some(counts) = small.get("counts") {
+        assert!(counts["task"].is_u64(), "{small}");
+    }
+    let reads = small["cut_read"].as_object().unwrap();
+    assert_eq!(reads.len(), 1, "{small}");
+    assert_eq!(reads["all"]["arguments"]["budget"], 50000, "{small}");
+}
