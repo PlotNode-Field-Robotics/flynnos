@@ -146,13 +146,8 @@ impl Rig {
                 "state": "waiting", "system": "Synthetic Linux", "addresses": ["kvm.example"]}}),
             format!("k-create-{name}"),
         );
-        // only Flynn's yes makes it ready (RC-042): the accept, as a chat says it
-        let r = self.core.call(
-            "device",
-            json!({"do": "accept", "device": name}).as_object().cloned(),
-            &who,
-        );
-        assert_ne!(r.is_error, Some(true), "{r:?}");
+        // only Flynn's yes makes it ready (RC-042): the accept, on the Portal
+        common::flynn_accepts(&self.core, name, None);
     }
     /// What the ledger holds about screens, as text.
     fn records(&self) -> Vec<Value> {

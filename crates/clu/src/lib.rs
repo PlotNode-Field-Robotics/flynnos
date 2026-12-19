@@ -673,14 +673,16 @@ impl RuleSet {
                 }
             }
             seeds.extend(hopped);
-            let before_look =
-                Look::new(b.before, b.before, b.role, b.now).with_agent(&b.meta.agent);
+            let before_look = Look::new(b.before, b.before, b.role, b.now)
+                .with_agent(&b.meta.agent)
+                .with_session(&b.meta.session);
             let after_look = Look {
                 cur: after,
                 prev: b.before,
                 role: b.role,
                 now: b.now,
                 agent: &b.meta.agent,
+                session: &b.meta.session,
             };
             for ((ri, id), step) in seeds {
                 let rule = &self.rules[ri];
@@ -1057,6 +1059,7 @@ pub struct Look<'a> {
     role: Role,
     now: i64,
     agent: &'a str,
+    session: &'a str,
 }
 
 /// Where an item stands in its life.
@@ -1128,6 +1131,7 @@ impl<'a> Look<'a> {
             role,
             now,
             agent: "",
+            session: "",
         }
     }
 
@@ -1135,6 +1139,18 @@ impl<'a> Look<'a> {
     pub fn with_agent(mut self, agent: &'a str) -> Self {
         self.agent = agent;
         self
+    }
+
+    /// The same look with the writer's session set (empty by default).
+    pub fn with_session(mut self, session: &'a str) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// The session that writes the batch, as TRON stamps it. Empty when the
+    /// look was built without one.
+    pub fn session(&self) -> &'a str {
+        self.session
     }
 
     /// The agent that writes the batch, as TRON names it (the door's
@@ -1152,6 +1168,7 @@ impl<'a> Look<'a> {
             role,
             now,
             agent: "",
+            session: "",
         }
     }
 

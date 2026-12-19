@@ -164,7 +164,7 @@ impl Rig {
     }
     fn ready(&self) {
         self.bench();
-        self.ok("device", json!({"do": "accept", "device": "DV-1"}));
+        self.flynn_accepts("DV-1", None);
     }
 }
 
@@ -202,7 +202,7 @@ fn a_device_waits_for_the_yes_and_then_runs_a_command() {
     let (v, err) = r.call(&desk, "device", run("bench"));
     assert!(err && v["error"]["code"] == "illegal_state", "{v}");
     assert!(r.fake.got.lock().unwrap().is_empty(), "nothing was sent");
-    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    r.flynn_accepts("bench", None);
 
     r.says("a login banner\nhydrap0id done 0 6 6 0 0\nup 1d\n");
     let v = r.ok("device", run("BENCH"));
@@ -334,11 +334,10 @@ fn an_address_or_login_that_is_more_than_a_name_is_refused() {
 fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
     let r = rig();
     r.bench();
-    let v = r.ok("device", json!({"do": "accept", "device": "bench"}));
-    assert_eq!(
-        (&v["device"], &v["state"]),
-        (&json!("DV-1"), &json!("ready"))
-    );
+    // Flynn's yes, on the Portal behind his passkey
+    r.flynn_accepts("bench", None);
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    assert_eq!(v["items"][0]["fields"]["state"], "ready", "{v}");
 
     // set up again after a wipe: the same name, a new identity
     r.write(
@@ -346,23 +345,15 @@ fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
             "addresses": ["bench2.example"], "host_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINz+OM1EG/9vz8eeaDVf2WEmVEWQ2Ts4vcmuwQ0XO5Pl"]}}),
         "k-create-again",
     );
-    let desk = common::agent("desk-a");
-    let (v, err) = r.call(&desk, "device", json!({"do": "accept", "device": "DV-2"}));
-    assert!(err, "it must say which one it is: {v}");
-    assert!(v.to_string().contains("replaces DV-1"), "{v}");
-    // the next call is the accept with replaces, never a new idempotency_key (FT-739)
-    let next = &v["error"]["legal_next"];
-    assert_eq!(
-        next[0]["args"],
-        json!({"do": "accept", "device": "DV-2", "replaces": "DV-1"}),
-        "{v}"
-    );
-    assert!(!next.to_string().contains("idempotency_key\":"), "{v}");
-    let v = r.ok(
-        "device",
-        json!({"do": "accept", "device": "DV-2", "replaces": "DV-1"}),
-    );
-    assert_eq!(v["device"], "DV-1");
+    // the accept alone must say which one it is
+    let e = r
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "DV-2", None))
+        .unwrap_err();
+    assert!(e.1.contains("replaces DV-1"), "{e:?}");
+    r.flynn_accepts("DV-2", Some("DV-1"));
     let l = r.ok("device", json!({"do": "list"}));
     assert_eq!(l["count"], 1, "{l}");
     let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
@@ -376,14 +367,51 @@ fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
         (&f["job"], &f["state"]),
         (&json!("test bench"), &json!("ready"))
     );
+}
 
-    // a permission to look is not a permission to say yes
+/// FT-1023 (RL-55): a chat's word for Flynn's yes is not owner proof, so the
+/// device tool's `accept` is refused for every caller and every device, with
+/// or without `replaces`, and nothing changes. Flynn's own accept (the
+/// Portal's passkey step-up) still works, see the test above.
+#[test]
+fn a_chat_cannot_accept_a_device_for_flynn() {
+    let r = rig();
+    r.bench();
+    let desk = common::agent("desk-a");
+    let asks = [
+        json!({"do": "accept", "device": "bench"}),
+        json!({"do": "accept", "device": "DV-1"}),
+        json!({"do": "accept", "device": "DV-1", "replaces": "DV-2"}),
+        json!({"do": "accept"}),
+    ];
+    for who in [
+        &desk,
+        &remote("flynnos:read flynnos:write devices:read devices:shell"),
+    ] {
+        for a in &asks {
+            let (v, err) = r.call(who, "device", a.clone());
+            assert!(err && v["error"]["code"] == "not_permitted", "{a}: {v}");
+            assert!(v.to_string().contains("Portal"), "{v}");
+        }
+    }
+    // a permission to look is not a permission to say yes either
     let (v, err) = r.call(
         &remote("flynnos:read flynnos:write devices:read"),
         "device",
         json!({"do": "accept", "device": "DV-1"}),
     );
     assert!(err && v["error"]["code"] == "not_permitted", "{v}");
+    // nothing changed: it still waits, and runs nothing
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    assert_eq!(v["items"][0]["fields"]["state"], "waiting", "{v}");
+    let (v, err) = r.call(&desk, "device", run("bench"));
+    assert!(err && v["error"]["code"] == "illegal_state", "{v}");
+    assert!(!v.to_string().contains("\"do\":\"accept\""), "{v}");
+    assert!(r.fake.got.lock().unwrap().is_empty(), "nothing was sent");
+    // Flynn's own yes still makes it ready
+    r.flynn_accepts("bench", None);
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    assert_eq!(v["items"][0]["fields"]["state"], "ready", "{v}");
 }
 
 #[test]
@@ -511,7 +539,7 @@ fn a_ready_device_is_not_turned_into_a_screen_by_an_agent() {
         json!({"op": "create", "kind": "device", "fields": {"name": "bench", "addresses": ["bench.example"]}}),
         "k-create-bench-b",
     );
-    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    r.flynn_accepts("bench", None);
     r.refused_by_rc040(
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
         "set": {"reach": "screen", "screen_pin": "ab".repeat(32),
@@ -551,7 +579,7 @@ fn only_flynns_yes_makes_or_repoints_a_ready_ssh_device() {
             "set": {"state": "ready"}}]),
     );
     // the accept itself goes through
-    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    r.flynn_accepts("bench", None);
     // a ready device repointed, field by field and all at once
     for set in [
         json!({"addresses": ["other.example"]}),
@@ -628,7 +656,7 @@ fn only_flynns_yes_makes_or_repoints_a_ready_ssh_device() {
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
             "set": {"state": "ready"}}]),
     );
-    r.ok("device", json!({"do": "accept", "device": "DV-1"}));
+    r.flynn_accepts("DV-1", None);
     r.write(
         json!({"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
             "set": {"state": "retired"}}),
@@ -657,7 +685,7 @@ fn a_screen_set_up_again_replaces_a_screen_by_flynn_and_never_an_ssh_device() {
         json!({"op": "create", "kind": "device", "fields": {"name": "bench", "addresses": ["bench.example"]}}),
         "k-create-bench-b",
     );
-    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    r.flynn_accepts("bench", None);
     r.screen("bench", "ef", "k-create-bench-tv");
     // bench is DV-3 and the screen called bench DV-4
     let e = r

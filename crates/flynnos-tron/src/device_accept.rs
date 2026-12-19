@@ -1,9 +1,9 @@
 //! Accepting a waiting device (HydraP0id, FT-747): the ops, in one place.
 //!
 //! A new device asks to join with the state `waiting`; Flynn's yes makes it
-//! `ready`. He says yes in a chat (the MCP `device` tool, `do accept`) or in
-//! the Portal behind a passkey check ([`crate::step_up`]); both build the
-//! write here, so they cannot differ. With `replaces`, the waiting record is
+//! `ready`. He says yes in the Portal behind a passkey check
+//! ([`crate::step_up`]); a chat cannot (FT-1023: the MCP `device` tool's
+//! `do accept` is refused, RL-55). The write is built here. With `replaces`, the waiting record is
 //! the same device set up again: the older record takes over its identity and
 //! address and keeps its name, notes and history, and the new record is voided.
 

@@ -40,7 +40,7 @@
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
 //! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
 //! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
-//! | RC-042 | only Flynn makes an SSH device ready (the owner, or the device tool's accept writing its two shapes); nobody else changes a ready one's addresses, login, host keys or port, or voids it |
+//! | RC-042 | only Flynn makes an SSH device ready (the owner, on the Portal behind his passkey); nobody else changes a ready one's addresses, login, host keys or port, or voids it |
 //! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body (a tick box's mark aside, FT-868), retypes or voids it (RL-18) |
 //! | RC-051 | only Flynn pins or unpins a note |
 //! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
@@ -1213,9 +1213,10 @@ const SSH_IDENTITY: &[&str] = &["addresses", "login", "host_keys", "port"];
 
 /// RC-042 (FT-1075): an SSH device (any reach but `screen`, which is
 /// RC-040's) is made `ready` only by Flynn's yes: the owner (the Portal
-/// behind his passkey), or the `device` tool's `do accept` after he says yes
-/// in the chat, which writes as [`Role::AcceptAgent`] (no request, plan or
-/// apply can). That accept may write only its two shapes
+/// behind his passkey). The `device` tool's `do accept` no longer writes it
+/// (FT-1023: a chat's word for his yes is not owner proof, RL-55); the role
+/// it wrote as, [`Role::AcceptAgent`], stays allowed here and no request,
+/// plan or apply can reach it. That accept may write only its two shapes
 /// ([`flynnos_tron`]'s `device_accept`): a `waiting` device whose `state`
 /// alone goes to `ready`, or a ready device that takes over the identity of
 /// a `waiting` device voided in the same batch (the same device set up
@@ -1228,9 +1229,9 @@ const SSH_IDENTITY: &[&str] = &["addresses", "login", "host_keys", "port"];
 /// with new identity fields is allowed, and it then waits for Flynn again.
 pub const RC_042: Rule = Rule {
     id: "RC-042",
-    rev: 1,
-    says: "Only Flynn makes a device ready (his yes through the device join, accepted with the device tool's accept): no plan makes a device ready, nobody else creates a ready device, changes a ready device's addresses, login, host keys or port, or voids a ready device",
-    fix: "propose a device join instead: run the setup line on the device (device tool, do list), or set state waiting with the new details; Flynn says yes and it is accepted with the device tool's do accept (with replaces for the same device set up again)",
+    rev: 2,
+    says: "Only Flynn makes a device ready (his yes through the device join, on the Portal behind his passkey): no plan makes a device ready, nobody else creates a ready device, changes a ready device's addresses, login, host keys or port, or voids a ready device",
+    fix: "propose a device join instead: run the setup line on the device (device tool, do list), or set state waiting with the new details; Flynn says yes on the Portal's Devices page, behind his passkey (the device tool's do accept is refused in a chat; replaces is for the same device set up again)",
     gem: "item-kind/device",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,

@@ -123,14 +123,14 @@ fn rig_with(ha: Option<u16>) -> Rig {
             "system": "Synthetic Linux", "addresses": ["localhost"]}}),
         "k-create-arcade",
     );
-    r.ok("device", json!({"do": "accept", "device": "arcade"}));
+    common::flynn_accepts(&r.core, "arcade", None);
     if ha.is_some() {
         r.write(
             json!({"op": "create", "kind": "device", "fields": {"name": "hass",
                 "system": "Home Assistant OS (synthetic)", "addresses": ["127.0.0.1"]}}),
             "k-create-hass",
         );
-        r.ok("device", json!({"do": "accept", "device": "hass"}));
+        common::flynn_accepts(&r.core, "hass", None);
     }
     r
 }
