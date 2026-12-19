@@ -327,7 +327,8 @@ fn an_attach_undoes_like_any_link() {
         .to_owned();
     t.apply(json!([{"op":"undo","receipt":rc}]), "key-und-000060");
     let g = t.ok("get", json!({"ids": ["FT-3"], "view": "full"}));
-    assert_eq!(g["items"][0]["attachments"], json!([]));
+    // FT-1014: an empty list is left out, in the full view too
+    assert!(g["items"][0].get("attachments").is_none(), "{g}");
 }
 
 #[test]

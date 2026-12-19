@@ -1781,6 +1781,29 @@ where
                         late.push(m);
                     }
                 }
+                // any other field a row's kind does not have is said too: the
+                // kinds it does not apply to, not a silent gap (FT-1012)
+                let known = self.scoped_filter_keys(kinds.as_deref());
+                for f in l {
+                    if computed_names.contains(f)
+                        || PSEUDO.contains(&f.as_str())
+                        || LINK_KEYS.contains(&f.as_str())
+                        || !known.contains(f)
+                    {
+                        continue;
+                    }
+                    let lacking: std::collections::BTreeSet<&str> = shown
+                        .iter()
+                        .filter(|it| schema.kind(&it.kind).is_some_and(|k| k.field(f).is_none()))
+                        .map(|it| it.kind.as_str())
+                        .collect();
+                    if !lacking.is_empty() {
+                        late.push(format!(
+                            "{f} does not apply to {}: those rows leave it out",
+                            lacking.into_iter().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                }
                 if !late.is_empty() {
                     o["warnings"] = json!(late);
                 }

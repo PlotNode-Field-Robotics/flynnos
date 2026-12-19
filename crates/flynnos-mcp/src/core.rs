@@ -287,6 +287,10 @@ fn bytes(v: &Value) -> usize {
     v.to_string().len()
 }
 
+/// The longest body a summary holds whole; a longer one is `body_chars` and
+/// the call that reads it (FT-992).
+const SUMMARY_BODY_CHARS: usize = 300;
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
@@ -1158,7 +1162,20 @@ where
                 .read(|v, now| self.store.schema().registry(v, now, id))
                 .map(|mut f| {
                     if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
-                        m.retain(|k, _| l.iter().any(|x| x == k));
+                        // fields naming the registry's parts keep those parts;
+                        // fields naming what its rows hold (code, label of
+                        // @categories) narrow each row (FT-992)
+                        if m.keys().any(|k| l.iter().any(|x| x == k)) {
+                            m.retain(|k, _| l.iter().any(|x| x == k));
+                        } else {
+                            for x in m.values_mut() {
+                                if let Some(rows) = x.as_array_mut() {
+                                    for r in rows.iter_mut().filter_map(Value::as_object_mut) {
+                                        r.retain(|k, _| l.iter().any(|x| x == k));
+                                    }
+                                }
+                            }
+                        }
                     }
                     json!({"id": id, "kind": "registry", "fields": f})
                 }),
@@ -1325,20 +1342,28 @@ where
                     }
                 }
             }
-            // a long text a summary leaves out says it exists and how to read it
+            // a short body is in the summary of a kind that is mostly text (a
+            // status update, a note, an article); a long one says it exists
+            // and how to read it (FT-992)
             if !it.fields.contains_key("subject")
-                && let Some(n) = it
+                && let Some(b) = it
                     .fields
                     .get("body")
                     .and_then(Value::as_str)
-                    .map(|b| b.chars().count())
-                    .filter(|n| *n > 0)
+                    .filter(|b| !b.is_empty())
             {
-                o.insert("body_chars".into(), json!(n));
-                o.insert(
-                    "body_more".into(),
-                    json!({"tool": "get", "arguments": {"ids": [id], "fields": ["body"]}}),
-                );
+                let n = b.chars().count();
+                if n <= SUMMARY_BODY_CHARS {
+                    if let Some(Value::Object(f)) = o.get_mut("fields") {
+                        f.insert("body".into(), json!(b));
+                    }
+                } else {
+                    o.insert("body_chars".into(), json!(n));
+                    o.insert(
+                        "body_more".into(),
+                        json!({"tool": "get", "arguments": {"ids": [id], "fields": ["body"]}}),
+                    );
+                }
             }
         }
         if view == "summary" {
@@ -1459,21 +1484,29 @@ where
             })
             .collect();
         o.insert("linked_from".into(), json!(inbound));
-        let att = crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
-        // FT-1050: a file with one version is all in its attachment row;
-        // the work view lists it once (full keeps both)
-        if view == "work"
+        let mut att =
+            crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
+        // FT-1050: one list of files per item. A file an attachment row names
+        // (by file name) is listed there only: the row takes its older
+        // versions and prunable links, and computed.files drops it.
+        if (view == "work" || view == "full")
             && !att.is_empty()
             && let Some(Value::Array(files)) =
                 o.get_mut("computed").and_then(|c| c.get_mut("files"))
         {
-            // only a file an attachment row names (by file name)
-            let named: Vec<&Value> = att.iter().map(|a| &a["filename"]).collect();
-            files.retain(|f| {
-                f["versions"].as_u64().unwrap_or(2) > 1
-                    || f.get("prunable").is_some()
-                    || !named.contains(&&f["filename"])
-            });
+            for row in att.iter_mut() {
+                let name = row["filename"].clone();
+                if let Some(pos) = files.iter().position(|f| f["filename"] == name) {
+                    let f = files.remove(pos);
+                    for k in ["versions", "older", "prunable"] {
+                        if let Some(x) = f.get(k)
+                            && (k != "versions" || x.as_u64().unwrap_or(1) > 1)
+                        {
+                            row[k] = x.clone();
+                        }
+                    }
+                }
+            }
             if files.is_empty()
                 && let Some(Value::Object(c)) = o.get_mut("computed")
             {
@@ -1531,9 +1564,17 @@ where
             "last": cs.and_then(|c| c.last()).map(|c| json!({"comment": format!("cm-{}", c.no), "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
         self.notes_part(v, it, sel, &mut o);
         // the work view leaves out what says "nothing here" (FT-1014): no
-        // links, backlinks, blockers, claim, parent or comments; full keeps all
-        if view == "work" {
-            for k in ["links", "linked_from", "blocked_by", "blocks_open"] {
+        // links, backlinks, blockers, claim, parent or comments; the full view
+        // leaves the same out and only adds what the work view lacks
+        if view == "work" || view == "full" {
+            for k in [
+                "links",
+                "linked_from",
+                "blocked_by",
+                "blocks_open",
+                "attachments",
+                "children",
+            ] {
                 if o.get(k)
                     .and_then(Value::as_array)
                     .is_some_and(Vec::is_empty)

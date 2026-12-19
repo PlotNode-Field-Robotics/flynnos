@@ -531,6 +531,10 @@ fn insert_after(o: &mut Ordered, after: &str, key: &str, value: Value) {
     *o = n;
 }
 
+/// A budget at or under this is a small one: the rules after the safety
+/// ones come as ids alone (FT-887).
+const SMALL_BUDGET: usize = 1000;
+
 fn tokens_of(text: &str) -> usize {
     (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
 }
@@ -1299,7 +1303,7 @@ where
                 // FT-887: a budget so small that even the first words do not
                 // fit gets the ids alone (no rule disappears, FT-800); one
                 // rule is read with get @rule/<id>
-                if tokens_of(&o.to_text()) > budget {
+                if budget <= SMALL_BUDGET || tokens_of(&o.to_text()) > budget {
                     let mut sorted = others.clone();
                     flynnos_sextant::rules::sort_rules(&mut sorted);
                     let ids: Vec<Value> = sorted.iter().map(|r| json!(r.id())).collect();
@@ -2420,6 +2424,46 @@ fn cut_to_budget(
                 cut.push(name.to_owned());
             }
             continue;
+        }
+        // FT-887: the device lines shrink to a count and the ones that are
+        // off (all one call away); the jobs that are done go before the rest
+        if name == "devices.list" {
+            if let Some(mut d) = o.get("devices").cloned()
+                && let Some(m) = d.as_object_mut()
+                && let Some(Value::Array(lines)) = m.remove("list")
+            {
+                let off: Vec<Value> = lines
+                    .iter()
+                    .filter(|l| {
+                        l.as_str().is_some_and(|t| {
+                            t.ends_with(": off") || t.contains("waiting for Flynn")
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                m.insert("up".into(), json!(lines.len() - off.len()));
+                m.insert("off".into(), json!(off));
+                o.push("devices", d);
+                cut.push(name.to_owned());
+            }
+            continue;
+        }
+        if name == "devices.your_jobs"
+            && let Some(mut d) = o.get("devices").cloned()
+            && let Some(m) = d.as_object_mut()
+            && let Some(rows) = m.get_mut("your_jobs").and_then(Value::as_array_mut)
+        {
+            let n = rows.len();
+            rows.retain(|r| matches!(r["state"].as_str(), Some("running" | "past_limit")));
+            if rows.len() != n {
+                if rows.is_empty() {
+                    m.remove("your_jobs");
+                    m.remove("your_jobs_use");
+                }
+                o.push("devices", d);
+                cut.push(name.to_owned());
+                continue;
+            }
         }
         // `block.list`: a list inside an object (changes.recent, github.since)
         let (key, sub) = match name.split_once('.') {

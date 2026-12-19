@@ -326,6 +326,15 @@ impl Schema for TicketSchema {
     fn summary_fields(&self) -> &[&str] {
         &["subject", "status", "due"]
     }
+    fn summary_fields_of(&self, kind: &str) -> Vec<String> {
+        // a category is its code and label (FT-992)
+        let f: &[&str] = if kind == CATEGORY_KIND {
+            &["code", "label"]
+        } else {
+            self.summary_fields()
+        };
+        f.iter().map(|s| (*s).to_owned()).collect()
+    }
     fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
         let mut out = Vec::new();
         if kind.name == CATEGORY_KIND {

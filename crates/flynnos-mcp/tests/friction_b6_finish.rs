@@ -280,3 +280,75 @@ fn one_key_name_for_the_writer_and_the_comment_across_reads() {
     assert_eq!(row["agent"], "a", "{h}");
     assert!(row.get("no").is_none(), "{h}");
 }
+
+/// FT-1062: a replay of a claim call after the claim was released says
+/// released, and a write that still presents the released claim on a free
+/// item is told to drop the claim.
+#[test]
+fn a_released_claim_is_said_on_replay_and_its_write_drops_the_claim() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = a.make_item("task", json!({"title":"One"}), "k-b6-0701");
+    let c = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-b6-0702"}),
+    );
+    let claim = c["data"]["claim"].clone();
+    a.ok(
+        "release",
+        json!({"claim": claim["id"], "token": claim["token"], "idempotency_key": "k-b6-0703"}),
+    );
+    let replay = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-b6-0702"}),
+    );
+    assert_eq!(replay["data"]["claim_state"], "released", "{replay}");
+    assert!(replay["data"].get("token").is_none(), "{replay}");
+    // a write presenting the released claim, on an item nobody holds
+    let (e, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":id,"set":{"title":"Uno"}}],"claim":claim}),
+    );
+    assert!(err, "{e}");
+    assert_eq!(e["error"]["problems"][0]["code"], "claim_expired", "{e}");
+    let msg = e["error"]["problems"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("was released"), "{e}");
+    let why = e["error"]["legal_next"][0]["why"].as_str().unwrap();
+    assert!(why.contains("drop the claim"), "{e}");
+}
+
+/// FT-1018: `extra` is a field get can be asked for, named once.
+#[test]
+fn extra_is_a_known_field_and_unknown_names_are_listed_once() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = d.make_item("task", json!({"title":"One"}), "k-b6-0711");
+    let r = d.ok("get", json!({"ids":[id],"fields":["extra","nonesuch"]}));
+    let w = r["warnings"].to_string();
+    assert!(!w.contains("unknown field extra"), "{r}");
+    assert!(w.contains("unknown field nonesuch"), "{r}");
+    let list = r["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.contains("nonesuch"))
+        .unwrap();
+    let after = list.split(": ").last().unwrap();
+    let names: Vec<&str> = after.split(", ").collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(names.len(), sorted.len(), "a name repeats: {list}");
+}
+
+/// FT-1012: children rows carry status.
+#[test]
+fn children_rows_carry_status() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    seed_epic(&d);
+    let g = d.ok("get", json!({"ids":["FT-1"],"view":"work"}));
+    let kid = &g["items"][0]["children"][0];
+    assert!(kid.get("status").is_some(), "{g}");
+}

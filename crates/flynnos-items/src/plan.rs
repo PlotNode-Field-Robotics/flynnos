@@ -3734,8 +3734,9 @@ impl<'a> Sim<'a> {
                         path,
                         "claim_expired",
                         format!(
-                            "claim cl-{} expired (or was released); nobody else holds {} now",
+                            "claim cl-{} was {}; nobody else holds {} now",
                             c.no,
+                            if c.released { "released" } else { "expired" },
                             self.id_s(id)
                         ),
                     )

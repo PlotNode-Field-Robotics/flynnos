@@ -578,6 +578,8 @@ fn leases_expire_and_stale_generations_are_refused() {
     assert_eq!(p0["claim"], "cl-2", "{sc}");
     assert!(p0["session"].is_string(), "{sc}");
     assert!(p0["seconds_left"].is_number(), "{sc}");
+    // FT-1074: the same holder block as locked
+    assert!(p0["t_local"].is_string(), "{sc}");
     assert_eq!(sc["error"]["legal_next"][0]["tool"], "get", "{sc}");
     let (sc, _, _) = t.call(
         "claim",

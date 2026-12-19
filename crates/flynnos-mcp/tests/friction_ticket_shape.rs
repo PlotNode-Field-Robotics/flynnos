@@ -652,3 +652,35 @@ fn a_bad_touched_filter_is_refused_with_its_shape() {
     );
     assert!(r.to_string().contains("known caller"), "{r}");
 }
+
+/// FT-887: brief {budget: 800} comes in at the budget (the answer names no
+/// overrun), the safety rules in full, the other rules as ids alone.
+#[test]
+fn a_budget_of_800_gives_a_brief_of_about_800_with_the_safety_rules_whole() {
+    let w = world();
+    let c = &w.core;
+    let b = who("desk-b", Door::Local);
+    for i in 0..12 {
+        apply(
+            c,
+            &b,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("item number {i}")}}]),
+            &format!("k-ft887-mk{i}"),
+        );
+    }
+    let small = ok(c, &a(), "brief", json!({"budget": 800}));
+    assert!(small.get("over_budget").is_none(), "{small}");
+    let safety = small["rules"].as_array().unwrap();
+    assert_eq!(safety[0]["id"], "RL-1", "{small}");
+    assert!(
+        safety[0]["text"].as_str().unwrap().len() > 10,
+        "the safety rule stays in full: {small}"
+    );
+    let short = small["rules_short"].as_array().unwrap();
+    assert!(
+        short.iter().all(|s| !s.as_str().unwrap().contains(' ')),
+        "ids only: {short:?}"
+    );
+    let text = serde_json::to_string(&small).unwrap();
+    assert!(text.len() < 1800, "{} bytes", text.len());
+}
