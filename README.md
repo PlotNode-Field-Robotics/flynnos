@@ -347,3 +347,4 @@ Each stage is done when the owner can actually do the thing, not when a gate say
 ## Contributing
 
 See [CLAUDE.md](CLAUDE.md) for how work is done here (it applies to people and agents alike).
+
