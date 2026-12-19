@@ -1507,7 +1507,7 @@ impl TicketsBackend for McpTickets {
                 None => json!({"claim": c.claim}),
             })
             .collect();
-        let mut args = json!({"claims": cl, "idempotency_key": key});
+        let mut args = json!({"claims": cl, "disposition": "done", "idempotency_key": key});
         if !reason.trim().is_empty() {
             args["reason"] = json!(reason);
         }

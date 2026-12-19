@@ -316,17 +316,30 @@ fn apply_can_release_the_claim_it_was_planned_under() {
         "plan",
         json!({"ops":[{"op":"update","id":"FT-1","expected_version":v,"set":{"priority":"high"}}],"claim":claim}),
     );
-    // release_after without a claim is refused before anything is written
+    // release_after with a plan made without a claim is refused before
+    // anything is written
+    ok(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"capture","subject":"free"}],"idempotency_key":"k-fl-0034"}),
+    );
+    let v2 = v_of(&c, "FT-2");
+    let free = ok(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"FT-2","expected_version":v2,"set":{"priority":"high"}}]}),
+    );
     let (_, err) = call(
         &c,
         "apply",
-        json!({"plan_id":p["plan_id"],"release_after":true,"idempotency_key":"k-fl-0032"}),
+        json!({"plan_id":free["plan_id"],"release_after":true,"idempotency_key":"k-fl-0032"}),
     );
     assert!(err);
+    // FT-1062: a plan made with a claim carries it; the call names none
     let r = ok(
         &c,
         "apply",
-        json!({"plan_id":p["plan_id"],"claim":claim,"release_after":true,"idempotency_key":"k-fl-0033"}),
+        json!({"plan_id":p["plan_id"],"release_after":true,"idempotency_key":"k-fl-0033"}),
     );
     assert_eq!(r["data"]["released"]["claim"], json!("cl-1"), "{r}");
     // the claim is gone: another agent can write the item now

@@ -42,12 +42,23 @@ device_id: DV-0                                  # this device's FlynnOS id
 kora_url: https://kora.example.test:8443         # Kora's base URL, https only
 kora_public_key: 0000...0000                     # Kora's ed25519 public key, 64 hex
 kora_ca_cert: ""                                 # optional: Kora's CA certificate (PEM)
+quiet_ssh_sources: []                            # optional: peer addresses to ignore
 ```
 
 - `device_id`, `kora_url` and `kora_public_key` have no default: the app will not
   start until they are set.
 - `kora_public_key` and `kora_ca_cert` are **public values, not secrets**. Leave
   `kora_ca_cert` empty when Kora's certificate is from a public CA.
+- `quiet_ssh_sources` is a list of peer addresses (digits, hex, `.`, `:`, `*`)
+  whose SSH "Connection closed/reset by ADDR port N [preauth]" lines are
+  dropped: a health check that connects and leaves. It reads the SSH app's own
+  lines (`app_core_ssh`, and `addon_core_ssh` on an older Supervisor), which Home
+  Assistant logs at error priority. Empty (the default) drops nothing. Lines that
+  name a user, any other text, and real warnings and errors are always kept.
+- The app also leaves out its own startup and status lines, the Supervisor's
+  routine `INFO` lines (including the app's own polls of its info endpoints), the
+  battery monitor's per-sample `INFO` lines and Mosquitto's routine lines, so
+  they do not become incidents. Warnings, errors and failures are always kept.
 - On start the app writes `/data/tentacle.toml` from these options and the
   shipped HA profile (`crates/tentacle/dist/ha-app/tentacle.ha-app.toml`), checks
   it, and stops with a clear log line if anything is wrong.

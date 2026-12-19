@@ -1,4 +1,4 @@
-//! The starter pack (design v2 section 4): about 40 playbooks, one TOML
+//! The starter pack (design v2 section 4): about 60 playbooks, one TOML
 //! file each under `playbooks/`, and the maintenance flows under
 //! `maintenance/`, all embedded in the crate so every Tentacle, Kora and
 //! the Proving Ground run the same pack.
@@ -13,6 +13,54 @@ use crate::playbook::{self, Playbook};
 
 /// The embedded playbook files, by file name.
 pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
+    (
+        "alpine_repo_unreachable.toml",
+        include_str!("../playbooks/alpine_repo_unreachable.toml"),
+    ),
+    (
+        "alpine_pkg_missing.toml",
+        include_str!("../playbooks/alpine_pkg_missing.toml"),
+    ),
+    (
+        "apk_untrusted_key.toml",
+        include_str!("../playbooks/apk_untrusted_key.toml"),
+    ),
+    (
+        "openrc_respawn_loop.toml",
+        include_str!("../playbooks/openrc_respawn_loop.toml"),
+    ),
+    (
+        "openrc_service_crashed.toml",
+        include_str!("../playbooks/openrc_service_crashed.toml"),
+    ),
+    (
+        "pacman_db_locked.toml",
+        include_str!("../playbooks/pacman_db_locked.toml"),
+    ),
+    (
+        "pacman_keyring_error.toml",
+        include_str!("../playbooks/pacman_keyring_error.toml"),
+    ),
+    (
+        "pacman_mirror_unreachable.toml",
+        include_str!("../playbooks/pacman_mirror_unreachable.toml"),
+    ),
+    (
+        "service_order_cycle.toml",
+        include_str!("../playbooks/service_order_cycle.toml"),
+    ),
+    (
+        "conflicting_packages.toml",
+        include_str!("../playbooks/conflicting_packages.toml"),
+    ),
+    (
+        "held_package_block.toml",
+        include_str!("../playbooks/held_package_block.toml"),
+    ),
+    (
+        "clock_jump.toml",
+        include_str!("../playbooks/clock_jump.toml"),
+    ),
     (
         "apt_sources_broken.toml",
         include_str!("../playbooks/apt_sources_broken.toml"),

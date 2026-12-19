@@ -372,6 +372,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "origin like https://portal.example, default none: the Portal the MCP Apps cockpit links to (https, or http on loopback; no path); unset means no links",
     ),
     (
+        "sextant.open_pr_cap",
+        "0..1000, default 0 (off): when more than this many pull requests are open, brief-checked claims on build tickets are refused until some merge",
+    ),
+    (
         "records.quiet_min",
         "1..10080 minutes, default 30: a session that wrote and was quiet this long gets one mechanical checkpoint",
     ),
@@ -751,7 +755,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.explain_model",
-        "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
+        "Workers AI model name such as @cf/google/gemma-4-26b-a4b-it, default @cf/google/gemma-4-26b-a4b-it; the hosted model that writes the explain line",
     ),
     (
         "kora.explain_allow_addresses",
@@ -763,6 +767,6 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.explain_timeout_s",
-        "integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
+        "integer 2 to 120, default 60; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
     ),
 ];

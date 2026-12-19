@@ -1,0 +1,40 @@
+# Soft check (FT-1128, Bosun): every pull request names its FlynnOS ticket
+# (FT-n) in the title or the body, so PERISCOPE can move the ticket when the
+# PR merges. NOT a required check: `ci` is the only one. It shows red on a PR
+# with no ticket named, and never blocks a merge. Bot PRs (Dependabot and the
+# like) pass without one. A change that really has no ticket writes FT-none.
+name: pr-ticket
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-ticket-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ticket:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Does the PR name its ticket?
+        env:
+          # Outside text goes through the environment, never into the script.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+        run: |
+          if [ "$PR_AUTHOR_TYPE" = "Bot" ] || [[ "$PR_AUTHOR" == *"[bot]" ]]; then
+            echo "A bot PR ($PR_AUTHOR): no ticket needed."
+            exit 0
+          fi
+          if printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | grep -Eq '(^|[^A-Za-z0-9])(FT-[0-9]+|FT-none)([^A-Za-z0-9]|$)'; then
+            echo "The PR names its ticket."
+            exit 0
+          fi
+          echo "::error::Name the FlynnOS ticket (like FT-123) in the PR title or body, or write FT-none if there is none. This check is soft and does not block the merge."
+          exit 1

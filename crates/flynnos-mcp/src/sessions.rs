@@ -250,17 +250,24 @@ where
 
     /// `get @sessions`: live and idle sessions and the counters. With no
     /// sextant on this core the list is empty and `enabled` is false.
-    pub(crate) fn sessions_registry(&self) -> Value {
+    pub(crate) fn sessions_registry(&self, live_only: bool) -> Value {
         let Some(sx) = self.sextant.as_ref() else {
             return json!({"enabled": false, "sessions": [], "counters": null});
         };
         let now = self.store.read(|_, now| now);
         let mut rows = sx.registry();
         rows.sort_by_key(|(s, _)| parse_handle(&s.id).unwrap_or(u64::MAX));
+        // `@sessions/live`: only the live ones, the rest as a count (FT-952)
+        let idle_hidden = if live_only {
+            rows.iter().filter(|(_, st)| st.as_str() != "live").count()
+        } else {
+            0
+        };
         let sessions: Vec<Value> = rows
             .iter()
+            .filter(|(_, st)| !live_only || st.as_str() == "live")
             .map(|(s, st)| {
-                json!({
+                let mut row = json!({
                     "id": s.id,
                     "agent": s.agent,
                     "door": s.door.as_str(),
@@ -270,11 +277,16 @@ where
                     "focus": s.focus,
                     "briefs": s.briefs,
                     "writes": s.writes,
-                })
+                });
+                // FT-952: a key that holds nothing (cursor, focus) is left out
+                if let Some(m) = row.as_object_mut() {
+                    m.retain(|_, v| !v.is_null());
+                }
+                row
             })
             .collect();
         let c = sx.counters();
-        json!({
+        let mut out = json!({
             "enabled": true,
             "sessions": sessions,
             "counters": {
@@ -285,7 +297,11 @@ where
                 "acked": c.acked,
             },
             "degraded": sx.degraded(),
-        })
+        });
+        if live_only {
+            out["not_live"] = json!(idle_hidden);
+        }
+        out
     }
 }
 

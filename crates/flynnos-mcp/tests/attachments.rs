@@ -278,6 +278,41 @@ fn same_file_on_two_tickets_is_one_blob_and_two_links_and_detach_starts_the_cloc
 }
 
 #[test]
+fn history_rows_of_a_file_say_its_name_and_what_was_done() {
+    // FT-1005: attach, detach and revise rows name the file, not only its hash
+    let t = t_with("hist", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000070")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"panel.png"}]),
+        "key-att-000070",
+    );
+    let lk =
+        t.ok("get", json!({"ids": ["FT-3"], "view": "work"}))["items"][0]["attachments"][0]["lk"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    t.apply(json!([{"op":"detach","link":lk}]), "key-det-000070");
+    let h = t.ok("history", json!({"id": "FT-3", "limit": 20}));
+    let rows: Vec<&Value> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["link"]["type"] == "attachment")
+        .collect();
+    assert_eq!(rows.len(), 2, "{h}");
+    let actions: Vec<&str> = rows.iter().map(|r| r["action"].as_str().unwrap()).collect();
+    assert!(
+        actions.contains(&"attach") && actions.contains(&"detach"),
+        "{h}"
+    );
+    assert!(
+        rows.iter().all(|r| r["link"]["filename"] == "panel.png"),
+        "{h}"
+    );
+}
+
+#[test]
 fn an_attach_undoes_like_any_link() {
     let t = t_with("undo", true);
     t.seed();
@@ -1218,5 +1253,263 @@ fn a_detach_answer_names_the_removed_link() {
             .to_owned();
     let d = t.apply(json!([{"op":"detach","link":lk}]), "key-det-000080");
     assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
-    assert_eq!(d["data"]["links"], json!([lk]), "{d}");
+    // FT-1063: the removed link is in links_removed only, not in links
+    assert!(
+        d["data"].get("links").is_none() && d["data"].get("links_added").is_none(),
+        "{d}"
+    );
+}
+
+/// FT-1063: a batch that adds one link and removes another lists each once.
+#[test]
+fn links_lists_only_what_was_added() {
+    let t = t_with("addgone", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000081")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"}]),
+        "key-att-000081",
+    );
+    let lk =
+        t.ok("get", json!({"ids": ["FT-3"], "view": "work"}))["items"][0]["attachments"][0]["lk"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let second = t.ok(
+        "upload",
+        json!({"files": [{"text": "second file", "filename": "b.txt"}], "idempotency_key": "key-up-000082"}),
+    )["data"]["blobs"][0]["blob"]
+        .clone();
+    let p = t.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"attach","id":"FT-3","blob":second,"filename":"b.txt"},
+            {"op":"detach","link":lk}]}),
+    );
+    let d = t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-att-000082"}),
+    );
+    assert_eq!(d["data"]["links_removed"], json!([lk]), "{d}");
+    let added = d["data"]["links_added"].as_array().unwrap();
+    assert_eq!(added.len(), 1, "{d}");
+    assert_eq!(d["data"]["links"], d["data"]["links_added"], "{d}");
+    assert_ne!(added[0], json!(lk), "{d}");
+}
+
+/// FT-995: the attach row says attach, with the file name, and is not
+/// marked unverified for a blob that exists; detach takes the item and the
+/// file (blob id or file name) the way attach names them.
+#[test]
+fn attach_previews_as_attach_and_detach_takes_the_item_and_the_file() {
+    let t = t_with("detfile", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000090")["data"]["blobs"][0]["blob"].clone();
+    let p = t.ok(
+        "plan",
+        json!({"ops":[{"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"}]}),
+    );
+    let row = &p["preview"][0];
+    assert_eq!(row["op"], "attach", "{p}");
+    assert_eq!(row["filename"], "a.png", "{p}");
+    assert!(row.get("unverified").is_none(), "{p}");
+    t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-att-000090"}),
+    );
+    // detach by item and blob
+    let p = t.ok(
+        "plan",
+        json!({"ops":[{"op":"detach","id":"FT-3","blob":blob}]}),
+    );
+    assert_eq!(p["preview"][0]["op"], "detach", "{p}");
+    t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-det-000090"}),
+    );
+    let g = t.ok("get", json!({"ids": ["FT-3"], "view": "work"}));
+    assert!(
+        g["items"][0]["attachments"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{g}"
+    );
+    // detach by item and file name, after attaching again
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"b.png"}]),
+        "key-att-000091",
+    );
+    let d = t.apply(
+        json!([{"op":"detach","id":"FT-3","filename":"b.png"}]),
+        "key-det-000091",
+    );
+    assert_eq!(
+        d["data"]["links_removed"].as_array().unwrap().len(),
+        1,
+        "{d}"
+    );
+    // a file the item does not hold is one clear problem
+    let p = t.plan_err(json!([{"op":"detach","id":"FT-3","filename":"nope.png"}]));
+    assert_eq!(p["code"], "not_found", "{p}");
+    assert_eq!(p["path"], "/ops/0/id", "{p}");
+}
+
+/// FT-1064: a link of type attachment to a blob takes the upload name.
+#[test]
+fn a_link_to_a_blob_takes_the_upload_name() {
+    let t = t_with("linkname", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000092")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"link","from":"FT-3","type":"attachment","to":blob}]),
+        "key-lnk-000092",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-3"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "dot.jpg",
+        "{g}"
+    );
+}
+
+/// FT-1063: a write that creates and attaches lists the item that got the
+/// file; release_after names the release receipt.
+#[test]
+fn an_attach_beside_a_create_lists_the_item_that_got_the_file() {
+    let t = t_with("filesitem", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000093")["data"]["blobs"][0]["blob"].clone();
+    let r = t.apply(
+        json!([
+            {"op":"create","kind":"task","fields":{"title":"new one"}},
+            {"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"}
+        ]),
+        "key-att-000093",
+    );
+    let ids: Vec<&str> = r["mws"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"FT-3"), "{r}");
+    assert!(ids.len() >= 2, "{r}");
+}
+
+/// FT-893: an inline refusal that sends the batch to plan keeps the claim
+/// the apply carried.
+#[test]
+fn the_plan_hint_after_an_inline_refusal_keeps_the_claim() {
+    let t = t_with("hintclaim", true);
+    t.seed();
+    let (e, err, _) = t.call(
+        "apply",
+        json!({"ops":[{"op":"close","id":"FT-3","expected_version":"v:1","resolution":"done"},
+                      {"op":"close","id":"FT-2","expected_version":"v:1","resolution":"done"}],
+               "claim":{"id":"cl-1","token":"x"},
+               "idempotency_key":"key-hint-000094"}),
+    );
+    assert!(err, "{e}");
+    let next = &e["error"]["legal_next"][0];
+    assert_eq!(next["tool"], "plan", "{e}");
+    assert_eq!(next["args"]["claim"]["id"], "cl-1", "{e}");
+}
+
+/// FT-1078: an inline update that changes the kind says that is why it
+/// needs a plan.
+#[test]
+fn an_inline_kind_change_says_the_kind_change_needs_a_plan() {
+    let t = t_with("kindinline", true);
+    t.seed();
+    let (e, err, _) = t.call(
+        "apply",
+        json!({"ops":[{"op":"update","id":"FT-3","expected_version":"v:1","set":{"kind":"bug"}}],
+               "idempotency_key":"key-kind-000095"}),
+    );
+    assert!(err, "{e}");
+    let m = e["error"]["problems"][0]["message"].as_str().unwrap();
+    assert!(m.contains("kind change needs a plan"), "{m}");
+}
+
+/// FT-995: the same words twice on one item in one comment batch are both
+/// written, with a warning naming the repeat; each comment id has its item.
+#[test]
+fn a_repeated_comment_in_one_batch_warns_and_pairs_ids_with_items() {
+    let t = t_with("dupcm", true);
+    t.seed();
+    let r = t.ok(
+        "comment",
+        json!({"comments":[
+            {"id":"FT-1","body":"same words"},
+            {"id":"FT-2","body":"other"},
+            {"id":"FT-1","body":"same words"}],
+            "idempotency_key":"key-cm-000096"}),
+    );
+    assert_eq!(r["data"]["comments"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["data"]["warnings"][0]["code"], "duplicate_comment", "{r}");
+    assert_eq!(r["data"]["warnings"][0]["path"], "/comments/2", "{r}");
+    assert_eq!(r["data"]["comment_items"][1]["item"], "FT-2", "{r}");
+}
+
+/// FT-971: the same unlink twice in one plan is one unlink and a warning,
+/// and the row names the record it removes.
+#[test]
+fn a_repeated_unlink_warns_and_names_the_link() {
+    let t = t_with("dupunlink", true);
+    t.seed();
+    let p = t.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"unlink","id":"FT-1","type":"blocks","to":"FT-2"},
+            {"op":"unlink","id":"FT-1","type":"blocks","to":"FT-2"}]}),
+    );
+    assert_eq!(p["warnings"][0]["code"], "duplicate_op", "{p}");
+    assert_eq!(p["warnings"][0]["path"], "/ops/1", "{p}");
+    assert!(
+        p["preview"][0]["link"].as_str().unwrap().starts_with("LK-"),
+        "{p}"
+    );
+}
+
+/// FT-1078: a NUL in an upload path is named, whether or not the path is
+/// under an upload root, never "must be absolute".
+#[test]
+fn a_nul_in_an_upload_path_is_named() {
+    let t = t_with("nulpath", true);
+    let inside = format!("{}/root/a\u{0}b.txt", t.dir.display());
+    for (i, p) in ["/home/claude/files/DV-7/\u{0}x".to_owned(), inside]
+        .into_iter()
+        .enumerate()
+    {
+        let (sc, err, _) = t.call(
+            "upload",
+            json!({"files": [{"path": p}], "idempotency_key": format!("key-up-00019{i}")}),
+        );
+        assert!(err, "{sc}");
+        let text = sc.to_string();
+        assert!(text.contains("NUL byte"), "{text}");
+        assert!(!text.contains("must be absolute"), "{text}");
+    }
+}
+
+/// FT-1063: a write that only attaches files to existing items still lists
+/// those items in mws.items.
+#[test]
+fn an_attach_alone_lists_the_item_that_got_the_file() {
+    let t = t_with("attachonly", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000095")["data"]["blobs"][0]["blob"].clone();
+    let r = t.apply(
+        json!([
+            {"op":"attach","id":"FT-3","blob":blob,"filename":"a.png"},
+            {"op":"attach","id":"FT-2","blob":blob,"filename":"b.png"}
+        ]),
+        "key-att-000095",
+    );
+    let ids: Vec<&str> = r["mws"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"FT-3") && ids.contains(&"FT-2"), "{r}");
 }

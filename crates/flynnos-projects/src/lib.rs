@@ -189,10 +189,44 @@ impl Schema for ProjectSchema {
     }
     fn registry(&self, view: &View, _now: i64, name: &str) -> Option<Value> {
         match name {
-            "@roadmap" => {
+            // `@roadmap/PJ-n`: one project (FT-952)
+            n if n == "@roadmap" || n.starts_with("@roadmap/") => {
+                // `@roadmap/stages`, `@roadmap/PJ-n/stages`: the stages without
+                // their steps (FT-952)
+                let rest = n.strip_prefix("@roadmap/");
+                let (rest, stages_only) = match rest {
+                    Some(r) if r.eq_ignore_ascii_case("stages") => (None, true),
+                    Some(r) => match r.rsplit_once('/') {
+                        Some((p, t)) if t.eq_ignore_ascii_case("stages") => (Some(p), true),
+                        _ => (Some(r), false),
+                    },
+                    None => (None, false),
+                };
+                let only = rest.map(str::to_ascii_uppercase);
                 let projects: Vec<Value> = computed::projects(view)
-                    .map(|p| computed::roadmap_of(view, p))
+                    .filter(|p| {
+                        only.as_deref().is_none_or(|o| {
+                            flynnos_items::ids::display(p.id).eq_ignore_ascii_case(o)
+                        })
+                    })
+                    .map(|p| {
+                        let mut r = computed::roadmap_of(view, p);
+                        if stages_only
+                            && let Some(st) = r.get_mut("stages").and_then(Value::as_array_mut)
+                        {
+                            for x in st {
+                                if let Some(m) = x.as_object_mut() {
+                                    m.remove("steps");
+                                }
+                            }
+                        }
+                        prune_defaults(&mut r);
+                        r
+                    })
                     .collect();
+                if only.is_some() && projects.is_empty() {
+                    return None;
+                }
                 Some(json!({
                     "count": projects.len(),
                     "projects": projects,
@@ -214,6 +248,32 @@ impl Schema for ProjectSchema {
             kinds::STAGE_TYPES.join("|"),
             kinds::STAGE_STATUSES.join("|")
         )
+    }
+}
+
+/// Leave out the keys of a project, its stages and their steps that hold a
+/// default: null, false or an empty list (FT-952). A reader treats a missing
+/// key as that default; the rows get much shorter.
+pub(crate) fn prune_defaults(project: &mut Value) {
+    fn strip(o: &mut Value) {
+        if let Some(m) = o.as_object_mut() {
+            m.retain(|_, v| {
+                !(v.is_null()
+                    || *v == Value::Bool(false)
+                    || v.as_array().is_some_and(Vec::is_empty))
+            });
+        }
+    }
+    strip(project);
+    if let Some(stages) = project.get_mut("stages").and_then(Value::as_array_mut) {
+        for st in stages {
+            if let Some(steps) = st.get_mut("steps").and_then(Value::as_array_mut) {
+                for sp in steps {
+                    strip(sp);
+                }
+            }
+            strip(st);
+        }
     }
 }
 

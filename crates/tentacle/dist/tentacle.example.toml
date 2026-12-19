@@ -80,6 +80,13 @@ max_events_per_min = 1200
 # systemd-timedated and friends; name this box's own timers here.
 # extra_quiet_units = ["my-every-minute-job.service"]
 # extra_quiet_lines = [{ identifier = "my-script", message = "checked * drives" }]
+# App logs, warnings and errors only (FT-1119): names (globs) of containers
+# or services whose info and debug lines are dropped before anything is
+# sent. A container reaches the journal only when it uses the journald log
+# driver (in its compose file: logging: driver: journald). A line names its
+# own level (INFO, WRN, ERROR...), which wins over the stream's. The names
+# below are placeholders; put this box's own in its tentacle.toml.
+# warn_only_apps = ["example-media-server", "example-app-*"]
 
 [collectors.kmsg]
 enabled = true

@@ -343,6 +343,15 @@ where
         self.interim.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The claim (id and token) the plan `n` of `who` was made with, if any
+    /// (FT-1062): `apply` with `release_after` releases that claim when the
+    /// call names none. Read before the apply, which spends the plan.
+    pub fn plan_claim(&self, who: &Principal, n: u64) -> Option<(u64, String)> {
+        let im = self.im();
+        let rec = im.plans.get(&n).filter(|p| p.who == *who)?;
+        rec.presented.as_ref().map(|p| (p.claim, p.token.clone()))
+    }
+
     /// Whether `agent`'s `key` would be known after a restart: the
     /// idempotency index rebuilt from the ledger alone (test builds only).
     #[cfg(feature = "conformance")]
@@ -1389,7 +1398,44 @@ where
                 );
                 continue;
             }
-            if !ok {
+            // an update, close or reopen that does not go inline says which
+            // part stops it, not a list that includes the op (FT-1078)
+            let why_not = if !ok && matches!(name, "update" | "close" | "reopen") {
+                if name == "update"
+                    && o.get("set")
+                        .and_then(Value::as_object)
+                        .is_some_and(|s| s.contains_key("kind"))
+                {
+                    Some(
+                        "a kind change needs a plan; the same update without kind in set goes inline",
+                    )
+                } else if !has("id") || !has("expected_version") {
+                    Some("an inline update, close or reopen needs id and expected_version")
+                } else if list
+                    .iter()
+                    .filter(|x| x.get("op").and_then(Value::as_str) != Some("comment"))
+                    .count()
+                    > 1
+                {
+                    Some(
+                        "an inline update, close or reopen is the only op of the call (comments may ride along)",
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !ok && let Some(why) = why_not {
+                problems.push(
+                    Problem::new(
+                        format!("/ops/{i}/op"),
+                        "not_supported",
+                        format!("{name:?} cannot go inline: {why}"),
+                    )
+                    .fix("send this batch to plan, then apply the plan_id"),
+                );
+            } else if !ok {
                 problems.push(
                     Problem::new(
                         format!("/ops/{i}/op"),
@@ -1506,6 +1552,9 @@ where
         }
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
+        planned
+            .warnings
+            .extend(duplicate_comment_warnings(&comments, &comment_paths));
         let now = self.reader.now_ms();
         // every op already true: commit nothing (FT-597)
         if writes_nothing(&planned, comments.len(), plugin_ops.len(), 0) {
@@ -1592,7 +1641,15 @@ where
             Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
                 committed: c,
                 ops: out.len(),
-                warnings: Vec::new(),
+                warnings: duplicate_comment_warnings(
+                    &out,
+                    &(0..out.len())
+                        .map(|i| format!("/ops/{i}"))
+                        .collect::<Vec<_>>(),
+                )
+                .iter()
+                .map(|w| w.to_json())
+                .collect(),
                 would_assign: Vec::new(),
             })),
             Ok(Done::Replay { rc, token }) => Ok(Done::Replay { rc, token }),
@@ -1970,19 +2027,24 @@ where
                 // an attach with no filename takes the name the blob was
                 // uploaded under (FT-603)
                 if name == "attach" {
-                    self.default_filename(&mut op);
+                    self.default_filename(&mut op, who);
+                } else if name == "link" {
+                    self.default_link_filename(&mut op, who);
                 }
                 note_written(&mut written, &op);
                 out.push(op);
                 continue;
             }
             let reason = reasons.get(&i).map(String::as_str);
-            match self.plugin_op(who, &name, &op, list, &path, reason) {
+            match self.plugin_op(who, &name, &op, list, &out, &path, reason) {
                 Ok(core) => {
                     if let Some((id, fields)) = update_fields(&core)
                         && let Some(f) = fields
                             .iter()
                             .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
+                        // FT-959: meters added one after another to an item
+                        // this batch creates build on each other
+                        && !(id.starts_with('$') && f == "meter_defs")
                     {
                         problems.push(
                             Problem::new(
@@ -2029,24 +2091,66 @@ where
     /// Fill an `attach` op's missing `filename` with the newest name its
     /// blob was uploaded under (the upload batch's engine record keeps it);
     /// left as it is when the op names one or no upload named the blob.
-    fn default_filename(&self, op: &mut Value) {
+    fn default_filename(&self, op: &mut Value, who: &Principal) {
         if op.get("filename").is_some_and(|f| !f.is_null()) {
             return;
         }
         let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
             return;
         };
-        let found = self.reader.read(|v, _| {
-            v.journal.values().rev().find_map(|j| {
+        if let (Some(n), Some(o)) = (self.upload_name(&blob, who), op.as_object_mut()) {
+            o.insert("filename".into(), json!(n));
+        }
+    }
+
+    /// The name the blob was uploaded under (FT-783): this caller's own
+    /// upload first, else the newest name anyone gave it.
+    fn upload_name(&self, blob: &str, who: &Principal) -> Option<String> {
+        let me = who.actor().agent;
+        self.reader.read(|v, _| {
+            let name_in = |j: &flynnos_items::model::JournalRec| {
                 j.blob
                     .get("names")
-                    .and_then(|m| m.get(&blob))
+                    .and_then(|m| m.get(blob))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-            })
-        });
-        if let (Some(n), Some(o)) = (found, op.as_object_mut()) {
-            o.insert("filename".into(), json!(n));
+            };
+            v.journal
+                .values()
+                .rev()
+                .filter(|j| j.meta.agent == me)
+                .find_map(name_in)
+                .or_else(|| v.journal.values().rev().find_map(name_in))
+        })
+    }
+
+    /// A `link` of type attachment to a blob, with no filename in its meta,
+    /// takes the upload name the way `attach` does (FT-1064).
+    fn default_link_filename(&self, op: &mut Value, who: &Principal) {
+        if op.get("type").and_then(Value::as_str) != Some("attachment") {
+            return;
+        }
+        let Some(blob) = op
+            .get("to")
+            .and_then(Value::as_str)
+            .filter(|t| t.starts_with("blob:"))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if op
+            .get("meta")
+            .and_then(|m| m.get("filename"))
+            .is_some_and(|f| !f.is_null())
+        {
+            return;
+        }
+        let (Some(n), Some(o)) = (self.upload_name(&blob, who), op.as_object_mut()) else {
+            return;
+        };
+        let meta = o.entry("meta").or_insert_with(|| json!({}));
+        if let Some(m) = meta.as_object_mut() {
+            m.insert("filename".into(), json!(n));
         }
     }
 
@@ -2060,12 +2164,14 @@ where
     }
 
     /// One plugin op: the kind it is about, the caps, then its handler.
+    #[allow(clippy::too_many_arguments)]
     fn plugin_op(
         &self,
         who: &Principal,
         name: &str,
         op: &Value,
         all: &[Value],
+        done: &[Value],
         path: &str,
         reason: Option<&str>,
     ) -> Result<Value, Vec<Problem>> {
@@ -2177,6 +2283,7 @@ where
                 kind: &kind,
                 reason,
                 now,
+                done,
             };
             (spec.handler)(&ctx, op)
         })?;
@@ -2317,7 +2424,36 @@ fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Re
     }
 }
 
+/// The same words twice on one item in one batch are both written; say so
+/// (FT-995), naming the repeat and the one it repeats.
+fn duplicate_comment_warnings(
+    comments: &[(u64, String)],
+    at: &[String],
+) -> Vec<flynnos_items::schema::Warning> {
+    let mut out = Vec::new();
+    for (k, (item, body)) in comments.iter().enumerate() {
+        if let Some(first) = comments[..k]
+            .iter()
+            .position(|(i2, b2)| i2 == item && b2 == body)
+        {
+            let name = |n: usize| at.get(n).cloned().unwrap_or_else(|| format!("/ops/{n}"));
+            out.push(flynnos_items::schema::Warning::new(
+                name(k),
+                "duplicate_comment",
+                format!(
+                    "the comment at {} repeats the one at {} on {}: both are written",
+                    name(k),
+                    name(first),
+                    flynnos_items::ids::display(*item)
+                ),
+            ));
+        }
+    }
+    out
+}
+
 fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
+    p.warnings.extend(duplicate_comment_warnings(comments, at));
     if !comments.is_empty() {
         *p.counts.entry("comment").or_default() += comments.len();
     }

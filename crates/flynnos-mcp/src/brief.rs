@@ -34,6 +34,11 @@ use std::sync::{Arc, Mutex};
 
 /// The brief's result version, first key of every result.
 pub const BRIEF_V: &str = "brief/2";
+/// How long, and how many, of this session's own releases the brief shows
+/// under `you` (FT-1129).
+const RELEASED_SHOWN_MS: i64 = 60 * 60_000;
+const RELEASED_SHOWN: usize = 3;
+
 /// The bootstrap (wake) version this server expects in `reconcile.wake`.
 pub const WAKE_VERSION: &str = "wake-1";
 /// `budget` bounds, in approximate tokens.
@@ -162,6 +167,10 @@ pub struct BriefCfg {
     /// The Portal origin the MCP Apps cockpit links to
     /// (`[sextant].portal_origin`, FT-477). `None`: no links.
     pub portal_origin: Option<String>,
+    /// FT-1130 (Bosun): while more than this many pull requests are open
+    /// (PERISCOPE's count), a new claim on a build ticket is refused. `0`:
+    /// off.
+    pub open_pr_cap: u32,
     /// Kora's short block (FT-793): open incidents, quiet devices, today's
     /// would-haves, given the time now (ms). `None`: no `kora` block.
     pub kora: Option<KoraBlock>,
@@ -195,6 +204,7 @@ impl Default for BriefCfg {
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
             portal_origin: None,
+            open_pr_cap: 0,
             kora: None,
             kora_read: None,
             model_sent: Arc::default(),
@@ -299,6 +309,76 @@ pub fn check_live_block(
         "note": "Bosun: merged and live on ARCADE, not yet checked. Check each, then close it or say what failed. PERISCOPE never closes.",
         "total": total,
         "items": rows.into_iter().take(CHECK_LIVE_ROWS).map(|(_, r)| r).collect::<Vec<_>>(),
+    }))
+}
+
+/// Bosun's `next_action` (FT-1132): the one thing this session does next, with
+/// the exact steps to resume it. In order: work this session holds a claim
+/// on; stalled work whose lease ended with no release; a merge that is live
+/// and still to be checked; then the top ready ticket. `None` when there is
+/// nothing. It only reads what the brief already holds, so it says nothing
+/// the rest of the brief does not.
+pub fn next_action(
+    you: &[Value],
+    stalled: Option<&Value>,
+    check_live: Option<&Value>,
+    next: &[Value],
+) -> Option<Value> {
+    let release = "release it with a disposition: done, or waiting with a reason that carries WAKE: <condition> -> <next step>";
+    if let Some(c) = you.iter().find(|r| r["type"] == "claim") {
+        let items = c["items"].clone();
+        let first = items.get(0).and_then(Value::as_str).unwrap_or("the item");
+        return Some(json!({
+            "kind": "resume",
+            "item": first,
+            "claim": c["id"],
+            "why": "you hold this claim, so the work is yours until you release it",
+            "steps": [
+                format!("get {{\"ids\":[\"{first}\"],\"view\":\"work\"}}: read it, its links and its last comment"),
+                format!("finish the work, sending the claim token ({}); lost it? send your claim call again with the same idempotency_key", c["id"].as_str().unwrap_or("the claim")),
+                format!("then {release}"),
+            ],
+        }));
+    }
+    if let Some(r) = stalled.and_then(Value::as_array).and_then(|a| a.first()) {
+        let id = r["id"].as_str().unwrap_or("the item");
+        return Some(json!({
+            "kind": "restart",
+            "item": id,
+            "why": "its lease ended with no release, so it is dropped until someone takes it up",
+            "steps": [
+                format!("get {{\"ids\":[\"{id}\"],\"view\":\"work\"}} and history: read what was done and the last comment"),
+                format!("claim {{\"ids\":[\"{id}\"]}}"),
+                format!("finish it, then {release}"),
+            ],
+        }));
+    }
+    if let Some(r) = check_live
+        .and_then(|c| c["items"].as_array())
+        .and_then(|a| a.first())
+    {
+        let id = r["id"].as_str().unwrap_or("the item");
+        return Some(json!({
+            "kind": "check_live",
+            "item": id,
+            "why": "its change is merged and live, and nobody has checked it",
+            "steps": [
+                format!("check it on the live system, using the acceptance items in check_live for {id}"),
+                format!("comment the result on {id}, then close it, or say what failed and reopen the work"),
+            ],
+        }));
+    }
+    let r = next.first()?;
+    let id = r["id"].as_str().unwrap_or("the item");
+    Some(json!({
+        "kind": "start",
+        "item": id,
+        "why": "the top ready ticket by urgency, and nobody holds it",
+        "steps": [
+            format!("get {{\"ids\":[\"{id}\"],\"view\":\"full\"}}: read it in full, with its comments"),
+            format!("claim {{\"ids\":[\"{id}\"]}}, then do the work"),
+            format!("{release}"),
+        ],
     }))
 }
 
@@ -1088,11 +1168,17 @@ where
             o.push("github", gh);
         }
         // Bosun (FT-1123): live on ARCADE, check due
-        if let Some(cl) = cfg.periscope_state.as_deref().and_then(|p| {
+        let check_live = cfg.periscope_state.as_deref().and_then(|p| {
             self.store
                 .read(|v, _| check_live_block(v, &**self.store.schema(), p))
-        }) {
-            o.push("check_live", cl);
+        });
+        if let Some(cl) = &check_live {
+            o.push("check_live", cl.clone());
+        }
+        // Bosun (FT-1132): the one thing to do next, with the steps
+        let stalled = g.needs.iter().find(|(k, _)| k == "stalled").map(|(_, x)| x);
+        if let Some(n) = next_action(&g.you, stalled, check_live.as_ref(), &g.next) {
+            o.push("next_action", n);
         }
         // Kora (FT-793): open incidents, quiet devices, today's would-haves
         if let Some(k) = &cfg.kora {
@@ -1361,11 +1447,14 @@ where
         it.history.first().map(|h| &h.meta)
     }
 
-    /// The newest checkpoint of the focus project, else of the principal.
+    /// The newest checkpoint of the focus project, else this session's own
+    /// (FT-970: a fresh session of the same agent starts with none; a
+    /// principal without sessions is judged by its agent).
     pub(crate) fn card_checkpoint(
         &self,
         v: &View,
         agent: Option<&str>,
+        sid: Option<&str>,
         focus: Option<&str>,
     ) -> Option<String> {
         let newest = |keep: &dyn Fn(&ItemState) -> bool| {
@@ -1378,7 +1467,12 @@ where
         focus
             .and_then(|f| newest(&|i| i.fields.get("project").and_then(Value::as_str) == Some(f)))
             .or_else(|| {
-                agent.and_then(|a| newest(&|i| Self::creator(i).is_some_and(|m| m.agent == a)))
+                agent.and_then(|a| {
+                    newest(&|i| {
+                        Self::creator(i)
+                            .is_some_and(|m| m.agent == a && sid.is_none_or(|s| m.session == s))
+                    })
+                })
             })
     }
 
@@ -1583,6 +1677,46 @@ where
                     "expires_in_s": (c.expires_ms - now).max(0) / 1000}));
             }
         }
+        // FT-1129: what this session recently let go of, and how: the
+        // disposition a release carries (done, waiting, blocked, yielded) and
+        // its reason, newest first, so a resume sees where it left off
+        let mut let_go: Vec<(u64, Value)> = v
+            .claims
+            .values()
+            .filter(|c| {
+                c.released
+                    && match sid {
+                        Some(s) => c.holder.session == s,
+                        None => agent == Some(c.holder.agent.as_str()),
+                    }
+            })
+            .filter_map(|c| {
+                let end = c.ended.as_ref()?;
+                if end.owner || now - end.meta.t > RELEASED_SHOWN_MS {
+                    return None;
+                }
+                let reason = end.reason.as_deref().unwrap_or("");
+                let (disposition, rest) = match reason
+                    .strip_prefix('[')
+                    .and_then(|r| r.split_once(']'))
+                    .filter(|(d, _)| crate::writes::RELEASE_DISPOSITIONS.contains(d))
+                {
+                    Some((d, r)) => (Some(d), r.trim()),
+                    None => (None, reason),
+                };
+                let mut row = json!({"type": "released", "id": format!("cl-{}", c.no),
+                    "items": c.items.keys().map(|i| id_str(self, v, *i)).collect::<Vec<_>>()});
+                if let Some(d) = disposition {
+                    row["disposition"] = json!(d);
+                }
+                if !rest.is_empty() {
+                    row["reason"] = json!(rest);
+                }
+                Some((end.seq, row))
+            })
+            .collect();
+        let_go.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        you.extend(let_go.into_iter().take(RELEASED_SHOWN).map(|(_, r)| r));
         // peers: the other sessions heard from inside the window, most
         // recently heard first (ties by session number), capped. A row leaves
         // out an empty focus and no holds, to keep the line small.
@@ -1913,7 +2047,7 @@ where
         // records for this principal, the focus project's last checkpoint
         let focus_id: Option<String> = focus.as_ref().and_then(|f| f.2.clone());
         you.extend(self.record_you_rows(v, now, agent, focus_id.as_deref()));
-        let checkpoint = self.card_checkpoint(v, agent, focus_id.as_deref());
+        let checkpoint = self.card_checkpoint(v, agent, sid, focus_id.as_deref());
 
         // every row that carries item text gets its `prov` label
         for (k, x) in needs.iter_mut() {
@@ -2259,6 +2393,40 @@ mod tests {
         assert!(cut.iter().any(|c| c == "check_live.items"), "{cut:?}");
         assert_eq!(o.get("check_live").unwrap()["total"], 10);
         assert!(cut_read("check_live.items").is_some());
+    }
+
+    /// FT-1132: one next action, in order: a claim you hold, stalled work, a
+    /// live check, then the top ready ticket; each with steps.
+    #[test]
+    fn next_action_picks_one_thing_in_order_with_steps() {
+        let you = vec![json!({"type":"claim","id":"cl-4","items":["FT-9"],"expires_in_s":60})];
+        let stalled = json!([{"id":"FT-7","title":"x"}]);
+        let live = json!({"total":1,"items":[{"id":"FT-5","title":"y"}]});
+        let next = vec![json!({"id":"FT-3","title":"z"})];
+        let a = next_action(&you, Some(&stalled), Some(&live), &next).unwrap();
+        assert_eq!(a["kind"], "resume");
+        assert_eq!(a["item"], "FT-9");
+        assert_eq!(a["claim"], "cl-4");
+        let steps = a["steps"].as_array().unwrap();
+        assert!(steps.len() >= 3);
+        assert!(steps[0].as_str().unwrap().contains("FT-9"));
+        assert!(steps[2].as_str().unwrap().contains("WAKE:"));
+        let a = next_action(&[], Some(&stalled), Some(&live), &next).unwrap();
+        assert_eq!(
+            (a["kind"].as_str(), a["item"].as_str()),
+            (Some("restart"), Some("FT-7"))
+        );
+        let a = next_action(&[], Some(&json!([])), Some(&live), &next).unwrap();
+        assert_eq!(
+            (a["kind"].as_str(), a["item"].as_str()),
+            (Some("check_live"), Some("FT-5"))
+        );
+        let a = next_action(&[], None, None, &next).unwrap();
+        assert_eq!(
+            (a["kind"].as_str(), a["item"].as_str()),
+            (Some("start"), Some("FT-3"))
+        );
+        assert!(next_action(&[], None, None, &[]).is_none());
     }
 
     #[test]

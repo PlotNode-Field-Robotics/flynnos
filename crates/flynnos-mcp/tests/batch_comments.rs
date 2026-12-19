@@ -162,3 +162,67 @@ fn a_comment_on_an_item_voided_in_the_same_plan_is_refused() {
         json!({"ops":[{"op":"void","id":id,"expected_version":v,"reason":"made twice"}]}),
     );
 }
+
+/// FT-1063: the comments that ride in a plan are paired with their items,
+/// in the order written, and a close moves the item's version once.
+#[test]
+fn riding_comments_name_their_items_and_a_close_moves_v_once() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let one = item(&a, "k-bc-0101");
+    let two = item(&a, "k-bc-0102");
+    let v = v_of(&a, &one);
+    assert_eq!(v, "v:1");
+    let p = a.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"close","id":one,"expected_version":v},
+            {"op":"comment","id":two,"body":"first words"},
+            {"op":"comment","id":one,"body":"second words"}]}),
+    );
+    let r = a.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-bc-0103"}),
+    );
+    let pairs = r["data"]["comment_items"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2, "{r}");
+    assert_eq!(pairs[0]["item"], json!(two), "{r}");
+    assert_eq!(pairs[1]["item"], json!(one), "{r}");
+    assert_eq!(pairs[0]["comment"], r["data"]["comments"][0], "{r}");
+    // the close (status and closed together) is one version
+    assert_eq!(v_of(&a, &one), "v:2", "{r}");
+}
+
+/// FT-995: the same words twice on one item in a plan warn at plan time and
+/// again in the apply answer; both are written.
+#[test]
+fn a_repeated_riding_comment_warns_in_plan_and_apply() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item(&a, "k-bc-0111");
+    let v = v_of(&a, &id);
+    let p = a.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"update","id":id,"expected_version":v,"set":{"status":"doing"}},
+            {"op":"comment","id":id,"body":"same words"},
+            {"op":"comment","id":id,"body":"same words"}]}),
+    );
+    assert_eq!(p["warnings"][0]["code"], "duplicate_comment", "{p}");
+    assert_eq!(p["warnings"][0]["path"], "/ops/2", "{p}");
+    let r = a.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-bc-0112"}),
+    );
+    assert_eq!(r["data"]["comments"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["data"]["warnings"][0]["code"], "duplicate_comment", "{r}");
+    // apply with no plan: comments alone
+    let r = a.ok(
+        "apply",
+        json!({"ops":[
+            {"op":"comment","id":id,"body":"again"},
+            {"op":"comment","id":id,"body":"again"}],
+            "idempotency_key":"k-bc-0113"}),
+    );
+    assert_eq!(r["data"]["warnings"][0]["code"], "duplicate_comment", "{r}");
+}

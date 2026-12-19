@@ -44,11 +44,13 @@ RUN apt-get update \
 COPY --from=build /src/target/release/tentacle /usr/local/bin/tentacle
 COPY crates/tentacle/dist/ha-app/tentacle.ha-app.toml /etc/tentacle/tentacle.ha-app.toml
 COPY addons/tentacle/tentacle-config.sh /usr/local/bin/tentacle-config
+COPY addons/tentacle/options.sh /usr/local/lib/tentacle-options.sh
 COPY addons/tentacle/run.sh /run.sh
 RUN chmod a+x /run.sh /usr/local/bin/tentacle-config
 # Smoke check at build time, on synthetic values: the binary runs, journalctl
 # is there and is systemd 257, and the config run.sh writes passes the Tentacle's own check.
 RUN tentacle --version \
+ && jq --version \
  && v="$(journalctl --version | head -n 1)" && echo "$v" \
  && case "$v" in "systemd 257 "*) ;; *) echo "expected systemd 257, got: $v" >&2; exit 1 ;; esac \
  && d="$(mktemp -d)" \

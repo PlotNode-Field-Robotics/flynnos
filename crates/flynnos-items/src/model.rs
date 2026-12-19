@@ -113,6 +113,18 @@ fn is_false(b: &bool) -> bool {
 /// The link type that attaches a blob to an item (tickets-spec §6).
 pub const ATTACHMENT: &str = "attachment";
 
+/// True when `next` is the other half of one write that `prev` began on the
+/// same item in the same batch: a status patch then the close it goes with,
+/// or a reopen then the status it lands on (FT-1063). The pair is one
+/// version, not two.
+pub fn rides_with(prev: &Event, next: &Event) -> bool {
+    matches!(
+        (prev, next),
+        (Event::Patched { .. }, Event::Closed { .. })
+            | (Event::Reopened { .. }, Event::Patched { .. })
+    )
+}
+
 /// Stream number spaces, so an item's version counts only its own events.
 pub const CLAIM_BASE: u64 = 1 << 60;
 pub const COMMENT_BASE: u64 = 2 << 60;
@@ -142,6 +154,15 @@ pub struct Meta {
     pub t: i64,
     pub agent: String,
     pub session: String,
+    /// Write version (FT-1063). 0 is every event written before this field
+    /// existed: its versions never change. 1 marks events written with a
+    /// status and its close or reopen as one version.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub wv: u8,
+}
+
+fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -996,7 +1017,16 @@ impl Projection for ItemsProjection {
                     v.bad.push(e.seq);
                     return;
                 };
-                it.version += 1;
+                // FT-1063: the status a close or reopen moves with it is part
+                // of that one write: the item's version moves once
+                let rides = m.wv >= 1
+                    && it
+                        .history
+                        .last()
+                        .is_some_and(|h| h.meta.rc == m.rc && rides_with(&h.ev, &ev));
+                if !rides {
+                    it.version += 1;
+                }
                 it.updated = m.clone();
                 match &ev {
                     Event::Patched { set, unset, .. } => {
@@ -1402,6 +1432,7 @@ mod tests {
                 t: 5,
                 agent: "a".into(),
                 session: "s".into(),
+                wv: 0,
             },
             ev,
         };
@@ -1417,5 +1448,34 @@ mod tests {
         assert_eq!(v.device_actions[&1].rec.fence, 3);
         assert_eq!(v.next_da, 2);
         assert!(v.bad.is_empty());
+    }
+    #[test]
+    fn an_old_status_and_close_keep_two_versions_and_a_new_pair_is_one() {
+        // FT-1063: events written before the write-version marker keep the
+        // versions they always had; only a marked pair moves once
+        let fold = |wv: Option<u8>| {
+            let m = match wv {
+                Some(n) => json!({"rc":2,"t":1,"agent":"a","session":"s","wv":n}),
+                None => json!({"rc":2,"t":1,"agent":"a","session":"s"}),
+            };
+            let mut v = ItemsProjection::empty();
+            let id = crate::ids::make_id("FT", 1).unwrap();
+            ItemsProjection::apply(&mut v, &entry(0, id, created("FT")));
+            let mut p = entry(
+                1,
+                id,
+                json!({"m": m, "e":"patched","set":{"status":"done"},"unset":[],"before":{}}),
+            );
+            p.kind = kinds::PATCHED;
+            ItemsProjection::apply(&mut v, &p);
+            let mut c = entry(2, id, json!({"m": m, "e":"closed","resolution":null}));
+            c.kind = kinds::CLOSED;
+            ItemsProjection::apply(&mut v, &c);
+            assert!(v.bad.is_empty());
+            v.items[&id].version
+        };
+        assert_eq!(fold(None), 3, "an old chain folds to the versions it had");
+        assert_eq!(fold(Some(0)), 3);
+        assert_eq!(fold(Some(1)), 2, "a marked pair moves the version once");
     }
 }

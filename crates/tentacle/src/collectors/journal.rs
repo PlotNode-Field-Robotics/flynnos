@@ -85,12 +85,25 @@ fn field(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
 pub fn level_word(msg: &str) -> Option<Severity> {
     let plain = strip_ansi(msg);
     let mut toks = plain.split_whitespace().peekable();
+    // Tokens may sit in brackets (Jellyfin: `[2026-01-02 03:04:05.678
+    // +00:00] [INF] ...`), and a time zone offset may follow the time.
+    let bare = |t: &str| t.trim_start_matches('[').trim_end_matches(']').to_string();
     let is_clock = |t: &str| {
+        let t = bare(t);
         t.len() >= 5
             && t.starts_with(|c: char| c.is_ascii_digit())
             && t.chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ',' | '-' | 'T' | 'Z'))
             && (t.contains(':') || t.matches('-').count() == 2)
+    };
+    let is_offset = |t: &str| {
+        let t = bare(t);
+        t.len() == 6
+            && t.starts_with(['+', '-'])
+            && t.as_bytes()[3] == b':'
+            && t.chars()
+                .enumerate()
+                .all(|(i, c)| i == 0 || i == 3 || c.is_ascii_digit())
     };
     // Up to a date and a time.
     for _ in 0..2 {
@@ -98,15 +111,53 @@ pub fn level_word(msg: &str) -> Option<Severity> {
             toks.next();
         }
     }
-    let t = toks.next()?;
-    let t = t.trim_start_matches('[').trim_end_matches([']', ':']);
+    if toks.peek().is_some_and(|t| is_offset(t)) {
+        toks.next();
+    }
+    let raw = toks.next()?;
+    // Servarr file-style lines: `2026-01-02 03:04:05.6|Warn|Component|msg`.
+    if let Some((first, rest)) = raw.split_once('|')
+        && is_clock(first)
+        && let Some(level) = rest.split('|').next()
+    {
+        return servarr_level(level);
+    }
+    let bracketed = raw.starts_with('[') && raw.trim_end_matches(':').ends_with(']');
+    let t = raw.trim_start_matches('[').trim_end_matches([']', ':']);
+    // Servarr (Sonarr, Radarr, Prowlarr) console lines: `[Warn] HttpClient: ...`.
+    // Title case, in brackets only, so prose never matches.
+    if bracketed && let Some(s) = servarr_level(t) {
+        return Some(s);
+    }
+    // qBittorrent: `(W) 2026-01-02T03:04:05 - ...` (N normal, I info, W warning,
+    // C critical). The level comes first, in parentheses.
+    if let Some(c) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        match c {
+            "I" | "N" => return Some(Severity::Info),
+            "W" => return Some(Severity::Warning),
+            "C" => return Some(Severity::Critical),
+            _ => {}
+        }
+    }
     Some(match t {
-        "TRACE" | "DEBUG" => Severity::Debug,
-        "INFO" => Severity::Info,
+        "TRACE" | "DEBUG" | "VRB" | "DBG" => Severity::Debug,
+        "INFO" | "INF" => Severity::Info,
         "NOTICE" => Severity::Notice,
-        "WARNING" | "WARN" => Severity::Warning,
-        "ERROR" => Severity::Error,
-        "CRITICAL" | "FATAL" => Severity::Critical,
+        "WARNING" | "WARN" | "WRN" => Severity::Warning,
+        "ERROR" | "ERR" => Severity::Error,
+        "CRITICAL" | "FATAL" | "FTL" => Severity::Critical,
+        _ => return None,
+    })
+}
+
+/// A Servarr level name (`Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal`).
+fn servarr_level(t: &str) -> Option<Severity> {
+    Some(match t {
+        "Trace" | "Debug" => Severity::Debug,
+        "Info" => Severity::Info,
+        "Warn" => Severity::Warning,
+        "Error" => Severity::Error,
+        "Fatal" => Severity::Critical,
         _ => return None,
     })
 }
@@ -520,6 +571,21 @@ mod level_tests {
             ("DEBUG: detail", Severity::Debug),
             ("[CRITICAL] down", Severity::Critical),
             ("INFO", Severity::Info),
+            // Jellyfin (Serilog) short levels, bracketed time and offset.
+            (
+                "[2026-01-02 03:04:05.678 -07:00] [INF] [12] App: started",
+                Severity::Info,
+            ),
+            (
+                "[2026-01-02 03:04:05.678 +00:00] [WRN] [3] App: slow",
+                Severity::Warning,
+            ),
+            (
+                "[2026-01-02 03:04:05.678 -07:00] [ERR] [3] App: boom",
+                Severity::Error,
+            ),
+            ("[03:04:05] [DBG] x", Severity::Debug),
+            ("[FTL] gone", Severity::Critical),
         ] {
             assert_eq!(level_word(m), Some(want), "{m}");
         }
@@ -619,6 +685,63 @@ mod level_tests {
         assert_eq!(
             entry("syslog", "3", false, "INFO fake").event.severity,
             Severity::Error
+        );
+    }
+
+    #[test]
+    fn app_level_forms_set_the_forwarded_severity() {
+        for (m, want) in [
+            ("[Error] Cardigann: indexer failed", Severity::Error),
+            ("[Warn] HttpClient: HTTP Error", Severity::Warning),
+            ("[Fatal] Bootstrap: dead", Severity::Critical),
+            ("[Info] Bootstrap: started", Severity::Info),
+            ("[Debug] x", Severity::Debug),
+            ("2026-01-02 03:04:05.6|Warn|Comp|msg", Severity::Warning),
+            ("(W) 2026-01-02T03:04:05 - banned", Severity::Warning),
+            ("(C) 2026-01-02T03:04:05 - io", Severity::Critical),
+            ("(N) 2026-01-02T03:04:05 - started", Severity::Info),
+            (
+                "2026-01-02T03:04:05Z WARN [dns] retrying",
+                Severity::Warning,
+            ),
+            ("2026-01-02T03:04:05Z ERROR [vpn] down", Severity::Error),
+        ] {
+            // The docker journald driver: priority 6 for every line.
+            assert_eq!(entry("journal", "6", true, m).event.severity, want, "{m}");
+        }
+        assert_eq!(
+            entry("journal", "6", true, "Warn me later").event.severity,
+            Severity::Info
+        );
+    }
+
+    #[test]
+    fn a_plain_unit_stdout_line_takes_its_bracketed_level_like_any_level_word() {
+        // Chosen behaviour: any service's own stdout (not only a container's)
+        // takes the level it names, as upper-case words already do. The
+        // stream level stands when no level is named, and kernel and syslog
+        // lines never take it.
+        assert_eq!(
+            entry("stdout", "6", false, "[Warn] cache is cold")
+                .event
+                .severity,
+            Severity::Warning
+        );
+        assert_eq!(
+            entry("stdout", "3", false, "[Info] cache warmed")
+                .event
+                .severity,
+            Severity::Info
+        );
+        assert_eq!(
+            entry("stdout", "3", false, "cache is cold").event.severity,
+            Severity::Error
+        );
+        assert_eq!(
+            entry("syslog", "6", false, "[Warn] cache is cold")
+                .event
+                .severity,
+            Severity::Info
         );
     }
 }

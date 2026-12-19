@@ -529,7 +529,8 @@ where
             .unwrap_or_default();
         let r = self.dispatch_inner(name, args, who, &mut note);
         let r = result::refine(name, &named, r);
-        self.log_refused(name, who, &r);
+        let session = note.session.clone().or_else(|| note.handle.clone());
+        self.log_refused(name, who, &r, session.as_deref());
         (r, note)
     }
 
@@ -702,25 +703,49 @@ where
 
     /// A refused call goes to the log feed as one `mcp` line: tool, agent and
     /// error code only, never the arguments.
-    fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult) {
+    fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult, session: Option<&str>) {
+        let sc = r.structured_content.as_ref();
         if r.is_error != Some(true) {
+            // FT-900: find answers a batch; a query of it that failed is
+            // logged like a refused call, with the path of its first
+            // argument error
+            let rows = sc
+                .and_then(|v| v.get("results"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            for e in rows.filter_map(|row| row.get("error")).take(8) {
+                let code = e.get("code").and_then(Value::as_str).unwrap_or("unknown");
+                let path = e
+                    .pointer("/argument_errors/0/argument")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = e
+                    .pointer("/argument_errors/0/message")
+                    .or_else(|| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.note_refused_at(name, who, code, path, msg, session);
+            }
             return;
         }
-        let code = r
-            .structured_content
-            .as_ref()
+        let code = sc
             .and_then(|v| v.pointer("/error/code"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         // FT-900: where in the arguments it failed (a JSON pointer: names of
         // fields, never their values)
-        let path = r
-            .structured_content
-            .as_ref()
+        let path = sc
             .and_then(|v| v.pointer("/error/problems/0/path"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.note_refused_at(name, who, code, path);
+        // FT-900: a short message, the first problem's own text
+        let msg = sc
+            .and_then(|v| v.pointer("/error/problems/0/message"))
+            .or_else(|| sc.and_then(|v| v.pointer("/error/message")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.note_refused_at(name, who, code, path, msg, session);
     }
 
     /// May this connection read the resource `uri`? Without a narrow door
@@ -737,10 +762,18 @@ where
     /// Record a refused call on the log feed: tool, agent and code only.
     /// The transport calls this for a tool name it does not know.
     pub fn note_refused(&self, name: &str, who: &Ident, code: &str) {
-        self.note_refused_at(name, who, code, "");
+        self.note_refused_at(name, who, code, "", "", None);
     }
 
-    fn note_refused_at(&self, name: &str, who: &Ident, code: &str, path: &str) {
+    fn note_refused_at(
+        &self,
+        name: &str,
+        who: &Ident,
+        code: &str,
+        path: &str,
+        message: &str,
+        session: Option<&str>,
+    ) {
         // a made-up tool name is shown short and cleaned, never in full
         let shown: String = name
             .chars()
@@ -754,9 +787,25 @@ where
             .take(80)
             .map(|c| if c.is_ascii_graphic() { c } else { '?' })
             .collect();
+        // FT-900: the caller's session, so a refusal can be traced
+        let session: String = session
+            .unwrap_or("")
+            .chars()
+            .take(40)
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+            .collect();
+        // FT-900: a short message; anything the caller quoted is blanked, so
+        // no argument value reaches the log
+        let message = short_message(message);
         let mut fields = vec![("tool", name), ("agent", agent), ("code", code)];
         if !path.is_empty() {
             fields.push(("path", path.as_str()));
+        }
+        if !message.is_empty() {
+            fields.push(("message", message.as_str()));
+        }
+        if !session.is_empty() {
+            fields.push(("session", session.as_str()));
         }
         self.logs
             .log("mcp", iotower::Level::Warn, "tool call refused", &fields);
@@ -806,6 +855,20 @@ where
         who: &Ident,
         max_bytes: usize,
     ) -> Option<Value> {
+        // `@ROADMAP` is `@roadmap`: the name part up to the first `/` reads in
+        // lower case (FT-940); what follows it (a hash, a name) is left alone
+        let lowered;
+        let id = match id.split_once('/') {
+            Some((h, t)) if h.chars().any(|c| c.is_ascii_uppercase()) => {
+                lowered = format!("{}/{t}", h.to_ascii_lowercase());
+                lowered.as_str()
+            }
+            None if id.chars().any(|c| c.is_ascii_uppercase()) && id.starts_with('@') => {
+                lowered = id.to_ascii_lowercase();
+                lowered.as_str()
+            }
+            _ => id,
+        };
         match id {
             SYSTEM_REGISTRY => {
                 self.system.try_refresh();
@@ -815,6 +878,27 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // seconds since each metric was read, against the snapshot's
+                // own time, instead of 13 epoch-ms numbers (FT-898); view
+                // full keeps the raw stamps
+                if view != "full"
+                    && let (Some(at), Some(m)) = (
+                        snap["at_ms"].as_i64(),
+                        snap.get("collected_ms").and_then(Value::as_object),
+                    )
+                {
+                    let ages: Map<String, Value> = m
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.as_i64()
+                                .map(|t| (k.clone(), json!((at - t).max(0) / 1000)))
+                        })
+                        .collect();
+                    if let Some(o) = snap.as_object_mut() {
+                        o.remove("collected_ms");
+                        o.insert("collected_age_s".into(), Value::Object(ages));
+                    }
+                }
                 // the ledger's chain head in full: write results show its
                 // first 12 characters (write-result/0.2)
                 snap["ledger"] = self
@@ -853,8 +937,8 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
-            crate::sessions::REGISTRY => {
-                let mut f = self.sessions_registry();
+            crate::sessions::REGISTRY | "@sessions/live" => {
+                let mut f = self.sessions_registry(id == "@sessions/live");
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -886,6 +970,41 @@ where
             // GEM pages, embedded in this binary (read-only, no store)
             crate::gem_pages::INDEX => {
                 let mut f = crate::gem_pages::index();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // every rule, one row each (FT-976): the clu rules a refusal
+            // names, then the rule records the owner confirmed
+            "@rule" => {
+                let clu: Vec<Value> = self
+                    .tron
+                    .rules()
+                    .rules()
+                    .iter()
+                    .map(|r| json!({"id": r.id, "code": r.code.as_str(), "says": r.says,
+                        "mode": if r.mode == flynnos_tron::clu::Mode::Enforce { "enforce" } else { "shadow" },
+                        "read": format!("@rule/{}", r.id)}))
+                    .collect();
+                let records: Vec<Value> = self.store.read(|v, _| {
+                    v.items
+                        .values()
+                        .filter(|it| it.kind == "rule" && !it.voided)
+                        .map(|it| {
+                            let rid = id_str(self, v, it.id);
+                            let text = it
+                                .fields
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(|t| t.chars().take(120).collect::<String>());
+                            json!({"id": rid, "code": it.fields.get("code"), "scope": it.fields.get("scope"),
+                                "text": text, "read": format!("@rule/{rid}")})
+                        })
+                        .collect()
+                });
+                let mut f = json!({"clu_rules": clu, "rule_records": records,
+                    "next": "get @rule/<id> reads one (an RL-n, a RULE code or a refusal's rule id)"});
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -938,7 +1057,17 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
             _ if id.starts_with(crate::gem_pages::PAGE_PREFIX) => {
-                let mut f = crate::gem_pages::page(id)?;
+                // search, a kind's listing, or one page (FT-976)
+                let mut f = if id.starts_with("@gem/search/") {
+                    crate::gem_pages::search(id)?
+                } else if !id
+                    .trim_start_matches(crate::gem_pages::PAGE_PREFIX)
+                    .contains('/')
+                {
+                    crate::gem_pages::kind_list(id)?
+                } else {
+                    crate::gem_pages::page(id)?
+                };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -1198,6 +1327,33 @@ where
         if view == "work" && sel.is_none() {
             self.work_fields(it, &id, &mut o);
         }
+        if view == "summary" && sel.is_none() {
+            // a kind whose summary is empty shows what names it (FT-992)
+            if let Some(Value::Object(f)) = o.get_mut("fields")
+                && f.is_empty()
+            {
+                for k in ["code", "label", "name", "title", "health"] {
+                    if let Some(x) = it.fields.get(k) {
+                        f.insert(k.into(), self.shown(k, x.clone()));
+                    }
+                }
+            }
+            // a long text a summary leaves out says it exists and how to read it
+            if !it.fields.contains_key("subject")
+                && let Some(n) = it
+                    .fields
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(|b| b.chars().count())
+                    .filter(|n| *n > 0)
+            {
+                o.insert("body_chars".into(), json!(n));
+                o.insert(
+                    "body_more".into(),
+                    json!({"tool": "get", "arguments": {"ids": [id], "fields": ["body"]}}),
+                );
+            }
+        }
         if view == "summary" {
             if Self::want(sel, "state") || sel.is_none() {
                 o.insert(
@@ -1344,8 +1500,16 @@ where
             o.insert("attachments".into(), json!(att));
         }
         o.insert("claim".into(), self.claim_json(v, it.id, now));
-        let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
+        let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "status": c.fields.get("status").cloned().unwrap_or(Value::Null), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
         if !kids.is_empty() || view == "full" {
+            // how far an epic is: closed children of all (FT-1012)
+            if !kids.is_empty() {
+                let done = kids.iter().filter(|k| k["state"] == "closed").count();
+                o.insert(
+                    "children_progress".into(),
+                    json!({"done": done, "total": kids.len()}),
+                );
+            }
             o.insert("children".into(), json!(kids));
         }
         let blockers: Vec<String> = v
@@ -1354,10 +1518,56 @@ where
             .map(|b| id_str(self, v, b))
             .collect();
         o.insert("blocked_by".into(), json!(blockers));
+        // FT-1073: the lane of each blocker, so a new bug that holds up work
+        // is not mistaken for an idea; and what an open item blocks
+        let blocker_lanes: serde_json::Map<String, Value> = v
+            .open_blockers(it.id)
+            .into_iter()
+            .filter_map(|b| {
+                let lane = flynnos_tickets::computed::lane_of(v, v.items.get(&b)?)?;
+                Some((id_str(self, v, b), json!(lane)))
+            })
+            .collect();
+        o.insert("blocker_lanes".into(), Value::Object(blocker_lanes));
+        let blocks: Vec<String> = if it.closed.is_some() {
+            Vec::new()
+        } else {
+            it.links
+                .iter()
+                .filter(|l| l.ty == "blocks" && v.is_open(l.to))
+                .map(|l| id_str(self, v, l.to))
+                .collect()
+        };
+        o.insert("blocks_open".into(), json!(blocks));
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
         self.notes_part(v, it, sel, &mut o);
+        // the work view leaves out what says "nothing here" (FT-1014): no
+        // links, backlinks, blockers, claim, parent or comments; full keeps all
+        if view == "work" {
+            for k in ["links", "linked_from", "blocked_by", "blocks_open"] {
+                if o.get(k)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    o.remove(k);
+                }
+            }
+            if o.get("blocker_lanes")
+                .is_some_and(|m| m.as_object().is_some_and(serde_json::Map::is_empty))
+            {
+                o.remove("blocker_lanes");
+            }
+            for k in ["claim", "parent"] {
+                if o.get(k).is_some_and(Value::is_null) {
+                    o.remove(k);
+                }
+            }
+            if o.get("comments").and_then(|c| c["count"].as_u64()) == Some(0) {
+                o.remove("comments");
+            }
+        }
         if view == "full" {
             o.insert("created".into(), self.who_json(&it.created));
             o.insert("updated".into(), self.who_json(&it.updated));
@@ -1546,6 +1756,42 @@ where
             }
             LinkAdded { link } | LinkRemoved { link } => {
                 o["link"] = json!({"type": link.ty, "to": link.to});
+                // FT-1005: a file's link row says which file it is and what
+                // was done: attach, detach, or revise (a new version of the
+                // same name: one unlink and one link in the same write)
+                if link.ty == flynnos_items::model::ATTACHMENT {
+                    let name = link
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str);
+                    if let Some(n) = name {
+                        o["link"]["filename"] = json!(n);
+                    }
+                    let added = matches!(h.ev, LinkAdded { .. });
+                    let paired = v.items.get(&id).is_some_and(|it| {
+                        it.history.iter().any(|x| {
+                            x.meta.rc == h.meta.rc
+                                && match &x.ev {
+                                    LinkAdded { link: l } | LinkRemoved { link: l } => {
+                                        l.ty == link.ty
+                                            && matches!(x.ev, LinkAdded { .. }) != added
+                                            && l.meta
+                                                .as_ref()
+                                                .and_then(|m| m.get("filename"))
+                                                .and_then(Value::as_str)
+                                                == name
+                                    }
+                                    _ => false,
+                                }
+                        })
+                    });
+                    o["action"] = json!(match (paired, added) {
+                        (true, _) => "revise",
+                        (false, true) => "attach",
+                        (false, false) => "detach",
+                    });
+                }
                 if let Some(r) = v
                     .links
                     .records()
@@ -1739,4 +1985,36 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// A refusal's text for the log feed (FT-900): at most 100 characters,
+/// control characters cleaned, and every quoted part (`"..."`, `'...'`)
+/// replaced by `"..."` since it may hold what the caller sent.
+fn short_message(m: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for c in m.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                    out.push_str("...");
+                    out.push('"');
+                }
+            }
+            None if c == '"' => {
+                quote = Some('"');
+                out.push('"');
+            }
+            None if c == '\'' && out.chars().last().is_none_or(|p| !p.is_alphanumeric()) => {
+                quote = Some('\'');
+                out.push('"');
+            }
+            None => out.push(if c.is_control() { ' ' } else { c }),
+        }
+    }
+    if quote.is_some() {
+        out.push_str("...\"");
+    }
+    out.chars().take(100).collect()
 }

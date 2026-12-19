@@ -229,6 +229,7 @@ pub fn brief_file(
         keys: c.keys.clone(),
         periscope_state: c.periscope_state.clone(),
         portal_origin: c.portal_origin.clone(),
+        open_pr_cap: c.open_pr_cap,
     }
 }
 

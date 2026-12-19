@@ -101,6 +101,14 @@ pub enum Op {
     /// Remove an attachment by its link record, `LK-n`: an unlink that
     /// refuses any link that is not an `attachment`.
     Detach { link: u64 },
+    /// `detach` by the item and the file (blob id or filename), the way
+    /// `attach` names it (FT-995): resolved to the one attachment record
+    /// when planned
+    DetachFile {
+        id: u64,
+        blob: Option<String>,
+        filename: Option<String>,
+    },
     /// Replace an attached file with a new version (the viewer's save,
     /// F-024): the `attachment` link `link` must still hold the blob `from`
     /// (else `conflict`: the file changed since it was read); it is removed
@@ -539,15 +547,22 @@ pub fn fmt_id_kind(_schema: &dyn Schema, _kind: &str, id: u64) -> String {
 /// `FT-12` to the internal id, checking that the prefix is one this schema
 /// numbers under (or an old prefix it still accepts, like `T` for `FT`).
 pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
+    // an id as typed (` ft-336 `) reads as FT-336 everywhere (FT-940)
+    let s = s.trim();
     let Some((p, n)) = s.rsplit_once('-') else {
         return Err(format!(
             "{s:?} is not an item id like {}",
             example_id(schema)
         ));
     };
+    let upper = p.to_ascii_uppercase();
     let prefix = if schema.prefix_known(p) {
         p.to_owned()
+    } else if schema.prefix_known(&upper) {
+        upper
     } else if let Some(now) = schema.legacy_prefix(p) {
+        now
+    } else if let Some(now) = schema.legacy_prefix(&upper) {
         now
     } else {
         return Err(format!(
@@ -573,6 +588,30 @@ pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
         .parse::<u64>()
         .map_err(|_| format!("{s:?} is not an item id"))?;
     crate::ids::make_id(&prefix, num).ok_or_else(|| format!("{s:?} is not an item id"))
+}
+
+/// The id and version an op was sent with, when they look like ones (an id
+/// of letters, digits and a dash, or a `$handle`; `v:3`), else `FT-1` and
+/// `v:1`: the example in a fix is the caller's own item (FT-1078).
+fn sent_example(o: &serde_json::Map<String, Value>) -> (String, String) {
+    let id = o
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 40
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '$' | '_'))
+        })
+        .unwrap_or("FT-1")
+        .to_owned();
+    let v = o
+        .get("expected_version")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() <= 12 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == ':'))
+        .unwrap_or("v:1")
+        .to_owned();
+    (id, v)
 }
 
 fn example_id(schema: &dyn Schema) -> String {
@@ -1868,6 +1907,9 @@ impl<'a> Parser<'a> {
                     (self.id_of(o, "id", path), self.expected_of(o, path, true))
                 };
                 let mut set = self.fields_of(o.get("set"), &format!("{path}/set"));
+                // the id and version the caller sent, for an example that
+                // is theirs to copy (FT-1078)
+                let (ex_id, ex_v) = sent_example(o);
                 // FT-660: append_body sits beside set, not inside it
                 if set.remove("append_body").is_some() {
                     self.problems.push(
@@ -1876,7 +1918,7 @@ impl<'a> Parser<'a> {
                             "invalid_argument",
                             "append_body is not a field: it goes beside set, not inside it",
                         )
-                        .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"append_body\":\"text to add\"}"),
+                        .fix(format!("{{\"op\":\"update\",\"id\":\"{ex_id}\",\"expected_version\":\"{ex_v}\",\"append_body\":\"text to add\"}}")),
                     );
                 }
                 // FT-995: the parent is not a field; op move changes it
@@ -1950,7 +1992,7 @@ impl<'a> Parser<'a> {
                 {
                     self.problems.push(
                         Problem::new(path, "invalid_argument", "an update must set or unset at least one field")
-                            .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"set\":{\"status\":\"doing\"}}"),
+                            .fix(format!("{{\"op\":\"update\",\"id\":\"{ex_id}\",\"expected_version\":\"{ex_v}\",\"set\":{{\"status\":\"doing\"}}}}")),
                     );
                 }
                 if let Some(k) = set.keys().find(|k| unset.contains(k)) {
@@ -2246,10 +2288,60 @@ impl<'a> Parser<'a> {
                 }
             }
             "detach" => {
-                // {"op":"detach","link":"LK-7"}
-                self.only_keys(o, &["op", "link"], path);
-                let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
-                Op::Detach { link }
+                // {"op":"detach","link":"LK-7"}, or by the item and the
+                // file as attach names them: {"op":"detach","id":"FT-3",
+                // "blob":"blob:sha256:<hex>"} (or "filename", FT-995)
+                if o.contains_key("link") {
+                    self.only_keys(o, &["op", "link"], path);
+                    let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
+                    Op::Detach { link }
+                } else {
+                    self.only_keys(o, &["op", "id", "blob", "filename"], path);
+                    if !o.contains_key("id") {
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/link"),
+                                "invalid_argument",
+                                "detach names the attachment by link (LK-n), or by id plus blob or filename",
+                            )
+                            .fix("{\"op\":\"detach\",\"link\":\"LK-7\"} or {\"op\":\"detach\",\"id\":\"FT-3\",\"blob\":\"blob:sha256:<64 hex>\"}"),
+                        );
+                        return None;
+                    }
+                    let id = self.id_of(o, "id", path);
+                    let blob = match o.get("blob") {
+                        None => None,
+                        Some(v) => match v.as_str().map(LRef::parse) {
+                            Some(Ok(r @ LRef::Blob(_))) => Some(r.to_string()),
+                            _ => {
+                                self.bad(
+                                    &format!("{path}/blob"),
+                                    "blob is the id upload returned, like blob:sha256:<64 hex>",
+                                );
+                                None
+                            }
+                        },
+                    };
+                    let filename = o.get("filename").and_then(Value::as_str).map(str::to_owned);
+                    if o.get("filename").is_some_and(|v| !v.is_string()) {
+                        self.bad(&format!("{path}/filename"), "filename must be text");
+                        return None;
+                    }
+                    if blob.is_none() && filename.is_none() {
+                        if !o.contains_key("blob") {
+                            self.bad(
+                                &format!("{path}/blob"),
+                                "say which file: blob (the id upload returned) or filename",
+                            );
+                        }
+                        return None;
+                    }
+                    Op::DetachFile {
+                        id: id?,
+                        blob,
+                        filename,
+                    }
+                }
             }
             "revise" => {
                 // {"op":"revise","link":"LK-7","from":"blob:sha256:<old>",
@@ -3268,6 +3360,9 @@ struct Sim<'a> {
     base_new: Vec<Vec<(String, Tgt)>>,
     /// link records removed so far in this batch
     unlinked: BTreeSet<u64>,
+    /// links removed by id, type and target so far (FT-971): the same one
+    /// twice is one unlink with a warning, not a refusal
+    unlinked_pairs: BTreeSet<(u64, String, u64)>,
     /// stale ops planned again on the head
     replanned: Vec<Replanned>,
     /// the caller is the owner (TRON's verified principal, never the ops)
@@ -3981,6 +4076,25 @@ impl<'a> Sim<'a> {
         out
     }
 
+    /// The refusal of a change to a closed item (FT-1064): why the rule
+    /// stands, and the exact reopen call as a machine-readable `reopen`.
+    fn closed_refusal(&mut self, id: u64, path: &str) -> Problem {
+        let label = self.id_s(id);
+        let v = self.state(id).map(|s| s.version).unwrap_or(0);
+        let reopen = json!({"op": "reopen", "id": label, "expected_version": format!("v:{v}")});
+        Problem::new(
+            format!("{path}/id"),
+            "illegal_state",
+            format!(
+                "{label} is closed and cannot be changed: a closed item keeps its close time and resolution, so only a reopen lifts the lock"
+            ),
+        )
+        .fix(format!(
+            "reopen it first (plan {{\"ops\":[{reopen}]}}), make the change, then close it again"
+        ))
+        .extra(json!({"reopen": reopen}))
+    }
+
     /// Guard for an op that takes no version: exists, writable, nothing read.
     fn target_free(&mut self, id: u64, path: &str, allow_closed: bool) -> bool {
         if !self.exists_r(id, &format!("{path}/id"), false) {
@@ -3988,10 +4102,8 @@ impl<'a> Sim<'a> {
         }
         let _ = self.state(id);
         if !allow_closed && self.closed(id) {
-            self.errp(
-                Problem::new(format!("{path}/id"), "illegal_state", format!("{} is closed and cannot be changed", self.id_s(id)))
-                    .fix("reopen it first: {\"op\":\"reopen\",\"id\":\"..\",\"expected_version\":\"..\"}"),
-            );
+            let p = self.closed_refusal(id, path);
+            self.errp(p);
             return false;
         }
         self.gate(id, &format!("{path}/id"))
@@ -4014,10 +4126,8 @@ impl<'a> Sim<'a> {
             return false;
         }
         if !allow_closed && self.closed(id) {
-            self.errp(
-                Problem::new(format!("{path}/id"), "illegal_state", format!("{} is closed and cannot be changed", self.id_s(id)))
-                    .fix("reopen it first: {\"op\":\"reopen\",\"id\":\"..\",\"expected_version\":\"..\"}"),
-            );
+            let p = self.closed_refusal(id, path);
+            self.errp(p);
             return false;
         }
         self.gate(id, &format!("{path}/id"))
@@ -4079,6 +4189,9 @@ impl<'a> Sim<'a> {
                 } => self.link(i, path, from, *expected, ty, to, extra),
                 Op::UnlinkLk { link } => self.unlink_lk(i, path, *link),
                 Op::Detach { link } => self.detach(i, path, *link),
+                Op::DetachFile { id, blob, filename } => {
+                    self.detach_file(i, path, *id, blob.as_deref(), filename.as_deref())
+                }
                 Op::Revise { link, from, blob } => self.revise(i, path, *link, from, blob),
                 Op::Unlink {
                     id,
@@ -4302,7 +4415,20 @@ impl<'a> Sim<'a> {
         self.warnings.extend(filled);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
-        let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
+        // FT-959: a field naming an item this batch created earlier by its
+        // handle is checked as the id that item would get; the stored field
+        // keeps the handle, which the commit turns into the real id
+        let mut checked = fields.clone();
+        for v in checked.values_mut() {
+            if let Value::String(s) = v
+                && s.starts_with('$')
+                && let Some(&k) = self.handles.get(s.as_str())
+                && let Some(n) = self.would_assign(k)
+            {
+                *s = crate::ids::display(n);
+            }
+        }
+        let probs = validate_fields(self.schema, &ks, &checked, &format!("{path}/fields"), true);
         self.r.problems.extend(probs);
         if let Some(h) = handle
             && self.handles.contains_key(h)
@@ -4331,14 +4457,18 @@ impl<'a> Sim<'a> {
                 } else if let Tgt::Item(pid) = t
                     && self.closed(pid)
                 {
-                    self.err(
-                        format!("{path}/parent"),
-                        "illegal_state",
+                    let msg = if self.closed_from.contains_key(&pid) {
+                        format!(
+                            "{} is closed earlier in this plan; put the create before the close, or choose another parent",
+                            self.id_s(pid)
+                        )
+                    } else {
                         format!(
                             "{} is closed; reopen it or choose another parent",
                             self.id_s(pid)
-                        ),
-                    );
+                        )
+                    };
+                    self.err(format!("{path}/parent"), "illegal_state", msg);
                 }
             }
         }
@@ -5111,7 +5241,10 @@ impl<'a> Sim<'a> {
         }
         // FT-1073: starting work on a ticket that open work still blocks
         if let Some(Value::String(st)) = set.get("status")
-            && matches!(st.as_str(), "doing" | "in_progress")
+            && matches!(
+                st.as_str(),
+                "doing" | "in_progress" | "fixing" | "exploring" | "researching" | "active"
+            )
             && it.fields.get("status") != set.get("status")
         {
             let blockers: Vec<String> = self
@@ -5633,7 +5766,9 @@ impl<'a> Sim<'a> {
 
     fn mv(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, parent: &Option<Ref>) {
         self.add_count("move");
-        if !self.target(id, expected, path, vec!["/parent".into()], false) {
+        // a closed item may be filed under a parent (FT-1064): the close time
+        // and resolution stay
+        if !self.target(id, expected, path, vec!["/parent".into()], true) {
             return;
         }
         let it = self.state(id).cloned().unwrap();
@@ -5673,10 +5808,20 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 if self.closed(pid) {
-                    self.err(
-                        format!("{path}/parent"),
-                        "illegal_state",
-                        format!("{} is closed", self.id_s(pid)),
+                    // closed by this very plan: the read shows it open (FT-1064)
+                    let (msg, fix) = if self.closed_from.contains_key(&pid) {
+                        (
+                            format!("{} is closed earlier in this plan", self.id_s(pid)),
+                            "put the move before the close, or choose another parent",
+                        )
+                    } else {
+                        (
+                            format!("{} is closed", self.id_s(pid)),
+                            "reopen it or choose another parent",
+                        )
+                    };
+                    self.errp(
+                        Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix),
                     );
                     return;
                 }
@@ -5819,16 +5964,16 @@ impl<'a> Sim<'a> {
                 // an item this same plan closes (open in the store) still
                 // takes links: a plan's order must not matter, and a close
                 // as duplicate wants its duplicates link (FT-611)
-                let open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
+                // a closed item takes links too (FT-1064)
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
                         Some(e).filter(|e| *e != 0),
                         path,
                         vec!["/links".into()],
-                        open_in_store,
+                        true,
                     ),
-                    None => self.target_free(*id, path, open_in_store),
+                    None => self.target_free(*id, path, true),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
@@ -5959,7 +6104,27 @@ impl<'a> Sim<'a> {
             row["note"] = json!(n);
         }
         if ext.is_some() {
-            row["unverified"] = json!(true);
+            // an attachment of an uploaded file reads as an attach, with
+            // its file name, and is checked against the store (FT-995)
+            let known_blob = ty == crate::model::ATTACHMENT
+                && ext.is_some_and(|e| match LRef::parse(e) {
+                    Ok(LRef::Blob(h)) => self.view.blobs.contains_key(&h),
+                    _ => false,
+                });
+            if ty == crate::model::ATTACHMENT && extra.to_ext.is_some() {
+                row["op"] = json!("attach");
+                if let Some(f) = extra
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("filename"))
+                    .and_then(Value::as_str)
+                {
+                    row["filename"] = json!(f);
+                }
+            }
+            if !known_blob {
+                row["unverified"] = json!(true);
+            }
         }
         self.preview.push(row);
     }
@@ -5969,13 +6134,31 @@ impl<'a> Sim<'a> {
         // links are records with no version of their own; a version sent for
         // the source item is checked, as for a link, never ignored (FT-610)
         let ok = match expected.filter(|e| *e != 0) {
-            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], false),
-            None => self.target_free(id, path, false),
+            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], true),
+            None => self.target_free(id, path, true),
         };
         if !ok {
             return;
         }
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
+        // the same unlink twice in one plan is one unlink (FT-971)
+        if self.unlinked_pairs.contains(&(id, ty.to_owned(), to))
+            || (symmetric && self.unlinked_pairs.contains(&(to, ty.to_owned(), id)))
+        {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "duplicate_op",
+                message: format!(
+                    "{} {ty} {} is already removed by an earlier op of this plan; this one does nothing",
+                    self.id_s(id),
+                    self.id_s(to)
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+            return;
+        }
         let has = self
             .cur
             .get(&id)
@@ -6012,14 +6195,19 @@ impl<'a> Sim<'a> {
             to: Tgt::Item(dst),
         });
         // name the record this removes, when it is stored already (FT-971)
-        let lk = ref_of_id(src).and_then(|r| {
+        let found = ref_of_id(src).and_then(|r| {
             self.view
                 .links
                 .out_of(&r)
                 .into_iter()
                 .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
-                .map(|l| l.display())
+                .map(|l| (l.no, l.display()))
         });
+        self.unlinked_pairs.insert((id, ty.to_owned(), to));
+        if let Some((no, _)) = &found {
+            self.unlinked.insert(*no);
+        }
+        let lk = found.map(|(_, d)| d);
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
@@ -6056,6 +6244,78 @@ impl<'a> Sim<'a> {
         self.unlink_lk(i, path, no);
         for row in &mut self.preview[before..] {
             row["op"] = json!("detach");
+        }
+    }
+
+    /// `detach` by the item and the file (FT-995): find the one live
+    /// attachment of `id` that holds `blob` (or is named `filename`) and
+    /// detach it. Two matches by filename are refused with their LK ids.
+    fn detach_file(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        blob: Option<&str>,
+        filename: Option<&str>,
+    ) {
+        if !self.view.items.contains_key(&id) {
+            self.errp(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("{} does not exist", self.id_s(id)),
+            ));
+            return;
+        }
+        let found: Vec<u64> = ref_of_id(id)
+            .map(|r| {
+                self.view
+                    .links
+                    .out_of(&r)
+                    .into_iter()
+                    .filter(|l| {
+                        l.live()
+                            && l.ty == crate::model::ATTACHMENT
+                            && !self.unlinked.contains(&l.no)
+                            && blob.is_none_or(|b| l.to.to_string() == b)
+                            && filename.is_none_or(|f| {
+                                l.meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("filename"))
+                                    .and_then(Value::as_str)
+                                    == Some(f)
+                            })
+                    })
+                    .map(|l| l.no)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let what = blob.or(filename).unwrap_or("that file");
+        match found.as_slice() {
+            [] => self.errp(
+                Problem::new(
+                    format!("{path}/id"),
+                    "not_found",
+                    format!("{} has no attachment {what}", self.id_s(id)),
+                )
+                .fix("get the item: its attachments list each LK id; or detach by link"),
+            ),
+            [one] => self.detach(i, path, *one),
+            many => {
+                let lks: Vec<String> = many.iter().map(|n| format!("LK-{n}")).collect();
+                self.errp(
+                    Problem::new(
+                        format!("{path}/id"),
+                        "invalid_argument",
+                        format!(
+                            "{} has {} attachments matching {what}: {}",
+                            self.id_s(id),
+                            many.len(),
+                            lks.join(", ")
+                        ),
+                    )
+                    .fix("detach one by its link, {\"op\":\"detach\",\"link\":\"LK-n\"}"),
+                );
+            }
         }
     }
 
@@ -7050,6 +7310,9 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
         }
         Op::UnlinkLk { link } => json!({"op":"unlink","link":link}),
         Op::Detach { link } => json!({"op":"detach","link":link}),
+        Op::DetachFile { id, blob, filename } => {
+            json!({"op":"detach","id":id,"blob":blob,"filename":filename})
+        }
         Op::Revise { link, from, blob } => {
             json!({"op":"revise","link":link,"from":from,"blob":blob})
         }
@@ -7346,6 +7609,7 @@ fn plan_inner(
         base_items: BTreeMap::new(),
         base_new: Vec::new(),
         unlinked: BTreeSet::new(),
+        unlinked_pairs: BTreeSet::new(),
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),
@@ -7839,6 +8103,7 @@ mod tests {
             t: 0,
             agent: "a".into(),
             session: "s".into(),
+            wv: 0,
         }
     }
 
@@ -7856,12 +8121,14 @@ mod tests {
             "FT-012",
             "FT-1x",
             "AS-1",
-            "ft-1",
             "FT--1",
             "FT-9999999999999999",
         ] {
             assert!(parse_id(&s, bad).is_err(), "{bad}");
         }
+        // case and stray spaces are not an error (FT-940)
+        assert_eq!(parse_id(&s, "ft-12"), Ok(12));
+        assert_eq!(parse_id(&s, " ft-12 "), Ok(12));
         assert_eq!(fmt_id_kind(&s, "task", 12), "FT-12");
     }
 

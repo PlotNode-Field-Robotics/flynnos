@@ -101,7 +101,7 @@ fn every_write_path_carries_a_receipt_and_replays_return_the_same_one() {
     assert_eq!(again["mws"]["replayed"], true);
     assert_eq!(again["data"]["receipt"], r_cl, "claim replay");
 
-    let rel = json!({"claim": "cl-1", "token": first["data"]["token"], "idempotency_key": "key-rcpt-rel"});
+    let rel = json!({"claim": "cl-1", "token": first["data"]["token"], "disposition": "done", "idempotency_key": "key-rcpt-rel"});
     let first = ok(&c, "release", rel.clone(), &a);
     let r_rel = check(&c, &first);
     assert_eq!(

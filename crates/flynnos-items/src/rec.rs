@@ -10,6 +10,7 @@
 use crate::model::{Event, FieldMap, View, ref_of_id};
 use flynnos_links::{LinkBody, LinkExtra, LinkTable, Ref};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// One resolved effect.
@@ -165,6 +166,13 @@ pub fn resolve(
     };
     let mut created = Vec::new();
     let mut recs: Vec<WriteRec> = Vec::with_capacity(planned.effects.len());
+    // FT-959: a field of a created item may name another item of the same
+    // batch by its handle ("asset": "$a"); it is stored as that item's id
+    let handle_ids: BTreeMap<&str, u64> = planned
+        .handles
+        .iter()
+        .filter_map(|(h, i)| new_ids.get(*i).map(|id| (h.as_str(), *id)))
+        .collect();
     for e in &planned.effects {
         recs.push(match e {
             Effect::Create {
@@ -176,10 +184,19 @@ pub fn resolve(
             } => {
                 let id = new_id(*idx)?;
                 created.push((id, kind.clone()));
+                let mut f = f.clone();
+                for v in f.values_mut() {
+                    if let Value::String(s) = v
+                        && s.starts_with('$')
+                        && let Some(n) = handle_ids.get(s.as_str())
+                    {
+                        *s = crate::ids::display(*n);
+                    }
+                }
                 WriteRec::Create {
                     id,
                     kind: kind.clone(),
-                    fields: f.clone(),
+                    fields: f,
                     parent: parent.map(id_of).transpose()?,
                     links: links
                         .iter()
@@ -364,7 +381,15 @@ pub fn after_delta(
         let fid = id_of_ref(&from).ok_or("a link starts at an item")?;
         Ok((fid, id_of_ref(&to)))
     };
+    // the last event of each item in this batch (FT-1063: a status patch and
+    // the close it goes with are one version)
+    let mut last: BTreeMap<u64, Event> = BTreeMap::new();
     for (stream, ev) in evs {
+        let rides = meta.wv >= 1
+            && last
+                .get(&stream)
+                .is_some_and(|p| crate::model::rides_with(p, &ev));
+        last.insert(stream, ev.clone());
         match ev {
             Event::Created {
                 kind,
@@ -413,7 +438,9 @@ pub fn after_delta(
             }
             Event::Patched { set, unset, .. } => {
                 let it = item(&mut d, view, stream)?;
-                it.version += 1;
+                if !rides {
+                    it.version += 1;
+                }
                 for (k, x) in set {
                     it.fields.insert(k, x);
                 }
@@ -450,7 +477,9 @@ pub fn after_delta(
             }
             Event::Closed { resolution } => {
                 let it = item(&mut d, view, stream)?;
-                it.version += 1;
+                if !rides {
+                    it.version += 1;
+                }
                 it.closed = Some(Closed {
                     resolution,
                     t: meta.t,

@@ -380,6 +380,39 @@ fn a_think_block_before_the_answer_is_accepted() {
 }
 
 #[test]
+fn gemma_channel_and_thinking_blocks_are_stripped() {
+    let t = Tmp::new("gemma-think");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let raw = format!("<|channel>thought\nplan it<channel|><thinking>more</thinking>{GOOD}");
+    let (mut m, _) = mock(Ok(raw));
+    assert_eq!(kora.explain_pass(&mut m, T0), 1);
+    let v = kora.incidents_view(true, REAL, 10, T0);
+    let text = v["incidents"][0]["explain"]["text"].as_str().unwrap();
+    assert!(!text.contains("plan it") && !text.contains("more"));
+}
+
+#[test]
+fn an_unclosed_channel_block_is_no_answer() {
+    let t = Tmp::new("gemma-open");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let (mut m, _) = mock(Ok(format!("<|channel>thought {GOOD}")));
+    assert_eq!(kora.explain_pass(&mut m, T0), 0);
+}
+
+#[test]
+fn a_retired_model_waits_six_hours() {
+    let t = Tmp::new("retired");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let (mut m, _) = mock(Err(CallError::Retired));
+    assert_eq!(kora.explain_pass(&mut m, T0), 0);
+    assert_eq!(kora.explain_pending(T0 + 5 * 3_600_000), 0);
+    assert_eq!(kora.explain_pending(T0 + 7 * 3_600_000), 1);
+}
+
+#[test]
 fn a_long_think_block_does_not_sink_a_good_answer() {
     let t = Tmp::new("longthink");
     let kora = open(t.path(), on);
@@ -487,7 +520,7 @@ mod http {
         p
     }
 
-    const MODEL: &str = "@cf/qwen/qwen3-30b-a3b-fp8";
+    const MODEL: &str = "@cf/google/gemma-4-26b-a4b-it";
 
     fn routes(post_status: u16, post_body: String) -> Vec<(&'static str, String, u16, String)> {
         vec![
@@ -581,6 +614,42 @@ mod http {
     }
 
     #[test]
+    fn a_parts_reply_with_reasoning_is_accepted_and_thinking_is_off_for_gemma() {
+        let t = Tmp::new("http-parts");
+        let reply = serde_json::json!({"success": true, "result": {"choices": [
+            {"message": {"role": "assistant", "content": [
+                {"type": "reasoning", "text": "hidden plan"},
+                {"type": "text", "text": GOOD}
+            ], "reasoning_content": "x"}, "finish_reason": "stop"}
+        ]}})
+        .to_string();
+        let (base, seen) = server(routes(200, reply));
+        let tok = token_file(t.path(), 0o600);
+        let kora = open(t.path(), |c| {
+            c.explain = true;
+            c.explain_token_file = Some(tok.clone());
+        });
+        incident_on(&kora, "DV-13", &leaky("DV-13"));
+        let mut ai = WorkersAi::with_test_base(&tok, MODEL, Duration::from_secs(5), &base).unwrap();
+        assert_eq!(kora.explain_pass(&mut ai, T0), 1);
+        let v = kora.incidents_view(true, REAL, 10, T0);
+        assert!(
+            !v["incidents"][0]["explain"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hidden plan")
+        );
+        let post = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.starts_with("POST"))
+            .cloned()
+            .unwrap();
+        assert!(post.contains("\"enable_thinking\":false"));
+    }
+
+    #[test]
     fn a_reply_with_no_text_is_a_shape_error() {
         let t = Tmp::new("http-shape");
         let reply = r#"{"success":true,"result":{"choices":[{"message":{"content":null}}]}}"#;
@@ -591,6 +660,7 @@ mod http {
             title: "t".into(),
             lines: vec!["a line".into()],
             known: vec![],
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(ai.complete(&p.prompt).unwrap_err(), CallError::Shape);
@@ -598,7 +668,11 @@ mod http {
 
     #[test]
     fn refusals_map_to_waits_and_nothing_is_changed() {
-        for (status, want) in [(401, CallError::Auth), (429, CallError::Limited)] {
+        for (status, want) in [
+            (401, CallError::Auth),
+            (410, CallError::Retired),
+            (429, CallError::Limited),
+        ] {
             let t = Tmp::new("http-err");
             let (base, _) = server(routes(status, "{}".into()));
             let tok = token_file(t.path(), 0o600);
@@ -608,6 +682,7 @@ mod http {
                 title: "t".into(),
                 lines: vec!["a line".into()],
                 known: vec![],
+                ..Default::default()
             })
             .unwrap();
             assert_eq!(ai.complete(&p.prompt).unwrap_err(), want);

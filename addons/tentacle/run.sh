@@ -77,8 +77,20 @@ else
   rm -f /data/kora-ca.pem
 fi
 
+# Peer addresses whose SSH connect-and-leave lines are dropped (this home's
+# own health check). Empty: none. One address per list entry, joined by commas.
+# Read from /data/options.json with jq: bashio returned nothing for a list
+# option (FT-1134). See options.sh.
+# shellcheck source=options.sh
+. /usr/local/lib/tentacle-options.sh
+ssh_sources="$(quiet_ssh_sources_csv /data/options.json)" ||
+  { bashio::log.fatal "Cannot read quiet_ssh_sources from /data/options.json."; exit 1; }
+
+# The count only, never the addresses.
+bashio::log.info "quiet SSH sources: $(quiet_ssh_count "$ssh_sources")"
+
 /usr/local/bin/tentacle-config /etc/tentacle/tentacle.ha-app.toml /data \
-  "$device" "$url" "$pub" "$ca"
+  "$device" "$url" "$pub" "$ca" "$ssh_sources"
 /usr/local/bin/tentacle check-config --config /data/tentacle.toml
 
 # Makes the key on first use (/data/tentacle/device.key, 0600) and prints the

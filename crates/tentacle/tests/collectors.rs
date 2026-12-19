@@ -1729,6 +1729,62 @@ fn mac_system_events_match_the_mac_playbooks() {
 }
 
 #[test]
+fn the_ha_app_profile_drops_routine_supervisor_lines_and_keeps_the_rest() {
+    use kora_core::Event;
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::Config;
+
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    let j = &c.collectors.journal;
+    // The shipped template names no address.
+    assert!(j.quiet_ssh_sources.is_empty());
+    let q = Quiet::new(
+        j.quiet_units
+            .iter()
+            .chain(&j.extra_quiet_units)
+            .cloned()
+            .collect(),
+        j.quiet_lines
+            .iter()
+            .chain(&j.extra_quiet_lines)
+            .cloned()
+            .collect(),
+    );
+    let sup = |sev: Severity, msg: &str| {
+        Event::new("DV-0", Source::Journal, 1, sev, msg)
+            .with_field("identifier", "hassio_supervisor")
+    };
+    for m in [
+        "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle\u{1b}[0m",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /os/info access from aaaa1111_flynnos_tentacle",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository from https://example.test/apps",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store] Loading apps from store: 9 all - 0 new - 0 remove",
+    ] {
+        assert!(q.drops(&sup(Severity::Info, m)), "{m}");
+    }
+    for (sev, m) in [
+        (
+            Severity::Warning,
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle",
+        ),
+        (
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_other_app",
+        ),
+        (
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.store.git] Update app /data/apps/git/abcd1234 repository failed from https://example.test/apps",
+        ),
+        (
+            Severity::Error,
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.store] Loading apps from store: broken",
+        ),
+    ] {
+        assert!(!q.drops(&sup(sev, m)), "{m}");
+    }
+}
+
+#[test]
 fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     use kora_core::Event;
     use tentacle::collectors::rollup::Rollup;
@@ -1766,42 +1822,8 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     let rolled = [
         bt(),
         bt(),
-        line(
-            bms,
-            true,
-            Severity::Info,
-            "13:16:38 INFO [sampling] connected bms JbdBt(<mac>,pack_1)!",
-        ),
-        line(
-            bms,
-            true,
-            Severity::Info,
-            "13:16:38 INFO [sampling] pack_1 volt=[3300,3301,3302] temp=[20, 21]",
-        ),
-        line(
-            bms,
-            true,
-            Severity::Info,
-            "13:16:38 INFO [sampling] pack_1: BmsSampl(50%,U=52.1V,I=-1.2A,P=-62W,Q=50/100Ah,mos=nan\u{b0}C)",
-        ),
-        line(
-            bms,
-            true,
-            Severity::Info,
-            "13:16:38 INFO [sampling] JbdBt(<mac>,pack_1) times: connect=1.2s fetch=0.8s",
-        ),
-        line(
-            mq,
-            true,
-            Severity::Info,
-            "2026-01-02 03:04:05: New connection from 192.0.2.1:40000 on port 1883.",
-        ),
-        line(
-            mq,
-            true,
-            Severity::Info,
-            "2026-01-02 03:04:05: Client 192.0.2.1 [192.0.2.1:40000] disconnected: connection closed by client.",
-        ),
+        // The battery monitor's and Mosquitto's routine info lines are dropped
+        // before the roll-up (see the quiet test below).
         // Traceback body lines, printed one journal line at a time.
         line(
             bms,
@@ -1921,7 +1943,7 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     // Nothing before the window is over; then one summary per rule and source.
     assert!(r.flush("DV-0", 200_000, false).is_empty());
     let out = r.flush("DV-0", 301_000, false);
-    assert_eq!(out.len(), 8, "{out:?}");
+    assert_eq!(out.len(), 2, "{out:?}");
     let get = |name: &str| out.iter().find(|e| e.fields["rollup"] == name).unwrap();
     let b = get("bluetooth no matching connection");
     assert_eq!(b.severity, Severity::Warning);
@@ -1932,17 +1954,6 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
         b.message,
         "bluetooth no matching connection: 2 lines from bluetoothd in 300s (rolled up)"
     );
-    assert_eq!(get("battery monitor connected").severity, Severity::Info);
-    for n in [
-        "battery monitor cell volts",
-        "battery monitor sample",
-        "battery monitor timing",
-    ] {
-        assert_eq!(get(n).severity, Severity::Info);
-        assert_eq!(get(n).fields["rolled"], "1");
-    }
-    assert_eq!(get("mqtt new connection").fields["rolled"], "1");
-    assert_eq!(get("mqtt client closed").fields["rolled"], "1");
     let t = get("traceback lines");
     assert_eq!(t.severity, Severity::Notice);
     assert_eq!(t.fields["rolled"], "6");
@@ -1960,4 +1971,445 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     assert!(!none.active());
     assert!(!none.add(&bt(), 1));
     assert!(!none.add(&line(bms, true, Severity::Error, "  File \"x\""), 1));
+}
+
+#[test]
+fn the_example_config_documents_warn_only_apps_and_journal_lines_follow_it() {
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::Config;
+
+    // The shipped files name no app; the example shows the key, commented.
+    let text = std::fs::read_to_string(dist("tentacle.example.toml")).unwrap();
+    assert!(text.contains("# warn_only_apps = [\"example-media-server\""));
+    for f in ["tentacle.example.toml", "ha-app/tentacle.ha-app.toml"] {
+        let c = Config::load(&dist(f)).unwrap();
+        assert!(c.collectors.journal.warn_only_apps.is_empty(), "{f}");
+    }
+    // A device that sets it parses.
+    let c = Config::parse(
+        "device = \"x\"\n[collectors.journal]\nwarn_only_apps = [\"example-app-*\"]\n",
+    )
+    .unwrap();
+    let q = Quiet::new(Vec::new(), Vec::new())
+        .with_warn_only_apps(c.collectors.journal.warn_only_apps.clone());
+
+    // Synthetic journal entries of a container using the journald driver:
+    // the stream is error level whatever the line says; the line's own
+    // level word decides.
+    let entry = |msg: &str| {
+        let j = serde_json::json!({
+            "MESSAGE": msg,
+            "PRIORITY": "3",
+            "CONTAINER_NAME": "example-app-one",
+            "SYSLOG_IDENTIFIER": "example-app-one",
+            "_TRANSPORT": "journal",
+            "__REALTIME_TIMESTAMP": "1767323045000000",
+        });
+        journal::parse_line("DV-0", j.to_string().as_bytes())
+            .unwrap()
+            .event
+    };
+    let info = entry("2026-01-02 03:04:05 INFO request served");
+    assert_eq!(info.severity, Severity::Info);
+    assert!(q.drops(&info));
+    let warn = entry("2026-01-02 03:04:05 WARNING queue is long");
+    assert_eq!(warn.severity, Severity::Warning);
+    assert!(!q.drops(&warn));
+    let err = entry("2026-01-02 03:04:05 ERROR cannot reach database");
+    assert_eq!(err.severity, Severity::Error);
+    assert!(!q.drops(&err));
+}
+
+#[test]
+fn the_ha_app_profile_drops_what_home_assistant_logs_at_error_priority() {
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::{Config, Platform};
+
+    // The agent builds the filter like this (agent.rs): the shipped HA
+    // profile plus the app's quiet_ssh_sources option.
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    let j = &c.collectors.journal;
+    let q = Quiet::new(
+        j.quiet_units
+            .iter()
+            .chain(&j.extra_quiet_units)
+            .cloned()
+            .collect(),
+        j.quiet_lines
+            .iter()
+            .chain(&j.extra_quiet_lines)
+            .cloned()
+            .collect(),
+    )
+    .with_user_managers(j.quiet_user_managers)
+    .with_ha_app(c.platform == Platform::HaApp)
+    .with_ssh_sources(vec!["192.0.2.10".into()])
+    .with_warn_only_apps(j.warn_only_apps.clone());
+
+    // Journal entries in the shape Home Assistant's Docker journal driver
+    // writes: priority 3 (error) for every container line, the container's
+    // name as the identifier, docker.service as the unit.
+    let entry = |ident: &str, pid: &str, msg: &str| {
+        let j = serde_json::json!({
+            "MESSAGE": msg,
+            "PRIORITY": "3",
+            "SYSLOG_IDENTIFIER": ident,
+            "_SYSTEMD_UNIT": "docker.service",
+            "_PID": pid,
+            "_TRANSPORT": "journal",
+            "__REALTIME_TIMESTAMP": "1767323045000000",
+        });
+        journal::parse_line("DV-0", j.to_string().as_bytes())
+            .unwrap()
+            .event
+    };
+
+    // The SSH app's closes from the health check: dropped.
+    let ssh = entry(
+        "app_core_ssh",
+        "646",
+        "Connection closed by 192.0.2.10 port 59434 [preauth]",
+    );
+    assert_eq!(ssh.severity, Severity::Error);
+    assert!(q.drops(&ssh));
+    // The same line from another peer, or naming a user: kept.
+    for m in [
+        "Connection closed by 192.0.2.99 port 59434 [preauth]",
+        "Connection closed by authenticating user root 192.0.2.10 port 59434 [preauth]",
+    ] {
+        assert!(!q.drops(&entry("app_core_ssh", "646", m)), "{m}");
+    }
+
+    // The Tentacle app's own startup and status lines: dropped. A push
+    // failure: kept.
+    let own = "app_20a8162f_flynnos_tentacle";
+    assert!(q.drops(&entry(
+        own,
+        "1",
+        "tentacle: started: device DV-0, warn mode, collectors journal,metrics"
+    )));
+    assert!(!q.drops(&entry(
+        own,
+        "1",
+        "tentacle: push to Kora failed: connection refused"
+    )));
+
+    // Supervisor routine lines (INFO in the text): dropped. Its errors and
+    // warnings, and Core's: kept.
+    let sup = "hassio_supervisor";
+    assert!(q.drops(&entry(
+        sup,
+        "2",
+        "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.checks.base] Run check for dns_server_failed/dns_server"
+    )));
+    for (ident, m) in [
+        (
+            sup,
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.docker.manager] Can't start app",
+        ),
+        (
+            "homeassistant",
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [homeassistant.components.x] Slow update",
+        ),
+        (
+            "homeassistant",
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [homeassistant.components.x] Setup failed",
+        ),
+    ] {
+        assert!(!q.drops(&entry(ident, "2", m)), "{m}");
+    }
+}
+
+/// The HA profile's filter as the agent builds it, plus an entry maker in
+/// the shape Home Assistant's Docker journal driver writes (priority 3 for
+/// every container line, the container as identifier, `docker.service`).
+fn ha_profile_quiet() -> tentacle::collectors::quiet::Quiet {
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::config::{Config, Platform};
+
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    let j = &c.collectors.journal;
+    Quiet::new(
+        j.quiet_units
+            .iter()
+            .chain(&j.extra_quiet_units)
+            .cloned()
+            .collect(),
+        j.quiet_lines
+            .iter()
+            .chain(&j.extra_quiet_lines)
+            .cloned()
+            .collect(),
+    )
+    .with_user_managers(j.quiet_user_managers)
+    .with_ha_app(true)
+    .with_warn_only_apps(j.warn_only_apps.clone())
+}
+
+fn ha_entry(ident: &str, msg: &str) -> kora_core::Event {
+    let j = serde_json::json!({
+        "MESSAGE": msg,
+        "PRIORITY": "3",
+        "SYSLOG_IDENTIFIER": ident,
+        "_SYSTEMD_UNIT": "docker.service",
+        "_PID": "700",
+        "_TRANSPORT": "journal",
+        "__REALTIME_TIMESTAMP": "1767323045000000",
+    });
+    journal::parse_line("DV-0", j.to_string().as_bytes())
+        .unwrap()
+        .event
+}
+
+#[test]
+fn ha_profile_drops_the_tentacle_apps_own_supervisor_polls_and_nothing_else_there() {
+    let q = ha_profile_quiet();
+    let sup = |m: &str| ha_entry("hassio_supervisor", m);
+    // The seven endpoints the Tentacle polls, from the Tentacle app.
+    for ep in [
+        "/info",
+        "/host/info",
+        "/os/info",
+        "/core/info",
+        "/supervisor/info",
+        "/resolution/info",
+        "/backups/info",
+    ] {
+        let m = format!(
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] {ep} access from aaaa1111_flynnos_tentacle"
+        );
+        assert!(q.drops(&sup(&m)), "{m}");
+    }
+    // Not from the Tentacle app, an endpoint it does not poll, another
+    // identifier, or a warning or error: kept.
+    for (ident, m) in [
+        (
+            "hassio_supervisor",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from core_example",
+        ),
+        (
+            "hassio_supervisor",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /addons/aaaa1111_x/stop access from aaaa1111_flynnos_tentacle",
+        ),
+        (
+            "hassio_supervisor",
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle",
+        ),
+        (
+            "hassio_supervisor",
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle",
+        ),
+        (
+            "app_example_one",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /host/info access from aaaa1111_flynnos_tentacle",
+        ),
+    ] {
+        assert!(!q.drops(&ha_entry(ident, m)), "{ident} {m}");
+    }
+}
+
+#[test]
+fn ha_profile_drops_routine_battery_monitor_info_lines_and_keeps_its_errors() {
+    let q = ha_profile_quiet();
+    let bms = "app_0000_batmon";
+    for m in [
+        "13:16:38 INFO [sampling] connected bms JbdBt(<mac>,pack_1)!",
+        "13:16:38 INFO [sampling] pack_1 volt=[3300,3301,3302] temp=[20, 21]",
+        "13:16:38 INFO [sampling] pack_1: BmsSampl(50%,U=52.1V,I=-1.2A,P=-62W,Q=50/100Ah,mos=nan\u{b0}C)",
+        "13:16:38 INFO [sampling] JbdBt(<mac>,pack_1) times: connect=1.2s fetch=0.8s",
+        "13:16:38 INFO [sampling] JbdBt(<mac>,pack_1) device info: DeviceInfo(mf_name='Example', model_number='X1', hw_version='1')",
+        "13:16:38 INFO [bt] bt_diagnostics scan: seen rssi=-70 devices=3",
+        "13:16:38 INFO [sampling] JbdBt(<mac>,pack_1) stack: Bleak 0.22.3 BlueZ 5.72",
+    ] {
+        assert!(q.drops(&ha_entry(bms, m)), "{m}");
+    }
+    // Real problems stay: errors and warnings, by their own level word
+    // (the stream says error for all of them), and failure words.
+    for m in [
+        "13:16:40 ERROR [main] 2 exceptions occurred fetching BMSs",
+        "13:16:40 ERROR [sampling] JbdBt(<mac>,pack_1) times: connect=1.2s fetch=timeout",
+        "13:16:40 ERROR [sampling] TimeoutError: timed out reading pack_1",
+        "13:16:38 WARNING [sampling] pack_1 volt=[3300] temp=[20]",
+        "13:16:40 ERROR [bt] bt_diagnostics scan: seen rssi=-70 failed",
+        "EOFError",
+        "Traceback (most recent call last):",
+    ] {
+        assert!(!q.drops(&ha_entry(bms, m)), "{m}");
+    }
+    // The same text from another container is not touched.
+    assert!(!q.drops(&ha_entry(
+        "app_example_one",
+        "13:16:38 INFO [sampling] pack_1 volt=[3300,3301,3302] temp=[20, 21]"
+    )));
+}
+
+#[test]
+fn ha_profile_drops_routine_mosquitto_lines_and_keeps_the_rest() {
+    let q = ha_profile_quiet();
+    let mq = "app_core_mosquitto";
+    for m in [
+        "1767323045: Saving in-memory database to /data//mosquitto.db.",
+        "2026-01-02 03:04:05: New connection from 192.0.2.1:40000 on port 1883.",
+        "2026-01-02 03:04:05: Client 192.0.2.1 [192.0.2.1:40000] disconnected: connection closed by client.",
+    ] {
+        assert!(q.drops(&ha_entry(mq, m)), "{m}");
+    }
+    for m in [
+        "2026-01-02 03:04:05: Client x disconnected, not authorised.",
+        "2026-01-02 03:04:05: New connection from 192.0.2.1:40000 on port 1883 failed: timeout",
+        "2026-01-02 03:04:05: Error: Address already in use",
+        "2026-01-02 03:04:05: Socket error on client x, disconnecting.",
+        "2026-01-02 03:04:05: Saving in-memory database to /data//other.db.",
+    ] {
+        assert!(!q.drops(&ha_entry(mq, m)), "{m}");
+    }
+    assert!(!q.drops(&ha_entry(
+        "app_example_one",
+        "1767323045: Saving in-memory database to /data//mosquitto.db."
+    )));
+}
+
+#[test]
+fn ha_profile_keeps_core_errors_warnings_and_bluetooth_warnings() {
+    let q = ha_profile_quiet();
+    for (ident, m) in [
+        (
+            "homeassistant",
+            "2026-01-02 03:04:05.678 ERROR (MainThread) [androidtv.adb_manager] Failed to connect to 192.0.2.5:5555",
+        ),
+        (
+            "homeassistant",
+            "2026-01-02 03:04:05.678 WARNING (MainThread) [homeassistant.components.androidtv] Slow update",
+        ),
+        (
+            "homeassistant",
+            "\u{1b}[31m2026-01-02 03:04:05.678 ERROR (MainThread) [homeassistant.components.x] Setup failed\u{1b}[0m",
+        ),
+        (
+            "bluetoothd",
+            "src/device.c:device_bonding_failed() status 14",
+        ),
+    ] {
+        assert!(!q.drops(&ha_entry(ident, m)), "{ident} {m}");
+    }
+}
+
+/// FT-1134, end to end on synthetic data: the app's real `tentacle-config.sh`
+/// writes the profile with a `quiet_ssh_sources` option, the agent's own
+/// filter is built from that file, and the journal collector (a fake
+/// `journalctl` standing in for the host journal) reads SSH app lines shaped
+/// like the live ones: error priority, the container's name as identifier,
+/// and a MESSAGE that ends in a carriage return, which journalctl sends as a
+/// byte array. The health check's closes must not reach the sink.
+#[test]
+fn the_ha_app_config_script_and_journal_drop_the_health_checks_ssh_closes() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex, mpsc};
+    use tentacle::collectors::quiet::Quiet;
+    use tentacle::collectors::{Collector, Sink};
+    use tentacle::config::{Config, Platform};
+
+    let dir = std::env::temp_dir().join(format!("tentacle-ft1134-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. The real script, on the options an operator would set.
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../addons/tentacle/tentacle-config.sh");
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(dist("ha-app/tentacle.ha-app.toml"))
+        .arg(&dir)
+        .args(["DV-0", "https://kora.example.test:8443"])
+        .arg("0".repeat(64))
+        .args(["", "192.0.2.10"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let toml = std::fs::read_to_string(dir.join("tentacle.toml")).unwrap();
+    assert!(
+        toml.lines()
+            .any(|l| l == "quiet_ssh_sources = [\"192.0.2.10\"]"),
+        "line not written"
+    );
+
+    // 2. The agent's filter, from that file.
+    let c = Config::load(&dir.join("tentacle.toml")).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    assert_eq!(c.collectors.journal.quiet_ssh_sources, ["192.0.2.10"]);
+    let q = Quiet::from_config(&c.collectors.journal, c.platform == Platform::HaApp);
+
+    // 3. Journal entries as journalctl -o json writes them.
+    let bytes = |m: &str| {
+        m.bytes()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let entry = |ident: &str, message_json: &str, n: u32| {
+        format!(
+            "{{\"MESSAGE\":{message_json},\"PRIORITY\":\"3\",\"SYSLOG_IDENTIFIER\":\"{ident}\",\
+             \"CONTAINER_NAME\":\"{ident}\",\"_SYSTEMD_UNIT\":\"docker.service\",\"_PID\":\"646\",\
+             \"_TRANSPORT\":\"journal\",\"__CURSOR\":\"s=1;i={n}\",\"__REALTIME_TIMESTAMP\":\"1767323045000000\"}}"
+        )
+    };
+    let closed = "Connection closed by 192.0.2.10 port 41548 [preauth]";
+    let lines = [
+        // The live shape: bytes, ending in CR.
+        entry(
+            "app_core_ssh",
+            &format!("[{}]", bytes(&format!("{closed}\r"))),
+            1,
+        ),
+        // Text, ending in a space.
+        entry("app_core_ssh", &format!("\"{closed} \""), 2),
+        // Text, no trailing character.
+        entry("app_core_ssh", &format!("\"{closed}\""), 3),
+        // Another peer: kept.
+        entry(
+            "app_core_ssh",
+            "\"Connection closed by 192.0.2.99 port 41548 [preauth] \"",
+            4,
+        ),
+    ];
+    let fake = dir.join("journalctl");
+    let mut body = String::from("#!/bin/sh\n");
+    for l in &lines {
+        body.push_str(&format!("echo '{l}'\n"));
+    }
+    std::fs::write(&fake, body).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (tx, rx) = mpsc::sync_channel(16);
+    let mut sink = Sink::new(
+        "journal",
+        "DV-0",
+        600,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::default()),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut j = journal::Journal::new(
+        fake.display().to_string(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_quiet(q);
+    assert_eq!(j.run(&mut sink).unwrap_err(), "journalctl exited");
+    let got: Vec<String> = rx.try_iter().map(|r| r.event.message).collect();
+    assert_eq!(
+        got,
+        ["Connection closed by 192.0.2.99 port 41548 [preauth] "],
+        "only the other peer's line is forwarded, text unchanged"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

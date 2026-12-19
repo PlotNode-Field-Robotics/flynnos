@@ -1520,6 +1520,10 @@ where
             ));
         }
         let mut problems = Vec::new();
+        // FT-1062: a claim already released is not a fault of the batch (a
+        // single release of it answers no_change): it is left out, once its
+        // token has been checked like any other
+        let mut already = Vec::new();
         for (i, (claim, token)) in claims.iter().enumerate() {
             if claims[..i].iter().any(|(c, _)| c == claim) {
                 problems.push(Problem::new(
@@ -1528,16 +1532,27 @@ where
                     format!("cl-{claim} appears twice in this call"),
                 ));
             } else if let Err(f) = self.release_check(&g, *claim, token.as_deref(), how) {
-                problems.push(Problem::new(format!("/claims/{i}"), f.code, f.message));
+                if f.code == "illegal_state" && f.message.ends_with("is already released") {
+                    already.push(*claim);
+                } else {
+                    problems.push(Problem::new(format!("/claims/{i}"), f.code, f.message));
+                }
             }
         }
         if !problems.is_empty() {
             return Err(batch_failure(problems));
         }
-        let evs = claims
+        let evs: Vec<_> = claims
             .iter()
+            .filter(|(c, _)| !already.contains(c))
             .map(|(c, _)| (CLAIM_BASE + c, Self::release_event(*c, how)))
             .collect();
+        if evs.is_empty() {
+            return Err(Failure::new(
+                "illegal_state",
+                "every claim named is already released",
+            ));
+        }
         self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
 
@@ -1874,6 +1889,7 @@ where
             t: now,
             agent: actor.agent.clone(),
             session: actor.session.clone(),
+            wv: 1,
         };
         let mut ver = g.stream_ver.clone();
         let mut touched = BTreeMap::new();
@@ -1901,13 +1917,30 @@ where
                 });
             };
         let mut link_streams: Vec<u64> = Vec::new();
+        // the version each item is left at, as the projection folds it (a
+        // status with its close or reopen is one version, FT-1063); the raw
+        // per-event stream numbers in `ver` count both
+        let mut shown: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut prev: BTreeMap<u64, Event> = BTreeMap::new();
         for (stream, ev) in evs {
             let is_link =
                 crate::ids::split_id(stream).is_some_and(|(p, _)| p == flynnos_links::LINK_PREFIX);
             let is_item = stream < CLAIM_BASE && !is_link;
+            if is_item {
+                let at = shown
+                    .entry(stream)
+                    .or_insert_with(|| g.view.items.get(&stream).map_or(0, |it| it.version));
+                let rides = prev
+                    .get(&stream)
+                    .is_some_and(|p| crate::model::rides_with(p, &ev));
+                if !rides {
+                    *at += 1;
+                }
+                prev.insert(stream, ev.clone());
+            }
             push(stream, ev, &mut ver, &mut drafts);
             if is_item {
-                touched.insert(stream, ver[&stream]);
+                touched.insert(stream, shown[&stream]);
             } else if is_link && !link_streams.contains(&stream) {
                 // a link record changes neither end's version; it is listed
                 // on its own

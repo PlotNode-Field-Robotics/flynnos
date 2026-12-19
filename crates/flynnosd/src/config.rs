@@ -58,6 +58,7 @@
 //! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
 //! periscope_state = "/var/lib/flynnos-periscope/state.json"  # absent = no `github` block in brief
 //! portal_origin = "https://portal.example"  # the Portal's origin for the MCP cockpit's links; absent = no links
+//! open_pr_cap = 0                   # 0 = off; N = refuse new build claims while more than N pull requests are open
 //!
 //! [records]                         # the record types (checkpoints, rules, imports)
 //! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
@@ -131,6 +132,10 @@ pub struct Sextant {
     /// cockpit links to. Owner config, so one client's environment cannot
     /// set the links every client of the shared hub sees. `None`: no links.
     pub portal_origin: Option<String>,
+    /// FT-1130 (Bosun): refuse a new claim on a build ticket while more than
+    /// this many pull requests are open in the repositories PERISCOPE watches.
+    /// `0`: off (the default).
+    pub open_pr_cap: u32,
 }
 
 impl Default for Sextant {
@@ -155,6 +160,7 @@ impl Default for Sextant {
             key_expires: Vec::new(),
             periscope_state: None,
             portal_origin: None,
+            open_pr_cap: 0,
         }
     }
 }
@@ -353,6 +359,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # ssh_identity = \"warn\"           # off | warn | enforce: the SSH key check
 # periscope_state = \"/var/lib/flynnos-periscope/state.json\"  # GitHub in brief; absent = off
 # portal_origin = \"https://portal.example\"  # the MCP cockpit's Portal links; absent = none
+# open_pr_cap = 0                   # 0 = off; N = no new build claims while more than N PRs are open
 # [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
 # code = \"SHA256:...\"
 # [sextant.ssh_expires]              # agent = YYYY-MM-DD a worker key stops working
@@ -1065,6 +1072,14 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         }
         c.portal_origin = Some(o);
     }
+    c.open_pr_cap = ranged(
+        &mut t,
+        "open_pr_cap",
+        "sextant.open_pr_cap",
+        0,
+        1000,
+        c.open_pr_cap,
+    )?;
     no_leftovers(&t, "sextant.")?;
     Ok(c)
 }
@@ -1853,6 +1868,15 @@ mod tests {
     #[test]
     fn empty_is_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    /// FT-1130: the open-PR cap is off by default and a small number.
+    #[test]
+    fn open_pr_cap_is_off_by_default_and_ranged() {
+        assert_eq!(Config::parse("").unwrap().sextant.open_pr_cap, 0);
+        let c = Config::parse("[sextant]\nopen_pr_cap = 8\n").unwrap();
+        assert_eq!(c.sextant.open_pr_cap, 8);
+        assert!(Config::parse("[sextant]\nopen_pr_cap = 5000\n").is_err());
     }
 
     #[test]

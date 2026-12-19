@@ -199,13 +199,11 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
     assert_eq!(f["versions"], 5, "{f}");
     assert!(f.get("prunable").is_none());
     assert_eq!(f["current"]["link"], newest.as_str());
-    // nothing left to prune
+    // nothing left to prune: not a refusal, the op answers no_change and
+    // the rest of the plan still runs (FT-1064)
     let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
-    assert!(err, "{sc}");
-    // FT-1064: said as nothing to do, not as a missing item to search for
-    let text = sc.to_string();
-    assert!(text.contains("nothing to prune"), "{sc}");
-    assert!(!text.contains("title"), "{sc}");
+    assert!(!err, "{sc}");
+    assert!(sc.to_string().contains("no_change"), "{sc}");
     // the claim's keys sent flat get one pointer to the claim shape
     let (sc, err, _) = t.call(
         "plan",
@@ -286,6 +284,20 @@ fn version_rows_carry_t_local() {
     let row = &r["fields"]["versions"][0];
     assert!(row["at"].is_number(), "{r}");
     assert!(row["t_local"].is_string(), "{r}");
+}
+
+#[test]
+fn landing_recent_rows_carry_t_local() {
+    // FT-961: the landing's recent rows give the time in the home zone too
+    let t = boot("rtl");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-rtl001",
+    );
+    let l = get(&t, "@codex", "full");
+    let row = &l["fields"]["recent"][0];
+    assert!(row["at"].is_number(), "{l}");
+    assert!(row["t_local"].is_string(), "{l}");
 }
 
 /// FT-1072: the work view, the read apply offers after writing a page,

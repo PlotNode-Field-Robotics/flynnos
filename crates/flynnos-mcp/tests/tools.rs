@@ -535,6 +535,22 @@ fn leases_expire_and_stale_generations_are_refused() {
     t.clock.advance(31_000);
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "claim_expired");
+    // FT-1062: nobody holds the item now, so the first way on is to drop the claim
+    assert!(
+        sc["error"]["legal_next"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("without the claim"),
+        "{sc}"
+    );
+    // a replay of the claim call after the lease ended says so
+    let late = t.ok(
+        "claim",
+        json!({"ids": ["FT-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
+        &a,
+    );
+    assert_eq!(late["data"]["claim_state"], "expired", "{late}");
+    assert!(late["data"].get("token").is_none(), "{late}");
     // B takes it over: generation 2
     let c2 = t.ok(
         "claim",
@@ -542,6 +558,19 @@ fn leases_expire_and_stale_generations_are_refused() {
         &b,
     );
     assert_eq!(c2["data"]["generations"]["FT-1"], 2);
+    // FT-1074: B is told it took over another session's lapsed lease
+    assert_eq!(c2["data"]["took_over"][0]["claim"], "cl-1", "{c2}");
+    assert_eq!(c2["data"]["took_over"][0]["item"], "FT-1", "{c2}");
+    // and a replay says whose call it describes
+    let again = t.ok(
+        "claim",
+        json!({"ids": ["FT-1"], "idempotency_key": "key-claim-b1"}),
+        &b,
+    );
+    assert!(
+        again["data"]["first_call"]["session"].is_string(),
+        "{again}"
+    );
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "stale_generation");
     // FT-1074: the holder block as locked gives it, and no plain claim again
@@ -562,13 +591,13 @@ fn leases_expire_and_stale_generations_are_refused() {
     // a wrong token is not permitted; release with the right one frees the item
     let (sc, _, _) = t.call(
         "release",
-        json!({"claim": "cl-2", "token": "nope", "idempotency_key": "key-rel-0001"}),
+        json!({"disposition":"done","claim": "cl-2", "token": "nope", "idempotency_key": "key-rel-0001"}),
         &b,
     );
     assert_eq!(sc["mws"]["code"], "not_permitted");
     t.ok(
         "release",
-        json!({"claim": "cl-2", "token": c2["data"]["token"], "idempotency_key": "key-rel-0002"}),
+        json!({"disposition":"done","claim": "cl-2", "token": c2["data"]["token"], "idempotency_key": "key-rel-0002"}),
         &b,
     );
     t.apply_ops(
@@ -775,7 +804,7 @@ fn read_only_mode_blocks_every_write_and_identity_is_required() {
         ),
         (
             "release",
-            json!({"claim": "cl-1", "token": "x", "idempotency_key": "key-ro-00003"}),
+            json!({"disposition":"done","claim": "cl-1", "token": "x", "idempotency_key": "key-ro-00003"}),
         ),
         (
             "comment",
@@ -848,7 +877,7 @@ fn claim_replay_token_and_no_tokenless_release_over_mcp() {
     assert!(r["data"].get("token").is_none());
     let (sc, _, _) = t.call(
         "release",
-        json!({"claim": "cl-1", "idempotency_key": "key-rel-nt-01"}),
+        json!({"disposition":"done","claim": "cl-1", "idempotency_key": "key-rel-nt-01"}),
         &b,
     );
     assert_eq!(sc["mws"]["code"], "not_permitted");
@@ -856,14 +885,14 @@ fn claim_replay_token_and_no_tokenless_release_over_mcp() {
     // never the owner: the holder is refused too (tickets spec §8.2.2)
     let (sc, _, _) = t.call(
         "release",
-        json!({"claim": "cl-1", "idempotency_key": "key-rel-nt-02"}),
+        json!({"disposition":"done","claim": "cl-1", "idempotency_key": "key-rel-nt-02"}),
         &a,
     );
     assert_eq!(sc["mws"]["code"], "not_permitted");
     // with the token it goes, with a reason kept in history
     t.ok(
         "release",
-        json!({"claim": "cl-1", "token": token, "reason": "done for now", "idempotency_key": "key-rel-nt-03"}),
+        json!({"disposition":"done","claim": "cl-1", "token": token, "reason": "done for now", "idempotency_key": "key-rel-nt-03"}),
         &a,
     );
     assert_eq!(
@@ -1113,16 +1142,17 @@ fn claim_three(t: &T, a: &Ident) -> Vec<(String, String)> {
 fn release_batch_is_all_or_nothing() {
     let (t, a) = seeded();
     let cl = claim_three(&t, &a);
-    // the middle one is already released: nothing else may be released
+    // the middle one is already released (FT-1062: that alone is not a
+    // fault); the wrong token and the repeat still refuse the whole batch
     t.ok(
         "release",
-        json!({"claim": cl[1].0, "token": cl[1].1, "idempotency_key": "key-rbatch-001"}),
+        json!({"disposition":"done","claim": cl[1].0, "token": cl[1].1, "idempotency_key": "key-rbatch-001"}),
         &a,
     );
     let m0 = t.ok("brief", json!({}), &a)["marker"].clone();
     let (sc, err, _) = t.call(
         "release",
-        json!({"claims": [
+        json!({"disposition":"done","claims": [
             {"claim": cl[0].0, "token": cl[0].1},
             {"claim": cl[1].0, "token": cl[1].1},
             {"claim": cl[2].0, "token": "wrong"},
@@ -1138,7 +1168,7 @@ fn release_batch_is_all_or_nothing() {
         .iter()
         .map(|p| p["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, ["/claims/1", "/claims/2", "/claims/3"]);
+    assert_eq!(paths, ["/claims/2", "/claims/3"]);
     assert_eq!(t.ok("brief", json!({}), &a)["marker"], m0);
     let g = t.ok("get", json!({"ids": ["FT-2", "FT-4"], "view": "work"}), &a);
     assert!(
@@ -1153,7 +1183,7 @@ fn release_batch_releases_all_and_replays() {
     let cl = claim_three(&t, &a);
     let args = json!({"claims": [
         {"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[1].0, "token": cl[1].1}, {"claim": cl[2].0, "token": cl[2].1}],
-        "idempotency_key": "key-rbatch-003"});
+        "disposition": "done", "idempotency_key": "key-rbatch-003"});
     let r = t.ok("release", args.clone(), &a);
     assert_eq!(r["data"]["released"].as_array().unwrap().len(), 3);
     assert_eq!(r["data"]["ledger"]["records"], 5);
@@ -1171,15 +1201,19 @@ fn release_batch_releases_all_and_replays() {
     let b = who("b");
     let (sc, err, _) = t.call(
         "release",
-        json!({"claims": [{"claim": "cl-1"}], "idempotency_key": "key-rbatch-004"}),
+        json!({"disposition":"done","claims": [{"claim": "cl-1"}], "idempotency_key": "key-rbatch-004"}),
         &b,
     );
     assert!(err);
     assert!(sc["error"]["problems"][0]["code"].is_string());
     // one form at a time
-    let (_, err, _) = t.call("release", json!({"claim": "cl-1", "claims": [{"claim": "cl-2"}], "idempotency_key": "key-rbatch-005"}), &a);
+    let (_, err, _) = t.call("release", json!({"disposition":"done","claim": "cl-1", "claims": [{"claim": "cl-2"}], "idempotency_key": "key-rbatch-005"}), &a);
     assert!(err);
-    let (_, err, _) = t.call("release", json!({"idempotency_key": "key-rbatch-006"}), &a);
+    let (_, err, _) = t.call(
+        "release",
+        json!({"disposition":"done","idempotency_key": "key-rbatch-006"}),
+        &a,
+    );
     assert!(err);
 }
 
@@ -1396,7 +1430,7 @@ fn batch_reads_stay_within_the_budget() {
 fn replayed_batch_release_and_comment_name_what_the_first_call_did() {
     let (t, a) = seeded();
     let cl = claim_three(&t, &a);
-    let args = json!({"claims": [{"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[2].0, "token": cl[2].1}], "idempotency_key": "key-rbatch-rp1"});
+    let args = json!({"claims": [{"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[2].0, "token": cl[2].1}], "disposition": "done", "idempotency_key": "key-rbatch-rp1"});
     let first = t.ok("release", args.clone(), &a);
     let again = t.ok("release", args, &a);
     assert_eq!(again["mws"]["replayed"], true);

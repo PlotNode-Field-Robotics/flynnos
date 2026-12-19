@@ -384,6 +384,83 @@ fn a_refused_call_with_a_problem_logs_its_argument_path_not_the_value() {
 }
 
 #[test]
+fn a_failed_query_of_a_find_batch_and_the_session_reach_the_feed() {
+    // FT-900: the call itself succeeds, one query of it does not
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "find",
+        json!({
+            "session": "s-test-1",
+            "queries": [
+                {"kinds": ["asset"]},
+                {"filter": {"no_such_key": "SYNTHETIC-VAL"}}
+            ]
+        }),
+    );
+    assert!(!err, "the batch is answered");
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let entries = sc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{sc}");
+    let f = &entries[0]["fields"];
+    assert_eq!(f["tool"], "find");
+    assert_eq!(f["session"], "s-test-1");
+    assert!(
+        f["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("/queries/1")),
+        "{f}"
+    );
+    assert!(!text.contains("SYNTHETIC-VAL"));
+    // FT-900: a short message with the problem, no value
+    let m = f["message"].as_str().unwrap_or("");
+    assert!(m.contains("unknown filter key"), "{f}");
+    assert!(m.len() <= 100, "{f}");
+}
+
+#[test]
+fn a_failed_kind_in_a_find_batch_is_logged_with_a_message_and_no_value() {
+    // FT-900: find kinds ["Rule"] fails alone; the line says why, not what was sent
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "find",
+        json!({"queries": [{"kinds": ["SYNTHETIC-KIND"]}, {"kinds": ["asset"]}]}),
+    );
+    assert!(!err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let entries = sc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{sc}");
+    let f = &entries[0]["fields"];
+    assert_eq!(f["tool"], "find");
+    assert!(
+        f["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("/queries/0/kinds")),
+        "{f}"
+    );
+    assert!(
+        f["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown kind")),
+        "{f}"
+    );
+    assert!(!text.contains("SYNTHETIC-KIND"), "{text}");
+}
+
+#[test]
+fn a_refused_write_logs_a_short_message() {
+    let t = t(false);
+    let (_, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "task", "bogus_key": "SYNTHETIC-VAL"}]}),
+    );
+    assert!(err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    let m = sc["entries"][0]["fields"]["message"].as_str().unwrap_or("");
+    assert!(!m.is_empty() && m.len() <= 100, "{sc}");
+    assert!(!text.contains("SYNTHETIC-VAL"));
+}
+
+#[test]
 fn no_new_tools() {
     let t = t(false);
     let names: Vec<&str> = t.core.catalog.iter().map(|d| d.name).collect();

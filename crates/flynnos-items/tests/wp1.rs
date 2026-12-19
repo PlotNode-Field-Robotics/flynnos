@@ -1609,7 +1609,8 @@ fn a_later_op_on_an_item_this_plan_already_wrote_may_omit_its_version() {
         )
         .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
     s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).unwrap();
-    assert!(version(&s, "FT-1") >= 3);
+    // the status patch and the close are one write: one version (FT-1063)
+    assert_eq!(version(&s, "FT-1"), 2);
 
     // the first op still needs its version
     run(

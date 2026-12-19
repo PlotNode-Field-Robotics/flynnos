@@ -1477,6 +1477,7 @@ mod tests {
             t,
             agent: agent.into(),
             session: "s".into(),
+            wv: 0,
         }
     }
 
