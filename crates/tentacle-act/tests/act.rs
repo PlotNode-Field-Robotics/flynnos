@@ -1057,3 +1057,113 @@ mod store_and_parents {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+// FT-1207: tests that kill the 8 allow.rs mutants Forge left alive.
+
+/// allow.rs `unit_ok` (line 142): replacing the body with `true` must fail.
+#[test]
+fn unit_ok_rejects_malformed_names() {
+    for bad in [
+        "foo",
+        "foo.exe",
+        ".service",
+        "-x.service",
+        "a b.service",
+        "x.service.d",
+        "",
+    ] {
+        assert!(!allow::unit_ok(bad), "{bad:?}");
+    }
+    assert!(allow::unit_ok("synthetic-unit.service"));
+    // `verify unit_active` takes any well-formed unit, so only unit_ok
+    // stands between a malformed name and the check.
+    let c = cfg("enabled");
+    assert!(allow::plan(&Step::new("verify", &["unit_active", "foo"]), &c).is_err());
+    assert_eq!(
+        allow::plan(
+            &Step::new("verify", &["unit_active", "synthetic-unit.service"]),
+            &c
+        )
+        .unwrap(),
+        Action::Verify(allow::Check::UnitActive("synthetic-unit.service".into()))
+    );
+}
+
+/// allow.rs `normal_path` (line 174, three mutants): the leading-slash test
+/// (`!` deleted), the `||` between the two conditions (swapped to `&&`), and
+/// the length bound (`>` changed).
+#[test]
+fn normal_path_checks_the_slash_and_the_length() {
+    // No leading slash, short: kills "delete !" and "|| -> &&".
+    assert_eq!(allow::normal_path("mnt/x"), None);
+    assert_eq!(allow::normal_path("x"), None);
+    assert_eq!(allow::normal_path(""), None);
+    assert_eq!(allow::normal_path("/mnt/x"), Some("/mnt/x".into()));
+    // Exactly 256 bytes is accepted, 257 is not: kills `>` -> `>=` and
+    // `>` -> `==` and `>` -> `<`.
+    let at_limit = format!("/{}", "a".repeat(255));
+    assert_eq!(at_limit.len(), 256);
+    assert_eq!(allow::normal_path(&at_limit), Some(at_limit.clone()));
+    let over = format!("/{}", "a".repeat(256));
+    assert_eq!(over.len(), 257);
+    assert_eq!(allow::normal_path(&over), None);
+    let way_over = format!("/{}", "a".repeat(400));
+    assert_eq!(allow::normal_path(&way_over), None);
+}
+
+/// allow.rs `plan`, the `apt_simulate` arm (line 329): deleting the arm
+/// would send the verb to the "not on the allowlist" error.
+#[test]
+fn plan_builds_apt_simulate_and_time_sync() {
+    let c = cfg("enabled");
+    assert_eq!(
+        allow::plan(&Step::new("apt_simulate", &[]), &c).unwrap(),
+        Action::Exec(vec![
+            "/usr/bin/apt-get".into(),
+            "-s".into(),
+            "upgrade".into()
+        ])
+    );
+    assert!(allow::plan(&Step::new("apt_simulate", &["now"]), &c).is_err());
+    assert_eq!(
+        allow::plan(&Step::new("time_sync", &[]), &c).unwrap(),
+        Action::Exec(vec![
+            "/usr/bin/chronyc".into(),
+            "-a".into(),
+            "makestep".into()
+        ])
+    );
+}
+
+/// allow.rs `plan`, the `verify` arms for `mount_missing` (line 349),
+/// `container_stopped` (352) and `container_healthy` (353): deleting any arm
+/// would turn a valid check into "this check is not on the helper's list".
+#[test]
+fn plan_builds_every_verify_check() {
+    let c = cfg("enabled");
+    let v = |check: &str, arg: &str| allow::plan(&Step::new("verify", &[check, arg]), &c);
+    assert_eq!(
+        v("mount_present", "/mnt/media").unwrap(),
+        Action::Verify(allow::Check::MountPresent("/mnt/media".into()))
+    );
+    assert_eq!(
+        v("mount_missing", "/mnt/media").unwrap(),
+        Action::Verify(allow::Check::MountMissing("/mnt/media".into()))
+    );
+    assert_eq!(
+        v("container_running", "sonarr").unwrap(),
+        Action::Verify(allow::Check::ContainerRunning("sonarr".into()))
+    );
+    assert_eq!(
+        v("container_stopped", "sonarr").unwrap(),
+        Action::Verify(allow::Check::ContainerStopped("sonarr".into()))
+    );
+    assert_eq!(
+        v("container_healthy", "sonarr").unwrap(),
+        Action::Verify(allow::Check::ContainerHealthy("sonarr".into()))
+    );
+    // The argument checks still apply to each of them.
+    assert!(v("mount_missing", "/etc").is_err());
+    assert!(v("container_stopped", "radarr").is_err());
+    assert!(v("container_healthy", "radarr").is_err());
+}
