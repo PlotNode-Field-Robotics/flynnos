@@ -159,7 +159,7 @@ jobs:
       # Tests run under cargo-nextest (one process per test, all binaries in
       # parallel); nextest does not run doctests, so `cargo test --doc` does.
       # Together they run the same tests `cargo test --workspace` ran.
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
       # The sextant golden harness writes each actual text here when a
@@ -223,7 +223,7 @@ jobs:
       # Tests run under cargo-nextest (one process per test, all binaries in
       # parallel); nextest does not run doctests, so `cargo test --doc` does.
       # Together they run the same tests `cargo test --workspace` ran.
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
       - name: Set the golden actual dir
