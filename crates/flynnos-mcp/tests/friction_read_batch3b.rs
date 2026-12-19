@@ -32,11 +32,21 @@ fn the_work_view_leaves_out_empty_keys_and_full_keeps_them() {
     for k in ["links", "linked_from", "blocked_by", "comments", "claim"] {
         assert!(it.get(k).is_none(), "{k} in {it}");
     }
+    // FT-1014: the full view leaves out what is empty as well
     let f = a.ok("get", json!({"ids":["FT-2"],"view":"full"}));
     let it = &f["items"][0];
-    for k in ["links", "linked_from", "blocked_by", "comments", "claim"] {
-        assert!(it.get(k).is_some(), "{k} missing from full {it}");
+    for k in [
+        "links",
+        "linked_from",
+        "blocked_by",
+        "comments",
+        "claim",
+        "attachments",
+    ] {
+        assert!(it.get(k).is_none(), "{k} in full {it}");
     }
+    // and keeps what is there: the parent of FT-2
+    assert_eq!(it["parent"], "FT-1", "{it}");
 }
 
 #[test]

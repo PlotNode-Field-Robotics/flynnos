@@ -287,12 +287,16 @@ fn edits(a: &str, b: &str) -> usize {
 /// A tag without hyphens and a trailing `s`.
 fn stem(t: &str) -> String {
     let x: String = t.chars().filter(|c| *c != '-').collect();
+    // plural endings: batteries and batterys both become battery (FT-996)
+    if let Some(r) = x.strip_suffix("ies").filter(|r| !r.is_empty()) {
+        return format!("{r}y");
+    }
     x.strip_suffix('s').map(str::to_owned).unwrap_or(x)
 }
 
 /// How alike two different tags are (§4.4): 0.95 when they match after
-/// dropping hyphens and a trailing `s`; else `1 - d/len` when within edit
-/// distance 2 (two edits only when the longer tag has 7+ letters) and the
+/// dropping hyphens and a plural ending (`s`, `ies` as `y`); else `1 - d/len` when within edit
+/// distance 2 (two edits only when the longer tag has 10+ letters) and the
 /// distance is under half the longer tag; else none.
 pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     if a == b {
@@ -303,8 +307,9 @@ pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     }
     let d = edits(a, b);
     let n = a.chars().count().max(b.chars().count());
-    // Short words differ by chance: two edits need at least 7 letters (FT-364).
-    (d <= 2 && d * 2 < n && (d < 2 || n >= 7)).then(|| 1.0 - d as f64 / n as f64)
+    // Short words differ by chance: two edits need at least 10 letters (FT-364, FT-996: analysis and analytics are two words at nine)
+    // and one edit at least 4 (sea and seo are two words, FT-996).
+    (d <= 2 && d * 2 < n && n >= 4 && (d < 2 || n >= 10)).then(|| 1.0 - d as f64 / n as f64)
 }
 
 impl Schema for TicketSchema {
@@ -320,6 +325,15 @@ impl Schema for TicketSchema {
     }
     fn summary_fields(&self) -> &[&str] {
         &["subject", "status", "due"]
+    }
+    fn summary_fields_of(&self, kind: &str) -> Vec<String> {
+        // a category is its code and label (FT-992)
+        let f: &[&str] = if kind == CATEGORY_KIND {
+            &["code", "label"]
+        } else {
+            self.summary_fields()
+        };
+        f.iter().map(|s| (*s).to_owned()).collect()
     }
     fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
         let mut out = Vec::new();
@@ -957,6 +971,13 @@ mod tests {
         assert!(tag_similarity("solar-panel", "solar-panels").is_some());
         assert!(tag_similarity("solarpanel", "solar-panel").is_some());
         assert!(tag_similarity("ui", "ux").is_none());
+        assert!(tag_similarity("sea", "seo").is_none());
+        // FT-996: two real words nine letters long, two edits apart
+        assert!(tag_similarity("analysis", "analytics").is_none());
+        assert!(tag_similarity("analytics", "analytic").is_some());
+        // a plural typo of y-words still warns
+        assert!(tag_similarity("batterys", "batteries").is_some());
+        assert!(tag_similarity("batteries", "battery").is_some());
         assert!(tag_similarity("home", "vehicles").is_none());
         assert!(tag_similarity("home", "home").is_none());
     }

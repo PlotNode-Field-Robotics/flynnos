@@ -299,3 +299,35 @@ fn the_real_binary_serves_assets() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FT-1019: a meter or a place that is not there is named as that in
+/// legal_next, not "check AS-1 exists".
+#[test]
+fn legal_next_for_a_missing_meter_or_place_names_it() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([{"op":"create","kind":"asset","fields":{"name":"Test generator","type":"generator",
+            "meter_defs":[{"name":"runtime","unit":"h","kind":"counter"}]}}]),
+        "k-as-1019a",
+    );
+    let (sc, err, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"record_meter","asset":"AS-1","meter":"nonesuch","value":3}]}),
+    );
+    assert!(err, "{sc}");
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(!next.contains("check AS-1 exists"), "{sc}");
+    assert!(next.contains("no such meter"), "{sc}");
+    assert!(next.contains("add_meter"), "{sc}");
+    let (sc, err, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"locate","asset":"AS-1","place":"PL-99"}]}),
+    );
+    assert!(err, "{sc}");
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(next.contains("no such place"), "{sc}");
+    assert!(next.contains("@places"), "{sc}");
+}

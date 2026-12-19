@@ -934,8 +934,12 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
     let count = item["comments"]["count"].as_u64().unwrap_or(0) as u32;
     let comments = if last.is_object() {
         vec![Comment {
-            no: u32::try_from(last["no"].as_u64().unwrap_or(u64::from(count))).unwrap_or(count),
-            by: display_agent(last["by"].as_str().unwrap_or("")),
+            no: last["comment"]
+                .as_str()
+                .and_then(|c| c.rsplit('-').next())
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(count),
+            by: display_agent(last["agent"].as_str().unwrap_or("")),
             at: hhmm(last["t_local"].as_str()),
             body: last["body"].as_str().unwrap_or("").to_string(),
         }]

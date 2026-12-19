@@ -3761,8 +3761,9 @@ impl<'a> Sim<'a> {
                         path,
                         "claim_expired",
                         format!(
-                            "claim cl-{} expired (or was released); nobody else holds {} now",
+                            "claim cl-{} was {}; nobody else holds {} now",
                             c.no,
+                            if c.released { "released" } else { "expired" },
                             self.id_s(id)
                         ),
                     )
@@ -5303,6 +5304,12 @@ impl<'a> Sim<'a> {
             if let (Some(m), Some(row)) = (&mapped, self.preview.last_mut()) {
                 row["mapped"] = json!([m]);
             }
+            // FT-1018: the old status stays in extra on purpose; say why
+            if let (Some((old_s, _)), Some(row)) = (&p.status, self.preview.last_mut()) {
+                row["extra_note"] = json!(format!(
+                    "the old status {old_s} is kept in extra.status so a change back restores it"
+                ));
+            }
         } else {
             self.effects.push(Effect::Patch {
                 id,
@@ -5964,16 +5971,19 @@ impl<'a> Sim<'a> {
                 // an item this same plan closes (open in the store) still
                 // takes links: a plan's order must not matter, and a close
                 // as duplicate wants its duplicates link (FT-611)
-                // a closed item takes links too (FT-1064)
+                // a closed item takes links too (FT-1064); a file is not
+                // attached to an item this plan closed first: for it the
+                // plan's order counts (FT-1005)
+                let takes = !(ty == crate::model::ATTACHMENT && self.closed(*id));
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
                         Some(e).filter(|e| *e != 0),
                         path,
                         vec!["/links".into()],
-                        true,
+                        takes,
                     ),
-                    None => self.target_free(*id, path, true),
+                    None => self.target_free(*id, path, takes),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
@@ -6058,6 +6068,69 @@ impl<'a> Sim<'a> {
                 .push(json!({"i": i, "op": "link", "at": path, "no_change": true}));
             return;
         }
+        // two different files of one name on one ticket both stay; on a
+        // Codex page the same name is a new version (FT-1005)
+        if ty == crate::model::ATTACHMENT
+            && let Some(name) = extra
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("filename"))
+                .and_then(Value::as_str)
+            && let Tgt::Item(fid) = f
+            && self
+                .view
+                .items
+                .get(&fid)
+                .is_some_and(|x| x.kind != "article")
+            && let Some(fr) = ref_of_id(fid)
+        {
+            let new_to = ext.map(str::to_owned);
+            let clash = self.view.links.out_of(&fr).into_iter().any(|l| {
+                l.live()
+                    && !self.unlinked.contains(&l.no)
+                    && l.ty == ty
+                    && l.meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str)
+                        == Some(name)
+                    && Some(l.to.to_string()) != new_to
+            });
+            if clash {
+                self.warnings.push(Warning {
+                    path: path.to_owned(),
+                    code: "same_filename",
+                    message: format!(
+                        "{} already has a different file named {name}; both stay attached: rename this one (a Codex page takes a same name as a new version)",
+                        self.name_t(f)
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
+        // FT-1012: a blocks link at a closed ticket holds nothing back: a
+        // closed blocker blocks nothing, and a closed ticket is not blocked
+        if ty == "blocks"
+            && let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t)
+        {
+            for (end, id, what) in [
+                ("from", fid, "it blocks nothing until it is reopened"),
+                ("to", tid, "it is already done, so nothing is held back"),
+            ] {
+                if self.view.items.get(&id).is_some_and(|x| x.closed.is_some()) || self.closed(id) {
+                    self.warnings.push(Warning {
+                        path: format!("{path}/{end}"),
+                        code: "blocks_closed",
+                        message: format!("{} is closed: {what}", self.id_s(id)),
+                        score: None,
+                        rule: None,
+                        gem: None,
+                    });
+                }
+            }
+        }
         if ext.is_none() {
             if let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t) {
                 // a symmetric link is stored on the lower end: that end gets
@@ -6125,6 +6198,16 @@ impl<'a> Sim<'a> {
             if !known_blob {
                 row["unverified"] = json!(true);
             }
+        }
+        // the name an attach will show the file under (FT-783)
+        if ty == crate::model::ATTACHMENT
+            && let Some(n) = extra
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("filename"))
+                .and_then(Value::as_str)
+        {
+            row["filename"] = json!(n);
         }
         self.preview.push(row);
     }

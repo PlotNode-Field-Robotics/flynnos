@@ -327,7 +327,8 @@ fn an_attach_undoes_like_any_link() {
         .to_owned();
     t.apply(json!([{"op":"undo","receipt":rc}]), "key-und-000060");
     let g = t.ok("get", json!({"ids": ["FT-3"], "view": "full"}));
-    assert_eq!(g["items"][0]["attachments"], json!([]));
+    // FT-1014: an empty list is left out, in the full view too
+    assert!(g["items"][0].get("attachments").is_none(), "{g}");
 }
 
 #[test]
@@ -1297,6 +1298,114 @@ fn links_lists_only_what_was_added() {
     assert_ne!(added[0], json!(lk), "{d}");
 }
 
+fn upload_text(t: &T, name: &str, text: &str, key: &str) -> String {
+    t.ok(
+        "upload",
+        json!({"files": [{"text": text, "filename": name}], "idempotency_key": key}),
+    )["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// FT-1005: an upload is an entry of the history feed, and a file's own
+/// history says who sent it and where it was attached and detached.
+#[test]
+fn an_upload_is_in_the_feed_and_a_file_has_its_own_history() {
+    let t = t_with("b6hist", true);
+    t.seed();
+    let blob = upload_text(&t, "notes.txt", "alpha", "key-b6h-00001");
+    let feed = t.ok("history", json!({"limit": 50}));
+    let rows = feed["entries"].as_array().unwrap();
+    let up = rows
+        .iter()
+        .find(|r| r["op"] == "upload")
+        .unwrap_or_else(|| panic!("no upload row: {feed}"));
+    assert_eq!(up["blob"], json!(blob), "{up}");
+    assert_eq!(up["agent"], "a", "{up}");
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob,"filename":"notes.txt"}]),
+        "key-b6h-00002",
+    );
+    let h = t.ok("history", json!({"id": blob}));
+    let ops: Vec<&str> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["op"].as_str())
+        .collect();
+    assert_eq!(ops, ["upload", "attach"], "{h}");
+    assert_eq!(h["entries"][1]["filename"], "notes.txt", "{h}");
+    // a hash nobody uploaded is not found, not "not an item id"
+    let (sc, err, _) = t.call(
+        "history",
+        json!({"id": format!("blob:sha256:{}", "0".repeat(64))}),
+    );
+    assert!(err, "{sc}");
+}
+
+/// FT-1005: a second, different file of the same name on a ticket warns;
+/// an op that was already true does not count in applied_count.
+#[test]
+fn same_names_warn_and_no_change_ops_are_not_counted() {
+    let t = t_with("b6same", true);
+    t.seed();
+    let one = upload_text(&t, "n.txt", "alpha", "key-b6s-00001");
+    let two = upload_text(&t, "n2.txt", "beta", "key-b6s-00002");
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":one,"filename":"notes.txt"}]),
+        "key-b6s-00003",
+    );
+    let p = t.ok(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-1","blob":two,"filename":"notes.txt"}]}),
+    );
+    assert!(p.to_string().contains("same_filename"), "{p}");
+    // the same attach again is already true; the other one is a change
+    let p = t.ok(
+        "plan",
+        json!({"ops": [
+            {"op":"attach","id":"FT-1","blob":one,"filename":"notes.txt"},
+            {"op":"attach","id":"FT-1","blob":two,"filename":"other.txt"}
+        ]}),
+    );
+    let a = t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-b6s-00004"}),
+    );
+    assert_eq!(a["mws"]["applied_count"], 1, "{a}");
+}
+
+/// FT-783: the attach preview shows the name the file will carry.
+#[test]
+fn the_attach_preview_shows_the_filename() {
+    let t = t_with("b6name", true);
+    t.seed();
+    let blob = upload_text(&t, "first.txt", "alpha", "key-b6n-00001");
+    let p = t.ok(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-1","blob":blob}]}),
+    );
+    assert!(p.to_string().contains("first.txt"), "{p}");
+}
+
+/// FT-1005: for a file the plan's order counts: an item closed earlier in
+/// the same plan takes no attachment.
+#[test]
+fn a_file_is_not_attached_to_an_item_closed_earlier_in_the_plan() {
+    let t = t_with("b6close", true);
+    t.seed();
+    let blob = upload_text(&t, "a.txt", "alpha", "key-b6c-00001");
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [
+            {"op":"close","id":"FT-3","expected_version":"v:1"},
+            {"op":"attach","id":"FT-3","blob":blob,"filename":"a.txt"}
+        ]}),
+    );
+    assert!(err, "{sc}");
+}
+
 /// FT-995: the attach row says attach, with the file name, and is not
 /// marked unverified for a blob that exists; detach takes the item and the
 /// file (blob id or file name) the way attach names them.
@@ -1468,6 +1577,50 @@ fn a_repeated_unlink_warns_and_names_the_link() {
         p["preview"][0]["link"].as_str().unwrap().starts_with("LK-"),
         "{p}"
     );
+}
+
+/// FT-783: the default filename is the first name this caller uploaded the
+/// blob under; another caller's upload name is never borrowed.
+#[test]
+fn the_default_filename_is_the_first_own_upload_name_and_never_anothers() {
+    let t = t_with("ownname", true);
+    t.seed();
+    let up = |name: &str, key: &str, w: &Ident| {
+        let (sc, err, _) = t.call_as(
+            "upload",
+            json!({"files": [{"base64": PNG_1X1, "filename": name}], "idempotency_key": key}),
+            w,
+        );
+        assert!(!err, "{sc}");
+        sc["data"]["blobs"][0]["blob"].clone()
+    };
+    // the same caller uploads the same bytes twice: the first name wins
+    let blob = up("first.jpg", "key-up-000783a", &who());
+    up("second.jpg", "key-up-000783b", &who());
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob}]),
+        "key-att-000783",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "first.jpg",
+        "{g}"
+    );
+    // another caller attaching bytes only the first one uploaded gets no
+    // default name from that upload
+    let (sc, err, _) = t.call_as(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-2","blob":blob}]}),
+        &remote(),
+    );
+    assert!(err, "{sc}");
+    let at: Vec<&Value> = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "/ops/0/filename")
+        .collect();
+    assert_eq!(at.len(), 1, "{sc}");
 }
 
 /// FT-1078: a NUL in an upload path is named, whether or not the path is

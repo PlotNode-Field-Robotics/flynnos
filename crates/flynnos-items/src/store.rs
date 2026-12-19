@@ -1281,7 +1281,13 @@ where
                     format!("item {} is closed", crate::ids::display(*id)),
                 )),
                 Some(_) => {
-                    if let Some(c) = g.view.live_claim(*id, now) {
+                    // FT-1062: an item the same caller already holds can come
+                    // into a new claim with others: the new claim holds it at
+                    // the next generation, and the older one is superseded
+                    let own = |c: &crate::model::ClaimRec| {
+                        c.holder.agent == actor.agent && c.holder.session == actor.session
+                    };
+                    if let Some(c) = g.view.live_claim(*id, now).filter(|c| !own(c)) {
                         first_locked.get_or_insert(serde_json::json!({"held_by": c.holder.agent, "session": c.holder.session, "claim": format!("cl-{}", c.no), "expires_ms": c.expires_ms}));
                         problems.push(
                             Problem::new(

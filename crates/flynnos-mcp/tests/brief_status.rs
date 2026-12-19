@@ -224,3 +224,21 @@ fn tickets_in_doing_are_listed_and_new_updates_counted() {
     let one = r.call("brief", json!({"since": m}));
     assert_eq!(one["status_updates"]["new"], 1, "{one}");
 }
+
+/// FT-992: a status update's summary holds a short body whole; a long one
+/// gives body_chars and the call that reads it.
+#[test]
+fn a_status_update_summary_has_its_body_or_the_call_that_reads_it() {
+    let r = rig();
+    r.update(1, json!({"title": "Short", "body": "all well"}));
+    r.update(2, json!({"title": "Long", "body": "word ".repeat(400)}));
+    let g = r.call("get", json!({"ids": ["SU-1", "SU-2"]}));
+    assert_eq!(g["items"][0]["fields"]["body"], "all well", "{g}");
+    assert!(g["items"][0].get("body_chars").is_none(), "{g}");
+    assert!(g["items"][1]["fields"].get("body").is_none(), "{g}");
+    assert_eq!(g["items"][1]["body_chars"], 2000, "{g}");
+    assert_eq!(
+        g["items"][1]["body_more"]["arguments"]["fields"][0], "body",
+        "{g}"
+    );
+}

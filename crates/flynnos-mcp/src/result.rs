@@ -271,7 +271,33 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     .contains(" was voided")
                     .then(|| named_in(text).into_iter().find(|n| !n.starts_with("rc-")))
                     .flatten();
-                if let Some(id) = voided_id {
+                // FT-1019: a meter or place that is not there says so, and
+                // the read that lists what is
+                let path = problem.as_ref().and_then(|p| p["path"].as_str()).unwrap_or("");
+                let meter_asset = text
+                    .contains(" has no meter ")
+                    .then(|| said.iter().find(|n| !n.starts_with("rc-")).cloned())
+                    .flatten();
+                if let Some(asset) = meter_asset {
+                    vec![
+                        call(
+                            "get",
+                            json!({"ids": [asset], "view": "work"}),
+                            format!("{asset} has no such meter; its computed meters name the ones it has"),
+                        ),
+                        call(
+                            "plan",
+                            json!({"ops": [{"op": "add_meter", "id": asset, "name": "<meter name>", "unit": "<unit>", "kind": "counter"}]}),
+                            "or add the meter first, then record the reading".into(),
+                        ),
+                    ]
+                } else if text.contains("is not a live place") || (path.ends_with("/place") && text.contains("not a live")) {
+                    vec![call(
+                        "get",
+                        json!({"ids": ["@places"]}),
+                        "no such place: @places lists the live ones, with their ids".into(),
+                    )]
+                } else if let Some(id) = voided_id {
                     // FT-1061: it is there, voided; no search, no remake
                     vec![call(
                         "get",
@@ -348,7 +374,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         // FT-1062: the claim ended and nobody else holds the item: the write
         // needs no claim at all, so say that before "claim again"
         "claim_expired" if is_write && tool != "claim" => vec![
-            retry("nobody holds the item now: send the same call again without the claim argument".into()),
+            retry("drop the claim: nobody holds the item now, so send the same call again without the claim argument".into()),
             call(
                 "claim",
                 json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),

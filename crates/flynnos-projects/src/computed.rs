@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 pub const NAMES: &[&str] = &[
     "stages",
     "progress",
+    "progress_basis",
     "steps_done",
     "steps_total",
     "effort_total",
@@ -209,6 +210,13 @@ fn ids(v: &[&ItemState]) -> Value {
     json!(v.iter().map(|i| display(i.id)).collect::<Vec<_>>())
 }
 
+/// What `progress` counts, so the number is not read as a share of stages or
+/// steps (FT-1012).
+pub fn progress_basis(done: i64, total: i64) -> Value {
+    json!({"effort_done": done, "effort_total": total,
+        "rule": "progress is effort done over effort total: each step weighs its effort and counts when finished (dropped steps are left out); a stage with no steps weighs its own effort (default 1) and counts when the stage is done"})
+}
+
 /// The computed fields of one item.
 pub fn computed(view: &View, it: &ItemState) -> Map<String, Value> {
     let mut m = Map::new();
@@ -231,11 +239,13 @@ pub fn computed(view: &View, it: &ItemState) -> Map<String, Value> {
             m.insert("steps_done".into(), json!(sd));
             m.insert("steps_total".into(), json!(st));
             m.insert("progress".into(), json!(ratio(ed, et)));
+            m.insert("progress_basis".into(), progress_basis(ed, et));
         }
         STAGE => {
             let (d, n, ed, et) = tally(view, it);
             m.insert("effective".into(), json!(effective(view, it)));
             m.insert("progress".into(), json!(ratio(ed, et)));
+            m.insert("progress_basis".into(), progress_basis(ed, et));
             m.insert("steps_done".into(), json!(d));
             m.insert("steps_total".into(), json!(n));
             m.insert("effort_total".into(), json!(stage_effort(view, it)));
@@ -336,6 +346,7 @@ pub fn roadmap_of(view: &View, project: &ItemState) -> Value {
         "body": text(project, "body"),
         "version": format!("v:{}", project.version),
         "progress": ratio(ed, et),
+        "progress_basis": progress_basis(ed, et),
         "steps_done": pd,
         "steps_total": pt,
         "stages": stages,
