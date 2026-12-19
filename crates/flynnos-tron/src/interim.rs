@@ -2201,8 +2201,9 @@ where
 
     /// The name the blob was uploaded under (FT-783): the first name this
     /// caller uploaded it under (a later upload of the same bytes does not
-    /// rename it; name the attach to choose another), else the newest name
-    /// anyone gave it.
+    /// rename it; name the attach to choose another). A caller that never
+    /// uploaded the blob gets no default: another caller's name is not
+    /// theirs, so the attach names the file itself.
     fn upload_name(&self, blob: &str, who: &Principal) -> Option<String> {
         let me = who.actor().agent;
         self.reader.read(|v, _| {
@@ -2217,7 +2218,6 @@ where
                 .values()
                 .filter(|j| j.meta.agent == me)
                 .find_map(name_in)
-                .or_else(|| v.journal.values().rev().find_map(name_in))
         })
     }
 

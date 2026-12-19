@@ -1578,3 +1578,47 @@ fn a_repeated_unlink_warns_and_names_the_link() {
         "{p}"
     );
 }
+
+/// FT-783: the default filename is the first name this caller uploaded the
+/// blob under; another caller's upload name is never borrowed.
+#[test]
+fn the_default_filename_is_the_first_own_upload_name_and_never_anothers() {
+    let t = t_with("ownname", true);
+    t.seed();
+    let up = |name: &str, key: &str, w: &Ident| {
+        let (sc, err, _) = t.call_as(
+            "upload",
+            json!({"files": [{"base64": PNG_1X1, "filename": name}], "idempotency_key": key}),
+            w,
+        );
+        assert!(!err, "{sc}");
+        sc["data"]["blobs"][0]["blob"].clone()
+    };
+    // the same caller uploads the same bytes twice: the first name wins
+    let blob = up("first.jpg", "key-up-000783a", &who());
+    up("second.jpg", "key-up-000783b", &who());
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob}]),
+        "key-att-000783",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "first.jpg",
+        "{g}"
+    );
+    // another caller attaching bytes only the first one uploaded gets no
+    // default name from that upload
+    let (sc, err, _) = t.call_as(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-2","blob":blob}]}),
+        &remote(),
+    );
+    assert!(err, "{sc}");
+    let at: Vec<&Value> = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "/ops/0/filename")
+        .collect();
+    assert_eq!(at.len(), 1, "{sc}");
+}
