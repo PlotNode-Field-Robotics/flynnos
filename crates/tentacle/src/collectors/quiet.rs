@@ -254,6 +254,17 @@ impl Quiet {
         .with_warn_only_apps(j.warn_only_apps.clone())
     }
 
+    /// One line for the startup log: whether the HA app rules are on and
+    /// how many SSH sources are set. A count only, never the addresses
+    /// (FT-1134).
+    pub fn summary(&self) -> String {
+        format!(
+            "quiet: ha_app={} ssh_sources={}",
+            if self.ha_app { "yes" } else { "no" },
+            self.ssh_sources.len()
+        )
+    }
+
     /// A filter from the two lists (defaults plus extras, already joined).
     pub fn new(units: Vec<String>, lines: Vec<QuietLine>) -> Quiet {
         Quiet {
@@ -1170,5 +1181,18 @@ mod tests {
             );
             assert!(!q.drops(&kept), "{tail:?}");
         }
+    }
+
+    #[test]
+    fn the_startup_summary_counts_sources_and_never_names_them() {
+        assert_eq!(quiet().summary(), "quiet: ha_app=no ssh_sources=0");
+        let q = quiet().with_ha_app(true).with_ssh_sources(vec![
+            "192.0.2.10".into(),
+            String::new(),
+            "192.0.2.11".into(),
+        ]);
+        let s = q.summary();
+        assert_eq!(s, "quiet: ha_app=yes ssh_sources=2");
+        assert!(!s.contains("192.0.2"));
     }
 }
