@@ -33,7 +33,8 @@
 //! any of its alternatives is present. Words work with or without a
 //! `template` glob, and a prefix, a timestamp, extra `pid=` fields or a
 //! different word order do not stop them. A container's own name is blanked
-//! out of the line first (a container called `die-x` is not a die), and
+//! out of the line first, as a whole token (a container called `die-x` is not
+//! a die, and one called `ex` does not eat `exited`), and
 //! `not_words` sees only what comes before the first quote, with every
 //! `key=value` value blanked (`{q}` in a `not_words` entry stands for a
 //! blanked part), so a value an attacker chooses can never hide an event.
@@ -429,10 +430,8 @@ impl Match {
             .map(|c| if c == MASK { ' ' } else { c })
             .collect::<String>()
             .to_lowercase();
-        if let Some(name) = e.container.as_deref().map(str::to_lowercase)
-            && !name.is_empty()
-        {
-            text = text.replace(&name, &MASK.to_string());
+        if let Some(name) = e.container.as_deref().map(str::to_lowercase) {
+            blank_name(&mut text, &name);
         }
         if !self
             .words
@@ -448,6 +447,28 @@ impl Match {
         // chosen by an attacker, so `not_words` never sees it.
         let masked = mask_values(&text);
         !self.not_words.iter().any(|w| has_word(&masked, w))
+    }
+}
+
+/// Blank the last whole-token occurrence of a container `name` in `text`
+/// (the event's own `container <action> <name>` puts the name after the
+/// action). A token is delimited by anything but a letter, digit, `_`, `-`
+/// or `.`, so a container called `ex`, `it`, `health` or `die` never eats
+/// part of `exited`, `unhealthy` or `died`.
+fn blank_name(text: &mut String, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let last = text
+        .rmatch_indices(name)
+        .find(|(i, _)| {
+            !text[..*i].chars().next_back().is_some_and(name_char)
+                && !text[i + name.len()..].chars().next().is_some_and(name_char)
+        })
+        .map(|(i, _)| i);
+    if let Some(i) = last {
+        text.replace_range(i..i + name.len(), &MASK.to_string());
     }
 }
 

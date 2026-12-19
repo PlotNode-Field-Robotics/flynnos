@@ -1,11 +1,12 @@
 # Starter playbook: new_sudo_user (Security). Design v2 section 4.
 # Sudo group membership changed (FT-1167). Matches on meaning, not one wording, and
 # has NO not_words on purpose: log text cannot tell an add from a removal (a user
-# name can hold quotes and any phrase), so every line that adds to, removes from or
-# changes the sudo, wheel or admin group fires, removals included (rare, and worth a
-# warning). The confirm check is what decides whether a new sudo user exists.
+# name can hold quotes and any phrase), so every line that adds a user to or removes
+# one from the sudo, wheel or admin group fires, removals included (rare, and worth
+# a warning). Creating a group or a user is not a membership change and stays out.
+# The confirm check is what should decide whether a new sudo user exists.
 [playbook.new_sudo_user]
-match     = { source = "journal", words = ["sudo|wheel|admin", "group", "add|grant|joined|member|remov|delet|revok|drop"] }
+match     = { source = "journal", words = ["sudo|wheel|admin", "to group|from group|to the|from the|membership|member of|-ag sudo|-ag wheel|-ag admin|-g sudo|-g wheel|-g admin|gpasswd -a|gpasswd -d", "group|-ag|-g |gpasswd"] }
 confirm   = ["sudo_user_new:yes"]
 severity  = "urgent"
 explain   = "Sudo group membership changed: {message}"

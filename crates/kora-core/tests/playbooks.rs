@@ -2288,12 +2288,32 @@ fn new_sudo_user_fires_on_every_membership_change() {
         "deluser: Removing user `bob' from group `sudo' (member)",
         "usermod: removed 'bob' from group 'sudo'",
         "gpasswd: user bob removed by root from group sudo",
-        "groupadd: group added to /etc/group: name=sudoers, GID=27",
+        "Removed 'bob' from the 'sudo' group",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/usermod -aG sudo bob",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/gpasswd -a bob sudo",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/gpasswd -d bob wheel",
+        "The user 'backupbot' was granted sudo group membership",
     ] {
         assert!(
             p.matching(&ev(Source::Journal, msg), &ctx)
                 .contains(&"new_sudo_user"),
             "membership change must fire on {msg:?}"
+        );
+    }
+    // Creating a group or a user, or changing another group, is not a
+    // sudo membership change.
+    for msg in [
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/groupadd x",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/useradd -m carol",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/usermod -aG docker bob",
+        "groupadd: group added to /etc/group: name=x, GID=1001",
+        "groupadd: group added to /etc/group: name=sudoers, GID=27",
+        "useradd: new user: name=carol, UID=1001, GID=1001",
+    ] {
+        assert!(
+            !p.matching(&ev(Source::Journal, msg), &ctx)
+                .contains(&"new_sudo_user"),
+            "must not fire on {msg:?}"
         );
     }
 }
@@ -2397,7 +2417,20 @@ fn container_names_are_not_wording() {
     let p = planner();
     let ctx = ctx_at(T0, &[]);
     let docker = |msg: String, name: &str| ev(Source::Docker, &msg).with_container(name);
-    for name in ["die-x", "exit-1", "unhealthy-app", "oom-test"] {
+    for name in [
+        "die-x",
+        "exit-1",
+        "unhealthy-app",
+        "oom-test",
+        "health",
+        "healthy",
+        "ex",
+        "it",
+        "ie",
+        "die",
+        "exit",
+        "unhealthy",
+    ] {
         for line in [
             format!("container start {name}"),
             format!("container stop {name}"),
