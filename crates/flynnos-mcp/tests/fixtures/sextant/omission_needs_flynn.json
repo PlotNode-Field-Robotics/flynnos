@@ -340,10 +340,6 @@
      "eq": 30
     },
     {
-     "ptr": "/needs_flynn/0/id",
-     "eq": "FT-1"
-    },
-    {
      "ptr": "/cut",
      "nonempty": true
     }

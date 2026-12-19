@@ -414,7 +414,7 @@ const WORK_CHILDREN: usize = 20;
 /// Cap an item's children in the work view at [`WORK_CHILDREN`], open
 /// ones first, with the total and the find that lists them all (FT-630).
 fn cap_children(j: &mut Value, id: &str, kinds: &[&str]) {
-    let Some(kids) = j["children"].as_array_mut() else {
+    let Some(kids) = j.get_mut("children").and_then(Value::as_array_mut) else {
         return;
     };
     let total = kids.len();

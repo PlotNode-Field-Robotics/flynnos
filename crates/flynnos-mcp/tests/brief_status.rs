@@ -158,8 +158,8 @@ fn the_newest_outlives_the_raw_changes_under_a_tight_budget() {
     let rows = b["status_updates"]["recent"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], "SU-3");
-    assert_eq!(rows[0]["body_cut"], true);
-    assert_eq!(rows[0]["body"].as_str().unwrap().chars().count(), 200);
+    // at the floor the newest is an id and a title, its body one read away
+    assert!(rows[0].get("body").is_none(), "{rows:?}");
     // with room to spare nothing of it is cut
     let b = r.call("brief", json!({"budget": 50000}));
     assert_eq!(b["status_updates"]["recent"].as_array().unwrap().len(), 3);
