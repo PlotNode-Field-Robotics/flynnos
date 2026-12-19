@@ -411,12 +411,12 @@ fn only_owner_shows_in_ha(c: &Change<'_>) -> Option<Witness> {
 /// `import_asset`; a connector's import is the connector's), that agent
 /// writes no `review` and confirms it only on a review the owner or a person
 /// wrote. Another agent, a person or the owner may. Identity is the agent
-/// name TRON stamps: this stops self-vouching, not an agent with two names
-/// (that gap is a design call, FT-1023). A write with no agent name counts
-/// as the creator's, never as another agent's.
+/// name TRON stamps, or the session it stamps (FT-1023): a second name in
+/// the creator's own session is still the creator. A write with no agent name
+/// counts as the creator's, never as another agent's.
 pub const AS_011: Rule = Rule {
     id: "AS-011",
-    rev: 2,
+    rev: 3,
     says: "An agent does not assess or confirm an asset it created itself",
     fix: "leave it in brief.review: Flynn or another agent assesses and confirms it",
     gem: "rules/AS-011",
@@ -435,10 +435,12 @@ fn no_self_vouching(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return None;
     }
     let b = l.before(id);
-    let creator = b.map_or(it.created.agent.as_str(), |b| b.created.agent.as_str());
+    let made = b.map_or(&it.created, |b| &b.created);
     // FT-1023: a writer with no agent name cannot show it is not the
-    // creator, so it counts as the creator (it is stopped, not waved through)
-    if !l.agent().is_empty() && creator != l.agent() {
+    // creator, so it counts as the creator (it is stopped, not waved through);
+    // nor can one in the creator's own session under a second name
+    let same_session = !l.session().is_empty() && made.session == l.session();
+    if !l.agent().is_empty() && made.agent != l.agent() && !same_session {
         return None;
     }
     let review = it.fields.get("review");

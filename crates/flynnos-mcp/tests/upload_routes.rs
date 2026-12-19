@@ -148,7 +148,7 @@ fn rig_roots(tag: &str, reach: bool, roots: bool) -> Rig {
                     "system": "Synthetic Linux", "addresses": [addr]}}),
                 &format!("k-create-{name}"),
             );
-            r.ok("device", json!({"do": "accept", "device": name}));
+            common::flynn_accepts(&r.core, name, None);
         }
     }
     r

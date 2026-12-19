@@ -18,7 +18,7 @@ Records a confidence and a reason for an asset, usually an imported one. It stan
 
 ## What comes back
 
-An `update` that sets `review` to `{confidence, reason, by, at}`. Assess and `confirm` may go in one plan. A confidence of 0.9 or more lets an agent confirm it (`AS-002`). An agent cannot assess an asset it created itself (`AS-011`).
+An `update` that sets `review` to `{confidence, reason, by, at}`. Assess and `confirm` may go in one plan. A confidence of 0.9 or more lets an agent confirm it (`AS-002`). An agent cannot assess an asset it created itself (`AS-011`), nor can another name in the same session.
 
 ## When it fails
 

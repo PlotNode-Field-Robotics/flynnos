@@ -2,7 +2,7 @@
 id: device
 kind: mcp-tool
 summary: Work on Flynn's devices over SSH
-spec_hash: 27322fdda5fced6f
+spec_hash: 990848741c1d03b9
 ---
 
 # device
@@ -19,7 +19,7 @@ Runs any command on one of Flynn's devices, from any chat. FlynnOS on ARCADE loo
 - `run`: needs `device`, `command` and `why`.
 - `check`: how a job stands, after waiting up to `wait_s` for its end (it answers as soon as the job ends). Needs `job`.
 - `stop`: ends a job and everything it started. Needs `job`.
-- `accept`: makes a waiting device ready, after Flynn said yes in this chat. Needs `device`. The answer suggests a first `uptime`. A screen is not accepted here: only Flynn approves one, on the Portal's Devices page (`not_permitted`). Flynn can also say yes himself in the Portal, behind a passkey check; either way the same write is made.
+- `accept`: always refused with `not_permitted`, for every device. A chat cannot prove it is Flynn, and his yes is owner proof (a passkey check), so only Flynn makes a waiting device ready, on the Portal's Devices page. Ask him to open it there.
 
 The other arguments:
 
@@ -30,7 +30,7 @@ The other arguments:
 - `wait_s`: how long to wait for the end, 0 to 45 seconds. `run` and `check` wait 30 when you leave it out; `wait_s` 0 only looks.
 - `limit_min`: the time limit, 1 to 1440 minutes, 60 when left out. The device keeps it by itself.
 - `max_bytes`: how much of each output comes back, from its end. 12000 when left out.
-- `replaces`: only with `accept`, when the waiting device is one from the list that was wiped and set up again. The old record takes over the new identity and address and keeps its name, notes and history. Both must be reached the same way: a screen never replaces an SSH device, nor the other way round. A screen set up again is also approved by Flynn on the Portal.
+- `replaces`: only with `accept` (which a chat cannot do; it is what Flynn's Portal accept uses), when the waiting device is one from the list that was wiped and set up again. The old record takes over the new identity and address and keeps its name, notes and history. Both must be reached the same way: a screen never replaces an SSH device, nor the other way round. Flynn approves a device set up again on the Portal.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
@@ -43,9 +43,9 @@ Every command is recorded before it is sent: what, where, when, who and why. Its
 
 ## When it fails
 
-- `illegal_state`: the device is waiting for Flynn's yes (ask him, then do `accept`), or it is a screen: a screen (`reach: screen`) shows things and runs no commands, so `run` and `device_copy` refuse it.
+- `illegal_state`: the device is waiting for Flynn's yes (ask him to accept it on the Portal), or it is a screen: a screen (`reach: screen`) shows things and runs no commands, so `run` and `device_copy` refuse it.
 - `unavailable` with `trouble`: `device_off` (nothing answered), `login_refused` (run the setup line on it), `not_the_same_device` (it was set up anew, or another machine has its address) or `connection_broke` (check the job before you send the command again).
-- `not_permitted`: this connection has no device permissions. Flynn connects FlynnOS again in Claude's settings and ticks them.
+- `not_permitted`: this connection has no device permissions (Flynn connects FlynnOS again in Claude's settings and ticks them), or it was `accept`, which a chat never does.
 - `not_found`: no such device or job. The answer names the devices.
 
 ## Add a device
@@ -60,7 +60,6 @@ A device with a name that is already on the list is not accepted until you say w
 device {"do": "list"}
 device {"do": "run", "device": "<device>", "command": "sudo apt-get update && sudo apt-get -y upgrade", "why": "monthly updates", "limit_min": 120}
 device {"do": "check", "job": "J-41", "wait_s": 30}
-device {"do": "accept", "device": "DV-7", "replaces": "<old device name>"}
 ```
 
 ## See also
