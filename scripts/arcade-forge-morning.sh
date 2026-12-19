@@ -150,7 +150,7 @@ fi
 # clean text for tickets: no control characters, capped
 clean() { head -c "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 # the same key shape as the jq check: printable ASCII, no backtick, 1 to 300
-keyok_sh() { [ "${#1}" -ge 1 ] && [ "${#1}" -le 300 ] && [ "$(printf '%sx' "$1" | LC_ALL=C tr -d ' -_a-~')" = x ]; }
+keyok_sh() { [ "${#1}" -ge 1 ] && [ "${#1}" -le 300 ] && [ "$(printf '%s\t' "$1" | LC_ALL=C tr -d ' -_a-~')" = $'\t' ]; }
 hash16() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 # 3. the FlynnOS door: one stdio session for the whole run
