@@ -458,7 +458,8 @@ impl Schema for RecordSchema {
             NOTE => &["title", "for", "pinned", "archived"],
             OPEN_LOOP => &["text", "owes", "state"],
             PERSON => &["relation"],
-            SERVICE | DEVICE => &["name"],
+            SERVICE => &["name"],
+            DEVICE => &["name", "job", "system"],
             _ => &["title"],
         };
         f.iter().map(|s| (*s).to_owned()).collect()

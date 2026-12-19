@@ -264,6 +264,9 @@ fn get_and_find_say_whether_a_ready_device_answers_now() {
     assert_eq!(now("DV-1"), Some(json!("up")), "{f}");
     assert_eq!(now("DV-2"), Some(json!("off")), "{f}");
     assert_eq!(now("DV-3"), Some(json!("off")), "{f}");
+    // FT-992: a device row says its job and system as well as up or off
+    assert_eq!(rows[0]["job"], "synthetic", "{f}");
+    assert_eq!(rows[0]["system"], "Synthetic Linux", "{f}");
 }
 
 #[test]

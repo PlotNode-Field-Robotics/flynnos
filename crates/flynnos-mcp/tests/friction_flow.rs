@@ -361,3 +361,29 @@ fn apply_can_release_the_claim_it_was_planned_under() {
     );
     assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
 }
+
+/// FT-992: a category is its code and label in find rows; get @categories
+/// narrows each row to the fields asked for.
+#[test]
+fn a_category_summary_is_its_code_and_label() {
+    let c = core_with_home_area();
+    let g = ok(
+        &c,
+        "get",
+        json!({"ids":["@categories"],"fields":["code","label"]}),
+    );
+    let rows = g["items"][0]["fields"]["categories"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{g}");
+    for r in rows {
+        let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+        assert!(keys.iter().all(|k| *k == "code" || *k == "label"), "{r}");
+        assert!(keys.len() == 2, "{r}");
+    }
+    let f = ok(&c, "find", json!({"queries":[{"kinds":["category"]}]}));
+    let rows = f["results"][0]["rows"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{f}");
+    for r in rows {
+        assert_eq!(r["code"], "home", "{r}");
+        assert_eq!(r["label"], "Home", "{r}");
+    }
+}

@@ -445,21 +445,30 @@ fn a_small_budget_keeps_every_rule_and_a_changes_digest() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(short.len(), 2, "{short:?}");
-    assert!(
-        short.iter().any(|s| s.starts_with("RL-3 Close")),
-        "{short:?}"
-    );
-    let rl2 = short.iter().find(|s| s.starts_with("RL-2 ")).unwrap();
-    assert!(
-        rl2.ends_with('…') && rl2.chars().count() <= 5 + 60 + 1,
-        "{rl2}"
-    );
+    // FT-887: at this budget even the first words do not fit, so the
+    // rules after the safety rule come as ids alone, none dropped
+    assert_eq!(short, ["RL-3", "RL-2"], "{short:?}");
     assert!(
         small["rules_note"]
             .as_str()
             .unwrap()
             .contains("rules_short"),
+        "{small}"
+    );
+    // FT-887: the never-cut parts are slimmed too: the card carries no
+    // rules_top (it still names rules_v), the long door sentence is gone,
+    // and the whole answer is well under what it was
+    assert_eq!(small["card"]["rules_top"], json!([]), "{small}");
+    assert!(small["door"].get("other").is_none(), "{small}");
+    assert!(
+        small["cut"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("card.rules_top")),
+        "{small}"
+    );
+    assert!(
+        small["over_budget"]["tokens_est"].as_u64().unwrap() < 1000,
         "{small}"
     );
     // the changes rows were cut, and the digest says where they went
@@ -642,4 +651,39 @@ fn a_bad_touched_filter_is_refused_with_its_shape() {
         json!({"queries":[{"filter":{"touched":"me"}}]}),
     );
     assert!(r.to_string().contains("known caller"), "{r}");
+}
+
+/// FT-887: brief {budget: 800} comes in at the budget (the answer names no
+/// overrun), the safety rules in full, the other rules as ids alone.
+#[test]
+fn a_budget_of_800_gives_a_brief_of_about_800_with_the_safety_rules_whole() {
+    let w = world();
+    let c = &w.core;
+    let b = who("desk-b", Door::Local);
+    for i in 0..12 {
+        apply(
+            c,
+            &b,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("item number {i}")}}]),
+            &format!("k-ft887-mk{i}"),
+        );
+    }
+    let small = ok(c, &a(), "brief", json!({"budget": 800}));
+    assert!(small.get("over_budget").is_none(), "{small}");
+    let safety = small["rules"].as_array().unwrap();
+    assert!(
+        safety.iter().any(|r| r["str"] == "safety"),
+        "the safety rules are in full: {small}"
+    );
+    assert!(
+        safety[0]["text"].as_str().unwrap().len() > 10,
+        "the safety rule stays in full: {small}"
+    );
+    let short = small["rules_short"].as_array().unwrap();
+    assert!(
+        short.iter().all(|s| !s.as_str().unwrap().contains(' ')),
+        "ids only: {short:?}"
+    );
+    let text = serde_json::to_string(&small).unwrap();
+    assert!(text.len() < 1800, "{} bytes", text.len());
 }

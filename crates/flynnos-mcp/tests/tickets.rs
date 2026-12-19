@@ -332,3 +332,30 @@ fn plan_preview_is_compact_for_long_text_and_full_on_request() {
     };
     assert_eq!(key(&compact), key(&full));
 }
+
+/// FT-1012: a field that does not apply to a row's kind is said in find,
+/// not left out in silence (not only computed names).
+#[test]
+fn find_says_a_field_the_rows_kind_does_not_have() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"task","fields":{"subject":"wire the shed","status":"todo"}},
+            {"op":"create","kind":"purchase","fields":{"subject":"a crimper","status":"wanted","vendor":"Acme"}}
+        ]),
+        "k-fw-0001",
+    );
+    let f = find(
+        &c,
+        json!({"kinds":["task","purchase"],"fields":["subject","vendor"]}),
+    );
+    let w = f["warnings"].to_string();
+    assert!(w.contains("vendor does not apply to task"), "{f}");
+    // a field every row's kind has is not warned about
+    let g = find(
+        &c,
+        json!({"kinds":["task","purchase"],"fields":["subject"]}),
+    );
+    assert!(g.get("warnings").is_none(), "{g}");
+}

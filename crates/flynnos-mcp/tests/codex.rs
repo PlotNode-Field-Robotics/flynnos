@@ -152,9 +152,14 @@ fn an_article_and_its_files_in_one_atomic_apply() {
     );
     assert!(r.to_string().contains("CDX-1"), "{r}");
     let it = get(&t, "CDX-1", "full");
-    assert_eq!(it["computed"]["files"][0]["filename"], "manual.pdf", "{it}");
-    assert_eq!(it["computed"]["files"][0]["current"]["caption"], "rev 2.1");
-    assert_eq!(it["computed"]["files"][0]["versions"], 1);
+    // FT-1050: one list of files per item, the attachment rows
+    assert_eq!(it["attachments"][0]["filename"], "manual.pdf", "{it}");
+    assert_eq!(it["attachments"][0]["caption"], "rev 2.1");
+    assert!(it["attachments"][0].get("versions").is_none(), "{it}");
+    assert!(
+        it.get("computed").and_then(|c| c.get("files")).is_none(),
+        "{it}"
+    );
     // the file is not waiting any more, and search finds it by name
     let l = get(&t, "@codex", "full");
     assert_eq!(l["fields"]["needs"]["waiting_count"], 0, "{l}");
@@ -186,19 +191,19 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
             &format!("key-apply-0001{i:02}"),
         );
     }
-    let f = get(&t, "CDX-1", "full")["computed"]["files"][0].clone();
+    let f = get(&t, "CDX-1", "full")["attachments"][0].clone();
     assert_eq!(f["versions"], 7, "{f}");
     assert_eq!(f["prunable"].as_array().unwrap().len(), 2, "{f}");
     // the current one is the newest upload
-    let newest = f["current"]["link"].as_str().unwrap().to_owned();
+    let newest = f["lk"].as_str().unwrap().to_owned();
     t.apply(
         json!([{"op":"prune_files","id":"CDX-1"}]),
         "key-apply-000200",
     );
-    let f = get(&t, "CDX-1", "full")["computed"]["files"][0].clone();
+    let f = get(&t, "CDX-1", "full")["attachments"][0].clone();
     assert_eq!(f["versions"], 5, "{f}");
     assert!(f.get("prunable").is_none());
-    assert_eq!(f["current"]["link"], newest.as_str());
+    assert_eq!(f["lk"], newest.as_str());
     // nothing left to prune: not a refusal, the op answers no_change and
     // the rest of the plan still runs (FT-1064)
     let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
@@ -351,13 +356,14 @@ fn files_are_listed_once_and_cut_before_the_body() {
     let it = get(&t, "CDX-1", "work");
     assert_eq!(it["attachments"].as_array().map(Vec::len), Some(6), "{it}");
     assert!(it["computed"].get("files").is_none(), "{it}");
-    // full keeps the version list
+    // full lists them once too
     let full = get(&t, "CDX-1", "full");
     assert_eq!(
-        full["computed"]["files"].as_array().map(Vec::len),
+        full["attachments"].as_array().map(Vec::len),
         Some(6),
         "{full}"
     );
+    assert!(full["computed"].get("files").is_none(), "{full}");
     // a budget: file rows go first, the body stays
     let r = t.ok(
         "get",
@@ -435,4 +441,32 @@ fn a_small_codex_landing_keeps_its_examples_whole() {
     let shown = f["needs"]["waiting_files"].as_array().map_or(0, Vec::len);
     assert!(shown < 20, "{r}");
     assert_eq!(f["needs"]["waiting_count"], 25, "{r}");
+}
+
+/// FT-996: a change that puts an earlier version's text back is named in
+/// the version rows; the landing says how a page's text is read.
+#[test]
+fn a_restoring_change_is_named_in_the_version_rows() {
+    let t = boot("restores");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-rs0001",
+    );
+    t.apply(
+        json!([{"op":"update","id":"CDX-1","expected_version":"v:1","set":{"title":"Firmware notes"}}]),
+        "key-apply-rs0002",
+    );
+    t.apply(
+        json!([{"op":"update","id":"CDX-1","expected_version":"v:2","set":{"title":"Firmware"}}]),
+        "key-apply-rs0003",
+    );
+    let r = get(&t, "@codex/versions/CDX-1", "summary");
+    let rows = r["fields"]["versions"].as_array().unwrap();
+    assert!(rows[1].get("restores").is_none(), "{r}");
+    assert_eq!(rows[2]["restores"], "v:1", "{r}");
+    let l = get(&t, "@codex", "summary");
+    assert!(
+        l["fields"]["read"].as_str().unwrap().contains("body"),
+        "{l}"
+    );
 }

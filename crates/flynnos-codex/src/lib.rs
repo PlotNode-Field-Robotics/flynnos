@@ -172,6 +172,7 @@ fn landing(view: &View) -> Value {
             "waiting_files": waiting.iter().take(20).map(|(b, s)| json!({"blob": b, "size": s})).collect::<Vec<_>>(),
             "waiting_count": waiting.len(),
         },
+        "read": "get {\"ids\":[\"CDX-3\"],\"fields\":[\"body\"]} reads a page's text; a summary names title, type, area and tags, with body_chars and this call",
         "search": "get {\"ids\":[\"@codex/search/solar firmware\"]}; filters tag: area: type: claim: has:file asset: pinned:yes, -word excludes",
         "write": "apply {\"ops\":[{\"op\":\"create\",\"kind\":\"article\",\"as\":\"$a\",\"fields\":{\"title\":\"...\",\"type\":\"how-to\",\"area\":\"solar.eg4\",\"body\":\"...\",\"notes\":\"...\",\"tags\":[\"solar\"],\"claims\":[{\"text\":\"...\",\"mark\":\"tested\",\"applies\":{\"model\":\"...\",\"hw_rev\":\"B\",\"firmware\":\"3.2-3.4\"}}]},\"links\":[{\"type\":\"relates\",\"to\":\"AS-12\"}]},{\"op\":\"attach\",\"id\":\"$a\",\"blob\":\"blob:sha256:<hex>\",\"filename\":\"manual.pdf\"}]} (all or nothing; upload first for the blob)",
         "update": "{\"op\":\"update\",\"id\":\"CDX-3\",\"expected_version\":\"v:4\",\"set\":{...}}; undo a change: {\"op\":\"rollback_article\",\"id\":\"CDX-3\",\"to\":2,\"expected_version\":\"v:4\"}",

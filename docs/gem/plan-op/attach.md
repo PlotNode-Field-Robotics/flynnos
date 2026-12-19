@@ -13,7 +13,7 @@ Attaches an uploaded file to an item. It is an `attachment` link from the item t
 
 - `id`: the item, or a `$handle` made earlier in the same plan.
 - `blob`: the id `upload` returned, like `blob:sha256:` and 64 hex digits.
-- `filename`: one name, with no `/` or `\`, at most 255 characters. Optional when `upload` named the file: it defaults to the name the blob was uploaded under (the newest one, if it was uploaded more than once).
+- `filename`: one name, with no `/` or `\`, at most 255 characters. Optional when `upload` named the file: it defaults to the name you first uploaded the blob under (a later upload of the same bytes does not rename it). A blob only someone else uploaded has no default: name the file yourself.
 - `caption`: optional, at most 500 characters.
 
 Control, bidi and invisible characters are refused in the name and caption. The same file may be attached to many items: one blob, one link each. No version is needed.

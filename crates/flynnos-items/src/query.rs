@@ -258,7 +258,7 @@ impl Where {
                 .unwrap_or(Value::Null),
             "closed" => json!(it.closed.is_some()),
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
-            "blocked" => json!(!v.open_blockers(it.id).is_empty()),
+            "blocked" => json!(it.closed.is_none() && !v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
             "created" => json!(it.created.t),
             "updated" => json!(it.updated.t),
