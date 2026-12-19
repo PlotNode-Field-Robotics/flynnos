@@ -1923,13 +1923,30 @@ where
                 });
             };
         let mut link_streams: Vec<u64> = Vec::new();
+        // the version each item is left at, as the projection folds it (a
+        // status with its close or reopen is one version, FT-1063); the raw
+        // per-event stream numbers in `ver` count both
+        let mut shown: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut prev: BTreeMap<u64, Event> = BTreeMap::new();
         for (stream, ev) in evs {
             let is_link =
                 crate::ids::split_id(stream).is_some_and(|(p, _)| p == flynnos_links::LINK_PREFIX);
             let is_item = stream < CLAIM_BASE && !is_link;
+            if is_item {
+                let at = shown
+                    .entry(stream)
+                    .or_insert_with(|| g.view.items.get(&stream).map_or(0, |it| it.version));
+                let rides = prev
+                    .get(&stream)
+                    .is_some_and(|p| crate::model::rides_with(p, &ev));
+                if !rides {
+                    *at += 1;
+                }
+                prev.insert(stream, ev.clone());
+            }
             push(stream, ev, &mut ver, &mut drafts);
             if is_item {
-                touched.insert(stream, ver[&stream]);
+                touched.insert(stream, shown[&stream]);
             } else if is_link && !link_streams.contains(&stream) {
                 // a link record changes neither end's version; it is listed
                 // on its own

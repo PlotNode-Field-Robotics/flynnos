@@ -79,16 +79,15 @@ fi
 
 # Peer addresses whose SSH connect-and-leave lines are dropped (this home's
 # own health check). Empty: none. One address per list entry, joined by commas.
-ssh_sources=""
-if bashio::config.has_value 'quiet_ssh_sources'; then
-  while IFS= read -r src; do
-    [ -z "$src" ] || ssh_sources+="${ssh_sources:+,}${src}"
-  done < <(bashio::config 'quiet_ssh_sources[]')
-fi
+# Read from /data/options.json with jq: bashio returned nothing for a list
+# option (FT-1134). See options.sh.
+# shellcheck source=options.sh
+. /usr/local/lib/tentacle-options.sh
+ssh_sources="$(quiet_ssh_sources_csv /data/options.json)" ||
+  { bashio::log.fatal "Cannot read quiet_ssh_sources from /data/options.json."; exit 1; }
 
 # The count only, never the addresses.
-if [ -z "$ssh_sources" ]; then n=0; else n=$(printf '%s' "$ssh_sources" | awk -F, '{print NF}'); fi
-bashio::log.info "quiet SSH sources: ${n}"
+bashio::log.info "quiet SSH sources: $(quiet_ssh_count "$ssh_sources")"
 
 /usr/local/bin/tentacle-config /etc/tentacle/tentacle.ha-app.toml /data \
   "$device" "$url" "$pub" "$ca" "$ssh_sources"

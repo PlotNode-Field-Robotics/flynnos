@@ -128,3 +128,29 @@ fn a_recorded_disposition_shows_in_the_history_and_the_brief() {
     assert_eq!(row["disposition"], "blocked", "{row}");
     assert_eq!(row["reason"], "waiting for the schema review", "{row}");
 }
+
+/// FT-1129: the spec every door advertises (the remote connector and the
+/// local stdio server list the same catalog) carries `disposition`, so a
+/// strict client can send it and no agent is left unable to release.
+#[test]
+fn the_advertised_release_spec_has_disposition() {
+    let def = flynnos_mcp::tools::catalog()
+        .into_iter()
+        .find(|t| t.name == "release")
+        .expect("release is in the catalog");
+    let tool = def.to_tool();
+    let schema = serde_json::Value::Object((*tool.input_schema).clone());
+    let d = &schema["properties"]["disposition"];
+    assert_eq!(
+        d["enum"],
+        serde_json::json!(["done", "waiting", "blocked", "yielded"]),
+        "{schema}"
+    );
+    let req = schema["required"].as_array().expect("required list");
+    assert!(req.iter().any(|r| r == "disposition"), "{schema}");
+    assert!(
+        def.description.contains("disposition"),
+        "{}",
+        def.description
+    );
+}

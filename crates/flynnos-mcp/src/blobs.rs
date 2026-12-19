@@ -134,11 +134,8 @@ impl Uploads {
     fn open_path(&self, p: &str) -> Result<(File, String), (&'static str, String)> {
         let path = Path::new(p);
         // name the real cause: a NUL or other control character (FT-1078)
-        if p.chars().any(char::is_control) {
-            return Err((
-                "invalid_argument",
-                "path holds a control character (such as NUL); send the path as it is on ARCADE, with none".into(),
-            ));
+        if let Some(m) = control_char_message(p) {
+            return Err(("invalid_argument", m));
         }
         if !path.is_absolute() {
             return Err(("invalid_argument", "path must be absolute".into()));
@@ -677,7 +674,11 @@ where
                     Err((code, m)) => errs.push(err(format!("{at}/path"), code, m)),
                 },
                 (Some(Value::String(p)), None, None) => {
-                    if !p.starts_with('/') || p.chars().any(char::is_control) {
+                    if let Some(m) = control_char_message(p) {
+                        errs.push(err(format!("{at}/path"), "invalid_argument", m));
+                        continue;
+                    }
+                    if !p.starts_with('/') {
                         errs.push(err(format!("{at}/path"), "invalid_argument", "path must be absolute, like /home/claude/files/DV-7/notes.md".into()));
                         continue;
                     }
@@ -1102,6 +1103,22 @@ where
         };
         write_refused(op, code, msg, json!({}), json!({}))
     }
+}
+
+/// The refusal for a path holding a control character, naming the real
+/// cause (a NUL byte first) instead of "must be absolute" (FT-1078).
+fn control_char_message(p: &str) -> Option<String> {
+    if p.contains('\0') {
+        return Some(
+            "path contains a NUL byte; send the path as it is on ARCADE, with none".into(),
+        );
+    }
+    p.chars().find(|c| c.is_control()).map(|c| {
+        format!(
+            "path contains a control character (U+{:04X}); send the path as it is on ARCADE, with none",
+            u32::from(c)
+        )
+    })
 }
 
 #[cfg(test)]
