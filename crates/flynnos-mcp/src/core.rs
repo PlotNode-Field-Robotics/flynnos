@@ -1411,9 +1411,16 @@ where
         // work and full: the model's computed fields (never stored)
         let computed = self.store.schema().computed(v, it, now);
         if !computed.is_empty() {
+            // false and 0 computed values say "nothing here": left out (FT-1014)
             let c: Map<String, Value> = computed
                 .into_iter()
                 .filter(|(k, _)| Self::want(sel, k) || sel.is_none())
+                .filter(|(_, x)| {
+                    sel.is_some()
+                        || !(x.as_bool() == Some(false)
+                            || x.as_f64() == Some(0.0)
+                            || x.as_array().is_some_and(Vec::is_empty))
+                })
                 .collect();
             if !c.is_empty() {
                 o.insert("computed".into(), Value::Object(c));
@@ -1575,15 +1582,14 @@ where
         }
         o.insert("claim".into(), self.claim_json(v, it.id, now));
         let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "status": c.fields.get("status").cloned().unwrap_or(Value::Null), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
-        if !kids.is_empty() || view == "full" {
+        // no children: no key, in work and in full (FT-1014)
+        if !kids.is_empty() {
             // how far an epic is: closed children of all (FT-1012)
-            if !kids.is_empty() {
-                let done = kids.iter().filter(|k| k["state"] == "closed").count();
-                o.insert(
-                    "children_progress".into(),
-                    json!({"done": done, "total": kids.len()}),
-                );
-            }
+            let done = kids.iter().filter(|k| k["state"] == "closed").count();
+            o.insert(
+                "children_progress".into(),
+                json!({"done": done, "total": kids.len()}),
+            );
             o.insert("children".into(), json!(kids));
         }
         let blockers: Vec<String> = v
@@ -1894,7 +1900,8 @@ where
                                 }
                         })
                     });
-                    o["action"] = json!(match (paired, added) {
+                    // the op names what was done (FT-1005), not link or unlink
+                    o["op"] = json!(match (paired, added) {
                         (true, _) => "revise",
                         (false, true) => "attach",
                         (false, false) => "detach",

@@ -71,3 +71,33 @@ If the build on `arcade-latest` is the one installed, the first run writes nothi
 ## Network errors
 
 A download retries inside the run (3 tries with backoff, 60 seconds at most). If the network is still down (DNS, connect, TLS, timeout, HTTP 5xx or 429), an unattended run writes `network unreachable ..., will try next timer run` and exits 0, so the unit does not fail. The count of runs in a row is kept in `/usr/local/share/flynnos/arcade-netfail`; at 30 in a row (`NET_FAIL_MAX`, about half an hour at one run a minute) the run fails, so you hear about a network that stays down. The count resets when a run gets its tarball, or finds nothing new to install. Install, checksum, attestation and rollback failures still fail the unit at once.
+
+## The TV app (FT-773)
+
+A merged TV app (`apps/firetv`) does not reach the TVs by itself unless this step is on. `flynnos-tv-update.service` runs `scripts/arcade-tv-update.sh` as `claude` (the user that keeps the TV keys and the signing key); `scripts/arcade-update.sh` starts it after every install, and `flynnos-tv-update.timer` repeats it every 30 minutes, because the TV build (`firetv` workflow) and the ARCADE build finish at different times. A run:
+
+1. fetches the newest successful `firetv` run on `main` (the `flynnos-tv-unsigned` artifact: the unsigned APK and `version.txt`, its Android versionCode), runs `gh attestation verify` on both (build provenance from `firetv.yml` on `main`; a run with no attestation is refused and nothing is signed), and signs it with the keystore the config names (the same key as every earlier build, so `install -r` keeps each TV's pairing);
+2. for each TV in the TV list: `adb connect`, reads `versionName` from `dumpsys package`, and only when the build is newer runs `install -r`, starts the listener (it stays stopped after an install until it is started), checks the new `versionName` and that the listener's port answers;
+3. refuses a TV list name or host that starts with `-` or has a character outside `A-Za-z0-9._:-`, never installs on a TV that is already newer than the build, and skips a TV that does not answer without failing; a TV that fails is named, and the others go on;
+4. writes one line (reached, updated, skipped, failed, with the TV names) to the journal and to `~claude/.flynnos-tv/tv-update.log`.
+
+There is no FlynnOS ticket hook in a shell script, so the result is in the journal and the log only.
+
+Secrets: none are new. The unit reads only existing files, by path: the update's GitHub token `/etc/flynnos/secrets/gh-token` (systemd hands it over as a credential), and the keystore `/home/claude/tv-trial/sign.p12` with its password file `/home/claude/tv-trial/sign.pass`, the ones every earlier TV build was signed with; plus `~claude/.android` (adb's key the TVs already trust) and the TV list. Claude never reads the key, password or token.
+
+Setup (once, on ARCADE; adb is not installed there yet: `sudo apt install adb`; `~claude/.android` must exist):
+
+```sh
+sudo install -m 0755 -o root -g root scripts/arcade-tv-update.sh /usr/local/sbin/flynnos-arcade-tv-update
+# /etc/flynnos/tv-update.env names files only:
+#   TV_LIST_FILE=/home/claude/.flynnos-tv/tvs        lines: name host[:adb port]
+#   TV_KEYSTORE=/home/claude/tv-trial/sign.p12
+#   TV_KEYSTORE_PASS=/home/claude/tv-trial/sign.pass
+#   TV_KEY_ALIAS=<alias, if the keystore has several>
+#   PATH=<a PATH that has adb and apksigner>
+sudo install -m 0644 deploy/arcade-update/flynnos-tv-update.service deploy/arcade-update/flynnos-tv-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start flynnos-tv-update.service
+sudo journalctl --namespace=flynnos -u flynnos-tv-update -n 5 --no-pager
+sudo systemctl enable --now flynnos-tv-update.timer
+```

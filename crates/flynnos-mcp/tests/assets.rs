@@ -331,3 +331,68 @@ fn legal_next_for_a_missing_meter_or_place_names_it() {
     assert!(next.contains("no such place"), "{sc}");
     assert!(next.contains("@places"), "{sc}");
 }
+
+/// FT-1019 (live check): every asset op names the asset `asset` or `id`
+/// (record_meter, locate, add_meter, confirm, ignore, assess), and the meter
+/// `meter` or `name` where one applies. One plan per op and shape.
+#[test]
+fn every_asset_op_takes_asset_or_id_and_meter_or_name() {
+    let c = core();
+    connector_import(
+        &c,
+        json!([{"op":"import_asset","source":"ha","external_id":"dev-0002",
+                "fields":{"name":"Test pump","type":"appliance","external_ids":{"ha_device":"dev-0002"}}}]),
+        "k-as-1019a",
+    );
+    plan_apply(
+        &c,
+        json!([{"op":"create","kind":"place","fields":{"name":"Test shed","type":"room"}}]),
+        "k-as-1019b",
+    );
+    plan_apply(
+        &c,
+        json!([
+            {"op":"assess","id":"AS-1","confidence":0.95,"reason":"synthetic test match"},
+            {"op":"add_meter","id":"AS-1","name":"temp","unit":"°C","kind":"gauge"}
+        ]),
+        "k-as-1019c",
+    );
+    let both = |a: Value, b: Value| {
+        for (label, op) in [("asset", a), ("id", b)] {
+            let p = ok(&c, "plan", json!({"ops": [op.clone()]}));
+            assert!(p["plan_id"].is_string(), "{label} {op}: {p}");
+        }
+    };
+    both(
+        json!({"op":"record_meter","asset":"AS-1","meter":"temp","value":3}),
+        json!({"op":"record_meter","id":"AS-1","name":"temp","value":3}),
+    );
+    both(
+        json!({"op":"locate","asset":"AS-1","place":"PL-1"}),
+        json!({"op":"locate","id":"AS-1","place":"PL-1"}),
+    );
+    both(
+        json!({"op":"add_meter","asset":"AS-1","meter":"inside","unit":"°C","kind":"gauge"}),
+        json!({"op":"add_meter","id":"AS-1","name":"inside","unit":"°C","kind":"gauge"}),
+    );
+    both(
+        json!({"op":"assess","asset":"AS-1","confidence":0.5,"reason":"synthetic"}),
+        json!({"op":"assess","id":"AS-1","confidence":0.5,"reason":"synthetic"}),
+    );
+    both(
+        json!({"op":"confirm","asset":"AS-1"}),
+        json!({"op":"confirm","id":"AS-1"}),
+    );
+    both(
+        json!({"op":"ignore","asset":"AS-1","reason":"synthetic test"}),
+        json!({"op":"ignore","id":"AS-1","reason":"synthetic test"}),
+    );
+    // and the reading is really written through the id shape
+    let r = ok(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"record_meter","id":"AS-1","name":"temp","value":4}],
+               "idempotency_key":"k-as-1019d"}),
+    );
+    assert_eq!(r["data"]["created_ids"], json!(["RD-1"]), "{r}");
+}

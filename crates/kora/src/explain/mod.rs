@@ -53,6 +53,8 @@ pub struct Prepared {
     pub prompt: Prompt,
     map: Pseudonymiser,
     sent: Vec<String>,
+    /// The failing part's words the WHAT line must hold (FT-1177).
+    required: Option<String>,
 }
 
 /// Why nothing is sent.
@@ -95,6 +97,7 @@ pub fn prepare(input: &Input) -> Result<Prepared, Refused> {
             .collect(),
     };
     let (prompt, sent) = shield::build_prompt_with(&title, &facts, &lines);
+    let required = facts.failing.clone();
     // the fixed instruction text has no private data; the data block is what
     // must be clean
     for l in &sent {
@@ -102,14 +105,19 @@ pub fn prepare(input: &Input) -> Result<Prepared, Refused> {
             return Err(Refused::Leak(why));
         }
     }
-    Ok(Prepared { prompt, map, sent })
+    Ok(Prepared {
+        prompt,
+        map,
+        sent,
+        required,
+    })
 }
 
 impl Prepared {
     /// Check the model's reply and, if it passes, put the original names
     /// back (on ARCADE only). `Err` leaves the incident unexplained.
     pub fn finish(&self, raw: &str) -> Result<String, Reject> {
-        let a = shield::check_answer(raw, &self.sent, &self.map)?;
+        let a = shield::check_answer_with(raw, &self.sent, &self.map, self.required.as_deref())?;
         let (text, _) = self.map.restore(&a.text());
         Ok(text)
     }

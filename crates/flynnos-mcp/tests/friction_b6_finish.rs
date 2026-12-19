@@ -352,3 +352,58 @@ fn children_rows_carry_status() {
     let kid = &g["items"][0]["children"][0];
     assert!(kid.get("status").is_some(), "{g}");
 }
+
+/// FT-1014 (live check): a bare item in the work and the full view has no
+/// `children`, no false or 0 computed value, and no per-item `url`; the
+/// address comes once as `url_pattern`. Shaped as the live answer is.
+#[test]
+fn a_bare_item_in_work_and_full_leaves_out_empty_keys_and_url() {
+    let core = core_of(TestSchema::default()).with_portal_origin("https://portal.example.test");
+    let d = RecordingDoor::new(&core, agent("a"));
+    let a = d.make_item("task", json!({"title":"One"}), "k-b6b-1401");
+    let b = d.make_item("task", json!({"title":"Two"}), "k-b6b-1402");
+    for view in ["work", "full"] {
+        let r = d.ok("get", json!({"ids":[a, b],"view":view}));
+        assert_eq!(
+            r["url_pattern"], "https://portal.example.test/i/{id}",
+            "{view}: {r}"
+        );
+        for it in r["items"].as_array().unwrap() {
+            assert!(it.get("url").is_none(), "{view}: {it}");
+            assert!(it.get("children").is_none(), "{view}: {it}");
+            for (k, x) in it["computed"].as_object().into_iter().flatten() {
+                assert!(
+                    x.as_bool() != Some(false) && x.as_f64() != Some(0.0),
+                    "{view}: computed {k} is empty: {it}"
+                );
+            }
+            for k in ["due_soon", "overdue"] {
+                assert!(it["computed"].get(k).is_none(), "{view}: {k} in {it}");
+            }
+        }
+    }
+    // the summary keeps its own address
+    let s = d.ok("get", json!({"ids":[a]}));
+    assert!(s["items"][0]["url"].is_string(), "{s}");
+}
+
+/// FT-1014: an item with children keeps them (and a computed true stays).
+#[test]
+fn an_item_with_children_keeps_its_children_key() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    seed_epic(&d);
+    let r = d.ok("find", json!({"queries":[{"kinds":["epic"]}]}));
+    let id = r["results"][0]["rows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for view in ["work", "full"] {
+        let g = d.ok("get", json!({"ids":[id],"view":view}));
+        assert_eq!(
+            g["items"][0]["children"].as_array().unwrap().len(),
+            2,
+            "{g}"
+        );
+    }
+}

@@ -1,0 +1,41 @@
+# Installs a new FlynnOS TV app (apps/firetv) on the TVs ARCADE can reach
+# (FT-773). scripts/arcade-update.sh starts it after it installs a build, and
+# flynnos-tv-update.timer repeats it (the TV build and the ARCADE build finish
+# at different times). Install steps: deploy/arcade-update/README.md.
+#
+# It runs as `claude`, the user that keeps the TV keys and the signing key, so
+# no key is ever readable by the root update unit. The config
+# /etc/flynnos/tv-update.env names files only (TV_LIST_FILE, TV_KEYSTORE,
+# TV_KEYSTORE_PASS, optional TV_KEY_ALIAS): no key or
+# password is in the repository or in the unit. One result line per run
+# (reached, updated, skipped, failed) goes to the journal:
+#   journalctl --namespace=flynnos -u flynnos-tv-update
+# and to ~claude/.flynnos-tv/tv-update.log.
+[Unit]
+Description=FlynnOS: install a new TV app build on the reachable TVs
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/deploy/arcade-update
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/local/sbin/flynnos-arcade-tv-update
+ConditionPathExists=/etc/flynnos/tv-update.env
+
+[Service]
+Type=oneshot
+User=claude
+EnvironmentFile=/etc/flynnos/tv-update.env
+# the same token file the ARCADE update uses (root-only); systemd hands it to this
+# run as $CREDENTIALS_DIRECTORY/gh-token. No new token.
+LoadCredential=gh-token:/etc/flynnos/secrets/gh-token
+ExecStart=/usr/local/sbin/flynnos-arcade-tv-update
+LogNamespace=flynnos
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+# adb keeps the key the TVs already trust in ~/.android
+ReadWritePaths=/home/claude/.flynnos-tv /home/claude/.android
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

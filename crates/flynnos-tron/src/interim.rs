@@ -2299,6 +2299,15 @@ where
             op.get("id").and_then(Value::as_str).or(alias),
             op.get("kind"),
         ) {
+            // FT-1019: an append-only op (record_meter, locate) makes a new
+            // item; an `id` on it names the asset it is about, not its kind
+            (Some(_), _) if op.get("id").is_some() && self.append_only_op(name) => self
+                .plugins
+                .ops()
+                .iter()
+                .find(|o| o.op == name)
+                .and_then(|o| o.kinds.first())
+                .map(|k| (*k).to_owned()),
             (Some(id), _) if id.starts_with('$') => all
                 .iter()
                 .find(|o| o.get("as").and_then(Value::as_str) == Some(id))
