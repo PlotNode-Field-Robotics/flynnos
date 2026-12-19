@@ -1,6 +1,9 @@
 # Starter playbook: mce_hardware_error (Memory and CPU). Design v2 section 4.
+# Matches on the stable words, not one wording (FT-1167): a machine check (mce) and
+# a hardware error or machine check event. Boot lines ("mce: CPU supports 9 MCE
+# banks") say neither, so they stay out.
 [playbook.mce_hardware_error]
-match     = { source = "kernel", template = "mce: *Hardware Error*" }
+match     = { source = "kernel", words = ["mce|machine check", "hardware error|hw error|machine check event"] }
 severity  = "high"
 explain   = "The CPU logged a machine check: {message}"
 remedy    = ["record:mce_hardware_error"]
