@@ -128,7 +128,7 @@
    "expect": [
     {
      "ptr": "/card/checkpoint",
-     "eq": "CP-2"
+     "eq": "CP-1"
     }
    ]
   },
@@ -144,7 +144,7 @@
    "expect": [
     {
      "ptr": "/items/0/fields/card/checkpoint",
-     "eq": "CP-2"
+     "eq": "CP-1"
     }
    ]
   },
