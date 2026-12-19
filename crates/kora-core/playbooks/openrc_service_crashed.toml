@@ -1,0 +1,11 @@
+# Starter playbook: openrc_service_crashed (Services). FT-1171. Hand written.
+[playbook.openrc_service_crashed]
+match     = { source = "app", template = "*status: crashed*" }
+severity  = "normal"
+explain   = "OpenRC says a service crashed: {message}"
+remedy    = ["record:openrc_service_crashed"]
+expect    = "Flynn looks at the service log for the cause"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

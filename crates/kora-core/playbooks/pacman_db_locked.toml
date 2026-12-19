@@ -1,0 +1,11 @@
+# Starter playbook: pacman_db_locked (Updates). FT-1171. Hand written. Never deletes the lock itself: a running pacman may hold it.
+[playbook.pacman_db_locked]
+match     = { source = "journal", template = "*lock database*" }
+severity  = "normal"
+explain   = "pacman cannot take its database lock: {message}"
+remedy    = ["record:pacman_db_locked"]
+expect    = "Flynn checks that no pacman is running, then removes the stale lock by hand"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

@@ -77,8 +77,17 @@ else
   rm -f /data/kora-ca.pem
 fi
 
+# Peer addresses whose SSH connect-and-leave lines are dropped (this home's
+# own health check). Empty: none. One address per list entry, joined by commas.
+ssh_sources=""
+if bashio::config.has_value 'quiet_ssh_sources'; then
+  while IFS= read -r src; do
+    [ -z "$src" ] || ssh_sources+="${ssh_sources:+,}${src}"
+  done < <(bashio::config 'quiet_ssh_sources[]')
+fi
+
 /usr/local/bin/tentacle-config /etc/tentacle/tentacle.ha-app.toml /data \
-  "$device" "$url" "$pub" "$ca"
+  "$device" "$url" "$pub" "$ca" "$ssh_sources"
 /usr/local/bin/tentacle check-config --config /data/tentacle.toml
 
 # Makes the key on first use (/data/tentacle/device.key, 0600) and prints the

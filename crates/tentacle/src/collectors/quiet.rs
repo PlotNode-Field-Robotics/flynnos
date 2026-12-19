@@ -22,7 +22,16 @@
 //! `quiet_user_managers` (on by default): the lifecycle lines of a
 //! per-user systemd manager (identifier `systemd`, not PID 1), which
 //! starts and stops two dozen user units for every SSH login.
+//!
+//! Inside a Home Assistant app (`platform = "ha_app"`, FT-1134, FT-1135)
+//! every container line, whatever it says, arrives from the Docker journal
+//! driver at error priority (stdout and stderr alike). For the checks here
+//! such a line counts at the level it names itself (`INFO`, `WARNING`, ...,
+//! [`level_word`]) and, with no level, as info. The line that is forwarded
+//! keeps its own severity; only the drop decision looks at the real level.
+//! Real warnings and errors, and anything in [`NEVER_DROP`], still pass.
 
+use super::journal::level_word;
 use kora_core::glob::matches;
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
@@ -132,6 +141,92 @@ pub struct Quiet {
     units: Vec<String>,
     lines: Vec<QuietLine>,
     user_managers: bool,
+    ssh_sources: Vec<String>,
+    warn_only_apps: Vec<String>,
+    ha_app: bool,
+}
+
+/// Routine Home Assistant Supervisor lines (identifier `hassio_supervisor`),
+/// dropped at info and below even when a check or endpoint name inside them
+/// holds a never-drop word ("Run check for dns_server_failed/dns_server",
+/// "/core/info access from ..._tentacle"). Only these fixed shapes: the
+/// periodic system checks, autofix and evaluation passes, host information
+/// reloads, update-data fetches, backup file counts and the Tentacle's own
+/// info polls (the seven fixed paths it reads, no other). A restart, stop, download or any other Supervisor line is
+/// not here (FT-1135).
+pub const HA_SUPERVISOR_ROUTINE: &[&str] = &[
+    "*INFO (*) [supervisor.resolution.checks.base] Run check for *",
+    "*INFO (*) [supervisor.resolution.check] Starting system checks with state *",
+    "*INFO (*) [supervisor.resolution.check] System checks complete*",
+    "*INFO (*) [supervisor.resolution.evaluate] Starting system evaluation with state *",
+    "*INFO (*) [supervisor.resolution.evaluate] System evaluation complete*",
+    "*INFO (*) [supervisor.resolution.fixup] Starting system autofix at state *",
+    "*INFO (*) [supervisor.resolution.fixup] System autofix complete*",
+    "*INFO (*) [supervisor.host.*] Updating *information*",
+    "*INFO (*) [supervisor.host.manager] Host information reload completed*",
+    "*INFO (*) [supervisor.updater] Fetching update data from *",
+    "*INFO (*) [supervisor.backups.manager] Found * backup files*",
+    "*INFO (*) [supervisor.api.middleware.security] /info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /host/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /os/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /core/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /supervisor/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /resolution/info access from *_flynnos_tentacle*",
+    "*INFO (*) [supervisor.api.middleware.security] /backups/info access from *_flynnos_tentacle*",
+];
+
+/// How an SSH daemon words a connection it ended before login, ahead of
+/// the peer address (FT-1134).
+const SSH_ENDED: &[&str] = &["Connection closed by ", "Connection reset by "];
+
+/// Container identifiers on a Home Assistant host: the Docker journal driver
+/// tags a container's lines with its name (apps `app_*`, older Supervisors
+/// `addon_*`, the Supervisor's own containers `hassio_*`, and Core).
+const HA_CONTAINER_IDENTIFIERS: &[&str] = &["app_*", "addon_*", "hassio_*", "homeassistant"];
+
+/// The SSH app's identifiers on a Home Assistant host: the built-in SSH
+/// add-on (`core_ssh`) and the community one (`a0d7b954_ssh`), under the
+/// current (`app_`) and the older (`addon_`) Supervisor naming (FT-1134).
+const HA_SSH_IDENTIFIERS: &[&str] = &[
+    "app_core_ssh",
+    "addon_core_ssh",
+    "app_a0d7b954_ssh",
+    "addon_a0d7b954_ssh",
+];
+
+/// This Tentacle app's own container (`app_<hash>_flynnos_tentacle`).
+const HA_OWN_APP_IDENTIFIERS: &[&str] = &["app_*_flynnos_tentacle", "addon_*_flynnos_tentacle"];
+
+/// The Tentacle's own startup and status lines (`tentacle: ...` on stderr,
+/// which Docker logs at error priority): they are not incidents. A push
+/// failure ("push to Kora failed ...") and every other line stay (FT-1134).
+pub const TENTACLE_OWN_ROUTINE: &[&str] = &[
+    "tentacle: started: *",
+    "tentacle: stopped",
+    "tentacle: device public key: *",
+    "tentacle: made a new device key; *",
+    "tentacle: push to Kora works again after *",
+];
+
+/// Is `msg` exactly `Connection closed by ADDR port N` (or `reset by`),
+/// with an optional ` [preauth]`, where ADDR is one word that matches the
+/// glob `src`? A user name ("authenticating user root 192.0.2.10"), extra
+/// words before or after the port, or any other text make it a different
+/// line, so it is kept.
+fn ssh_ended_from(msg: &str, src: &str) -> bool {
+    let msg = msg.trim_end();
+    SSH_ENDED.iter().any(|p| {
+        msg.strip_prefix(p)
+            .and_then(|rest| rest.split_once(" port "))
+            .is_some_and(|(peer, tail)| {
+                let port = tail.strip_suffix(" [preauth]").unwrap_or(tail);
+                !peer.is_empty()
+                    && !peer.contains(char::is_whitespace)
+                    && matches(src, peer)
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+            })
+    })
 }
 
 impl Quiet {
@@ -141,7 +236,108 @@ impl Quiet {
             units,
             lines,
             user_managers: false,
+            ssh_sources: Vec::new(),
+            warn_only_apps: Vec::new(),
+            ha_app: false,
         }
+    }
+
+    /// Forward only warnings and worse from these apps (globs on the
+    /// container name or the syslog identifier): a media server or a
+    /// container whose info lines are noise (FT-1119). Everything below
+    /// warning is dropped, including lines that mention a failure at info.
+    /// Names come from the device's config, never from code.
+    pub fn with_warn_only_apps(mut self, apps: Vec<String>) -> Quiet {
+        self.warn_only_apps = apps.into_iter().filter(|s| !s.is_empty()).collect();
+        self
+    }
+
+    fn is_warn_only_app(&self, e: &Event) -> bool {
+        if self.warn_only_apps.is_empty() {
+            return false;
+        }
+        let ident = e.fields.get("identifier");
+        self.warn_only_apps.iter().any(|g| {
+            e.container.as_deref().is_some_and(|c| matches(g, c))
+                || ident.is_some_and(|i| matches(g, i))
+        })
+    }
+
+    fn is_ha_supervisor_routine(e: &Event) -> bool {
+        e.fields.get("identifier").map(String::as_str) == Some("hassio_supervisor")
+            && HA_SUPERVISOR_ROUTINE.iter().any(|g| matches(g, &e.message))
+    }
+
+    /// Also drop the SSH "connection closed or reset before login" lines
+    /// from these peer addresses (globs), even though `[preauth]` normally
+    /// keeps them: a health check that connects and leaves (FT-1134). The
+    /// addresses come from the device's config, never from code. A line
+    /// that names a user ("authenticating user", "invalid user") is kept,
+    /// and so is any line that is not exactly `Connection closed by ADDR
+    /// port N` with an optional ` [preauth]` after it.
+    pub fn with_ssh_sources(mut self, sources: Vec<String>) -> Quiet {
+        self.ssh_sources = sources.into_iter().filter(|s| !s.is_empty()).collect();
+        self
+    }
+
+    /// Run inside a Home Assistant app (`platform = "ha_app"`): container
+    /// lines count at the level they name (info when none), the SSH add-on
+    /// counts as an SSH daemon, and the Tentacle app's own startup and
+    /// status lines are routine (FT-1134, FT-1135).
+    pub fn with_ha_app(mut self, on: bool) -> Quiet {
+        self.ha_app = on;
+        self
+    }
+
+    /// A line the Docker journal driver wrote for a container (HA app).
+    fn is_container_line(e: &Event) -> bool {
+        e.source == Source::Journal
+            && (e.container.is_some()
+                || e.unit.as_deref() == Some("docker.service")
+                || e.fields
+                    .get("identifier")
+                    .is_some_and(|i| HA_CONTAINER_IDENTIFIERS.iter().any(|g| matches(g, i))))
+    }
+
+    /// The severity the drop checks use. Outside an HA app it is the
+    /// event's own. In one, a container line at error (the stream's level,
+    /// which every stdout and stderr line gets) counts as the level the
+    /// message names, or info when it names none. Anything else, including
+    /// a real warning, keeps its level.
+    fn effective_severity(&self, e: &Event) -> Severity {
+        if self.ha_app && e.severity == Severity::Error && Self::is_container_line(e) {
+            level_word(&e.message).unwrap_or(Severity::Info)
+        } else {
+            e.severity
+        }
+    }
+
+    fn is_ssh_identifier(&self, ident: &str) -> bool {
+        matches("sshd*", ident) || (self.ha_app && HA_SSH_IDENTIFIERS.contains(&ident))
+    }
+
+    fn is_quiet_ssh_source(&self, e: &Event) -> bool {
+        if self.ssh_sources.is_empty() {
+            return false;
+        }
+        let Some(ident) = e.fields.get("identifier") else {
+            return false;
+        };
+        if !self.is_ssh_identifier(ident) {
+            return false;
+        }
+        self.ssh_sources
+            .iter()
+            .any(|src| ssh_ended_from(&e.message, src))
+    }
+
+    /// The Tentacle app's own startup and status lines (HA app only).
+    fn is_own_app_routine(&self, e: &Event) -> bool {
+        self.ha_app
+            && e.fields
+                .get("identifier")
+                .is_some_and(|i| HA_OWN_APP_IDENTIFIERS.iter().any(|g| matches(g, i)))
+            && TENTACLE_OWN_ROUTINE.iter().any(|g| matches(g, &e.message))
     }
 
     /// Also drop the lifecycle lines of per-user systemd managers.
@@ -152,8 +348,15 @@ impl Quiet {
 
     /// Is `e` (as the journal collector made it) a routine line to drop?
     pub fn drops(&self, e: &Event) -> bool {
-        if e.severity >= Severity::Warning {
+        if self.effective_severity(e) >= Severity::Warning {
             return false;
+        }
+        if self.is_quiet_ssh_source(e)
+            || self.is_warn_only_app(e)
+            || Self::is_ha_supervisor_routine(e)
+            || self.is_own_app_routine(e)
+        {
+            return true;
         }
         let lower = e.message.to_ascii_lowercase();
         if NEVER_DROP.iter().any(|w| lower.contains(w)) {
@@ -333,6 +536,54 @@ mod tests {
     }
 
     #[test]
+    fn ssh_lines_from_a_configured_source_are_dropped_even_before_login() {
+        let q = quiet().with_ssh_sources(vec!["192.0.2.10".into()]);
+        for m in [
+            "Connection closed by 192.0.2.10 port 40222 [preauth]",
+            "Connection reset by 192.0.2.10 port 40223 [preauth]",
+            "Connection closed by 192.0.2.10 port 40224",
+        ] {
+            assert!(q.drops(&line("sshd-session", Severity::Info, m)), "{m}");
+        }
+        // Other peers, named users and worse severities are kept.
+        for (sev, m) in [
+            (
+                Severity::Info,
+                "Connection closed by 192.0.2.99 port 40222 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Connection closed by authenticating user root 192.0.2.10 port 5 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Connection closed by invalid user admin 192.0.2.10 port 5 [preauth]",
+            ),
+            (
+                Severity::Warning,
+                "Connection closed by 192.0.2.10 port 40222 [preauth]",
+            ),
+            (
+                Severity::Info,
+                "Accepted publickey for someone from 192.0.2.10 port 5 ssh2",
+            ),
+        ] {
+            assert!(!q.drops(&line("sshd-session", sev, m)), "{m}");
+        }
+        // Not sshd: kept. No sources configured: kept.
+        assert!(!q.drops(&line(
+            "other",
+            Severity::Info,
+            "Connection closed by 192.0.2.10 port 1 [preauth]"
+        )));
+        assert!(!quiet().drops(&line(
+            "sshd-session",
+            Severity::Info,
+            "Connection closed by 192.0.2.10 port 1 [preauth]"
+        )));
+    }
+
+    #[test]
     fn user_manager_lifecycle_is_dropped_but_not_pid_1() {
         let q = quiet().with_user_managers(true);
         let user = |unit: &str, m: &str| sys(unit, Severity::Info, m).with_field("pid", "4242");
@@ -375,5 +626,370 @@ mod tests {
             Severity::Info,
             "Started systemd-timedated.service."
         )));
+    }
+
+    #[test]
+    fn warn_only_apps_forward_only_warnings_and_errors() {
+        let q = quiet().with_warn_only_apps(vec!["example-media".into(), "example-app-*".into()]);
+        let c = |name: &str, sev: Severity, m: &str| {
+            Event::new("DV-0", Source::Journal, 1, sev, m)
+                .with_container(name)
+                .with_field("identifier", name)
+        };
+        // Info and below are dropped, even with a failure word in them.
+        for (name, sev, m) in [
+            ("example-app-one", Severity::Info, "request served in 3 ms"),
+            ("example-app-two", Severity::Debug, "cache warm"),
+            ("example-app-one", Severity::Notice, "listening on :8080"),
+            (
+                "example-app-one",
+                Severity::Info,
+                "retry after failed fetch",
+            ),
+        ] {
+            assert!(q.drops(&c(name, sev, m)), "{m}");
+        }
+        // The identifier alone (a native service) matches too.
+        assert!(q.drops(&line("example-media", Severity::Info, "scan done")));
+        // Warnings and errors are forwarded.
+        for sev in [Severity::Warning, Severity::Error, Severity::Critical] {
+            assert!(!q.drops(&c("example-app-one", sev, "disk almost full")));
+            assert!(!q.drops(&line("example-media", sev, "transcode failed")));
+        }
+        // Other apps are untouched, and so is a box with no names set.
+        assert!(!q.drops(&c("other-app", Severity::Info, "request served")));
+        assert!(!quiet().drops(&c("example-app-one", Severity::Info, "request served")));
+    }
+
+    #[test]
+    fn routine_supervisor_lines_drop_but_restarts_and_failures_stay() {
+        let q = quiet();
+        let sup = |sev: Severity, m: &str| line("hassio_supervisor", sev, m);
+        for m in [
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.checks.base] Run check for dns_server_failed/dns_server",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] Starting system checks with state running",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] System checks complete",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.evaluate] Starting system evaluation with state running",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.evaluate] System evaluation complete",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.fixup] Starting system autofix at state running",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.fixup] System autofix complete",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.sound] Updating PulseAudio information",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.network] Updating local network information",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.host.manager] Host information reload completed",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.updater] Fetching update data from https://example.test/stable.json",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.backups.manager] Found 3 backup files",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from aaaa1111_flynnos_tentacle",
+            "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /os/info access from aaaa1111_flynnos_tentacle\u{1b}[0m",
+        ] {
+            assert!(q.drops(&sup(Severity::Info, m)), "{m}");
+        }
+        // Kept: restarts, stops, downloads, other apps' access, any
+        // warning or error, and the same text from another identifier.
+        for (sev, m) in [
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.docker.manager] Stopping homeassistant application",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.homeassistant.core] Restarting Home Assistant Core",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.homeassistant.core] Downloading Home Assistant Core image, 40%",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.apps.addon] Out of memory in app_example_one, OOM",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from core_example",
+            ),
+            (
+                Severity::Info,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] System checks failed",
+            ),
+            (
+                Severity::Warning,
+                "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.resolution.checks.base] Run check for free_space/system",
+            ),
+            (
+                Severity::Error,
+                "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.resolution.fixup] System autofix complete",
+            ),
+        ] {
+            assert!(!q.drops(&sup(sev, m)), "{m}");
+        }
+        assert!(!q.drops(&line(
+            "other",
+            Severity::Info,
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.check] System checks complete"
+        )));
+    }
+
+    /// A container line as the Docker journal driver writes it on Home
+    /// Assistant: error priority whatever the line says (the event as
+    /// `journal::parse_line` makes it, so the severity is the stream's).
+    fn ha(ident: &str, sev: Severity, msg: &str) -> Event {
+        Event::new("DV-0", Source::Journal, 1, sev, msg)
+            .with_unit("docker.service")
+            .with_field("identifier", ident)
+            .with_field("pid", "646")
+            .with_field("transport", "journal")
+    }
+
+    fn ha_quiet() -> Quiet {
+        quiet()
+            .with_ha_app(true)
+            .with_ssh_sources(vec!["192.0.2.10".into()])
+    }
+
+    #[test]
+    fn ha_ssh_app_preauth_closes_from_the_health_check_are_dropped_at_error_priority() {
+        let q = ha_quiet();
+        for ident in [
+            "app_core_ssh",
+            "addon_core_ssh",
+            "app_a0d7b954_ssh",
+            "addon_a0d7b954_ssh",
+        ] {
+            for m in [
+                "Connection closed by 192.0.2.10 port 59434 [preauth]",
+                "Connection reset by 192.0.2.10 port 59434 [preauth]",
+                "Connection closed by 192.0.2.10 port 59434",
+            ] {
+                assert!(q.drops(&ha(ident, Severity::Error, m)), "{ident} {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn ha_ssh_lines_that_could_be_real_alerts_are_kept() {
+        let q = ha_quiet();
+        let ssh = |sev: Severity, m: &str| ha("app_core_ssh", sev, m);
+        for (sev, m) in [
+            // Another peer.
+            (
+                Severity::Error,
+                "Connection closed by 192.0.2.99 port 59434 [preauth]",
+            ),
+            // A user is named.
+            (
+                Severity::Error,
+                "Connection closed by authenticating user root 192.0.2.10 port 59434 [preauth]",
+            ),
+            (
+                Severity::Error,
+                "Connection closed by invalid user admin 192.0.2.10 port 59434 [preauth]",
+            ),
+            // Extra text after the port: a forged line cannot ride along.
+            (
+                Severity::Error,
+                "Connection closed by 192.0.2.10 port 59434 [preauth] Failed password for root",
+            ),
+            (
+                Severity::Error,
+                "Connection closed by 192.0.2.10 port 59434 extra port 1",
+            ),
+            (
+                Severity::Error,
+                "Connection closed by 192.0.2.10 port abc [preauth]",
+            ),
+            // Not a connection end.
+            (
+                Severity::Error,
+                "Accepted publickey for someone from 192.0.2.10 port 59434 ssh2",
+            ),
+            (
+                Severity::Error,
+                "Failed password for root from 192.0.2.10 port 59434 ssh2",
+            ),
+            // A line that names its own level above info is kept.
+            (
+                Severity::Error,
+                "ERROR: Connection closed by 192.0.2.10 port 59434 [preauth]",
+            ),
+            (
+                Severity::Error,
+                "WARNING Connection closed by 192.0.2.10 port 59434 [preauth]",
+            ),
+            // A real warning or worse priority.
+            (
+                Severity::Warning,
+                "Connection closed by 192.0.2.10 port 59434 [preauth]",
+            ),
+            (
+                Severity::Critical,
+                "Connection closed by 192.0.2.10 port 59434 [preauth]",
+            ),
+        ] {
+            assert!(!q.drops(&ssh(sev, m)), "{m}");
+        }
+        // Another container with the same words is not the SSH app.
+        assert!(!q.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "Connection closed by 192.0.2.10 port 59434 [preauth]"
+        )));
+        // Off the ha_app platform nothing changes: the add-on name is not
+        // an SSH daemon and error priority is error.
+        let plain = quiet().with_ssh_sources(vec!["192.0.2.10".into()]);
+        assert!(!plain.drops(&ha(
+            "app_core_ssh",
+            Severity::Error,
+            "Connection closed by 192.0.2.10 port 59434 [preauth]"
+        )));
+        // No sources configured: kept even in an HA app.
+        assert!(!quiet().with_ha_app(true).drops(&ha(
+            "app_core_ssh",
+            Severity::Error,
+            "Connection closed by 192.0.2.10 port 59434 [preauth]"
+        )));
+    }
+
+    #[test]
+    fn ha_container_lines_count_at_their_own_level() {
+        let q = quiet()
+            .with_ha_app(true)
+            .with_warn_only_apps(vec!["app_example_*".into()]);
+        // No level word: info, so a warn-only app's line is dropped.
+        assert!(q.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "request served in 3 ms"
+        )));
+        // A level word says what it is.
+        assert!(q.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "2026-01-02 03:04:05 INFO retry after failed fetch"
+        )));
+        // Real warnings and errors pass, by the word or by the priority.
+        assert!(!q.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "2026-01-02 03:04:05 ERROR cannot reach database"
+        )));
+        assert!(!q.drops(&ha(
+            "app_example_one",
+            Severity::Warning,
+            "request served in 3 ms"
+        )));
+        // Outside an HA app a plain error line from the same app is kept.
+        let plain = quiet().with_warn_only_apps(vec!["app_example_*".into()]);
+        assert!(!plain.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "request served in 3 ms"
+        )));
+        // A line that is not a container line keeps its priority.
+        assert!(!q.drops(&line(
+            "someservice",
+            Severity::Error,
+            "request served in 3 ms"
+        )));
+    }
+
+    #[test]
+    fn ha_failure_words_still_keep_a_level_less_container_line() {
+        // NEVER_DROP applies to the generic lists even when the line counts
+        // as info.
+        let mut q = quiet().with_ha_app(true);
+        q.lines.push(QuietLine::new("app_example_one", "*"));
+        assert!(q.drops(&ha("app_example_one", Severity::Error, "all fine")));
+        assert!(!q.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "connection refused by upstream"
+        )));
+    }
+
+    #[test]
+    fn the_tentacle_apps_own_startup_and_status_lines_are_dropped_in_an_ha_app() {
+        let q = quiet().with_ha_app(true);
+        let own = |sev: Severity, m: &str| ha("app_20a8162f_flynnos_tentacle", sev, m);
+        for m in [
+            "tentacle: started: device DV-0, warn mode, collectors journal,metrics,network,supervisor",
+            "tentacle: stopped",
+            "tentacle: device public key: 0000000000000000000000000000000000000000000000000000000000000000 (fingerprint 0000000000000000)",
+            "tentacle: push to Kora works again after 3 failed tries over 120s",
+        ] {
+            assert!(q.drops(&own(Severity::Error, m)), "{m}");
+        }
+        // The older Supervisor naming too.
+        assert!(q.drops(&ha(
+            "addon_20a8162f_flynnos_tentacle",
+            Severity::Error,
+            "tentacle: started: device DV-0, warn mode, collectors journal"
+        )));
+        // Failures and anything else from the app are kept.
+        for (sev, m) in [
+            (
+                Severity::Error,
+                "tentacle: push to Kora failed: connection refused",
+            ),
+            (
+                Severity::Error,
+                "tentacle: push to Kora still failing (9 tries over 300s): timed out",
+            ),
+            (
+                Severity::Error,
+                "tentacle: cannot save the pipeline state: denied",
+            ),
+            (
+                Severity::Error,
+                "tentacle: no [kora] in the config: spooling only",
+            ),
+            (Severity::Warning, "tentacle: started: device DV-0"),
+        ] {
+            assert!(!q.drops(&own(sev, m)), "{m}");
+        }
+        // The same words from another container, or outside an HA app, stay.
+        assert!(!q.drops(&ha(
+            "app_example_one",
+            Severity::Error,
+            "tentacle: started: device DV-0, warn mode, collectors journal"
+        )));
+        assert!(!quiet().drops(&ha(
+            "app_20a8162f_flynnos_tentacle",
+            Severity::Error,
+            "tentacle: started: device DV-0, warn mode, collectors journal"
+        )));
+    }
+
+    #[test]
+    fn ha_supervisor_routine_lines_drop_at_error_priority_and_real_errors_stay() {
+        let q = quiet().with_ha_app(true);
+        let sup = |sev: Severity, m: &str| ha("hassio_supervisor", sev, m);
+        // Docker logs the Supervisor's stdout at error priority; the word
+        // INFO in the line (colour codes or not) is its real level.
+        for m in [
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.resolution.checks.base] Run check for dns_server_failed/dns_server",
+            "\u{1b}[32m2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.updater] Fetching update data from https://example.test/stable.json\u{1b}[0m",
+            "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from aaaa1111_flynnos_tentacle",
+        ] {
+            assert!(q.drops(&sup(Severity::Error, m)), "{m}");
+        }
+        for (sev, m) in [
+            (
+                Severity::Error,
+                "2026-01-02 03:04:05.678 ERROR (MainThread) [supervisor.resolution.fixup] System autofix complete",
+            ),
+            (
+                Severity::Error,
+                "2026-01-02 03:04:05.678 WARNING (MainThread) [supervisor.resolution.checks.base] Run check for free_space/system",
+            ),
+            (
+                Severity::Error,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.docker.manager] Stopping homeassistant application",
+            ),
+            (
+                Severity::Error,
+                "2026-01-02 03:04:05.678 INFO (MainThread) [supervisor.api.middleware.security] /core/info access from core_example",
+            ),
+        ] {
+            assert!(!q.drops(&sup(sev, m)), "{m}");
+        }
     }
 }

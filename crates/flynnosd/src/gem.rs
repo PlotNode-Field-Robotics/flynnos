@@ -755,7 +755,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.explain_model",
-        "Workers AI model name such as @cf/qwen/qwen3-30b-a3b-fp8, default @cf/qwen/qwen3-30b-a3b-fp8; the hosted model that writes the explain line",
+        "Workers AI model name such as @cf/google/gemma-4-26b-a4b-it, default @cf/google/gemma-4-26b-a4b-it; the hosted model that writes the explain line",
     ),
     (
         "kora.explain_allow_addresses",
@@ -767,6 +767,6 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.explain_timeout_s",
-        "integer 2 to 120, default 20; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
+        "integer 2 to 120, default 60; seconds one Workers AI call may take before it is given up (the incident is left as it is)",
     ),
 ];

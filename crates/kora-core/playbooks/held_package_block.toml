@@ -1,0 +1,11 @@
+# Starter playbook: held_package_block (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); apt_upgrade was dropped because it would upgrade held packages. The match is the start of apt's own words.
+[playbook.held_package_block]
+match     = { source = "journal", template = "Held packages were changed*" }
+severity  = "normal"
+explain   = "apt stopped because a held package would change: {message}"
+remedy    = ["apt_simulate", "verify:simulation_clean"]
+expect    = "Flynn decides whether to release the hold"
+cooldown  = "7d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

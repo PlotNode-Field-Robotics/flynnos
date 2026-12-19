@@ -2,7 +2,7 @@
 id: release
 kind: mcp-tool
 summary: Release claims (one or many, all or nothing)
-spec_hash: 3a5c98b0b37100c2
+spec_hash: df1790e1290e5d5e
 ---
 
 # release
@@ -18,7 +18,8 @@ Send `claim`, or `claims`, not both.
 - `claim`: one claim id, like `cl-3`.
 - `token`: its token. Over MCP each claim needs its token.
 - `claims`: 1 to 50 objects `{"claim":"cl-3","token":"..."}`. All or nothing: one bad or repeated claim refuses the whole batch and names each problem.
-- `reason`: 1 to 500 characters, kept on the ledger with the release and shown with it in each item's [history](../mcp-tool/history.md).
+- `reason`: 1 to 500 characters, kept on the ledger with the release and shown with it in each item's [history](../mcp-tool/history.md). With a `disposition` at most 480.
+- `disposition` (Bosun, so no work is dropped): how you leave the work, one of `done`, `waiting`, `blocked`, `yielded`. It is written in front of the reason (`[waiting] ...`) in the history. `waiting` needs a wake note in the `reason`: `WAKE: <condition> -> <next step>`. `blocked` and `yielded` need a `reason` that says what is left and what comes next. Say it on every release; a release that leaves it out still works for now.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated.
 
@@ -33,13 +34,14 @@ Nothing is written.
 - `claim_not_found`: no such claim.
 - `not_permitted`: the token is missing or wrong (a problem at `/token`, or at `/claims/<i>` in a batch). If the claim is yours, `legal_next` says how to fix it: send the token again, get a lost token back by sending your claim call again with its key, or let the lease run out. Only the owner can release without it.
 - `illegal_state`: it is already released.
-- `invalid_argument`: neither `claim` nor `claims`, both, or a claim id that does not look like `cl-3`.
+- `invalid_argument`: neither `claim` nor `claims`, both, a claim id that does not look like `cl-3`, a `disposition` that is not one of the four, or a `waiting`, `blocked` or `yielded` release without the reason it needs (`waiting` without `WAKE:`).
 - `idempotency_key_reused`: the key belongs to another request.
 
 ## Example
 
 ```
-release {"claim": "cl-3", "token": "...", "reason": "done", "idempotency_key":"k-<new key>"}
+release {"claim": "cl-3", "token": "...", "disposition": "done", "reason": "merged in PR 7", "idempotency_key":"k-<new key>"}
+release {"claim": "cl-4", "token": "...", "disposition": "waiting", "reason": "WAKE: PR 8 CI green -> merge it and close the ticket", "idempotency_key":"k-<new key>"}
 release {"claims": [{"claim": "cl-3", "token": "..."}, {"claim": "cl-4", "token": "..."}], "idempotency_key":"k-<new key>"}
 ```
 

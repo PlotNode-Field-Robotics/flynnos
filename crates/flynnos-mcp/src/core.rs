@@ -962,6 +962,41 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            // every rule, one row each (FT-976): the clu rules a refusal
+            // names, then the rule records the owner confirmed
+            "@rule" => {
+                let clu: Vec<Value> = self
+                    .tron
+                    .rules()
+                    .rules()
+                    .iter()
+                    .map(|r| json!({"id": r.id, "code": r.code.as_str(), "says": r.says,
+                        "mode": if r.mode == flynnos_tron::clu::Mode::Enforce { "enforce" } else { "shadow" },
+                        "read": format!("@rule/{}", r.id)}))
+                    .collect();
+                let records: Vec<Value> = self.store.read(|v, _| {
+                    v.items
+                        .values()
+                        .filter(|it| it.kind == "rule" && !it.voided)
+                        .map(|it| {
+                            let rid = id_str(self, v, it.id);
+                            let text = it
+                                .fields
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(|t| t.chars().take(120).collect::<String>());
+                            json!({"id": rid, "code": it.fields.get("code"), "scope": it.fields.get("scope"),
+                                "text": text, "read": format!("@rule/{rid}")})
+                        })
+                        .collect()
+                });
+                let mut f = json!({"clu_rules": clu, "rule_records": records,
+                    "next": "get @rule/<id> reads one (an RL-n, a RULE code or a refusal's rule id)"});
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // a rule a refusal names (its `gem` is rules/<id>): the rule
             // itself, and the pages that mention it (FT-976)
             _ if id.starts_with("@rule/") || id.starts_with("@gem/rules/") => {
@@ -1009,7 +1044,17 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
             _ if id.starts_with(crate::gem_pages::PAGE_PREFIX) => {
-                let mut f = crate::gem_pages::page(id)?;
+                // search, a kind's listing, or one page (FT-976)
+                let mut f = if id.starts_with("@gem/search/") {
+                    crate::gem_pages::search(id)?
+                } else if !id
+                    .trim_start_matches(crate::gem_pages::PAGE_PREFIX)
+                    .contains('/')
+                {
+                    crate::gem_pages::kind_list(id)?
+                } else {
+                    crate::gem_pages::page(id)?
+                };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -1460,6 +1505,27 @@ where
             .map(|b| id_str(self, v, b))
             .collect();
         o.insert("blocked_by".into(), json!(blockers));
+        // FT-1073: the lane of each blocker, so a new bug that holds up work
+        // is not mistaken for an idea; and what an open item blocks
+        let blocker_lanes: serde_json::Map<String, Value> = v
+            .open_blockers(it.id)
+            .into_iter()
+            .filter_map(|b| {
+                let lane = flynnos_tickets::computed::lane_of(v, v.items.get(&b)?)?;
+                Some((id_str(self, v, b), json!(lane)))
+            })
+            .collect();
+        o.insert("blocker_lanes".into(), Value::Object(blocker_lanes));
+        let blocks: Vec<String> = if it.closed.is_some() {
+            Vec::new()
+        } else {
+            it.links
+                .iter()
+                .filter(|l| l.ty == "blocks" && v.is_open(l.to))
+                .map(|l| id_str(self, v, l.to))
+                .collect()
+        };
+        o.insert("blocks_open".into(), json!(blocks));
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"comment": format!("cm-{}", c.no), "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
@@ -1467,13 +1533,18 @@ where
         // the work view leaves out what says "nothing here" (FT-1014): no
         // links, backlinks, blockers, claim, parent or comments; full keeps all
         if view == "work" {
-            for k in ["links", "linked_from", "blocked_by"] {
+            for k in ["links", "linked_from", "blocked_by", "blocks_open"] {
                 if o.get(k)
                     .and_then(Value::as_array)
                     .is_some_and(Vec::is_empty)
                 {
                     o.remove(k);
                 }
+            }
+            if o.get("blocker_lanes")
+                .is_some_and(|m| m.as_object().is_some_and(serde_json::Map::is_empty))
+            {
+                o.remove("blocker_lanes");
             }
             for k in ["claim", "parent"] {
                 if o.get(k).is_some_and(Value::is_null) {
