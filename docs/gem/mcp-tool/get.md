@@ -29,6 +29,8 @@ Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-1
 
 A lookup list comes as an item with `kind: "registry"` and its data under `fields`.
 
+`@sessions` lists the sessions the server has seen; `@sessions/live` lists only the live ones and counts the rest as `not_live`. A row leaves out a `cursor` or `focus` that holds nothing.
+
 ## When it fails
 
 - `invalid_argument`: no id understood at all (one bad id among good ones is listed under `invalid_ids` instead; spaces and a lower-case prefix are fine), `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.

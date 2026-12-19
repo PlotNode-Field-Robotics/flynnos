@@ -315,7 +315,7 @@ fn no_ticket_comment_or_import_changes_a_served_procedure() {
             let _ = g.call(
                 &who,
                 "release",
-                json!({"claim": c.0["data"]["claim"], "token": c.0["data"]["token"],
+                json!({"disposition":"done","claim": c.0["data"]["claim"], "token": c.0["data"]["token"],
                     "idempotency_key": g.key()}),
             );
         }

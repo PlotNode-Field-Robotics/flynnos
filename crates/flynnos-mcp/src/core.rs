@@ -729,7 +729,12 @@ where
                     .pointer("/argument_errors/0/argument")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                self.note_refused_at(name, who, code, path, session);
+                let msg = e
+                    .pointer("/argument_errors/0/message")
+                    .or_else(|| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.note_refused_at(name, who, code, path, msg, session);
             }
             return;
         }
@@ -743,7 +748,13 @@ where
             .and_then(|v| v.pointer("/error/problems/0/path"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.note_refused_at(name, who, code, path, session);
+        // FT-900: a short message, the first problem's own text
+        let msg = sc
+            .and_then(|v| v.pointer("/error/problems/0/message"))
+            .or_else(|| sc.and_then(|v| v.pointer("/error/message")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.note_refused_at(name, who, code, path, msg, session);
     }
 
     /// May this connection read the resource `uri`? Without a narrow door
@@ -760,7 +771,7 @@ where
     /// Record a refused call on the log feed: tool, agent and code only.
     /// The transport calls this for a tool name it does not know.
     pub fn note_refused(&self, name: &str, who: &Ident, code: &str) {
-        self.note_refused_at(name, who, code, "", None);
+        self.note_refused_at(name, who, code, "", "", None);
     }
 
     fn note_refused_at(
@@ -769,6 +780,7 @@ where
         who: &Ident,
         code: &str,
         path: &str,
+        message: &str,
         session: Option<&str>,
     ) {
         // a made-up tool name is shown short and cleaned, never in full
@@ -791,9 +803,15 @@ where
             .take(40)
             .map(|c| if c.is_ascii_graphic() { c } else { '?' })
             .collect();
+        // FT-900: a short message; anything the caller quoted is blanked, so
+        // no argument value reaches the log
+        let message = short_message(message);
         let mut fields = vec![("tool", name), ("agent", agent), ("code", code)];
         if !path.is_empty() {
             fields.push(("path", path.as_str()));
+        }
+        if !message.is_empty() {
+            fields.push(("message", message.as_str()));
         }
         if !session.is_empty() {
             fields.push(("session", session.as_str()));
@@ -2039,4 +2057,36 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// A refusal's text for the log feed (FT-900): at most 100 characters,
+/// control characters cleaned, and every quoted part (`"..."`, `'...'`)
+/// replaced by `"..."` since it may hold what the caller sent.
+fn short_message(m: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for c in m.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                    out.push_str("...");
+                    out.push('"');
+                }
+            }
+            None if c == '"' => {
+                quote = Some('"');
+                out.push('"');
+            }
+            None if c == '\'' && out.chars().last().is_none_or(|p| !p.is_alphanumeric()) => {
+                quote = Some('\'');
+                out.push('"');
+            }
+            None => out.push(if c.is_control() { ' ' } else { c }),
+        }
+    }
+    if quote.is_some() {
+        out.push_str("...\"");
+    }
+    out.chars().take(100).collect()
 }

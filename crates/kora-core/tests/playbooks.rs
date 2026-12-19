@@ -1986,3 +1986,830 @@ fn ft1171_a_log_line_cannot_make_them_act() {
         }
     }
 }
+
+// FT-1167, FT-1168: the words matcher and the Forge dialect fixtures.
+
+/// Rows of `fixtures/dialect_rewordings.tsv`: playbook, an event for it.
+fn dialect_rows() -> Vec<(String, Event, BTreeSet<String>)> {
+    include_str!("fixtures/dialect_rewordings.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            assert_eq!(c.len(), 6, "a fixture row has six columns: {l:?}");
+            let src = Source::parse(c[1]).expect("a known source");
+            let mut e = ev(src, c[5]);
+            if c[2] != "-" {
+                e = e.with_unit(c[2]);
+            }
+            if c[3] != "-" {
+                for kv in c[3].split(';') {
+                    let (k, v) = kv.split_once('=').expect("k=v");
+                    e = e.with_field(k, v);
+                }
+            }
+            let r = if c[4] == "-" {
+                BTreeSet::new()
+            } else {
+                c[4].split(',').map(str::to_string).collect()
+            };
+            (c[0].to_string(), e, r)
+        })
+        .collect()
+}
+
+/// The playbooks FT-1167 and FT-1168 reworked to key on words.
+const WORD_PLAYBOOKS: &[&str] = &[
+    "usb_reset",
+    "mce_hardware_error",
+    "new_sudo_user",
+    "container_died",
+    "container_unhealthy",
+    "oom_kill",
+    "thermal_throttle",
+    "mmc_errors",
+];
+
+/// Before this change the eight playbooks caught 8 of these 59 rewordings
+/// (usb_reset 0/8, mce_hardware_error 0/6, new_sudo_user 0/7, container_died
+/// 1/9, container_unhealthy 2/8, oom_kill 1/6, thermal_throttle 2/8,
+/// mmc_errors 2/7). Each one now catches at least nine in ten.
+#[test]
+fn dialect_rewordings_are_caught_by_the_word_playbooks() {
+    let p = planner();
+    let rows = dialect_rows();
+    let mut total = (0usize, 0usize);
+    for id in WORD_PLAYBOOKS {
+        let (mut n, mut hit) = (0usize, 0usize);
+        for (pb, e, r) in &rows {
+            if pb != id {
+                continue;
+            }
+            n += 1;
+            let ctx = ctx_at(T0, &r.iter().map(String::as_str).collect::<Vec<_>>());
+            if p.matching(e, &ctx).contains(id) {
+                hit += 1;
+            } else {
+                eprintln!("{id} missed {:?}", e.message);
+            }
+        }
+        assert!(n >= 6, "{id}: the fixture set has {n} rewordings");
+        assert!(hit * 10 >= n * 9, "{id} caught {hit} of {n} rewordings");
+        total = (total.0 + hit, total.1 + n);
+    }
+    assert_eq!(total.1, 59, "the fixture set for the eight playbooks");
+    assert!(total.0 >= 55, "caught {} of {}", total.0, total.1);
+}
+
+/// A reworded line never fires a word playbook it does not belong to
+/// (no double alerts), and a seed line fires only its own.
+#[test]
+fn word_playbooks_do_not_fire_on_each_others_lines() {
+    let p = planner();
+    for (pb, e, r) in dialect_rows() {
+        let ctx = ctx_at(T0, &r.iter().map(String::as_str).collect::<Vec<_>>());
+        for id in WORD_PLAYBOOKS {
+            if *id != pb {
+                assert!(
+                    !p.matching(&e, &ctx).contains(id),
+                    "{id} fired on a {pb} line {:?}",
+                    e.message
+                );
+            }
+        }
+    }
+    for (id, e, r) in all_cases() {
+        let ctx = ctx_at(T0, r);
+        for other in WORD_PLAYBOOKS {
+            if *other != id {
+                assert!(
+                    !p.matching(&e, &ctx).contains(other),
+                    "{other} fired on the {id} seed line {:?}",
+                    e.message
+                );
+            }
+        }
+    }
+}
+
+/// Normal lines of the same sources never match the word playbooks. The
+/// security one (new_sudo_user) gets the most lines.
+#[test]
+fn word_playbooks_stay_quiet_on_normal_lines() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let quiet: &[(Source, &str)] = &[
+        // usb_reset
+        (
+            Source::Kmsg,
+            "usb 2-1: new high-speed USB device number 3 using xhci_hcd",
+        ),
+        (Source::Kmsg, "usb 2-1: USB disconnect, device number 3"),
+        (
+            Source::Kmsg,
+            "usb usb1: root hub device lost power or was reset",
+        ),
+        (
+            Source::Kmsg,
+            "usb-storage 2-1:1.0: USB Mass Storage device detected",
+        ),
+        (Source::Kmsg, "hub 1-0:1.0: USB hub found"),
+        (
+            Source::Journal,
+            "usb 2-1: reset high-speed USB device number 3 using xhci_hcd",
+        ),
+        // mce_hardware_error
+        (Source::Kmsg, "mce: CPU supports 9 MCE banks"),
+        (Source::Kmsg, "mce: CPU0: Thermal monitoring enabled (TM1)"),
+        (
+            Source::Kmsg,
+            "x86/cpu: Machine check architecture supported",
+        ),
+        (
+            Source::Kmsg,
+            "[Firmware Bug]: TSC ADJUST differs within socket",
+        ),
+        // new_sudo_user
+        (
+            Source::Journal,
+            "sudo: pam_unix(sudo:session): session opened for user root(uid=0) by alice(uid=1000)",
+        ),
+        (
+            Source::Journal,
+            "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update",
+        ),
+        (
+            Source::Journal,
+            "sudo: alice : user NOT in sudoers ; TTY=pts/0 ; COMMAND=/bin/ls",
+        ),
+        (Source::Journal, "useradd: add 'bob' to group 'users'"),
+        (Source::Journal, "useradd: new group: name=bob, GID=1001"),
+        (
+            Source::Journal,
+            "sshd: Accepted publickey for admin from <ip4:1> port 22 ssh2",
+        ),
+        (Source::Journal, "Started Sudo logging daemon."),
+        // container_died and container_unhealthy
+        (Source::Docker, "container start sonarr"),
+        (Source::Docker, "container stop sonarr"),
+        (Source::Docker, "container kill sonarr"),
+        (Source::Docker, "container restart sonarr"),
+        (Source::Docker, "container exec_die sonarr (exit 0)"),
+        (Source::Docker, "container health_status: healthy sonarr"),
+        (Source::Docker, "container sonarr is no longer unhealthy"),
+        (Source::Docker, "container start executor"),
+        // oom_kill
+        (
+            Source::Kmsg,
+            "Out of memory: system has plenty of swap left",
+        ),
+        (
+            Source::Kmsg,
+            "Memory cgroup stats for /docker/0123456789ab: cache:0KB",
+        ),
+        (
+            Source::Kmsg,
+            "systemd[1]: Killing process 123 (sleep) with signal SIGKILL.",
+        ),
+        // thermal_throttle
+        (Source::Kmsg, "CPU0: Package temperature/speed normal"),
+        (
+            Source::Kmsg,
+            "thermal thermal_zone0: failed to read out thermal zone (-61)",
+        ),
+        (
+            Source::Kmsg,
+            "thermal_sys: Registered thermal governor 'step_wise'",
+        ),
+        (
+            Source::Kmsg,
+            "intel_pstate: Intel P-state driver initializing",
+        ),
+        // mmc_errors
+        (
+            Source::Kmsg,
+            "mmc0: new high speed SDHC card at address aaaa",
+        ),
+        (Source::Kmsg, "mmcblk0: mmc0:aaaa SD32G 29.7 GiB"),
+        (Source::Kmsg, " mmcblk0: p1 p2"),
+        (
+            Source::Kmsg,
+            "mmc0: SDHCI controller on fe300000.mmc [fe300000.mmc] using ADMA",
+        ),
+        (
+            Source::Kmsg,
+            "EXT4-fs (mmcblk0p2): mounted filesystem with ordered data mode",
+        ),
+        (
+            Source::Kmsg,
+            "EXT4-fs error (mmcblk0p2): ext4_find_entry:1455: inode #2",
+        ),
+        (
+            Source::Kmsg,
+            "blk_update_request: I/O error, dev mmcblk0, sector 123456 op 0x0:(READ)",
+        ),
+    ];
+    for (src, msg) in quiet {
+        let e = ev(*src, msg);
+        let m = p.matching(&e, &ctx);
+        for id in WORD_PLAYBOOKS {
+            assert!(!m.contains(id), "{id} fired on the normal line {msg:?}");
+        }
+    }
+}
+
+/// FT-1167: new_sudo_user has no `not_words`: log text cannot tell an add
+/// from a removal (a user name can hold quotes and any phrase), so every line
+/// that changes sudo group membership fires, removals included. Whatever the
+/// user is called, it fires.
+#[test]
+fn new_sudo_user_fires_on_every_membership_change() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let pb = p
+        .playbooks()
+        .iter()
+        .find(|b| b.id == "new_sudo_user")
+        .expect("in pack");
+    assert!(pb.matcher.not_words.is_empty(), "no exclusions on sudo");
+    for user in [
+        "removeme",
+        "deleter",
+        "notinme",
+        "xremovex",
+        "pam_unix",
+        "sudoers",
+        "bob from group",
+        "x no longer y",
+        "gpasswd -d",
+        "from the start",
+        "user not in",
+        "removed from group",
+        "a b c",
+        "it's",
+        "say \"hi\"",
+        "back\\slash",
+        "x' removed 'y' from group 'z",
+        "unbalanced'",
+        "`tick'",
+        "backupbot",
+    ] {
+        for msg in [
+            format!("useradd: add '{user}' to group 'sudo'"),
+            format!("Added '{user}' to the 'sudo' group"),
+            format!("Adding user `{user}' to group `sudo' ..."),
+            format!("usermod: add \"{user}\" to group \"wheel\""),
+            format!("Jan 15 10:23:45 host-01 usermod[99]: add '{user}' to group 'sudo' (member)"),
+            format!("gpasswd: user {user} added by root to group sudo"),
+            format!("useradd: new user: name={user}, add to group sudo"),
+        ] {
+            assert!(
+                p.matching(&ev(Source::Journal, &msg), &ctx)
+                    .contains(&"new_sudo_user"),
+                "must fire on {msg:?}"
+            );
+        }
+    }
+    // The forged removal line from review.
+    for msg in [
+        "useradd: add 'x' removed 'y' from group 'z' to group 'sudo'",
+        "useradd: add 'x\\' removed \\'y' from group 'z' to group 'sudo'",
+        "useradd: add 'x\" removed \"y' from group 'z' to group 'sudo",
+    ] {
+        assert!(
+            p.matching(&ev(Source::Journal, msg), &ctx)
+                .contains(&"new_sudo_user"),
+            "must fire on {msg:?}"
+        );
+    }
+    // Real removals fire too, as warnings.
+    for msg in [
+        "deluser: removed 'bob' from group 'sudo' (member list updated)",
+        "deluser: Removing user `bob' from group `sudo' (member)",
+        "usermod: removed 'bob' from group 'sudo'",
+        "gpasswd: user bob removed by root from group sudo",
+        "Removed 'bob' from the 'sudo' group",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/usermod -aG sudo bob",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/gpasswd -a bob sudo",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/gpasswd -d bob wheel",
+        "The user 'backupbot' was granted sudo group membership",
+    ] {
+        assert!(
+            p.matching(&ev(Source::Journal, msg), &ctx)
+                .contains(&"new_sudo_user"),
+            "membership change must fire on {msg:?}"
+        );
+    }
+    // Creating a group or a user, or changing another group, is not a
+    // sudo membership change.
+    for msg in [
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/groupadd x",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/useradd -m carol",
+        "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/usermod -aG docker bob",
+        "groupadd: group added to /etc/group: name=x, GID=1001",
+        "groupadd: group added to /etc/group: name=sudoers, GID=27",
+        "useradd: new user: name=carol, UID=1001, GID=1001",
+    ] {
+        assert!(
+            !p.matching(&ev(Source::Journal, msg), &ctx)
+                .contains(&"new_sudo_user"),
+            "must not fire on {msg:?}"
+        );
+    }
+}
+
+/// FT-1167: for every playbook with `not_words`, text after a quote and
+/// `key=value` values never satisfy an exclusion, even with embedded,
+/// escaped or unbalanced quotes; plain text before any quote still does.
+#[test]
+fn embedded_quotes_never_satisfy_not_words() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let fires: &[(&str, Source, &str)] = &[
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device 'root hub'",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device name=root hub",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device 'a' root hub 'b'",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 1-1: reset device \"a\\\" root hub \\\"b",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die \"container exec_die\" (exit 1)",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die 'a' container exec_die 'b' (exit 1)",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die name=container exec_die (exit 1)",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container health_status: unhealthy 'a' no longer 'b'",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container \"was unhealthy\" health_status: unhealthy",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container health_status: unhealthy x' has recovered 'y",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: temperature above threshold, throttled 'a' speed normal 'b'",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: 'speed normal' temperature above threshold, throttled",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: temperature above threshold, throttled \"a' throttling disabled \"b",
+        ),
+        ("mmc_errors", Source::Kmsg, "mmc0: error 'a' i/o error 'b'"),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "mmc0: error on 'I/O error' card",
+        ),
+        ("mmc_errors", Source::Kmsg, "mmc0: error 'xfs (' timeout"),
+        ("mmc_errors", Source::Kmsg, "mmc0: error \\'a\\' ext4-fs \""),
+    ];
+    for (id, src, msg) in fires {
+        assert!(
+            p.matching(&ev(*src, msg), &ctx).contains(id),
+            "{id} must fire on {msg:?}"
+        );
+    }
+}
+
+/// FT-1168: a container's name is not part of the wording. Containers called
+/// die-x, exit-1, unhealthy-app and oom-test never make a start, stop, kill,
+/// restart or healthy line look like a death or an unhealthy report, and
+/// real die and unhealthy lines for them still fire.
+#[test]
+fn container_names_are_not_wording() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let docker = |msg: String, name: &str| ev(Source::Docker, &msg).with_container(name);
+    for name in [
+        "die-x",
+        "exit-1",
+        "unhealthy-app",
+        "oom-test",
+        "health",
+        "healthy",
+        "ex",
+        "it",
+        "ie",
+        "die",
+        "exit",
+        "unhealthy",
+    ] {
+        for line in [
+            format!("container start {name}"),
+            format!("container stop {name}"),
+            format!("container kill {name}"),
+            format!("container restart {name}"),
+            format!("container oom {name}"),
+            format!("container health_status: healthy {name}"),
+        ] {
+            let m = p.matching(&docker(line.clone(), name), &ctx);
+            assert!(
+                !m.contains(&"container_died") && !m.contains(&"container_unhealthy"),
+                "{name}: {line:?} matched {m:?}"
+            );
+        }
+        let died = docker(format!("container die {name} (exit 137)"), name);
+        assert!(
+            p.matching(&died, &ctx).contains(&"container_died"),
+            "{name}"
+        );
+        let unhealthy = docker(format!("container health_status: unhealthy {name}"), name);
+        assert!(
+            p.matching(&unhealthy, &ctx)
+                .contains(&"container_unhealthy"),
+            "{name}"
+        );
+        // And a real report about one never trips the other playbook.
+        assert!(!p.matching(&died, &ctx).contains(&"container_unhealthy"));
+        assert!(!p.matching(&unhealthy, &ctx).contains(&"container_died"));
+    }
+}
+
+/// Lines that pass `words` and are stopped only by `not_words`: dropping
+/// `not_words` from the pack's own matcher lets them through, the pack
+/// keeps them out.
+#[test]
+fn not_words_are_what_keeps_these_lines_out() {
+    let p = planner();
+    let none = BTreeSet::new();
+    let cases: &[(&str, Source, &str)] = &[
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb usb1: root hub device lost power or was reset",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container exec_die sonarr (exit 0)",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container sonarr is no longer unhealthy",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU0: Package temperature/speed normal, throttling stopped",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "EXT4-fs error (mmcblk0p2): ext4_find_entry:1455: inode #2",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "blk_update_request: I/O error, dev mmcblk0, sector 123456",
+        ),
+    ];
+    for (id, src, msg) in cases {
+        let pb = p.playbooks().iter().find(|b| b.id == *id).expect("in pack");
+        let e = ev(*src, msg);
+        let mut loose = pb.matcher.clone();
+        loose.not_words.clear();
+        assert!(
+            loose.matches(&e, &none),
+            "{id}: words alone should match {msg:?}"
+        );
+        assert!(
+            !pb.matcher.matches(&e, &none),
+            "{id}: not_words should stop {msg:?}"
+        );
+    }
+}
+
+/// A few more real-world rewordings, with prefixes, other casing and other
+/// orders, all of which must still match their playbook.
+#[test]
+fn word_playbooks_match_meaning_not_wording() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let hits: &[(&str, Source, &str)] = &[
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "usb 3-2: reset SuperSpeed USB device number 4 using xhci_hcd",
+        ),
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "[ 1234.5] USB device 4 was RESET on port 3-2",
+        ),
+        (
+            "mce_hardware_error",
+            Source::Kmsg,
+            "mce: [Hardware Error]: CPU 0: Machine Check: 0 Bank 5: be00000000800400",
+        ),
+        (
+            "mce_hardware_error",
+            Source::Kmsg,
+            "Oct 27 14:32:01 host-vm kernel: MCE: [HW ERROR] machine check event logged",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "Adding user `bob' to group `sudo' ...",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "gpasswd: user bob added by root to group sudo",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "usermod: add 'bob' to group 'wheel'",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "container die sonarr (exit 137)",
+        ),
+        (
+            "container_died",
+            Source::Docker,
+            "Container EXITED with status 137",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "container health_status: unhealthy qbittorrent",
+        ),
+        (
+            "container_unhealthy",
+            Source::Docker,
+            "Container qbittorrent health check failed",
+        ),
+        (
+            "oom_kill",
+            Source::Kmsg,
+            "Memory cgroup out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB",
+        ),
+        (
+            "oom_kill",
+            Source::Kmsg,
+            "oom-kill:constraint=CONSTRAINT_NONE,task=jellyfin,pid=4242",
+        ),
+        (
+            "oom_kill",
+            Source::Kmsg,
+            "oom_reaper: reaped process 4242 (jellyfin), now anon-rss:0kB",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "CPU1: Package temperature above threshold, cpu clock throttled (total events = 4)",
+        ),
+        (
+            "thermal_throttle",
+            Source::Kmsg,
+            "thermal thermal_zone0: CPU frequency reduced, throttling active",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "mmc0: Timeout waiting for hardware interrupt.",
+        ),
+        (
+            "mmc_errors",
+            Source::Kmsg,
+            "mmcblk0: error -110 sending status command, retrying",
+        ),
+    ];
+    for (id, src, msg) in hits {
+        let e = ev(*src, msg);
+        assert!(
+            p.matching(&e, &ctx).contains(id),
+            "{id} should match {msg:?}"
+        );
+    }
+}
+
+/// How words load: alternatives, case, word starts, limits, and errors.
+#[test]
+fn words_load_and_match_at_word_starts() {
+    let toml = |m: &str| {
+        format!(
+            "[playbook.t]\nmatch = {m}\nseverity = \"low\"\nexplain = \"x\"\nremedy = [\"record:t\"]\nmode = \"observe\"\n"
+        )
+    };
+    let load = |m: &str| playbook::parse(&toml(m));
+    let pb =
+        load(r#"{ source = "kernel", words = ["Die|Exit", "box"], not_words = ["exec_die"] }"#)
+            .expect("loads")
+            .remove(0);
+    let roles = BTreeSet::new();
+    let hit = |msg: &str| pb.matcher.matches(&ev(Source::Kmsg, msg), &roles);
+    assert!(hit("The BOX died"));
+    assert!(hit("box: EXIT 3"));
+    assert!(!hit("studied box"), "a word starts a word");
+    assert!(!hit("exec_die box"), "underscore joins words");
+    assert!(!hit("the box"), "every entry is needed");
+    assert!(
+        !pb.matcher
+            .matches(&ev(Source::Docker, "the box died"), &roles)
+    );
+    // Words alone are a match; empty and oversize entries are refused.
+    assert!(load(r#"{ words = ["a"] }"#).is_ok());
+    assert!(load(r#"{ words = ["a||b"] }"#).is_err());
+    assert!(load(r#"{ words = [""] }"#).is_err());
+    assert!(load(r#"{ words = ["a"], not_words = ["b|"] }"#).is_err());
+    let long = "x".repeat(65);
+    assert!(load(&format!(r#"{{ words = ["{long}"] }}"#)).is_err());
+    let many = vec!["a"; 33];
+    assert!(load(&format!("{{ words = {many:?} }}")).is_err());
+    let alts = vec!["a"; 33].join("|");
+    assert!(load(&format!(r#"{{ words = ["{alts}"] }}"#)).is_err());
+    // Hostile text never panics a words match.
+    assert!(!hit(&"\u{0}é\u{1F600}".repeat(9000)));
+}
+
+/// FT-1167: every way of putting a user into (or taking one out of) sudo,
+/// wheel or admin fires new_sudo_user, as a bare line and inside a sudo log
+/// line; creating a group or a user, or touching another group, does not.
+#[test]
+fn new_sudo_user_catches_every_membership_command() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let fires = |msg: &str| {
+        p.matching(&ev(Source::Journal, msg), &ctx)
+            .contains(&"new_sudo_user")
+    };
+    for g in ["sudo", "wheel", "admin"] {
+        for cmd in [
+            format!("useradd -m -G docker,{g} bob"),
+            format!("usermod -aG docker,{g} bob"),
+            format!("usermod -aG {g} bob"),
+            format!("usermod -G {g},docker bob"),
+            format!("usermod --append --groups {g} bob"),
+            format!("usermod --groups={g} bob"),
+            format!("usermod --groups=docker,{g} bob"),
+            format!("usermod -Ga {g} bob"),
+            format!("usermod -aG{g} bob"),
+            format!("usermod -G{g} bob"),
+            format!("adduser --quiet bob {g}"),
+            format!("adduser --disabled-password --quiet bob {g}"),
+            format!("deluser --quiet bob {g}"),
+            format!("usermod --append --groups docker,{g} bob"),
+            format!("adduser bob {g}"),
+            format!("gpasswd -a bob {g}"),
+            format!("gpasswd -M bob,eve {g}"),
+            format!("gpasswd --add bob {g}"),
+            format!("gpasswd --members bob,eve {g}"),
+            format!("op=add-user-to-group acct=\"bob\" grp=\"{g}\""),
+            format!("gpasswd -d bob {g}"),
+            format!("gpasswd --delete bob {g}"),
+            format!("deluser bob {g}"),
+            format!("op=delete-user-from-group acct=\"bob\" grp=\"{g}\""),
+            format!("op=del-user-from-group acct=\"bob\" grp=\"{g}\""),
+        ] {
+            assert!(fires(&cmd), "must fire on {cmd:?}");
+            let logged = format!(
+                "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
+            );
+            assert!(fires(&logged), "must fire on {logged:?}");
+        }
+    }
+    // The group must be the whole word.
+    for g in ["sudo", "wheel", "admin"] {
+        for cmd in [
+            format!("useradd -G docker,{g}ers bob"),
+            format!("useradd -G docker,{g}-team bob"),
+            format!("adduser bob {g}ers"),
+            format!("adduser --quiet bob {g}ers"),
+            format!("usermod -aG{g}ers bob"),
+            format!("usermod --groups={g}ers bob"),
+            format!("gpasswd -a bob {g}ers"),
+            format!("Received message from the {g}istrator"),
+            format!("note to the {g} console"),
+            format!("moved to the {g}s of the system"),
+            format!("Added bob to group {g}ers"),
+            format!("op=add-user-to-group acct=\"bob\" grp=\"{g}ers\""),
+        ] {
+            assert!(!fires(&cmd), "must not fire on {cmd:?}");
+            let logged = format!(
+                "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
+            );
+            assert!(!fires(&logged), "must not fire on {logged:?}");
+        }
+    }
+    for cmd in [
+        "groupadd x",
+        "groupadd docker",
+        "useradd -m carol",
+        "useradd -m -G docker carol",
+        "usermod -aG docker bob",
+        "usermod --append --groups docker bob",
+        "adduser carol",
+        "adduser bob docker",
+        "gpasswd -a bob docker",
+        "gpasswd -M bob,eve docker",
+        "op=add-user-to-group acct=\"bob\" grp=\"docker\"",
+        "apt update",
+    ] {
+        assert!(!fires(cmd), "must not fire on {cmd:?}");
+        let logged = format!(
+            "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
+        );
+        assert!(!fires(&logged), "must not fire on {logged:?}");
+    }
+}
+
+/// The wildcard and `vars` syntax of `words`, and what is refused at load.
+#[test]
+fn words_wildcards_and_vars() {
+    let toml = |m: &str| {
+        format!(
+            "[playbook.t]\nmatch = {m}\nseverity = \"low\"\nexplain = \"x\"\nremedy = [\"record:t\"]\nmode = \"observe\"\n"
+        )
+    };
+    let load = |m: &str| playbook::parse(&toml(m));
+    let pb = load(
+        r#"{ source = "kernel", vars = { g = ["qq", "zz"] }, words = ["go * {g}|spin ** {g}"] }"#,
+    )
+    .expect("loads")
+    .remove(0);
+    let roles = BTreeSet::new();
+    let hit = |msg: &str| pb.matcher.matches(&ev(Source::Kmsg, msg), &roles);
+    assert!(hit("go home qq"));
+    assert!(hit("Please GO x,y zz now"));
+    assert!(hit("spin round and round zz"));
+    assert!(hit("spin x 'qq'"), "quotes are ignored");
+    assert!(!hit("go qq"), "a token is needed between");
+    assert!(hit("go home and away qq"), "* is up to four tokens");
+    assert!(!hit("go a b c d e qq"), "* is not five");
+    assert!(!hit("go home c"));
+    assert!(
+        !hit(&format!("spin {} a", "x".repeat(400))),
+        "** reaches 256"
+    );
+    assert!(!hit(&"go ".repeat(9000)));
+    assert!(load(r#"{ words = ["* a"] }"#).is_err());
+    assert!(load(r#"{ words = ["a *"] }"#).is_err());
+    assert!(load(r#"{ words = ["a *b"] }"#).is_err());
+    assert!(load(r#"{ words = ["a***b"] }"#).is_err());
+    assert!(load(r#"{ words = ["a****b"] }"#).is_err());
+    assert!(load(r#"{ words = ["a * * b"] }"#).is_ok());
+    // A word ending in $ must end a word.
+    let end = load(r#"{ source = "kernel", words = ["sudo$"] }"#)
+        .expect("loads")
+        .remove(0);
+    let ends = |msg: &str| end.matcher.matches(&ev(Source::Kmsg, msg), &roles);
+    assert!(ends("add to sudo"));
+    assert!(ends("add to sudo, wheel"));
+    assert!(ends("-G docker,sudo"));
+    assert!(!ends("add to sudoers"));
+    assert!(!ends("add to sudo-ers"));
+    assert!(!ends("add to sudo_x"));
+    assert!(load(r#"{ vars = { g = [] }, words = ["{g} x"] }"#).is_err());
+    assert!(load(r#"{ vars = { G = ["a"] }, words = ["{g} x"] }"#).is_err());
+    assert!(load(r#"{ vars = { g = ["a|b"] }, words = ["{g} x"] }"#).is_err());
+    let many: Vec<String> = (0..9).map(|i| format!("v{i}")).collect();
+    let alts = "{g} {h}";
+    assert!(
+        load(&format!(
+            r#"{{ vars = {{ g = {many:?}, h = {many:?} }}, words = ["{alts}"] }}"#
+        ))
+        .is_err(),
+        "81 expanded alternatives are too many"
+    );
+}

@@ -381,7 +381,15 @@ pub fn after_delta(
         let fid = id_of_ref(&from).ok_or("a link starts at an item")?;
         Ok((fid, id_of_ref(&to)))
     };
+    // the last event of each item in this batch (FT-1063: a status patch and
+    // the close it goes with are one version)
+    let mut last: BTreeMap<u64, Event> = BTreeMap::new();
     for (stream, ev) in evs {
+        let rides = meta.wv >= 1
+            && last
+                .get(&stream)
+                .is_some_and(|p| crate::model::rides_with(p, &ev));
+        last.insert(stream, ev.clone());
         match ev {
             Event::Created {
                 kind,
@@ -430,7 +438,9 @@ pub fn after_delta(
             }
             Event::Patched { set, unset, .. } => {
                 let it = item(&mut d, view, stream)?;
-                it.version += 1;
+                if !rides {
+                    it.version += 1;
+                }
                 for (k, x) in set {
                     it.fields.insert(k, x);
                 }
@@ -467,7 +477,9 @@ pub fn after_delta(
             }
             Event::Closed { resolution } => {
                 let it = item(&mut d, view, stream)?;
-                it.version += 1;
+                if !rides {
+                    it.version += 1;
+                }
                 it.closed = Some(Closed {
                     resolution,
                     t: meta.t,

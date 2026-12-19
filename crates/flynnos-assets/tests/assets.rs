@@ -25,6 +25,7 @@ const NOON: i64 = 1_796_558_400_000;
 struct T {
     tron: Tron<MemStore>,
     keys: std::cell::Cell<u32>,
+    clock: Arc<ManualClock>,
 }
 
 fn boot() -> T {
@@ -32,6 +33,7 @@ fn boot() -> T {
 }
 
 fn boot_in(off: flynnos_assets::computed::OffsetFn) -> T {
+    let clock = Arc::new(ManualClock::new(NOON));
     let mut b = flynnos_tron::Plugins::builder();
     b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
         .unwrap();
@@ -44,13 +46,14 @@ fn boot_in(off: flynnos_assets::computed::OffsetFn) -> T {
             exporter: None,
             devices: None,
         },
-        Arc::new(ManualClock::new(NOON)),
+        clock.clone(),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
     T {
         tron,
         keys: std::cell::Cell::new(0),
+        clock,
     }
 }
 
@@ -255,6 +258,33 @@ fn corrects_hides_the_old_reading_in_reads_not_in_history() {
         json!([{"op":"record_meter","asset":a,"meter":"runtime","value":3,"corrects":wrong}]),
     );
     assert!(mentions(&r, "AS-005"), "{:?}", r.problems);
+}
+
+#[test]
+fn a_correction_of_a_reading_with_no_at_takes_its_recorded_time() {
+    // FT-960: meters.at of the correction is the corrected reading's time
+    let t = boot();
+    let a = t.kia();
+    let c = t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":10423}]),
+    );
+    let wrong = t.created(&c);
+    let before = t.computed(&a)["meters"]["odometer"]["at"].clone();
+    // time passes before the correction is recorded
+    t.clock.advance(90_000);
+    let c = t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":104230,"corrects":wrong}]),
+    );
+    let fix = t.created(&c);
+    assert!(t.item(&fix).fields.get("at").is_some());
+    let m = &t.computed(&a)["meters"]["odometer"];
+    assert_eq!(m["reading"], json!(fix));
+    assert_eq!(
+        m["at"], before,
+        "the correction keeps the corrected reading's time"
+    );
 }
 
 #[test]
@@ -953,6 +983,7 @@ fn the_location_window_slides() {
 #[test]
 fn bare_dates_are_read_in_the_home_zone() {
     // UTC-7 all year (no daylight saving)
+    let clock = Arc::new(ManualClock::new(NOON));
     let mut b = flynnos_tron::Plugins::builder();
     b.add(flynnos_assets::plugin(Arc::new(|_| -7 * 3600)))
         .unwrap();
@@ -964,13 +995,14 @@ fn bare_dates_are_read_in_the_home_zone() {
             exporter: None,
             devices: None,
         },
-        Arc::new(ManualClock::new(NOON)),
+        clock.clone(),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
     let t = T {
         tron,
         keys: std::cell::Cell::new(0),
+        clock,
     };
     let a = t.kia();
     // 03:00Z on the 6th is the evening of the 5th at home, so the bare

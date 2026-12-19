@@ -1,6 +1,8 @@
 # Starter playbook: oom_kill (Memory and CPU). Design v2 section 4.
+# Matches on the stable words, not one wording (FT-1168): out of memory (or oom-kill)
+# and a kill, in any order, with any prefix. Still needs the memory confirm check.
 [playbook.oom_kill]
-match     = { source = "kernel", template = "Out of memory: Killed process*" }
+match     = { source = "kernel", words = ["out of memory|oom-kill|oom_reaper|oom killer", "kill|reaped"] }
 confirm   = ["memory_used_above:90"]
 severity  = "high"
 explain   = "The kernel ran out of memory and killed a process: {message}"

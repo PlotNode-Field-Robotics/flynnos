@@ -1,6 +1,8 @@
 # Starter playbook: usb_reset (Storage). Design v2 section 4.
+# Matches on the stable words, not one wording (FT-1167): usb + reset + device or
+# port, in any order, with any prefix. A hub that lost power on resume stays out.
 [playbook.usb_reset]
-match     = { source = "kernel", template = "usb * reset * USB device number*" }
+match     = { source = "kernel", words = ["usb", "reset", "device|port|xhci|ehci|ohci|uhci"], not_words = ["root hub"] }
 severity  = "low"
 incident  = "group by usb_port for 1h"
 explain   = "A USB device was reset (often before a drop): {message}"

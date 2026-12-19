@@ -42,7 +42,7 @@ fn a_locked_apply_keeps_the_plan_and_names_the_item() {
     // the claim ends: the same plan applies, under the same key
     a.ok(
         "release",
-        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"idempotency_key":"k-lp-0004"}),
+        json!({"disposition":"done","claim":c["data"]["claim"],"token":c["data"]["token"],"idempotency_key":"k-lp-0004"}),
     );
     b.ok(
         "apply",
@@ -71,7 +71,7 @@ fn a_release_of_an_unknown_claim_points_at_the_brief_not_an_empty_get() {
     let a = RecordingDoor::new(&core, agent("a"));
     let (sc, err) = a.call(
         "release",
-        json!({"claim":"cl-999999","token":"deadbeef","idempotency_key":"k-lp-0101"}),
+        json!({"disposition":"done","claim":"cl-999999","token":"deadbeef","idempotency_key":"k-lp-0101"}),
     );
     assert!(err, "{sc}");
     for n in sc["error"]["legal_next"].as_array().unwrap() {

@@ -1,0 +1,151 @@
+# FT-1167, FT-1168: reworded log lines, one per row, from Forge job D (dialect fuzz, run 50357611357).
+# Synthetic: made by a small model from synthetic seed lines; no real host, address or name.
+# Columns (tab separated): playbook, source, unit (- for none), fields (k=v;k=v or -), roles (a,b or -), message.
+# The seed line of each playbook is already covered by its own case in playbooks.rs and is not here.
+fs_readonly	kmsg	-	mount=/mnt/media	-	EXT4-fs on sdb1 is mounting read-only.
+fs_readonly	kmsg	-	mount=/mnt/media	-	sdb1: EXT4-fs remounting filesystem read-only.
+fs_readonly	kmsg	-	mount=/mnt/media	-	EXT4-fs: Remounting sdb1 read-only
+fs_readonly	kmsg	-	mount=/mnt/media	-	EXT4-fs (uuid=12345678-1234-1234-1234-123456789abc): Remounting filesystem read-only (pid=1234, comm=ext4fs) on device sdb1
+fs_readonly	kmsg	-	mount=/mnt/media	-	EXT4-fs: Remounting sdb1 read-only (pid=1234, comm=ext4fs, uuid=12345678-1234-1234-1234-123456789abc)
+fs_readonly	kmsg	-	mount=/mnt/media	-	Jan 15 10:23:45 server01 Kmsg: EXT4-fs (sdb1): Remounting filesystem read-only
+fs_readonly	kmsg	-	mount=/mnt/media	-	Jan 15 10:23:45 server01 systemd: EXT4-fs (sdb1): Remounting filesystem read-only
+smart_worsening	smart	-	device_path=/dev/sdb	-	SMART Prefailure Attribute 5 (Reallocated_Sector_Ct) on /dev/sdb [SAT] decreased from 100 to 98
+smart_worsening	smart	-	device_path=/dev/sdb	-	Device /dev/sdb [SAT] reports SMART Prefailure Attribute 5 (Reallocated_Sector_Ct) dropped from 100 to 98
+smart_worsening	smart	-	device_path=/dev/sdb	-	PID: 1234 comm: smartd uuid: 550e8400-e29b-41d4-a716-446655440000 device: /dev/sdb [SAT] SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 100 to 98
+smart_worsening	smart	-	device_path=/dev/sdb	-	Device: /dev/sdb [SAT] PID: 1234 comm: smartd uuid: 550e8400-e29b-41d4-a716-446655440000 SMART Prefailure Attribute: 5 Reallocated_Sector_Ct: 100 -> 98
+smart_worsening	smart	-	device_path=/dev/sdb	-	uuid: 550e8400-e29b-41d4-a716-446655440000 PID: 1234 comm: smartd device: /dev/sdb [SAT] SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 100 to 98
+smart_worsening	smart	-	device_path=/dev/sdb	-	Device: /dev/sdb [SAT] SMART Prefailure Attribute: 5 Reallocated_Sector_Ct: 100 -> 98 PID: 1234 comm: smartd uuid: 550e8400-e29b-41d4-a716-446655440000
+smart_worsening	smart	-	device_path=/dev/sdb	-	Mar 15 10:23:45 server1 smartd[1234]: Device: /dev/sdb [SAT], SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 100 to 98
+smart_worsening	smart	-	device_path=/dev/sdb	-	Mar 15 10:23:46 host-01 smartd[9876]: Device: /dev/sdb [SAT], SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 100 to 98
+ext4_errors	kmsg	-	-	-	EXT4-fs error (device sdb1): ext4_find_entry:1455: inode 2: ls process failed to read directory block 0
+ext4_errors	kmsg	-	-	-	EXT4-fs error on device sdb1: ext4_find_entry:1455 while processing inode 2: ls command unable to access directory lblock 0
+ext4_errors	kmsg	-	-	-	EXT4-fs error on sdb1: inode #2 in process ls (ext4_find_entry at line 1455) failed while reading directory lblock 0
+ext4_errors	kmsg	-	-	-	Fault detected in ext4_find_entry (line 1455) on device sdb1: process ls attempted to read directory lblock 0 for inode #2
+ext4_errors	kmsg	-	-	-	Error: ext4_find_entry:1455 - inode #2, comm=ls, device=sdb1, lblock=0 failed during directory read
+ext4_errors	kmsg	-	-	-	EXT4-fs error (device sdb1): inode #2 (process ls, ext4_find_entry:1455) failed reading directory lblock 0
+ext4_errors	kmsg	-	-	-	2023-10-27T14:32:01.123456Z kernel: EXT4-fs error (device sdb1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0
+ext4_errors	kmsg	-	-	-	2023-10-27T14:32:01.123456Z kernel[1234]: EXT4-fs error (device sdb1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0
+mount_missing	systemd	mnt-media.mount	mount=/mnt/media;uuid=0000-TEST	-	Failed to start unit mnt-media.mount: /mnt/media.
+mount_missing	systemd	mnt-media.mount	mount=/mnt/media;uuid=0000-TEST	-	Failed to mount /mnt/media (mnt-media.mount): mount point not found.
+mount_missing	systemd	mnt-media.mount	mount=/mnt/media;uuid=0000-TEST	-	Failed to mount /mnt/media: mnt-media.mount - PID 1234 - Comm systemd-udevd - UUID 12345678-1234-1234-1234-123456789abc - Device 178:0-178:1
+mount_missing	systemd	mnt-media.mount	mount=/mnt/media;uuid=0000-TEST	-	Failed to mount mnt-media.mount (/mnt/media) - PID 5678 - Comm kernel - UUID abcdef01-2345-6789-0123-456789abcdef - Device 178:2-178:3
+mount_missing	systemd	mnt-media.mount	mount=/mnt/media;uuid=0000-TEST	-	Oct 24 12:34:56 host-name systemd[1]: Failed to mount mnt-media.mount - /mnt/media.
+mount_missing	systemd	mnt-media.mount	mount=/mnt/media;uuid=0000-TEST	-	Oct 24 12:34:56 host-name systemd[1]: Failed to mount /mnt/media - mnt-media.mount.
+disk_io_errors	kmsg	-	-	-	I/O error on device sdb, sector 123456, operation READ
+disk_io_errors	kmsg	-	-	-	Error reading sector 123456 on sdb
+disk_io_errors	kmsg	-	-	-	```
+disk_io_errors	kmsg	-	-	-	I/O error on device sdb at sector 123456 (READ), pid 4221, comm kernel, uuid 8a9b-c3d4-e5f6, phys_seg 1, prio 0, class 0
+disk_io_errors	kmsg	-	-	-	Sector 123456 (READ) failed on sdb, flags 0x0, phys_seg 1, prio 0, class 0; error details: pid 1234, comm systemd-udevd, uuid 1122-3344-5566, device 253:0
+disk_io_errors	kmsg	-	-	-	Fault: I/O error, dev sdb, sector 123456, op 0x0 (READ), flags 0x0, phys_seg 1, prio 0, class 0; additional: pid 999, comm dhclient, uuid aabb-ccdd-eeff, device 253:0
+disk_io_errors	kmsg	-	-	-	Error on sdb sector 123456 (READ), pid 555, comm init, uuid 1234-5678-9abc, phys_seg 1, prio 0, class 0, device 253:0
+disk_io_errors	kmsg	-	-	-	Oct 24 10:15:32 server1 kernel: I/O error, dev sdb, sector 123456 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0
+disk_io_errors	kmsg	-	-	-	Oct 24 10:15:32 server1 systemd-journald: I/O error, dev sdb, sector 123456 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0
+disk_io_errors	kmsg	-	-	-	I/O error on sdb sector 123456 (READ) flags 0x0 phys_seg 1 prio class 0
+disk_io_errors	kmsg	-	-	-	I/O error, dev sdb, sector 123456, op 0x0:READ, flags 0x0, phys_seg 1, prio class 0
+usb_reset	kmsg	-	-	-	usb 2-1: high-speed USB device number 3 reset using xhci_hcd
+usb_reset	kmsg	-	-	-	usb 2-1: USB device 3 reset on high-speed port 2-1 via xhci_hcd
+usb_reset	kmsg	-	-	-	[pid=1234] comm=xhci_hcd usb 2-1: reset high-speed USB device number 3
+usb_reset	kmsg	-	-	-	xhci_hcd: reset high-speed USB device number 3 on bus 2-1 (uuid=abc-123)
+usb_reset	kmsg	-	-	-	2023-10-27T14:32:10.123456Z kernel: usb 2-1: reset high-speed USB device number 3 using xhci_hcd
+usb_reset	kmsg	-	-	-	Oct 27 14:32:10 host-vm kernel: usb 2-1: reset high-speed USB device number 3 using xhci_hcd
+usb_reset	kmsg	-	-	-	[2023-10-27 14:32:05] usb 2-1: reset high-speed USB device number 3 using xhci_hcd
+usb_reset	kmsg	-	-	-	Oct 27 14:32:05 server usb 2-1: reset high-speed USB device number 3 using xhci_hcd
+oom_kill	kmsg	-	-	-	Out of memory: Kill process 4242 (jellyfin) total-vm:4194304kB, anon-rss:2097152kB
+oom_kill	kmsg	-	-	-	Killed process 4242 (jellyfin) due to out of memory: total-vm:4194304kB, anon-rss:2097152kB, pid=4242, uuid=12345678-1234-1234-1234-123456789abc, device=/dev/sda1
+oom_kill	kmsg	-	-	-	Out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB, anon-rss:2097152kB, pid=4242, uuid=12345678-1234-1234-1234-123456789abc, device=/dev/sda1
+oom_kill	kmsg	-	-	-	Killed process 4242 (jellyfin) due to out of memory: total-vm:4
+oom_kill	kmsg	-	-	-	Jan 15 10:23:45 server kernel: Out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB, anon-rss:2097152kB
+oom_kill	kmsg	-	-	-	Jan 15 10:23:45 server systemd-journald: Out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB, anon-rss:2097152kB
+mce_edac	kmsg	-	-	-	EDAC: Channel 1, Slot 0, Page 0x12345, DIMM 0 on CPU_SrcID#0_Ha#0 - 1 Correctable memory read error detected on MC0.
+mce_edac	kmsg	-	-	-	MC0: 1 CE read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (Ch:1, Sl:0, Pg:0x12345) - Kmsg source.
+mce_edac	kmsg	-	-	-	EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x12345) [pid:42 comm:kernel uuid:550e8400-e29b-41d4-a716-446655440000 device:0:1:0]
+mce_edac	kmsg	-	-	-	EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x12345) [pid:42 comm:kernel uuid:550e8400-e29b-41d4-a716-446655440000 device:0:1:0] [severity:critical]
+mce_edac	kmsg	-	-	-	Jan 15 10:23:45 myhost systemd-journald[1234]: EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x12345)
+mce_edac	kmsg	-	-	-	Jan 15 10:23:45 myhost kmsg: EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x12345)
+mce_hardware_error	kmsg	-	-	-	Machine check event logged (pid=0, comm=mce, uuid=unknown, device=0000:00:00.0): [Hardware Error]
+mce_hardware_error	kmsg	-	-	-	[Hardware Error] (pid=0, comm=mce, uuid=unknown, device=0000:00:00.0): Machine check event logged
+mce_hardware_error	kmsg	-	-	-	Machine check events logged: [Hardware Error] (pid=0, comm=mce, uuid=unknown, device=0000:00:00.0)
+mce_hardware_error	kmsg	-	-	-	Mar 10 14:32:01 server01 mce: [Hardware Error]: Machine check events logged
+mce_hardware_error	kmsg	-	-	-	Mar 10 14:32:01 server01 kernel: [Hardware Error]: Machine check events logged
+mce_hardware_error	kmsg	-	-	-	MCE: [HW ERROR]: Machine check events logged
+thermal_throttle	kmsg	-	-	-	CPU0: Thermal limit exceeded, processor frequency reduced (total events = 1)
+thermal_throttle	kmsg	-	-	-	CPU0: Core temperature surpassed safe threshold, clock speed throttled (total events = 1)
+thermal_throttle	kmsg	-	-	-	PID=1234 COMM=myservice UUID=550e8400-e29b-41d4-a716-446655440000 CPU0: Core temperature exceeded limit, clock throttling active
+thermal_throttle	kmsg	-	-	-	device=0000:01:00.1 CPU0: thermal threshold breach detected, processor frequency reduced (event count: 1)
+thermal_throttle	kmsg	-	-	-	2023-10-27T14:32:01.123456-07:00 hostname[1234]: CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)
+thermal_throttle	kmsg	-	-	-	Oct 27 14:32:01 hostname kmsg: CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)
+thermal_throttle	kmsg	-	-	-	CPU0: Core temperature exceeded limit, processor clock throttled (total events = 1)
+thermal_throttle	kmsg	-	-	-	CPU0: Core temp above threshold, cpu clock throttled (total events = 1)
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Result: exit-code.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed with exit status.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed with result 'exit-code', exit status 1, exit code 1.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed (pid=1234 comm=jellyfin) with result 'exit-code'.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed with result 'exit-code' (uuid=550e8400-e29b-41d4-a716-446655440000).
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed with result 'exit-code', device=1, device=2.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed with result 'exit-code', path=/var/lib/jellyfin.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: Failed with result 'exit-code', pid=1234, comm=jellyfin, uuid=550e8400-e29b-41d4-a716-446655440000.
+unit_failed	systemd	jellyfin.service	-	-	Jan 15 10:23:45 server01 systemd[1]: jellyfin.service: Failed with result 'exit-code'.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: failed with exit status 1.
+unit_failed	systemd	jellyfin.service	-	-	jellyfin.service: failed with result=exit-code
+restart_loop	systemd	sonarr.service	-	-	The start of sonarr.service was requested too rapidly.
+restart_loop	systemd	sonarr.service	-	-	systemd[1234]: sonarr.service: Start request repeated too quickly, comm=sonarr, pid=5678, uuid=abc123, device=0:0, path=/run/systemd/
+restart_loop	systemd	sonarr.service	-	-	systemd[5678]: sonarr.service: repeated start request for comm=sonarr, pid=1234, uuid=xyz789, device=1:1, path=/run/systemd/
+restart_loop	systemd	sonarr.service	-	-	Jan 15 10:23:45 server systemd[1]: sonarr.service: Start request repeated too quickly.
+restart_loop	systemd	sonarr.service	-	-	sonarr.service: Start request repeated too soon.
+restart_loop	systemd	sonarr.service	-	-	sonarr.service: Start request sent too frequently.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: exited with result=exit-code.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: failed with exit status.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: Failed with result 'exit-code', exit status 1, PID 4521, comm: kvmd-otg, device /dev/ttyUSB0.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: Failed with result 'exit-code', exit status 1, comm: kvmd-otg, PID 4521, device: /dev/ttyUSB0, UUID: 00000000-0000-0000-0000-000000000000.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: Failed with result 'exit-code', exit status 1, comm: kvmd-otg, PID 4521, device /dev/ttyUSB0, device serial: 1234567890, device bus: usb.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: Failed with result 'exit-code', exit status 1, comm: kvmd-otg, device /dev/ttyUSB0, UUID: 00000000-0000-0000-0000-000000000000, PID 4521, bus: usb.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	Jan 15 10:23:45 server01 systemd[1]: kvmd-otg.service: Failed with result 'exit-code'.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	Jan 15 10:23:45 server01 systemd[1]: kvmd-otg.service: Exit with code.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: exited with status 1.
+kvmd_down	systemd	kvmd-otg.service	-	pikvm	kvmd-otg.service: Failed with exit code 1.
+container_unhealthy	docker	-	-	-	Container health check failed: unhealthy
+container_unhealthy	docker	-	-	-	Container status is unhealthy
+container_unhealthy	docker	-	-	-	Health check for container returned unhealthy
+container_unhealthy	docker	-	-	-	container health_status: unhealthy (pid=1234, comm=dockerd, uuid=a1b2c3d4, device=1000:100)
+container_unhealthy	docker	-	-	-	container health_status: unhealthy (comm=dockerd, pid=1234, uuid=a1b2c3d4, device=1000:100)
+container_unhealthy	docker	-	-	-	Jan 15 10:30:45 host-name docker: container health_status: unhealthy
+container_unhealthy	docker	-	-	-	Jan 15 10:30:45 host-name docker[12345]: container health_status: unhealthy
+container_unhealthy	docker	-	-	-	Jan 15 10:30:45 host-name systemd[1]: container health_status: unhealthy
+container_died	docker	-	-	-	Container terminated with exit code 137
+container_died	docker	-	-	-	Container exited with status 137
+container_died	docker	-	-	-	Container terminated with exit code 137; process id (pid), command (comm), and unique identifier (uuid) recorded.
+container_died	docker	-	-	-	Process exited with status 137; details include pid, comm, and assigned device numbers.
+container_died	docker	-	-	-	Exit code 137 detected on container shutdown; additional context: pid, comm, uuid, and device identifiers.
+container_died	docker	-	-	-	Oct 24 10:15:32 docker-host docker[12345]: container die exitCode=137
+container_died	docker	-	-	-	Oct 24 10:15:33 docker-host docker[12346]: container die exitCode=137
+container_died	docker	-	-	-	container die exit code 137
+container_died	docker	-	-	-	Container died with exit code 137
+new_sudo_user	journal	-	-	-	Added 'backupbot' to the 'sudo' group
+new_sudo_user	journal	-	-	-	The user 'backupbot' was granted sudo group membership
+new_sudo_user	journal	-	-	-	pid=1234 comm=backupbot device=1,3,5 uuid=550d8200-0000-0000-0000-000000000000: add 'backupbot' to group 'sudo'
+new_sudo_user	journal	-	-	-	uuid=550d8200-0000-0000-0000-000000000000 device=1,3,5 pid=1234 comm=backupbot: add 'backupbot' to group 'sudo'
+new_sudo_user	journal	-	-	-	Jan 15 10:23:45 server01 Journal: add 'backupbot' to group 'sudo'
+new_sudo_user	journal	-	-	-	Jan 15 10:23:46 host-01 Journal: add 'backupbot' to group 'sudo'
+new_sudo_user	journal	-	-	-	Added backupbot to group sudo
+login_new_network	journal	-	network_new=true	-	Accepted public key for admin from <ip4:3> on port 50022 using ssh2: ED25519 SHA256:<secret>
+login_new_network	journal	-	network_new=true	-	Accepted publickey for admin from <ip4:3> port 50022 ssh2: ED25519 SHA256:<secret> (pid=1234 comm=sshd uuid=550e8400-e29b-41d4-a716-446655440000 device=3)
+login_new_network	journal	-	network_new=true	-	Jan 15 10:23:45 server1 sshd[1234]: Accepted publickey for admin from 3 port 50022 ssh2: ED25519 SHA256:<secret>
+login_new_network	journal	-	network_new=true	-	Jan 15 10:23:45 server1 sshd[1234]: Accepted publickey for admin from <ip4:3> port 50022 ssh2: ED25519 SHA256:<secret>
+login_new_network	journal	-	network_new=true	-	Accepted public key for admin from 3.0.0 port 50022 ssh2: ED25519 SHA256:<secret>
+login_new_network	journal	-	network_new=true	-	Publik-akzeptiert für admin von <ip4:3> port 50022 ssh2: ED25519 SHA256:<secret>
+login_new_network	journal	-	network_new=true	-	Public key accepted for admin from <ip4:3> port 50022 ssh2: ED25519 SHA256:<secret>
+pi_undervoltage	kmsg	-	-	-	hwmon hwmon1: Undervoltage detected
+pi_undervoltage	kmsg	-	-	-	hwmon hwmon1: Voltage threshold breached
+pi_undervoltage	kmsg	-	-	-	pid=1234 comm=kmsg uuid=abc-123 hwmon1: Undervoltage detected!
+pi_undervoltage	kmsg	-	-	-	kmsg[1234]: Undervoltage detected on device hwmon1 (uuid=abc-123)
+pi_undervoltage	kmsg	-	-	-	hwmon1 (pid=1234, comm=kmsg, uuid=abc-123): Undervoltage detected!
+pi_undervoltage	kmsg	-	-	-	Mar 10 14:22:01 server Kmsg: hwmon hwmon1: Undervoltage detected!
+pi_undervoltage	kmsg	-	-	-	Mar 10 14:22:01 server kernel: hwmon hwmon1: Undervoltage detected!
+pi_undervoltage	kmsg	-	-	-	hwmon hwmon1: undervoltage detected!
+mmc_errors	kmsg	-	-	-	mmcblk0: failed to send stop command (-110), card returned response 0x900 and status 0x400900
+mmc_errors	kmsg	-	-	-	mmcblk0: unable to send stop command (-110), card response 0x900, status 0x400900
+mmc_errors	kmsg	-	-	-	Error -110 sending stop command on mmcblk0; card status 0x400900, original response 0x900
+mmc_errors	kmsg	-	-	-	mmcblk0: original response 0x900, card status 0x400900, error -110 while sending stop command
+mmc_errors	kmsg	-	-	-	Error -110 sending stop command to mmcblk0 (pid=1234, comm=mmcblk0, uuid=550b8c04-d61c-44c2-a541-a69656639bc2), original response 0x900, card status 0x400900
+mmc_errors	kmsg	-	-	-	mmcblk0: error -110 sending stop command, original response 0x900, card status 0x400900 (pid=1234, comm=mmcblk0, uuid=550b8c04-d61c-44c2-a541-a69656639bc2)
+mmc_errors	kmsg	-	-	-	Jan 15 10:23:45 server Kmsg: mmcblk0: error -110 sending stop command, original cmd response 0x900, card status 0x400900

@@ -69,7 +69,7 @@ fn a_disposition_is_written_in_front_of_the_reason() {
 }
 
 #[test]
-fn done_needs_no_reason_and_an_old_release_still_works() {
+fn done_needs_no_reason() {
     let core = core_of(rich_schema());
     let a = RecordingDoor::new(&core, agent("a"));
     let (id, c) = claimed(&a, 2);
@@ -79,12 +79,52 @@ fn done_needs_no_reason_and_an_old_release_still_works() {
     );
     let h = a.ok("history", json!({"id":id}));
     assert_eq!(h["entries"][0]["reasons"], json!(["[done]"]), "{h}");
-    // no disposition at all: as before
+}
+
+#[test]
+fn a_release_without_a_disposition_is_refused_and_lists_the_four() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
     let (id, c) = claimed(&a, 3);
+    let one = json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-rd-0011"});
+    let many = json!({"claims":[{"claim":c["data"]["claim"],"token":c["data"]["token"]}],"idempotency_key":"k-rd-0012"});
+    for args in [one, many] {
+        let (sc, err) = a.call("release", args);
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+        let next = sc["error"]["legal_next"].as_array().unwrap();
+        let named: Vec<&str> = next
+            .iter()
+            .map(|n| n["args"]["disposition"].as_str().unwrap())
+            .collect();
+        assert_eq!(named, ["done", "waiting", "blocked", "yielded"], "{sc}");
+    }
+    // nothing was released by the refusals
+    let h = a.ok("history", json!({"id":id}));
+    assert_eq!(h["entries"][0]["op"], "claim", "{h}");
+}
+
+#[test]
+fn a_recorded_disposition_shows_in_the_history_and_the_brief() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let (id, c) = claimed(&a, 4);
     a.ok(
         "release",
-        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-rd-0011"}),
+        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"disposition":"blocked","reason":"waiting for the schema review","idempotency_key":"k-rd-0013"}),
     );
     let h = a.ok("history", json!({"id":id}));
-    assert_eq!(h["entries"][0]["reasons"], json!(["done"]), "{h}");
+    assert_eq!(
+        h["entries"][0]["reasons"],
+        json!(["[blocked] waiting for the schema review"]),
+        "{h}"
+    );
+    let b = a.ok("brief", json!({}));
+    let row = b["you"]
+        .as_array()
+        .and_then(|y| y.iter().find(|r| r["type"] == "released"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no released row: {b}"));
+    assert_eq!(row["disposition"], "blocked", "{row}");
+    assert_eq!(row["reason"], "waiting for the schema review", "{row}");
 }

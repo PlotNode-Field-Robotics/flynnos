@@ -121,7 +121,7 @@ fn history_shows_claims_and_releases_with_their_reasons() {
     let cl = c["data"]["claim"].as_str().unwrap().to_owned();
     a.ok(
         "release",
-        json!({"claim":cl,"token":c["data"]["token"],"reason":"wired and tested","idempotency_key":"k-hl-0104"}),
+        json!({"disposition":"done","claim":cl,"token":c["data"]["token"],"reason":"wired and tested","idempotency_key":"k-hl-0104"}),
     );
     for id in [&x, &y] {
         let h = a.ok("history", json!({"id":id}));
@@ -129,7 +129,7 @@ fn history_shows_claims_and_releases_with_their_reasons() {
         assert_eq!(e[0]["op"], "release", "{h}");
         assert_eq!(e[0]["claim"], json!(cl), "{h}");
         assert_eq!(e[0]["agent"], "a", "{h}");
-        assert_eq!(e[0]["reasons"], json!(["wired and tested"]), "{h}");
+        assert_eq!(e[0]["reasons"], json!(["[done] wired and tested"]), "{h}");
         assert_eq!(e[1]["op"], "claim", "{h}");
         assert_eq!(e[1]["note"], "wiring the shed", "{h}");
         assert_eq!(e[1]["id"], json!(id), "{h}");

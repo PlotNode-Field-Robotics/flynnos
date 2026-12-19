@@ -39,7 +39,7 @@ The index lives in memory. It is rebuilt when the ledger has moved since the las
 ## When it fails
 
 - `invalid_argument` on `/query`: it is empty.
-- `invalid_argument` on `/kinds/0` (or another position): not a kind recall searches.
+- `invalid_argument` on `/kinds/0` (or another position): not a kind recall searches. A kind sent with a capital or a space (`Task`, `task `) says `did you mean "task"`.
 - `invalid_argument` on `/since` or `/until`: not a date like `"2026-12-14"`.
 - `invalid_argument` on `/cursor`: not a cursor from an earlier answer.
 

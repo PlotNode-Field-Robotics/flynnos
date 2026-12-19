@@ -229,6 +229,22 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
     });
     let retry = |why: String| call(tool, json!({"idempotency_key": key_hint()}), why);
     match code {
+        "invalid_argument"
+            if tool == "release"
+                && err["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("disposition") && !m.contains("reason")) => {
+            // FT-1129: a release says how the holder leaves the work
+            let one = |d: &str, what: &str| {
+                json!({"tool": "release", "args": {"disposition": d, "idempotency_key": key_hint()}, "why": format!("send release again with disposition {d}: {what}")})
+            };
+            vec![
+                one("done", "the work is finished"),
+                one("waiting", "waiting on something; reason: WAKE: <if> -> <step>"),
+                one("blocked", "stuck; reason says what is left"),
+                one("yielded", "handing it back; reason says what comes next"),
+            ]
+        }
         "invalid_argument" => {
             let why = match &fix {
                 Some(f) => format!("send {tool} again with this fixed: {f}"),

@@ -590,6 +590,30 @@ pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
     crate::ids::make_id(&prefix, num).ok_or_else(|| format!("{s:?} is not an item id"))
 }
 
+/// The id and version an op was sent with, when they look like ones (an id
+/// of letters, digits and a dash, or a `$handle`; `v:3`), else `FT-1` and
+/// `v:1`: the example in a fix is the caller's own item (FT-1078).
+fn sent_example(o: &serde_json::Map<String, Value>) -> (String, String) {
+    let id = o
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 40
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '$' | '_'))
+        })
+        .unwrap_or("FT-1")
+        .to_owned();
+    let v = o
+        .get("expected_version")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() <= 12 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == ':'))
+        .unwrap_or("v:1")
+        .to_owned();
+    (id, v)
+}
+
 fn example_id(schema: &dyn Schema) -> String {
     schema
         .kinds()
@@ -1883,6 +1907,9 @@ impl<'a> Parser<'a> {
                     (self.id_of(o, "id", path), self.expected_of(o, path, true))
                 };
                 let mut set = self.fields_of(o.get("set"), &format!("{path}/set"));
+                // the id and version the caller sent, for an example that
+                // is theirs to copy (FT-1078)
+                let (ex_id, ex_v) = sent_example(o);
                 // FT-660: append_body sits beside set, not inside it
                 if set.remove("append_body").is_some() {
                     self.problems.push(
@@ -1891,7 +1918,7 @@ impl<'a> Parser<'a> {
                             "invalid_argument",
                             "append_body is not a field: it goes beside set, not inside it",
                         )
-                        .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"append_body\":\"text to add\"}"),
+                        .fix(format!("{{\"op\":\"update\",\"id\":\"{ex_id}\",\"expected_version\":\"{ex_v}\",\"append_body\":\"text to add\"}}")),
                     );
                 }
                 // FT-995: the parent is not a field; op move changes it
@@ -1965,7 +1992,7 @@ impl<'a> Parser<'a> {
                 {
                     self.problems.push(
                         Problem::new(path, "invalid_argument", "an update must set or unset at least one field")
-                            .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"set\":{\"status\":\"doing\"}}"),
+                            .fix(format!("{{\"op\":\"update\",\"id\":\"{ex_id}\",\"expected_version\":\"{ex_v}\",\"set\":{{\"status\":\"doing\"}}}}")),
                     );
                 }
                 if let Some(k) = set.keys().find(|k| unset.contains(k)) {
@@ -5215,7 +5242,10 @@ impl<'a> Sim<'a> {
         }
         // FT-1073: starting work on a ticket that open work still blocks
         if let Some(Value::String(st)) = set.get("status")
-            && matches!(st.as_str(), "doing" | "in_progress")
+            && matches!(
+                st.as_str(),
+                "doing" | "in_progress" | "fixing" | "exploring" | "researching" | "active"
+            )
             && it.fields.get("status") != set.get("status")
         {
             let blockers: Vec<String> = self
@@ -8156,6 +8186,7 @@ mod tests {
             t: 0,
             agent: "a".into(),
             session: "s".into(),
+            wv: 0,
         }
     }
 

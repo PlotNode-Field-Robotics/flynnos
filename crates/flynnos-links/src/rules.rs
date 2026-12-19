@@ -301,9 +301,14 @@ impl LinkTable {
             "about",
             "is about",
             "subject of",
-            vec![p("FT"), p("RS"), p("NT")],
-            vec![p("AS"), p("PL"), End::AnyFrom("NT".into())],
-            "what a ticket or series is about; a note may be about any item",
+            vec![p("FT"), p("RS"), p("NT"), p("CP")],
+            vec![
+                p("AS"),
+                p("PL"),
+                End::AnyFrom("NT".into()),
+                End::AnyFrom("CP".into()),
+            ],
+            "what a ticket or series is about; a note or a handoff may be about any item",
         );
         about.requires =
             Some("a maintenance ticket needs at least one about link to an asset".into());
@@ -459,6 +464,18 @@ mod tests {
         assert!(!a.accepts_to(&Ref::item("FT", 3), &ft));
         assert!(!a.accepts_to(&Ref::item("CDX", 3), &ft));
         assert!(!a.accepts_from(&Ref::item("CDX", 3)));
+    }
+
+    /// FT-1073: a handoff (a CP record) is about its ticket.
+    #[test]
+    fn a_handoff_is_about_its_ticket() {
+        let t = LinkTable::standard();
+        let a = t.get("about").unwrap();
+        let cp = Ref::item("CP", 1);
+        assert!(a.accepts_from(&cp));
+        for to in ["FT", "AS", "CDX", "NT"] {
+            assert!(a.accepts_to(&Ref::item(to, 3), &cp), "{to}");
+        }
     }
 
     #[test]
