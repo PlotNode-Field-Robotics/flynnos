@@ -153,6 +153,22 @@ fn read_cursors(dir: &Path) -> (Option<String>, Option<(String, u64)>) {
     (j, k)
 }
 
+/// The startup log line: device, mode, collectors, and what the journal
+/// filter holds (from the same constructor the journal collector uses).
+fn started_line(cfg: &Config, names: &[&str]) -> String {
+    format!(
+        "started: device {}, {} mode, collectors {}, {}",
+        cfg.device,
+        cfg.mode.as_str(),
+        names.join(","),
+        collectors::quiet::Quiet::from_config(
+            &cfg.collectors.journal,
+            cfg.platform == crate::config::Platform::HaApp
+        )
+        .summary()
+    )
+}
+
 fn build_collectors(
     cfg: &Config,
     state_dir: &Path,
@@ -184,26 +200,10 @@ fn build_collectors(
                     journal_cursor,
                     Arc::clone(&kmsg_live),
                 )
-                .with_quiet(
-                    collectors::quiet::Quiet::new(
-                        c.journal
-                            .quiet_units
-                            .iter()
-                            .chain(&c.journal.extra_quiet_units)
-                            .cloned()
-                            .collect(),
-                        c.journal
-                            .quiet_lines
-                            .iter()
-                            .chain(&c.journal.extra_quiet_lines)
-                            .cloned()
-                            .collect(),
-                    )
-                    .with_user_managers(c.journal.quiet_user_managers)
-                    .with_ha_app(cfg.platform == crate::config::Platform::HaApp)
-                    .with_ssh_sources(c.journal.quiet_ssh_sources.clone())
-                    .with_warn_only_apps(c.journal.warn_only_apps.clone()),
-                )
+                .with_quiet(collectors::quiet::Quiet::from_config(
+                    &c.journal,
+                    cfg.platform == crate::config::Platform::HaApp,
+                ))
                 .with_rollup(collectors::rollup::Rollup::new(
                     c.journal.rollup_lines.clone(),
                     c.journal.rollup_tracebacks,
@@ -690,12 +690,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         names.len(),
         cfg.mode.as_str()
     ));
-    log(&format!(
-        "started: device {}, {} mode, collectors {}",
-        cfg.device,
-        cfg.mode.as_str(),
-        names.join(",")
-    ));
+    log(&started_line(&cfg, &names));
     for o in pipeline.process(
         self_event(
             &cfg.device,
@@ -965,5 +960,42 @@ impl Loop {
             self.last_queue_full = lost;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod started_line_tests {
+    use super::*;
+
+    #[test]
+    fn the_started_line_says_what_the_journal_filter_holds_and_no_address() {
+        let cfg = Config::parse(
+            "device = \"DV-0\"\nplatform = \"ha_app\"\n[collectors.journal]\n\
+             quiet_ssh_sources = [\"192.0.2.10\"]\n",
+        )
+        .unwrap();
+        let line = started_line(&cfg, &["journal", "metrics"]);
+        assert_eq!(
+            line,
+            format!(
+                "started: device DV-0, {} mode, collectors journal,metrics, quiet: ha_app=yes ssh_sources=1",
+                cfg.mode.as_str()
+            )
+        );
+        assert!(!line.contains("192.0.2"));
+        // Still routine to the app's own rule.
+        let q = collectors::quiet::Quiet::default().with_ha_app(true);
+        let e = kora_core::Event::new(
+            "DV-0",
+            kora_core::Source::Journal,
+            1,
+            kora_core::Severity::Error,
+            format!("tentacle: {line}"),
+        )
+        .with_field("identifier", "app_20a8162f_flynnos_tentacle");
+        assert!(q.drops(&e));
+
+        let plain = Config::parse("device = \"DV-0\"\n").unwrap();
+        assert!(started_line(&plain, &[]).ends_with("quiet: ha_app=no ssh_sources=0"));
     }
 }

@@ -86,6 +86,10 @@ if bashio::config.has_value 'quiet_ssh_sources'; then
   done < <(bashio::config 'quiet_ssh_sources[]')
 fi
 
+# The count only, never the addresses.
+if [ -z "$ssh_sources" ]; then n=0; else n=$(printf '%s' "$ssh_sources" | awk -F, '{print NF}'); fi
+bashio::log.info "quiet SSH sources: ${n}"
+
 /usr/local/bin/tentacle-config /etc/tentacle/tentacle.ha-app.toml /data \
   "$device" "$url" "$pub" "$ca" "$ssh_sources"
 /usr/local/bin/tentacle check-config --config /data/tentacle.toml
