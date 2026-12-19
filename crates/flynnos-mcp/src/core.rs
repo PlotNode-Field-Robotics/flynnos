@@ -1504,35 +1504,71 @@ where
         o.insert("linked_from".into(), json!(inbound));
         let mut att =
             crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
-        // FT-1050: one list of files per item. A file an attachment row names
-        // (by file name) is listed there only: the row takes its older
-        // versions and prunable links, and computed.files drops it.
-        if (view == "work" || view == "full")
-            && !att.is_empty()
-            && let Some(Value::Array(files)) =
-                o.get_mut("computed").and_then(|c| c.get_mut("files"))
-        {
-            for row in att.iter_mut() {
-                let name = row["filename"].clone();
-                if let Some(pos) = files.iter().position(|f| f["filename"] == name) {
-                    let f = files.remove(pos);
-                    for k in ["versions", "older", "prunable"] {
-                        if let Some(x) = f.get(k)
-                            && (k != "versions" || x.as_u64().unwrap_or(1) > 1)
-                        {
-                            row[k] = x.clone();
-                        }
+        // FT-1050: one list of files per item, one row per file name: the
+        // newest version. The older versions are its `older`, and the
+        // computed `files` list drops what the row now says.
+        if view == "work" || view == "full" {
+            let num = |r: &Value| {
+                r["lk"]
+                    .as_str()
+                    .and_then(|l| l.rsplit('-').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let mut rows: Vec<Value> = Vec::new();
+            let mut older: Vec<Vec<Value>> = Vec::new();
+            for r in att.drain(..) {
+                match rows
+                    .iter()
+                    .position(|x| x["filename"] == r["filename"] && !r["filename"].is_null())
+                {
+                    Some(i) => {
+                        let (keep, drop) = if num(&r) > num(&rows[i]) {
+                            (r, std::mem::replace(&mut rows[i], Value::Null))
+                        } else {
+                            (std::mem::replace(&mut rows[i], Value::Null), r)
+                        };
+                        older[i].push(drop["lk"].clone());
+                        rows[i] = keep;
+                    }
+                    None => {
+                        rows.push(r);
+                        older.push(Vec::new());
                     }
                 }
             }
-            if files.is_empty()
-                && let Some(Value::Object(c)) = o.get_mut("computed")
-            {
-                c.remove("files");
-                if c.is_empty() {
-                    o.remove("computed");
+            for (row, old) in rows.iter_mut().zip(older) {
+                if !old.is_empty() {
+                    row["versions"] = json!(old.len() + 1);
+                    row["older"] = json!(old);
                 }
             }
+            if let Some(Value::Array(files)) =
+                o.get_mut("computed").and_then(|c| c.get_mut("files"))
+            {
+                for row in rows.iter_mut() {
+                    let name = row["filename"].clone();
+                    if let Some(pos) = files.iter().position(|f| f["filename"] == name) {
+                        let f = files.remove(pos);
+                        for k in ["versions", "older", "prunable"] {
+                            if let Some(x) = f.get(k)
+                                && (k != "versions" || x.as_u64().unwrap_or(1) > 1)
+                            {
+                                row[k] = x.clone();
+                            }
+                        }
+                    }
+                }
+                if files.is_empty()
+                    && let Some(Value::Object(c)) = o.get_mut("computed")
+                {
+                    c.remove("files");
+                    if c.is_empty() {
+                        o.remove("computed");
+                    }
+                }
+            }
+            att = rows;
         }
         if !att.is_empty() || view == "full" {
             o.insert("attachments".into(), json!(att));

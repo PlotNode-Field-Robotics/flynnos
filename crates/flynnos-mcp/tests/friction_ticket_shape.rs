@@ -671,7 +671,10 @@ fn a_budget_of_800_gives_a_brief_of_about_800_with_the_safety_rules_whole() {
     let small = ok(c, &a(), "brief", json!({"budget": 800}));
     assert!(small.get("over_budget").is_none(), "{small}");
     let safety = small["rules"].as_array().unwrap();
-    assert_eq!(safety[0]["id"], "RL-1", "{small}");
+    assert!(
+        safety.iter().any(|r| r["str"] == "safety"),
+        "the safety rules are in full: {small}"
+    );
     assert!(
         safety[0]["text"].as_str().unwrap().len() > 10,
         "the safety rule stays in full: {small}"

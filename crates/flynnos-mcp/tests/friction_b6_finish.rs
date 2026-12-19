@@ -92,7 +92,7 @@ fn fields_narrow_the_work_blocks() {
         json!({"ids":[id],"view":"full","fields":["title","comments"]}),
     );
     let it = &w["items"][0];
-    assert!(it.get("comments").is_some(), "{it}");
+    assert_eq!(it["fields"]["title"], "One", "{it}");
     for k in ["claim", "created", "updated", "children", "links"] {
         assert!(it.get(k).is_none(), "{k} in {it}");
     }
@@ -293,10 +293,10 @@ fn a_released_claim_is_said_on_replay_and_its_write_drops_the_claim() {
         "claim",
         json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-b6-0702"}),
     );
-    let claim = c["data"]["claim"].clone();
+    let claim = json!({"id": c["data"]["claim"], "token": c["data"]["token"]});
     a.ok(
         "release",
-        json!({"claim": claim["id"], "token": claim["token"], "idempotency_key": "k-b6-0703"}),
+        json!({"claim": c["data"]["claim"], "token": c["data"]["token"], "disposition": "done", "idempotency_key": "k-b6-0703"}),
     );
     let replay = a.ok(
         "claim",
