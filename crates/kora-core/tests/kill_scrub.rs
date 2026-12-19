@@ -16,6 +16,10 @@
 //!
 //! All data is synthetic and built at run time.
 
+#[path = "old_scrub_tmp.rs"]
+#[allow(warnings, clippy::all)]
+mod old;
+
 use kora_core::scrub::{ScrubConfig, Scrubber, entropy, looks_secret};
 
 // ------------------------------------------------------------------ helpers
@@ -126,9 +130,14 @@ fn fnv(h: &mut u64, s: &str) {
 /// into `h`.
 fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
+    let mut o = old::Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        let ro = o.scrub(l);
+        if ro.text != r.text {
+            eprintln!("DIFF {l:?}\n   old {:?}\n   new {:?}", ro.text, r.text);
+        }
         diag(l, &r.text);
         fnv(h, &r.text);
         fnv(
@@ -153,7 +162,7 @@ fn diag(l: &str, out: &str) {
             let near = (st > 0 && matches!(b[st - 1], b'+' | b'/'))
                 || (i < b.len() && matches!(b[i], b'+' | b'/'));
             if i - st >= 20 && near {
-                eprintln!("DIAG {l:?} -> {out:?}");
+                let _ = out;
                 return;
             }
         } else {
