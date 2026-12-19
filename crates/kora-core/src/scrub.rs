@@ -1605,11 +1605,11 @@ fn visible_id(before: &str, tok: &str) -> bool {
             || raw.ends_with("_ID")
             || raw.ends_with("-ID")
             || (raw.len() > 2 && raw.ends_with("Id"));
-        let words = if last == "id" {
-            both.clone()
-        } else {
-            last.clone()
-        };
+        // The word in front counts for every label, not only `id`
+        // (`session uuid`, `token item`, `auth guid`): it is joined
+        // with the label before the secret parts are looked for
+        // (`both` is that pair, with `_` and `-` taken out).
+        let words = &both;
         // `X-Anything-ID:` is a made-up header name, not an id label.
         let header = raw.len() > 2 && raw[..2].eq_ignore_ascii_case("x-");
         return named && !header && !SECRET_ID_PARTS.iter().any(|p| words.contains(p));

@@ -184,6 +184,23 @@ fn a_dashless_uuid_is_cut_when_the_label_says_secret_or_nothing() {
     cut(&format!("db: item_id={long} opened"), &long);
 }
 
+#[test]
+fn the_word_in_front_of_every_id_label_can_say_secret() {
+    let u = "38a5778abc434d3eb6e02ece6ae8ae2e";
+    cut(&format!("{{\"session\":{{\"uuid\":\"{u}\"}}}}"), u);
+    cut(&format!("session uuid {u}"), u);
+    cut(&format!("token item {u}"), u);
+    cut(&format!("auth guid {u}"), u);
+    cut(&format!("api_key uuid {u}"), u);
+    cut(&format!("secret entry {u}"), u);
+    cut(&format!("csrf object {u}"), u);
+    // The same labels with a harmless word in front stay.
+    kept(&format!("request uuid {u}"));
+    kept(&format!("trace id {u}"));
+    kept(&format!("request guid {u}"));
+    kept(&format!("library item {u}"));
+}
+
 // ------------------------------------------------------ WireGuard public keys
 
 #[test]
