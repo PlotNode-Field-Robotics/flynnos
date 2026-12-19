@@ -1593,7 +1593,7 @@ fn a_handoff_can_be_about_its_ticket() {
         &t,
         &agent(),
         json!([
-            {"op":"create","kind":"task","as":"$t","fields":{"title":"the work","status":"doing"}},
+            {"op":"create","kind":"task","as":"$t","fields":{"subject":"the work","status":"doing"}},
             {"op":"create","kind":"handoff","as":"$h","fields":{"objective":"carry on","receiver":"any"}},
             {"op":"link","from":"$h","type":"about","to":"$t"}
         ]),
