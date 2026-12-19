@@ -462,11 +462,11 @@ fn edges() {
 
     // dashless uuid labels (1605, 1606).
     for label in [
-        "ORDER_ID=",
-        "ORDER-ID: ",
-        "orderId=",
-        "order_id=",
-        "order-id=",
+        "BUILD_ID=",
+        "BUILD-ID: ",
+        "buildId=",
+        "build_id=",
+        "build-id=",
     ] {
         let line = format!("{label}{HEX32}");
         c.eq(&format!("label {label}"), &one(&line), &line);

@@ -156,37 +156,43 @@ fn an_id_hex_of_another_length_or_label_is_cut() {
 // ------------------------------------------------------ dashless UUIDs
 
 #[test]
-fn a_dashless_uuid_stays_under_an_id_label() {
-    kept("jellyfin: Item 305a2fbe31cb4577a1e606d3189eb802 added to library Movies");
-    kept("jellyfin: Entry a37fc6a1e50c4ab5a923001d7208c682 added");
-    kept("db: row id 38a5778abc434d3eb6e02ece6ae8ae2e updated");
-    kept("db: item_id=38a5778abc434d3eb6e02ece6ae8ae2e updated");
-    kept("db: ItemId=38a5778abc434d3eb6e02ece6ae8ae2e updated");
-    kept("db: uuid=38a5778abc434d3eb6e02ece6ae8ae2e updated");
-    kept("db: GUID: 38A5778ABC434D3EB6E02ECE6AE8AE2E updated");
-    kept("db: object 38a5778abc434d3eb6e02ece6ae8ae2e updated");
+fn a_dashless_uuid_stays_only_under_a_qualified_id_label() {
+    let u = "38a5778abc434d3eb6e02ece6ae8ae2e";
+    // The qualifier is right before the label, or joined to it.
+    kept(&format!("request uuid {u}"));
+    kept(&format!("trace id {u}"));
+    kept(&format!("request guid {u}"));
+    kept(&format!("request-id: {u} status=200"));
+    kept(&format!("build id {u} done"));
+    kept(&format!("build_id={u} done"));
+    kept(&format!("buildId: {u} done"));
+    kept(&format!("job uuid {u} finished"));
+    kept(&format!("run_id={u} finished"));
+    kept(&format!("commit guid {u}"));
+    kept(&format!("revision item {u}"));
+    kept(&format!("sha entry {u}"));
+    kept(&format!("{{\"job_id\":\"{u}\",\"msg\":\"done\"}}"));
 }
 
 #[test]
-fn a_dashless_uuid_is_cut_when_the_label_says_secret_or_nothing() {
+fn a_dashless_uuid_is_cut_unless_a_listed_word_qualifies_the_label() {
     let u = "38a5778abc434d3eb6e02ece6ae8ae2e";
-    cut(&format!("db: session id {u} opened"), u);
-    cut(&format!("db: session_id={u} opened"), u);
-    cut(&format!("db: client_id={u} opened"), u);
-    cut(&format!("db: api_id={u} opened"), u);
-    cut(&format!("db: sid {u} opened"), u);
-    cut(&format!("db: opened {u}"), u);
-    // Ends in `id` but is not an id label.
-    cut(&format!("db: valid {u} opened"), u);
-    cut(&format!("db: android {u} opened"), u);
-    // Wrong length.
-    let long = format!("{u}0");
-    cut(&format!("db: item_id={long} opened"), &long);
-}
-
-#[test]
-fn the_word_in_front_of_every_id_label_can_say_secret() {
-    let u = "38a5778abc434d3eb6e02ece6ae8ae2e";
+    // A lead-in word, a word in between, nothing at all, or an unknown word.
+    cut(&format!("created session with uuid {u}"), u);
+    cut(&format!("session the uuid {u}"), u);
+    cut(&format!("token for item {u}"), u);
+    cut(&format!("uuid {u}"), u);
+    cut(&format!("id: {u}"), u);
+    cut(&format!("id={u}"), u);
+    cut(&format!("db: row id {u} updated"), u);
+    cut(&format!("db: item_id={u} updated"), u);
+    cut(&format!("db: ItemId={u} updated"), u);
+    cut(&format!("db: uuid={u} updated"), u);
+    let up = u.to_uppercase();
+    cut(&format!("db: GUID: {up} updated"), &up);
+    cut(&format!("jellyfin: Item {u} added to library Movies"), u);
+    cut(&format!("db: order_id={u} updated"), u);
+    // The word in front says secret.
     cut(&format!("{{\"session\":{{\"uuid\":\"{u}\"}}}}"), u);
     cut(&format!("session uuid {u}"), u);
     cut(&format!("token item {u}"), u);
@@ -194,11 +200,23 @@ fn the_word_in_front_of_every_id_label_can_say_secret() {
     cut(&format!("api_key uuid {u}"), u);
     cut(&format!("secret entry {u}"), u);
     cut(&format!("csrf object {u}"), u);
-    // The same labels with a harmless word in front stay.
-    kept(&format!("request uuid {u}"));
-    kept(&format!("trace id {u}"));
-    kept(&format!("request guid {u}"));
-    kept(&format!("library item {u}"));
+    cut(&format!("db: session id {u} opened"), u);
+    cut(&format!("db: session_id={u} opened"), u);
+    cut(&format!("db: client_id={u} opened"), u);
+    cut(&format!("db: api_id={u} opened"), u);
+    cut(&format!("db: sid {u} opened"), u);
+    cut(&format!("db: opened {u}"), u);
+    // A qualifier that is not right before the label, or only a part of it.
+    cut(&format!("request was for uuid {u}"), u);
+    cut(&format!("session_request_id={u}"), u);
+    cut(&format!("rerun id {u}"), u);
+    cut(&format!("X-Build-ID: {u}"), u);
+    // Ends in `id` but is not an id label.
+    cut(&format!("db: valid {u} opened"), u);
+    cut(&format!("db: android {u} opened"), u);
+    // Wrong length.
+    let long = format!("{u}0");
+    cut(&format!("build_id={long} opened"), &long);
 }
 
 // ------------------------------------------------------ WireGuard public keys

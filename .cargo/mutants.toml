@@ -83,32 +83,29 @@ exclude_re = [
     # parse_ipv4 is only handed what the dotted-quad pattern matched: one to
     # three digits per part.
     'scrub\.rs:1443:(28|46): replace \|\| with && in parse_ipv4$',
-    # visible_id: a label of exactly `Id` or `x-` is the word `id` (named) or
-    # never named, so `len > 2` and `len >= 2` give the same answer.
-    'scrub\.rs:(1607:27|1614:32): replace > with >= in visible_id$',
     # base64_decode: the token pattern allows at most two `=`, so more than
     # two can never be passed; `(acc << 6) | v` has no overlapping bits so
     # `|` and `^` agree (also hex nibbles in decoded_text and percent_decode).
-    'scrub\.rs:1780:41: replace - with / in base64_decode$',
-    'scrub\.rs:1795:26: replace \| with \^ in base64_decode$',
-    'scrub\.rs:1847:43: replace \| with \^ in decoded_text$',
-    'scrub\.rs:1934:47: replace \| with \^ in percent_decode$',
+    'scrub\.rs:1784:41: replace - with / in base64_decode$',
+    'scrub\.rs:1799:26: replace \| with \^ in base64_decode$',
+    'scrub\.rs:1851:43: replace \| with \^ in decoded_text$',
+    'scrub\.rs:1938:47: replace \| with \^ in percent_decode$',
     # decoded_text: callers pass tokens of 20 or more characters, which decode
     # to 10 or more bytes, so `raw.len() < 8` is never true.
-    'scrub\.rs:1852:18: replace < with (<=|==) in decoded_text$',
+    'scrub\.rs:1856:18: replace < with (<=|==) in decoded_text$',
     # needs_decode is a fast path: with nothing to decode, `decode_run` and
     # the whole-line fold return `None` for every run anyway.
-    'scrub\.rs:1875:5: replace needs_decode -> bool with true$',
+    'scrub\.rs:1879:5: replace needs_decode -> bool with true$',
     # partial_secret: a 20-character key id was already taken by the key id
     # rule, and in a join `joined_secret` has found it before this check.
-    'scrub\.rs:2037:10: replace < with <= in partial_secret$',
+    'scrub\.rs:2041:10: replace < with <= in partial_secret$',
     # wordiness: a run needs `vowels * 4 >= len` with len >= 4, which already
     # needs a vowel; `i = j.max(start + 1)`: the run is at least one letter.
-    'scrub\.rs:2243:43: replace > with >= in wordiness$',
-    'scrub\.rs:2246:25: replace \+ with \* in wordiness$',
+    'scrub\.rs:2247:43: replace > with >= in wordiness$',
+    'scrub\.rs:2250:25: replace \+ with \* in wordiness$',
     # looks_secret: a part between separators is always shorter than the
     # whole token, so `part.len() < core.len()` against `<=` cannot differ.
-    'scrub\.rs:2352:56: replace < with <= in looks_secret$',
+    'scrub\.rs:2356:56: replace < with <= in looks_secret$',
     # scan: every `Scan::Resume(at)` is built so that `at` is past the match
     # start (`val.start()`, `.max(m.start() + 1)`, `m.end()` of a match that
     # cannot be empty), so `at > m.start()` and `at >= m.start()` agree.

@@ -1519,11 +1519,20 @@ const WG_LABELS: &[&str] = &[
     "peerpublickey",
 ];
 
-/// Name parts that make an id label a secret after all (`session_id`,
-/// `client_id`, `api_id`): a dashless UUID under such a label is still cut.
-const SECRET_ID_PARTS: &[&str] = &[
-    "session", "sess", "sid", "token", "secret", "key", "auth", "cookie", "csrf", "nonce", "pass",
-    "cred", "otp", "salt", "seed", "sign", "login", "api", "client", "account",
+/// Words that make a bare id label (`id`, `uuid`, ...) one meant to be
+/// seen: the word right before the label, or joined to it (`request_id`).
+/// Nothing else keeps a dashless UUID visible (FT-1169).
+const ID_QUALIFIERS: &[&str] = &[
+    "request",
+    "trace",
+    "correlation",
+    "span",
+    "commit",
+    "sha",
+    "revision",
+    "build",
+    "job",
+    "run",
 ];
 
 /// The last two words in front of a token and the raw last word: lower
@@ -1576,7 +1585,7 @@ fn traceparent(tok: &str) -> bool {
 fn visible_id(before: &str, tok: &str) -> bool {
     let lower_hex = |t: &str| t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let any_hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit());
-    let Some((last, prev, raw)) = id_label(before) else {
+    let Some((last, prev, _raw)) = id_label(before) else {
         return false;
     };
     let both = format!("{prev}{last}");
@@ -1595,24 +1604,19 @@ fn visible_id(before: &str, tok: &str) -> bool {
     if last == "traceparent" && traceparent(tok) {
         return true;
     }
-    // A dashless UUID under an id label.
+    // A dashless UUID is kept only under a generic label (`id`, `uuid`, ...)
+    // that an allow-listed word qualifies: joined to it (`build_id`,
+    // `traceUuid`) or the word right before it (`request uuid`, `job id`).
+    // Everything else is cut: a lead-in word (`created session with uuid`),
+    // an unknown word, or no word at all.
     if tok.len() == 32 && any_hex(tok) {
-        let named = matches!(
-            last.as_str(),
-            "id" | "uuid" | "guid" | "item" | "entry" | "object"
-        ) || raw.ends_with("_id")
-            || raw.ends_with("-id")
-            || raw.ends_with("_ID")
-            || raw.ends_with("-ID")
-            || (raw.len() > 2 && raw.ends_with("Id"));
-        // The word in front counts for every label, not only `id`
-        // (`session uuid`, `token item`, `auth guid`): it is joined
-        // with the label before the secret parts are looked for
-        // (`both` is that pair, with `_` and `-` taken out).
-        let words = &both;
-        // `X-Anything-ID:` is a made-up header name, not an id label.
-        let header = raw.len() > 2 && raw[..2].eq_ignore_ascii_case("x-");
-        return named && !header && !SECRET_ID_PARTS.iter().any(|p| words.contains(p));
+        let generic = |w: &str| matches!(w, "id" | "uuid" | "guid" | "item" | "entry" | "object");
+        let joined = ID_QUALIFIERS
+            .iter()
+            .any(|q| last.strip_prefix(q).is_some_and(generic));
+        // The label is the word right after the qualifier, nothing between.
+        let adjacent = generic(&last) && ID_QUALIFIERS.contains(&prev.as_str());
+        return joined || adjacent;
     }
     // A WireGuard public key: 32 bytes in base64 (43 characters and one `=`,
     // the last character with its two low bits clear).
