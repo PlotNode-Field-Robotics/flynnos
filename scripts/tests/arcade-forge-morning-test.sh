@@ -12,6 +12,15 @@ fail=0
 no() { echo "FAIL: $*"; fail=1; }
 
 mkdir -p "$w/stub" "$w/fix" "$w/state" "$w/db"
+# newest first: a pull_request run and a run from another branch come before the
+# real scheduled run 4242 on main, and a push run on main sits between
+cat > "$w/fix/runs.json" << 'JSON'
+[{"databaseId": 9001, "event": "pull_request", "headBranch": "main"},
+ {"databaseId": 9002, "event": "schedule", "headBranch": "evil-branch"},
+ {"databaseId": 9003, "event": "push", "headBranch": "main"},
+ {"databaseId": 4242, "event": "schedule", "headBranch": "main"},
+ {"databaseId": 4000, "event": "workflow_dispatch", "headBranch": "main"}]
+JSON
 printf 'synthetic-token\n' > "$w/gh-token"
 
 # gh: `run list` names run 4242; `run download` copies the fixture in (and
@@ -21,7 +30,11 @@ cat > "$w/stub/gh" << 'STUB'
 echo "gh $*" >> "$STUB_LOG"
 [ -n "${GH_TOKEN:-}" ] || { echo "gh: no GH_TOKEN" >> "$STUB_LOG"; exit 4; }
 case "$1 $2" in
-  "run list") echo 4242 ;;
+  "run list")
+    # like the real gh: the --branch flag filters, then --jq runs over the JSON
+    while [ $# -gt 0 ]; do case "$1" in --branch) br=$2; shift 2 ;; --jq) q=$2; shift 2 ;; *) shift ;; esac; done
+    [ -n "${br:-}" ] || { echo "gh: run list without --branch" >> "$STUB_LOG"; exit 5; }
+    jq -c --arg b "$br" '[.[] | select(.headBranch == $b)]' "$FIX/runs.json" | jq -r "$q" ;;
   "run download")
     while [ $# -gt 0 ]; do case "$1" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done
     cp "$FIX"/forge-morning.* "$dir"/ ;;
@@ -92,7 +105,7 @@ chmod +x "$w/stub/gh" "$w/stub/flynnos-mcp"
 export FIX=$w/fix FAKE_DB=$w/db STUB_LOG=$w/calls
 run() {
   GH="$w/stub/gh" FLYNNOS_MCP="$w/stub/flynnos-mcp" FLYNNOS_DATA="$w/synthetic.seg" STATE_DIR="$w/state" \
-    FORGE_REPO=synthetic/forge-repo FORGE_GH_TOKEN_FILE="$w/gh-token" RPC_TIMEOUT=20 bash "$S"
+    FORGE_TODAY="${TODAY:-2026-12-22}" FORGE_REPO=synthetic/forge-repo FORGE_GH_TOKEN_FILE="$w/gh-token" RPC_TIMEOUT=20 bash "$S"
 }
 tickets() { find "$w/db/tickets" -name '*.json' 2> /dev/null | wc -l | tr -d ' '; }
 sus() { find "$w/db/su" -name '*.json' 2> /dev/null | wc -l | tr -d ' '; }
@@ -135,6 +148,9 @@ grep -q -- '--allow-tools find,plan,apply --allow-ops create,comment --join' "$w
 ! grep -q 'owner\|--human' "$w/db/args" || no "the door must never be the owner"
 # the token reached gh, the day is done, the journal line is there
 ! grep -q 'gh: no GH_TOKEN' "$w/calls" || no "gh ran without a token"
+grep -q -- 'run list .*--branch main' "$w/calls" || no "gh run list was not pinned to main"
+grep -q 'run download 4242 ' "$w/calls" || no "the run taken was not the scheduled run on main (4242)"
+! grep -q 'run download 900' "$w/calls" || no "a pull_request, push or other-branch run was downloaded"
 grep -q -- '-n forge-morning' "$w/calls" || no "the forge-morning artifact was not downloaded"
 [ -f "$w/state/done-2026-12-19" ] || no "the day was not marked done"
 grep -q 'status update made, finds 2, tickets made 2, already open 0, not seen 0, failed 0' <<< "$out" || no "the result line is wrong"
@@ -212,6 +228,30 @@ bad "jobs that are not a list"
 note 2026-12-22 '["alpha-key"]' "[$a]"
 jq '.open_keys = [range(0; 600) | "k\(.)"]' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
 bad "too many open keys"
+
+# dates out of the window are refused and burn nothing (today is 2026-12-22 here)
+for d in 2026-12-24 2026-12-14; do
+  note "$d" '["alpha-key"]' "[$a]"
+  out=$(run 2>&1); rc=$?
+  [ "$rc" -ne 0 ] && grep -q 'refused' <<< "$out" || no "$d: a note out of the date window was not refused"
+  [ ! -f "$w/state/done-$d" ] || no "$d: the day was marked done"
+  [ "$(calls)" -eq "$calls_before" ] && [ "$(sus)" -eq "$sus_before" ] && [ "$(tickets)" -eq "$tickets_before" ] || no "$d: something was written"
+done
+# the edges are fine: one day ahead, seven days old
+note 2026-12-23 '["alpha-key"]' "[]"
+run > /dev/null 2>&1 || no "a note one day ahead should be accepted"
+note 2026-12-15 '["alpha-key"]' "[]"
+run > /dev/null 2>&1 || no "a note seven days old should be accepted"
+sus_before=$(sus)
+
+# only bad runs (a pull_request run, another branch): nothing is taken or written
+cp "$w/fix/runs.json" "$w/fix/runs.keep"
+echo '[{"databaseId": 9001, "event": "pull_request", "headBranch": "main"}, {"databaseId": 9002, "event": "schedule", "headBranch": "evil-branch"}]' > "$w/fix/runs.json"
+calls_before=$(calls)
+out=$(run 2>&1); rc=$?
+[ "$rc" -eq 0 ] && grep -q 'no successful forge-morning run' <<< "$out" || no "only bad runs: should say there is no run"
+[ "$(calls)" -eq "$calls_before" ] || no "only bad runs: the door was used"
+cp "$w/fix/runs.keep" "$w/fix/runs.json"
 
 # the door refusing a write is a failure that leaves the day open to retry
 note 2026-12-22 '["alpha-key"]' "[$(find_of delta-key new)]"

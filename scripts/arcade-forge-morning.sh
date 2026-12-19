@@ -32,6 +32,8 @@
 # Config (a file of VAR=value lines, /etc/flynnos/forge-morning.env; optional):
 #   FORGE_REPO        default rafe-walker/kora-proving-ground
 #   FORGE_WORKFLOW    default forge-morning.yml
+#   FORGE_BRANCH      the only branch a run may come from, default main (and only
+#                     the events schedule and workflow_dispatch, never a PR or fork run)
 #   FLYNNOS_MCP       default /usr/local/bin/flynnos-mcp
 #   FLYNNOS_DATA      default /var/lib/flynnos/disc.seg
 #   FORGE_GH_TOKEN_FILE  a file holding a read-only GitHub token. Default: the
@@ -44,6 +46,7 @@ set -uo pipefail
 
 REPO=${FORGE_REPO:-rafe-walker/kora-proving-ground}
 WORKFLOW=${FORGE_WORKFLOW:-forge-morning.yml}
+BRANCH=${FORGE_BRANCH:-main}
 MCP=${FLYNNOS_MCP:-/usr/local/bin/flynnos-mcp}
 DATA=${FLYNNOS_DATA:-/var/lib/flynnos/disc.seg}
 GH=${GH:-gh}
@@ -83,8 +86,9 @@ FORGE_GH_TOKEN_FILE=${FORGE_GH_TOKEN_FILE:-${CREDENTIALS_DIRECTORY:+$CREDENTIALS
 if [ -n "${FORGE_GH_TOKEN_FILE:-}" ] && [ -f "$FORGE_GH_TOKEN_FILE" ]; then GH_TOKEN=$(cat "$FORGE_GH_TOKEN_FILE"); export GH_TOKEN; fi
 src="$work/dl"
 mkdir -p "$src"
-run=$("$GH" run list --repo "$REPO" --workflow "$WORKFLOW" --status success --limit 1 \
-  --json databaseId --jq '.[0].databaseId // empty') || die "could not list the forge-morning runs"
+run=$("$GH" run list --repo "$REPO" --workflow "$WORKFLOW" --branch "$BRANCH" --status success --limit 30 \
+  --json databaseId,event,headBranch \
+  --jq '[.[] | select(.headBranch == "'"$BRANCH"'" and (.event == "schedule" or .event == "workflow_dispatch"))][0].databaseId // empty') || die "could not list the forge-morning runs"
 [ -n "$run" ] || { journal "no successful forge-morning run yet"; exit 0; }
 case "$run" in *[!0-9]*) die "the run id is not a number" ;; esac
 "$GH" run download "$run" --repo "$REPO" -n forge-morning -D "$src" > /dev/null || die "could not download the forge-morning artifact (run $run)"
@@ -120,6 +124,10 @@ and (.open_keys | type == "array" and length <= 500 and all(.[]; keyok))
 jq -e "$VALID" "$note" > /dev/null 2>&1 || die "refused: forge-morning.json is not valid schema v1 (nothing written)"
 date=$(jq -r '.date' "$note")
 [ "$(date -u -d "$date" +%Y-%m-%d 2> /dev/null)" = "$date" ] || die "refused: $date is not a real date"
+# not a future date (it would burn that day's done mark) and not an old note
+today=${FORGE_TODAY:-$(date -u +%Y-%m-%d)}
+newest=$(date -u -d "$today + 1 day" +%Y-%m-%d) && oldest=$(date -u -d "$today - 7 days" +%Y-%m-%d) || die "bad FORGE_TODAY"
+{ [[ ! $date > $newest ]] && [[ ! $date < $oldest ]]; } || die "refused: the note's date $date is more than 1 day ahead of today or older than 7 days (nothing written)"
 if [ -f "$md" ] && [ ! -L "$md" ] && [ "$(wc -c < "$md")" -le "$MAX_MD" ]; then
   # no control characters except newline; capped
   mdtext=$(head -c "$BODY_CAP" < "$md" | LC_ALL=C tr -d '\000-\010\013-\037\177')
