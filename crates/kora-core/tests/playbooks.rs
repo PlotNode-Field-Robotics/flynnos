@@ -2655,9 +2655,9 @@ fn words_load_and_match_at_word_starts() {
     assert!(load(r#"{ words = ["a"], not_words = ["b|"] }"#).is_err());
     let long = "x".repeat(65);
     assert!(load(&format!(r#"{{ words = ["{long}"] }}"#)).is_err());
-    let many = vec!["a"; 17];
+    let many = vec!["a"; 33];
     assert!(load(&format!("{{ words = {many:?} }}")).is_err());
-    let alts = vec!["a"; 17].join("|");
+    let alts = vec!["a"; 33].join("|");
     assert!(load(&format!(r#"{{ words = ["{alts}"] }}"#)).is_err());
     // Hostile text never panics a words match.
     assert!(!hit(&"\u{0}é\u{1F600}".repeat(9000)));
@@ -2681,6 +2681,14 @@ fn new_sudo_user_catches_every_membership_command() {
             format!("usermod -aG {g} bob"),
             format!("usermod -G {g},docker bob"),
             format!("usermod --append --groups {g} bob"),
+            format!("usermod --groups={g} bob"),
+            format!("usermod --groups=docker,{g} bob"),
+            format!("usermod -Ga {g} bob"),
+            format!("usermod -aG{g} bob"),
+            format!("usermod -G{g} bob"),
+            format!("adduser --quiet bob {g}"),
+            format!("adduser --disabled-password --quiet bob {g}"),
+            format!("deluser --quiet bob {g}"),
             format!("usermod --append --groups docker,{g} bob"),
             format!("adduser bob {g}"),
             format!("gpasswd -a bob {g}"),
@@ -2699,6 +2707,29 @@ fn new_sudo_user_catches_every_membership_command() {
                 "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
             );
             assert!(fires(&logged), "must fire on {logged:?}");
+        }
+    }
+    // The group must be the whole word.
+    for g in ["sudo", "wheel", "admin"] {
+        for cmd in [
+            format!("useradd -G docker,{g}ers bob"),
+            format!("useradd -G docker,{g}-team bob"),
+            format!("adduser bob {g}ers"),
+            format!("adduser --quiet bob {g}ers"),
+            format!("usermod -aG{g}ers bob"),
+            format!("usermod --groups={g}ers bob"),
+            format!("gpasswd -a bob {g}ers"),
+            format!("Received message from the {g}istrator"),
+            format!("note to the {g} console"),
+            format!("moved to the {g}s of the system"),
+            format!("Added bob to group {g}ers"),
+            format!("op=add-user-to-group acct=\"bob\" grp=\"{g}ers\""),
+        ] {
+            assert!(!fires(&cmd), "must not fire on {cmd:?}");
+            let logged = format!(
+                "sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/sbin/{cmd}"
+            );
+            assert!(!fires(&logged), "must not fire on {logged:?}");
         }
     }
     for cmd in [
@@ -2744,7 +2775,8 @@ fn words_wildcards_and_vars() {
     assert!(hit("spin round and round zz"));
     assert!(hit("spin x 'qq'"), "quotes are ignored");
     assert!(!hit("go qq"), "a token is needed between");
-    assert!(!hit("go home and away qq"), "* is one token");
+    assert!(hit("go home and away qq"), "* is up to four tokens");
+    assert!(!hit("go a b c d e qq"), "* is not five");
     assert!(!hit("go home c"));
     assert!(
         !hit(&format!("spin {} a", "x".repeat(400))),
@@ -2757,6 +2789,17 @@ fn words_wildcards_and_vars() {
     assert!(load(r#"{ words = ["a***b"] }"#).is_err());
     assert!(load(r#"{ words = ["a****b"] }"#).is_err());
     assert!(load(r#"{ words = ["a * * b"] }"#).is_ok());
+    // A word ending in $ must end a word.
+    let end = load(r#"{ source = "kernel", words = ["sudo$"] }"#)
+        .expect("loads")
+        .remove(0);
+    let ends = |msg: &str| end.matcher.matches(&ev(Source::Kmsg, msg), &roles);
+    assert!(ends("add to sudo"));
+    assert!(ends("add to sudo, wheel"));
+    assert!(ends("-G docker,sudo"));
+    assert!(!ends("add to sudoers"));
+    assert!(!ends("add to sudo-ers"));
+    assert!(!ends("add to sudo_x"));
     assert!(load(r#"{ vars = { g = [] }, words = ["{g} x"] }"#).is_err());
     assert!(load(r#"{ vars = { G = ["a"] }, words = ["{g} x"] }"#).is_err());
     assert!(load(r#"{ vars = { g = ["a|b"] }, words = ["{g} x"] }"#).is_err());

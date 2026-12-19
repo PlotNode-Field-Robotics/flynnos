@@ -33,7 +33,9 @@
 //! any of its alternatives is present. Words work with or without a
 //! `template` glob, and a prefix, a timestamp, extra `pid=` fields or a
 //! different word order do not stop them. Quote marks are ignored for `words`.
-//! A word may hold `*` (one token) and `**` (anything, up to 256 characters),
+//! A word may end in `$` (the group name must be a whole word: `sudo$` is not
+//! `sudoers`), hold `*` (one to four tokens) and `**` (anything, up to 256
+//! characters),
 //! and a match may declare `vars = { g = ["sudo", "wheel"] }`, in which `{g}`
 //! stands for each value in turn. A container's own name is blanked
 //! out of the line first, as a whole token (a container called `die-x` is not
@@ -520,17 +522,35 @@ fn mask_values(text: &str) -> String {
 /// Is `word` (lower case) in `text` (lower case) starting at the start of a
 /// word? A word starts after anything that is not a letter, a digit or `_`.
 fn has_word(text: &str, word: &str) -> bool {
+    let (word, end_b) = split_end(word);
     if word.contains('*') {
-        return has_pattern(text, word);
+        return has_pattern(text, word, end_b);
     }
     let needs_boundary = word.chars().next().is_some_and(|c| c.is_alphanumeric());
     text.match_indices(word).any(|(i, _)| {
-        !needs_boundary
+        (!needs_boundary
             || text[..i]
                 .chars()
                 .next_back()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_')))
+            && (!end_b || ends_word(text, i + word.len()))
     })
+}
+
+/// A word ending in `$` must also end a word: the next character is not a
+/// letter, a digit, `_` or `-` (so `sudo$` is `sudo` but not `sudoers`).
+fn split_end(word: &str) -> (&str, bool) {
+    match word.strip_suffix('$') {
+        Some(w) if !w.is_empty() => (w, true),
+        _ => (word, false),
+    }
+}
+
+fn ends_word(text: &str, pos: usize) -> bool {
+    text[pos..]
+        .chars()
+        .next()
+        .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
 }
 
 /// One piece of a word with wildcards.
@@ -538,7 +558,8 @@ fn has_word(text: &str, word: &str) -> bool {
 enum Seg {
     /// Literal text.
     Lit(String),
-    /// `*`: one token, a run of one or more characters that are not white space.
+    /// `*`: one to four tokens, each a run of characters that are not white
+    /// space, one space apart.
     Tok,
     /// `**`: anything, up to [`ANY_WINDOW`] characters before the next literal.
     Any,
@@ -594,7 +615,7 @@ fn compile_word(word: &str) -> Result<Vec<Seg>, String> {
 }
 
 /// Does a word with wildcards occur in `text`, starting at the start of a word?
-fn has_pattern(text: &str, word: &str) -> bool {
+fn has_pattern(text: &str, word: &str, end_b: bool) -> bool {
     let Ok(segs) = compile_word(word) else {
         return false;
     };
@@ -608,21 +629,44 @@ fn has_pattern(text: &str, word: &str) -> bool {
                 .chars()
                 .next_back()
                 .is_none_or(|c| !(c.is_alphanumeric() || c == '_')))
-            && seg_match(text, i + first.len(), &segs[1..])
+            && seg_match(text, i + first.len(), &segs[1..], end_b)
     })
 }
 
-fn seg_match(text: &str, pos: usize, segs: &[Seg]) -> bool {
+fn seg_match(text: &str, pos: usize, segs: &[Seg], end_b: bool) -> bool {
     match segs.first() {
-        None => true,
+        None => !end_b || ends_word(text, pos),
         Some(Seg::Lit(l)) => {
-            text[pos..].starts_with(l.as_str()) && seg_match(text, pos + l.len(), &segs[1..])
+            text[pos..].starts_with(l.as_str()) && seg_match(text, pos + l.len(), &segs[1..], end_b)
         }
         Some(Seg::Tok) => {
-            let run = text[pos..]
-                .find(char::is_whitespace)
-                .unwrap_or(text.len() - pos);
-            run > 0 && seg_match(text, pos + run, &segs[1..])
+            // One to four tokens, one space apart; try each length.
+            let mut end = pos;
+            for n in 0..MAX_TOK_RUN {
+                if n > 0 {
+                    // One space, then the next token must start.
+                    if !text[end..].starts_with(' ')
+                        || text[end + 1..]
+                            .chars()
+                            .next()
+                            .is_none_or(char::is_whitespace)
+                    {
+                        return false;
+                    }
+                    end += 1;
+                }
+                let run = text[end..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(text.len() - end);
+                if run == 0 {
+                    return false;
+                }
+                end += run;
+                if seg_match(text, end, &segs[1..], end_b) {
+                    return true;
+                }
+            }
+            false
         }
         Some(Seg::Any) => {
             let Some(Seg::Lit(l)) = segs.get(1) else {
@@ -635,15 +679,18 @@ fn seg_match(text: &str, pos: usize, segs: &[Seg]) -> bool {
             text[pos..]
                 .match_indices(l.as_str())
                 .take_while(|(j, _)| pos + j <= end)
-                .any(|(j, _)| seg_match(text, pos + j + l.len(), &segs[2..]))
+                .any(|(j, _)| seg_match(text, pos + j + l.len(), &segs[2..], end_b))
         }
     }
 }
 
+/// Most tokens one `*` stands for.
+const MAX_TOK_RUN: usize = 4;
+
 /// Most `words` entries, alternatives per entry and characters per word.
 pub const MAX_WORD_GROUPS: usize = 16;
 /// Most alternatives in one entry of `words` or `not_words`.
-pub const MAX_WORD_ALTS: usize = 16;
+pub const MAX_WORD_ALTS: usize = 32;
 /// Most alternatives in one entry once `vars` are expanded.
 pub const MAX_WORD_EXPANDED: usize = 64;
 /// Most values in one `vars` list.
@@ -691,7 +738,7 @@ fn parse_alts(
     }
     for a in &alts {
         if a.contains('*') {
-            compile_word(a).map_err(|e| format!("{what} {entry:?}: {e}"))?;
+            compile_word(split_end(a).0).map_err(|e| format!("{what} {entry:?}: {e}"))?;
         }
         if a.is_empty() {
             return Err(format!("{what} {entry:?}: an empty word"));

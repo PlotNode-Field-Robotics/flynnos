@@ -5,13 +5,14 @@
 # one from the sudo, wheel or admin group fires, removals included (rare, and worth
 # a warning). Every shape names the group itself ({g}), so the "sudo:" prefix of a
 # sudo log line proves nothing: usermod -aG docker bob and groupadd x stay quiet.
-# Shapes: "to/from group g", "to/from the g", "g group membership", a -g/-G/--groups
-# flag with g in its list, adduser/deluser <user> g, gpasswd -a/-d/-M/--add/--delete/
-# --members <user> g, and the add-user-to-group / delete-user-from-group audit ops.
-# Quote marks are ignored. The confirm check should decide whether a new sudo user
+# Shapes: "to/from group g", "to/from the g group", "g group membership", a -g/-G/
+# -Ga/--groups flag (spaced, glued or =) with g in its list, adduser/deluser [options]
+# <user> g, gpasswd -a/-d/-M/--add/--delete/--members <user> g, and the add-user-to-
+# group / delete-user-from-group audit ops. g must be a whole word (not sudoers or
+# administrator), and quote marks are ignored. The confirm check should decide whether a new sudo user
 # exists (it is only a name today, see FT-1167).
 [playbook.new_sudo_user]
-match     = { source = "journal", vars = { g = ["sudo", "wheel", "admin"] }, words = ["to group {g}|from group {g}|to the {g}|from the {g}|{g} group member|member of {g}|,{g}|-g {g}|-ag {g}|--groups {g}|adduser * {g}|deluser * {g}|gpasswd -* * {g}|-user-to-group ** grp={g}|-user-from-group ** grp={g}"] }
+match     = { source = "journal", vars = { g = ["sudo", "wheel", "admin"] }, words = ["to group {g}$|from group {g}$|to the {g} group$|from the {g} group$|to the group {g}$|from the group {g}$|{g} group member|member of {g}$|,{g}$|-g {g}$|-ag {g}$|-ga {g}$|-g{g}$|-ag{g}$|--groups {g}$|--groups={g}$|adduser * {g}$|deluser * {g}$|gpasswd -* * {g}$|-user-to-group ** grp={g}$|-user-from-group ** grp={g}$"] }
 confirm   = ["sudo_user_new:yes"]
 severity  = "urgent"
 explain   = "Sudo group membership changed: {message}"
