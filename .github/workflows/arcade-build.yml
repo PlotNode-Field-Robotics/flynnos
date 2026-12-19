@@ -42,6 +42,8 @@ on:
       - "scripts/flynnos-periscope*"
       - "scripts/flynnos-resolver*"
       - "scripts/tests/arcade-update*"
+      - "scripts/arcade-tv-update.sh"
+      - "scripts/tests/arcade-tv-update*"
       - "deploy/arcade-update/**"
   workflow_dispatch:
 
@@ -258,6 +260,7 @@ jobs:
             fi
           done
           bash scripts/tests/arcade-update-test.sh
+          bash scripts/tests/arcade-tv-update-test.sh
 
       - name: Fetch and check the pinned libpdfium
         run: |

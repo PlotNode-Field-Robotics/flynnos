@@ -63,11 +63,16 @@ jobs:
       - name: Build the APK
         env:
           VERSION_CODE: ${{ steps.version.outputs.code }}
-        run: API_CHECK_JAR="$ANDROID_HOME/platforms/android-25/android.jar" apps/firetv/build.sh
+        run: |
+          API_CHECK_JAR="$ANDROID_HOME/platforms/android-25/android.jar" apps/firetv/build.sh
+          # the versionCode, for ARCADE's TV updater (FT-773): it installs only a newer one
+          echo "$VERSION_CODE" > apps/firetv/build/version.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flynnos-tv-unsigned
-          path: apps/firetv/build/flynnos-tv-unsigned.apk
+          path: |
+            apps/firetv/build/flynnos-tv-unsigned.apk
+            apps/firetv/build/version.txt
           retention-days: 14
           if-no-files-found: error

@@ -1,0 +1,16 @@
+# Runs flynnos-tv-update.service every 30 minutes as a catch-up: the run that
+# arcade-update.sh starts can come before the TV build has finished. A run
+# changes nothing when every TV already has the newest build.
+#
+# SHIPS DISABLED: installing this file does not start it. Turn it on with
+# `sudo systemctl enable --now flynnos-tv-update.timer`.
+[Unit]
+Description=FlynnOS: check the TVs for a new TV app build
+
+[Timer]
+OnCalendar=*:07,37:00
+RandomizedDelaySec=30
+Persistent=false
+
+[Install]
+WantedBy=timers.target
