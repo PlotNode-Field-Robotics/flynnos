@@ -13,8 +13,8 @@
 //! | `close` | `reopen` | the item's open/closed state moved since |
 //! | `reopen` | `close` with the resolution before | the item's open/closed state moved since |
 //! | `tag` / `untag` | `untag` / `tag` of the tags it really changed | that tag was changed again since |
-//! | `link` | `unlink` of the very `LK-n` it made | the link is gone already |
-//! | `unlink` | a new link with the same type, ends, note, anchor and meta (a new `LK-n`) | the same link is live again, or re-adding it breaks a link rule |
+//! | `link` | `unlink` of the very `LK-n` it made | (a link already gone is skipped and named under `skipped`; the rest is undone) |
+//! | `unlink` | a new link with the same type, ends, note, anchor and meta (a new `LK-n`) | re-adding it breaks a link rule (the same link live again is skipped and named under `skipped`) |
 //! | `move` | `move` back to the parent before | the item's parent changed since |
 //! | `create` | `void` of each item it made (its links unlinked first) | the item changed since |
 //! | `comment` | none: kept, and listed in the preview under `kept` | — |
@@ -777,9 +777,9 @@ pub(crate) fn expand(
         )
         .collect();
     events.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut skipped: Vec<Value> = Vec::new();
     for (_, made, r) in events {
         let lk = format!("LK-{}", r.no);
-        let fid = flynnos_items::model::id_of_ref(&r.from).unwrap_or(0);
         if made {
             if r.removed.as_ref().is_some_and(|x| in_batch(x.seq)) {
                 // made and removed by the same write: nothing to undo
@@ -788,52 +788,29 @@ pub(crate) fn expand(
             match &r.removed {
                 None => links.push(json!({"op": "unlink", "link": lk})),
                 Some(x) => {
-                    moved.problems.push(
-                        Problem::new(
-                            &at,
-                            "conflict",
-                            format!(
-                                "{lk} ({} {} {}) is already removed (by {}); nothing was undone",
-                                r.from, r.ty, r.to, x.by
-                            ),
-                        )
-                        .fix("nothing to put back for this link; undo the rest by hand"),
-                    );
-                    moved.conflicts.push(Conflict {
-                        id: fid,
-                        path: at.clone(),
-                        expected: 0,
-                        current: 0,
-                        changed_by: json!({"agent": x.by}),
-                        changed: vec![format!("link:{}", r.ty)],
-                        wanted: vec![format!("link:{}", r.ty)],
-                        overlap: vec![],
-                    });
+                    // FT-1004: a link someone already removed is nothing to
+                    // put back; it is named, and the rest is undone
+                    skipped.push(json!({
+                        "link": lk,
+                        "why": format!(
+                            "{} {} {} was already removed by {}; nothing to undo for it",
+                            r.from, r.ty, r.to, x.by
+                        ),
+                    }));
                 }
             }
         } else {
             if let Some(again) = view.links.find(&r.from, &r.ty, &r.to) {
-                moved.problems.push(
-                    Problem::new(
-                        &at,
-                        "conflict",
-                        format!(
-                            "the {} link {} -> {} that rc-{rc} removed ({lk}) is live again as LK-{} (by {}); nothing was undone",
-                            r.ty, r.from, r.to, again.no, again.by
-                        ),
-                    )
-                    .fix("nothing to put back for this link; undo the rest by hand"),
-                );
-                moved.conflicts.push(Conflict {
-                    id: fid,
-                    path: at.clone(),
-                    expected: 0,
-                    current: 0,
-                    changed_by: json!({"agent": again.by}),
-                    changed: vec![format!("link:{}", r.ty)],
-                    wanted: vec![format!("link:{}", r.ty)],
-                    overlap: vec![],
-                });
+                // FT-1004: the same link is live again (made by someone
+                // else): nothing to put back for it; it is named, and the
+                // rest is undone
+                skipped.push(json!({
+                    "link": lk,
+                    "why": format!(
+                        "the {} link {} -> {} that rc-{rc} removed ({lk}) is live again as LK-{} (by {}); nothing to put back for it",
+                        r.ty, r.from, r.to, again.no, again.by
+                    ),
+                }));
                 continue;
             }
             relinked.push((r.from.to_string(), r.ty.clone(), r.to.to_string()));
@@ -851,8 +828,19 @@ pub(crate) fn expand(
         }
     }
     if !moved.problems.is_empty() {
+        // FT-1004: what can still be put back, as ready ops: the inverse ops
+        // of every part that did not conflict, each pinned to the item's
+        // current version
+        let mut put_back = unvoids;
+        for part in [&reopen, &update, &moves, &tags, &links, &close] {
+            put_back.extend(part.iter().cloned());
+        }
+        let mut problems = moved.problems;
+        if !put_back.is_empty() {
+            problems[0] = problems[0].clone().extra(json!({"put_back": put_back}));
+        }
         return Err(Refused {
-            problems: moved.problems,
+            problems,
             conflicts: moved.conflicts,
             lead: Some("conflict"),
         });
@@ -873,10 +861,15 @@ pub(crate) fn expand(
     ops.extend(voids);
     if ops.is_empty() {
         let p = if kept.is_empty() {
+            let why = skipped
+                .first()
+                .and_then(|x| x["why"].as_str())
+                .map(|w| format!(": {w}"))
+                .unwrap_or_default();
             Problem::new(
                 &at,
                 "illegal_state",
-                format!("rc-{rc} changed nothing that can be undone"),
+                format!("rc-{rc} changed nothing that can be undone{why}"),
             )
         } else {
             Problem::new(
@@ -895,6 +888,7 @@ pub(crate) fn expand(
         "by": j.meta.agent,
         "inverse": ops,
         "kept": kept,
+        "skipped": skipped,
         "expires_in_s": (UNDO_WINDOW_MS - age).max(0) / 1000,
     });
     Ok(Expansion {

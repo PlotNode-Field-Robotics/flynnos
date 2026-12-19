@@ -94,6 +94,17 @@ impl Kinds {
                     k.kinds.insert(t.to_owned());
                 }
                 _ => {
+                    // FT-1078: a kind sent with a capital or a stray space
+                    // names the one it meant
+                    let norm = s.trim().to_lowercase();
+                    if norm != s && Kinds::parse(Some(&json!([norm]))).is_ok() {
+                        return Err(aerr(
+                            &format!("/kinds/{i}"),
+                            format!(
+                                "{s:?} is not a kind recall searches; did you mean {norm:?}? (kinds are lower case, with no spaces)"
+                            ),
+                        ));
+                    }
                     return Err(aerr(
                         &format!("/kinds/{i}"),
                         format!(

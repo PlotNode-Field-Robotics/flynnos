@@ -51,7 +51,7 @@ fn a_claim_result_shows_the_item_version_not_the_generation() {
     // a second claim moves the generation on, never the version
     a.ok(
         "release",
-        json!({"claim":c1["data"]["claim"],"token":c1["data"]["token"],"idempotency_key":"k-fc-0003"}),
+        json!({"disposition":"done","claim":c1["data"]["claim"],"token":c1["data"]["token"],"idempotency_key":"k-fc-0003"}),
     );
     let c2 = a.ok(
         "claim",
@@ -81,7 +81,7 @@ fn a_generation_sent_as_a_version_is_named_in_the_conflict() {
     );
     a.ok(
         "release",
-        json!({"claim":c1["data"]["claim"],"token":c1["data"]["token"],"idempotency_key":"k-fc-0103"}),
+        json!({"disposition":"done","claim":c1["data"]["claim"],"token":c1["data"]["token"],"idempotency_key":"k-fc-0103"}),
     );
     let c2 = a.ok(
         "claim",
@@ -210,12 +210,15 @@ fn a_bad_token_on_your_own_release_says_how_to_fix_it() {
     let cl = c["data"]["claim"].as_str().unwrap().to_owned();
     for (args, path) in [
         (
-            json!({"claim":cl,"token":"deadbeef","idempotency_key":"k-fc-0403"}),
+            json!({"claim":cl,"token":"deadbeef","disposition":"done","idempotency_key":"k-fc-0403"}),
             "/token",
         ),
-        (json!({"claim":cl,"idempotency_key":"k-fc-0404"}), "/token"),
         (
-            json!({"claims":[{"claim":cl,"token":""}],"idempotency_key":"k-fc-0405"}),
+            json!({"claim":cl,"disposition":"done","idempotency_key":"k-fc-0404"}),
+            "/token",
+        ),
+        (
+            json!({"claims":[{"claim":cl,"token":""}],"disposition":"done","idempotency_key":"k-fc-0405"}),
             "/claims/0",
         ),
     ] {
@@ -240,14 +243,14 @@ fn a_bad_token_on_your_own_release_says_how_to_fix_it() {
     // someone else's claim: only the owner can help
     let (sc, err) = b.call(
         "release",
-        json!({"claim":cl,"token":"deadbeef","idempotency_key":"k-fc-0406"}),
+        json!({"disposition":"done","claim":cl,"token":"deadbeef","idempotency_key":"k-fc-0406"}),
     );
     assert!(err);
     assert!(sc["error"].get("yours").is_none(), "{sc}");
     assert_eq!(sc["error"]["legal_next"][0]["owner_only"], true, "{sc}");
     a.ok(
         "release",
-        json!({"claim":cl,"token":c["data"]["token"],"idempotency_key":"k-fc-0407"}),
+        json!({"disposition":"done","claim":cl,"token":c["data"]["token"],"idempotency_key":"k-fc-0407"}),
     );
 }
 
@@ -341,11 +344,11 @@ fn history_and_release_say_what_history_shows() {
     );
     a.ok(
         "release",
-        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-fc-0603"}),
+        json!({"disposition":"done","claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-fc-0603"}),
     );
     let h = a.ok("history", json!({"id":id}));
     assert_eq!(h["total"].as_u64().unwrap(), before + 2, "{h}");
     assert_eq!(h["entries"][0]["op"], "release", "{h}");
-    assert_eq!(h["entries"][0]["reasons"], json!(["done"]), "{h}");
+    assert_eq!(h["entries"][0]["reasons"], json!(["[done] done"]), "{h}");
     assert_eq!(h["entries"][1]["op"], "claim", "{h}");
 }

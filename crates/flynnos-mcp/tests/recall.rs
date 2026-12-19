@@ -298,6 +298,18 @@ fn budget_limit_cursor_and_later_intents() {
     let (e, err) = r.call("recall", json!({"query": "x", "kinds": ["device"]}));
     assert!(err);
     assert_eq!(e["error"]["argument"], "/kinds/0");
+    // FT-1078: a capital or a stray space names the kind it meant
+    for bad in ["Task", "task ", " Ticket"] {
+        let (e, err) = r.call("recall", json!({"query": "x", "kinds": [bad]}));
+        assert!(err, "{bad}");
+        assert_eq!(e["error"]["argument"], "/kinds/0", "{e}");
+        let m = e["error"]["message"].as_str().unwrap();
+        assert!(m.contains("did you mean"), "{bad}: {m}");
+        assert!(
+            m.contains(&format!("{:?}", bad.trim().to_lowercase())),
+            "{m}"
+        );
+    }
 }
 
 #[test]

@@ -34,6 +34,11 @@ use std::sync::{Arc, Mutex};
 
 /// The brief's result version, first key of every result.
 pub const BRIEF_V: &str = "brief/2";
+/// How long, and how many, of this session's own releases the brief shows
+/// under `you` (FT-1129).
+const RELEASED_SHOWN_MS: i64 = 60 * 60_000;
+const RELEASED_SHOWN: usize = 3;
+
 /// The bootstrap (wake) version this server expects in `reconcile.wake`.
 pub const WAKE_VERSION: &str = "wake-1";
 /// `budget` bounds, in approximate tokens.
@@ -1442,11 +1447,14 @@ where
         it.history.first().map(|h| &h.meta)
     }
 
-    /// The newest checkpoint of the focus project, else of the principal.
+    /// The newest checkpoint of the focus project, else this session's own
+    /// (FT-970: a fresh session of the same agent starts with none; a
+    /// principal without sessions is judged by its agent).
     pub(crate) fn card_checkpoint(
         &self,
         v: &View,
         agent: Option<&str>,
+        sid: Option<&str>,
         focus: Option<&str>,
     ) -> Option<String> {
         let newest = |keep: &dyn Fn(&ItemState) -> bool| {
@@ -1459,7 +1467,12 @@ where
         focus
             .and_then(|f| newest(&|i| i.fields.get("project").and_then(Value::as_str) == Some(f)))
             .or_else(|| {
-                agent.and_then(|a| newest(&|i| Self::creator(i).is_some_and(|m| m.agent == a)))
+                agent.and_then(|a| {
+                    newest(&|i| {
+                        Self::creator(i)
+                            .is_some_and(|m| m.agent == a && sid.is_none_or(|s| m.session == s))
+                    })
+                })
             })
     }
 
@@ -1664,6 +1677,46 @@ where
                     "expires_in_s": (c.expires_ms - now).max(0) / 1000}));
             }
         }
+        // FT-1129: what this session recently let go of, and how: the
+        // disposition a release carries (done, waiting, blocked, yielded) and
+        // its reason, newest first, so a resume sees where it left off
+        let mut let_go: Vec<(u64, Value)> = v
+            .claims
+            .values()
+            .filter(|c| {
+                c.released
+                    && match sid {
+                        Some(s) => c.holder.session == s,
+                        None => agent == Some(c.holder.agent.as_str()),
+                    }
+            })
+            .filter_map(|c| {
+                let end = c.ended.as_ref()?;
+                if end.owner || now - end.meta.t > RELEASED_SHOWN_MS {
+                    return None;
+                }
+                let reason = end.reason.as_deref().unwrap_or("");
+                let (disposition, rest) = match reason
+                    .strip_prefix('[')
+                    .and_then(|r| r.split_once(']'))
+                    .filter(|(d, _)| crate::writes::RELEASE_DISPOSITIONS.contains(d))
+                {
+                    Some((d, r)) => (Some(d), r.trim()),
+                    None => (None, reason),
+                };
+                let mut row = json!({"type": "released", "id": format!("cl-{}", c.no),
+                    "items": c.items.keys().map(|i| id_str(self, v, *i)).collect::<Vec<_>>()});
+                if let Some(d) = disposition {
+                    row["disposition"] = json!(d);
+                }
+                if !rest.is_empty() {
+                    row["reason"] = json!(rest);
+                }
+                Some((end.seq, row))
+            })
+            .collect();
+        let_go.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        you.extend(let_go.into_iter().take(RELEASED_SHOWN).map(|(_, r)| r));
         // peers: the other sessions heard from inside the window, most
         // recently heard first (ties by session number), capped. A row leaves
         // out an empty focus and no holds, to keep the line small.
@@ -1994,7 +2047,7 @@ where
         // records for this principal, the focus project's last checkpoint
         let focus_id: Option<String> = focus.as_ref().and_then(|f| f.2.clone());
         you.extend(self.record_you_rows(v, now, agent, focus_id.as_deref()));
-        let checkpoint = self.card_checkpoint(v, agent, focus_id.as_deref());
+        let checkpoint = self.card_checkpoint(v, agent, sid, focus_id.as_deref());
 
         // every row that carries item text gets its `prov` label
         for (k, x) in needs.iter_mut() {

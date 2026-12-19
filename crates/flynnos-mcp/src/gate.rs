@@ -481,7 +481,7 @@ where
         let (rules, checkpoint, marker, now) = self.store.read(|v, now| {
             (
                 self.rules_for(v, agent, focus),
-                self.card_checkpoint(v, agent, focus),
+                self.card_checkpoint(v, agent, session.as_ref().map(|s| s.id.as_str()), focus),
                 crate::core::head_marker(v),
                 now,
             )

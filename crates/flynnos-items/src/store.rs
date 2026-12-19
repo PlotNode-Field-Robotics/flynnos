@@ -1889,6 +1889,7 @@ where
             t: now,
             agent: actor.agent.clone(),
             session: actor.session.clone(),
+            wv: 1,
         };
         let mut ver = g.stream_ver.clone();
         let mut touched = BTreeMap::new();

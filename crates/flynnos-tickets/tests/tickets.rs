@@ -2762,3 +2762,45 @@ fn only_the_owner_drops_the_security_tag() {
             .is_none_or(|v| { !v.as_array().unwrap().iter().any(|x| x == "security") })
     );
 }
+
+/// FT-1073: starting work on a ticket that open work still blocks warns,
+/// naming the blocker, in the kinds' own working statuses.
+#[test]
+fn going_into_work_while_blocked_warns_in_every_kind() {
+    let t = boot();
+    let a = agent();
+    for (kind, working, field) in [
+        ("task", "doing", "subject"),
+        ("build", "doing", "subject"),
+        ("bug", "fixing", "subject"),
+        ("idea", "exploring", "subject"),
+    ] {
+        let blocker = t.create(&a, "task", json!({"subject":"the blocker"}));
+        let work = t.create(&a, kind, json!({field:"the work"}));
+        t.run(
+            &a,
+            json!([{"op":"link","from":blocker,"type":"blocks","to":work}]),
+        );
+        let ops = json!([{"op":"update","id":work,"expected_version":t.v(&work),"set":{"status":working}}]);
+        let p = t.tron.plan(&a, &ops, None).unwrap();
+        let w: Vec<_> = p
+            .planned
+            .warnings
+            .iter()
+            .filter(|w| w.code == "still_blocked")
+            .collect();
+        assert_eq!(w.len(), 1, "{kind}: {:?}", p.planned.warnings);
+        assert!(w[0].message.contains(&blocker), "{kind}: {}", w[0].message);
+        // once the blocker is closed there is nothing to warn about
+        t.run(
+            &a,
+            json!([{"op":"close","id":blocker,"expected_version":t.v(&blocker)}]),
+        );
+        let p = t.tron.plan(&a, &ops, None).unwrap();
+        assert!(
+            p.planned.warnings.iter().all(|w| w.code != "still_blocked"),
+            "{kind}: {:?}",
+            p.planned.warnings
+        );
+    }
+}

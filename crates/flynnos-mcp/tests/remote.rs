@@ -1209,7 +1209,7 @@ async fn the_scoped_profile_refuses_the_rest_even_when_sent() {
     assert_not_on_this_door(
         &call(
             "release",
-            json!({"claim":"cl-1","token":"t","idempotency_key":"key-scoped-0011"}),
+            json!({"disposition":"done","claim":"cl-1","token":"t","idempotency_key":"key-scoped-0011"}),
         )
         .await,
     );

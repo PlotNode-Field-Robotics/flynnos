@@ -159,7 +159,7 @@ fn every_write_form_is_refused_for_a_read_only_grant() {
         ),
         (
             "release",
-            json!({"claims": [{"id":"FT-1","claim_key":"c"}], "idempotency_key": k(6)}),
+            json!({"disposition":"done","claims": [{"id":"FT-1","claim_key":"c"}], "idempotency_key": k(6)}),
         ),
         (
             "comment",
