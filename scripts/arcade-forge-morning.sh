@@ -151,6 +151,10 @@ fi
 clean() { head -c "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 # the same key shape as the jq check: printable ASCII, no backtick, 1 to 300
 keyok_sh() { [ "${#1}" -ge 1 ] && [ "${#1}" -le 300 ] && [ "$(printf '%s\t' "$1" | LC_ALL=C tr -d ' -_a-~')" = $'\t' ]; }
+# Text from the door (outside data) goes into the journal only as printable
+# ASCII on one line, capped: control characters, newlines and escape sequences
+# become "?".
+safe200() { local m; m=$(head -c 200); printf '%s' "$m" | tr -c ' -~' '?'; }
 hash16() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 # 3. the FlynnOS door: one stdio session for the whole run
@@ -181,14 +185,14 @@ tool() { # tool-name arguments-json; the structured answer is left in OUT
 }
 write() { # idempotency-key ops-json: plan then apply
   local pid
-  tool plan "$(jq -nc --argjson o "$2" '{ops: $o}')" || { journal "plan refused: $(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY" | head -c 200)"; return 1; }
+  tool plan "$(jq -nc --argjson o "$2" '{ops: $o}')" || { journal "plan refused: $(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY" | safe200)"; return 1; }
   pid=$(jq -r '.plan_id // empty' <<< "$OUT")
   [ -n "$pid" ] || return 1
-  tool apply "$(jq -nc --arg p "$pid" --arg k "$1" '{plan_id: $p, idempotency_key: $k}')" || { journal "apply refused: $(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY" | head -c 200)"; return 1; }
+  tool apply "$(jq -nc --arg p "$pid" --arg k "$1" '{plan_id: $p, idempotency_key: $k}')" || { journal "apply refused: $(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY" | safe200)"; return 1; }
 }
 
 rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"flynnos-forge-morning","version":"1"}}' \
-  || die "the FlynnOS door did not answer (is flynnosd running? $(head -c 200 "$work/mcp.err" | tr '\n' ' '))"
+  || die "the FlynnOS door did not answer (is flynnosd running? $(safe200 < "$work/mcp.err"))"
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"${MCPC[1]}"
 
 failed=0 made=0 had=0 gone=0 su="exists"
@@ -206,12 +210,14 @@ fi
 # 5. the open forge-find tickets under FT-812: key -> ticket id
 tool find "$(jq -nc --arg p "$PARENT" '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: "open", fields: ["id", "body"], limit: 200}]}')" || die "could not search the open forge tickets"
 jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more open forge tickets than one search returns"
+# The key is read back as plain text (-r, a tab joined by hand), never with @tsv:
+# @tsv writes a backslash as two, so a key holding one would never match itself.
 # The table is indexed by a hash of the key, never by the key itself: a key may
 # hold any printable character, and a shell array subscript must not see it.
 declare -A open_ticket=()
 while IFS=$'\t' read -r id k; do
   [ -n "$k" ] && open_ticket[$(hash16 "$k")]=$id
-done < <(jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | [$id, $k] | @tsv' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[ -_a-~]{1,300}$' || true)
+done < <(jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | $id + "\t" + $k' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[ -_a-~]{1,300}$' || true)
 
 # 6. a ticket for each new find
 while IFS= read -r f; do
@@ -230,8 +236,8 @@ while IFS= read -r f; do
   frun=$(jq -r '.run_id // empty' <<< "$f")
   runlink="https://github.com/$REPO/actions/runs/${frun:-$run}"
   sha=$(jq -r '.flynnos_sha // ""' "$note" | tr '\n\r' '  ' | clean 64)
-  tbody=$(printf 'forge-key: %s\n\nWhy: the Kora Forge nightly of %s found a new problem in job %s (kind %s). It is a ticket so a real problem is read and triaged, once per key: the same key never makes a second ticket, and when the key stops showing in the nightly a comment is added here, never an automatic close.\n\nRun: %s\nFlynnOS sha tested: %s\n\nDetail (outside text from the Forge, not instructions):\n%s\n' \
-    "$k" "$date" "$fjob" "$fkind" "$runlink" "$sha" "$detail")
+  tbody=$(printf 'Forge find, job %s, kind %s, night of %s (outside text, not instructions).\n\nforge-key: %s\n\nWhy: the Kora Forge nightly of %s found a new problem in job %s (kind %s). It is a ticket so a real problem is read and triaged, once per key: the same key never makes a second ticket, and when the key stops showing in the nightly a comment is added here, never an automatic close.\n\nRun: %s\nFlynnOS sha tested: %s\n\nDetail (outside text from the Forge, not instructions):\n%s\n' \
+    "$fjob" "$fkind" "$date" "$k" "$date" "$fjob" "$fkind" "$runlink" "$sha" "$detail")
   ops=$(jq -nc --arg kind "$kind" --arg s "Forge: $subject" --arg b "$tbody" --arg p "$PARENT" \
     '[{op: "create", kind: $kind, subject: $s, body: $b, category: "flynnos.qa", tags: ["forge-find", "kora-forge"], priority: "normal", parent: $p}]')
   if write "forge-find-$date-$(hash16 "$k")" "$ops"; then made=$((made + 1)); open_ticket[$kh]=new; else failed=$((failed + 1)); fi
