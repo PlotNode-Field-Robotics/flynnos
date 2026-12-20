@@ -320,8 +320,10 @@ fn patterns() -> &'static Patterns {
             private_key_end: r(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
             // The user part may be empty (`redis://:pass@host`).
             // The password may hold `/` (base64); a port and path
-            // (`host:8443/x@y`) is told apart in code (`port_path`).
-            url_creds: r(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,256})@"#),
+            // (`host:8443/x@y`) is told apart in code (`port_path`). It may
+            // be long (a base64 key, FT-1236); one past the cap is cut by
+            // the host-less rule below.
+            url_creds: r(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,1024})@"#),
             // `scheme://user:X` with no `@host` after it (a DSN cut short,
             // a host-less connection string); judged in code (a port is
             // not a password).
@@ -333,7 +335,7 @@ fn patterns() -> &'static Patterns {
             // never starts with `/` (`https://user@host` is a URL, not
             // user `https`) and never holds `<` (an earlier placeholder).
             userinfo: r(
-                r#"(^|[\s"'(\[{,;=])([A-Za-z0-9._\-]{1,64}):([^\s@:"'/<][^\s@:"'<]{5,255})@[A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+"#,
+                r#"(^|[\s"'(\[{,;=])([A-Za-z0-9._\-]{1,64}):([^\s@:"'/<][^\s@:"'<]{5,1023})@[A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+"#,
             ),
             // `user:password`, the text inside an HTTP Basic credential.
             basic_pair: r(r"\A[A-Za-z0-9._@+\-]{1,64}:[^\s:]{6,256}\z"),
@@ -838,7 +840,13 @@ impl Scrubber {
                 return Scan::Resume(m.start() + 1);
             }
             n += 1;
-            Scan::Replace(format!("{}<cred>", scheme.as_str()))
+            // A password past the pattern's cap goes to its real end (the
+            // next space, quote or `@`), not only its first 256 bytes
+            // (FT-1236).
+            let more = s[m.end()..]
+                .find(|c: char| c.is_whitespace() || "@\"'<>".contains(c))
+                .unwrap_or(s.len() - m.end());
+            Scan::ReplaceTo(format!("{}<cred>", scheme.as_str()), m.end() + more)
         });
         s = scan(&p.userinfo, &s, |c| {
             let (Some(m), Some(lead), Some(user), Some(pass)) =
@@ -914,7 +922,12 @@ impl Scrubber {
             // or `ASIA` stays.
             let id = &s[m.start()..m.end() + rest];
             let exact = id.len() == 20 && id.bytes().all(|b| !b.is_ascii_lowercase());
-            if !exact && !id.bytes().any(|b| b.is_ascii_digit()) {
+            // A prefix doubled (`AKIAAKIA` and 16 capitals) is an id with a
+            // prefix typed twice, as an echoed error shows it (FT-1236).
+            let doubled = id.len() >= 24
+                && id.bytes().all(|b| !b.is_ascii_lowercase())
+                && AWS_PREFIXES.split('|').any(|q| id[4..].starts_with(q));
+            if !exact && !doubled && !id.bytes().any(|b| b.is_ascii_digit()) {
                 return Scan::Resume(m.end());
             }
             n += 1;
@@ -1021,7 +1034,9 @@ impl Scrubber {
             }
             // `--token-value=x`: a long flag is judged like a flag.
             let flag_key = s[..key.start()].ends_with("--");
-            let secret = secret_name(key.as_str()) || (flag_key && flag_secret(key.as_str()));
+            let secret = secret_name(key.as_str())
+                || (flag_key && flag_secret(key.as_str()))
+                || env_key_value(key.as_str(), val.as_str());
             if !secret || is_placeholder(unquote(val.as_str())) {
                 // Not a secret. The value may itself start a pair
                 // (`msg: password=...`), so look again from it when it
@@ -1686,6 +1701,42 @@ fn secret_name(name: &str) -> bool {
     SECRET_SUFFIXES
         .iter()
         .any(|w| last.len() > w.len() && last.ends_with(w))
+}
+
+/// An upper-case environment name that ends in `KEY` (`SSL_KEY`, `SIGNING_KEY`,
+/// `DEPLOYKEY`) holds a secret when its value reads as one: 16 or more
+/// characters of base64 or url-safe base64, judged by the token judge
+/// ([`looks_secret`]) or, for a value that only just reads as an identifier
+/// (a url-safe token with a few word-like runs), by entropy alone (hex is left to
+/// the token judge). `PRIMARY_KEY=id`, `SORT_KEY=name` and `KEY=value` stay:
+/// short, or plain words (FT-1236).
+fn env_key_value(name: &str, val: &str) -> bool {
+    if !name.ends_with("KEY") || name.bytes().any(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let v = unquote(val);
+    if v.len() < 16
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/_-=".contains(&b))
+        || (v.contains('/') && path_like(v))
+    {
+        return false;
+    }
+    if looks_secret(v) {
+        return true;
+    }
+    let core = v.trim_end_matches('=');
+    let digit = core.bytes().any(|b| b.is_ascii_digit());
+    let upper = core.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = core.bytes().any(|b| b.is_ascii_lowercase());
+    (upper || lower)
+        && (digit || (upper && lower))
+        && !patterns().uuid.is_match(core)
+        && !core.bytes().all(|b| b.is_ascii_hexdigit())
+        && !dashed_name(core)
+        && wordiness(core) < 0.45
+        && entropy(core) >= ((core.len() as f64).log2() - 0.9).min(4.0)
 }
 
 /// Last parts of a flag name that say the value is not itself a secret
