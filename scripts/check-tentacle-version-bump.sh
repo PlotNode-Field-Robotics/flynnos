@@ -46,7 +46,7 @@ fi
   echo "::error::Tentacle code changed but crates/tentacle/Cargo.toml is still version $old."
   echo "A release is cut only when that version goes up, so this change would reach no device."
   echo "Bump the version in crates/tentacle/Cargo.toml and the VERSION pin in crates/tentacle/dist/install.sh and verify-release.sh (and Cargo.lock),"
-  echo "or, if no release is needed, add the label no-tentacle-release to the PR."
+  echo "or, if no release is needed, add the label no-tentacle-release to the PR and re-run this check."
   echo "Changed files that count:"
   sed 's/^/  /' <<< "$code"
 } >&2
