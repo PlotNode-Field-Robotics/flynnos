@@ -1,7 +1,7 @@
 //! The Tentacle fleet updater (FT-1239) against fakes: devices, FlynnOS, GitHub
 //! and the clock are all synthetic; nothing leaves the process.
 
-use flynnos_mcp::fleet::release::{Github, Version, sha256_hex};
+use flynnos_mcp::fleet::release::{Github, sha256_hex};
 use flynnos_mcp::fleet::rollout::{
     Clock, Config, Dev, Flynn, Hb, Out, Outcome, Question, Report, RunErr, run_once,
 };
@@ -9,7 +9,6 @@ use flynnos_mcp::fleet::state::State;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 
-const NEW: Version = Version(0, 3, 22);
 const OLD: &str = "0.3.21";
 
 struct Clk(Cell<i64>);
@@ -95,7 +94,6 @@ struct Node {
     name: &'static str,
     kind: &'static str, // linux pikvm nixos ha
     arch: &'static str,
-    version: Option<&'static str>,
     off: bool,
     broken: bool, // the new version never becomes healthy
     install_fails: bool,
@@ -118,7 +116,6 @@ impl Node {
             name,
             kind,
             arch,
-            version,
             off: false,
             broken: false,
             install_fails: false,
