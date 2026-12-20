@@ -74,7 +74,7 @@ while IFS= read -r line; do
           reply "$id" "$(jq -nc --argjson r "$rows" '{results: [{rows: $r, counts: {total: ($r | length)}}]}')" ;;
         plan)
           bad=$(jq -r '[.ops[].op | select(. != "create" and . != "comment")] | length' <<< "$args")
-          { [ "$bad" = 0 ] && [ ! -f "$FAKE_DB/refuse" ]; } || { refuse "$id" "not_permitted: only create and comment"; continue; }
+          { [ "$bad" = 0 ] && [ ! -f "$FAKE_DB/refuse" ]; } || { refuse "$id" "$([ -s "$FAKE_DB/refuse" ] && cat "$FAKE_DB/refuse" || echo 'not_permitted: only create and comment')"; continue; }
           n=$(($(ls "$FAKE_DB/plans" | wc -l) + 1))
           jq -c '.ops' <<< "$args" > "$FAKE_DB/plans/pl-$n"
           reply "$id" "{\"plan_id\":\"pl-$n\"}" ;;
@@ -367,5 +367,34 @@ grep -q 'not seen 1, failed 0' <<< "$out" || no "the real-shape night 2 result l
 [ "$(wc -l < "$w/db/comments/log")" -eq $((comments_before + 1)) ] || no "one comment expected for the dropped key"
 k3_id=$(jq -s -r --arg k "$k3" '.[] | select(.body | split("\n") | index("forge-key: " + $k) != null) | .id' "$w/db"/tickets/*.json)
 grep -q "^$k3_id Forge: not seen on 2027-01-11" <<< "$(tail -n 1 "$w/db/comments/log")" || no "the comment is not on the dropped key's ticket"
+
+# FT-1213 (1): a key with a backslash must match its own ticket. @tsv used to
+# double it, so this night would have made a second ticket on the rerun.
+kb='forge-synthetic:leak:path\to\file\\two'
+note 2027-01-12 "$(jq -nc --arg a "$k1" --arg b "$k2" --arg c "$kb" '["alpha-key", $a, $b, $c]')" "[$(rf "$kb" forge-scrub-redteam leak)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-12 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the backslash night should succeed (rc $rc)"
+[ "$(tickets)" -eq $((tickets_before + 1)) ] || no "the backslash key should make one ticket"
+jq -s -e --arg k "$kb" 'any(.[]; .body | split("\n") | index("forge-key: " + $k) != null)' "$w/db"/tickets/*.json > /dev/null || no "the ticket body lost or changed the backslash key"
+# FT-1213 (2): the first line of the body is a short labelled line, not the key
+jq -s -e --arg k "$kb" 'any(.[]; (.body | contains("forge-key: " + $k)) and (.body | split("\n")[0] | startswith("Forge find, job ") and length < 250 and (contains($k) | not)))' "$w/db"/tickets/*.json > /dev/null || no "the first body line should be a short labelled line without the key"
+rm "$w/state/done-2027-01-12" "$w/state/open_keys"
+out=$(TODAY=2027-01-12 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the backslash rerun should succeed"
+[ "$(tickets)" -eq $((tickets_before + 1)) ] || no "the backslash key made a second ticket on the rerun (have $(tickets))"
+grep -q 'tickets made 0, already open 1' <<< "$out" || no "the backslash rerun should find the key already open"
+
+# FT-1213 (3): door error text with control characters reaches the journal as
+# one plain line (no escape, no newline)
+note 2027-01-13 '["alpha-key"]' "[$(find_of echo-key new)]"
+printf 'bad\033[31m red\nsecond\tline\\x' > "$w/db/refuse"
+out=$(TODAY=2027-01-13 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] || no "a refused write should fail the run (control characters)"
+refused=$(grep -c 'plan refused:' <<< "$out")
+[ "$refused" -ge 1 ] || no "no plan refused line in the journal"
+grep -q 'plan refused: bad?\[31m red?second?line\\x' <<< "$out" || no "the plan refused line is not the cleaned text"
+! grep -q $'\033' <<< "$out" || no "an escape character reached the journal"
+rm "$w/db/refuse"
 
 exit "$fail"
