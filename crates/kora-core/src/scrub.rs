@@ -1033,7 +1033,9 @@ impl Scrubber {
                 let v = val.as_str();
                 // A bare value that is itself a name (`host: token = x`)
                 // starts the next pair.
-                let names_next = !v.starts_with(['"', '\'', '\\'])
+                // A quoted name (`'password' = 'x'`, Python-repr style, FT-1235)
+                // starts the next pair too, whatever the spacing.
+                let names_next = (!v.starts_with(['"', '\'', '\\']) || quoted_word(v))
                     && s[val.end()..]
                         .trim_start_matches([' ', '\t'])
                         .starts_with([':', '=']);
@@ -1398,13 +1400,29 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
         // `--token Bearer X`, `--auth Basic X`: the value is the scheme and
         // the credential is the word after it; both go, or the early cut
         // would leave X to a rule that no longer sees its scheme.
-        if auth_scheme(val.as_str())
+        // The scheme word may be quoted on its own (`--token "Bearer" X`,
+        // FT-1234).
+        if auth_scheme(unquote(val.as_str()))
             && let Some(cred_end) = scheme_credential_end(s, end)
         {
             return Scan::ReplaceTo(format!("{head}<secret>"), cred_end);
         }
         Scan::ReplaceTo(format!("{head}{}", redact_value(val.as_str())), end)
     })
+}
+
+/// Is a value one closed quoted word (`'password'`, `"key"`, `\"key\"`)
+/// that may be the name of the pair after it?
+fn quoted_word(v: &str) -> bool {
+    let inner = v.trim_start_matches('\\');
+    let Some(q) = inner.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    let inner = &inner[1..];
+    let inner = inner.trim_end_matches('\\');
+    inner.len() > 1
+        && inner.ends_with(q)
+        && !inner[..inner.len() - 1].contains(|c: char| c.is_whitespace() || c == q)
 }
 
 /// Is a flag's value only an authorization scheme word?
