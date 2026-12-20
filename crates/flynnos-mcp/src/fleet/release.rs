@@ -94,15 +94,17 @@ pub fn parse_sums(text: &str) -> Result<BTreeMap<String, String>, String> {
 pub trait Github {
     /// Tag names of the published releases.
     fn release_tags(&self) -> Result<Vec<String>, String>;
-    /// Is the commit the tag points at on `main`?
-    fn tag_on_main(&self, tag: &str) -> Result<bool, String>;
+    /// The commit (40 hex) the tag points at right now.
+    fn resolve_tag(&self, tag: &str) -> Result<String, String>;
+    /// Is this commit on `main`?
+    fn tag_on_main(&self, sha: &str) -> Result<bool, String>;
     /// Download release assets into `dir`.
     fn download(&self, tag: &str, names: &[String], dir: &Path) -> Result<(), String>;
     /// `gh attestation verify` for a file built by the release workflow from
-    /// this tag.
-    fn attest(&self, file: &Path, tag: &str) -> Result<(), String>;
-    /// A repository file as it is at the tag.
-    fn file_at_tag(&self, tag: &str, path: &str) -> Result<Vec<u8>, String>;
+    /// this tag and exactly this commit (`--source-digest`).
+    fn attest(&self, file: &Path, tag: &str, sha: &str) -> Result<(), String>;
+    /// A repository file as it is at this commit.
+    fn file_at_tag(&self, sha: &str, path: &str) -> Result<Vec<u8>, String>;
     /// One member of a tarball.
     fn tar_member(&self, tarball: &Path, member: &str) -> Result<Vec<u8>, String>;
     /// First lines of the commit messages after `from` up to `to`.
@@ -126,8 +128,19 @@ pub const INSTALL_SH_PATH: &str = "crates/tentacle/dist/install.sh";
 /// Run every trust check. The error is the plain reason for refusing.
 pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, String> {
     let tag = v.tag();
+    // the tag is resolved to a commit once; every later check uses that commit
+    let commit = gh
+        .resolve_tag(&tag)
+        .map_err(|e| format!("cannot resolve {tag}: {e}"))?;
+    if commit.len() != 40
+        || !commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!("{tag} did not resolve to a commit sha"));
+    }
     if !gh
-        .tag_on_main(&tag)
+        .tag_on_main(&commit)
         .map_err(|e| format!("cannot tell whether {tag} is on main: {e}"))?
     {
         return Err(format!("{tag} does not point at a commit on main"));
@@ -139,7 +152,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
         .map_err(|e| format!("download of {tag} failed: {e}"))?;
     // the attestation of every file, before anything is read from it
     for n in &names {
-        gh.attest(&work.join(n), &tag)
+        gh.attest(&work.join(n), &tag, &commit)
             .map_err(|e| format!("attestation of {n} refused: {e}"))?;
     }
     let sums =
@@ -159,7 +172,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
     }
     // install.sh: the copy inside the tarball must equal the file at the tag
     let pinned = sha256_hex(
-        &gh.file_at_tag(&tag, INSTALL_SH_PATH)
+        &gh.file_at_tag(&commit, INSTALL_SH_PATH)
             .map_err(|e| format!("cannot read install.sh at {tag}: {e}"))?,
     );
     for t in TARGETS {
@@ -172,6 +185,15 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
                 "install.sh in the {t} tarball differs from install.sh at {tag}"
             ));
         }
+    }
+    // a tag that moved while this ran is not trusted
+    let again = gh
+        .resolve_tag(&tag)
+        .map_err(|e| format!("cannot resolve {tag} again: {e}"))?;
+    if again != commit {
+        return Err(format!(
+            "{tag} moved from {commit} to {again} during the checks"
+        ));
     }
     Ok(Verified {
         version: v,

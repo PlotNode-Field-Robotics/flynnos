@@ -4,6 +4,14 @@
 use super::release::Version;
 use std::path::{Path, PathBuf};
 
+/// An install that was started on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub target: Version,
+    pub prev: Version,
+    pub pikvm: bool,
+}
+
 pub struct State {
     dir: PathBuf,
 }
@@ -48,6 +56,88 @@ impl State {
         std::fs::write(self.file("commented", v), "").map_err(|e| format!("comment file: {e}"))
     }
 
+    /// A device is "install started": the install may have replaced the
+    /// binary, and the run that started it may not have seen the end (the
+    /// device went off). The next contact checks it and puts `prev` back if
+    /// it is not healthy. File `installing-<device>`: `target prev kind`.
+    pub fn set_pending(&self, dev: &str, p: &Pending) -> Result<(), String> {
+        let f = self.dev_file("installing", dev)?;
+        std::fs::write(
+            f,
+            format!(
+                "{} {} {}",
+                p.target,
+                p.prev,
+                if p.pikvm { "pikvm" } else { "linux" }
+            ),
+        )
+        .map_err(|e| format!("pending file: {e}"))
+    }
+
+    pub fn pending(&self, dev: &str) -> Option<Pending> {
+        let f = self.dev_file("installing", dev).ok()?;
+        let text = std::fs::read_to_string(f).ok()?;
+        let mut it = text.split_whitespace();
+        let target = Version::parse(it.next()?)?;
+        let prev = Version::parse(it.next()?)?;
+        let pikvm = it.next()? == "pikvm";
+        Some(Pending {
+            target,
+            prev,
+            pikvm,
+        })
+    }
+
+    pub fn clear_pending(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("installing", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Device ids that have an install started and not finished.
+    pub fn pending_devices(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("installing-"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The question this updater itself asked Flynn about a device and a
+    /// version of the Home Assistant app (its item id).
+    pub fn ha_ask(&self, dev: &str, latest: &str) -> Option<String> {
+        let f = self.dev_file("ha-ask", &format!("{dev}-{latest}")).ok()?;
+        std::fs::read_to_string(f)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_ha_ask(&self, dev: &str, latest: &str, id: &str) -> Result<(), String> {
+        let f = self.dev_file("ha-ask", &format!("{dev}-{latest}"))?;
+        std::fs::write(f, id).map_err(|e| format!("ask file: {e}"))
+    }
+
+    fn dev_file(&self, kind: &str, name: &str) -> Result<PathBuf, String> {
+        let ok = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+        if !ok {
+            return Err(format!("not a usable state name: {name:?}"));
+        }
+        Ok(self.dir.join(format!("{kind}-{name}")))
+    }
+
     /// The run's result line, appended.
     pub fn log(&self, line: &str) {
         use std::io::Write;
@@ -78,6 +168,28 @@ mod tests {
         assert!(s.halted(Version(0, 3, 23)).is_none());
         assert!(s.commented(v));
         assert_eq!(s.recorded(v).as_deref(), Some("k1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pending_installs_and_asks_round_trip() {
+        let d = std::env::temp_dir().join(format!("fleet-state-p-{}", std::process::id()));
+        let s = State::open(&d).unwrap();
+        let p = Pending {
+            target: Version(0, 3, 22),
+            prev: Version(0, 3, 21),
+            pikvm: true,
+        };
+        assert!(s.pending("DV-5").is_none());
+        s.set_pending("DV-5", &p).unwrap();
+        assert_eq!(s.pending("DV-5"), Some(p));
+        assert_eq!(s.pending_devices(), ["DV-5"]);
+        s.clear_pending("DV-5");
+        assert!(s.pending_devices().is_empty());
+        assert!(s.set_pending("../x", &p).is_err());
+        s.set_ha_ask("DV-9", "0.1.8", "FT-77").unwrap();
+        assert_eq!(s.ha_ask("DV-9", "0.1.8").as_deref(), Some("FT-77"));
+        assert!(s.ha_ask("DV-9", "0.1.9").is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

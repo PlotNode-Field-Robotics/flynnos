@@ -25,6 +25,18 @@ impl Clock for SystemClock {
     fn sleep(&self, secs: u64) {
         std::thread::sleep(Duration::from_secs(secs));
     }
+    fn nonce(&self) -> String {
+        // 16 random bytes from the kernel; no guessable fallback
+        let mut b = [0u8; 16];
+        let ok = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+            .is_ok();
+        if !ok {
+            // refuse to make a guessable token: a nonce nobody can match
+            return "unavailable".into();
+        }
+        super::release::hex(&b)
+    }
 }
 
 // ---- gh ----
@@ -105,10 +117,22 @@ impl Github for GhCli {
             .collect())
     }
 
-    fn tag_on_main(&self, tag: &str) -> Result<bool, String> {
+    fn resolve_tag(&self, tag: &str) -> Result<String, String> {
+        // /commits/<ref> peels an annotated tag to its commit
         let j = self.json(&[
             "api",
-            &format!("repos/{}/compare/{}...main", self.repo, plain(tag)?),
+            &format!("repos/{}/commits/refs/tags/{}", self.repo, plain(tag)?),
+        ])?;
+        j["sha"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "no sha in the answer".to_owned())
+    }
+
+    fn tag_on_main(&self, sha: &str) -> Result<bool, String> {
+        let j = self.json(&[
+            "api",
+            &format!("repos/{}/compare/{}...main", self.repo, plain(sha)?),
         ])?;
         // main is ahead of the tag, or the same commit: the tag is on main
         Ok(matches!(j["status"].as_str(), Some("ahead" | "identical")))
@@ -133,7 +157,7 @@ impl Github for GhCli {
         self.gh(&a).map(|_| ())
     }
 
-    fn attest(&self, file: &Path, tag: &str) -> Result<(), String> {
+    fn attest(&self, file: &Path, tag: &str, sha: &str) -> Result<(), String> {
         let wf = format!("{}/{}", self.repo, super::release::WORKFLOW);
         let src = format!("refs/tags/{}", plain(tag)?);
         self.gh(&[
@@ -146,11 +170,13 @@ impl Github for GhCli {
             &wf,
             "--source-ref",
             &src,
+            "--source-digest",
+            plain(sha)?,
         ])
         .map(|_| ())
     }
 
-    fn file_at_tag(&self, tag: &str, path: &str) -> Result<Vec<u8>, String> {
+    fn file_at_tag(&self, sha: &str, path: &str) -> Result<Vec<u8>, String> {
         self.gh(&[
             "api",
             "-H",
@@ -159,7 +185,7 @@ impl Github for GhCli {
                 "repos/{}/contents/{}?ref={}",
                 self.repo,
                 plain(path)?,
-                plain(tag)?
+                plain(sha)?
             ),
         ])
     }
@@ -199,6 +225,7 @@ pub struct McpFlynn {
     lines: Receiver<String>,
     id: u64,
     pub epic: String,
+    agent: String,
 }
 
 /// Why a tool call did not give data.
@@ -244,6 +271,7 @@ impl McpFlynn {
             lines: rx,
             id: 0,
             epic: epic.into(),
+            agent: agent.into(),
         };
         f.rpc(
             "initialize",
@@ -458,45 +486,90 @@ impl Flynn for McpFlynn {
         .map_err(|e| e.message)
     }
 
-    fn question(&mut self, token: &str) -> Result<Option<Question>, String> {
-        let r = self
-            .tool(
-                "find",
-                json!({"queries":[{"kinds":["question"],"text": token,"state":"any","limit":5}]}),
-                60,
-            )
-            .map_err(|e| e.message)?;
-        let rows = r["results"][0]["rows"].as_array();
-        let Some(id) = rows
-            .into_iter()
-            .flatten()
-            .find(|row| {
-                ["title", "subject"]
-                    .iter()
-                    .any(|k| row[*k].as_str().is_some_and(|s| s.contains(token)))
-            })
-            .and_then(|row| row["id"].as_str())
-            .map(str::to_owned)
-        else {
-            return Ok(None);
-        };
+    fn question(&mut self, id: &str) -> Result<Option<Question>, String> {
         let g = self
-            .tool("get", json!({"ids":[id.clone()],"view":"full"}), 60)
+            .tool("get", json!({"ids":[id],"view":"full"}), 60)
             .map_err(|e| e.message)?;
-        let f = &g["items"][0]["fields"];
-        let answer = f["answer"]
+        let it = &g["items"][0];
+        if it["kind"] != "question" || it["id"].as_str() != Some(id) {
+            return Ok(None);
+        }
+        let answer = it["fields"]["answer"]
             .as_str()
             .map(str::to_owned)
             .filter(|a| !a.trim().is_empty());
-        Ok(Some(Question { id, answer }))
+        let h = self
+            .tool("get", json!({"ids":[id],"view":"history"}), 60)
+            .map_err(|e| e.message)?;
+        let hist = h["items"][0]["history"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let seq = |h: &Value| h["seq"].as_u64().unwrap_or(0);
+        // the creator: the oldest change of the item
+        let ours = hist
+            .iter()
+            .min_by_key(|h| seq(h))
+            .is_some_and(|h| h["agent"].as_str() == Some(self.agent.as_str()));
+        // the owner: the newest change that wrote an answer was made with the
+        // owner role. Relayed words, agents and connectors have other roles
+        // (and cannot write `answer` at all), so anything else is refused.
+        let by_owner = answer.is_some()
+            && hist
+                .iter()
+                .filter(|h| {
+                    !h["to"]["answer"].is_null()
+                        || h["changed"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|x| x == "answer"))
+                })
+                .max_by_key(|h| seq(h))
+                .is_some_and(|h| h["role"].as_str() == Some("owner"));
+        Ok(Some(Question {
+            id: id.to_owned(),
+            answer,
+            ours,
+            by_owner,
+        }))
     }
 
-    fn ask(&mut self, key: &str, _token: &str, subject: &str, body: &str) -> Result<(), String> {
+    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<String, String> {
+        if nonce.len() < 32 {
+            return Err("no random nonce available; not asking".into());
+        }
         self.write(
             key,
             json!([{"op":"ask","fields":{"subject": subject, "body": body,
                 "choices": ["approve", "not now"]}}]),
-        )
+        )?;
+        // find the item just made: its title carries the nonce, and it must
+        // have been created by this agent
+        let r = self
+            .tool(
+                "find",
+                json!({"queries":[{"kinds":["question"],"text": nonce,"state":"any","limit":5}]}),
+                60,
+            )
+            .map_err(|e| e.message)?;
+        let ids: Vec<String> = r["results"][0]["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                ["title", "subject"]
+                    .iter()
+                    .any(|k| row[*k].as_str().is_some_and(|s| s.contains(nonce)))
+            })
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        for id in ids {
+            if let Some(q) = self.question(&id)?
+                && q.ours
+            {
+                return Ok(id);
+            }
+        }
+        Err("the question was asked but not found again".into())
     }
 }
 

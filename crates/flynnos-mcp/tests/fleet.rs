@@ -19,13 +19,23 @@ impl Clock for Clk {
     fn sleep(&self, s: u64) {
         self.0.set(self.0.get() + (s as i64) * 1000);
     }
+    fn nonce(&self) -> String {
+        "0123456789abcdef0123456789abcdef".into()
+    }
 }
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 struct Gh {
     on_main: bool,
     attest_ok: bool,
     tamper_tarball: bool,
     tamper_install: bool,
+    /// the tag points somewhere else the second time it is looked up
+    moves: bool,
+    resolved: Cell<u32>,
+    /// every commit sha the checks were given
+    shas: RefCell<Vec<String>>,
 }
 impl Gh {
     fn good() -> Gh {
@@ -34,6 +44,9 @@ impl Gh {
             attest_ok: true,
             tamper_tarball: false,
             tamper_install: false,
+            moves: false,
+            resolved: Cell::new(0),
+            shas: RefCell::new(vec![]),
         }
     }
 }
@@ -45,7 +58,17 @@ impl Github for Gh {
             "v1".into(),
         ])
     }
-    fn tag_on_main(&self, _: &str) -> Result<bool, String> {
+    fn resolve_tag(&self, _: &str) -> Result<String, String> {
+        let n = self.resolved.get();
+        self.resolved.set(n + 1);
+        Ok(if self.moves && n > 0 {
+            "fedcba9876543210fedcba9876543210fedcba98".into()
+        } else {
+            SHA.into()
+        })
+    }
+    fn tag_on_main(&self, sha: &str) -> Result<bool, String> {
+        self.shas.borrow_mut().push(sha.into());
         Ok(self.on_main)
     }
     fn download(&self, _: &str, names: &[String], dir: &Path) -> Result<(), String> {
@@ -63,14 +86,16 @@ impl Github for Gh {
         std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
         Ok(())
     }
-    fn attest(&self, _: &Path, _: &str) -> Result<(), String> {
+    fn attest(&self, _: &Path, _: &str, sha: &str) -> Result<(), String> {
+        self.shas.borrow_mut().push(sha.into());
         if self.attest_ok {
             Ok(())
         } else {
             Err("no valid attestation".into())
         }
     }
-    fn file_at_tag(&self, _: &str, _: &str) -> Result<Vec<u8>, String> {
+    fn file_at_tag(&self, sha: &str, _: &str) -> Result<Vec<u8>, String> {
+        self.shas.borrow_mut().push(sha.into());
         Ok(b"install.sh body".to_vec())
     }
     fn tar_member(&self, _: &Path, _: &str) -> Result<Vec<u8>, String> {
@@ -95,13 +120,18 @@ struct Node {
     kind: &'static str, // linux pikvm nixos ha
     arch: &'static str,
     off: bool,
-    broken: bool, // the new version never becomes healthy
-    install_fails: bool,
+    broken: bool,          // the new version never becomes healthy
+    install_fails: bool,   // stops before tentacle.prev is refreshed
+    fail_after_prev: bool, // stops after tentacle.prev holds the old version
+    drop_on_install: bool, // the binary is replaced, then the device goes off
+    break_conn: bool,      // the connection breaks, nothing is changed
+    rollback_fails: bool,
     dirty: &'static str,
     build_fails: bool,
     ha_latest: &'static str,
     // state the fake changes
     now: RefCell<String>,
+    prev: RefCell<String>,
 }
 impl Node {
     fn new(
@@ -119,6 +149,11 @@ impl Node {
             off: false,
             broken: false,
             install_fails: false,
+            fail_after_prev: false,
+            drop_on_install: false,
+            break_conn: false,
+            rollback_fails: false,
+            prev: RefCell::new(String::new()),
             dirty: "",
             build_fails: false,
             ha_latest: "",
@@ -135,6 +170,8 @@ struct Fx {
     comments: Vec<(String, String)>,
     asked: Vec<String>,
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
+    q_ours: bool,
+    q_by_owner: bool,
 }
 impl Fx {
     fn new(nodes: Vec<Node>) -> Fx {
@@ -146,6 +183,8 @@ impl Fx {
             comments: vec![],
             asked: vec![],
             answer: None,
+            q_ours: true,
+            q_by_owner: true,
         }
     }
     fn cmds(&self, name: &str) -> Vec<&str> {
@@ -221,25 +260,43 @@ impl Flynn for Fx {
             return ok(format!("active={active}\nversion={now}\n"));
         }
         if cmd.contains("sha256sum -c --strict") {
-            if n.install_fails {
-                return fail(1, "boom");
+            let node = self.nodes.iter_mut().find(|x| x.id == dev.id).unwrap();
+            if n.break_conn {
+                return Err(RunErr::Other("the connection broke".into()));
             }
-            *n.now.borrow_mut() = "0.3.22".into();
-            self.nodes
-                .iter()
-                .find(|x| x.id == dev.id)
-                .unwrap()
-                .now
-                .replace("0.3.22".into());
-            return ok(String::new());
+            if n.install_fails {
+                return fail(1, "curl: could not fetch");
+            }
+            *node.prev.borrow_mut() = now.clone();
+            let saved = "FLEET_PREV_SAVED\n".to_owned();
+            if n.fail_after_prev {
+                return Ok(Out {
+                    exit: 1,
+                    stdout: saved,
+                    stderr: "install.sh: boom".into(),
+                });
+            }
+            *node.now.borrow_mut() = "0.3.22".into();
+            if n.drop_on_install {
+                node.off = true;
+                return Err(RunErr::Off("the device went off".into()));
+            }
+            return ok(saved);
         }
         if cmd.contains("tentacle.prev /usr/local/bin/tentacle") {
-            self.nodes
-                .iter()
-                .find(|x| x.id == dev.id)
-                .unwrap()
-                .now
-                .replace(OLD.into());
+            let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
+            let want = cmd
+                .split("= 'tentacle ")
+                .nth(1)
+                .and_then(|r| r.split('\'').next())
+                .unwrap_or("");
+            if *node.prev.borrow() != want {
+                return fail(
+                    6,
+                    "tentacle.prev is not the running version before the install",
+                );
+            }
+            node.now.replace(want.into());
             return ok(String::new());
         }
         if cmd.contains("journalctl") {
@@ -265,6 +322,9 @@ impl Flynn for Fx {
             return ok(String::new());
         }
         if cmd.contains("switch --rollback") {
+            if n.rollback_fails {
+                return fail(1, "nixos-rebuild: could not switch");
+            }
             self.nodes
                 .iter()
                 .find(|x| x.id == dev.id)
@@ -322,16 +382,18 @@ impl Flynn for Fx {
         self.comments.push((t.into(), b.into()));
         Ok(())
     }
-    fn question(&mut self, _t: &str) -> Result<Option<Question>, String> {
+    fn question(&mut self, id: &str) -> Result<Option<Question>, String> {
         Ok(self.answer.clone().map(|a| Question {
-            id: "FT-9000".into(),
+            id: id.into(),
             answer: a,
+            ours: self.q_ours,
+            by_owner: self.q_by_owner,
         }))
     }
-    fn ask(&mut self, _k: &str, token: &str, _s: &str, _b: &str) -> Result<(), String> {
-        self.asked.push(token.into());
+    fn ask(&mut self, _k: &str, nonce: &str, _s: &str, _b: &str) -> Result<String, String> {
+        self.asked.push(nonce.into());
         self.answer = Some(None);
-        Ok(())
+        Ok("FT-9000".into())
     }
 }
 
@@ -687,4 +749,257 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
     assert!(fx.touched("Falcon", "switch --rollback"));
     assert!(!fx.touched("Falcon", "commit -q"));
     assert_eq!(fx.tickets.len(), 1);
+}
+
+// ---- review fixes: rollback only when it is safe ----
+
+fn rolled_back(fx: &Fx, name: &str) -> bool {
+    fx.touched(name, "tentacle.prev /usr/local/bin/tentacle")
+}
+
+#[test]
+fn an_install_that_stops_before_tentacle_prev_is_not_rolled_back() {
+    for kind in ["linux", "pikvm"] {
+        let mut nodes = fleet();
+        nodes[1].kind = if kind == "pikvm" { "pikvm" } else { "linux" };
+        nodes[1].install_fails = true; // ARCADE: curl, checksum or pin refused
+        // an old file from some earlier update must never go over the binary
+        nodes[1].prev.replace("0.3.10".into());
+        let mut fx = Fx::new(nodes);
+        let (cfg, st, clk) = setup(&format!("noprev-{kind}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "ARCADE"), Outcome::Failed(_)),
+            "{kind}: {}",
+            r.line()
+        );
+        assert!(!rolled_back(&fx, "ARCADE"), "{kind}: a rollback was sent");
+        assert_eq!(
+            *fx.nodes[1].now.borrow(),
+            OLD,
+            "{kind}: still the old binary"
+        );
+        assert_eq!(fx.tickets.len(), 1);
+        assert!(fx.tickets[0].1.contains("nothing was changed"));
+        assert!(st.pending("DV-1").is_none(), "nothing is left half done");
+        assert!(r.halted);
+    }
+}
+
+#[test]
+fn a_stale_tentacle_prev_is_refused_not_put_over_the_binary() {
+    // the connection broke mid-install: what happened is unknown, so a
+    // rollback is tried, but tentacle.prev is not the running version
+    let mut nodes = fleet();
+    nodes[1].break_conn = true;
+    nodes[1].prev.replace("0.3.10".into());
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("staleprev");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(why) = out(&r, "ARCADE") else {
+        panic!("{}", r.line())
+    };
+    assert!(why.contains("RESTORE FAILED (exit 6)"), "{why}");
+    assert_eq!(*fx.nodes[1].now.borrow(), OLD, "the binary was not touched");
+    assert!(fx.tickets[0].1.contains("RESTORE FAILED"));
+    // and an install that did get past the copy is rolled back, guarded by the version
+    let mut nodes = fleet();
+    nodes[1].fail_after_prev = true;
+    nodes[1].prev.replace("0.3.10".into());
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("afterprev");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "ARCADE"), Outcome::Failed(_)));
+    assert!(rolled_back(&fx, "ARCADE"));
+    assert!(
+        fx.cmds("ARCADE")
+            .iter()
+            .any(|c| c.contains("'tentacle 0.3.21'"))
+    );
+    assert_eq!(*fx.nodes[1].now.borrow(), OLD);
+}
+
+// ---- review fixes: a device that goes off in the middle of an install ----
+
+#[test]
+fn a_device_that_goes_off_mid_install_is_settled_at_the_next_contact() {
+    let mut nodes = fleet();
+    nodes[1].drop_on_install = true; // ARCADE
+    nodes[1].broken = true; // and the new one does not come up
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("midinstall");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Waiting(_)),
+        "{}",
+        r.line()
+    );
+    assert!(
+        st.pending("DV-1").is_some(),
+        "the install start is recorded"
+    );
+    for n in ["NUC", "KVM", "SAW"] {
+        assert!(fx.cmds(n).is_empty(), "{n} was touched");
+    }
+
+    // still off: the rollout does not move on to anything else
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        r.refused.as_deref().unwrap_or("").contains("mid-install"),
+        "{}",
+        r.line()
+    );
+    for n in ["NUC", "KVM", "SAW"] {
+        assert!(
+            fx.cmds(n).is_empty(),
+            "{n} was touched while ARCADE is unsettled"
+        );
+    }
+    assert!(st.pending("DV-1").is_some());
+
+    // back on, not healthy: the old one is put back, ticketed, halted
+    fx.nodes[1].off = false;
+    fx.nodes[1].drop_on_install = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert!(rolled_back(&fx, "ARCADE"));
+    assert_eq!(*fx.nodes[1].now.borrow(), OLD);
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(st.pending("DV-1").is_none());
+    assert!(
+        st.halted(flynnos_mcp::fleet::release::Version(0, 3, 22))
+            .is_some()
+    );
+    for n in ["NUC", "KVM", "SAW"] {
+        assert!(fx.cmds(n).is_empty(), "{n} was touched");
+    }
+    // the next run does not try the halted version again
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(r.refused.unwrap().contains("halted"));
+}
+
+#[test]
+fn a_device_that_went_off_mid_install_and_is_healthy_carries_on() {
+    let mut nodes = fleet();
+    nodes[1].drop_on_install = true;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("midinstall-ok");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "ARCADE"), Outcome::Waiting(_)));
+    fx.nodes[1].off = false;
+    fx.nodes[1].drop_on_install = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert_eq!(out(&r, "ARCADE"), Outcome::Current);
+    assert!(!rolled_back(&fx, "ARCADE"));
+    assert!(matches!(out(&r, "NUC"), Outcome::Updated(_)));
+    assert!(st.pending("DV-1").is_none());
+}
+
+#[test]
+fn a_failed_nixos_rollback_is_ticketed_and_the_pin_is_restored_either_way() {
+    let mut falcon = Node::new("DV-14", "Falcon", "nixos", "x86_64", Some(OLD));
+    falcon.broken = true;
+    falcon.rollback_fails = true;
+    let mut fx = Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        falcon,
+    ]);
+    let (cfg, st, clk) = setup("nix-rbfail");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(fx.tickets.len(), 2, "the failure and the failed rollback");
+    assert!(fx.tickets.iter().any(|t| t.0.contains("rollback-failed")));
+    // the script restores the pin on every exit: no `set -e`, checkout runs after
+    let rb = fx
+        .cmds("Falcon")
+        .into_iter()
+        .find(|c| c.contains("switch --rollback"))
+        .unwrap()
+        .to_owned();
+    assert!(!rb.contains("set -e"));
+    assert!(
+        rb.find("switch --rollback").unwrap() < rb.find("checkout -- tentacle-pin.json").unwrap()
+    );
+}
+
+// ---- review fixes: the HA approval cannot be forged ----
+
+#[test]
+fn a_forged_or_relayed_approval_does_not_update_the_ha_app() {
+    // a lookalike question with a yes already on it exists before the updater asks
+    let mut fx = with_ha();
+    fx.answer = Some(Some("approve".into()));
+    let (cfg, st, clk) = setup("ha-forged");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
+    assert_eq!(fx.asked.len(), 1, "the updater asked for itself");
+    assert_eq!(fx.asked[0].len(), 32, "with a random nonce in the title");
+    assert!(!fx.touched("HA", "ha addons update"));
+    assert_eq!(st.ha_ask("DV-9", "0.1.8").as_deref(), Some("FT-9000"));
+
+    // an item that is not the updater's own
+    fx.answer = Some(Some("approve".into()));
+    fx.q_ours = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)));
+    assert!(
+        !fx.touched("HA", "ha addons update"),
+        "a lookalike was accepted"
+    );
+
+    // a relayed yes, or a yes from an agent: not owner proof
+    fx.q_ours = true;
+    fx.q_by_owner = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("not written by the owner"), "{w}");
+    assert!(
+        !fx.touched("HA", "ha addons update"),
+        "a relayed yes was accepted"
+    );
+
+    // the owner's own yes on the updater's own question does it
+    fx.q_by_owner = true;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+}
+
+// ---- review fixes: the tag is trusted by commit ----
+
+#[test]
+fn the_checks_all_use_the_one_commit_the_tag_resolved_to() {
+    let gh = Gh::good();
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("sha-once");
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    assert_eq!(r.refused, None);
+    let shas = gh.shas.borrow();
+    // on-main check, three attestations, install.sh at the tag
+    assert!(shas.len() >= 5, "{shas:?}");
+    assert!(shas.iter().all(|s| s == SHA), "{shas:?}");
+}
+
+#[test]
+fn a_tag_that_moves_during_the_checks_is_refused() {
+    let gh = Gh {
+        moves: true,
+        ..Gh::good()
+    };
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("sha-moves");
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    assert!(r.refused.unwrap().contains("moved"), "refused");
+    assert!(fx.log.is_empty(), "a device was touched");
 }

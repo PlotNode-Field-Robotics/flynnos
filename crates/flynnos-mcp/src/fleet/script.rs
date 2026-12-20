@@ -148,12 +148,20 @@ D="$W/{dir}/dist"
     )
 }
 
+/// Printed by the install once `tentacle.prev` holds the version that was
+/// running. Without it a failed install changed nothing, and nothing is
+/// rolled back.
+pub const PREV_SAVED: &str = "FLEET_PREV_SAVED";
+
 /// Install on plain systemd Linux (`pikvm = false`) or a read-only-root
 /// PiKVM (`pikvm = true`: `rw` first, and `ro` again on every exit).
 pub fn install(i: &Install, pikvm: bool) -> String {
     let mut s = fetch_and_check(i, pikvm);
     s.push_str(
-        r#"[ ! -x /usr/local/bin/tentacle ] || sudo -n cp -p /usr/local/bin/tentacle /usr/local/bin/tentacle.prev
+        r#"if [ -x /usr/local/bin/tentacle ]; then
+  sudo -n cp -p /usr/local/bin/tentacle /usr/local/bin/tentacle.prev
+  echo FLEET_PREV_SAVED
+fi
 cd /etc/tentacle
 args=(--tarball "$W/$F" --sums "$W/SHA256SUMS" --attested-elsewhere)
 [ ! -f /etc/tentacle/tentacle.toml ] || args+=(--config /etc/tentacle/tentacle.toml)
@@ -198,8 +206,11 @@ pub fn parse_health(out: &str) -> Health {
     h
 }
 
-/// Put `tentacle.prev` back and restart (PiKVM: inside `rw` ... `ro`).
-pub fn rollback(pikvm: bool) -> String {
+/// Put `tentacle.prev` back and restart (PiKVM: inside `rw` ... `ro`). It
+/// refuses (exit 6) unless `tentacle.prev` is exactly `expect`, the version
+/// that was running before the install: an older file left from some other
+/// update is never put over a working binary.
+pub fn rollback(pikvm: bool, expect: Version) -> String {
     let (rw, ro) = if pikvm {
         ("rw\ntrap 'ro' EXIT\n", "")
     } else {
@@ -209,6 +220,7 @@ pub fn rollback(pikvm: bool) -> String {
         r#"set -euo pipefail
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 [ -x /usr/local/bin/tentacle.prev ] || {{ echo 'no tentacle.prev to go back to' >&2; exit 5; }}
+[ "$(/usr/local/bin/tentacle.prev --version 2>/dev/null | head -n 1)" = 'tentacle {expect}' ] || {{ echo 'tentacle.prev is not {expect}: not restoring it' >&2; exit 6; }}
 {rw}sudo -n install -m 0755 /usr/local/bin/tentacle.prev /usr/local/bin/tentacle
 sudo -n systemctl restart tentacle
 {ro}"#
@@ -229,7 +241,7 @@ pub const NIXOS_DIR: &str = "/etc/nixos";
 /// Flynn's own half-finished edit and is never rebuilt.
 pub fn nix_dirty() -> String {
     format!(
-        "PATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n git -C {d} status --porcelain\n",
+        "PATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n git -C {d} status --porcelain -- . ':(exclude)tentacle-pin.json'\n",
         d = NIXOS_DIR
     )
 }
@@ -271,10 +283,11 @@ pub fn nix_switch(host: &str) -> String {
     )
 }
 
-/// Back to the older generation and the committed pin.
+/// Back to the older generation and the committed pin. The pin file is put
+/// back on every exit, also when `switch --rollback` fails.
 pub fn nix_rollback() -> String {
     format!(
-        "set -euo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n nixos-rebuild switch --rollback\nsudo -n git -C {d} checkout -- tentacle-pin.json\n",
+        "set -uo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nrc=0\nsudo -n nixos-rebuild switch --rollback || rc=$?\nsudo -n git -C {d} checkout -- tentacle-pin.json || {{ echo 'the pin file could not be put back' >&2; [ \"$rc\" != 0 ] || rc=7; }}\nexit \"$rc\"\n",
         d = NIXOS_DIR
     )
 }
@@ -397,9 +410,32 @@ mod tests {
         let rw = s.find("\nrw\n").unwrap();
         let trap = s.find("trap cleanup EXIT").unwrap();
         assert!(trap < rw, "the ro trap is set before rw");
-        let r = rollback(true);
+        let r = rollback(true, Version(0, 3, 21));
         assert!(r.contains("rw\ntrap 'ro' EXIT"));
-        assert!(!rollback(false).contains("rw"));
+        assert!(!rollback(false, Version(0, 3, 21)).contains("rw"));
+    }
+
+    #[test]
+    fn the_prev_copy_is_announced_and_rollback_checks_it() {
+        let s = install(&inst(), false);
+        let copy = s.find("tentacle.prev").unwrap();
+        let said = s.find("echo FLEET_PREV_SAVED").unwrap();
+        let run = s.find("sudo -n bash \"$D/install.sh\"").unwrap();
+        assert!(copy < said && said < run);
+        assert!(PREV_SAVED == "FLEET_PREV_SAVED");
+        for pikvm in [false, true] {
+            let r = rollback(pikvm, Version(0, 3, 21));
+            let guard = r.find("'tentacle 0.3.21' ] ||").unwrap();
+            let put = r.find("install -m 0755").unwrap();
+            assert!(guard < put, "the version check comes first");
+            assert!(r.contains("exit 6"));
+            if pikvm {
+                assert!(
+                    guard < r.find("\nrw\n").unwrap(),
+                    "no rw for a refused rollback"
+                );
+            }
+        }
     }
 
     #[test]
@@ -447,6 +483,9 @@ mod tests {
         assert!(nix_switch("falcon").contains("nixos-rebuild switch --flake"));
         let r = nix_rollback();
         assert!(r.contains("switch --rollback") && r.contains("checkout -- tentacle-pin.json"));
+        // the checkout runs even when the rollback fails: no `set -e`
+        assert!(!r.contains("set -e") && r.contains("|| rc=$?"));
+        assert!(nix_dirty().contains("exclude)tentacle-pin.json"));
         assert!(nix_commit(Version(0, 3, 22)).contains("commit"));
         assert_eq!(nix_host("Falcon").as_deref(), Some("falcon"));
         assert_eq!(nix_host("a b"), None);

@@ -7,7 +7,7 @@
 
 use super::release::{self, Github, Verified, Version};
 use super::script::{self, Install, Kind};
-use super::state::State;
+use super::state::{Pending, State};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -51,6 +51,11 @@ pub struct Hb {
 pub struct Question {
     pub id: String,
     pub answer: Option<String>,
+    /// This updater created the item (its own question, not a lookalike).
+    pub ours: bool,
+    /// The answer was written by the owner role (FlynnOS marks the writer's
+    /// role on the change); a relayed or agent answer is not.
+    pub by_owner: bool,
 }
 
 /// Everything the updater needs from FlynnOS.
@@ -61,13 +66,17 @@ pub trait Flynn {
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String>;
     fn status_update(&mut self, key: &str, title: &str, body: &str) -> Result<(), String>;
     fn comment(&mut self, key: &str, ticket: &str, body: &str) -> Result<(), String>;
-    fn question(&mut self, token: &str) -> Result<Option<Question>, String>;
-    fn ask(&mut self, key: &str, token: &str, subject: &str, body: &str) -> Result<(), String>;
+    /// The question item with this id, if it exists and is a question.
+    fn question(&mut self, id: &str) -> Result<Option<Question>, String>;
+    /// Ask Flynn; the id of the question item that was created.
+    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<String, String>;
 }
 
 pub trait Clock {
     fn now_ms(&self) -> i64;
     fn sleep(&self, secs: u64);
+    /// Random hex that nobody could have guessed.
+    fn nonce(&self) -> String;
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +178,14 @@ impl Report {
             .collect()
     }
 
+    fn line_rows(&self) -> String {
+        self.rows
+            .iter()
+            .map(|r| format!("{}: {:?}", r.name, r.outcome))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// One line for the journal.
     pub fn line(&self) -> String {
         if let Some(r) = &self.refused {
@@ -202,6 +219,7 @@ struct Ctx<'a> {
     flynn: &'a mut dyn Flynn,
     clock: &'a dyn Clock,
     v: &'a Verified,
+    state: &'a State,
 }
 
 fn clean(s: &str, max: usize) -> String {
@@ -234,6 +252,39 @@ pub fn run_once(
         return rep;
     };
     rep.version = Some(v);
+    // a device that was left mid-install is looked at first, even for a
+    // halted version, and the rollout does not move on while it is unsure
+    if !cfg.dry_run
+        && !state.pending_devices().is_empty()
+        && let Ok(devs) = flynn.devices()
+    {
+        let mut blocked = false;
+        for id in state.pending_devices() {
+            let Some(d) = devs.iter().find(|d| d.id == id) else {
+                blocked = true;
+                continue;
+            };
+            let outcome = recover(cfg, flynn, clock, state, d);
+            let unresolved = !matches!(outcome, Outcome::Current);
+            if matches!(outcome, Outcome::Failed(_)) {
+                rep.halted = true;
+            }
+            blocked |= unresolved;
+            rep.rows.push(Row {
+                name: d.name.clone(),
+                outcome,
+            });
+        }
+        if blocked {
+            rep.refused = Some(format!(
+                "a device was left mid-install and is not settled; no other device is touched ({})",
+                clean(&rep.line_rows(), 300)
+            ));
+            return rep;
+        }
+        rep.rows.clear();
+        rep.halted = false;
+    }
     if let Some(why) = state.halted(v) {
         rep.refused = Some(format!(
             "{v} is halted ({}); the next release is tried by itself, or delete halted-{v} in the state folder",
@@ -283,6 +334,7 @@ pub fn run_once(
             flynn: &mut *flynn,
             clock,
             v: &verified,
+            state,
         };
         let outcome = update_device(&mut cx, d);
         let bad = matches!(outcome, Outcome::Failed(_));
@@ -381,6 +433,18 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         },
         pikvm,
     );
+    // "install started": if the device goes off in the middle, the next
+    // contact checks it and puts `have` back when it is not healthy
+    if let Err(e) = cx.state.set_pending(
+        &d.id,
+        &Pending {
+            target: cx.v.version,
+            prev: have,
+            pikvm,
+        },
+    ) {
+        return Outcome::Unreachable(format!("cannot record the install start: {e}"));
+    }
     let started = cx.clock.now_ms();
     let res = run(
         cx,
@@ -389,52 +453,165 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         &format!("tentacle update to {}", cx.v.version),
         20,
     );
-    let why = match res {
-        Err(RunErr::Off(m)) => return Outcome::Waiting(format!("went off: {}", clean(&m, 80))),
+    // (why it failed, whether tentacle.prev now holds `have`)
+    let (why, prev_saved) = match res {
+        Err(RunErr::Off(m)) => {
+            // the pending record stays: the next contact settles it
+            return Outcome::Waiting(format!(
+                "went off during the install ({}); checked and put back if needed at the next contact",
+                clean(&m, 80)
+            ));
+        }
         // the connection broke: it may still be running; look at the device
-        Err(RunErr::Other(m)) => Some(format!(
-            "the install command did not finish: {}",
-            clean(&m, 120)
-        )),
-        Ok(o) if !o.ok() => Some(format!(
-            "install exit {}: {}",
-            o.exit,
-            clean(o.stderr.lines().last().unwrap_or(""), 160)
-        )),
-        Ok(_) => None,
+        Err(RunErr::Other(m)) => (
+            Some(format!(
+                "the install command did not finish: {}",
+                clean(&m, 120)
+            )),
+            true,
+        ),
+        Ok(o) if !o.ok() => (
+            Some(format!(
+                "install exit {}: {}",
+                o.exit,
+                clean(o.stderr.lines().last().unwrap_or(""), 160)
+            )),
+            o.stdout.contains(script::PREV_SAVED),
+        ),
+        Ok(_) => (None, true),
     };
     let why = match why {
         Some(w) => Some(w),
         None => check_health(cx, d, Some(started), false).err(),
     };
     let Some(why) = why else {
+        cx.state.clear_pending(&d.id);
         return Outcome::Updated(have.to_string());
     };
-    // put the old one back, then say so
+    if !prev_saved {
+        // it stopped before tentacle.prev was refreshed: nothing was changed,
+        // so there is nothing to put back (and no old file to put over it)
+        cx.state.clear_pending(&d.id);
+        let note = "nothing was changed on the device; no rollback";
+        ticket_failure(cx, d, &why, note);
+        return Outcome::Failed(format!("{why}; {note}"));
+    }
+    let note = restore_std(cx, d, pikvm, have);
+    ticket_failure(cx, d, &why, &note);
+    Outcome::Failed(format!("{why}; {note}"))
+}
+
+/// Put `have` back from `tentacle.prev` (which must be `have`). The pending
+/// record is cleared once that worked, or was refused as unsafe.
+fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> String {
     let rb = run(
         cx,
         d,
-        &script::rollback(pikvm),
+        &script::rollback(pikvm, have),
         "tentacle update failed: restore tentacle.prev",
         5,
     );
-    let rb_note = match rb {
-        Ok(o) if o.ok() => "tentacle.prev was restored".to_owned(),
-        Ok(o) => format!(
-            "RESTORE FAILED (exit {}): {}",
-            o.exit,
-            clean(o.stderr.lines().last().unwrap_or(""), 120)
-        ),
-        Err(RunErr::Off(m) | RunErr::Other(m)) => format!("RESTORE FAILED: {}", clean(&m, 120)),
+    match rb {
+        Ok(o) if o.ok() => {
+            cx.state.clear_pending(&d.id);
+            "tentacle.prev was restored".to_owned()
+        }
+        Ok(o) => {
+            if o.exit == 5 || o.exit == 6 {
+                // refused: tentacle.prev is missing or not `have`; nothing was
+                // overwritten, and trying again would refuse again
+                cx.state.clear_pending(&d.id);
+            }
+            format!(
+                "RESTORE FAILED (exit {}): {}",
+                o.exit,
+                clean(o.stderr.lines().last().unwrap_or(""), 120)
+            )
+        }
+        Err(RunErr::Off(m) | RunErr::Other(m)) => {
+            format!("RESTORE FAILED: {}", clean(&m, 120))
+        }
+    }
+}
+
+/// A device that was left mid-install by an earlier run. Healthy on the new
+/// version: settled. Back on its old version: settled, the normal flow
+/// tries again. Anything else: put the old one back, ticket it and halt the
+/// release. Off or unreachable: still unsettled.
+fn recover(
+    cfg: &Config,
+    flynn: &mut dyn Flynn,
+    clock: &dyn Clock,
+    state: &State,
+    d: &Dev,
+) -> Outcome {
+    let Some(p) = state.pending(&d.id) else {
+        return Outcome::Current;
     };
-    ticket_failure(cx, d, &why, &rb_note);
-    Outcome::Failed(format!("{why}; {rb_note}"))
+    // only the target version and the trust-free parts are used here
+    let stub = Verified {
+        version: p.target,
+        sha: Default::default(),
+        install_sh: String::new(),
+        dir: PathBuf::new(),
+    };
+    let mut cx = Ctx {
+        cfg,
+        flynn,
+        clock,
+        v: &stub,
+        state,
+    };
+    let hl = match run(
+        &mut cx,
+        d,
+        &script::health(),
+        "tentacle update: settle an install left half done",
+        2,
+    ) {
+        Ok(o) => script::parse_health(&o.stdout),
+        Err(RunErr::Off(m)) => {
+            return Outcome::Waiting(format!(
+                "still off after an install was started ({}): not moving on",
+                clean(&m, 80)
+            ));
+        }
+        Err(RunErr::Other(m)) => return Outcome::Unreachable(clean(&m, 120)),
+    };
+    if hl.active && hl.version == Some(p.prev) && hl.version != Some(p.target) {
+        // the install never took: the old one is running, nothing to undo
+        state.clear_pending(&d.id);
+        return Outcome::Current;
+    }
+    match check_health_for(&mut cx, d, p.target, None, false) {
+        Ok(()) => {
+            state.clear_pending(&d.id);
+            Outcome::Current
+        }
+        Err(why) => {
+            let why = format!("the install of {} was left half done: {why}", p.target);
+            let note = restore_std(&mut cx, d, p.pikvm, p.prev);
+            ticket_failure(&mut cx, d, &why, &note);
+            let _ = state.halt(p.target, &format!("{}: {why}; {note}", d.name));
+            Outcome::Failed(format!("{why}; {note}"))
+        }
+    }
 }
 
 /// Poll until the Tentacle is active, runs the release and Kora has a fresh
 /// heartbeat from it. `since`: the heartbeat must also be newer than this.
 /// `once`: look once, do not wait.
 fn check_health(cx: &mut Ctx, d: &Dev, since: Option<i64>, once: bool) -> Result<(), String> {
+    check_health_for(cx, d, cx.v.version, since, once)
+}
+
+fn check_health_for(
+    cx: &mut Ctx,
+    d: &Dev,
+    target: Version,
+    since: Option<i64>,
+    once: bool,
+) -> Result<(), String> {
     let deadline = cx.clock.now_ms() + (cx.cfg.health_wait_s as i64) * 1000;
     let mut last: String;
     loop {
@@ -443,20 +620,20 @@ fn check_health(cx: &mut Ctx, d: &Dev, since: Option<i64>, once: bool) -> Result
                 let h = script::parse_health(&o.stdout);
                 if !h.active {
                     last = "the service is not active".into();
-                } else if h.version != Some(cx.v.version) {
+                } else if h.version != Some(target) {
                     last = format!(
                         "the binary says {}, not {}",
                         h.version
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "nothing".into()),
-                        cx.v.version
+                        target
                     );
                 } else {
                     match cx.flynn.heartbeat(&d.id) {
                         Ok(Some(hb)) => {
                             let fresh = hb.age_s <= cx.cfg.hb_max_age_s
                                 && since.is_none_or(|s| hb.age_s * 1000 <= cx.clock.now_ms() - s);
-                            if hb.version == cx.v.version.to_string() && fresh {
+                            if hb.version == target.to_string() && fresh {
                                 return Ok(());
                             }
                             last = format!(
@@ -655,11 +832,44 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         }
         return Outcome::Updated(have.to_string());
     };
-    let rb = match run(cx, d, &script::nix_rollback(), "tentacle update failed: switch --rollback", 40) {
-        Ok(o) if o.ok() => "rolled back with nixos-rebuild switch --rollback; the pin was restored with git checkout".to_owned(),
-        Ok(o) => format!("ROLLBACK FAILED (exit {})", o.exit),
-        Err(RunErr::Off(m) | RunErr::Other(m)) => format!("ROLLBACK FAILED: {}", clean(&m, 100)),
+    let (rb, rb_ok) = match run(
+        cx,
+        d,
+        &script::nix_rollback(),
+        "tentacle update failed: switch --rollback",
+        40,
+    ) {
+        Ok(o) if o.ok() => (
+            "rolled back with nixos-rebuild switch --rollback; the pin was restored with git checkout".to_owned(),
+            true,
+        ),
+        Ok(o) => (
+            format!(
+                "ROLLBACK FAILED (exit {}): {}",
+                o.exit,
+                clean(o.stderr.lines().last().unwrap_or(""), 120)
+            ),
+            false,
+        ),
+        Err(RunErr::Off(m) | RunErr::Other(m)) => {
+            // the pin file may still be changed; the next run ignores that
+            // one file when it checks for Flynn's own edits, and rewrites it
+            (format!("ROLLBACK FAILED: {}", clean(&m, 100)), false)
+        }
     };
+    if !rb_ok {
+        let key = format!("tentacle-update-rollback-failed-{}-{}", cx.v.version, d.id);
+        let _ = cx.flynn.file_ticket(
+            &key,
+            &clean(&format!("{}: NixOS rollback FAILED after tentacle {}", d.name, cx.v.version), 80),
+            &format!(
+                "The pinned tentacle {v} was not healthy on {name} and `nixos-rebuild switch --rollback` did not succeed: {rb}. The machine may still be on the new generation; check it by hand (boot menu has the older one) and `git -C /etc/nixos status` for tentacle-pin.json. Parent: {epic}.",
+                v = cx.v.version,
+                name = d.name,
+                epic = cx.cfg.epic
+            ),
+        );
+    }
     ticket_failure(cx, d, &why, &rb);
     Outcome::Failed(format!("{why}; {rb}"))
 }
@@ -739,44 +949,80 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         return Outcome::Current;
     }
     // Restarting the app needs Flynn's yes: a question with one tap in Portal.
-    let token = format!("tfu-{}-{latest}", d.id);
-    match cx.flynn.question(&token) {
-        Err(e) => {
-            return Outcome::Unreachable(format!("cannot read the question: {}", clean(&e, 100)));
-        }
-        Ok(None) => {
+    // Only the question this updater created itself counts (its id is kept
+    // in the state folder, and its title carries a random nonce), and only an
+    // answer the owner role wrote: a lookalike question, a relayed yes or an
+    // answer from anyone else is ignored.
+    match cx.state.ha_ask(&d.id, &latest) {
+        None => {
             if cx.cfg.dry_run {
                 return Outcome::Waiting("dry run: would ask Flynn".into());
             }
+            let nonce = cx.clock.nonce();
             let subject = clean(
-                &format!("Update HA Tentacle app to {latest}? Restarts the app. [{token}]"),
+                &format!("Update HA Tentacle app to {latest}? Restarts the app. [{nonce}]"),
                 80,
             );
             let body = format!(
                 "The Tentacle app on {} can update from {have} to {latest} (Supervisor store). Updating restarts the app only, not Home Assistant. The updater does it after you answer approve; any other answer leaves it as it is. Parent: {}.",
                 d.name, cx.cfg.epic
             );
-            let key = format!("tentacle-update-ask-{token}");
-            return match cx.flynn.ask(&key, &token, &subject, &body) {
-                Ok(()) => Outcome::Waiting(format!("asked Flynn to approve {have} to {latest}")),
+            let key = format!("tentacle-update-ask-{}-{latest}-{nonce}", d.id);
+            return match cx.flynn.ask(&key, &nonce, &subject, &body) {
+                Ok(id) => match cx.state.set_ha_ask(&d.id, &latest, &id) {
+                    Ok(()) => {
+                        Outcome::Waiting(format!("asked Flynn to approve {have} to {latest}"))
+                    }
+                    Err(e) => Outcome::Unreachable(format!("asked, but cannot keep its id: {e}")),
+                },
                 Err(e) => Outcome::Unreachable(format!("cannot ask Flynn: {}", clean(&e, 100))),
             };
         }
-        Ok(Some(q)) => {
-            let a = q.answer.unwrap_or_default().trim().to_ascii_lowercase();
-            if a.is_empty() {
-                return Outcome::Waiting(format!(
-                    "waiting for Flynn's tap on {} ({have} to {latest})",
-                    q.id
+        Some(id) => match cx.flynn.question(&id) {
+            Err(e) => {
+                return Outcome::Unreachable(format!(
+                    "cannot read the question: {}",
+                    clean(&e, 100)
                 ));
             }
-            if !(a.starts_with("approve") || a == "yes") {
+            Ok(None) => {
                 return Outcome::Waiting(format!(
-                    "Flynn answered {}: not updating {have} to {latest}",
-                    q.id
+                    "the question {id} is gone; not updating {have} to {latest}"
                 ));
             }
-        }
+            Ok(Some(q)) => {
+                let a = q
+                    .answer
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if a.is_empty() {
+                    return Outcome::Waiting(format!(
+                        "waiting for Flynn's tap on {} ({have} to {latest})",
+                        q.id
+                    ));
+                }
+                if !q.ours || q.id != id {
+                    return Outcome::Waiting(format!(
+                        "{} is not the question this updater asked; ignored",
+                        clean(&q.id, 20)
+                    ));
+                }
+                if !q.by_owner {
+                    return Outcome::Waiting(format!(
+                        "the answer on {} was not written by the owner (relayed or from an agent); ignored",
+                        q.id
+                    ));
+                }
+                if !(a.starts_with("approve") || a == "yes") {
+                    return Outcome::Waiting(format!(
+                        "Flynn answered {}: not updating {have} to {latest}",
+                        q.id
+                    ));
+                }
+            }
+        },
     }
     if cx.cfg.dry_run {
         return Outcome::Waiting("dry run: approved, would update".into());
