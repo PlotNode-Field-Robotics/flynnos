@@ -273,6 +273,8 @@ struct Patterns {
     short_password: Regex,
     password_command: Regex,
     space_password_command: Regex,
+    nested_tail: Regex,
+    bare_userinfo: Regex,
     placeholder: Regex,
     email: Regex,
     home: Regex,
@@ -362,7 +364,20 @@ fn patterns() -> &'static Patterns {
             )),
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
-            flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
+            flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
+            // What follows a secret key's bare value when that value is
+            // itself a key (`secret=api_key="x"`: the value `api_key=` ends
+            // at the quote): an optional separator and a quoted value, the
+            // quoted forms of `value` above.
+            nested_tail: r(
+                r#"\A([ \t]*[:=])?[ \t]*(?:\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|["'][^\s"']{1,256})"#,
+            ),
+            // `<userinfo>@host.domain` with no scheme, the user part
+            // including `/` (a base64 credential): judged in code like the
+            // user part of a URL (`scrub_url_run`).
+            bare_userinfo: r(
+                r#"(^|[\s"'(\[{,;=])([A-Za-z0-9+/_\-.%]{8,512}={0,2})@([A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+)"#,
+            ),
             // `with password VALUE` in prose (judged in code, `prose_value`).
             prose: r(
                 r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{8,256})"#,
@@ -698,6 +713,17 @@ impl Scrubber {
         // scrubber so they stay stable.
         let mut fold_opened_pem = false;
         if depth < MAX_DEPTH && needs_decode(&s) {
+            // A long word of Latin letters mixed with Cyrillic or Greek
+            // look-alikes and digits is a secret dressed up to pass the
+            // judges, which see the look-alikes as other characters; a word
+            // in one script is text and stays (FT-1231).
+            if !s.is_ascii() {
+                let mut mixed = 0u32;
+                if let Some(cut) = cut_mixed_script(&s, &mut mixed) {
+                    s = cut;
+                    red.add("high_entropy", mixed);
+                }
+            }
             let mut inner = Scrubber {
                 config: self.config.clone(),
                 v4: std::mem::take(&mut self.v4),
@@ -813,6 +839,24 @@ impl Scrubber {
                 None => Scan::Resume(m.end()),
             }
         });
+        // A base64 credential with a `/` in it in front of a host, no
+        // scheme (`<base64>@host.example`): the e-mail rule would take only
+        // the part after the `/` and leave the rest. Judged like the user
+        // part of a URL (FT-1231).
+        s = scan(&p.bare_userinfo, &s, |c| {
+            let (Some(m), Some(lead), Some(user), Some(host)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            if !user.as_str().contains('/') {
+                return Scan::Resume(m.start() + 1);
+            }
+            match scrub_url_run(user.as_str(), true, &mut n, depth) {
+                Some(clean) => Scan::Replace(format!("{}{clean}@{}", lead.as_str(), host.as_str())),
+                None => Scan::Resume(m.start() + 1),
+            }
+        });
         red.add("url_credentials", n);
 
         // 4. known token shapes, also glued to a short option.
@@ -922,7 +966,28 @@ impl Scrubber {
             // `credentials: --password x`: the value of the key is a flag
             // that takes a secret, and the flag rule below cuts what it
             // takes; cutting the flag here would leave the secret behind.
-            if flag_takes_secret(&s, val.as_str(), val.end()) {
+            // The flag rule needs a space in front of the flag and a closed
+            // quote, so two shapes are cut here: `credentials:--password x`
+            // (glued) and `credentials: --password "x` (an opening quote
+            // never closed), to the end of the value or of the token
+            // (FT-1230).
+            if let Some(vs) = flag_takes_secret(&s, val.as_str(), val.end()) {
+                let glued = !sep.as_str().ends_with([' ', '\t']);
+                if let Some((text, end)) = cut_flag_value(&s, vs, glued)
+                    && !is_placeholder(unquote(&s[vs..end]))
+                {
+                    n += 1;
+                    return Scan::ReplaceTo(
+                        format!(
+                            "{}{}{}{}{text}",
+                            key.as_str(),
+                            sep.as_str(),
+                            val.as_str(),
+                            &s[val.end()..vs]
+                        ),
+                        end,
+                    );
+                }
                 return Scan::Resume(val.start());
             }
             if !secret_name(key.as_str()) || is_placeholder(unquote(val.as_str())) {
@@ -953,6 +1018,12 @@ impl Scrubber {
                 });
             }
             n += 1;
+            // `secret=api_key="x"`: the value is itself a key and the quote
+            // ends the pattern's value; the quoted value goes with it
+            // (FT-1231).
+            if let Some(end) = nested_end(&s, val.as_str(), val.end()) {
+                return Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end);
+            }
             Scan::ReplaceTo(
                 format!(
                     "{}{}{}",
@@ -1293,16 +1364,84 @@ fn value_end(s: &str, end: usize, val: &str) -> usize {
 
 /// Is `val` (a key's value, ending at `end` in `s`) a flag that takes a
 /// secret (`--password`, `-token`, not `--password-file`) with a value after
-/// it (`--password x`)?
-fn flag_takes_secret(s: &str, val: &str, end: usize) -> bool {
+/// it (`--password x`)? The offset where that value starts, if so.
+fn flag_takes_secret(s: &str, val: &str, end: usize) -> Option<usize> {
     let name = val.trim_start_matches('-');
     let dashes = val.len() - name.len();
     if !(1..=2).contains(&dashes) || !secret_name(name) {
-        return false;
+        return None;
     }
     let rest = s.get(end..).unwrap_or("");
     let value = rest.trim_start_matches([' ', '\t']);
-    value.len() < rest.len() && value.starts_with(|c: char| !c.is_whitespace() && c != '-')
+    (value.len() < rest.len() && value.starts_with(|c: char| !c.is_whitespace() && c != '-'))
+        .then(|| end + rest.len() - value.len())
+}
+
+/// The value of a secret flag starting at `at` (see [`flag_takes_secret`])
+/// when it is one the flag rule misses, as its redacted text and where it
+/// ends: a quote that is never closed, cut to the end of the token, or any
+/// value when the flag is `glued` to its key (`credentials:--password x`).
+/// `None` leaves the value to the flag rule.
+fn cut_flag_value(s: &str, at: usize, glued: bool) -> Option<(String, usize)> {
+    let v = &s[at..];
+    let first = v.chars().next()?;
+    if matches!(first, '"' | '\'') {
+        return match closing_quote(v, first) {
+            // A closed quote is the flag rule's, unless the flag is glued.
+            Some(i) if glued => Some((format!("{first}<secret>{first}"), at + i + 1)),
+            Some(_) => None,
+            None => {
+                let rest = &v[1..];
+                let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                Some((format!("{first}<secret>"), at + 1 + len))
+            }
+        };
+    }
+    if !glued {
+        return None;
+    }
+    let len = v
+        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .unwrap_or(v.len());
+    Some(("<secret>".to_string(), at + len))
+}
+
+/// The offset of the quote that closes the one `v` starts with, on the same
+/// line and within the pattern's cap; `\` escapes in a double-quoted string.
+fn closing_quote(v: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in v.char_indices().skip(1).take(1025) {
+        if c == '\n' {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Where the quoted value that follows a secret key's bare value ends, when
+/// that value is itself a key (`secret=api_key="x"`: `val` is `api_key=`,
+/// ending at `end` in `s`).
+fn nested_end(s: &str, val: &str, end: usize) -> Option<usize> {
+    if val.starts_with(['"', '\'', '\\']) {
+        return None;
+    }
+    // Inside a JSON string the quote after the key is escaped, and the
+    // backslash is part of the bare value (`api_key=\"x\"`).
+    let core = val.trim_end_matches('\\');
+    let from = end - (val.len() - core.len());
+    let m = patterns().nested_tail.captures(s.get(from..)?)?;
+    // Either the value ends in a separator or one comes before the quote.
+    if !core.ends_with(['=', ':']) && m.get(1).is_none() {
+        return None;
+    }
+    Some(from + m.get(0)?.end())
 }
 
 /// Longest key name the key/value pattern matches, in bytes (its names
@@ -2103,6 +2242,52 @@ fn fold_char(c: char) -> Option<char> {
         '\u{0396}' => 'Z',
         _ => c,
     })
+}
+
+/// Fewest characters of a word that mixes Latin letters with look-alikes
+/// (see [`cut_mixed_script`]).
+const MIXED_WORD_MIN: usize = 16;
+
+/// `s` with each run of letters, digits, `-` and `_` that holds a mixed-script
+/// word replaced by `<secret>`: a word (letters and digits, no separator) of
+/// [`MIXED_WORD_MIN`] or more characters with a Latin letter, a look-alike
+/// letter from [`fold_char`] and a digit. `None` when there is none.
+fn cut_mixed_script(s: &str, n: &mut u32) -> Option<String> {
+    let in_run = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut rest = s;
+    while let Some(start) = rest.find(in_run) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let len = tail.find(|c: char| !in_run(c)).unwrap_or(tail.len());
+        let run = &tail[..len];
+        if run.split(['-', '_']).any(mixed_word) {
+            out.push_str("<secret>");
+            *n += 1;
+            changed = true;
+        } else {
+            out.push_str(run);
+        }
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// Is `word` a long mix of Latin letters, look-alike letters and digits?
+fn mixed_word(word: &str) -> bool {
+    let (mut latin, mut alike, mut digit) = (false, false, false);
+    for c in word.chars() {
+        if c.is_ascii_alphabetic() {
+            latin = true;
+        } else if c.is_ascii_digit() {
+            digit = true;
+        } else if fold_char(c).is_some_and(|f| f != c && f.is_ascii_alphabetic()) {
+            alike = true;
+        }
+    }
+    latin && alike && digit && word.chars().count() >= MIXED_WORD_MIN
 }
 
 /// Is the word after `password`, `secret`, `token` or `api key` in prose
