@@ -51,6 +51,7 @@ pub mod glob;
 pub mod grant;
 pub mod hash;
 pub mod incident;
+pub mod logprefix;
 pub mod maintenance;
 pub mod pack;
 pub mod planner;

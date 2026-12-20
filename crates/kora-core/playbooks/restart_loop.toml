@@ -1,6 +1,6 @@
 # Starter playbook: restart_loop (Services). Design v2 section 4.
 [playbook.restart_loop]
-match     = { source = "systemd", template = "*Start request repeated too quickly*" }
+match     = { source = "systemd", words = ["start$|start request|restart$", "too quickly|too rapidly|too frequently|too soon|too often|too fast"] }
 confirm   = ["unit_restarts_above:{unit}:5"]
 severity  = "high"
 explain   = "{unit} is stuck in a restart loop: {message}"

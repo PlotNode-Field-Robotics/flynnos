@@ -1,6 +1,6 @@
 # Starter playbook: clock_jump (Network). FT-1171. Hand written. clock_drift covers the network source; this covers a jump in the journal.
 [playbook.clock_jump]
-match     = { source = "journal", template = "Clock change detected*" }
+match     = { source = "journal", words = ["clock change detected|clock-change detected|detected clock change|detected a clock change|time jumped"] }
 confirm   = ["clock_offset_above:1s"]
 severity  = "normal"
 explain   = "The clock jumped: {message}"

@@ -1,6 +1,6 @@
 # Starter playbook: pi_undervoltage (Raspberry Pi). Design v2 section 4.
 [playbook.pi_undervoltage]
-match     = { source = "kernel", template = "*Undervoltage detected*" }
+match     = { source = "kernel", words = ["undervoltage|under-voltage|under voltage|voltage too low|voltage below|voltage is below"] }
 confirm   = ["undervoltage:yes"]
 severity  = "normal"
 explain   = "The Pi's power supply sags: {message}"

@@ -17,7 +17,8 @@
 //! ```
 //!
 //! **match** (all given parts must hold): `source`; `template`, a glob
-//! ([`crate::glob`]) on the scrubbed message; `unit` and `container` globs;
+//! ([`crate::glob`]) on the scrubbed message (also tried on the line without a
+//! syslog, journal or dmesg prefix, see [`crate::logprefix`]); `unit` and `container` globs;
 //! `fields`, a table of globs on event fields; `device_role`, which must be
 //! one of the roles the caller gives for the device or the thing the event
 //! is about; `min_severity`; and `min_count` for bursts (the deduplicated
@@ -410,7 +411,16 @@ impl Match {
             None => true,
             Some(p) => val.is_some_and(|v| glob::matches(p, v)),
         };
-        if !glob_on(&self.template, Some(&e.message))
+        // A template is anchored at the start of the line, so it is also tried
+        // on the line without a syslog, journal or dmesg envelope in front.
+        let template_ok = match &self.template {
+            None => true,
+            Some(p) => {
+                glob::matches(p, &e.message)
+                    || crate::logprefix::strip(&e.message).is_some_and(|s| glob::matches(p, s))
+            }
+        };
+        if !template_ok
             || !glob_on(&self.unit, e.unit.as_deref())
             || !glob_on(&self.container, e.container.as_deref())
         {
@@ -692,7 +702,7 @@ pub const MAX_WORD_GROUPS: usize = 16;
 /// Most alternatives in one entry of `words` or `not_words`.
 pub const MAX_WORD_ALTS: usize = 32;
 /// Most alternatives in one entry once `vars` are expanded.
-pub const MAX_WORD_EXPANDED: usize = 64;
+pub const MAX_WORD_EXPANDED: usize = 96;
 /// Most values in one `vars` list.
 pub const MAX_VAR_VALUES: usize = 16;
 /// Longest single word.

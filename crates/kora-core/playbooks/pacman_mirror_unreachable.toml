@@ -1,6 +1,6 @@
 # Starter playbook: pacman_mirror_unreachable (Updates). FT-1171. Hand written.
 [playbook.pacman_mirror_unreachable]
-match     = { source = "journal", template = "*failed retrieving file*" }
+match     = { source = "journal", words = ["failed retrieving|error retrieving|failed to retrieve|could not retrieve|unable to retrieve|failed to fetch|could not fetch|unable to fetch|error fetching|failed downloading|failed to download", ".db|.pkg.tar|.sig|.files|retrieving file|pacman"] }
 severity  = "normal"
 explain   = "pacman could not download from its mirror: {message}"
 remedy    = ["record:pacman_mirror_unreachable"]
