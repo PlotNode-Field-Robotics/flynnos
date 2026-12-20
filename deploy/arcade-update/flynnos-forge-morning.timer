@@ -1,16 +1,19 @@
-# Runs flynnos-forge-morning.service after the Forge's morning workflow (13:20
-# UTC) and twice more as retries, in case the workflow ran late or the network
-# or flynnosd was down. A run for a date that is already done changes nothing.
+# Runs flynnos-forge-morning.service every hour (FT-1254): the Forge now runs rounds
+# back to back and writes a digest after each one, so each run imports the newest
+# digest if it is new (tickets for keys that never had one; one daily status update,
+# made by the first run from FORGE_DAILY_HOUR, default 06:00 local). A run with
+# nothing new changes nothing. It never starts in the 03:00 hour, when sea-backup
+# stops flynnosd. Times are the machine's local time, like flynnos-update.timer.
 #
 # SHIPS DISABLED: installing this file does not start it. Turn it on with
-# `sudo systemctl enable --now flynnos-forge-morning.timer`.
+# `sudo systemctl enable --now flynnos-forge-morning.timer`. (On ARCADE it is
+# already enabled; installing the new file and `daemon-reload` makes it hourly.)
 [Unit]
-Description=FlynnOS: check for the Forge morning note
+Description=FlynnOS: import the newest Forge digest
 
 [Timer]
-OnCalendar=*-*-* 14:30:00 UTC
-OnCalendar=*-*-* 17:30:00 UTC
-OnCalendar=*-*-* 21:30:00 UTC
+OnCalendar=*-*-* 00..02:07:00
+OnCalendar=*-*-* 04..23:07:00
 RandomizedDelaySec=120
 Persistent=true
 

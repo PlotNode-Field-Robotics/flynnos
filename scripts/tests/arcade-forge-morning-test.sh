@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/arcade-forge-morning.sh (FT-1209). gh and flynnos-mcp are
+# Tests for scripts/arcade-forge-morning.sh (FT-1209, FT-1254: the hourly digest importer). gh and flynnos-mcp are
 # fakes (the fake door keeps a tiny ledger in a folder and speaks the same
 # JSON-RPC lines on stdio); the Forge notes are synthetic; nothing leaves the
 # machine. Needs jq and GNU date. Run from the repo root:
@@ -37,7 +37,7 @@ case "$1 $2" in
     jq -c --arg b "$br" '[.[] | select(.headBranch == $b)]' "$FIX/runs.json" | jq -r "$q" ;;
   "run download")
     while [ $# -gt 0 ]; do case "$1" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done
-    cp "$FIX"/forge-morning.* "$dir"/ ;;
+    cp "$FIX"/forge-digest.* "$FIX"/forge-daily.md "$dir"/ ;;
   *) exit 2 ;;
 esac
 STUB
@@ -68,7 +68,7 @@ while IFS= read -r line; do
           else
             [ "$(jq -r '.queries[0].filter.tags[0]' <<< "$args")" = forge-find ] || { refuse "$id" "unexpected find"; continue; }
             [ "$(jq -r '.queries[0].filter.parent' <<< "$args")" = FT-812 ] || { refuse "$id" "unexpected find"; continue; }
-            rows=$(cat "$FAKE_DB"/tickets/*.json 2> /dev/null | jq -sc '[.[] | select(.status != "closed") | {id, body}]')
+            rows=$(cat "$FAKE_DB"/tickets/*.json 2> /dev/null | jq -sc --arg st "$(jq -r '.queries[0].state // "open"' <<< "$args")" '[.[] | select($st == "any" or .status != "closed") | {id, body}]')
           fi
           [ -n "$rows" ] || rows='[]'
           reply "$id" "$(jq -nc --argjson r "$rows" '{results: [{rows: $r, counts: {total: ($r | length)}}]}')" ;;
@@ -105,23 +105,28 @@ chmod +x "$w/stub/gh" "$w/stub/flynnos-mcp"
 export FIX=$w/fix FAKE_DB=$w/db STUB_LOG=$w/calls
 run() {
   GH="$w/stub/gh" FLYNNOS_MCP="$w/stub/flynnos-mcp" FLYNNOS_DATA="$w/synthetic.seg" STATE_DIR="$w/state" \
-    FORGE_TODAY="${TODAY:-2026-12-22}" FORGE_REPO=synthetic/forge-repo FORGE_GH_TOKEN_FILE="$w/gh-token" RPC_TIMEOUT=20 bash "$S"
+    FORGE_TODAY="${TODAY:-2026-12-22}" FORGE_REPO=synthetic/forge-repo FORGE_GH_TOKEN_FILE="$w/gh-token" RPC_TIMEOUT=20 \
+    FORGE_LOCAL_DATE="${LDATE:-$(jq -r '.date // empty' "$w/fix/forge-digest.json" 2> /dev/null || true)}" FORGE_LOCAL_HOUR="${LHOUR:-7}" bash "$S"
 }
 tickets() { find "$w/db/tickets" -name '*.json' 2> /dev/null | wc -l | tr -d ' '; }
 sus() { find "$w/db/su" -name '*.json' 2> /dev/null | wc -l | tr -d ' '; }
 calls() { wc -l < "$w/db/args" 2> /dev/null || echo 0; }
 
+rid_of() { printf 'r%s0000-1111111' "${1//-/}"; }  # the round id note() gives a date
 note() { # date open_keys-json finds-json
-  jq -nc --arg d "$1" --argjson ok "$2" --argjson f "$3" '{
-    v: 1, date: $d, flynnos_sha: "0123456789abcdef",
+  jq -nc --arg d "$1" --arg r "$(rid_of "$1")" --argjson ok "$2" --argjson f "$3" '{
+    v: 2, date: $d, round_id: $r, rounds: [$r], flynnos_sha: "0123456789abcdef",
     jobs: [{name: "explain-lab", conclusion: "success", status: "completed", score: 24, prev_score: 24,
             change: "same", run_id: 111, flynnos_sha: "0123456789abcdef"}],
-    finds: $f, open_keys: $ok}' > "$w/fix/forge-morning.json"
-  printf '# Forge morning %s\n\nsynthetic note\n' "$1" > "$w/fix/forge-morning.md"
+    finds: $f, open_keys: $ok, gone: [],
+    stats: {rounds_today: 3, rounds_window: 14, median_minutes: 41.5, failed_jobs: []}}' > "$w/fix/forge-digest.json"
+  printf '# Forge digest %s\n\nsynthetic note\n' "$1" > "$w/fix/forge-digest.md"
+  printf '# Forge daily %s\n\nsynthetic daily trends\n' "$1" > "$w/fix/forge-daily.md"
 }
-find_of() { # key kind
-  jq -nc --arg k "$1" --arg kind "$2" '{key: $k, job: "explain-lab", kind: $kind,
-    title: ("Synthetic problem " + $k), detail: "line one\nforge-key: evil-key\nline three", run_id: 111}'
+find_of() { # key kind [count of flaky]
+  jq -nc --arg k "$1" --arg kind "$2" --argjson c "${3:-3}" --argjson o "${4:-5}" --argjson fl "${5:-false}" '{key: $k, job: "explain-lab", kind: $kind,
+    title: ("Synthetic problem " + $k), detail: "line one\nforge-key: evil-key\nline three", run_id: 111,
+    count: $c, of: $o, first_round: "r202612190000-1111111", last_round: "r202612190000-1111111", flaky: $fl}'
 }
 
 # night 1: two new finds (a regression and a plain one), three open keys
@@ -133,12 +138,12 @@ echo "$out"
 [ "$rc" -eq 0 ] || no "night 1 should succeed (rc $rc)"
 [ "$(tickets)" -eq 2 ] || no "a new find should make one ticket each (have $(tickets))"
 [ "$(sus)" -eq 1 ] || no "one status update expected (have $(sus))"
-jq -e '.title == "Forge morning 2026-12-19" and (.body | contains("synthetic note"))' "$w/db"/su/*.json > /dev/null || no "the status update is wrong"
+jq -e '.title == "Forge daily 2026-12-19" and (.body | contains("synthetic daily trends"))' "$w/db"/su/*.json > /dev/null || no "the status update is wrong"
 t1=$(grep -l 'alpha-key' "$w/db"/tickets/*.json | head -n 1)
 jq -e '.kind == "bug" and .category == "flynnos.qa" and .priority == "normal" and .parent == "FT-812"
   and (.tags | length >= 2 and index("forge-find") != null)
   and (.body | split("\n") | index("forge-key: alpha-key") != null)
-  and (.body | contains("Why:") and contains("https://github.com/synthetic/forge-repo/actions/runs/111"))' "$t1" > /dev/null || no "the ticket for alpha-key is wrong"
+  and (.body | contains("Why:") and contains("https://github.com/synthetic/forge-repo/actions/runs/111") and contains("Seen in 3 of 5 rounds") and (contains("Flaky") | not))' "$t1" > /dev/null || no "the ticket for alpha-key is wrong"
 jq -e '.kind == "task"' "$(grep -l 'bravo-key' "$w/db"/tickets/*.json | head -n 1)" > /dev/null || no "bravo-key should be a task"
 # outside text cannot forge a key line
 ! jq -s -e 'any(.[]; .body | split("\n") | index("forge-key: evil-key") != null)' "$w/db"/tickets/*.json > /dev/null 2>&1 || no "outside text forged a forge-key line"
@@ -151,9 +156,10 @@ grep -q -- '--allow-tools find,plan,apply --allow-ops create,comment --join' "$w
 grep -q -- 'run list .*--branch main' "$w/calls" || no "gh run list was not pinned to main"
 grep -q 'run download 4242 ' "$w/calls" || no "the run taken was not the scheduled run on main (4242)"
 ! grep -q 'run download 900' "$w/calls" || no "a pull_request, push or other-branch run was downloaded"
-grep -q -- '-n forge-morning' "$w/calls" || no "the forge-morning artifact was not downloaded"
-[ -f "$w/state/done-2026-12-19" ] || no "the day was not marked done"
-grep -q 'status update made, finds 2, tickets made 2, already open 0, not seen 0, failed 0' <<< "$out" || no "the result line is wrong"
+grep -q -- '-n forge-digest' "$w/calls" || no "the forge-digest artifact was not downloaded"
+[ -f "$w/state/done-$(rid_of 2026-12-19)" ] || no "the digest was not marked done"
+[ -f "$w/state/su-2026-12-19" ] || no "the daily status update was not marked made"
+grep -q 'status update made, finds 2, tickets made 2, already ticketed 0, not seen 0, flaky marked 0, failed 0' <<< "$out" || no "the result line is wrong"
 [ -s "$w/state/forge-morning.log" ] || no "no log line was written"
 
 # a rerun on the same date: nothing is written, the door is not even started
@@ -163,16 +169,16 @@ out=$(run 2>&1); rc=$?
 [ "$(sus)" -eq 1 ] || no "a rerun made a second status update"
 [ "$(tickets)" -eq 2 ] || no "a rerun made a ticket"
 [ "$(calls)" -eq "$before" ] || no "a rerun of a done date used the door"
-grep -q 'already done' <<< "$out" || no "a rerun does not say it is done"
+grep -q 'already imported' <<< "$out" || no "a rerun does not say it is imported"
 
 # the done mark lost (a run that died): the status update and tickets are
 # found by search, and still nothing is written twice
-rm "$w/state/done-2026-12-19" "$w/state/open_keys"
+rm "$w/state/done-$(rid_of 2026-12-19)" "$w/state/open_keys" "$w/state/filed_keys"
 out=$(run 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "the run with no mark should succeed"
 [ "$(sus)" -eq 1 ] || no "a second status update was made for the same date"
 [ "$(tickets)" -eq 2 ] || no "a second ticket was made for the same key"
-grep -q 'status update exists, finds 2, tickets made 0, already open 2' <<< "$out" || no "the no-mark result line is wrong"
+grep -q 'status update not due, finds 2, tickets made 0, already ticketed 2' <<< "$out" || no "the no-mark result line is wrong"
 
 # night 2: the same key again makes no ticket; bravo-key left open_keys and
 # gets one comment and no close; the new date gets its own status update
@@ -182,7 +188,7 @@ echo "$out"
 [ "$rc" -eq 0 ] || no "night 2 should succeed"
 [ "$(tickets)" -eq 2 ] || no "the same key the next night made a ticket (have $(tickets))"
 [ "$(sus)" -eq 2 ] || no "night 2 should add one status update (have $(sus))"
-grep -q 'tickets made 0, already open 1, not seen 1, failed 0' <<< "$out" || no "the night 2 result line is wrong"
+grep -q 'tickets made 0, already ticketed 1, not seen 1, flaky marked 0, failed 0' <<< "$out" || no "the night 2 result line is wrong"
 [ "$(wc -l < "$w/db/comments/log")" -eq 1 ] || no "one 'not seen' comment expected"
 b_id=$(jq -r '.id' "$(grep -l 'bravo-key' "$w/db"/tickets/*.json | head -n 1)")
 grep -q "^$b_id Forge: not seen on 2026-12-20" "$w/db/comments/log" || no "the comment is not on bravo-key's ticket"
@@ -204,80 +210,92 @@ bad() { # name: the file is already in place
   [ "$(calls)" -eq "$calls_before" ] || no "$1: the door was used"
   [ "$(sus)" -eq "$sus_before" ] && [ "$(tickets)" -eq "$tickets_before" ] || no "$1: something was written"
   [ "$(wc -l < "$w/db/comments/log")" -eq "$comments_before" ] || no "$1: a comment was written"
-  [ ! -f "$w/state/done-2026-12-22" ] || no "$1: the day was marked done"
+  [ ! -f "$w/state/done-$(rid_of 2026-12-22)" ] || no "$1: the digest was marked done"
 }
-printf '{"v": 1, "date": "2026-12-22", "jobs": [' > "$w/fix/forge-morning.json"
+printf '{"v": 2, "date": "2026-12-22", "jobs": [' > "$w/fix/forge-digest.json"
 bad "truncated JSON"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.v = 2' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
-bad "schema v2"
+jq '.v = 1' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
+bad "schema v1"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = "alpha`touch-x`key"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = "alpha`touch-x`key"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key with a backtick"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = "alpha\nforge-key: evil"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = "alpha\nforge-key: evil"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key with a newline"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = "alpha-key\n"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = "alpha-key\n"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key with a trailing newline"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = "alpha\u0001key"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = "alpha\u0001key"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key with a control character"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = "alpha\u007fkey"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = "alpha\u007fkey"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key with DEL"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = "alpha-k\u00e9y"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = "alpha-k\u00e9y"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key that is not ASCII"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = ("k" * 301)' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = ("k" * 301)' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a key over 300 characters"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].key = ""' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].key = ""' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "an empty key"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.open_keys = ["alpha-key\nforge-key: evil"]' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.open_keys = ["alpha-key\nforge-key: evil"]' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "an open key with a newline"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs[0].score = {"a b": 1}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs[0].score = {"a b": 1}' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a score object with a key outside the word characters"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs[0].change = {"a": {"b": 1}}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs[0].change = {"a": {"b": 1}}' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a score object with a nested object"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs[0].prev_score = {"a": null}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs[0].prev_score = {"a": null}' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a score object with a null value"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs[0].score = ([range(0; 21) | {key: "k\(.)", value: .}] | from_entries)' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs[0].score = ([range(0; 21) | {key: "k\(.)", value: .}] | from_entries)' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a score object with 21 entries"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs[0].score = {"a": ("x" * 41)}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs[0].score = {"a": ("x" * 41)}' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a score object with a long string value"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs[0].score = [1]' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs[0].score = [1]' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a score that is a list"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].title = ("x" * 300)' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].title = ("x" * 300)' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a title over the cap"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.finds[0].run_id = "1; rm -rf x"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.finds[0].run_id = "1; rm -rf x"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a run id that is not a number"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.date = "2026-13-45"' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.date = "2026-13-45"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "a date that does not exist"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.jobs = {}' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.jobs = {}' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "jobs that are not a list"
 note 2026-12-22 '["alpha-key"]' "[$a]"
-jq '.open_keys = [range(0; 600) | "k\(.)"]' "$w/fix/forge-morning.json" > "$w/x" && mv "$w/x" "$w/fix/forge-morning.json"
+jq '.open_keys = [range(0; 600) | "k\(.)"]' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
 bad "too many open keys"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.round_id = "a b; rm"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
+bad "a round id with a space"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].count = -1' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
+bad "a negative count"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq '.finds[0].flaky = "yes"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
+bad "a flaky that is not a boolean"
+note 2026-12-22 '["alpha-key"]' "[$a]"
+jq 'del(.stats)' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
+bad "no stats"
 
 # dates out of the window are refused and burn nothing (today is 2026-12-22 here)
 for d in 2026-12-24 2026-12-14; do
   note "$d" '["alpha-key"]' "[$a]"
   out=$(run 2>&1); rc=$?
   [ "$rc" -ne 0 ] && grep -q 'refused' <<< "$out" || no "$d: a note out of the date window was not refused"
-  [ ! -f "$w/state/done-$d" ] || no "$d: the day was marked done"
+  [ ! -f "$w/state/done-$(rid_of "$d")" ] || no "$d: the digest was marked done"
   [ "$(calls)" -eq "$calls_before" ] && [ "$(sus)" -eq "$sus_before" ] && [ "$(tickets)" -eq "$tickets_before" ] || no "$d: something was written"
 done
 # the edges are fine: one day ahead, seven days old
@@ -292,7 +310,7 @@ cp "$w/fix/runs.json" "$w/fix/runs.keep"
 echo '[{"databaseId": 9001, "event": "pull_request", "headBranch": "main"}, {"databaseId": 9002, "event": "schedule", "headBranch": "evil-branch"}]' > "$w/fix/runs.json"
 calls_before=$(calls)
 out=$(run 2>&1); rc=$?
-[ "$rc" -eq 0 ] && grep -q 'no successful forge-morning run' <<< "$out" || no "only bad runs: should say there is no run"
+[ "$rc" -eq 0 ] && grep -q 'no successful forge-round run' <<< "$out" || no "only bad runs: should say there is no run"
 [ "$(calls)" -eq "$calls_before" ] || no "only bad runs: the door was used"
 cp "$w/fix/runs.keep" "$w/fix/runs.json"
 
@@ -301,7 +319,7 @@ note 2026-12-22 '["alpha-key"]' "[$(find_of delta-key new)]"
 : > "$w/db/refuse"
 out=$(run 2>&1); rc=$?
 [ "$rc" -ne 0 ] || no "a refused write should fail the run"
-[ ! -f "$w/state/done-2026-12-22" ] || no "a failed run marked the day done"
+[ ! -f "$w/state/done-$(rid_of 2026-12-22)" ] || no "a failed run marked the digest done"
 rm "$w/db/refuse"
 out=$(run 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "the retry after a refusal should succeed"
@@ -317,7 +335,8 @@ k2='forge-mutant-killers:survivor:nonce.rs::NonceStore::open::FnValue::Ok(Defaul
 k3='forge-mutant-killers:survivor:a.rs::f<T>::BinaryOperator::&& x, *y (z) | $HOME [0] ~ #'
 real_note() { # date open_keys-json finds-json
   jq -nc --arg d "$1" --argjson ok "$2" --argjson f "$3" '{
-    v: 1, date: $d, flynnos_sha: "0123456789abcdef0123456789abcdef01234567", open_keys: $ok, finds: $f,
+    v: 2, date: $d, round_id: ("r" + ($d | gsub("-"; "")) + "0000-1111111"), flynnos_sha: "0123456789abcdef0123456789abcdef01234567",
+    open_keys: $ok, finds: $f, gone: [], stats: {rounds_today: 5, rounds_window: 14, median_minutes: null, failed_jobs: ["forge-tiny-classifier"]},
     jobs: [
       {name: "forge-scrub-redteam", conclusion: "success", status: "completed",
        score: {in_scope_leaks: 4, in_scope_cases: 8184, out_of_scope_leaks: 489},
@@ -330,12 +349,14 @@ real_note() { # date open_keys-json finds-json
        score: {pass_rate: 1.0, pass: 48, n: 48}, prev_score: {pass_rate: 1.0}, change: "same",
        run_id: "50540278483", flynnos_sha: "0123456789abcdef"},
       {name: "forge-tiny-classifier", conclusion: "success", status: "completed",
-       score: 0.25, prev_score: "n/a", change: null, run_id: null, flynnos_sha: null}]}' > "$w/fix/forge-morning.json"
-  printf '# Forge morning %s\n\nsynthetic real-shape note\n' "$1" > "$w/fix/forge-morning.md"
+       score: 0.25, prev_score: "n/a", change: null, run_id: null, flynnos_sha: null}]}' > "$w/fix/forge-digest.json"
+  printf '# Forge digest %s\n\nsynthetic real-shape note\n' "$1" > "$w/fix/forge-digest.md"
+  printf '# Forge daily %s\n\nsynthetic real-shape daily\n' "$1" > "$w/fix/forge-daily.md"
 }
 rf() { # key job kind
   jq -nc --arg k "$1" --arg j "$2" --arg kind "$3" '{key: $k, job: $j, kind: $kind,
-    title: "Synthetic real-shape problem", detail: "synthetic detail", run_id: "50540308828"}'
+    title: "Synthetic real-shape problem", detail: "synthetic detail", run_id: "50540308828",
+    count: 2, of: 9, first_round: "r202701100000-1111111", last_round: "r202701100000-1111111", flaky: false}'
 }
 f1=$(rf "$k1" forge-scrub-redteam leak)
 f2=$(rf "$k2" forge-mutant-killers survivor)
@@ -352,18 +373,18 @@ echo "$out"
 for k in "$k1" "$k2" "$k3"; do
   jq -s -e --arg k "$k" 'any(.[]; .body | split("\n") | index("forge-key: " + $k) != null)' "$w/db"/tickets/*.json > /dev/null || no "no ticket body carries the key: $k"
 done
-grep -q 'tickets made 3, already open 0, not seen 0, failed 0' <<< "$out" || no "the real-shape result line is wrong"
+grep -q 'tickets made 3, already ticketed 0, not seen 0, flaky marked 0, failed 0' <<< "$out" || no "the real-shape result line is wrong"
 # the done mark lost: the keys are read back from the ticket bodies, so no second ticket
-rm "$w/state/done-2027-01-10" "$w/state/open_keys"
+rm "$w/state/done-$(rid_of 2027-01-10)" "$w/state/open_keys" "$w/state/filed_keys"
 out=$(TODAY=2027-01-10 run 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "the real-shape rerun should succeed"
 [ "$(tickets)" -eq $((tickets_before + 3)) ] || no "the real-shape rerun made a second ticket for a key (have $(tickets))"
-grep -q 'tickets made 0, already open 3' <<< "$out" || no "the real-shape rerun result line is wrong"
+grep -q 'tickets made 0, already ticketed 3' <<< "$out" || no "the real-shape rerun result line is wrong"
 # next night: k3 left open_keys, so its own ticket (and only that one) gets the comment
 real_note 2027-01-11 "$(jq -nc --arg a "$k1" --arg b "$k2" '["alpha-key", $a, $b]')" "[]"
 out=$(TODAY=2027-01-11 run 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "the real-shape night 2 should succeed"
-grep -q 'not seen 1, failed 0' <<< "$out" || no "the real-shape night 2 result line is wrong"
+grep -q 'not seen 1, flaky marked 0, failed 0' <<< "$out" || no "the real-shape night 2 result line is wrong"
 [ "$(wc -l < "$w/db/comments/log")" -eq $((comments_before + 1)) ] || no "one comment expected for the dropped key"
 k3_id=$(jq -s -r --arg k "$k3" '.[] | select(.body | split("\n") | index("forge-key: " + $k) != null) | .id' "$w/db"/tickets/*.json)
 grep -q "^$k3_id Forge: not seen on 2027-01-11" <<< "$(tail -n 1 "$w/db/comments/log")" || no "the comment is not on the dropped key's ticket"
@@ -379,11 +400,11 @@ out=$(TODAY=2027-01-12 run 2>&1); rc=$?
 jq -s -e --arg k "$kb" 'any(.[]; .body | split("\n") | index("forge-key: " + $k) != null)' "$w/db"/tickets/*.json > /dev/null || no "the ticket body lost or changed the backslash key"
 # FT-1213 (2): the first line of the body is a short labelled line, not the key
 jq -s -e --arg k "$kb" 'any(.[]; (.body | contains("forge-key: " + $k)) and (.body | split("\n")[0] | startswith("Forge find, job ") and length < 250 and (contains($k) | not)))' "$w/db"/tickets/*.json > /dev/null || no "the first body line should be a short labelled line without the key"
-rm "$w/state/done-2027-01-12" "$w/state/open_keys"
+rm "$w/state/done-$(rid_of 2027-01-12)" "$w/state/open_keys" "$w/state/filed_keys"
 out=$(TODAY=2027-01-12 run 2>&1); rc=$?
 [ "$rc" -eq 0 ] || no "the backslash rerun should succeed"
 [ "$(tickets)" -eq $((tickets_before + 1)) ] || no "the backslash key made a second ticket on the rerun (have $(tickets))"
-grep -q 'tickets made 0, already open 1' <<< "$out" || no "the backslash rerun should find the key already open"
+grep -q 'tickets made 0, already ticketed 1' <<< "$out" || no "the backslash rerun should find the key already ticketed"
 
 # FT-1213 (3): door error text with control characters reaches the journal as
 # one plain line (no escape, no newline)
@@ -396,5 +417,77 @@ refused=$(grep -c 'plan refused:' <<< "$out")
 grep -q 'plan refused: bad?\[31m red?second?line\\x' <<< "$out" || no "the plan refused line is not the cleaned text"
 ! grep -q $'\033' <<< "$out" || no "an escape character reached the journal"
 rm "$w/db/refuse"
+
+# FT-1254: the daily status update is one per local date, from the daily hour on,
+# never one per round
+note 2027-01-14 '["alpha-key"]' "[]"
+sus_before=$(sus)
+out=$(TODAY=2027-01-14 LHOUR=5 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the early-morning run should succeed"
+[ "$(sus)" -eq "$sus_before" ] || no "a status update was made before the daily hour"
+grep -q 'status update not due' <<< "$out" || no "before the daily hour the status update should be 'not due'"
+[ -f "$w/state/done-$(rid_of 2027-01-14)" ] || no "the digest should still be imported before the daily hour"
+out=$(TODAY=2027-01-14 LHOUR=6 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the daily-hour run should succeed"
+[ "$(sus)" -eq $((sus_before + 1)) ] || no "the daily status update was not made at the daily hour"
+grep -q 'status update made' <<< "$out" || no "the daily status update line is wrong"
+# a new digest the same local day (another round): tickets yes, a second status update never
+note 2027-01-14 '["alpha-key"]' "[$(find_of round2-key new 2 6)]"
+jq '.round_id = "r202701140100-2222222"' "$w/fix/forge-digest.json" > "$w/x" && mv "$w/x" "$w/fix/forge-digest.json"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-14 LHOUR=9 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the second round of the day should succeed"
+[ "$(sus)" -eq $((sus_before + 1)) ] || no "a second status update was made for the same local date"
+[ "$(tickets)" -eq $((tickets_before + 1)) ] || no "the second round's find did not make a ticket"
+grep -q 'status update not due, finds 1, tickets made 1' <<< "$out" || no "the second round result line is wrong"
+
+# FT-1254: a find seen in one round only is marked flaky in its ticket
+note 2027-01-15 '["alpha-key"]' "[$(find_of flaky-key new 1 8 true)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-15 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the flaky night should succeed"
+[ "$(tickets)" -eq $((tickets_before + 1)) ] || no "a flaky find should still make a ticket"
+tf=$(grep -l 'flaky-key' "$w/db"/tickets/*.json | head -n 1)
+jq -e '(.body | contains("Flaky:") and contains("Seen in 1 of 8 rounds")) and (.tags | index("flaky") != null)' "$tf" > /dev/null || no "the flaky ticket is not marked flaky"
+! jq -e '.status == "closed"' "$tf" > /dev/null || no "a flaky ticket was closed"
+
+# a find that turns flaky after its ticket exists: one comment, once
+note 2027-01-16 '["alpha-key"]' "[$(find_of late-key new 4 5)]"
+TODAY=2027-01-16 run > /dev/null 2>&1 || no "the late-key night should succeed"
+comments_before=$(wc -l < "$w/db/comments/log")
+note 2027-01-17 '["alpha-key"]' "[$(find_of late-key new 1 9 true)]"
+out=$(TODAY=2027-01-17 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the turned-flaky night should succeed"
+[ "$(wc -l < "$w/db/comments/log")" -eq $((comments_before + 1)) ] || no "one flaky comment expected"
+grep -q 'now marked flaky' <<< "$(tail -n 1 "$w/db/comments/log")" || no "the flaky comment is wrong"
+grep -q 'flaky marked 1, failed 0' <<< "$out" || no "the flaky result line is wrong"
+note 2027-01-18 '["alpha-key"]' "[$(find_of late-key new 1 10 true)]"
+TODAY=2027-01-18 run > /dev/null 2>&1 || no "the second flaky night should succeed"
+[ "$(wc -l < "$w/db/comments/log")" -eq $((comments_before + 1)) ] || no "a second flaky comment was made"
+
+# a key whose ticket was closed never makes a second ticket (found by search, not by the state file)
+note 2027-01-19 '["alpha-key"]' "[$(find_of closed-key new)]"
+TODAY=2027-01-19 run > /dev/null 2>&1 || no "the closed-key night should succeed"
+tc=$(grep -l 'closed-key' "$w/db"/tickets/*.json | head -n 1)
+jq '.status = "closed"' "$tc" > "$w/x" && mv "$w/x" "$tc"
+tickets_before=$(tickets)
+rm "$w/state/done-$(rid_of 2027-01-19)" "$w/state/filed_keys"
+out=$(TODAY=2027-01-19 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the closed-key rerun should succeed"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a closed ticket's key made a second ticket"
+grep -q 'tickets made 0, already ticketed 1' <<< "$out" || no "the closed-key rerun result line is wrong"
+# and the same with the key state file alone (the ticket search finds nothing)
+rm "$w/state/done-$(rid_of 2027-01-19)"
+printf '%s\n' "$(printf '%s' closed-key | sha256sum | cut -c1-16)" > "$w/state/filed_keys"
+jq '.body = "gone"' "$tc" > "$w/x" && mv "$w/x" "$tc"
+out=$(TODAY=2027-01-19 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "the state-file rerun should succeed"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a key in filed_keys made a second ticket"
+
+# a job failing three rounds in a row arrives as a find of kind job_failing and is a bug
+note 2027-01-20 '["alpha-key"]' "[$(find_of 'forge-dialect-fuzz:job_failing:streak' job_failing 3 3)]"
+TODAY=2027-01-20 run > /dev/null 2>&1 || no "the job_failing night should succeed"
+jq -e '.kind == "bug"' "$(grep -l 'job_failing' "$w/db"/tickets/*.json | head -n 1)" > /dev/null || no "a job_failing find should be a bug"
+
 
 exit "$fail"
