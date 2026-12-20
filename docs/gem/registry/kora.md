@@ -2,7 +2,7 @@
 id: @kora
 kind: registry
 summary: Kora's open incidents, would-haves and device heartbeats, read-only; opens the inc- ids the brief lists
-spec_hash: ca921775b179e3c3
+spec_hash: d435975472a33220
 ---
 
 # @kora
