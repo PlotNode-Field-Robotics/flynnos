@@ -397,6 +397,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo run --locked -q -p skill-check
 
+      # FT-1239: the Tentacle's NixOS module parses and evaluates (pinned Nix
+      # container and nixpkgs), and the sample pin file has the shape the
+      # updater writes.
+      - name: tentacle nixos module
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-tentacle-nixos.sh
+
       # The workspace test run does not turn on optional features. The recurrence
       # engine's stored format (serde) is frozen by tests that only build with it,
       # and PERISCOPE's HTTPS transport, config and loop build only with `service`.

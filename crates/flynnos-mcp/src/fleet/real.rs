@@ -1,0 +1,510 @@
+//! The real `gh`, the real FlynnOS door and the real clock.
+//!
+//! The door is `flynnos-mcp --join` with a narrow allowlist, the same way the
+//! Forge morning note reaches FlynnOS: it joins the running service, so no key
+//! is needed here, the kernel records every `device` command, and this agent
+//! can search, read, create, ask, comment and use `device`, nothing else.
+
+use super::release::Github;
+use super::rollout::{Clock, Dev, Flynn, Hb, Out, Question, RunErr};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    }
+    fn sleep(&self, secs: u64) {
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+}
+
+// ---- gh ----
+
+pub struct GhCli {
+    pub gh: String,
+    pub repo: String,
+    /// Handed to `gh` in its environment only.
+    pub token: Option<String>,
+}
+
+impl GhCli {
+    /// The token comes from a file (systemd's credential `gh-token`), never
+    /// from an argument, and is never printed.
+    pub fn new(gh: &str, repo: &str, token_file: Option<&Path>) -> GhCli {
+        let token = token_file
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        GhCli {
+            gh: gh.into(),
+            repo: repo.into(),
+            token,
+        }
+    }
+
+    fn exec(&self, prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut c = Command::new(prog);
+        c.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if prog == self.gh {
+            if let Some(t) = &self.token {
+                c.env("GH_TOKEN", t);
+            }
+        }
+        let o = c.output().map_err(|e| format!("cannot run {prog}: {e}"))?;
+        if o.status.success() {
+            Ok(o.stdout)
+        } else {
+            let e = String::from_utf8_lossy(&o.stderr);
+            Err(e
+                .lines()
+                .next()
+                .unwrap_or("failed")
+                .chars()
+                .take(200)
+                .collect())
+        }
+    }
+
+    fn gh(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.exec(&self.gh, args)
+    }
+
+    fn json(&self, args: &[&str]) -> Result<Value, String> {
+        serde_json::from_slice(&self.gh(args)?).map_err(|e| format!("not JSON: {e}"))
+    }
+}
+
+/// A tag name or path as `gh` may be given it: no leading dash, plain chars.
+fn plain(s: &str) -> Result<&str, String> {
+    let ok = !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'));
+    ok.then_some(s)
+        .ok_or_else(|| format!("refused an unusual name: {s:?}"))
+}
+
+impl Github for GhCli {
+    fn release_tags(&self) -> Result<Vec<String>, String> {
+        let j = self.json(&["api", &format!("repos/{}/releases?per_page=50", self.repo)])?;
+        Ok(j.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["draft"] == false && r["prerelease"] == false)
+            .filter_map(|r| r["tag_name"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    fn tag_on_main(&self, tag: &str) -> Result<bool, String> {
+        let j = self.json(&[
+            "api",
+            &format!("repos/{}/compare/{}...main", self.repo, plain(tag)?),
+        ])?;
+        // main is ahead of the tag, or the same commit: the tag is on main
+        Ok(matches!(j["status"].as_str(), Some("ahead" | "identical")))
+    }
+
+    fn download(&self, tag: &str, names: &[String], dir: &Path) -> Result<(), String> {
+        let mut args: Vec<String> = vec![
+            "release".into(),
+            "download".into(),
+            plain(tag)?.into(),
+            "-R".into(),
+            self.repo.clone(),
+            "--clobber".into(),
+            "-D".into(),
+            dir.to_string_lossy().into_owned(),
+        ];
+        for n in names {
+            args.push("-p".into());
+            args.push(plain(n)?.into());
+        }
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.gh(&a).map(|_| ())
+    }
+
+    fn attest(&self, file: &Path, tag: &str) -> Result<(), String> {
+        let wf = format!("{}/{}", self.repo, super::release::WORKFLOW);
+        let src = format!("refs/tags/{}", plain(tag)?);
+        self.gh(&[
+            "attestation",
+            "verify",
+            &file.to_string_lossy(),
+            "-R",
+            &self.repo,
+            "--signer-workflow",
+            &wf,
+            "--source-ref",
+            &src,
+        ])
+        .map(|_| ())
+    }
+
+    fn file_at_tag(&self, tag: &str, path: &str) -> Result<Vec<u8>, String> {
+        self.gh(&[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            &format!(
+                "repos/{}/contents/{}?ref={}",
+                self.repo,
+                plain(path)?,
+                plain(tag)?
+            ),
+        ])
+    }
+
+    fn tar_member(&self, tarball: &Path, member: &str) -> Result<Vec<u8>, String> {
+        self.exec(
+            "tar",
+            &["-xzOf", &tarball.to_string_lossy(), plain(member)?],
+        )
+    }
+
+    fn commit_subjects(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        let j = self.json(&[
+            "api",
+            &format!(
+                "repos/{}/compare/{}...{}",
+                self.repo,
+                plain(from)?,
+                plain(to)?
+            ),
+        ])?;
+        Ok(j["commits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["commit"]["message"].as_str())
+            .map(|m| m.lines().next().unwrap_or("").to_owned())
+            .collect())
+    }
+}
+
+// ---- the FlynnOS door ----
+
+pub struct McpFlynn {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    id: u64,
+    pub epic: String,
+}
+
+/// Why a tool call did not give data.
+struct ToolErr {
+    code: String,
+    trouble: String,
+    message: String,
+}
+
+impl McpFlynn {
+    pub fn start(mcp: &str, data: &str, agent: &str, epic: &str) -> Result<McpFlynn, String> {
+        let mut child = Command::new(mcp)
+            .args([
+                "--data",
+                data,
+                "--agent",
+                agent,
+                "--read-only",
+                "false",
+                "--allow-tools",
+                "brief,get,find,plan,apply,comment,device",
+                "--allow-ops",
+                "create,ask",
+                "--join",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot start {mcp}: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let out = child.stdout.take().ok_or("no stdout")?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut f = McpFlynn {
+            child,
+            stdin,
+            lines: rx,
+            id: 0,
+            epic: epic.into(),
+        };
+        f.rpc(
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tentacle-fleet","version":"1"}}),
+            30,
+        )
+        .map_err(|e| format!("the FlynnOS door did not answer (is flynnosd running?): {e}"))?;
+        f.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        let _ = f.tool("brief", json!({}), 30);
+        Ok(f)
+    }
+
+    fn send(&mut self, v: &Value) -> Result<(), String> {
+        writeln!(self.stdin, "{v}").map_err(|e| format!("door closed: {e}"))?;
+        self.stdin.flush().map_err(|e| format!("door closed: {e}"))
+    }
+
+    fn rpc(&mut self, method: &str, params: Value, timeout_s: u64) -> Result<Value, String> {
+        self.id += 1;
+        let id = self.id;
+        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        let end = Instant::now() + Duration::from_secs(timeout_s);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(l) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                        if v["id"] == id {
+                            return Ok(v);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!("{method}: no answer in {timeout_s}s"));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err("the door closed".into()),
+            }
+        }
+    }
+
+    fn tool(&mut self, name: &str, args: Value, timeout_s: u64) -> Result<Value, ToolErr> {
+        let te = |m: String| ToolErr {
+            code: String::new(),
+            trouble: String::new(),
+            message: m,
+        };
+        let r = self
+            .rpc(
+                "tools/call",
+                json!({"name": name, "arguments": args}),
+                timeout_s,
+            )
+            .map_err(te)?;
+        if let Some(e) = r.get("error") {
+            return Err(te(e["message"].as_str().unwrap_or("error").to_owned()));
+        }
+        let res = &r["result"];
+        let data = res
+            .get("structuredContent")
+            .cloned()
+            .or_else(|| {
+                res["content"][0]["text"]
+                    .as_str()
+                    .and_then(|t| serde_json::from_str(t).ok())
+            })
+            .unwrap_or(Value::Null);
+        if res["isError"] == true {
+            let e = data.get("error").unwrap_or(&data);
+            return Err(ToolErr {
+                code: e["code"].as_str().unwrap_or("").into(),
+                trouble: e["trouble"].as_str().unwrap_or("").into(),
+                message: e["message"]
+                    .as_str()
+                    .unwrap_or("the call was refused")
+                    .into(),
+            });
+        }
+        Ok(data)
+    }
+
+    fn write(&mut self, key: &str, ops: Value) -> Result<(), String> {
+        let plan = self
+            .tool("plan", json!({"ops": ops}), 60)
+            .map_err(|e| format!("plan: {}", e.message))?;
+        let id = plan["plan_id"]
+            .as_str()
+            .ok_or("plan gave no plan_id")?
+            .to_owned();
+        self.tool("apply", json!({"plan_id": id, "idempotency_key": key}), 60)
+            .map(|_| ())
+            .map_err(|e| format!("apply: {}", e.message))
+    }
+}
+
+impl Drop for McpFlynn {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn job_out(j: &Value) -> Out {
+    let exit = match j["state"].as_str() {
+        Some("done") => j["exit"].as_i64().unwrap_or(-1) as i32,
+        _ => -1,
+    };
+    let mut stderr = j["output"]["stderr"].as_str().unwrap_or("").to_owned();
+    if exit == -1 {
+        stderr.push_str(&format!(
+            "\n(job state: {})",
+            j["state"].as_str().unwrap_or("?")
+        ));
+    }
+    Out {
+        exit,
+        stdout: j["output"]["stdout"].as_str().unwrap_or("").to_owned(),
+        stderr,
+    }
+}
+
+impl Flynn for McpFlynn {
+    fn devices(&mut self) -> Result<Vec<Dev>, String> {
+        let r = self
+            .tool("get", json!({"ids": ["@devices"]}), 60)
+            .map_err(|e| e.message)?;
+        let f = &r["items"][0]["fields"];
+        let rows = f["listed"].as_array().or_else(|| f["devices"].as_array());
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .filter(|d| d["reach"] == "ssh" && d["state"] == "ready")
+            .filter_map(|d| {
+                Some(Dev {
+                    id: d["id"].as_str()?.to_owned(),
+                    name: d["name"].as_str()?.to_owned(),
+                })
+            })
+            .collect())
+    }
+
+    fn run(&mut self, dev: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, RunErr> {
+        let start = Instant::now();
+        let first = self.tool(
+            "device",
+            json!({"do":"run","device":dev.id,"command":cmd,"why":why,"wait_s":45,"limit_min":limit_min}),
+            90,
+        );
+        let mut j = match first {
+            Ok(j) => j,
+            Err(e) if e.trouble == "device_off" => return Err(RunErr::Off(e.message)),
+            Err(e) => return Err(RunErr::Other(e.message)),
+        };
+        while j["state"] == "running" {
+            if start.elapsed() > Duration::from_secs(u64::from(limit_min) * 60 + 90) {
+                return Err(RunErr::Other(
+                    "the command is still running past its limit".into(),
+                ));
+            }
+            let job = j["job"].as_str().unwrap_or("").to_owned();
+            j = self
+                .tool("device", json!({"do":"check","job":job,"wait_s":45}), 90)
+                .map_err(|e| {
+                    if e.trouble == "device_off" {
+                        RunErr::Off(e.message)
+                    } else {
+                        RunErr::Other(e.message)
+                    }
+                })?;
+        }
+        Ok(job_out(&j))
+    }
+
+    fn heartbeat(&mut self, dev_id: &str) -> Result<Option<Hb>, String> {
+        let r = self
+            .tool("get", json!({"ids": ["@kora/health"]}), 60)
+            .map_err(|e| e.message)?;
+        let rows = r["items"][0]["fields"]["devices"].as_array();
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .find(|d| d["device"] == dev_id)
+            .and_then(|d| {
+                Some(Hb {
+                    version: d["tentacle_version"].as_str()?.to_owned(),
+                    age_s: d["heartbeat_age_s"].as_i64()?,
+                })
+            }))
+    }
+
+    fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
+        self.write(
+            key,
+            json!([{"op":"create","kind":"task","fields":{
+                "subject": subject, "body": body, "category": "flynnos.devices",
+                "tags": ["tentacle","auto-update"], "priority": "high"}}]),
+        )
+    }
+
+    fn status_update(&mut self, key: &str, title: &str, body: &str) -> Result<(), String> {
+        self.write(
+            key,
+            json!([{"op":"create","kind":"status_update","fields":{"title": title, "body": body}}]),
+        )
+    }
+
+    fn comment(&mut self, key: &str, ticket: &str, body: &str) -> Result<(), String> {
+        self.tool(
+            "comment",
+            json!({"id": ticket, "body": body, "idempotency_key": key}),
+            60,
+        )
+        .map(|_| ())
+        .map_err(|e| e.message)
+    }
+
+    fn question(&mut self, token: &str) -> Result<Option<Question>, String> {
+        let r = self
+            .tool(
+                "find",
+                json!({"queries":[{"kinds":["question"],"text": token,"state":"any","limit":5}]}),
+                60,
+            )
+            .map_err(|e| e.message)?;
+        let rows = r["results"][0]["rows"].as_array();
+        let Some(id) = rows
+            .into_iter()
+            .flatten()
+            .find(|row| {
+                ["title", "subject"]
+                    .iter()
+                    .any(|k| row[*k].as_str().is_some_and(|s| s.contains(token)))
+            })
+            .and_then(|row| row["id"].as_str())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        let g = self
+            .tool("get", json!({"ids":[id.clone()],"view":"full"}), 60)
+            .map_err(|e| e.message)?;
+        let f = &g["items"][0]["fields"];
+        let answer = f["answer"]
+            .as_str()
+            .map(str::to_owned)
+            .filter(|a| !a.trim().is_empty());
+        Ok(Some(Question { id, answer }))
+    }
+
+    fn ask(&mut self, key: &str, _token: &str, subject: &str, body: &str) -> Result<(), String> {
+        self.write(
+            key,
+            json!([{"op":"ask","fields":{"subject": subject, "body": body,
+                "choices": ["approve", "not now"]}}]),
+        )
+    }
+}
+
+/// Where the work folder is made and cleaned.
+pub fn work_dir(base: &Path) -> PathBuf {
+    base.join("work")
+}

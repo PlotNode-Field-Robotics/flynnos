@@ -438,6 +438,10 @@ fn a_drive_drop_becomes_one_incident_a_plan_a_ticket_and_one_alert() {
     assert!(kora.mcp_view("inc-nope", T0).is_none());
     assert!(kora.mcp_view("xinc-nope", T0).is_none());
     assert!(kora.mcp_view("secrets", T0).is_none());
+    // FT-1239: device heartbeats over MCP, the same as the Portal's health view
+    let health = kora.mcp_view("health", T0).unwrap();
+    assert_eq!(health, kora.health_view(T0));
+    assert!(health["devices"].is_array());
     // what Kora would have done: warn mode, exact actions, evidence
     let wh = kora.would_haves_view(&kora::views::WouldHaveQuery::default());
     let row = wh["would_haves"]

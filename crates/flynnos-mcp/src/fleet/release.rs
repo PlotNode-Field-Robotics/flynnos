@@ -1,0 +1,269 @@
+//! Versions and the trust checks for one Tentacle release (brief req 1).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The repository releases come from.
+pub const REPO_DEFAULT: &str = "PlotNode-Field-Robotics/flynnos";
+/// The workflow that builds and attests a release.
+pub const WORKFLOW: &str = ".github/workflows/tentacle-release.yml";
+/// The two Linux targets a release carries that this updater installs.
+pub const TARGETS: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version(pub u32, pub u32, pub u32);
+
+impl Version {
+    /// `1.2.3`, three plain numbers and nothing else.
+    pub fn parse(s: &str) -> Option<Version> {
+        let mut it = s.split('.');
+        let mut n = || -> Option<u32> {
+            let p = it.next()?;
+            if p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse().ok()
+        };
+        let v = Version(n()?, n()?, n()?);
+        it.next().is_none().then_some(v)
+    }
+
+    pub fn tag(&self) -> String {
+        format!("tentacle-v{self}")
+    }
+
+    /// `tentacle-v0.3.21` to its version.
+    pub fn from_tag(tag: &str) -> Option<Version> {
+        Version::parse(tag.strip_prefix("tentacle-v")?)
+    }
+
+    pub fn tarball(&self, target: &str) -> String {
+        format!("tentacle-{self}-{target}.tar.gz")
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// The newest release among tag names (anything that is not
+/// `tentacle-vX.Y.Z` is ignored), and the one just below it.
+pub fn newest_two(tags: &[String]) -> (Option<Version>, Option<Version>) {
+    let mut v: Vec<Version> = tags.iter().filter_map(|t| Version::from_tag(t)).collect();
+    v.sort();
+    v.dedup();
+    let newest = v.pop();
+    (newest, v.pop())
+}
+
+/// Hex of a SHA-256.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex(&disc_sha256::sha256(data))
+}
+
+/// `SHA256SUMS`: one `<64 hex>  <file>` line per file. Returns file to hash.
+/// Anything else, or a file named twice, is refused.
+pub fn parse_sums(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((h, f)) = line.split_once("  ") else {
+            return Err(format!("SHA256SUMS: bad line {line:?}"));
+        };
+        let ok = h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let name_ok = !f.is_empty()
+            && f.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if !ok || !name_ok {
+            return Err("SHA256SUMS: a line is not `<64 hex>  <file>`".into());
+        }
+        if out.insert(f.to_owned(), h.to_owned()).is_some() {
+            return Err(format!("SHA256SUMS names {f} twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// What the updater needs from GitHub. The real one runs `gh`.
+pub trait Github {
+    /// Tag names of the published releases.
+    fn release_tags(&self) -> Result<Vec<String>, String>;
+    /// Is the commit the tag points at on `main`?
+    fn tag_on_main(&self, tag: &str) -> Result<bool, String>;
+    /// Download release assets into `dir`.
+    fn download(&self, tag: &str, names: &[String], dir: &Path) -> Result<(), String>;
+    /// `gh attestation verify` for a file built by the release workflow from
+    /// this tag.
+    fn attest(&self, file: &Path, tag: &str) -> Result<(), String>;
+    /// A repository file as it is at the tag.
+    fn file_at_tag(&self, tag: &str, path: &str) -> Result<Vec<u8>, String>;
+    /// One member of a tarball.
+    fn tar_member(&self, tarball: &Path, member: &str) -> Result<Vec<u8>, String>;
+    /// First lines of the commit messages after `from` up to `to`.
+    fn commit_subjects(&self, from: &str, to: &str) -> Result<Vec<String>, String>;
+}
+
+/// A release that passed every check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub version: Version,
+    /// target to the tarball's sha256.
+    pub sha: BTreeMap<String, String>,
+    /// sha256 of `dist/install.sh`, the same in the tarball and in git at the tag.
+    pub install_sh: String,
+    pub dir: PathBuf,
+}
+
+/// Where `install.sh` is in the repository.
+pub const INSTALL_SH_PATH: &str = "crates/tentacle/dist/install.sh";
+
+/// Run every trust check. The error is the plain reason for refusing.
+pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, String> {
+    let tag = v.tag();
+    if !gh
+        .tag_on_main(&tag)
+        .map_err(|e| format!("cannot tell whether {tag} is on main: {e}"))?
+    {
+        return Err(format!("{tag} does not point at a commit on main"));
+    }
+    std::fs::create_dir_all(work).map_err(|e| format!("work dir: {e}"))?;
+    let mut names: Vec<String> = TARGETS.iter().map(|t| v.tarball(t)).collect();
+    names.push("SHA256SUMS".into());
+    gh.download(&tag, &names, work)
+        .map_err(|e| format!("download of {tag} failed: {e}"))?;
+    // the attestation of every file, before anything is read from it
+    for n in &names {
+        gh.attest(&work.join(n), &tag)
+            .map_err(|e| format!("attestation of {n} refused: {e}"))?;
+    }
+    let sums =
+        std::fs::read_to_string(work.join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
+    let sums = parse_sums(&sums)?;
+    let mut sha = BTreeMap::new();
+    for t in TARGETS {
+        let n = v.tarball(t);
+        let want = sums
+            .get(&n)
+            .ok_or_else(|| format!("SHA256SUMS has no line for {n}"))?;
+        let bytes = std::fs::read(work.join(&n)).map_err(|e| format!("{n}: {e}"))?;
+        if &sha256_hex(&bytes) != want {
+            return Err(format!("{n} does not match SHA256SUMS"));
+        }
+        sha.insert(t.to_owned(), want.clone());
+    }
+    // install.sh: the copy inside the tarball must equal the file at the tag
+    let pinned = sha256_hex(
+        &gh.file_at_tag(&tag, INSTALL_SH_PATH)
+            .map_err(|e| format!("cannot read install.sh at {tag}: {e}"))?,
+    );
+    for t in TARGETS {
+        let member = format!("tentacle-{v}-{t}/dist/install.sh");
+        let inside = gh
+            .tar_member(&work.join(v.tarball(t)), &member)
+            .map_err(|e| format!("install.sh is not in the {t} tarball: {e}"))?;
+        if sha256_hex(&inside) != pinned {
+            return Err(format!(
+                "install.sh in the {t} tarball differs from install.sh at {tag}"
+            ));
+        }
+    }
+    Ok(Verified {
+        version: v,
+        sha,
+        install_sh: pinned,
+        dir: work.to_owned(),
+    })
+}
+
+/// `FT-123` ticket ids in commit subjects, in order, once each.
+pub fn tickets_in(subjects: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in subjects {
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i + 3 < b.len() {
+            if &b[i..i + 3] == b"FT-" && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+                let d: String = s[i + 3..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .take(6)
+                    .collect();
+                if !d.is_empty() {
+                    let id = format!("FT-{d}");
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                    i += 3 + d.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_sort_as_numbers() {
+        assert!(Version::parse("0.3.9").unwrap() < Version::parse("0.3.10").unwrap());
+        assert_eq!(Version::parse("0.3"), None);
+        assert_eq!(Version::parse("0.3.1.2"), None);
+        assert_eq!(Version::parse("0.3.x"), None);
+        assert_eq!(Version::parse("0.3.-1"), None);
+        assert_eq!(
+            Version::from_tag("tentacle-v0.3.21"),
+            Some(Version(0, 3, 21))
+        );
+        assert_eq!(Version::from_tag("v0.3.21"), None);
+    }
+
+    #[test]
+    fn newest_ignores_other_tags() {
+        let tags: Vec<String> = [
+            "v1.0.0",
+            "tentacle-v0.3.9",
+            "tentacle-v0.3.21",
+            "tentacle-v0.3.10",
+            "tentacle-v0.3.21-rc1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            newest_two(&tags),
+            (Some(Version(0, 3, 21)), Some(Version(0, 3, 10)))
+        );
+        assert_eq!(newest_two(&[]), (None, None));
+    }
+
+    #[test]
+    fn sums_are_strict() {
+        let h = "a".repeat(64);
+        let ok = parse_sums(&format!("{h}  tentacle-0.3.21-x.tar.gz\n")).unwrap();
+        assert_eq!(ok["tentacle-0.3.21-x.tar.gz"], h);
+        assert!(parse_sums(&format!("{h} tentacle.tar.gz")).is_err());
+        assert!(parse_sums(&format!("{}  f", "A".repeat(64))).is_err());
+        assert!(parse_sums(&format!("{h}  ../f")).is_err());
+        assert!(parse_sums(&format!("{h}  f\n{h}  f\n")).is_err());
+    }
+
+    #[test]
+    fn ticket_ids_come_out_once_in_order() {
+        let s = vec![
+            "kora-core scrubber: x (FT-1236) (#837)".to_string(),
+            "fix (FT-1235 part 1, FT-1234) and FT-1236 again".to_string(),
+            "NOFT-9 is not one; FT-x neither".to_string(),
+        ];
+        assert_eq!(tickets_in(&s), ["FT-1236", "FT-1235", "FT-1234"]);
+    }
+}

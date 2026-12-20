@@ -101,7 +101,7 @@ PORTAL_URL=${PORTAL_URL:-}
 FAILED="$STATE_DIR/arcade-failed"
 LOCK="$STATE_DIR/arcade-update.lock"
 LOG="$STATE_DIR/arcade-update.log"
-BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos tentacle-fleet"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
 # flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).
@@ -442,7 +442,7 @@ src="$work/x/$topdir"
 [ -d "$src" ] && [ ! -L "$src" ] || bad_build "$build_sha" "unexpected tarball layout"
 # a build older than the offline resolver does not ship it: leave it out of
 # every list below (check, .prev copy, install, rollback) and carry on
-for b in flynnos-resolver; do
+for b in flynnos-resolver tentacle-fleet; do
   if [ ! -e "$src/$b" ]; then
     err "note: $b is not in this build; the installed one (if any) is left as it is"
     kept=""

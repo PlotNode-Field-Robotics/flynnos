@@ -363,6 +363,9 @@ impl Kora {
                 );
                 Some(out)
             }
+            // FT-1239: each device's heartbeat age and Tentacle version, for the
+            // fleet updater's health check
+            "health" => Some(self.health_view(now_ms)),
             "incidents" => Some(self.incidents_view(true, REAL, 50, now_ms)),
             "would-haves" => Some(self.would_haves_view(&WouldHaveQuery {
                 ns: Some(REAL.to_string()),

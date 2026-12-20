@@ -1,0 +1,455 @@
+//! The commands the updater sends to devices. Every value that goes into a
+//! command is a version, a hex hash, a target name or a slug the caller has
+//! already checked; [`q`] quotes anyway.
+//!
+//! Nothing here can restart Home Assistant itself: the only `ha` commands are
+//! `ha addons ...` for the Tentacle app and `ha store reload` (a test keeps
+//! it so).
+
+use super::release::{REPO_DEFAULT, Version};
+
+/// What a device is, for choosing how to update it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Plain systemd Linux.
+    Linux,
+    /// Read-only root: `rw`, install, `ro`.
+    Pikvm,
+    /// The whole OS is one flake; changes go through the config.
+    NixOs,
+    /// A Home Assistant SSH session: the Tentacle is a Supervisor app.
+    HaApp,
+}
+
+/// What `probe` found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    pub arch: String,
+    pub kind: Kind,
+    /// The installed Tentacle's version, when there is one.
+    pub installed: Option<Version>,
+    pub active: bool,
+}
+
+/// Single-quote a word for a POSIX shell.
+pub fn q(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The probe: `key=value` lines, nothing that changes anything.
+pub fn probe() -> String {
+    r#"PATH="$PATH:/run/current-system/sw/bin:/usr/local/bin"
+echo "arch=$(uname -m 2>/dev/null)"
+[ -e /etc/NIXOS ] && echo nixos=1
+if command -v rw >/dev/null 2>&1 && command -v ro >/dev/null 2>&1; then echo pikvm=1; fi
+if command -v ha >/dev/null 2>&1; then echo ha=1; fi
+v=$(tentacle --version 2>/dev/null | head -n 1); echo "tentacle=$v"
+echo "active=$(systemctl is-active tentacle 2>/dev/null | head -n 1)"
+"#
+    .to_owned()
+}
+
+pub fn parse_probe(out: &str) -> Result<Probe, String> {
+    let mut arch = String::new();
+    let (mut nix, mut kvm, mut ha) = (false, false, false);
+    let mut installed = None;
+    let mut active = false;
+    for l in out.lines() {
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        match k {
+            "arch" => arch = v.trim().to_owned(),
+            "nixos" => nix = v == "1",
+            "pikvm" => kvm = v == "1",
+            "ha" => ha = v == "1",
+            "tentacle" => {
+                installed = v.trim().strip_prefix("tentacle ").and_then(Version::parse);
+            }
+            "active" => active = v.trim() == "active",
+            _ => {}
+        }
+    }
+    if arch.is_empty() {
+        return Err("the probe did not say the architecture".into());
+    }
+    let kind = if nix {
+        Kind::NixOs
+    } else if kvm {
+        Kind::Pikvm
+    } else if ha && installed.is_none() {
+        Kind::HaApp
+    } else {
+        Kind::Linux
+    };
+    Ok(Probe {
+        arch,
+        kind,
+        installed,
+        active,
+    })
+}
+
+/// A release target for `uname -m`.
+pub fn target_for(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some("x86_64-unknown-linux-musl"),
+        "aarch64" | "arm64" => Some("aarch64-unknown-linux-musl"),
+        _ => None,
+    }
+}
+
+/// What `install` needs.
+pub struct Install<'a> {
+    pub version: Version,
+    pub target: &'a str,
+    pub tar_sha: &'a str,
+    pub install_sh_sha: &'a str,
+    pub repo: &'a str,
+}
+
+fn fetch_and_check(i: &Install, ro_on_exit: bool) -> String {
+    let v = i.version;
+    let f = v.tarball(i.target);
+    let dir = format!("tentacle-{v}-{}", i.target);
+    let url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        i.repo,
+        v.tag(),
+        f
+    );
+    let cleanup = if ro_on_exit {
+        "rm -rf \"$W\"; ro || echo 'ro failed: run ro by hand' >&2"
+    } else {
+        "rm -rf \"$W\""
+    };
+    let rw = if ro_on_exit { "rw\n" } else { "" };
+    format!(
+        r#"set -euo pipefail
+PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[ -f /etc/tentacle/tentacle.toml ] || {{ echo 'no Tentacle is installed here: not enrolling' >&2; exit 4; }}
+cur=$(/usr/local/bin/tentacle --version 2>/dev/null || true)
+[ "$cur" != 'tentacle {v}' ] || {{ echo 'already {v}'; exit 0; }}
+W=$(mktemp -d)
+cleanup() {{ {cleanup}; }}
+trap cleanup EXIT
+{rw}F={f}
+curl -fsSL --max-time 300 -o "$W/$F" {url}
+printf '%s  %s\n' {sha} "$F" > "$W/SHA256SUMS"
+(cd "$W" && sha256sum -c --strict SHA256SUMS)
+tar -C "$W" -xzf "$W/$F"
+D="$W/{dir}/dist"
+[ "$(sha256sum "$D/install.sh" | cut -d' ' -f1)" = {pin} ] || {{ echo 'install.sh does not match the pinned hash' >&2; exit 3; }}
+"#,
+        f = q(&f),
+        url = q(&url),
+        sha = q(i.tar_sha),
+        pin = q(i.install_sh_sha),
+    )
+}
+
+/// Install on plain systemd Linux (`pikvm = false`) or a read-only-root
+/// PiKVM (`pikvm = true`: `rw` first, and `ro` again on every exit).
+pub fn install(i: &Install, pikvm: bool) -> String {
+    let mut s = fetch_and_check(i, pikvm);
+    s.push_str(
+        r#"[ ! -x /usr/local/bin/tentacle ] || sudo -n cp -p /usr/local/bin/tentacle /usr/local/bin/tentacle.prev
+cd /etc/tentacle
+args=(--tarball "$W/$F" --sums "$W/SHA256SUMS" --attested-elsewhere)
+[ ! -f /etc/tentacle/tentacle.toml ] || args+=(--config /etc/tentacle/tentacle.toml)
+[ ! -f /etc/tentacle/kora.pub ] || args+=(--kora-pub /etc/tentacle/kora.pub)
+"#,
+    );
+    if pikvm {
+        s.push_str("sudo -n bash \"$D/install.sh\" --pikvm \"${args[@]}\"\n");
+    } else {
+        s.push_str("sudo -n bash \"$D/install.sh\" \"${args[@]}\"\n");
+    }
+    s.push_str("sudo -n systemctl restart tentacle\n");
+    s
+}
+
+/// What the device says about its Tentacle now: `active=` and `version=`.
+pub fn health() -> String {
+    r#"PATH="$PATH:/run/current-system/sw/bin:/usr/local/bin"
+echo "active=$(systemctl is-active tentacle 2>/dev/null | head -n 1)"
+echo "version=$(tentacle --version 2>/dev/null | head -n 1 | sed 's/^tentacle //')"
+"#
+    .to_owned()
+}
+
+pub struct Health {
+    pub active: bool,
+    pub version: Option<Version>,
+}
+
+pub fn parse_health(out: &str) -> Health {
+    let mut h = Health {
+        active: false,
+        version: None,
+    };
+    for l in out.lines() {
+        if let Some(v) = l.strip_prefix("active=") {
+            h.active = v.trim() == "active";
+        } else if let Some(v) = l.strip_prefix("version=") {
+            h.version = Version::parse(v.trim());
+        }
+    }
+    h
+}
+
+/// Put `tentacle.prev` back and restart (PiKVM: inside `rw` ... `ro`).
+pub fn rollback(pikvm: bool) -> String {
+    let (rw, ro) = if pikvm {
+        ("rw\ntrap 'ro' EXIT\n", "")
+    } else {
+        ("", "")
+    };
+    format!(
+        r#"set -euo pipefail
+PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[ -x /usr/local/bin/tentacle.prev ] || {{ echo 'no tentacle.prev to go back to' >&2; exit 5; }}
+{rw}sudo -n install -m 0755 /usr/local/bin/tentacle.prev /usr/local/bin/tentacle
+sudo -n systemctl restart tentacle
+{ro}"#
+    )
+}
+
+/// The newest lines of the Tentacle's journal, for the ticket.
+pub fn logs() -> String {
+    "sudo -n journalctl -u tentacle -n 60 --no-pager 2>&1 | tail -n 60 || true\n".to_owned()
+}
+
+// ---- NixOS (Falcon): everything goes through /etc/nixos ----
+
+/// Where the flake is.
+pub const NIXOS_DIR: &str = "/etc/nixos";
+
+/// Empty output: the config repo has no uncommitted changes. Anything else is
+/// Flynn's own half-finished edit and is never rebuilt.
+pub fn nix_dirty() -> String {
+    format!(
+        "PATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n git -C {d} status --porcelain\n",
+        d = NIXOS_DIR
+    )
+}
+
+/// The pin file: the version and the sha256 of each release tarball, which
+/// `pkgs.fetchurl` checks. Nothing else in the config changes.
+pub fn nix_pin_json(v: Version, x86_sha: &str, aarch64_sha: &str, repo: &str) -> String {
+    format!(
+        "{{\n  \"version\": \"{v}\",\n  \"repo\": \"{repo}\",\n  \"x86_64-linux\": {{ \"sha256\": \"{x86_sha}\" }},\n  \"aarch64-linux\": {{ \"sha256\": \"{aarch64_sha}\" }}\n}}\n"
+    )
+}
+
+/// Write the pin (the old one is kept for `git checkout`).
+pub fn nix_write_pin(json: &str) -> String {
+    format!(
+        "set -euo pipefail\nsudo -n tee {d}/tentacle-pin.json > /dev/null <<'FLYNNOS_PIN_END'\n{json}FLYNNOS_PIN_END\n",
+        d = NIXOS_DIR
+    )
+}
+
+fn nix_flake(host: &str) -> String {
+    format!("{NIXOS_DIR}#{host}")
+}
+
+/// Build without switching: a wrong hash or a bad config fails here and
+/// changes nothing on the machine.
+pub fn nix_build(host: &str) -> String {
+    format!(
+        "set -euo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n nixos-rebuild build --flake {}\n",
+        q(&nix_flake(host))
+    )
+}
+
+/// Switch: atomic, a new generation.
+pub fn nix_switch(host: &str) -> String {
+    format!(
+        "set -euo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n nixos-rebuild switch --flake {}\n",
+        q(&nix_flake(host))
+    )
+}
+
+/// Back to the older generation and the committed pin.
+pub fn nix_rollback() -> String {
+    format!(
+        "set -euo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nsudo -n nixos-rebuild switch --rollback\nsudo -n git -C {d} checkout -- tentacle-pin.json\n",
+        d = NIXOS_DIR
+    )
+}
+
+/// Healthy: commit the pin to the local config repo.
+pub fn nix_commit(v: Version) -> String {
+    format!(
+        "set -euo pipefail\nsudo -n git -C {d} add tentacle-pin.json\nsudo -n git -C {d} -c user.name=tentacle-fleet -c user.email=tentacle-fleet@localhost commit -q -m {m} -- tentacle-pin.json\n",
+        d = NIXOS_DIR,
+        m = q(&format!(
+            "tentacle {v}: pin the attested release (tentacle-fleet)"
+        ))
+    )
+}
+
+/// The flake's host name, from the device list name (lower case, letters,
+/// digits and `-` only).
+pub fn nix_host(name: &str) -> Option<String> {
+    let h = name.to_ascii_lowercase();
+    (!h.is_empty()
+        && h.len() <= 40
+        && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && h.as_bytes()[0].is_ascii_alphanumeric())
+    .then_some(h)
+}
+
+// ---- Home Assistant app ----
+
+/// The app's slug suffix: the store prefixes the repository's hash.
+pub const HA_SLUG_SUFFIX: &str = "_flynnos_tentacle";
+
+pub fn ha_reload_and_list() -> String {
+    "ha store reload >/dev/null 2>&1 || true\nha addons --raw-json\n".to_owned()
+}
+
+/// One app's record.
+pub fn ha_info(slug: &str) -> String {
+    format!("ha addons info {} --raw-json\n", q(slug))
+}
+
+/// A slug as the Supervisor makes them: letters, digits and `_`.
+pub fn valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.ends_with(HA_SLUG_SUFFIX)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Update the app to the store's version (the Supervisor restarts it).
+pub fn ha_update(slug: &str) -> String {
+    format!("ha addons update {}\n", q(slug))
+}
+
+/// Set the app's options again, so the new version checks them against its
+/// own schema. `options` is a compact JSON object on one line.
+pub fn ha_options(slug: &str, options: &str) -> String {
+    format!(
+        "curl -fsS -X POST -H \"Authorization: Bearer $SUPERVISOR_TOKEN\" -H 'Content-Type: application/json' --data-binary @- http://supervisor/addons/{slug}/options <<'FLYNNOS_OPT_END'\n{{\"options\":{options}}}\nFLYNNOS_OPT_END\n"
+    )
+}
+
+pub fn ha_restart(slug: &str) -> String {
+    format!("ha addons restart {}\n", q(slug))
+}
+
+/// The repository the release URL names.
+pub fn repo_default() -> &'static str {
+    REPO_DEFAULT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst() -> Install<'static> {
+        Install {
+            version: Version(0, 3, 22),
+            target: "aarch64-unknown-linux-musl",
+            tar_sha: "abc",
+            install_sh_sha: "def",
+            repo: "o/r",
+        }
+    }
+
+    #[test]
+    fn probe_picks_the_kind() {
+        let p = parse_probe("arch=x86_64\ntentacle=tentacle 0.3.21\nactive=active\n").unwrap();
+        assert_eq!(p.kind, Kind::Linux);
+        assert_eq!(p.installed, Some(Version(0, 3, 21)));
+        assert!(p.active);
+        let p = parse_probe("arch=aarch64\npikvm=1\ntentacle=tentacle 0.3.20\n").unwrap();
+        assert_eq!(p.kind, Kind::Pikvm);
+        let p = parse_probe("arch=x86_64\nnixos=1\npikvm=1\n").unwrap();
+        assert_eq!(p.kind, Kind::NixOs);
+        let p = parse_probe("arch=aarch64\nha=1\ntentacle=\nactive=\n").unwrap();
+        assert_eq!(p.kind, Kind::HaApp);
+        assert!(parse_probe("tentacle=x").is_err());
+        assert_eq!(target_for("armv7l"), None);
+    }
+
+    #[test]
+    fn install_checks_before_it_installs() {
+        let s = install(&inst(), false);
+        let sums = s.find("sha256sum -c --strict").unwrap();
+        let pin = s.find("does not match the pinned hash").unwrap();
+        let run = s.find("sudo -n bash \"$D/install.sh\"").unwrap();
+        let prev = s.find("tentacle.prev").unwrap();
+        assert!(sums < pin && pin < prev && prev < run);
+        assert!(s.contains("--attested-elsewhere"));
+        assert!(s.contains("'tentacle 0.3.22'"));
+        assert!(!s.contains("pikvm"));
+    }
+
+    #[test]
+    fn pikvm_goes_rw_and_always_back_to_ro() {
+        let s = install(&inst(), true);
+        assert!(s.contains("trap cleanup EXIT"));
+        assert!(s.contains("ro || echo"));
+        assert!(s.contains("--pikvm"));
+        let rw = s.find("\nrw\n").unwrap();
+        let trap = s.find("trap cleanup EXIT").unwrap();
+        assert!(trap < rw, "the ro trap is set before rw");
+        let r = rollback(true);
+        assert!(r.contains("rw\ntrap 'ro' EXIT"));
+        assert!(!rollback(false).contains("rw"));
+    }
+
+    #[test]
+    fn quoting_holds() {
+        assert_eq!(q("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn nothing_here_restarts_home_assistant() {
+        let all = [
+            ha_reload_and_list(),
+            ha_info("abc_flynnos_tentacle"),
+            ha_update("abc_flynnos_tentacle"),
+            ha_options("abc_flynnos_tentacle", "{}"),
+            ha_restart("abc_flynnos_tentacle"),
+        ]
+        .join("\n");
+        for bad in [
+            "ha core",
+            "ha supervisor",
+            "ha host",
+            "ha os",
+            "reboot",
+            "homeassistant",
+        ] {
+            assert!(!all.contains(bad), "{bad}");
+        }
+        for line in all.lines().filter(|l| l.starts_with("ha ")) {
+            assert!(
+                line.starts_with("ha addons") || line.starts_with("ha store reload"),
+                "{line}"
+            );
+        }
+        assert!(valid_slug("a1b2c3d4_flynnos_tentacle"));
+        assert!(!valid_slug("x; reboot_flynnos_tentacle"));
+        assert!(!valid_slug("core_ssh"));
+    }
+
+    #[test]
+    fn nixos_steps_are_in_the_config_not_imperative() {
+        let p = nix_pin_json(Version(0, 3, 22), &"a".repeat(64), &"b".repeat(64), "o/r");
+        assert!(p.contains("\"version\": \"0.3.22\""));
+        assert!(nix_write_pin(&p).contains("tentacle-pin.json"));
+        assert!(nix_build("falcon").contains("nixos-rebuild build --flake '/etc/nixos#falcon'"));
+        assert!(nix_switch("falcon").contains("nixos-rebuild switch --flake"));
+        let r = nix_rollback();
+        assert!(r.contains("switch --rollback") && r.contains("checkout -- tentacle-pin.json"));
+        assert!(nix_commit(Version(0, 3, 22)).contains("commit"));
+        assert_eq!(nix_host("Falcon").as_deref(), Some("falcon"));
+        assert_eq!(nix_host("a b"), None);
+        assert_eq!(nix_host("-x"), None);
+    }
+}
