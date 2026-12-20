@@ -1,6 +1,6 @@
 # Starter playbook: service_order_cycle (Services). FT-1171. Adopted from the Forge draft (run 50357638467); the draft matched the exact words only and its confirm and verify steps did not fit, so the match is wider and it records.
 [playbook.service_order_cycle]
-match     = { source = "journal", template = "*ordering cycle*" }
+match     = { source = "journal", words = ["ordering cycle|circular dependency involving **.service|circular dependency involving **.target|circular dependency involving **.socket|circular dependency involving **.mount|circular dependency involving **/start"] }
 severity  = "normal"
 explain   = "systemd found an ordering cycle between services: {message}"
 remedy    = ["record:service_order_cycle"]

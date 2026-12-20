@@ -1,6 +1,6 @@
 # Starter playbook: login_new_network (Security). Design v2 section 4.
 [playbook.login_new_network]
-match     = { source = "journal", template = "Accepted * for * from *", fields = { network_new = "true" } }
+match     = { source = "journal", words = ["accepted * for * from|accepted for * from"], not_words = ["fail|invalid|disconnect|closed|error|refused|denied"], fields = { network_new = "true" } }
 confirm   = ["login_network_new:yes"]
 severity  = "high"
 explain   = "A login came from a network never seen before: {message}"

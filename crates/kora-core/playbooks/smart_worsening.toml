@@ -1,6 +1,6 @@
 # Starter playbook: smart_worsening (Storage). Design v2 section 4.
 [playbook.smart_worsening]
-match     = { source = "smart", template = "*SMART Prefailure Attribute:*changed from*" }
+match     = { source = "smart", words = ["smart", "prefailure", "changed from|decreased from|dropped from|transitioned from|->"] }
 confirm   = ["smart_worse:{device_path}"]
 severity  = "high"
 incident  = "group by device_path for 1d"

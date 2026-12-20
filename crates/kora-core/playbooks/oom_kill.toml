@@ -2,7 +2,7 @@
 # Matches on the stable words, not one wording (FT-1168): out of memory (or oom-kill)
 # and a kill, in any order, with any prefix. Still needs the memory confirm check.
 [playbook.oom_kill]
-match     = { source = "kernel", words = ["out of memory|oom-kill|oom_reaper|oom killer", "kill|reaped"] }
+match     = { source = "kernel", words = ["out of memory|oom-kill|oom_reaper|oom killer|oom:", "kill|reaped"] }
 confirm   = ["memory_used_above:90"]
 severity  = "high"
 explain   = "The kernel ran out of memory and killed a process: {message}"

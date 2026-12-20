@@ -1,6 +1,6 @@
 # Starter playbook: disk_io_errors (Storage). Design v2 section 4.
 [playbook.disk_io_errors]
-match     = { source = "kernel", template = "*I/O error, dev *" }
+match     = { source = "kernel", words = ["i/o error", "dev$|sector$|sectors$|block$"] }
 confirm   = ["smart_worse:{device_path}"]
 severity  = "high"
 incident  = "group by device_path for 1h"

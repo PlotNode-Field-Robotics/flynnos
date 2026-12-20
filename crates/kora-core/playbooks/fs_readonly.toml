@@ -1,6 +1,6 @@
 # Starter playbook: fs_readonly (Storage). Design v2 section 4.
 [playbook.fs_readonly]
-match     = { source = "kernel", template = "*Remounting filesystem read-only*" }
+match     = { source = "kernel", words = ["remounting|re-mounting", "read-only|readonly|read only"] }
 confirm   = ["mount_readonly:{mount}"]
 severity  = "urgent"
 incident  = "group by mount for 1h"

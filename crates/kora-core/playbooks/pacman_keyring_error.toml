@@ -1,6 +1,6 @@
 # Starter playbook: pacman_keyring_error (Updates). FT-1171. Hand written. Never imports a key by itself.
 [playbook.pacman_keyring_error]
-match     = { source = "journal", template = "*key missing from keyring*" }
+match     = { source = "journal", words = ["key$|keys$", "missing from keyring|missing from the keyring|not found in keyring|not found in the keyring|absent from keyring|absent from the keyring|not in keyring|not in the keyring"] }
 severity  = "high"
 explain   = "pacman refused a package because its signing key is not in the keyring: {message}"
 remedy    = ["record:pacman_keyring_error"]
