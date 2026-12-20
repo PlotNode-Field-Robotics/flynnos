@@ -1,0 +1,6 @@
+{
+  "version": "0.3.21",
+  "repo": "PlotNode-Field-Robotics/flynnos",
+  "x86_64-linux": { "sha256": "26616445fb6c9668b12815d69e9efccf01661ae2256cc72680428868a2817028" },
+  "aarch64-linux": { "sha256": "d363ff20ab15db765d5f24efca9588373518db221aa28fea21702452d15f045c" }
+}

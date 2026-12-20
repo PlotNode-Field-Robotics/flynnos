@@ -1,0 +1,42 @@
+# Keeps every device's Tentacle on the newest attested release (FT-1239):
+# canary ARCADE first, then the other devices one at a time, a health check
+# after each, rollback and a ticket on a failure. flynnos-tentacle-fleet.timer
+# repeats it every 30 minutes, so a device that was off gets the release the
+# next run after it is back. Install steps: deploy/arcade-update/README.md.
+#
+# It runs as `flynnos`, the service user, because the local door
+# (`flynnos-mcp ... --join`, the same way the `device` tool reaches devices)
+# only talks to a ledger service of the same user. There is no new key: the
+# door is narrow (brief, get, find, plan, apply create/ask, comment, device),
+# and the GitHub token is the update's existing one, handed over by systemd as
+# a credential. One result line per run goes to the journal:
+#   journalctl --namespace=flynnos -u flynnos-tentacle-fleet
+# and to /var/lib/tentacle-fleet/tentacle-fleet.log.
+[Unit]
+Description=FlynnOS: update the Tentacle on every device (canary first)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/deploy/arcade-update
+After=network-online.target flynnosd.service
+Wants=network-online.target
+ConditionPathExists=/usr/local/bin/tentacle-fleet
+
+[Service]
+Type=oneshot
+User=flynnos
+# optional: TENTACLE_FLEET_CANARY, TENTACLE_FLEET_REPO, FLYNNOS_DATA, ...
+EnvironmentFile=-/etc/flynnos/tentacle-fleet.env
+Environment=HOME=/var/lib/tentacle-fleet
+LoadCredential=gh-token:/etc/flynnos/secrets/gh-token
+ExecStart=/usr/local/bin/tentacle-fleet
+LogNamespace=flynnos
+StateDirectory=tentacle-fleet
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

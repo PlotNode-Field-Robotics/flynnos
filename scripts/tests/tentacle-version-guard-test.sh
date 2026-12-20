@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Tests for scripts/check-tentacle-version-bump.sh (FT-1159), on throwaway git
+# repositories with synthetic files. Run from the repo root:
+#   bash scripts/tests/tentacle-version-guard-test.sh
+set -uo pipefail
+S=$PWD/scripts/check-tentacle-version-bump.sh
+w=$(mktemp -d)
+trap 'rm -rf "$w"' EXIT
+fail=0
+no() { echo "FAIL: $*"; fail=1; }
+
+mkdir -p "$w/r" && cd "$w/r" || exit 1
+git init -q .
+git config user.email t@example.invalid && git config user.name t
+mkdir -p crates/tentacle/src crates/tentacle/tests crates/kora-core/src crates/other
+printf '[package]\nname = "tentacle"\nversion = "1.2.3"\n' > crates/tentacle/Cargo.toml
+echo a > crates/tentacle/src/main.rs
+echo a > crates/kora-core/src/lib.rs
+echo a > crates/other/x.rs
+git add -A && git commit -qm base && base=$(git rev-parse HEAD)
+
+# 1. nothing relevant changed
+echo b > crates/other/x.rs && git commit -qam other
+bash "$S" "$base" > /dev/null 2>&1 || no "an unrelated change must pass"
+
+# 2. tentacle source without a bump fails
+echo b > crates/tentacle/src/main.rs && git commit -qam code
+bash "$S" "$base" > /dev/null 2>&1 && no "code without a bump must fail"
+NO_RELEASE=1 bash "$S" "$base" > /dev/null 2>&1 || no "the label (NO_RELEASE=1) must let it pass"
+
+# 3. with a bump it passes
+sed -i.bak 's/1.2.3/1.2.4/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak
+git commit -qam bump
+bash "$S" "$base" > /dev/null 2>&1 || no "a bump must pass"
+
+# 4. a downgrade is not a bump
+sed -i.bak 's/1.2.4/1.2.2/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak
+git commit -qam down
+bash "$S" "$base" > /dev/null 2>&1 && no "a lower version must fail"
+
+# 5. 1.2.10 is higher than 1.2.9 (a version sort, not a text sort)
+git reset -q --hard "$base"
+sed -i.bak 's/1.2.3/1.2.9/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak && git commit -qam v9
+base9=$(git rev-parse HEAD)
+echo c > crates/kora-core/src/lib.rs
+sed -i.bak 's/1.2.9/1.2.10/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak && git commit -qam v10
+bash "$S" "$base9" > /dev/null 2>&1 || no "1.2.9 to 1.2.10 must pass"
+
+# 6. kora-core source counts; tests and markdown do not
+git reset -q --hard "$base"
+echo c > crates/kora-core/src/lib.rs && git commit -qam core
+bash "$S" "$base" > /dev/null 2>&1 && no "kora-core source without a bump must fail"
+git reset -q --hard "$base"
+echo c > crates/tentacle/tests/t.rs && echo c > crates/tentacle/README.md && git add -A && git commit -qm tests
+bash "$S" "$base" > /dev/null 2>&1 || no "tests and markdown need no bump"
+
+[ "$fail" -eq 0 ] && echo "tentacle-version-guard-test: ok"
+exit "$fail"

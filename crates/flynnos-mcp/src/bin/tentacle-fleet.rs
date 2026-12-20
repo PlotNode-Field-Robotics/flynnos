@@ -1,0 +1,97 @@
+//! tentacle-fleet: keep every device's Tentacle on the newest attested
+//! release (FT-1239). Run by a timer on ARCADE; see deploy/arcade-update/README.md.
+//!
+//! Environment (a file of VAR=value lines read by the unit; names files and
+//! settings only, never a key):
+//!   TENTACLE_FLEET_STATE   state folder (default /var/lib/tentacle-fleet)
+//!   TENTACLE_FLEET_REPO    default PlotNode-Field-Robotics/flynnos
+//!   TENTACLE_FLEET_CANARY  device name updated first (default ARCADE)
+//!   TENTACLE_FLEET_AGENT   agent name on the door (default tentacle-fleet)
+//!   TENTACLE_FLEET_HEALTH_WAIT_S  default 300
+//!   FLYNNOS_MCP            default /usr/local/bin/flynnos-mcp
+//!   FLYNNOS_DATA           default /var/lib/flynnos/disc.seg
+//!   GH                     default gh
+//!   CREDENTIALS_DIRECTORY  systemd's; gh-token inside is the read-only token
+//! `--dry-run`: decide and print, change and write nothing.
+
+use flynnos_mcp::fleet::real::{GhCli, McpFlynn, SystemClock};
+use flynnos_mcp::fleet::rollout::{Config, run_once};
+use flynnos_mcp::fleet::state::State;
+use std::path::PathBuf;
+
+fn env(k: &str, d: &str) -> String {
+    std::env::var(k).unwrap_or_else(|_| d.to_owned())
+}
+
+fn main() {
+    let dry_run = std::env::args().any(|a| a == "--dry-run");
+    if std::env::args().any(|a| a == "--help" || a == "-h") {
+        println!("tentacle-fleet [--dry-run]");
+        return;
+    }
+    let state_dir = PathBuf::from(env("TENTACLE_FLEET_STATE", "/var/lib/tentacle-fleet"));
+    let state = match State::open(&state_dir) {
+        Ok(s) => s,
+        Err(e) => die(&e),
+    };
+    // one run at a time
+    let lock = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state_dir.join("lock"))
+    {
+        Ok(f) => f,
+        Err(e) => die(&format!("lock file: {e}")),
+    };
+    if lock.try_lock().is_err() {
+        println!("tentacle-fleet: another run holds the lock");
+        return;
+    }
+    let mut cfg = Config {
+        repo: env(
+            "TENTACLE_FLEET_REPO",
+            flynnos_mcp::fleet::release::REPO_DEFAULT,
+        ),
+        canary: env("TENTACLE_FLEET_CANARY", "ARCADE"),
+        health_wait_s: env("TENTACLE_FLEET_HEALTH_WAIT_S", "300")
+            .parse()
+            .unwrap_or(300),
+        work_dir: state_dir.join("work"),
+        dry_run,
+        ..Config::default()
+    };
+    cfg.work_dir = state_dir.join("work");
+    let token = std::env::var("CREDENTIALS_DIRECTORY")
+        .ok()
+        .map(|d| PathBuf::from(d).join("gh-token"));
+    let gh = GhCli::new(&env("GH", "gh"), &cfg.repo, token.as_deref());
+    let mut flynn = match McpFlynn::start(
+        &env("FLYNNOS_MCP", "/usr/local/bin/flynnos-mcp"),
+        &env("FLYNNOS_DATA", "/var/lib/flynnos/disc.seg"),
+        &env("TENTACLE_FLEET_AGENT", "tentacle-fleet"),
+        &cfg.epic,
+    ) {
+        Ok(f) => f,
+        Err(e) => die(&e),
+    };
+    let rep = run_once(&cfg, &mut flynn, &gh, &SystemClock, &state);
+    let _ = std::fs::remove_dir_all(&cfg.work_dir);
+    let line = rep.line();
+    println!("tentacle-fleet: {line}");
+    if !dry_run {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        state.log(&format!("{now} {line}"));
+    }
+    // a refusal or a failure is a failed run: the unit shows red and Kora hears of it
+    if rep.refused.is_some() || rep.failed() > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn die(m: &str) -> ! {
+    eprintln!("tentacle-fleet: {m}");
+    std::process::exit(2);
+}

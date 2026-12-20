@@ -383,6 +383,20 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
 
+      # FT-1159: Tentacle code changed without a version bump reaches no
+      # device (a release is cut only when the version moves). Its own test
+      # runs first. Pull requests only: the merge queue re-tests a PR that
+      # already passed, and a label is not visible there.
+      - name: tentacle version bump guard
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          NO_RELEASE: ${{ contains(github.event.pull_request.labels.*.name, 'no-tentacle-release') && '1' || '0' }}
+        run: |
+          bash scripts/tests/tentacle-version-guard-test.sh
+          git fetch --no-tags --depth=1 origin "$BASE"
+          bash scripts/check-tentacle-version-bump.sh "$BASE"
+
       - name: deny
         if: ${{ !cancelled() }}
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
@@ -396,6 +410,13 @@ jobs:
       - name: skill-check
         if: ${{ !cancelled() }}
         run: cargo run --locked -q -p skill-check
+
+      # FT-1239: the Tentacle's NixOS module parses and evaluates (pinned Nix
+      # container and nixpkgs), and the sample pin file has the shape the
+      # updater writes.
+      - name: tentacle nixos module
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-tentacle-nixos.sh
 
       # The workspace test run does not turn on optional features. The recurrence
       # engine's stored format (serde) is frozen by tests that only build with it,

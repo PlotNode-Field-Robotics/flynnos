@@ -1,0 +1,16 @@
+# Runs flynnos-tentacle-fleet.service every 30 minutes. A run with nothing new
+# changes nothing; a device that was off is updated the first run after it is
+# back. A halted version (a rollback) is not tried again by itself.
+#
+# SHIPS DISABLED: installing this file does not start it. Turn it on with
+# `sudo systemctl enable --now flynnos-tentacle-fleet.timer`.
+[Unit]
+Description=FlynnOS: check for a new Tentacle release
+
+[Timer]
+OnCalendar=*:12,42:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target
