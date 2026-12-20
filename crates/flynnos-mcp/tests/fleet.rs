@@ -703,8 +703,8 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
             .unwrap_or_else(|| panic!("{what}"))
     };
     assert!(
-        at("status --porcelain") < at("tentacle-pin.json")
-            && at("tentacle-pin.json") < at("nixos-rebuild build")
+        at("status --porcelain") < at("FLYNNOS_PIN_END")
+            && at("FLYNNOS_PIN_END") < at("nixos-rebuild build")
     );
     assert!(at("nixos-rebuild build") < at("nixos-rebuild switch --flake"));
     assert!(at("nixos-rebuild switch --flake") < at("commit -q"));
@@ -721,7 +721,7 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
     let (cfg, st, clk) = setup("nix-dirty");
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(matches!(out(&r, "Falcon"), Outcome::Waiting(_)));
-    assert!(!fx.touched("Falcon", "tentacle-pin.json"));
+    assert!(!fx.touched("Falcon", "FLYNNOS_PIN_END"));
     assert_eq!(fx.tickets.len(), 1);
     assert!(!r.halted);
 
