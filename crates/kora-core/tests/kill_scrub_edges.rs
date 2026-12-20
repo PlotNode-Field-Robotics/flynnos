@@ -44,12 +44,27 @@ fn fnv(h: &mut u64, s: &str) {
     }
 }
 
+// TEMPORARY (FT-1232): write each input, output and counts to $KORA_DUMP.
+fn dump(i: &str, o: &str, counts: &str) {
+    if let Ok(p) = std::env::var("KORA_DUMP") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .unwrap();
+        writeln!(f, "IN\t{}", i.escape_debug()).unwrap();
+        writeln!(f, "OUT\t{}\t{counts}", o.escape_debug()).unwrap();
+    }
+}
+
 /// Run `lines` through one scrubber; fold every output into `h`.
 fn session(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        dump(l, &r.text, &format!("{:?}", r.redactions.counts));
         fnv(h, &r.text);
         fnv(h, &format!("{:?}\n", r.redactions.counts));
         outs.push(r.text);

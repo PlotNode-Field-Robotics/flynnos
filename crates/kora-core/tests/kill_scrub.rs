@@ -115,6 +115,20 @@ fn wordy(rng: &mut Rng, len: usize) -> String {
     out
 }
 
+// TEMPORARY (FT-1232): write each input and output to $KORA_DUMP.
+fn dump(i: &str, o: &str, counts: &str) {
+    if let Ok(p) = std::env::var("KORA_DUMP") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .unwrap();
+        writeln!(f, "IN\t{}", i.escape_debug()).unwrap();
+        writeln!(f, "OUT\t{}\t{counts}", o.escape_debug()).unwrap();
+    }
+}
+
 fn fnv(h: &mut u64, s: &str) {
     for b in s.bytes() {
         *h ^= u64::from(b);
@@ -129,6 +143,7 @@ fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        dump(l, &r.text, &format!("{:?}", r.redactions.counts));
         fnv(h, &r.text);
         fnv(
             h,
@@ -765,6 +780,7 @@ fn sessions(h: &mut u64) {
         "a 2001:db8::1 b 2001:db8::2 c 2001:db8::3 d 2001:db8::1",
     ] {
         let r = s.scrub(l);
+        dump(l, &r.text, &format!("{:?}", r.redactions.counts));
         fnv(h, &r.text);
     }
     assert!(s.clean("e 192.0.2.4").contains("<ip4:many>"));
@@ -802,8 +818,9 @@ fn the_corpus_scrubs_the_way_it_did() {
     // digest (`urls`) was re-blessed for FT-1231: the lines `scp <tok>@host` and
     // `<tok>:<tok>@host` with a `/` in a base64 token now read `<secret>` for the
     // user part (see the PR). The fourth (`sessions`) was re-blessed for FT-1232:
-    // a key id with ten or more characters after `AKIA` (cut short at the end
-    // of a line) now reads `<aws-key>` where it read `<secret>` (see the PR).
+    // six lines, `id AKIAZQ7VK2MT4X` to `id AKIAZQ7VK2MT4XPW9RB` (a key id cut
+    // short, 10 to 15 characters after the prefix), read `<secret>` and now
+    // read `<aws-key>` (see the PR).
     let want: [u64; 4] = [
         0x4378_ac84_a709_99e3,
         0xbaec_67f0_38a4_6ea1,
