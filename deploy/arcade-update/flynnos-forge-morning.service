@@ -1,8 +1,8 @@
-# Puts the Kora Forge's morning note into FlynnOS (FT-1209): a status update
-# "Forge morning DATE" and a ticket under FT-812 for each new find (deduped on
-# the find's key). flynnos-forge-morning.timer starts it after the Forge's own
-# `forge-morning` workflow (13:20 UTC) and again later as a retry; a run for a
-# date that is already done changes nothing. Install steps:
+# Puts the Kora Forge's newest digest into FlynnOS (FT-1209, FT-1254): a ticket
+# under FT-812 for each find whose key never had one (deduped on the key, flaky
+# finds marked), one status update a day ("Forge daily DATE"), and a comment on a
+# ticket whose key stopped showing. flynnos-forge-morning.timer starts it every
+# hour; a run with nothing new changes nothing. Install steps:
 # deploy/arcade-update/README.md.
 #
 # It runs as `flynnos`, the service user, because the local door
@@ -14,7 +14,7 @@
 #   journalctl --namespace=flynnos -u flynnos-forge-morning
 # and to /var/lib/flynnos-forge/forge-morning.log.
 [Unit]
-Description=FlynnOS: put the Forge morning note into FlynnOS
+Description=FlynnOS: import the newest Forge digest into FlynnOS
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/deploy/arcade-update
 After=network-online.target flynnosd.service
 Wants=network-online.target

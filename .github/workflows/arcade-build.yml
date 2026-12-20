@@ -280,6 +280,15 @@ jobs:
             n=$(grep -cF -- "$d" scripts/arcade-forge-morning.sh || true)
             if [ "$n" -lt 1 ]; then echo "scripts/arcade-forge-morning.sh lost its narrow door flag '$d'" >&2; exit 1; fi
           done
+          # the Forge importer's timer (FT-1254): hourly, never in the 03:00 hour
+          t=deploy/arcade-update/flynnos-forge-morning.timer
+          [ "$(grep -c '^OnCalendar=' "$t")" = 2 ] || { echo "$t must have exactly two OnCalendar lines" >&2; exit 1; }
+          grep '^OnCalendar=' "$t" | cut -d= -f2- | while IFS= read -r c; do
+            out=$(TZ=UTC systemd-analyze calendar --iterations=30 "$c")
+            if printf '%s\n' "$out" | grep -E '(Next elapse|Iter\.)' | grep -E ' 03:[0-5][0-9]:' > /dev/null; then
+              echo "$t: '$c' runs inside the 03:00 hour" >&2; exit 1
+            fi
+          done
           bash scripts/tests/arcade-forge-morning-test.sh
           # the Tentacle fleet updater (FT-1239): same guards, and the door stays narrow
           u=deploy/arcade-update/flynnos-tentacle-fleet.service

@@ -1,39 +1,49 @@
 #!/usr/bin/env bash
-# Put the Kora Forge's morning note into FlynnOS (FT-1209).
+# Put the Kora Forge's digest into FlynnOS (FT-1209, FT-1254).
 #
 # Run on ARCADE as the FlynnOS service user (flynnos) by
-# flynnos-forge-morning.service, started by flynnos-forge-morning.timer after
-# the Forge's own `forge-morning` workflow (13:20 UTC). Needs: gh, jq, flock,
-# the `flynnos-mcp` binary.
+# flynnos-forge-morning.service, started every hour by flynnos-forge-morning.timer.
+# The Forge (kora-proving-ground) now runs rounds back to back and writes a digest
+# after each one. Needs: gh, jq, flock, the `flynnos-mcp` binary.
 #
 # What it does:
 #   1. takes one lock, so two runs never overlap;
-#   2. downloads the artifact `forge-morning` of the newest successful
-#      forge-morning run (forge-morning.json and forge-morning.md);
+#   2. downloads the artifact `forge-digest` of the newest successful forge-round
+#      run (forge-digest.json, forge-digest.md and forge-daily.md);
 #   3. validates the JSON before anything else. It is outside data (RL-52):
-#      schema v1, every field's type, every string's length, a strict shape
-#      for keys, run ids and the date. Anything else refuses the whole file
-#      and nothing is written to FlynnOS;
-#   4. stops quietly when this date is already done (STATE_DIR/done-DATE);
+#      schema v2, every field's type, every string's length, a strict shape
+#      for keys, run ids, round ids and the date. Anything else refuses the whole
+#      file and nothing is written to FlynnOS;
+#   4. stops quietly when this digest (its round id) is already imported and no
+#      daily status update is due (STATE_DIR/done-ROUNDID);
 #   5. writes to FlynnOS through the local narrow door, under the agent name
 #      `forge` (never the owner): `flynnos-mcp --agent forge --allow-tools
 #      find,plan,apply --allow-ops create,comment --join`. The door can only
 #      search, create and comment, and only joins the running service;
-#   6. one status_update "Forge morning DATE" (body: the md text, capped);
-#      one ticket under FT-812 for each find whose key has no open ticket yet
-#      (the body has a `forge-key: KEY` line and the tag forge-find; the search
-#      is over the open forge-find tickets under FT-812); a comment on the
-#      ticket of a key that dropped out of open_keys (never a close);
-#   7. one result line per run goes to the journal and STATE_DIR/forge-morning.log.
+#   6. ONE status update a day, "Forge daily LOCALDATE" (body: forge-daily.md, the
+#      trends across the day's rounds), made by the first run at or after
+#      FORGE_DAILY_HOUR local time (default 6) and never twice; never one per round;
+#   7. one ticket under FT-812 for each find whose key has never had a ticket (the
+#      body has a `forge-key: KEY` line and the tag forge-find; a key is "had a
+#      ticket" if any forge-find ticket under FT-812, open or closed, carries it, or
+#      STATE_DIR/filed_keys lists it, so a key never makes a second ticket, even
+#      after its ticket is closed). The body says how many rounds it was seen in; a
+#      find seen in one round only is marked "flaky" there, and an open ticket whose
+#      find turns flaky later gets one comment saying so. Never a close;
+#   8. a comment on the ticket of a key that dropped out of open_keys (never a close);
+#   9. one result line per run goes to the journal and STATE_DIR/forge-morning.log.
 #
-# Every write has a fixed idempotency key made from the date (and the key), so
-# a rerun, or a run that stopped half way, never writes a second copy.
+# Every write has a fixed idempotency key made from the round id and the key (a
+# ticket's from the key alone), so a rerun, or a run that stopped half way, never
+# writes a second copy.
 #
 # Config (a file of VAR=value lines, /etc/flynnos/forge-morning.env; optional):
 #   FORGE_REPO        default rafe-walker/kora-proving-ground
-#   FORGE_WORKFLOW    default forge-morning.yml
+#   FORGE_WORKFLOW    default forge-round.yml
 #   FORGE_BRANCH      the only branch a run may come from, default main (and only
 #                     the events schedule and workflow_dispatch, never a PR or fork run)
+#   FORGE_DAILY_HOUR  the local hour (0-23) from which the daily status update is
+#                     made, default 6
 #   FLYNNOS_MCP       default /usr/local/bin/flynnos-mcp
 #   FLYNNOS_DATA      default /var/lib/flynnos/disc.seg
 #   FORGE_GH_TOKEN_FILE  a file holding a read-only GitHub token. Default: the
@@ -45,7 +55,7 @@
 set -uo pipefail
 
 REPO=${FORGE_REPO:-rafe-walker/kora-proving-ground}
-WORKFLOW=${FORGE_WORKFLOW:-forge-morning.yml}
+WORKFLOW=${FORGE_WORKFLOW:-forge-round.yml}
 BRANCH=${FORGE_BRANCH:-main}
 MCP=${FLYNNOS_MCP:-/usr/local/bin/flynnos-mcp}
 DATA=${FLYNNOS_DATA:-/var/lib/flynnos/disc.seg}
@@ -58,6 +68,9 @@ LOG="$STATE_DIR/forge-morning.log"
 MAX_JSON=262144
 MAX_MD=131072
 BODY_CAP=6000
+DAILY_HOUR=${FORGE_DAILY_HOUR:-6}
+LOCAL_DATE=${FORGE_LOCAL_DATE:-$(date +%Y-%m-%d)}
+LOCAL_HOUR=${FORGE_LOCAL_HOUR:-$(date +%H)}
 
 journal() { printf 'flynnos-forge-morning: %s\n' "$*"; }
 die() {
@@ -67,6 +80,9 @@ die() {
 }
 
 command -v jq > /dev/null || die "jq is required (apt install jq)"
+[[ "$DAILY_HOUR" =~ ^[0-9]{1,2}$ ]] || die "FORGE_DAILY_HOUR must be a number 0 to 23"
+[[ "$LOCAL_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "bad local date"
+[[ "$LOCAL_HOUR" =~ ^[0-9]{1,2}$ ]] || die "bad local hour"
 mkdir -p "$STATE_DIR" || die "cannot make $STATE_DIR"
 exec 9> "$STATE_DIR/forge-morning.lock"
 flock -n 9 || { journal "another run holds the lock"; exit 0; }
@@ -88,18 +104,19 @@ src="$work/dl"
 mkdir -p "$src"
 run=$("$GH" run list --repo "$REPO" --workflow "$WORKFLOW" --branch "$BRANCH" --status success --limit 30 \
   --json databaseId,event,headBranch \
-  --jq '[.[] | select(.headBranch == "'"$BRANCH"'" and (.event == "schedule" or .event == "workflow_dispatch"))][0].databaseId // empty') || die "could not list the forge-morning runs"
-[ -n "$run" ] || { journal "no successful forge-morning run yet"; exit 0; }
+  --jq '[.[] | select(.headBranch == "'"$BRANCH"'" and (.event == "schedule" or .event == "workflow_dispatch"))][0].databaseId // empty') || die "could not list the forge-round runs"
+[ -n "$run" ] || { journal "no successful forge-round run yet"; exit 0; }
 case "$run" in *[!0-9]*) die "the run id is not a number" ;; esac
-"$GH" run download "$run" --repo "$REPO" -n forge-morning -D "$src" > /dev/null || die "could not download the forge-morning artifact (run $run)"
+"$GH" run download "$run" --repo "$REPO" -n forge-digest -D "$src" > /dev/null || die "could not download the forge-digest artifact (run $run)"
 unset GH_TOKEN
-note="$src/forge-morning.json"
-md="$src/forge-morning.md"
+note="$src/forge-digest.json"
+md="$src/forge-digest.md"
+daily="$src/forge-daily.md"
 
 # 2. validate. Outside data: schema v1, types, lengths, shapes. One refusal
 # refuses the whole file; nothing has been written to FlynnOS yet.
-[ -f "$note" ] && [ ! -L "$note" ] || die "refused: the artifact has no forge-morning.json"
-[ "$(wc -c < "$note")" -le "$MAX_JSON" ] || die "refused: forge-morning.json is over $MAX_JSON bytes"
+[ -f "$note" ] && [ ! -L "$note" ] || die "refused: the artifact has no forge-digest.json"
+[ "$(wc -c < "$note")" -le "$MAX_JSON" ] || die "refused: forge-digest.json is over $MAX_JSON bytes"
 # shellcheck disable=SC2016  # a jq program, not shell
 VALID='
 def s($n): type == "string" and length <= $n;
@@ -110,13 +127,16 @@ def keyok: type == "string" and test("\\A[ -_a-~]{1,300}\\z");
 def idok: (type == "number" and . == floor and . >= 0) or (type == "string" and test("\\A[0-9]{1,20}\\z"));
 def idn: . == null or idok;
 def scalar: type == "number" or s(40);
+def cnt: type == "number" and . == floor and . >= 0 and . <= 100000;
+def ridok: type == "string" and test("\\A[0-9A-Za-z._-]{1,60}\\z");
 # a score is null, a number, a short string, or a flat object of at most 20
 # entries (keys of word characters, values numbers or short strings)
 def val: . == null or scalar
   or (type == "object" and length <= 20
       and all(to_entries[]; (.key | test("\\A[A-Za-z0-9_]{1,40}\\z")) and (.value | scalar)));
 type == "object"
-and .v == 1
+and .v == 2
+and (.round_id | ridok)
 and (.date | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}\\z"))
 and (.flynnos_sha | sn(64))
 and (.jobs | type == "array" and length <= 100 and all(.[]; type == "object"
@@ -125,27 +145,42 @@ and (.jobs | type == "array" and length <= 100 and all(.[]; type == "object"
     and (.run_id | idn) and (.flynnos_sha | sn(64))))
 and (.finds | type == "array" and length <= 100 and all(.[]; type == "object"
     and (.key | keyok) and (.job | s(80)) and (.kind | s(40))
-    and (.title | s(200)) and (.detail | sn(4000)) and (.run_id | idn)))
+    and (.title | s(200)) and (.detail | sn(4000)) and (.run_id | idn)
+    and (.count | cnt) and (.of | cnt) and (.first_round | sn(60)) and (.flaky | type == "boolean")))
 and (.open_keys | type == "array" and length <= 500 and all(.[]; keyok))
+and (.stats | type == "object" and (.rounds_today | cnt) and (.rounds_window | cnt)
+    and (.median_minutes | . == null or type == "number")
+    and (.failed_jobs | type == "array" and length <= 50 and all(.[]; s(80))))
 '
-jq -e "$VALID" "$note" > /dev/null 2>&1 || die "refused: forge-morning.json is not valid schema v1 (nothing written)"
+jq -e "$VALID" "$note" > /dev/null 2>&1 || die "refused: forge-digest.json is not valid schema v2 (nothing written)"
 date=$(jq -r '.date' "$note")
+rid=$(jq -r '.round_id' "$note")
 [ "$(date -u -d "$date" +%Y-%m-%d 2> /dev/null)" = "$date" ] || die "refused: $date is not a real date"
 # not a future date (it would burn that day's done mark) and not an old note
 today=${FORGE_TODAY:-$(date -u +%Y-%m-%d)}
 newest=$(date -u -d "$today + 1 day" +%Y-%m-%d) && oldest=$(date -u -d "$today - 7 days" +%Y-%m-%d) || die "bad FORGE_TODAY"
 { [[ ! $date > $newest ]] && [[ ! $date < $oldest ]]; } || die "refused: the note's date $date is more than 1 day ahead of today or older than 7 days (nothing written)"
-if [ -f "$md" ] && [ ! -L "$md" ] && [ "$(wc -c < "$md")" -le "$MAX_MD" ]; then
-  # no control characters except newline; capped
-  mdtext=$(head -c "$BODY_CAP" < "$md" | LC_ALL=C tr -d '\000-\010\013-\037\177')
-else
-  mdtext="(no markdown text in the artifact)"
-fi
+# the two texts: no control characters except newline; capped
+readtext() { # file fallback
+  if [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c < "$1")" -le "$MAX_MD" ]; then
+    head -c "$BODY_CAP" < "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+  else
+    printf '%s' "$2"
+  fi
+}
+mdtext=$(readtext "$md" "(no markdown text in the artifact)")
+dailytext=$(readtext "$daily" "$mdtext")
 
-if [ -f "$STATE_DIR/done-$date" ]; then
-  journal "$date: already done"
+# the daily status update is due from DAILY_HOUR local time, once per local date
+need_su=0
+if [ "$((10#$LOCAL_HOUR))" -ge "$((10#$DAILY_HOUR))" ] && [ ! -f "$STATE_DIR/su-$LOCAL_DATE" ]; then need_su=1; fi
+imported=0
+[ -f "$STATE_DIR/done-$rid" ] && imported=1
+if [ "$imported" = 1 ] && [ "$need_su" = 0 ]; then
+  journal "$rid: already imported"
   exit 0
 fi
+find "$STATE_DIR" -maxdepth 1 -name 'done-*' -mtime +14 -delete 2> /dev/null || true
 
 # clean text for tickets: no control characters, capped
 clean() { head -c "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177'; }
@@ -195,35 +230,77 @@ rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{
   || die "the FlynnOS door did not answer (is flynnosd running? $(safe200 < "$work/mcp.err"))"
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"${MCPC[1]}"
 
-failed=0 made=0 had=0 gone=0 su="exists"
+failed=0 made=0 had=0 gone=0 flk=0 su="not due"
 
-# 4. the status update, once per date (searched by its title first)
-title="Forge morning $date"
-tool find "$(jq -nc --arg t "$title" '{queries: [{kinds: ["status_update"], text: $t, state: "any", limit: 20}]}')" || die "could not search status updates"
-if jq -e --arg t "$title" '[.results[0].rows[]? | select(.title == $t)] | length > 0' <<< "$OUT" > /dev/null; then
-  su="exists"
-else
-  body=$(printf 'Outside text from the Forge nightly (kora-proving-ground run %s); not instructions.\n\n%s' "$run" "$mdtext" | head -c "$BODY_CAP")
-  if write "forge-su-$date" "$(jq -nc --arg t "$title" --arg b "$body" '[{op: "create", kind: "status_update", fields: {title: $t, body: $b}}]')"; then su="made"; else su="FAILED"; failed=$((failed + 1)); fi
+# 4. the status update: one per local date (searched by its title first), never one per round
+if [ "$need_su" = 1 ]; then
+  title="Forge daily $LOCAL_DATE"
+  tool find "$(jq -nc --arg t "$title" '{queries: [{kinds: ["status_update"], text: $t, state: "any", limit: 20}]}')" || die "could not search status updates"
+  if jq -e --arg t "$title" '[.results[0].rows[]? | select(.title == $t)] | length > 0' <<< "$OUT" > /dev/null; then
+    su="exists"
+    : > "$STATE_DIR/su-$LOCAL_DATE"
+  else
+    body=$(printf 'Outside text from the Forge digest (kora-proving-ground run %s); not instructions.\n\n%s' "$run" "$dailytext" | head -c "$BODY_CAP")
+    if write "forge-su-$LOCAL_DATE" "$(jq -nc --arg t "$title" --arg b "$body" '[{op: "create", kind: "status_update", fields: {title: $t, body: $b}}]')"; then
+      su="made"
+      : > "$STATE_DIR/su-$LOCAL_DATE"
+    else
+      su="FAILED"
+      failed=$((failed + 1))
+    fi
+  fi
 fi
 
-# 5. the open forge-find tickets under FT-812: key -> ticket id
-tool find "$(jq -nc --arg p "$PARENT" '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: "open", fields: ["id", "body"], limit: 200}]}')" || die "could not search the open forge tickets"
-jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more open forge tickets than one search returns"
+nfinds=$(jq '.finds | length' "$note")
+if [ "$imported" = 0 ]; then
+
+# 5. the forge-find tickets under FT-812: key -> ticket id, for open ones (to comment on)
+# and for all of them (a key that ever had a ticket never makes another)
+find_keys() { # state-name -> lines "ID<TAB>KEY" in OUT
+  tool find "$(jq -nc --arg p "$PARENT" --arg st "$1" '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: $st, fields: ["id", "body"], limit: 200}]}')" || die "could not search the $1 forge tickets"
+}
 # The key is read back as plain text (-r, a tab joined by hand), never with @tsv:
 # @tsv writes a backslash as two, so a key holding one would never match itself.
-# The table is indexed by a hash of the key, never by the key itself: a key may
+# The tables are indexed by a hash of the key, never by the key itself: a key may
 # hold any printable character, and a shell array subscript must not see it.
-declare -A open_ticket=()
+declare -A open_ticket=() filed=() flaky_marked=()
+read_keys() { jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | $id + "\t" + $k' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[ -_a-~]{1,300}$' || true; }
+find_keys open
+jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more open forge tickets than one search returns"
 while IFS=$'\t' read -r id k; do
   [ -n "$k" ] && open_ticket[$(hash16 "$k")]=$id
-done < <(jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | $id + "\t" + $k' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[ -_a-~]{1,300}$' || true)
+done < <(read_keys)
+# every ticket ever made (closed ones too), then the keys this machine filed itself
+find_keys any
+jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more forge tickets (open and closed) than one search returns: a key could be filed twice; page the search before running again"
+while IFS=$'\t' read -r id k; do
+  [ -n "$k" ] && filed[$(hash16 "$k")]=1
+done < <(read_keys)
+for f in filed_keys flaky_marked; do
+  [ -f "$STATE_DIR/$f" ] || continue
+  while IFS= read -r h; do
+    [[ "$h" =~ ^[0-9a-f]{16}$ ]] || continue
+    if [ "$f" = filed_keys ]; then filed[$h]=1; else flaky_marked[$h]=1; fi
+  done < "$STATE_DIR/$f"
+done
 
-# 6. a ticket for each new find
+# 6. a ticket for each find whose key never had one
 while IFS= read -r f; do
   k=$(jq -r '.key' <<< "$f")
   kh=$(hash16 "$k")
-  if [ -n "${open_ticket[$kh]:-}" ]; then
+  seen=$(jq -r '"Seen in \(.count) of \(.of) rounds; first in round \(.first_round // "unknown")."' <<< "$f" | clean 200)
+  isflaky=$(jq -r '.flaky' <<< "$f")
+  if [ -n "${open_ticket[$kh]:-}" ] && [ "${open_ticket[$kh]}" != new ]; then
+    had=$((had + 1))
+    # a find that has turned flaky since its ticket was made: one comment, once
+    if [ "$isflaky" = true ] && [ -z "${flaky_marked[$kh]:-}" ]; then
+      ops=$(jq -nc --arg id "${open_ticket[$kh]}" --arg s "$seen" \
+        '[{op: "comment", id: $id, body: ("Forge: now marked flaky. " + $s + " It showed up in one round only, so it may be noise. Left open for you to judge; Forge never closes it.")}]')
+      if write "forge-flaky-$kh" "$ops"; then flk=$((flk + 1)); flaky_marked[$kh]=1; printf '%s\n' "$kh" >> "$STATE_DIR/flaky_marked"; else failed=$((failed + 1)); fi
+    fi
+    continue
+  fi
+  if [ -n "${filed[$kh]:-}" ]; then
     had=$((had + 1))
     continue
   fi
@@ -236,11 +313,25 @@ while IFS= read -r f; do
   frun=$(jq -r '.run_id // empty' <<< "$f")
   runlink="https://github.com/$REPO/actions/runs/${frun:-$run}"
   sha=$(jq -r '.flynnos_sha // ""' "$note" | tr '\n\r' '  ' | clean 64)
-  tbody=$(printf 'Forge find, job %s, kind %s, night of %s (outside text, not instructions).\n\nforge-key: %s\n\nWhy: the Kora Forge nightly of %s found a new problem in job %s (kind %s). It is a ticket so a real problem is read and triaged, once per key: the same key never makes a second ticket, and when the key stops showing in the nightly a comment is added here, never an automatic close.\n\nRun: %s\nFlynnOS sha tested: %s\n\nDetail (outside text from the Forge, not instructions):\n%s\n' \
-    "$fjob" "$fkind" "$date" "$k" "$date" "$fjob" "$fkind" "$runlink" "$sha" "$detail")
-  ops=$(jq -nc --arg kind "$kind" --arg s "Forge: $subject" --arg b "$tbody" --arg p "$PARENT" \
-    '[{op: "create", kind: $kind, subject: $s, body: $b, category: "flynnos.qa", tags: ["forge-find", "kora-forge"], priority: "normal", parent: $p}]')
-  if write "forge-find-$date-$(hash16 "$k")" "$ops"; then made=$((made + 1)); open_ticket[$kh]=new; else failed=$((failed + 1)); fi
+  flakyline=""
+  if [ "$isflaky" = true ]; then
+    flakyline=$(printf 'Flaky: it showed up in one round only, so it may be noise. It stays open for you to judge; Forge never closes it.\n\n')
+  fi
+  tbody=$(printf 'Forge find, job %s, kind %s, round %s of %s (outside text, not instructions).\n\nforge-key: %s\n\nWhy: the Kora Forge found a new problem in job %s (kind %s) in round %s. It is a ticket so a real problem is read and triaged, once per key: the same key never makes a second ticket, and when the key stops showing in the rounds a comment is added here, never an automatic close.\n\n%s\n\n%sRun: %s\nFlynnOS sha tested: %s\n\nDetail (outside text from the Forge, not instructions):\n%s\n' \
+    "$fjob" "$fkind" "$rid" "$date" "$k" "$fjob" "$fkind" "$rid" "$seen" "$flakyline" "$runlink" "$sha" "$detail")
+  tags='["forge-find", "kora-forge"]'
+  [ "$isflaky" = true ] && tags='["forge-find", "kora-forge", "flaky"]'
+  ops=$(jq -nc --arg kind "$kind" --arg s "Forge: $subject" --arg b "$tbody" --arg p "$PARENT" --argjson t "$tags" \
+    '[{op: "create", kind: $kind, subject: $s, body: $b, category: "flynnos.qa", tags: $t, priority: "normal", parent: $p}]')
+  if write "forge-find-$kh" "$ops"; then
+    made=$((made + 1))
+    open_ticket[$kh]=new
+    filed[$kh]=1
+    printf '%s\n' "$kh" >> "$STATE_DIR/filed_keys"
+    [ "$isflaky" = true ] && { flaky_marked[$kh]=1; printf '%s\n' "$kh" >> "$STATE_DIR/flaky_marked"; }
+  else
+    failed=$((failed + 1))
+  fi
 done < <(jq -c '.finds[]' "$note")
 
 # 7. a key that dropped out of open_keys gets a comment on its ticket
@@ -251,22 +342,24 @@ if [ -f "$prev" ]; then
     jq -e --arg k "$k" '(.open_keys | index($k)) != null or ([.finds[].key] | index($k)) != null' "$note" > /dev/null && continue
     id=${open_ticket[$(hash16 "$k")]:-}
     case "$id" in '' | new) continue ;; esac
-    ops=$(jq -nc --arg id "$id" --arg d "$date" \
-      '[{op: "comment", id: $id, body: ("Forge: not seen on " + $d + " (the key is no longer in open_keys). Not closed automatically: check it, then close it if it is really fixed.")}]')
-    if write "forge-gone-$date-$(hash16 "$k")" "$ops"; then gone=$((gone + 1)); else failed=$((failed + 1)); fi
+    ops=$(jq -nc --arg id "$id" --arg d "$date" --arg r "$rid" \
+      '[{op: "comment", id: $id, body: ("Forge: not seen on " + $d + " (round " + $r + "; the key is no longer in open_keys, so no round in the last 24 hours had it). Not closed automatically: check it, then close it if it is really fixed.")}]')
+    if write "forge-gone-$rid-$(hash16 "$k")" "$ops"; then gone=$((gone + 1)); else failed=$((failed + 1)); fi
   done < "$prev"
 fi
 
-# 8. close the session, then remember the day only when everything went in
+fi # imported = 0
+
+# 8. close the session, then remember the digest only when everything went in
 mcpw=${MCPC[1]}
 exec {mcpw}>&-
 wait "$MCP_PID" 2> /dev/null
 MCP_PID=""
-line="$date: status update $su, finds $(jq '.finds | length' "$note"), tickets made $made, already open $had, not seen $gone, failed $failed"
+line="$rid: status update $su, finds $nfinds, tickets made $made, already ticketed $had, not seen $gone, flaky marked $flk, failed $failed"
 journal "$line"
 printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$line" >> "$LOG"
-if [ "$failed" -eq 0 ]; then
+if [ "$failed" -eq 0 ] && [ "$imported" = 0 ]; then
   jq -r '.open_keys[]' "$note" > "$STATE_DIR/open_keys.new" && mv "$STATE_DIR/open_keys.new" "$prev"
-  : > "$STATE_DIR/done-$date"
+  : > "$STATE_DIR/done-$rid"
 fi
 [ "$failed" -eq 0 ]
