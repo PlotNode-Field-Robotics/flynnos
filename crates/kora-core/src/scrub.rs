@@ -272,6 +272,7 @@ struct Patterns {
     dangling: Regex,
     short_password: Regex,
     password_command: Regex,
+    space_password_command: Regex,
     placeholder: Regex,
     email: Regex,
     home: Regex,
@@ -384,6 +385,12 @@ fn patterns() -> &'static Patterns {
             // Commands whose `-p` takes a password glued to it.
             password_command: r(
                 r"(?i)(?:^|[^A-Za-z0-9_\-])(?:mysql|mariadb|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlpump|mariadb-dump|mariadb-admin|sshpass)(?:\.exe)?(?:[^A-Za-z0-9_\-]|$)",
+            ),
+            // Commands whose `-p VALUE` (a space between) is a password:
+            // `sshpass -p x`, `docker login -u u -p x`. Not `mysql -p db`,
+            // where the word after a spaced `-p` is the database.
+            space_password_command: r(
+                r"(?i)(?:^|[^A-Za-z0-9_\-])(?:sshpass|(?:docker|podman|buildah)[ \t]+login)(?:[^A-Za-z0-9_\-]|$)",
             ),
             // Our own placeholders, so a second pass leaves them alone.
             placeholder: r(
@@ -912,6 +919,12 @@ impl Scrubber {
             else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
+            // `credentials: --password x`: the value of the key is a flag
+            // that takes a secret, and the flag rule below cuts what it
+            // takes; cutting the flag here would leave the secret behind.
+            if flag_takes_secret(&s, val.as_str(), val.end()) {
+                return Scan::Resume(val.start());
+            }
             if !secret_name(key.as_str()) || is_placeholder(unquote(val.as_str())) {
                 // Not a secret. The value may itself start a pair
                 // (`msg: password=...`), so look again from it when it
@@ -950,13 +963,18 @@ impl Scrubber {
                 value_end(&s, val.end(), val.as_str()),
             )
         });
+        let spaced_at = p.space_password_command.find(&s).map(|m| m.start());
         s = scan(&p.flag_value, &s, |c| {
             let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
                 (c.get(0), c.get(1), c.get(2), c.get(3), c.get(4))
             else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
-            if !secret_name(name.as_str()) || is_placeholder(unquote(val.as_str())) {
+            // `-p x` is a password only after a command that says so.
+            let short = dash.as_str() == "-"
+                && name.as_str() == "p"
+                && spaced_at.is_some_and(|at| at < m.start());
+            if !(short || secret_name(name.as_str())) || is_placeholder(unquote(val.as_str())) {
                 return Scan::Resume(dash.start().max(m.start() + 1));
             }
             n += 1;
@@ -1271,6 +1289,20 @@ fn value_end(s: &str, end: usize, val: &str) -> usize {
         .find(|c: char| c.is_whitespace() || "\"'&,;}".contains(c))
         .unwrap_or(rest.len());
     end + extra
+}
+
+/// Is `val` (a key's value, ending at `end` in `s`) a flag that takes a
+/// secret (`--password`, `-token`, not `--password-file`) with a value after
+/// it (`--password x`)?
+fn flag_takes_secret(s: &str, val: &str, end: usize) -> bool {
+    let name = val.trim_start_matches('-');
+    let dashes = val.len() - name.len();
+    if !(1..=2).contains(&dashes) || !secret_name(name) {
+        return false;
+    }
+    let rest = s.get(end..).unwrap_or("");
+    let value = rest.trim_start_matches([' ', '\t']);
+    value.len() < rest.len() && value.starts_with(|c: char| !c.is_whitespace() && c != '-')
 }
 
 /// Longest key name the key/value pattern matches, in bytes (its names
@@ -1690,16 +1722,18 @@ fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
 }
 
 /// A token is cut at its `+` and `/` (base64 characters, so the token
-/// pattern keeps them) and each hex piece of 20 or more characters is judged
-/// on its own (only hex: a base64 piece of a longer token is left to the
-/// whole-token rules, `+` and `/` being part of base64). A hex secret with a `+` glued to it (`<hex>+ from`,
-/// `<hex>+secret`) is not hex as a whole, and a base64 judge asks more
-/// entropy than hex can reach, so as one token it was kept (FT-1212). The
-/// separators stay; `None` when no piece is a secret.
+/// pattern keeps them) and each piece is judged on its own for a hex secret
+/// (only hex: a base64 piece of a longer token is left to the whole-token
+/// rules, `+` and `/` being part of base64). A hex secret with a `+` glued to
+/// it (`<hex>+ from`, `<hex>+secret`) is not hex as a whole, and a base64
+/// judge asks more entropy than hex can reach, so as one token it was kept
+/// (FT-1212). A piece is also judged by its two ends: a hex run of 20 or more
+/// characters at the start or the end of a piece that has other characters
+/// (`map<hex>`, `<hex>suffix`) is a secret by the same rules as a whole hex
+/// token, since a word with hex glued on is letters plus hex to the
+/// whole-token judge (FT-1229). The separators and the rest stay; `None` when
+/// no piece is a secret.
 fn cut_pieces(tok: &str, n: &mut u32, depth: u8) -> Option<String> {
-    if !tok.contains(['+', '/']) {
-        return None;
-    }
     let mut out = String::with_capacity(tok.len());
     let mut changed = false;
     let mut start = 0;
@@ -1708,15 +1742,13 @@ fn cut_pieces(tok: &str, n: &mut u32, depth: u8) -> Option<String> {
             continue;
         }
         let piece = &tok[start..i];
-        if piece.len() >= 20
-            && piece.bytes().all(|b| b.is_ascii_hexdigit())
-            && (looks_secret(piece) || hides_secret(piece, depth))
-        {
-            *n += 1;
-            changed = true;
-            out.push_str("<secret>");
-        } else {
-            out.push_str(piece);
+        match cut_hex_ends(piece, depth) {
+            Some(cut) => {
+                *n += 1;
+                changed = true;
+                out.push_str(&cut);
+            }
+            None => out.push_str(piece),
         }
         if i < tok.len() {
             out.push(c);
@@ -1724,6 +1756,43 @@ fn cut_pieces(tok: &str, n: &mut u32, depth: u8) -> Option<String> {
         start = i + 1;
     }
     changed.then_some(out)
+}
+
+/// Shortest hex run judged on its own at the edge of a token.
+const HEX_EDGE_MIN: usize = 20;
+
+/// A hex run is a secret when a whole hex token of that text would be.
+fn hex_secret(run: &str, depth: u8) -> bool {
+    run.len() >= HEX_EDGE_MIN && (looks_secret(run) || hides_secret(run, depth))
+}
+
+/// `piece` with its leading or trailing hex run replaced by `<secret>` (both
+/// when both are secrets), or the whole piece when it is all hex; `None`
+/// when no such run is a secret.
+fn cut_hex_ends(piece: &str, depth: u8) -> Option<String> {
+    let hex = |b: &u8| b.is_ascii_hexdigit();
+    let b = piece.as_bytes();
+    let lead = b.iter().take_while(|x| hex(x)).count();
+    if lead == b.len() {
+        return hex_secret(piece, depth).then(|| "<secret>".to_string());
+    }
+    let trail = b.iter().rev().take_while(|x| hex(x)).count();
+    let cut_lead = hex_secret(&piece[..lead], depth);
+    let cut_trail = hex_secret(&piece[piece.len() - trail..], depth);
+    if !cut_lead && !cut_trail {
+        return None;
+    }
+    let mut out = String::with_capacity(piece.len());
+    if cut_lead {
+        out.push_str("<secret>");
+    }
+    out.push_str(
+        &piece[if cut_lead { lead } else { 0 }..piece.len() - if cut_trail { trail } else { 0 }],
+    );
+    if cut_trail {
+        out.push_str("<secret>");
+    }
+    Some(out)
 }
 
 /// Judge what follows `scheme://` (`run`, up to the first character that
