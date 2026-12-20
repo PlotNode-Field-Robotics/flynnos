@@ -131,3 +131,40 @@ systemctl list-timers flynnos-forge-morning.timer
 ```
 
 The first run sees the newest finished `forge-morning` run, so it makes that date's status update and tickets at once. To try it again, delete `/var/lib/flynnos-forge/done-DATE`: the status update and tickets are found by search and not made twice. Stop it: `sudo systemctl disable --now flynnos-forge-morning.timer`.
+
+## Tentacle auto-update (FT-1239)
+
+`tentacle-fleet` keeps every device's Tentacle on the newest attested release. It ships in the ARCADE tarball (`/usr/local/bin/tentacle-fleet`, installed by the update above); `flynnos-tentacle-fleet.timer` runs it every 30 minutes. A run:
+
+1. **Trust.** Takes the newest published `tentacle-vX.Y.Z` release and refuses it unless: the tag is resolved to one commit sha at the start and every check uses that sha (on `main`, `gh attestation verify --source-digest`, install.sh read at that commit), and the run is refused if the tag later points elsewhere; the tag's commit is on `main`; `SHA256SUMS` and both Linux tarballs pass `gh attestation verify` (signer `tentacle-release.yml`, source ref the tag); each tarball matches its `SHA256SUMS` line; and `dist/install.sh` inside the tarball is byte for byte the file in git at the tag (its sha256 is passed to the device and checked there). A refusal is a failed run with the reason in the journal; no device is touched.
+2. **Fleet.** The device list comes from FlynnOS (`get @devices`, the ready SSH devices) and commands go through the same `device` tool as everyone else, over `flynnos-mcp --join` (a narrow door named `tentacle-fleet`). No new key, nothing stored on GitHub. Each device is probed: `uname -m` for the arch, and `/etc/NIXOS`, `rw`/`ro`, `ha` for its kind.
+3. **Canary.** ARCADE (`TENTACLE_FLEET_CANARY`) goes first; the rest wait until it is `active`, runs the new binary and Kora has a fresh heartbeat reporting that version (`get @kora/health`). Then the others, one at a time.
+4. **Health and rollback.** After each install: service active, `tentacle --version` is the release, and a Kora heartbeat from that version no older than 150 s and newer than the install. Otherwise, if the install got as far as saving `tentacle.prev` (the install prints a marker) and that file is exactly the version that was running before, it is put back and the service restarted; an install that stopped earlier (download, checksum or hash refused) changed nothing and is not rolled back. A device that goes off in the middle of an install is recorded in `installing-<device>` in the state folder; at its next contact it is checked first (healthy: settled; otherwise the old one is put back, ticketed, the version halted), and no other device is updated while one is unsettled. Then a ticket filed with the Tentacle's last journal lines, and the rollout of that version is **halted** (`/var/lib/tentacle-fleet/halted-X.Y.Z`; a newer release is tried by itself, delete the file to retry).
+5. **Devices that are off** are reported as waiting and retried at the next run. A device already on the release is only checked.
+6. **PiKVM.** The install runs in `rw` ... `ro`, with a trap that runs `ro` on every exit; so does the rollback.
+7. **NixOS.** See `crates/tentacle/dist/nixos/README.md`: stop if `/etc/nixos` has uncommitted changes, write `tentacle-pin.json`, `nixos-rebuild build`, `switch`, health check, then commit the pin or `switch --rollback` and `git checkout` it.
+8. **Home Assistant app.** The updater asks Flynn a question (kind question, choices approve / not now; one tap in Portal; a random nonce is in its title and its item id is kept in the state folder) and does nothing until the answer is `approve` on that exact item, written by the owner role. A lookalike question, a relayed yes or an agent's answer is ignored. Then `ha addons update`, the options set again through the Supervisor, `ha addons restart`, and a health check (app version, state started, fresh heartbeat). It only ever runs `ha addons ...` for the Tentacle app and `ha store reload`; it never touches Home Assistant core, the host or the Supervisor. The Supervisor cannot downgrade an app, so a failed app update is ticketed and halts the rollout but is not rolled back.
+9. **Record.** Per rollout one status update ("Tentacle X rollout: N done, M waiting, R rolled back"), written again only when those counts change, and one comment on each ticket named in the commits between the previous release and this one (once per version).
+
+Secrets: none are new. The unit reads only `/etc/flynnos/secrets/gh-token` (a credential, never printed) and uses the ledger door that already exists. Claude never reads the token.
+
+Setup (once, on ARCADE, after this build is installed by `flynnos-update`):
+
+```sh
+test -x /usr/local/bin/tentacle-fleet                # arrived with the ARCADE update
+# optional settings; names only (canary, repo, health wait), no secret
+sudo tee /etc/flynnos/tentacle-fleet.env > /dev/null <<'ENV'
+TENTACLE_FLEET_CANARY=ARCADE
+ENV
+sudo install -m 0644 deploy/arcade-update/flynnos-tentacle-fleet.service deploy/arcade-update/flynnos-tentacle-fleet.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+# look first: decides and prints, changes and writes nothing
+sudo systemd-run --pipe --wait --uid=flynnos -p LoadCredential=gh-token:/etc/flynnos/secrets/gh-token -p StateDirectory=tentacle-fleet -E HOME=/var/lib/tentacle-fleet /usr/local/bin/tentacle-fleet --dry-run
+# one real run, then the timer
+sudo systemctl start flynnos-tentacle-fleet.service
+sudo journalctl --namespace=flynnos -u flynnos-tentacle-fleet -n 5 --no-pager
+sudo systemctl enable --now flynnos-tentacle-fleet.timer
+systemctl list-timers flynnos-tentacle-fleet.timer
+```
+
+Day to day: what it did is `sudo journalctl --namespace=flynnos -u flynnos-tentacle-fleet` and `/var/lib/tentacle-fleet/tentacle-fleet.log`. Stop it: `sudo systemctl disable --now flynnos-tentacle-fleet.timer`.
