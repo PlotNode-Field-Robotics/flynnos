@@ -71,7 +71,7 @@ while IFS= read -r line; do
             rows=$(cat "$FAKE_DB"/tickets/*.json 2> /dev/null | jq -sc --arg st "$(jq -r '.queries[0].state // "open"' <<< "$args")" '[.[] | select($st == "any" or .status != "closed") | {id, body}]')
           fi
           [ -n "$rows" ] || rows='[]'
-          reply "$id" "$(jq -nc --argjson r "$rows" '{results: [{rows: $r, counts: {total: ($r | length)}}]}')" ;;
+          reply "$id" "$(jq -nc --argjson r "$rows" --argjson x "$([ -f "$FAKE_DB/extra" ] && cat "$FAKE_DB/extra" || echo 0)" '{results: [{rows: $r, counts: {total: (($r | length) + $x)}}]}')" ;;
         plan)
           bad=$(jq -r '[.ops[].op | select(. != "create" and . != "comment")] | length' <<< "$args")
           { [ "$bad" = 0 ] && [ ! -f "$FAKE_DB/refuse" ]; } || { refuse "$id" "$([ -s "$FAKE_DB/refuse" ] && cat "$FAKE_DB/refuse" || echo 'not_permitted: only create and comment')"; continue; }
@@ -489,5 +489,14 @@ note 2027-01-20 '["alpha-key"]' "[$(find_of 'forge-dialect-fuzz:job_failing:stre
 TODAY=2027-01-20 run > /dev/null 2>&1 || no "the job_failing night should succeed"
 jq -e '.kind == "bug"' "$(grep -l 'job_failing' "$w/db"/tickets/*.json | head -n 1)" > /dev/null || no "a job_failing find should be a bug"
 
+
+# more tickets than one search returns: refuse rather than risk a second ticket
+note 2027-01-21 '["alpha-key"]' "[$(find_of trunc-key new)]"
+tickets_before=$(tickets)
+echo 5 > "$w/db/extra"
+out=$(TODAY=2027-01-21 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] && grep -q 'than one search returns' <<< "$out" || no "a truncated ticket search was not refused"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a ticket was made after a truncated search"
+rm "$w/db/extra"
 
 exit "$fail"

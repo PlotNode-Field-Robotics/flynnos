@@ -272,6 +272,7 @@ while IFS=$'\t' read -r id k; do
 done < <(read_keys)
 # every ticket ever made (closed ones too), then the keys this machine filed itself
 find_keys any
+jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more forge tickets (open and closed) than one search returns: a key could be filed twice; page the search before running again"
 while IFS=$'\t' read -r id k; do
   [ -n "$k" ] && filed[$(hash16 "$k")]=1
 done < <(read_keys)

@@ -113,36 +113,6 @@ The Kora Forge (`rafe-walker/kora-proving-ground`) runs rounds back to back (abo
 5. writes: ONE status update a day, "Forge daily LOCALDATE" (the `forge-daily.md` text), made by the first run at or after 06:00 local time (`FORGE_DAILY_HOUR`), never one per round; a bug or task under FT-812 for each find whose key never had a ticket (category `flynnos.qa`, tags `forge-find` and `kora-forge`, priority normal, a body with a `forge-key: KEY` line, the "seen in X of Y rounds" line, why, and the run link). A key counts as having had a ticket if any `forge-find` ticket under FT-812, open or closed, carries its `forge-key:` line, or `/var/lib/flynnos-forge/filed_keys` lists it, so a key never makes a second ticket. A find seen in one round only is marked flaky in its ticket (tag `flaky`, and one comment if it turns flaky later), never closed; a comment "not seen on DATE" on the ticket of a key that dropped out of `open_keys`, which is the last 24 hours of rounds (never a close). A job that fails or times out in three rounds in a row arrives as a find of kind `job_failing`. Every write has a fixed idempotency key made from the round id and the key, so a rerun or a run that stopped half way never writes twice;
 6. writes one result line to the journal and to `/var/lib/flynnos-forge/forge-morning.log`.
 
-Secrets: none are new. The unit reads only existing files, by path: the update's GitHub token `/etc/flynnos/secrets/gh-token` (systemd hands it over as a credential), and the keystore `/home/claude/tv-trial/sign.p12` with its password file `/home/claude/tv-trial/sign.pass`, the ones every earlier TV build was signed with; plus `~claude/.android` (adb's key the TVs already trust) and the TV list. Claude never reads the key, password or token.
-
-Setup (once, on ARCADE; adb is not installed there yet: `sudo apt install adb`; `~claude/.android` must exist):
-
-```sh
-sudo install -m 0755 -o root -g root scripts/arcade-tv-update.sh /usr/local/sbin/flynnos-arcade-tv-update
-# /etc/flynnos/tv-update.env names files only:
-#   TV_LIST_FILE=/home/claude/.flynnos-tv/tvs        lines: name host[:adb port]
-#   TV_KEYSTORE=/home/claude/tv-trial/sign.p12
-#   TV_KEYSTORE_PASS=/home/claude/tv-trial/sign.pass
-#   TV_KEY_ALIAS=<alias, if the keystore has several>
-#   PATH=<a PATH that has adb and apksigner>
-sudo install -m 0644 deploy/arcade-update/flynnos-tv-update.service deploy/arcade-update/flynnos-tv-update.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl start flynnos-tv-update.service
-sudo journalctl --namespace=flynnos -u flynnos-tv-update -n 5 --no-pager
-sudo systemctl enable --now flynnos-tv-update.timer
-```
-
-## The Forge morning note (FT-1209)
-
-The Kora Forge (`rafe-walker/kora-proving-ground`) runs a `forge-morning` workflow every day at 13:20 UTC. It writes the artifact `forge-morning` (`forge-morning.json`, schema v1, and `forge-morning.md`). `flynnos-forge-morning.service` runs `scripts/arcade-forge-morning.sh`, and `flynnos-forge-morning.timer` starts it at 14:30, 17:30 and 21:30 UTC (the later two are retries). A run:
-
-1. downloads the artifact of the newest successful `forge-morning` run with the update's existing GitHub token (systemd hands it over as the credential `gh-token`, like the TV updater);
-2. validates the JSON before anything else. It is outside data: schema `v == 1`, every field's type, length caps (a key is 1-80 characters of `A-Za-z0-9._:-`, a title 200, a detail 4000), at most 100 jobs, 100 finds and 500 open keys, a run id that is a number, a real date. One bad field refuses the whole file and nothing is written to FlynnOS;
-3. stops quietly if that date is already done (`/var/lib/flynnos-forge/done-DATE`);
-4. writes to FlynnOS through the existing local door, `flynnos-mcp ... --agent forge --allow-tools find,plan,apply --allow-ops create,comment --join`: the same stdio client every local agent uses, narrowed so it can only search, create and comment, never as the owner, with no new GitHub secret and no new key. It runs as `flynnos` because the door only joins a ledger service of the same user;
-5. writes, once per date: one status update "Forge morning DATE" (the md text, capped); a bug or task under FT-812 for each find whose key has no open ticket yet (category `flynnos.qa`, tags `forge-find` and `kora-forge`, priority normal, a body with a `forge-key: KEY` line, why, and the run link; the search is over the open `forge-find` tickets under FT-812); a comment "not seen on DATE" on the ticket of a key that dropped out of `open_keys` (never a close). Every write has a fixed idempotency key made from the date and the key, so a rerun or a run that stopped half way never writes twice;
-6. writes one result line to the journal and to `/var/lib/flynnos-forge/forge-morning.log`.
-
 Secrets: none are new. The unit reads only `/etc/flynnos/secrets/gh-token`, as a credential. Claude never reads the token. The Forge repository is public, so a token with no permissions can download its artifacts.
 
 Setup (once, on ARCADE; needs `gh`, `jq` and `flock`, which the other updaters already need, and a running `flynnosd`):
