@@ -155,39 +155,9 @@ fn main() {
                     fail("cannot install the signal handler", 1);
                 }
             }
-            // TEST BUILD (FT-1239): a deliberate broken release for the live
-            // test of the fleet updater's rollback. Only the daemon path
-            // (no `--out`) is changed. 0.3.24 removes this block.
-            if out.is_none() {
-                rollback_test_idle(&stop);
-            }
             if let Err(e) = tentacle::agent::run(tentacle::agent::Options { config, out, stop }) {
                 fail(&e, 1);
             }
         }
     }
-}
-
-/// TEST BUILD (FT-1239): never install by hand. Passes the update's early
-/// checks (unit active, `--version` right) but sends Kora nothing, so the
-/// heartbeat check fails and the updater rolls back. Runs only after every
-/// config check, where the agent would start. Tells systemd it is ready and
-/// keeps answering its watchdog (else systemd would kill it at 60 s and the
-/// test would end in a different failure), then idles until stopped.
-fn rollback_test_idle(stop: &AtomicBool) {
-    eprintln!(
-        "tentacle 0.3.23: rollback test build for FT-1239: sends nothing; the fleet updater should roll this back"
-    );
-    let notify = tentacle::sdnotify::Notify::from_env();
-    notify.ready("rollback test build for FT-1239");
-    let every = notify
-        .watchdog_every()
-        .unwrap_or(std::time::Duration::from_secs(30));
-    // No heartbeat and no events: only the systemd watchdog.
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        notify.watchdog();
-        std::thread::sleep(every);
-    }
-    notify.stopping();
-    std::process::exit(0);
 }
