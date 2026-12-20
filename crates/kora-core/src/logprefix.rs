@@ -1,7 +1,8 @@
 //! The envelope a log shipper puts in front of a line: a syslog or journal
-//! prefix (`Oct 27 14:32:01 host kernel: `), an ISO time stamp, a bare
-//! `tag[pid]: `, a dmesg time (`[  12.345678] `) or a run of `key=value`
-//! fields (`pid=1 comm=x: `). A playbook `template` is a glob anchored at
+//! prefix (`Oct 27 14:32:01 host kernel: `, also with an ISO time stamp), a
+//! dmesg time (`[  12.345678] `), a `prog[pid]: ` or a `kernel: `. Nothing
+//! else is stripped: an arbitrary `word:` (`error: `, `a=b: `) is the start
+//! of an app's own text, which may hold user-chosen words. A playbook `template` is a glob anchored at
 //! the start of the line, so one prefix in front of the words made every
 //! such playbook miss (FT-1218, FT-1191). [`strip`] gives the line without
 //! its envelope so the match can try both; it never changes the line itself.
@@ -86,77 +87,71 @@ fn skip_stamp(s: &str) -> Option<&str> {
     None
 }
 
-/// Is `t` a log tag: `kernel:`, `Kmsg:`, `sshd[1234]:`, `systemd-journald[1]:`?
-fn is_tag(t: &str) -> bool {
+/// A program name: `kernel`, `Kmsg`, `systemd-journald`.
+fn is_name(n: &str) -> bool {
+    n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// A tag: `name[pid]:` always; a bare `name:` only when `bare_ok` (after a
+/// time stamp and host) or when the name is `kernel` or `kmsg`.
+fn is_tag(t: &str, bare_ok: bool) -> bool {
     let Some(body) = t.strip_suffix(':') else {
         return false;
     };
-    body.chars().next().is_some_and(char::is_alphanumeric)
-        && body
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '[' | ']' | '@'))
+    if let Some(open) = body.find('[') {
+        let (name, pid) = body.split_at(open);
+        let pid = &pid[1..];
+        return is_name(name)
+            && pid.strip_suffix(']').is_some_and(|d| {
+                !d.is_empty() && d.len() <= 10 && d.bytes().all(|c| c.is_ascii_digit())
+            });
+    }
+    is_name(body)
+        && (bare_ok || body.eq_ignore_ascii_case("kernel") || body.eq_ignore_ascii_case("kmsg"))
 }
 
-/// Skip a run of `key=value` tokens that ends in `:` or in `]` (`[pid=1 comm=x]`
-/// or `pid=1 comm=x uuid=y:`).
-fn skip_fields(s: &str) -> Option<&str> {
-    let mut rest = s;
-    let mut n = 0;
-    while let Some((t, r)) = token(rest) {
-        let t = if n == 0 {
-            t.strip_prefix('[').unwrap_or(t)
-        } else {
-            t
-        };
-        let (k, _) = t.split_once('=')?;
-        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        n += 1;
-        if t.ends_with(':') || t.ends_with("]:") || t.ends_with(']') {
-            return Some(r);
-        }
-        if n > 8 {
-            return None;
-        }
-        rest = r;
-    }
-    None
+/// A host name: `host01`, `host01.example.invalid`.
+fn is_host(t: &str) -> bool {
+    !t.is_empty()
+        && !t.ends_with(':')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// `line` without a leading shipper envelope, or `None` when it has none.
 pub fn strip(line: &str) -> Option<&str> {
     let start = line.trim_start();
     let mut rest = start;
-    if let Some(r) = skip_fields(rest) {
-        return Some(r).filter(|r| !r.is_empty());
-    }
     // A dmesg time, `[  12.345678] `.
     if let Some(inner) = rest.strip_prefix('[')
         && let Some(end) = inner.find(']')
+        && inner[..end].chars().any(|c| c.is_ascii_digit())
         && inner[..end]
             .trim()
             .chars()
             .all(|c| c.is_ascii_digit() || c == '.')
-        && inner[..end].chars().any(|c| c.is_ascii_digit())
     {
         rest = inner[end + 1..].trim_start();
     }
-    let mut stamped = false;
     if let Some(r) = skip_stamp(rest) {
+        // A time stamp is followed by the host and the tag (or just the tag).
+        let (t1, r1) = token(r)?;
+        rest = if is_tag(t1, true) {
+            r1
+        } else {
+            let (t2, r2) = token(r1)?;
+            if is_host(t1) && is_tag(t2, true) {
+                r2
+            } else {
+                return None;
+            }
+        };
+    } else if let Some((t, r)) = token(rest)
+        && is_tag(t, false)
+    {
         rest = r;
-        stamped = true;
-    }
-    // The host (only after a time stamp), then the tag.
-    if let Some((t, r)) = token(rest) {
-        if is_tag(t) {
-            rest = r;
-        } else if stamped
-            && let Some((t2, r2)) = token(r)
-            && is_tag(t2)
-        {
-            rest = r2;
-        }
     }
     if rest.len() == start.len() || rest.is_empty() {
         return None;

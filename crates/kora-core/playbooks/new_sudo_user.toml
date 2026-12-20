@@ -12,7 +12,7 @@
 # administrator), and quote marks are ignored. The confirm check should decide whether a new sudo user
 # exists (it is only a name today, see FT-1167).
 [playbook.new_sudo_user]
-match     = { source = "journal", vars = { g = ["sudo", "wheel", "admin"] }, words = ["to group {g}$|from group {g}$|to {g} group$|from {g} group$|to the {g} group$|from the {g} group$|to the group {g}$|from the group {g}$|{g} group member|member of {g}$|,{g}$|-g {g}$|-ag {g}$|-ga {g}$|-g{g}$|-ag{g}$|--groups {g}$|--groups={g}$|adduser * {g}$|deluser * {g}$|gpasswd -* * {g}$|-user-to-group ** grp={g}$|-user-from-group ** grp={g}$"] }
+match     = { source = "journal", vars = { g = ["sudo", "wheel", "admin"] }, words = ["to group {g}$|from group {g}$|to the {g} group$|from the {g} group$|to the group {g}$|from the group {g}$|{g} group member|member of {g}$|,{g}$|-g {g}$|-ag {g}$|-ga {g}$|-g{g}$|-ag{g}$|--groups {g}$|--groups={g}$|adduser * {g}$|deluser * {g}$|gpasswd -* * {g}$|-user-to-group ** grp={g}$|-user-from-group ** grp={g}$"] }
 confirm   = ["sudo_user_new:yes"]
 severity  = "urgent"
 explain   = "Sudo group membership changed: {message}"

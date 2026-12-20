@@ -3,7 +3,7 @@
 # target machine's USB keyboard, mouse and drive; kvmd_down records those.
 # The planner also blocks any unit step on kvmd* (planner::NEVER_TOUCH_UNITS).
 [playbook.unit_failed]
-match     = { source = "systemd", words = ["failed with result|failed with exit|failed with signal|failed with code|failed with status|exited with result|entered failed state"], not_unit = "kvmd*", not_device_role = "pikvm" }
+match     = { source = "systemd", words = ["failed with result|failed with exit|exited with result|entered failed state"], not_unit = "kvmd*", not_device_role = "pikvm" }
 confirm   = ["unit_failed:{unit}"]
 severity  = "normal"
 explain   = "{unit} failed: {message}"

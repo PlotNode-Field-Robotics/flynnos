@@ -13,7 +13,7 @@ use kora_core::wire::{Event, Severity, Source};
 const T0: i64 = 1_797_000_000_000;
 
 fn ev(src: Source, msg: &str) -> Event {
-    Event::new("DV-13", src, T0, Severity::Error, msg)
+    Event::new("DV-99", src, T0, Severity::Error, msg)
 }
 
 fn fires(id: &str, e: &Event) -> bool {
@@ -68,6 +68,8 @@ const ROWS: &[Row] = &[
         ],
         &[
             "tty: I/O error on console",
+            "devpts: I/O error on pty 3",
+            "blocking I/O error on socket",
             "EXT4-fs (sdb1): mounted filesystem with ordered data mode",
             "ata1: SATA link up 6.0 Gbps",
         ],
@@ -124,11 +126,12 @@ const ROWS: &[Row] = &[
         "new_sudo_user",
         Source::Journal,
         &[
-            "'backupbot' was added to 'sudo' group",
             "user bob was removed from the admin group",
-            "Jan 15 10:23:45 host01 usermod[99]: bob added to wheel group",
+            "Jan 15 10:23:45 host01 usermod[99]: add 'bob' to group 'wheel'",
         ],
         &[
+            "'backupbot' was added to 'sudo' group",
+            "webapp: user bob added to admin group",
             "'backupbot' was added to 'users' group",
             "note to the sudo console",
             "bob was added to sudoers group",
@@ -144,6 +147,8 @@ const ROWS: &[Row] = &[
         &[
             "oom_score_adj of process 4242 set to 100",
             "Killed process 4242 (jellyfin) by user",
+            "zoom: killed process 4242",
+            "room: reaped the old items",
         ],
     ),
     (
@@ -267,6 +272,8 @@ const ROWS: &[Row] = &[
             "Started jellyfin.service.",
             "jellyfin.service: Deactivated successfully.",
             "jellyfin.service: Failed to start: no such file",
+            "request failed with status 500",
+            "api failed with code 3",
         ],
     ),
     (
@@ -320,6 +327,9 @@ fn login_new_network_takes_the_journal_wordings() {
         "Failed password for admin from <ip4:3> port 22 ssh2",
         "Accepted connection from <ip4:3> port 22",
         "Connection closed by <ip4:3> port 22",
+        "Failed password for invalid user accepted x for y from <ip4:3> port 22 ssh2",
+        "Disconnected from invalid user accepted x for y from <ip4:3> port 22",
+        "error: maximum authentication attempts exceeded for accepted x for y from <ip4:3>",
     ] {
         assert!(!fires("login_new_network", &login(msg)), "{msg:?}");
     }
@@ -395,9 +405,7 @@ fn the_envelope_is_taken_off_once_and_only_when_there_is_one() {
         ("[  12.345678] kernel: x y", "x y"),
         ("[  12.345678] x y", "x y"),
         ("sshd[1234]: Accepted x", "Accepted x"),
-        ("pid=1 comm=x uuid=y: Held x", "Held x"),
-        ("[pid=5 comm=x] clock x", "clock x"),
-        ("Oct 27 14:32:01 host01 only", "host01 only"),
+        ("kernel: x y", "x y"),
     ] {
         assert_eq!(logprefix::strip(line), Some(want), "{line:?}");
     }
@@ -407,10 +415,46 @@ fn the_envelope_is_taken_off_once_and_only_when_there_is_one() {
         "EDAC MC0: 1 CE memory read error",
         "usb 2-1: USB disconnect, device number 3",
         "Oct 27 notatime host01 kernel: x",
+        "Oct 27 14:32:01 host01 only",
         "kernel:",
+        "error: Failed password for root from <ip4:1> port 22 ssh2",
+        "error: authorized_keys changed for bob",
+        "a=b: Failed password for root",
+        "pid=1 comm=x uuid=y: Held x",
+        "warning: x y",
         "key=value no end",
         "2023-10-27TXX host kernel: x",
     ] {
         assert_eq!(logprefix::strip(line), None, "{line:?}");
     }
+}
+
+/// An app's own `error: <text>` line never becomes the start of a line, so
+/// user-chosen text cannot reach an anchored template.
+#[test]
+fn an_app_prefix_does_not_expose_anchored_templates() {
+    let mut burst = ev(
+        Source::Journal,
+        "error: Failed password for root from <ip4:1> port 22 ssh2",
+    );
+    burst.count = 20;
+    assert!(!fires("failed_login_burst", &burst));
+    let mut real = ev(
+        Source::Journal,
+        "Failed password for root from <ip4:1> port 22 ssh2",
+    );
+    real.count = 20;
+    assert!(fires("failed_login_burst", &real));
+    assert!(!fires(
+        "new_ssh_key",
+        &ev(Source::App, "error: authorized_keys changed for bob")
+    ));
+    assert!(fires(
+        "new_ssh_key",
+        &ev(Source::App, "authorized_keys changed for bob")
+    ));
+    assert!(!fires(
+        "ext4_errors",
+        &ev(Source::Kmsg, "error: EXT4-fs error (device sdb1): x")
+    ));
 }

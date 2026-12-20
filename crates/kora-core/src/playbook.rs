@@ -702,7 +702,7 @@ pub const MAX_WORD_GROUPS: usize = 16;
 /// Most alternatives in one entry of `words` or `not_words`.
 pub const MAX_WORD_ALTS: usize = 32;
 /// Most alternatives in one entry once `vars` are expanded.
-pub const MAX_WORD_EXPANDED: usize = 72;
+pub const MAX_WORD_EXPANDED: usize = 64;
 /// Most values in one `vars` list.
 pub const MAX_VAR_VALUES: usize = 16;
 /// Longest single word.
