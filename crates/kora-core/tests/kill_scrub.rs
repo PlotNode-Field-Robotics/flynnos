@@ -798,10 +798,13 @@ fn corpus_digests() -> [u64; 4] {
 fn the_corpus_scrubs_the_way_it_did() {
     let got = corpus_digests();
     // Blessed from a run on the code at the time of FT-1170 (read through
-    // for leaks first; see the leak checks above and in `fixed`).
+    // for leaks first; see the leak checks above and in `fixed`). The second
+    // digest (`urls`) was re-blessed for FT-1231: the lines `scp <tok>@host` and
+    // `<tok>:<tok>@host` with a `/` in a base64 token now read `<secret>` for the
+    // user part (see the PR).
     let want: [u64; 4] = [
         0x4378_ac84_a709_99e3,
-        0x3ebd_9fd9_c7c9_da99,
+        0xbaec_67f0_38a4_6ea1,
         0xc0a8_6787_23ef_2797,
         0x9346_18f5_7437_0eab,
     ];
