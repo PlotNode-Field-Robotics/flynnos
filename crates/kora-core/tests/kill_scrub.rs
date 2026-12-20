@@ -116,7 +116,7 @@ fn wordy(rng: &mut Rng, len: usize) -> String {
 }
 
 // TEMPORARY (FT-1232): write each input and output to $KORA_DUMP.
-fn dump(i: &str, o: &str) {
+fn dump(i: &str, o: &str, counts: &str) {
     if let Ok(p) = std::env::var("KORA_DUMP") {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -125,7 +125,7 @@ fn dump(i: &str, o: &str) {
             .open(p)
             .unwrap();
         writeln!(f, "IN\t{}", i.escape_debug()).unwrap();
-        writeln!(f, "OUT\t{}", o.escape_debug()).unwrap();
+        writeln!(f, "OUT\t{}\t{counts}", o.escape_debug()).unwrap();
     }
 }
 
@@ -143,7 +143,7 @@ fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
-        dump(l, &r.text);
+        dump(l, &r.text, &format!("{:?}", r.redactions.counts));
         fnv(h, &r.text);
         fnv(
             h,
@@ -780,7 +780,7 @@ fn sessions(h: &mut u64) {
         "a 2001:db8::1 b 2001:db8::2 c 2001:db8::3 d 2001:db8::1",
     ] {
         let r = s.scrub(l);
-        dump(l, &r.text);
+        dump(l, &r.text, &format!("{:?}", r.redactions.counts));
         fnv(h, &r.text);
     }
     assert!(s.clean("e 192.0.2.4").contains("<ip4:many>"));
@@ -817,12 +817,15 @@ fn the_corpus_scrubs_the_way_it_did() {
     // for leaks first; see the leak checks above and in `fixed`). The second
     // digest (`urls`) was re-blessed for FT-1231: the lines `scp <tok>@host` and
     // `<tok>:<tok>@host` with a `/` in a base64 token now read `<secret>` for the
-    // user part (see the PR).
+    // user part (see the PR). The fourth (`sessions`) was re-blessed for FT-1232:
+    // six lines, `id AKIAZQ7VK2MT4X` to `id AKIAZQ7VK2MT4XPW9RB` (a key id cut
+    // short, 10 to 15 characters after the prefix), read `<secret>` and now
+    // read `<aws-key>` (see the PR).
     let want: [u64; 4] = [
         0x4378_ac84_a709_99e3,
         0xbaec_67f0_38a4_6ea1,
         0xc0a8_6787_23ef_2797,
-        0x9346_18f5_7437_0eab,
+        0xce1e_8fbc_37af_4f2d,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
 }

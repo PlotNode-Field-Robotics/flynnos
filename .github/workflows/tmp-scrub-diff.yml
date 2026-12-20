@@ -27,13 +27,13 @@ jobs:
       - name: Old (main) with the dump
         run: |
           cp new/crates/kora-core/tests/kill_scrub.rs old/crates/kora-core/tests/kill_scrub.rs
+          cp new/crates/kora-core/tests/kill_scrub_edges.rs old/crates/kora-core/tests/kill_scrub_edges.rs
           cd old
-          KORA_DUMP="$RUNNER_TEMP/old.txt" cargo test -p kora-core --test kill_scrub --locked the_corpus || true
+          KORA_DUMP="$RUNNER_TEMP/old.txt" cargo test -p kora-core --test kill_scrub --test kill_scrub_edges --locked --no-fail-fast -- the_corpus families --test-threads=1 || true
       - name: New with the dump and the cases
         run: |
           cd new
-          KORA_DUMP="$RUNNER_TEMP/new.txt" cargo test -p kora-core --test kill_scrub --locked the_corpus 2>&1 | tail -15 || true
-          cargo test -p kora-core --test zz_tmp_print --locked -- --nocapture 2>&1 | grep -E "^CASE|panicked|error" || true
+          KORA_DUMP="$RUNNER_TEMP/new.txt" cargo test -p kora-core --test kill_scrub --test kill_scrub_edges --locked --no-fail-fast -- the_corpus families --test-threads=1 2>&1 | tail -30 || true
       - name: Changed lines
         run: |
           python3 -I - <<'PY'

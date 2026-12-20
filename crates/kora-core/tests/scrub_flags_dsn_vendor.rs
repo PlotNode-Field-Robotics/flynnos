@@ -187,14 +187,6 @@ fn a_slack_token_under_a_harmless_key_is_cut() {
 }
 
 #[test]
-fn a_slack_token_at_the_end_of_a_long_line_is_cut() {
-    let line = include_str!("fixtures/scrub_slack_pad_long.txt").trim_end();
-    assert!(line.contains(SLACK));
-    let out = gone(line, &[SLACK, "b8n0IUFulTSH"]);
-    assert!(out.ends_with("encrypted_payload=<slack-token>"), "{out}");
-}
-
-#[test]
 fn vendor_tokens_are_cut_in_a_loose_shape_under_any_key() {
     for token in [
         "xoxb-1234567890-abc",

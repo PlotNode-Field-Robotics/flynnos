@@ -44,12 +44,27 @@ fn fnv(h: &mut u64, s: &str) {
     }
 }
 
+// TEMPORARY (FT-1232): write each input, output and counts to $KORA_DUMP.
+fn dump(i: &str, o: &str, counts: &str) {
+    if let Ok(p) = std::env::var("KORA_DUMP") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .unwrap();
+        writeln!(f, "IN\t{}", i.escape_debug()).unwrap();
+        writeln!(f, "OUT\t{}\t{counts}", o.escape_debug()).unwrap();
+    }
+}
+
 /// Run `lines` through one scrubber; fold every output into `h`.
 fn session(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        dump(l, &r.text, &format!("{:?}", r.redactions.counts));
         fnv(h, &r.text);
         fnv(h, &format!("{:?}\n", r.redactions.counts));
         outs.push(r.text);
@@ -497,12 +512,10 @@ fn edges() {
     }
 
     // tail_run (2013, 2017): three padding characters stop the run.
-    c.eq(
-        "three equals",
-        &one("x AKIAZQ7VK2MT4XP==="),
-        "x AKIAZQ7VK2MT4XP===",
-    );
-    c.eq("two equals", &one("x AKIAZQ7VK2MT4XP=="), "x <secret>");
+    // A key id of 11 characters after the prefix is an id too (FT-1232: the
+    // prefix and ten or more characters), so both forms read `<aws-key>`.
+    c.eq("three equals", &one("x AKIAZQ7VK2MT4XP==="), "x <aws-key>");
+    c.eq("two equals", &one("x AKIAZQ7VK2MT4XP=="), "x <aws-key>");
 
     // an unescaped backslash-u that is not an escape, at the start (1914).
     c.eq("bad escape first", &one("\\uZZZZ rest"), "\\uZZZZ rest");
@@ -887,10 +900,12 @@ fn families() {
     classes(&mut d);
     dashed(&mut e);
     let got = [a, b, c, d, e];
-    // Blessed from a run at the time of FT-1170.
+    // Blessed from a run at the time of FT-1170. The first two were re-blessed
+    // for FT-1232: a key id cut short, with ten or more characters after
+    // `AKIA`, now reads `<aws-key>` (see the PR).
     let want: [u64; 5] = [
-        0xa6d2_c9b6_5109_39ae,
-        0x602c_60d6_f572_82a0,
+        0xc502_1820_9318_5d04,
+        0x3f9b_6ade_e600_1273,
         0x0d03_d50b_2fc0_ef60,
         0xf443_5fd5_0b32_a229,
         0x4d65_48c3_d7b5_becb,
