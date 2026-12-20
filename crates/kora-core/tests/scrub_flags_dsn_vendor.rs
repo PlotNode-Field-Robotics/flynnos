@@ -109,6 +109,26 @@ fn every_secret_flag_family_member_is_cut_in_every_shape() {
 }
 
 #[test]
+fn a_secret_flag_whose_value_is_a_scheme_word_cuts_the_credential_too() {
+    const CANARY: &str = "Zq7vK2mT4xPw9RbN3cYd";
+    for line in [
+        format!("run --token Bearer {CANARY} --verbose"),
+        format!("run --auth Basic {CANARY} --verbose"),
+        format!("run --auth-token basic {CANARY} --verbose"),
+        format!("run --token BEARER '{CANARY}' --verbose"),
+        format!("run --auth Digest \"{CANARY}\" --verbose"),
+        format!("run --token Negotiate {CANARY}"),
+        format!("run --header \"Authorization: Bearer {CANARY}\" --verbose"),
+        format!("run -H 'Authorization: Basic {CANARY}' --verbose"),
+        format!("run -H \"Authorization: Bearer {CANARY}\""),
+    ] {
+        gone(&line, &[CANARY, "Zq7vK2mT"]);
+    }
+    // A scheme word with a flag after it has no credential to cut.
+    assert!(clean("run --token Bearer --verbose").contains("--verbose"));
+}
+
+#[test]
 fn flags_that_name_a_setting_or_a_file_stay() {
     kept("npm install --auth-type basic");
     kept("run --auth-type basic");

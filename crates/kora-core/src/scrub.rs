@@ -1387,18 +1387,53 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
             return Scan::Resume(dash.start().max(m.start() + 1));
         }
         *n += 1;
-        Scan::ReplaceTo(
-            format!(
-                "{}{}{}{}{}",
-                &s[m.start()..dash.start()],
-                dash.as_str(),
-                name.as_str(),
-                gap.as_str(),
-                redact_value(val.as_str())
-            ),
-            value_end(s, val.end(), val.as_str()),
-        )
+        let end = value_end(s, val.end(), val.as_str());
+        let head = format!(
+            "{}{}{}{}",
+            &s[m.start()..dash.start()],
+            dash.as_str(),
+            name.as_str(),
+            gap.as_str()
+        );
+        // `--token Bearer X`, `--auth Basic X`: the value is the scheme and
+        // the credential is the word after it; both go, or the early cut
+        // would leave X to a rule that no longer sees its scheme.
+        if auth_scheme(val.as_str())
+            && let Some(cred_end) = scheme_credential_end(s, end)
+        {
+            return Scan::ReplaceTo(format!("{head}<secret>"), cred_end);
+        }
+        Scan::ReplaceTo(format!("{head}{}", redact_value(val.as_str())), end)
     })
+}
+
+/// Is a flag's value only an authorization scheme word?
+fn auth_scheme(v: &str) -> bool {
+    ["bearer", "basic", "token", "digest", "negotiate"]
+        .iter()
+        .any(|w| v.eq_ignore_ascii_case(w))
+}
+
+/// Where the credential after a scheme word ends (`end` is just past the
+/// scheme): the next word, or the next quoted string, unless it is a flag
+/// or already a placeholder.
+fn scheme_credential_end(s: &str, end: usize) -> Option<usize> {
+    let rest = s.get(end..)?;
+    let cred = rest.trim_start_matches([' ', '\t']);
+    if cred.len() == rest.len() || cred.is_empty() || cred.starts_with("--") {
+        return None;
+    }
+    let at = end + rest.len() - cred.len();
+    let first = cred.chars().next()?;
+    let len = if matches!(first, '"' | '\'') {
+        closing_quote(cred, first).map_or_else(
+            || cred.find(char::is_whitespace).unwrap_or(cred.len()),
+            |i| i + 1,
+        )
+    } else {
+        cred.find(char::is_whitespace).unwrap_or(cred.len())
+    };
+    (!is_placeholder(unquote(&cred[..len]))).then_some(at + len)
 }
 
 /// Where a redacted value really ends. A bare value that filled the
