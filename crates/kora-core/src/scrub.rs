@@ -2929,3 +2929,26 @@ pub fn looks_secret(tok: &str) -> bool {
     let need = (len.log2() - 0.9).min(4.0);
     entropy(core) >= need
 }
+
+#[cfg(test)]
+mod next_char_tests {
+    use super::next_char;
+
+    /// `next_char` is only reached for an empty match, which no pattern
+    /// the scrubber scans with can make, so it is tested directly: the
+    /// offset after the character that starts at `i`, never inside one.
+    #[test]
+    fn next_char_steps_over_one_whole_character() {
+        // One byte each.
+        assert_eq!(next_char("abc", 0), 1);
+        assert_eq!(next_char("abc", 1), 2);
+        // Two, three and four bytes: the offset after the whole character.
+        assert_eq!(next_char("\u{e9}x", 0), 2);
+        assert_eq!(next_char("a\u{20ac}b", 1), 4);
+        assert_eq!(next_char("\u{1f600}!", 0), 4);
+        // At the end of the text it stops at the end.
+        assert_eq!(next_char("a\u{20ac}", 1), 4);
+        assert_eq!(next_char("ab", 1), 2);
+        assert_eq!(next_char("ab", 2), 3);
+    }
+}
