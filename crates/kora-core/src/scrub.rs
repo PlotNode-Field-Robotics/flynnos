@@ -1727,7 +1727,7 @@ fn scrub_token(tok: &str, n: &mut u32, depth: u8) -> String {
 /// rules, `+` and `/` being part of base64). A hex secret with a `+` glued to
 /// it (`<hex>+ from`, `<hex>+secret`) is not hex as a whole, and a base64
 /// judge asks more entropy than hex can reach, so as one token it was kept
-/// (FT-1212). A piece is also judged by its two ends: a hex run of 20 or more
+/// (FT-1212). A piece is also judged by its two ends: a hex run of 32 or more
 /// characters at the start or the end of a piece that has other characters
 /// (`map<hex>`, `<hex>suffix`) is a secret by the same rules as a whole hex
 /// token, since a word with hex glued on is letters plus hex to the
@@ -1758,12 +1758,15 @@ fn cut_pieces(tok: &str, n: &mut u32, depth: u8) -> Option<String> {
     changed.then_some(out)
 }
 
-/// Shortest hex run judged on its own at the edge of a token.
-const HEX_EDGE_MIN: usize = 20;
+/// Shortest hex run cut at the edge of a token that has other characters.
+/// 32 (a 128-bit secret), not 20: a word with 20 hex characters glued on
+/// (`na1b2c3d4e5a1b2c3d4e5`) is an identifier as often as a secret.
+const HEX_EDGE_MIN: usize = 32;
 
-/// A hex run is a secret when a whole hex token of that text would be.
+/// A hex run of 20 or more is a secret when a whole hex token of that text
+/// would be.
 fn hex_secret(run: &str, depth: u8) -> bool {
-    run.len() >= HEX_EDGE_MIN && (looks_secret(run) || hides_secret(run, depth))
+    run.len() >= 20 && (looks_secret(run) || hides_secret(run, depth))
 }
 
 /// `piece` with its leading or trailing hex run replaced by `<secret>` (both
@@ -1777,8 +1780,8 @@ fn cut_hex_ends(piece: &str, depth: u8) -> Option<String> {
         return hex_secret(piece, depth).then(|| "<secret>".to_string());
     }
     let trail = b.iter().rev().take_while(|x| hex(x)).count();
-    let cut_lead = hex_secret(&piece[..lead], depth);
-    let cut_trail = hex_secret(&piece[piece.len() - trail..], depth);
+    let cut_lead = lead >= HEX_EDGE_MIN && hex_secret(&piece[..lead], depth);
+    let cut_trail = trail >= HEX_EDGE_MIN && hex_secret(&piece[piece.len() - trail..], depth);
     if !cut_lead && !cut_trail {
         return None;
     }
