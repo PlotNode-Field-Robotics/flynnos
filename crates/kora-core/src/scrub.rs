@@ -252,6 +252,7 @@ struct Patterns {
     private_key_open: Regex,
     private_key_end: Regex,
     url_creds: Regex,
+    url_user_pass: Regex,
     userinfo: Regex,
     basic_pair: Regex,
     url_run: Regex,
@@ -321,6 +322,12 @@ fn patterns() -> &'static Patterns {
             // The password may hold `/` (base64); a port and path
             // (`host:8443/x@y`) is told apart in code (`port_path`).
             url_creds: r(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,256})@"#),
+            // `scheme://user:X` with no `@host` after it (a DSN cut short,
+            // a host-less connection string); judged in code (a port is
+            // not a password).
+            url_user_pass: r(
+                r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([^/\s:@\[\]"'<>]{0,256}):([^\s@"'<>/:$\{][^\s@"'<>]{0,255})"#,
+            ),
             // `user:password@host.domain` with no scheme (pip, cargo, scp
             // style); group 1 is kept, group 3 is the password. The password
             // never starts with `/` (`https://user@host` is a URL, not
@@ -335,11 +342,11 @@ fn patterns() -> &'static Patterns {
             // (`scrub_url_run`).
             url_run: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)"),
             jwt: glued(r"eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"),
-            github: glued(r"(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b"),
+            github: glued(r"(?:gh[pousr]_[A-Za-z0-9_]{10,255}|github_pat_[A-Za-z0-9_]{10,255})"),
             // An access key id anywhere, with no word boundary in front or
             // behind (`AKIAAKIA...`, `AKIA<40 hex>`): a prefix and 16 or
             // more letters and digits; the end is extended in code.
-            aws_any: r(&format!(r"(?:{AWS_PREFIXES})[A-Za-z0-9]{{16,256}}")),
+            aws_any: r(&format!(r"(?:{AWS_PREFIXES})[A-Za-z0-9]{{10,256}}")),
             // What makes a bare 40-character run an AWS secret key: the
             // word `aws`, a secret access key name, or an access key id.
             aws_ctx: r(&format!(
@@ -347,8 +354,8 @@ fn patterns() -> &'static Patterns {
             )),
             // An AWS secret access key: exactly 40 base64 characters.
             aws_secret: r(r"[A-Za-z0-9/+]{40}"),
-            slack: glued(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
-            sk: glued(r"sk-[A-Za-z0-9_\-]{20,}"),
+            slack: glued(r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
+            sk: glued(r"(?:sk-|glpat-|[sr]k_(?:live|test)_)[A-Za-z0-9_\-]{10,}"),
             // `Authorization: <scheme> <value>` or `Authorization: <value>`.
             authorization: r(
                 r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]*=["'][^\s"']{1,256}["']?|[^\s"',;]+)"#,
@@ -801,6 +808,13 @@ impl Scrubber {
             self.pem = Some(0);
         }
 
+        // The value of a secret flag first, before a rule that takes the
+        // flag's name for a value (`Basic --auth-token x`) hides it
+        // (FT-1232). The same cut runs again with the key/value rules.
+        let mut n_flags = 0u32;
+        s = cut_flags(p, &s, &mut n_flags);
+        red.add("key_value", n_flags);
+
         // 3. URL credentials (keep the scheme), then `user:pass@host` with
         // no scheme.
         let mut n = 0u32;
@@ -813,6 +827,18 @@ impl Scrubber {
             }
             n += 1;
             Scan::Replace(format!("{}<cred>@", scheme.as_str()))
+        });
+        // `scheme://user:X` with no `@host`: X goes unless it is a port.
+        s = scan(&p.url_user_pass, &s, |c| {
+            let (Some(m), Some(scheme), Some(pass)) = (c.get(0), c.get(1), c.get(3)) else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            let pass = pass.as_str();
+            if is_placeholder(pass) || port_like(&percent_decode(pass)) {
+                return Scan::Resume(m.start() + 1);
+            }
+            n += 1;
+            Scan::Replace(format!("{}<cred>", scheme.as_str()))
         });
         s = scan(&p.userinfo, &s, |c| {
             let (Some(m), Some(lead), Some(user), Some(pass)) =
@@ -993,7 +1019,10 @@ impl Scrubber {
                 }
                 return Scan::Resume(val.start());
             }
-            if !secret_name(key.as_str()) || is_placeholder(unquote(val.as_str())) {
+            // `--token-value=x`: a long flag is judged like a flag.
+            let flag_key = s[..key.start()].ends_with("--");
+            let secret = secret_name(key.as_str()) || (flag_key && flag_secret(key.as_str()));
+            if !secret || is_placeholder(unquote(val.as_str())) {
                 // Not a secret. The value may itself start a pair
                 // (`msg: password=...`), so look again from it when it
                 // holds a separator; otherwise skip past it.
@@ -1037,33 +1066,7 @@ impl Scrubber {
                 value_end(&s, val.end(), val.as_str()),
             )
         });
-        let spaced_at = p.space_password_command.find(&s).map(|m| m.start());
-        s = scan(&p.flag_value, &s, |c| {
-            let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
-                (c.get(0), c.get(1), c.get(2), c.get(3), c.get(4))
-            else {
-                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
-            };
-            // `-p x` is a password only after a command that says so.
-            let short = dash.as_str() == "-"
-                && name.as_str() == "p"
-                && spaced_at.is_some_and(|at| at < m.start());
-            if !(short || secret_name(name.as_str())) || is_placeholder(unquote(val.as_str())) {
-                return Scan::Resume(dash.start().max(m.start() + 1));
-            }
-            n += 1;
-            Scan::ReplaceTo(
-                format!(
-                    "{}{}{}{}{}",
-                    &s[m.start()..dash.start()],
-                    dash.as_str(),
-                    name.as_str(),
-                    gap.as_str(),
-                    redact_value(val.as_str())
-                ),
-                value_end(&s, val.end(), val.as_str()),
-            )
-        });
+        s = cut_flags(p, &s, &mut n);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
         // flag (`-pthread`) or a port (`-p2222`, `-p8080:80`).
@@ -1325,6 +1328,18 @@ fn replace_glued(
     out
 }
 
+/// Is what follows `host:` a port (`8443`, `8443/api`, `8080).`, `5432?x`)
+/// rather than a password? Leading digits, then nothing or a character that
+/// ends a URL part.
+fn port_like(v: &str) -> bool {
+    let digits = v.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && v[digits..]
+            .chars()
+            .next()
+            .is_none_or(|c| "/?#),.;".contains(c))
+}
+
 /// Is what follows `host:` a port and a path (`8443/api`) rather than a
 /// password? Digits up to the first `/`.
 fn port_path(v: &str) -> bool {
@@ -1351,6 +1366,76 @@ fn is_placeholder(s: &str) -> bool {
     patterns().placeholder.is_match(s)
 }
 
+/// `--password x`, `--auth-token x`: the value of a secret flag goes, the
+/// flag stays. Run twice: once in front of the other rules (a rule that
+/// takes the flag name for a value, like `Basic --auth-token`, would
+/// otherwise leave the real value behind, FT-1232) and once in its place
+/// among the key/value rules. A value already cut is left alone.
+fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
+    let spaced_at = p.space_password_command.find(s).map(|m| m.start());
+    scan(&p.flag_value, s, |c| {
+        let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
+            (c.get(0), c.get(1), c.get(2), c.get(3), c.get(4))
+        else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        // `-p x` is a password only after a command that says so.
+        let short = dash.as_str() == "-"
+            && name.as_str() == "p"
+            && spaced_at.is_some_and(|at| at < m.start());
+        if !(short || flag_secret(name.as_str())) || is_placeholder(unquote(val.as_str())) {
+            return Scan::Resume(dash.start().max(m.start() + 1));
+        }
+        *n += 1;
+        let end = value_end(s, val.end(), val.as_str());
+        let head = format!(
+            "{}{}{}{}",
+            &s[m.start()..dash.start()],
+            dash.as_str(),
+            name.as_str(),
+            gap.as_str()
+        );
+        // `--token Bearer X`, `--auth Basic X`: the value is the scheme and
+        // the credential is the word after it; both go, or the early cut
+        // would leave X to a rule that no longer sees its scheme.
+        if auth_scheme(val.as_str())
+            && let Some(cred_end) = scheme_credential_end(s, end)
+        {
+            return Scan::ReplaceTo(format!("{head}<secret>"), cred_end);
+        }
+        Scan::ReplaceTo(format!("{head}{}", redact_value(val.as_str())), end)
+    })
+}
+
+/// Is a flag's value only an authorization scheme word?
+fn auth_scheme(v: &str) -> bool {
+    ["bearer", "basic", "token", "digest", "negotiate"]
+        .iter()
+        .any(|w| v.eq_ignore_ascii_case(w))
+}
+
+/// Where the credential after a scheme word ends (`end` is just past the
+/// scheme): the next word, or the next quoted string, unless it is a flag
+/// or already a placeholder.
+fn scheme_credential_end(s: &str, end: usize) -> Option<usize> {
+    let rest = s.get(end..)?;
+    let cred = rest.trim_start_matches([' ', '\t']);
+    if cred.len() == rest.len() || cred.is_empty() || cred.starts_with("--") {
+        return None;
+    }
+    let at = end + rest.len() - cred.len();
+    let first = cred.chars().next()?;
+    let len = if matches!(first, '"' | '\'') {
+        closing_quote(cred, first).map_or_else(
+            || cred.find(char::is_whitespace).unwrap_or(cred.len()),
+            |i| i + 1,
+        )
+    } else {
+        cred.find(char::is_whitespace).unwrap_or(cred.len())
+    };
+    (!is_placeholder(unquote(&cred[..len]))).then_some(at + len)
+}
+
 /// Where a redacted value really ends. A bare value that filled the
 /// pattern's cap runs on to the next delimiter, so a long secret is
 /// redacted whole rather than cut at the cap.
@@ -1371,7 +1456,7 @@ fn value_end(s: &str, end: usize, val: &str) -> usize {
 fn flag_takes_secret(s: &str, val: &str, end: usize) -> Option<usize> {
     let name = val.trim_start_matches('-');
     let dashes = val.len() - name.len();
-    if !(1..=2).contains(&dashes) || !secret_name(name) {
+    if !(1..=2).contains(&dashes) || !flag_secret(name) {
         return None;
     }
     let rest = s.get(end..).unwrap_or("");
@@ -1583,6 +1668,115 @@ fn secret_name(name: &str) -> bool {
     SECRET_SUFFIXES
         .iter()
         .any(|w| last.len() > w.len() && last.ends_with(w))
+}
+
+/// Last parts of a flag name that say the value is not itself a secret
+/// (`--auth-type basic`, `--token-file /path`, `--password-file /x`).
+const FLAG_PLAIN_ENDINGS: &[&str] = &[
+    "file",
+    "files",
+    "path",
+    "paths",
+    "dir",
+    "directory",
+    "type",
+    "mode",
+    "method",
+    "scheme",
+    "url",
+    "uri",
+    "host",
+    "port",
+    "user",
+    "username",
+    "name",
+    "id",
+    "provider",
+    "stdin",
+    "env",
+    "command",
+    "helper",
+    "plugin",
+    "endpoint",
+    "realm",
+    "ttl",
+    "timeout",
+    "expiry",
+    "expires",
+    "length",
+    "algo",
+    "algorithm",
+    "format",
+    "store",
+    "backend",
+    "cache",
+    "enabled",
+    "enable",
+    "disabled",
+    "disable",
+    "required",
+    "location",
+    "source",
+    "prompt",
+    "list",
+    "refresh",
+    "flow",
+    "strategy",
+    "label",
+    "kind",
+    "version",
+    "policy",
+    "config",
+    "profile",
+    "namespace",
+    "account",
+    "audience",
+    "scope",
+    "scopes",
+    "issuer",
+    "role",
+    "level",
+];
+
+/// Name parts that mark a flag's value as a secret wherever they stand in
+/// the name (`--auth-header`, `--token-value`, `--secret-data`).
+const FLAG_SECRET_WORDS: &[&str] = &[
+    "token",
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "secret",
+    "auth",
+    "apikey",
+    "credential",
+    "credentials",
+];
+
+/// Does a long flag's name say its value is a secret? The key rule
+/// (`secret_name`) or, for a flag, a secret word anywhere in the name
+/// unless the name ends in a word that makes it a setting or a path
+/// (FT-1232).
+fn flag_secret(name: &str) -> bool {
+    if secret_name(name) {
+        return true;
+    }
+    let parts = name_parts(name);
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    if FLAG_PLAIN_ENDINGS.contains(&last.as_str()) {
+        return false;
+    }
+    parts
+        .iter()
+        .any(|p| FLAG_SECRET_WORDS.contains(&p.as_str()))
+        || parts.windows(2).any(|w| {
+            matches!(
+                (w[0].as_str(), w[1].as_str()),
+                ("api" | "private" | "access", "key")
+            )
+        })
 }
 
 /// Does a candidate look like an IPv6 address rather than code (`d::f`,

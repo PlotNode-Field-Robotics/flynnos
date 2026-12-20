@@ -801,12 +801,14 @@ fn the_corpus_scrubs_the_way_it_did() {
     // for leaks first; see the leak checks above and in `fixed`). The second
     // digest (`urls`) was re-blessed for FT-1231: the lines `scp <tok>@host` and
     // `<tok>:<tok>@host` with a `/` in a base64 token now read `<secret>` for the
-    // user part (see the PR).
+    // user part (see the PR). The fourth (`sessions`) was re-blessed for FT-1232:
+    // a key id with ten or more characters after `AKIA` (cut short at the end
+    // of a line) now reads `<aws-key>` where it read `<secret>` (see the PR).
     let want: [u64; 4] = [
         0x4378_ac84_a709_99e3,
         0xbaec_67f0_38a4_6ea1,
         0xc0a8_6787_23ef_2797,
-        0x9346_18f5_7437_0eab,
+        0xce1e_8fbc_37af_4f2d,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
 }
