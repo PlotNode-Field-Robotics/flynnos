@@ -713,17 +713,6 @@ impl Scrubber {
         // scrubber so they stay stable.
         let mut fold_opened_pem = false;
         if depth < MAX_DEPTH && needs_decode(&s) {
-            // A long word of Latin letters mixed with Cyrillic or Greek
-            // look-alikes and digits is a secret dressed up to pass the
-            // judges, which see the look-alikes as other characters; a word
-            // in one script is text and stays (FT-1231).
-            if !s.is_ascii() {
-                let mut mixed = 0u32;
-                if let Some(cut) = cut_mixed_script(&s, &mut mixed) {
-                    s = cut;
-                    red.add("high_entropy", mixed);
-                }
-            }
             let mut inner = Scrubber {
                 config: self.config.clone(),
                 v4: std::mem::take(&mut self.v4),
@@ -734,16 +723,30 @@ impl Scrubber {
             };
             // The whole line folded first: a look-alike secret may span
             // spaces (`-----BEGIN PRIVАTE KEY-----`).
+            let mut folded_hid = false;
             if !s.is_ascii() {
                 let folded: String = s.chars().filter_map(fold_char).collect();
                 if folded != s {
                     let out = inner.scrub_inner(folded, 0, depth + 1);
                     if out.redactions.hides_something() {
+                        folded_hid = true;
                         red.merge(&out.redactions);
                         fold_opened_pem = inner.pem.is_some();
                         s = out.text;
                     }
                     inner.pem = None;
+                }
+            }
+            // A long word of Latin letters mixed with Cyrillic or Greek
+            // look-alikes and digits that the fold above did not find a
+            // secret in (the judges read it as an identifier or too little
+            // entropy) is a secret dressed up to pass them; a word in one
+            // script is text and stays (FT-1231).
+            if !folded_hid && !s.is_ascii() {
+                let mut mixed = 0u32;
+                if let Some(cut) = cut_mixed_script(&s, &mut mixed) {
+                    s = cut;
+                    red.add("high_entropy", mixed);
                 }
             }
             let src = s;
