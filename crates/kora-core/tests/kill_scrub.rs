@@ -115,6 +115,20 @@ fn wordy(rng: &mut Rng, len: usize) -> String {
     out
 }
 
+// TEMPORARY (FT-1232): write each input and output to $KORA_DUMP.
+fn dump(i: &str, o: &str) {
+    if let Ok(p) = std::env::var("KORA_DUMP") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .unwrap();
+        writeln!(f, "IN\t{}", i.escape_debug()).unwrap();
+        writeln!(f, "OUT\t{}", o.escape_debug()).unwrap();
+    }
+}
+
 fn fnv(h: &mut u64, s: &str) {
     for b in s.bytes() {
         *h ^= u64::from(b);
@@ -129,6 +143,7 @@ fn run(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        dump(l, &r.text);
         fnv(h, &r.text);
         fnv(
             h,
@@ -765,6 +780,7 @@ fn sessions(h: &mut u64) {
         "a 2001:db8::1 b 2001:db8::2 c 2001:db8::3 d 2001:db8::1",
     ] {
         let r = s.scrub(l);
+        dump(l, &r.text);
         fnv(h, &r.text);
     }
     assert!(s.clean("e 192.0.2.4").contains("<ip4:many>"));
