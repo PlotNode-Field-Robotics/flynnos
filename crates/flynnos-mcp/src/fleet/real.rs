@@ -57,10 +57,8 @@ impl GhCli {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if prog == self.gh {
-            if let Some(t) = &self.token {
-                c.env("GH_TOKEN", t);
-            }
+        if let (true, Some(t)) = (prog == self.gh, &self.token) {
+            c.env("GH_TOKEN", t);
         }
         let o = c.output().map_err(|e| format!("cannot run {prog}: {e}"))?;
         if o.status.success() {
@@ -205,7 +203,6 @@ pub struct McpFlynn {
 
 /// Why a tool call did not give data.
 struct ToolErr {
-    code: String,
     trouble: String,
     message: String,
 }
@@ -273,10 +270,11 @@ impl McpFlynn {
             let left = end.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
                 Ok(l) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&l) {
-                        if v["id"] == id {
-                            return Ok(v);
-                        }
+                    if let Some(v) = serde_json::from_str::<Value>(&l)
+                        .ok()
+                        .filter(|v| v["id"] == id)
+                    {
+                        return Ok(v);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -289,7 +287,6 @@ impl McpFlynn {
 
     fn tool(&mut self, name: &str, args: Value, timeout_s: u64) -> Result<Value, ToolErr> {
         let te = |m: String| ToolErr {
-            code: String::new(),
             trouble: String::new(),
             message: m,
         };
@@ -316,7 +313,6 @@ impl McpFlynn {
         if res["isError"] == true {
             let e = data.get("error").unwrap_or(&data);
             return Err(ToolErr {
-                code: e["code"].as_str().unwrap_or("").into(),
                 trouble: e["trouble"].as_str().unwrap_or("").into(),
                 message: e["message"]
                     .as_str()

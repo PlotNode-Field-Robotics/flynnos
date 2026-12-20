@@ -436,7 +436,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
 /// `once`: look once, do not wait.
 fn check_health(cx: &mut Ctx, d: &Dev, since: Option<i64>, once: bool) -> Result<(), String> {
     let deadline = cx.clock.now_ms() + (cx.cfg.health_wait_s as i64) * 1000;
-    let mut last = String::from("no answer yet");
+    let mut last: String;
     loop {
         match run(cx, d, &script::health(), "tentacle update: health check", 2) {
             Ok(o) => {
@@ -847,7 +847,7 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
 
 fn ha_healthy(cx: &mut Ctx, d: &Dev, slug: &str, latest: &str, since: i64) -> Result<(), String> {
     let deadline = cx.clock.now_ms() + (cx.cfg.health_wait_s as i64) * 1000;
-    let mut last = String::from("no answer yet");
+    let mut last: String;
     loop {
         match run(
             cx,
