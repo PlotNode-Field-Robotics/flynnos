@@ -372,9 +372,9 @@ fn edges() {
         "xpwd=hunter2x",
     );
     c.eq(
-        "quoted name, then a separator",
+        "quoted name, then a separator (FT-1235: now cut)",
         &one("x=\"password\" = hunter2x"),
-        "x=\"password\" = hunter2x",
+        "x=\"password\" = <secret>",
     );
 
     // A value cut at the cap with the restart point inside a two-byte
