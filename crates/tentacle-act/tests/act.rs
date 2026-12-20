@@ -815,6 +815,94 @@ mod files {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Both nonce files are checked on the open handle: wrong mode or
+    /// wrong owner refuses the store (kills `check_file` returning Ok).
+    #[test]
+    fn the_nonce_files_must_be_private_and_owned_by_the_owner() {
+        let d = root("nfiles");
+        let uid = me(&d);
+        let path = d.join("nonces.json");
+        // A lock file with loose permissions is refused.
+        write(&d.join("nonces.lock"), "", 0o644);
+        let e = NonceStore::open_owned(path.clone(), uid).unwrap_err();
+        assert!(e.contains("nonce lock") && e.contains("not 600"), "{e}");
+        // A lock file owned by someone else is refused.
+        write(&d.join("nonces.lock"), "", 0o600);
+        let e = NonceStore::open_owned(path.clone(), uid.wrapping_add(1)).unwrap_err();
+        assert!(e.contains("nonce lock") && e.contains("not owned"), "{e}");
+        // A good lock file but a nonce file with loose permissions.
+        write(&path, "{}", 0o666);
+        let e = NonceStore::open_owned(path.clone(), uid).unwrap_err();
+        assert!(e.contains("nonce file") && e.contains("not 600"), "{e}");
+        // A nonce file owned by someone else.
+        write(&path, "{}", 0o600);
+        let e = NonceStore::open_owned(path.clone(), uid.wrapping_add(1)).unwrap_err();
+        assert!(e.contains("not owned"), "{e}");
+        // Right owner, right mode: opens.
+        assert!(NonceStore::open_owned(path, uid).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `open` and its old name `load` really lock and load the store, as
+    /// root does: files that are not root's are refused, and (when this
+    /// test runs as root) a claim is kept on disk.
+    #[test]
+    fn open_and_load_do_the_real_checks() {
+        let d = root("openload");
+        let uid = me(&d);
+        for (i, name) in ["open", "load"].into_iter().enumerate() {
+            let path = d.join(format!("nonces-{name}.json"));
+            let r = if i == 0 {
+                NonceStore::open(path.clone())
+            } else {
+                NonceStore::load(path.clone())
+            };
+            if uid == 0 {
+                let mut n = r.unwrap();
+                assert!(n.claim("n-a", 2_000, 1_000).unwrap());
+                drop(n);
+                let again = NonceStore::open(path).unwrap();
+                assert!(again.seen("n-a"), "{name}");
+            } else {
+                let e = r.unwrap_err();
+                assert!(e.contains("not owned by root"), "{name}: {e}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn a_claim_keeps_earlier_nonces_and_refuses_a_repeat() {
+    let mut n = NonceStore::in_memory();
+    assert!(!n.seen("n-1"));
+    assert!(n.claim("n-1", 5_000, 1_000).unwrap());
+    assert!(n.claim("n-2", 5_000, 1_000).unwrap());
+    assert!(n.claim("n-3", 6_000, 1_000).unwrap());
+    // Nothing was evicted: all three are still remembered.
+    for k in ["n-1", "n-2", "n-3"] {
+        assert!(n.seen(k), "{k}");
+    }
+    assert!(!n.claim("n-2", 5_000, 1_000).unwrap());
+    // Expired entries are dropped on the next claim; live ones stay.
+    assert!(n.claim("n-4", 9_000, 5_500).unwrap());
+    assert!(!n.seen("n-1") && !n.seen("n-2"));
+    assert!(n.seen("n-3") && n.seen("n-4"));
+}
+
+#[test]
+fn a_full_store_drops_only_the_oldest_expiring_nonce() {
+    let mut n = NonceStore::in_memory();
+    for i in 0..tentacle_act::nonce::MAX_NONCES {
+        assert!(n.claim(&format!("n-{i}"), 10_000 + i as i64, 0).unwrap());
+    }
+    assert!(n.seen("n-0") && n.seen("n-1"));
+    assert!(n.claim("n-new", 99_999, 0).unwrap());
+    assert!(!n.seen("n-0"), "the oldest-expiring went");
+    assert!(n.seen("n-1") && n.seen("n-new"));
+    let last = format!("n-{}", tentacle_act::nonce::MAX_NONCES - 1);
+    assert!(n.seen(&last));
 }
 
 // ---------- FT-815 follow-ups ----------
