@@ -105,6 +105,12 @@ pub struct PipelineState {
     pub rarity: Rarity,
     /// Planner cooldowns and tries.
     pub planner: PlannerState,
+    /// The disk and memory history the trend check needs (FT-1362). A
+    /// Tentacle is restarted by every release, so without this a device
+    /// would never hold 24 hours of samples. Absent in files an older
+    /// Tentacle wrote.
+    #[serde(default)]
+    pub series: BTreeMap<String, Series>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,16 +121,31 @@ struct Pending {
     first_repeat_ms: i64,
 }
 
-#[derive(Debug, Clone, Default)]
-struct Series {
-    points: VecDeque<(i64, f64)>,
-    last_alert_ms: Option<i64>,
+/// One disk or memory history: a sample every 10 minutes or so.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Series {
+    /// (time ms, percent used), oldest first.
+    pub points: VecDeque<(i64, f64)>,
+    /// When a trend warning was last raised for it.
+    pub last_alert_ms: Option<i64>,
 }
 
-/// Points kept per trend series (one per 10 minutes: a day).
-const SERIES_POINTS: usize = 144;
+/// Points kept per trend series (one per 10 minutes: 50 hours).
+const SERIES_POINTS: usize = 300;
 const SERIES_STEP_MS: i64 = 10 * 60 * 1000;
-const TREND_MIN_POINTS: usize = 6;
+/// A trend needs a day of history (FT-1362): a straight line through a few
+/// samples reads one download or one build as "full in 3 days".
+pub const TREND_MIN_SPAN_MS: i64 = 24 * 3600 * 1000;
+/// And at least this many samples inside that day, so a history with holes
+/// says nothing.
+const TREND_MIN_POINTS: usize = 100;
+/// Silence longer than this (the device was off or asleep) starts the
+/// history again: a line across the hole would be a guess.
+const TREND_GAP_MS: i64 = 3 * 3600 * 1000;
+/// The current value must already be this high, or nothing is said.
+pub const TREND_FLOOR_PCT: f64 = 85.0;
+/// Most histories kept or restored.
+const MAX_SERIES: usize = 64;
 const TREND_REPEAT_MS: i64 = 6 * 3600 * 1000;
 /// Most fingerprints held for deduplication at once.
 pub const MAX_PENDING: usize = 4096;
@@ -242,6 +263,24 @@ impl Pipeline {
         if let Err(e) = self.planner.set_state(st.planner) {
             problems.push(format!("planner state dropped: {e}"));
         }
+        // The trend histories: only well-formed ones, oldest first.
+        self.series.clear();
+        for (k, mut sr) in st.series.into_iter().take(MAX_SERIES) {
+            sr.points.retain(|(_, v)| v.is_finite());
+            let sorted = sr
+                .points
+                .iter()
+                .zip(sr.points.iter().skip(1))
+                .all(|(a, b)| a.0 < b.0);
+            if k.len() > MAX_ID || !sorted {
+                problems.push("a trend history was not in order; dropped".to_string());
+                continue;
+            }
+            while sr.points.len() > SERIES_POINTS {
+                sr.points.pop_front();
+            }
+            self.series.insert(k, sr);
+        }
         problems
     }
 
@@ -253,6 +292,7 @@ impl Pipeline {
             drain: self.drain.to_json().map_err(|e| e.to_string())?,
             rarity: self.rarity.clone(),
             planner: self.planner.state().clone(),
+            series: self.series.clone(),
         })
     }
 
@@ -458,6 +498,9 @@ impl Pipeline {
         let key = format!("{metric}|{subject}");
         let threshold = self.s.trend_threshold;
         let horizon = self.s.trend_horizon_ms;
+        if !self.series.contains_key(&key) && self.series.len() >= MAX_SERIES {
+            return;
+        }
         let series = self.series.entry(key).or_default();
         if series
             .points
@@ -466,14 +509,37 @@ impl Pipeline {
         {
             return;
         }
+        // A clock that went back, or a long silence: start the history again.
+        if series
+            .points
+            .back()
+            .is_some_and(|(t, _)| e.time_ms <= *t || e.time_ms - *t > TREND_GAP_MS)
+        {
+            series.points.clear();
+        }
         series.points.push_back((e.time_ms, value));
         while series.points.len() > SERIES_POINTS {
             series.points.pop_front();
         }
-        if series.points.len() < TREND_MIN_POINTS {
+        // Nothing is said until a day of samples exists, and not while the
+        // value is under the floor: a trend that cannot matter yet is noise.
+        if value < TREND_FLOOR_PCT {
             return;
         }
-        let pts: Vec<(i64, f64)> = series.points.iter().copied().collect();
+        let day_start = e.time_ms - TREND_MIN_SPAN_MS;
+        let pts: Vec<(i64, f64)> = series
+            .points
+            .iter()
+            .copied()
+            .filter(|(t, _)| *t >= day_start)
+            .collect();
+        let spans_a_day = series
+            .points
+            .front()
+            .is_some_and(|(t, _)| e.time_ms - *t >= TREND_MIN_SPAN_MS - SERIES_STEP_MS);
+        if !spans_a_day || pts.len() < TREND_MIN_POINTS {
+            return;
+        }
         if let TrendVerdict::Rising { eta_ms, .. } =
             time_to_threshold(&pts, threshold, e.time_ms, 0.8)
             && eta_ms <= horizon

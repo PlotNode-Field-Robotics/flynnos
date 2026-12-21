@@ -355,3 +355,149 @@ fn similar_real_mac_lines_still_get_through() {
         assert!(!r.add(&e, 1_000), "{} was swallowed", e.message);
     }
 }
+
+// ---------- FT-1362: trend warnings need a day of history ----------
+
+const T0: i64 = 1_800_000_000_000;
+const STEP: i64 = 10 * 60 * 1000;
+
+fn disk(t: i64, pct: f64) -> Event {
+    Event::new("DV-0", Source::Metrics, t, Severity::Info, "disk sample")
+        .with_field("sample", "disk")
+        .with_field("mount", "/mnt/media")
+        .with_field("used_pct", format!("{pct:.2}"))
+}
+
+fn pipeline() -> Pipeline {
+    let mut s = Settings::new("DV-0");
+    s.warmup_ms = 0;
+    Pipeline::new(s, T0).unwrap()
+}
+
+/// Feed one sample; did a trend warning come out?
+fn feed(p: &mut Pipeline, n: i64, pct: f64) -> bool {
+    let t = T0 + n * STEP;
+    p.process(disk(t, pct), t).iter().any(|o| {
+        matches!(o, Out::Event(e) if e.fields.get("detector").map(String::as_str) == Some("trend"))
+    })
+}
+
+/// A slow, steady fill: 0.06 points per 10 minutes from `start`.
+fn fill(start: f64, n: i64) -> f64 {
+    start + 0.06 * n as f64
+}
+
+#[test]
+fn a_burst_or_a_download_is_not_a_trend() {
+    let mut p = pipeline();
+    // Two hours from 60% to 92%: the old rule said "full in 3 days".
+    for n in 0..13 {
+        assert!(!feed(&mut p, n, 60.0 + 2.6 * n as f64), "sample {n}");
+    }
+    // Even a dozen hours of it says nothing: no day of history yet.
+    for n in 13..72 {
+        assert!(
+            !feed(&mut p, n, 92.0 + 0.03 * (n - 13) as f64),
+            "sample {n}"
+        );
+    }
+}
+
+#[test]
+fn a_sawtooth_never_warns_even_after_days() {
+    let mut p = pipeline();
+    // Fills 70 to 90 over 4 hours, a cleanup drops it, again and again.
+    for n in 0..(4 * 144) {
+        let phase = (n % 24) as f64;
+        assert!(!feed(&mut p, n, 70.0 + phase * 0.85), "sample {n}");
+    }
+}
+
+#[test]
+fn a_slow_fill_below_the_floor_says_nothing() {
+    let mut p = pipeline();
+    // 40% to about 52% in a day and a half; the line would reach 95 well
+    // inside a week, but nothing is near full.
+    for n in 0..220 {
+        assert!(!feed(&mut p, n, fill(40.0, n)), "sample {n}");
+    }
+}
+
+#[test]
+fn a_real_slow_fill_still_warns_after_a_day() {
+    let mut p = pipeline();
+    let mut first = None;
+    for n in 0..220 {
+        if feed(&mut p, n, fill(78.0, n)) && first.is_none() {
+            first = Some(n);
+        }
+    }
+    let first = first.expect("a steady fill into the high 80s must warn");
+    assert!(first >= 143, "not before a day of samples: sample {first}");
+}
+
+#[test]
+fn the_history_survives_a_restart() {
+    let mut p = pipeline();
+    for n in 0..120 {
+        assert!(!feed(&mut p, n, fill(78.0, n)));
+    }
+    // A release restarts the Tentacle: state out as the file, state in.
+    let json = serde_json::to_string(&p.state().unwrap()).unwrap();
+    let mut q = pipeline();
+    let problems = q.restore(serde_json::from_str(&json).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut warned = false;
+    for n in 120..220 {
+        warned |= feed(&mut q, n, fill(78.0, n));
+    }
+    assert!(warned, "the restored history reached a day");
+
+    // The same run with the history lost at the restart never gets there.
+    let mut lost = pipeline();
+    let mut warned = false;
+    for n in 120..220 {
+        warned |= feed(&mut lost, n, fill(78.0, n));
+    }
+    assert!(!warned, "100 samples are not a day");
+}
+
+#[test]
+fn a_state_file_from_an_older_tentacle_still_loads() {
+    let mut p = pipeline();
+    for n in 0..3 {
+        feed(&mut p, n, 50.0);
+    }
+    let mut v = serde_json::to_value(p.state().unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("series");
+    let mut q = pipeline();
+    let problems = q.restore(serde_json::from_value(v).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn a_long_silence_starts_the_history_again() {
+    let mut p = pipeline();
+    for n in 0..150 {
+        feed(&mut p, n, fill(78.0, n));
+    }
+    // The device was off for 6 hours; the next samples start a new history.
+    for n in 186..200 {
+        assert!(!feed(&mut p, n, fill(78.0, n)), "sample {n}");
+    }
+}
+
+#[test]
+fn a_damaged_history_is_dropped_not_trusted() {
+    let mut p = pipeline();
+    for n in 0..3 {
+        feed(&mut p, n, 50.0);
+    }
+    let mut v = serde_json::to_value(p.state().unwrap()).unwrap();
+    // Points out of order.
+    v["series"]["disk_used_pct|/mnt/media"]["points"] =
+        serde_json::json!([[T0 + 2 * STEP, 50.0], [T0, 50.0]]);
+    let mut q = pipeline();
+    let problems = q.restore(serde_json::from_value(v).unwrap());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
