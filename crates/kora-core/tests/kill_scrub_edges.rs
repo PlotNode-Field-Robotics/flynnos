@@ -889,11 +889,13 @@ fn families() {
     // for FT-1232: a key id cut short, with ten or more characters after
     // `AKIA`, now reads `<aws-key>` (see the PR). The third was re-blessed for
     // FT-1292: `secret="` and a long value with no closing quote now takes
-    // the rest of the line.
+    // the rest of the line, and again for PR 853: a bearer or basic value now
+    // ends at white space, a quote or a delimiter, not at the first character
+    // outside base64.
     let want: [u64; 5] = [
         0xc502_1820_9318_5d04,
         0x3f9b_6ade_e600_1273,
-        0x5fb0_692b_b592_0f22,
+        0xbe13_581c_6ef2_0956,
         0xf443_5fd5_0b32_a229,
         0x4d65_48c3_d7b5_becb,
     ];
