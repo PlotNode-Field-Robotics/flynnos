@@ -3,7 +3,7 @@
 //! The door is `flynnos-mcp --join` with a narrow allowlist, the same way the
 //! Forge morning note reaches FlynnOS: it joins the running service, so no key
 //! is needed here, the kernel records every `device` command, and this agent
-//! can search, read, create, ask, comment and use `device`, nothing else.
+//! can search, read, create, close (a question nobody answered, with a reason), comment and use `device`, nothing else.
 
 use super::release::Github;
 use super::rollout::{Clock, Dev, Flynn, Hb, Out, Question, RunErr};
@@ -247,7 +247,7 @@ impl McpFlynn {
                 "--allow-tools",
                 "brief,get,find,plan,apply,comment,device",
                 "--allow-ops",
-                "create,ask",
+                "create,close",
                 "--join",
             ])
             .stdin(Stdio::piped())
@@ -498,6 +498,7 @@ impl Flynn for McpFlynn {
             .as_str()
             .map(str::to_owned)
             .filter(|a| !a.trim().is_empty());
+        let subject = it["fields"]["subject"].as_str().unwrap_or("").to_owned();
         let h = self
             .tool("get", json!({"ids":[id],"view":"history"}), 60)
             .map_err(|e| e.message)?;
@@ -511,105 +512,40 @@ impl Flynn for McpFlynn {
             .iter()
             .min_by_key(|h| seq(h))
             .is_some_and(|h| h["agent"].as_str() == Some(self.agent.as_str()));
-        // the owner: the newest change that wrote an answer was made with the
-        // owner role. Relayed words, agents and connectors have other roles
-        // (and cannot write `answer` at all), so anything else is refused.
-        let by_owner = answer.is_some()
-            && hist
-                .iter()
-                .filter(|h| {
-                    !h["to"]["answer"].is_null()
-                        || h["changed"]
-                            .as_array()
-                            .is_some_and(|c| c.iter().any(|x| x == "answer"))
-                })
-                .max_by_key(|h| seq(h))
-                .is_some_and(|h| h["role"].as_str() == Some("owner"));
         Ok(Some(Question {
             id: id.to_owned(),
             answer,
             ours,
-            by_owner,
+            subject,
         }))
     }
 
-    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<(), String> {
-        if nonce.len() < 32 {
-            return Err("no random nonce available; not asking".into());
+    fn retire_question(&mut self, key: &str, id: &str, reason: &str) -> Result<(), String> {
+        // read it again right before: still a question, still without an
+        // answer, and the version to close against
+        let g = self
+            .tool("get", json!({"ids":[id]}), 60)
+            .map_err(|e| e.message)?;
+        let it = &g["items"][0];
+        if it["kind"] != "question" || it["id"].as_str() != Some(id) {
+            return Err("not a question".into());
         }
+        if it["fields"]["answer"]
+            .as_str()
+            .is_some_and(|a| !a.trim().is_empty())
+        {
+            return Err("it has an answer; not touched".into());
+        }
+        let v = it["v"].as_str().ok_or("no version on the item")?.to_owned();
         self.write(
             key,
-            json!([{"op":"ask","fields":{"subject": subject, "body": body,
-                "choices": ["approve", "not now"]}}]),
+            json!([{"op":"close","id":id,"expected_version":v,
+                "status":"dropped","reason":reason}]),
         )
     }
-
-    fn find_ask(&mut self, nonce: &str) -> Result<Option<String>, String> {
-        if nonce.len() < 32 {
-            return Err("no random nonce to look for".into());
-        }
-        let r = self
-            .tool("find", find_ask_args(nonce), 60)
-            .map_err(|e| e.message)?;
-        for id in ask_ids(&r, nonce) {
-            if let Some(q) = self.question(&id)?
-                && q.ours
-            {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// The find request that looks a question up again by its nonce. FlynnOS find
-/// rows carry no subject unless `fields` asks for it, and the text search
-/// needs every word to match as part of a word (the nonce is one word).
-pub fn find_ask_args(nonce: &str) -> Value {
-    json!({"queries":[{"kinds":["question"],"text": nonce,"state":"any",
-        "fields":["subject"],"limit":5}]})
-}
-
-/// The ids of find rows whose subject holds the whole nonce.
-pub fn ask_ids(r: &Value, nonce: &str) -> Vec<String> {
-    r["results"][0]["rows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            ["subject", "title"]
-                .iter()
-                .any(|k| row[*k].as_str().is_some_and(|s| s.contains(nonce)))
-        })
-        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-        .collect()
 }
 
 /// Where the work folder is made and cleaned.
 pub fn work_dir(base: &Path) -> PathBuf {
     base.join("work")
-}
-
-#[cfg(test)]
-mod ask_tests {
-    use super::*;
-
-    #[test]
-    fn find_asks_for_the_subject_field() {
-        let n = "1b21e8d0620f75d43931bd01423b0000";
-        let a = find_ask_args(n);
-        assert_eq!(a["queries"][0]["fields"], json!(["subject"]));
-        assert_eq!(a["queries"][0]["text"], n);
-    }
-
-    #[test]
-    fn rows_match_on_the_whole_nonce_only() {
-        let n = "1b21e8d0620f75d43931bd01423b0000";
-        let r = json!({"results":[{"rows":[
-            {"id":"FT-1","subject": format!("HA Tentacle app 0.1.8? [{n}]")},
-            {"id":"FT-2","subject": "HA Tentacle app 0.1.8? [1b21e8d0620f75d43931bd01423b]"},
-            {"id":"FT-3"}
-        ]}]});
-        assert_eq!(ask_ids(&r, n), vec!["FT-1".to_owned()]);
-    }
 }

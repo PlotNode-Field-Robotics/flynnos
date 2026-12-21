@@ -129,6 +129,13 @@ struct Node {
     dirty: &'static str,
     build_fails: bool,
     ha_latest: &'static str,
+    // HA app fakes
+    backup_fails: bool,    // `ha backups new` fails
+    backup_mismatch: bool, // the backup holds more than the one app
+    update_fails: bool,    // `ha addons update` fails and changes nothing
+    new_unhealthy: bool,   // the new app version never starts
+    restore_fails: bool,   // `ha backups restore` fails
+    restore_noop: bool,    // `ha backups restore` says ok and changes nothing
     // the Tentacle version Kora's heartbeat reports for an HA app ("": the app's own version)
     hb_tentacle: &'static str,
     // state the fake changes
@@ -159,10 +166,28 @@ impl Node {
             dirty: "",
             build_fails: false,
             ha_latest: "",
+            backup_fails: false,
+            backup_mismatch: false,
+            update_fails: false,
+            new_unhealthy: false,
+            restore_fails: false,
+            restore_noop: false,
             hb_tentacle: "",
             now: RefCell::new(version.unwrap_or("").to_owned()),
         }
     }
+}
+
+/// A backup the fake Supervisor holds.
+#[derive(Clone)]
+struct FBackup {
+    slug: String,
+    name: String,
+    typ: &'static str,
+    addons: Vec<String>,
+    version: String,
+    folders: Vec<&'static str>,
+    hass: bool,
 }
 
 struct Fx {
@@ -171,13 +196,12 @@ struct Fx {
     tickets: Vec<(String, String)>,
     statuses: Vec<String>,
     comments: Vec<(String, String)>,
-    asked: Vec<String>,
-    subjects: Vec<String>,
-    bodies: Vec<String>,
-    hide_ask: bool,                 // the written question cannot be found by a lookup
+    backups: Vec<FBackup>,
+    next_backup: u32,
+    retired: Vec<(String, String)>,
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
-    q_by_owner: bool,
+    q_subject: &'static str,
 }
 impl Fx {
     fn new(nodes: Vec<Node>) -> Fx {
@@ -187,13 +211,12 @@ impl Fx {
             tickets: vec![],
             statuses: vec![],
             comments: vec![],
-            asked: vec![],
-            subjects: vec![],
-            bodies: vec![],
-            hide_ask: false,
+            backups: vec![],
+            next_backup: 1,
+            retired: vec![],
             answer: None,
             q_ours: true,
-            q_by_owner: true,
+            q_subject: "HA Tentacle app 0.1.8? [0123456789abcdef0123456789abcdef]",
         }
     }
     fn cmds(&self, name: &str) -> Vec<&str> {
@@ -352,12 +375,20 @@ impl Flynn for Fx {
                 now
             };
             let upd = cur != n.ha_latest;
+            let state = if n.new_unhealthy && cur == n.ha_latest {
+                "stopped"
+            } else {
+                "started"
+            };
             return ok(format!(
-                r#"{{"result":"ok","data":{{"version":"{cur}","version_latest":"{}","update_available":{upd},"state":"started","options":{{"device_id":"DV-9"}}}}}}"#,
+                r#"{{"result":"ok","data":{{"version":"{cur}","version_latest":"{}","update_available":{upd},"state":"{state}","options":{{"device_id":"DV-9"}}}}}}"#,
                 n.ha_latest
             ));
         }
         if cmd.starts_with("ha addons update") {
+            if n.update_fails {
+                return fail(1, "could not pull the image");
+            }
             self.nodes
                 .iter()
                 .find(|x| x.id == dev.id)
@@ -365,6 +396,101 @@ impl Flynn for Fx {
                 .now
                 .replace(n.ha_latest.into());
             return ok(String::new());
+        }
+        let word_after = |flag: &str| -> String {
+            cmd.split(flag)
+                .nth(1)
+                .and_then(|r| r.trim_start().strip_prefix('\''))
+                .and_then(|r| r.split('\'').next())
+                .unwrap_or("")
+                .to_owned()
+        };
+        if cmd.starts_with("ha backups new") {
+            if n.backup_fails {
+                return fail(1, "no space left");
+            }
+            let (app, name) = (word_after("--app"), word_after("--name"));
+            let slug = format!("b{:07x}", self.next_backup);
+            self.next_backup += 1;
+            let mut addons = vec![app];
+            if n.backup_mismatch {
+                addons.push("core_ssh".into());
+            }
+            self.backups.push(FBackup {
+                slug: slug.clone(),
+                name,
+                typ: "partial",
+                addons,
+                version: now,
+                folders: vec![],
+                hass: false,
+            });
+            return ok(format!(r#"{{"result":"ok","data":{{"slug":"{slug}"}}}}"#));
+        }
+        if cmd.starts_with("ha backups info") {
+            let slug = word_after("info");
+            let Some(b) = self.backups.iter().find(|b| b.slug == slug) else {
+                return fail(1, "backup not found");
+            };
+            let apps: Vec<String> = b
+                .addons
+                .iter()
+                .map(|a| format!(r#"{{"slug":"{a}","version":"{}"}}"#, b.version))
+                .collect();
+            return ok(format!(
+                r#"{{"result":"ok","data":{{"slug":"{}","name":"{}","type":"{}","addons":[{}],"folders":[],"homeassistant":null}}}}"#,
+                b.slug,
+                b.name,
+                b.typ,
+                apps.join(",")
+            ));
+        }
+        if cmd.starts_with("ha backups restore") {
+            if n.restore_fails {
+                return fail(1, "restore failed");
+            }
+            let slug = word_after("restore");
+            let Some(b) = self.backups.iter().find(|b| b.slug == slug) else {
+                return fail(1, "backup not found");
+            };
+            if !n.restore_noop {
+                let v = b.version.clone();
+                self.nodes
+                    .iter()
+                    .find(|x| x.id == dev.id)
+                    .unwrap()
+                    .now
+                    .replace(v);
+            }
+            return ok(String::new());
+        }
+        if cmd.starts_with("ha backups remove") {
+            let slug = word_after("remove");
+            self.backups.retain(|b| b.slug != slug);
+            return ok(String::new());
+        }
+        if cmd.starts_with("ha backups --raw-json") {
+            let rows: Vec<String> = self
+                .backups
+                .iter()
+                .map(|b| {
+                    let apps: Vec<String> = b.addons.iter().map(|a| format!("\"{a}\"")).collect();
+                    let fs: Vec<String> = b.folders.iter().map(|f| format!("\"{f}\"")).collect();
+                    format!(
+                        r#"{{"slug":"{}","name":"{}","type":"{}","content":{{"homeassistant":{},"folders":[{}],"addons":[{}]}}}}"#,
+                        b.slug,
+                        b.name,
+                        b.typ,
+                        b.hass,
+                        fs.join(","),
+                        apps.join(",")
+                    )
+                })
+                .collect();
+            return ok(format!(
+                r#"{{"result":"ok","data":{{"backups":[{}]}}}}"#,
+                rows.join(",")
+            ));
         }
         ok(String::new())
     }
@@ -402,19 +528,12 @@ impl Flynn for Fx {
             id: id.into(),
             answer: a,
             ours: self.q_ours,
-            by_owner: self.q_by_owner,
+            subject: self.q_subject.into(),
         }))
     }
-    fn ask(&mut self, _k: &str, nonce: &str, s: &str, b: &str) -> Result<(), String> {
-        self.asked.push(nonce.into());
-        self.subjects.push(s.into());
-        self.bodies.push(b.into());
-        self.answer = Some(None);
+    fn retire_question(&mut self, _k: &str, id: &str, reason: &str) -> Result<(), String> {
+        self.retired.push((id.into(), reason.into()));
         Ok(())
-    }
-    fn find_ask(&mut self, nonce: &str) -> Result<Option<String>, String> {
-        let seen = self.asked.iter().any(|n| n == nonce);
-        Ok((seen && !self.hide_ask).then(|| "FT-9000".to_owned()))
     }
 }
 
@@ -655,48 +774,426 @@ fn with_ha() -> Fx {
     ])
 }
 
-#[test]
-fn the_ha_app_waits_for_flynns_tap_and_never_restarts_ha() {
-    let mut fx = with_ha();
-    let (cfg, st, clk) = setup("ha");
-    // run 1: asks, changes nothing
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
-    assert_eq!(fx.asked.len(), 1);
-    assert!(!fx.touched("HA", "ha addons update"));
-    // run 2: still waiting, not asked again
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)));
-    assert_eq!(fx.asked.len(), 1);
-    // "not now" changes nothing
-    fx.answer = Some(Some("not now".into()));
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)));
-    assert!(!fx.touched("HA", "ha addons update"));
-    // approve: update, options, restart, health
-    fx.answer = Some(Some("approve".into()));
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
-    let c = fx.cmds("HA");
-    let upd = c
-        .iter()
-        .position(|x| x.starts_with("ha addons update"))
-        .unwrap();
-    let opt = c.iter().position(|x| x.contains("/options")).unwrap();
-    let rst = c
-        .iter()
-        .position(|x| x.starts_with("ha addons restart"))
-        .unwrap();
-    assert!(upd < opt && opt < rst);
-    for cmd in &c {
+// ---- FT-1317: the HA app updates by itself, after a backup, no question ----
+
+const APP: &str = "a1b2c3d4_flynnos_tentacle";
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+/// Every `ha` line the updater sent to the HA device stays inside the one app
+/// and its backups: never core, the host, the OS or the Supervisor, and a
+/// restore always says it is partial for the one app and not Home Assistant.
+fn assert_core_untouched(fx: &Fx) {
+    for cmd in fx.cmds("HA") {
+        for bad in ["ha core", "ha host", "ha os", "ha supervisor", "reboot"] {
+            assert!(!cmd.contains(bad), "{bad} in {cmd}");
+        }
         for line in cmd.lines().filter(|l| l.starts_with("ha ")) {
             assert!(
-                line.starts_with("ha addons") || line.starts_with("ha store reload"),
+                line.starts_with("ha addons")
+                    || line.starts_with("ha store reload")
+                    || line.starts_with("ha backups"),
                 "{line}"
             );
+            if line.starts_with("ha backups restore") {
+                assert!(line.contains(&format!("--app '{APP}'")), "{line}");
+                assert!(line.contains("--homeassistant=false"), "{line}");
+            }
+            if line.starts_with("ha backups new") {
+                assert!(line.contains(&format!("--app '{APP}'")), "{line}");
+                assert!(!line.contains("--folders"), "{line}");
+            }
         }
-        assert!(!cmd.contains("ha core") && !cmd.contains("ha host"));
     }
+}
+
+fn ha_pos(fx: &Fx, starts: &str) -> usize {
+    fx.cmds("HA")
+        .iter()
+        .position(|c| c.contains(starts))
+        .unwrap_or_else(|| panic!("no command with {starts}: {:?}", fx.cmds("HA")))
+}
+
+fn ha_count(fx: &Fx, what: &str) -> usize {
+    fx.cmds("HA").iter().filter(|c| c.contains(what)).count()
+}
+
+fn ha_node(fx: &Fx) -> &Node {
+    fx.nodes.iter().find(|n| n.id == "DV-9").unwrap()
+}
+
+fn old_fleet_backup(slug: &str, at: &str) -> FBackup {
+    FBackup {
+        slug: slug.into(),
+        name: format!("tentacle-fleet app update 0.1.{at} to 0.1.{at} {NONCE}"),
+        typ: "partial",
+        addons: vec![APP.into()],
+        version: "0.1.5".into(),
+        folders: vec![],
+        hass: false,
+    }
+}
+
+#[test]
+fn the_ha_app_updates_by_itself_after_a_confirmed_backup() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-normal");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "HA"),
+        Outcome::Updated("0.1.7".into()),
+        "{}",
+        r.line()
+    );
+    assert_eq!(r.rows[0].name, "ARCADE", "the canary goes first");
+    assert!(matches!(r.rows[0].outcome, Outcome::Updated(_)));
+    // order: backup, check it, update, options, restart, health
+    let new = ha_pos(&fx, "ha backups new");
+    let info = ha_pos(&fx, "ha backups info");
+    let upd = ha_pos(&fx, "ha addons update");
+    let opt = ha_pos(&fx, "/options");
+    let rst = ha_pos(&fx, "ha addons restart");
+    assert!(new < info && info < upd && upd < opt && opt < rst);
+    // the backup is of this one app, named by the pattern, and recorded
+    let c = fx.cmds("HA");
+    assert!(c[new].contains(&format!("--app '{APP}'")));
+    assert!(c[new].contains(&format!(
+        "--name 'tentacle-fleet app update 0.1.7 to 0.1.8 {NONCE}'"
+    )));
+    assert_eq!(fx.backups.len(), 1);
+    let rec = st.ha_backups("DV-9");
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].slug, fx.backups[0].slug);
+    // no question was asked or answered, and nothing failed
+    assert!(fx.tickets.is_empty() && fx.retired.is_empty());
+    assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.8");
+    assert_eq!(
+        ha_count(&fx, "ha addons restart"),
+        1,
+        "the app is restarted once"
+    );
+    assert_core_untouched(&fx);
+}
+
+#[test]
+fn no_backup_means_no_update_and_a_ticket() {
+    for case in ["fails", "holds more than the app"] {
+        let mut fx = with_ha();
+        match case {
+            "fails" => fx.nodes[1].backup_fails = true,
+            _ => fx.nodes[1].backup_mismatch = true,
+        }
+        let (cfg, st, clk) = setup(&format!("ha-nobackup-{}", case.len()));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Unreachable(w) = out(&r, "HA") else {
+            panic!("{case}: {}", r.line())
+        };
+        assert!(w.contains("no confirmed backup"), "{case}: {w}");
+        for what in ["ha addons update", "ha addons restart", "/options"] {
+            assert!(!fx.touched("HA", what), "{case}: {what}");
+        }
+        assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
+        assert_eq!(fx.tickets.len(), 1, "{case}");
+        assert!(fx.tickets[0].1.contains("no backup"), "{case}");
+        assert!(!r.halted, "a missing backup is not a bad release");
+        assert!(
+            st.ha_bad("DV-9", "0.1.8").is_none(),
+            "{case}: not the version's fault"
+        );
+        assert_core_untouched(&fx);
+    }
+}
+
+#[test]
+fn a_failed_update_that_changed_nothing_is_ticketed_and_not_tried_again() {
+    let mut fx = with_ha();
+    fx.nodes[1].update_fails = true;
+    let (cfg, st, clk) = setup("ha-update-fails");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("ha addons update failed"), "{w}");
+    // the app never changed, so there is nothing to restore
+    assert!(!fx.touched("HA", "ha backups restore"));
+    assert!(!fx.touched("HA", "ha addons restart"));
+    assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+    assert_core_untouched(&fx);
+}
+
+#[test]
+fn when_health_fails_this_app_is_restored_from_its_backup() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    let (cfg, st, clk) = setup("ha-restore-ok");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("restored from backup"), "{w}");
+    assert!(w.contains("not healthy"), "{w}");
+    // the restore names the backup made for this update, this one app, and not Home Assistant
+    let slug = fx.backups[0].slug.clone();
+    let c = fx.cmds("HA");
+    let rs = c
+        .iter()
+        .find(|c| c.starts_with("ha backups restore"))
+        .expect("restored");
+    assert!(rs.contains(&format!("'{slug}'")), "{rs}");
+    assert!(ha_pos(&fx, "ha addons restart") < ha_pos(&fx, "ha backups restore"));
+    assert_eq!(ha_count(&fx, "ha backups restore"), 1);
+    // it is healthy on the old version again, ticketed, and that version is bad
+    assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].1.contains("restored"), "{}", fx.tickets[0].1);
+    assert!(!fx.tickets[0].1.contains("RESTORE ALSO FAILED"));
+    assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+    assert!(r.halted);
+    assert_core_untouched(&fx);
+}
+
+#[test]
+fn when_the_restore_fails_too_the_ticket_says_so_and_nothing_more_is_tried() {
+    for noop in [false, true] {
+        let mut fx = with_ha();
+        fx.nodes[1].new_unhealthy = true;
+        if noop {
+            // the Supervisor says ok but the app stays on the new version
+            fx.nodes[1].restore_noop = true;
+        } else {
+            fx.nodes[1].restore_fails = true;
+        }
+        let (cfg, st, clk) = setup(&format!("ha-restore-fails-{noop}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Failed(w) = out(&r, "HA") else {
+            panic!("{}", r.line())
+        };
+        assert!(w.contains("RESTORE ALSO FAILED"), "{noop}: {w}");
+        assert_eq!(fx.tickets.len(), 1);
+        assert!(fx.tickets[0].1.contains("RESTORE ALSO FAILED"), "{noop}");
+        assert!(
+            fx.tickets[0].1.contains(&fx.backups[0].slug),
+            "{noop}: names the backup"
+        );
+        // one restore, no second try, no extra restart
+        assert_eq!(ha_count(&fx, "ha backups restore"), 1, "{noop}");
+        assert_eq!(ha_count(&fx, "ha addons restart"), 1, "{noop}");
+        assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+        assert_core_untouched(&fx);
+    }
+}
+
+#[test]
+fn a_version_marked_bad_is_not_tried_again_but_a_newer_one_is() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-bad");
+    st.set_ha_bad("DV-9", "0.1.8", "health failed").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("not tried again"), "{w}");
+    assert!(!fx.touched("HA", "ha backups") && !fx.touched("HA", "ha addons update"));
+    // the store moves on to 0.1.9: that one is tried (backup first)
+    fx.nodes[1].ha_latest = "0.1.9";
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(ha_pos(&fx, "ha backups new") < ha_pos(&fx, "ha addons update"));
+    // another device's version marker does not count
+    let mut fx = with_ha();
+    let (cfg, st2, clk) = setup("ha-bad-other");
+    st2.set_ha_bad("DV-1", "0.1.8", "x").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st2);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+}
+
+#[test]
+fn a_dry_run_changes_nothing_on_the_ha_device() {
+    // the canary is already on the release, so the HA device is reached
+    let mut fx = with_ha();
+    fx.nodes[0] = Node::new("DV-1", "ARCADE", "linux", "aarch64", Some("0.3.22"));
+    let (mut cfg, st, clk) = setup("ha-dry");
+    cfg.dry_run = true;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
+    assert!(fx.backups.is_empty() && fx.retired.is_empty());
+    assert!(!fx.touched("HA", "ha backups") && !fx.touched("HA", "ha addons update"));
+}
+
+#[test]
+fn clean_up_deletes_only_its_own_old_backups_and_keeps_the_newest_three() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-cleanup");
+    // four older backups of the updater's own, each with its record
+    for (i, slug) in ["b0000a01", "b0000a02", "b0000a03", "b0000a04"]
+        .iter()
+        .enumerate()
+    {
+        let b = old_fleet_backup(slug, &format!("{}", i + 1));
+        st.add_ha_backup(
+            "DV-9",
+            flynnos_mcp::fleet::state::HaBackup {
+                slug: b.slug.clone(),
+                at_ms: 100 * (i as i64 + 1),
+                name: b.name.clone(),
+            },
+        )
+        .unwrap();
+        fx.backups.push(b);
+    }
+    // someone else's backups, left alone: a full backup; one that wears the
+    // updater's name but has no record; one the (forged) record names but
+    // whose real name differs; one with the right name and a record that
+    // holds more than the app
+    fx.backups.push(FBackup {
+        slug: "f0000001".into(),
+        name: "Full backup 2026-12-14 before SSH work".into(),
+        typ: "full",
+        addons: vec!["core_ssh".into(), APP.into()],
+        version: "0.1.5".into(),
+        folders: vec!["share", "ssl"],
+        hass: true,
+    });
+    fx.backups.push(old_fleet_backup("f0000002", "9"));
+    let mut forged = old_fleet_backup("f0000003", "8");
+    forged.name = "Home Assistant Core 2026.12.2".into();
+    forged.typ = "partial";
+    fx.backups.push(forged);
+    let mut more = old_fleet_backup("f0000004", "7");
+    more.addons.push("core_mosquitto".into());
+    fx.backups.push(more);
+    for (slug, at, v) in [("f0000003", 50, "8"), ("f0000004", 60, "7")] {
+        st.add_ha_backup(
+            "DV-9",
+            flynnos_mcp::fleet::state::HaBackup {
+                slug: slug.into(),
+                at_ms: at,
+                name: old_fleet_backup(slug, v).name,
+            },
+        )
+        .unwrap();
+    }
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    let left: Vec<&str> = fx.backups.iter().map(|b| b.slug.as_str()).collect();
+    // gone: the two oldest of its own; kept: the newest of its own, three in all
+    for gone in ["b0000a01", "b0000a02"] {
+        assert!(!left.contains(&gone), "{gone} should be deleted: {left:?}");
+    }
+    for kept in [
+        "b0000a03", "b0000a04", "f0000001", "f0000002", "f0000003", "f0000004",
+    ] {
+        assert!(left.contains(&kept), "{kept} must stay: {left:?}");
+    }
+    // the new one is there, and the records are the newest three
+    let rec: Vec<String> = st.ha_backups("DV-9").into_iter().map(|b| b.slug).collect();
+    assert_eq!(rec.len(), 3, "{rec:?}");
+    assert_eq!(rec[0], fx.backups.last().unwrap().slug);
+    assert_eq!(&rec[1..], ["b0000a04", "b0000a03"]);
+    // every removal named a backup the updater made and checked
+    let removed: Vec<String> = fx
+        .cmds("HA")
+        .iter()
+        .filter(|c| c.starts_with("ha backups remove"))
+        .map(|c| c.to_string())
+        .collect();
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert!(removed.iter().all(|c| c.contains("b0000a0")));
+    assert_core_untouched(&fx);
+}
+
+#[test]
+fn a_forged_record_cannot_make_the_updater_delete_a_foreign_backup() {
+    // a record file with lines that are not the updater's own is ignored
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-forged-record");
+    for i in 0..5 {
+        let slug = format!("b0000b0{i}");
+        let b = old_fleet_backup(&slug, "1");
+        st.add_ha_backup(
+            "DV-9",
+            flynnos_mcp::fleet::state::HaBackup {
+                slug: b.slug.clone(),
+                at_ms: 10 + i,
+                name: b.name.clone(),
+            },
+        )
+        .unwrap();
+        // but the Supervisor holds someone else's backup under that slug
+        let mut other = b;
+        other.name = format!("Weekly backup {i}");
+        fx.backups.push(other);
+    }
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert_eq!(fx.backups.len(), 6, "nothing foreign was deleted");
+    assert!(!fx.touched("HA", "ha backups remove"));
+}
+
+#[test]
+fn a_leftover_question_is_retired_never_answered() {
+    let mut fx = with_ha();
+    fx.answer = Some(None); // open, no answer
+    let (cfg, st, clk) = setup("ha-retire");
+    st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert_eq!(fx.retired.len(), 1);
+    assert_eq!(fx.retired[0].0, "FT-9000");
+    assert!(fx.retired[0].1.contains("no answer is needed"));
+    assert!(
+        st.ha_ask("DV-9", "0.1.8").is_none(),
+        "the kept id is cleared"
+    );
+    // the update did not wait for it
+    assert!(fx.touched("HA", "ha addons update"));
+    // it is retired once
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(!matches!(out(&r, "HA"), Outcome::Failed(_)));
+    assert_eq!(fx.retired.len(), 1);
+}
+
+#[test]
+fn only_the_updaters_own_unanswered_question_is_retired() {
+    // answered by Flynn: left as he left it
+    let mut fx = with_ha();
+    fx.answer = Some(Some("not now".into()));
+    let (cfg, st, clk) = setup("ha-retire-answered");
+    st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(fx.retired.is_empty(), "an answered question was touched");
+    assert!(st.ha_ask("DV-9", "0.1.8").is_none());
+    // an item the updater did not create (a forged state file pointing at it)
+    let mut fx = with_ha();
+    fx.answer = Some(None);
+    fx.q_ours = false;
+    let (cfg, st, clk) = setup("ha-retire-foreign");
+    st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(fx.retired.is_empty(), "somebody else's item was touched");
+    // an item of the updater's that is not an HA app question
+    let mut fx = with_ha();
+    fx.answer = Some(None);
+    fx.q_subject = "Something else Flynn asked";
+    let (cfg, st, clk) = setup("ha-retire-subject");
+    st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(fx.retired.is_empty(), "an unrelated question was touched");
+}
+
+#[test]
+fn an_approve_on_a_lookalike_question_changes_nothing() {
+    // there is no approval step any more: an item that says approve does not
+    // add or remove anything, and the backup still comes first
+    let mut fx = with_ha();
+    fx.answer = Some(Some("approve".into()));
+    fx.q_ours = false;
+    let (cfg, st, clk) = setup("ha-lookalike");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(ha_pos(&fx, "ha backups new") < ha_pos(&fx, "ha addons update"));
+    assert!(fx.retired.is_empty());
 }
 
 // ---- FT-1287: the HA app is only current when its Tentacle is ----
@@ -723,8 +1220,8 @@ fn an_ha_app_with_an_older_tentacle_is_waiting_not_current() {
     };
     assert!(w.contains("waiting for an app release"), "{w}");
     assert!(w.contains(OLD) && w.contains("0.3.22"), "{w}");
-    // nothing was asked and nothing was changed: there is no app update to approve
-    assert!(fx.asked.is_empty());
+    // there is no app update: no backup, no update, no restart
+    assert!(!fx.touched("HA", "ha backups"));
     assert!(!fx.touched("HA", "ha addons update"));
     assert!(!fx.touched("HA", "ha addons restart"));
 }
@@ -736,7 +1233,7 @@ fn an_ha_app_running_the_release_or_newer_is_current() {
         let (cfg, st, clk) = setup(&format!("ha-current-{hb}"));
         let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
         assert_eq!(out(&r, "HA"), Outcome::Current, "{hb}: {}", r.line());
-        assert!(fx.asked.is_empty());
+        assert!(!fx.touched("HA", "ha backups"));
     }
 }
 
@@ -1007,50 +1504,6 @@ fn a_failed_nixos_rollback_is_ticketed_and_the_pin_is_restored_either_way() {
     );
 }
 
-// ---- review fixes: the HA approval cannot be forged ----
-
-#[test]
-fn a_forged_or_relayed_approval_does_not_update_the_ha_app() {
-    // a lookalike question with a yes already on it exists before the updater asks
-    let mut fx = with_ha();
-    fx.answer = Some(Some("approve".into()));
-    let (cfg, st, clk) = setup("ha-forged");
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
-    assert_eq!(fx.asked.len(), 1, "the updater asked for itself");
-    assert_eq!(fx.asked[0].len(), 32, "with a random nonce in the title");
-    assert!(!fx.touched("HA", "ha addons update"));
-    assert_eq!(st.ha_ask("DV-9", "0.1.8").as_deref(), Some("FT-9000"));
-
-    // an item that is not the updater's own
-    fx.answer = Some(Some("approve".into()));
-    fx.q_ours = false;
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)));
-    assert!(
-        !fx.touched("HA", "ha addons update"),
-        "a lookalike was accepted"
-    );
-
-    // a relayed yes, or a yes from an agent: not owner proof
-    fx.q_ours = true;
-    fx.q_by_owner = false;
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    let Outcome::Waiting(w) = out(&r, "HA") else {
-        panic!("{}", r.line())
-    };
-    assert!(w.contains("not written by the owner"), "{w}");
-    assert!(
-        !fx.touched("HA", "ha addons update"),
-        "a relayed yes was accepted"
-    );
-
-    // the owner's own yes on the updater's own question does it
-    fx.q_by_owner = true;
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
-}
-
 // ---- review fixes: the tag is trusted by commit ----
 
 #[test]
@@ -1077,76 +1530,4 @@ fn a_tag_that_moves_during_the_checks_is_refused() {
     let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
     assert!(r.refused.unwrap().contains("moved"), "refused");
     assert!(fx.log.is_empty(), "a device was touched");
-}
-
-// ---- the ask must be short, findable and never repeated blindly (FT-1239) ----
-
-#[test]
-fn the_ask_subject_is_short_and_holds_the_whole_nonce() {
-    let mut fx = with_ha();
-    let (cfg, st, clk) = setup("ha-subject");
-    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert_eq!(fx.subjects.len(), 1);
-    assert!(fx.subjects[0].chars().count() <= 80, "{}", fx.subjects[0]);
-    assert!(fx.subjects[0].contains(&fx.asked[0]));
-    assert!(
-        fx.bodies[0].contains(&fx.asked[0]),
-        "the nonce is in the body too"
-    );
-    // the longest plausible version string (20 characters) with a real-length nonce
-    let long = flynnos_mcp::fleet::rollout::ha_ask_subject(
-        "10000.20000.30000-rc.99",
-        "0123456789abcdef0123456789abcdef",
-    );
-    assert!(long.chars().count() <= 80, "{long}");
-}
-
-#[test]
-fn asked_but_not_found_is_not_asked_again_next_run() {
-    let mut fx = with_ha();
-    fx.hide_ask = true;
-    let (cfg, st, clk) = setup("ha-unconfirmed-noask");
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(
-        matches!(out(&r, "HA"), Outcome::Unreachable(_)),
-        "{}",
-        r.line()
-    );
-    assert_eq!(fx.asked.len(), 1);
-    let m = st.ha_unconfirmed("DV-9", "0.1.8").expect("marker kept");
-    assert_eq!(m.nonce, fx.asked[0]);
-    assert!(st.ha_ask("DV-9", "0.1.8").is_none());
-    // the next runs, 30 minutes apart: still nothing found, still one question
-    for _ in 0..3 {
-        clk.0.set(clk.0.get() + 30 * 60 * 1000);
-        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    }
-    assert_eq!(fx.asked.len(), 1, "asked again blindly");
-    // a day later a lookup that clearly finds nothing may ask once more
-    clk.0.set(clk.0.get() + 24 * 60 * 60 * 1000);
-    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert_eq!(fx.asked.len(), 2);
-    clk.0.set(clk.0.get() + 30 * 60 * 1000);
-    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert_eq!(fx.asked.len(), 2, "at most once a day");
-}
-
-#[test]
-fn an_unconfirmed_ask_is_found_next_run_and_its_id_saved() {
-    let mut fx = with_ha();
-    fx.hide_ask = true;
-    let (cfg, st, clk) = setup("ha-unconfirmed-found");
-    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(st.ha_unconfirmed("DV-9", "0.1.8").is_some());
-    // the question becomes findable
-    fx.hide_ask = false;
-    clk.0.set(clk.0.get() + 30 * 60 * 1000);
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
-    assert_eq!(fx.asked.len(), 1, "no second question");
-    assert_eq!(st.ha_ask("DV-9", "0.1.8").as_deref(), Some("FT-9000"));
-    assert!(
-        st.ha_unconfirmed("DV-9", "0.1.8").is_none(),
-        "marker cleared"
-    );
 }
