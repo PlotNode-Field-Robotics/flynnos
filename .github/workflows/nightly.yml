@@ -29,11 +29,8 @@ on:
         description: 'Mutation shards to run, as a JSON list (to prove or reproduce one)'
         default: "[0,1,2,3,4,5,6,7]"
       filter:
-        description: 'Only mutants whose name matches this regex (one shard, no sharding); empty = all'
+        description: 'Only mutants whose name matches this regex, e.g. " in cells$" (one shard, no sharding); empty = all'
         default: ""
-      mem_limit_gb:
-        description: 'Heap cap per test process in GB (0 = none, to reproduce a runaway mutant)'
-        default: "4"
 
 permissions: {}
 
@@ -79,27 +76,22 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
 
-      # Why the cap on memory: some mutants turn a loop counter (`i += 1` into
-      # `i *= 1`) so a loop that pushes into a Vec or String never ends and eats
-      # memory at GB per second. Uncapped, that took the whole runner down in
-      # under a minute ("The runner has received a shutdown signal"), the same
-      # four shards every night (1, 4, 5, 7), always at the same mutant. The cap
-      # is a heap limit on each test executable only (cargo's target runner, not
-      # on rustc), so the runaway aborts that one test, cargo-mutants records the
-      # mutant as caught or timed out, and the shard goes on.
-      - name: Cap the memory of each test process
-        env:
-          LIMIT_GB: ${{ inputs.mem_limit_gb || '4' }}
+      # Why this step: cargo-mutants builds the whole workspace in a scratch copy
+      # per job plus one for the baseline, each with its own target/. With full
+      # debug info that filled the 150 GB disk in 35 minutes (measured 12-21 on a
+      # dispatch run: 86 GB free at the start, 7 GB at 35 minutes, then "No space
+      # left on device" and cargo-mutants lost a worker). The nightly shards 1, 4,
+      # 5 and 7 lost their runner at 42 to 107 minutes, the same shards on 12-20
+      # and 12-21, each time right after the same mutants; a runner whose disk is
+      # full is the evidence we have (memory never passed 4 GB in that run).
+      # No debug info makes each target/ several times smaller, and the unused
+      # preinstalled toolchains are 20 GB or more.
+      - name: Make room on the disk
         run: |
-          if [ "$LIMIT_GB" != 0 ]; then
-            runner="$RUNNER_TEMP/capped-test-runner"
-            printf '#!/bin/sh\nexec prlimit --data=%s -- "$@"\n' "$((LIMIT_GB * 1073741824))" > "$runner"
-            chmod +x "$runner"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$runner" >> "$GITHUB_ENV"
-            echo "test processes are capped at $LIMIT_GB GB of heap"
-          else
-            echo "::warning::no memory cap on the test processes (mem_limit_gb=0)"
-          fi
+          df -h / | tail -n 1
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h / | tail -n 1
+          echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
 
       - name: Mutate this shard (100 minute cap)
         env:
