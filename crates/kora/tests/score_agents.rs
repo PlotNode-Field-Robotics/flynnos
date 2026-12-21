@@ -156,7 +156,23 @@ fn view_rows(kora: &Kora) -> Vec<Value> {
 }
 
 fn apply(kora: &Kora, plan: &Value, key: &str, now: i64) -> Result<Value, kora::score::Refusal> {
-    kora.score_apply(plan["plan_id"].as_str().unwrap(), key, &who(), now)
+    apply_as(kora, plan, key, &who(), now)
+}
+
+fn apply_as(
+    kora: &Kora,
+    plan: &Value,
+    key: &str,
+    caller: &Caller,
+    now: i64,
+) -> Result<Value, kora::score::Refusal> {
+    kora.score_apply(
+        plan["plan_id"].as_str().unwrap(),
+        key,
+        plan["rows"].as_u64(),
+        caller,
+        now,
+    )
 }
 
 #[test]
@@ -295,6 +311,7 @@ fn who_marked_comes_from_the_connection_and_not_from_the_call() {
         .score_apply(
             plan["plan_id"].as_str().unwrap(),
             "k-score-who-0001",
+            Some(1),
             &other,
             T0,
         )
@@ -318,6 +335,7 @@ fn who_marked_comes_from_the_connection_and_not_from_the_call() {
         .score_apply(
             plan["plan_id"].as_str().unwrap(),
             "k-score-who-0003",
+            Some(1),
             &who(),
             T0 + DAY,
         )
@@ -484,143 +502,281 @@ fn new_log_lines_are_not_stored_as_suggestions_and_old_ones_are_left_out() {
     );
 }
 
+/// Device rows of `base`'s playbook on `device`, one per offset (in days
+/// from T0), each its own event.
+fn add_rows(
+    kora: &Kora,
+    base: &StoredWouldHave,
+    device: &str,
+    tag: &str,
+    days: &[i64],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (i, d) in days.iter().enumerate() {
+        let mut p = base.plan.clone();
+        p.id = format!("wh-{tag}{i:03}");
+        p.device = device.to_string();
+        p.at_ms = T0 + d * DAY;
+        p.trigger.time_ms = T0 + d * DAY;
+        p.trigger.fingerprint = format!("fp-{tag}-{i}");
+        ids.push(p.id.clone());
+        kora.with_real_mut(|e| e.take_tentacle_plan(p, T0 + d * DAY));
+    }
+    ids
+}
+
+fn proof_of(kora: &Kora, pb: &str, dev: &str) -> Value {
+    kora.scorecard(REAL, 40)["proof"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["playbook"] == pb && p["device"] == dev)
+        .cloned()
+        .unwrap()
+}
+
+fn agent_mark(kora: &Kora, id: &str, v: Verdict, by: &str, at: i64) {
+    kora.mark_as(REAL, id, v, "ok", by, Who::Agent, Some("remote"), at)
+        .unwrap();
+}
+
 #[test]
-fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_per_playbook_and_device() {
+fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_marks() {
     let t = Tmp::new("proof");
     let kora = with_rows(&t);
     let base = kora_rows(&kora)[0].clone();
     let pb = base.plan.playbook.clone();
-    // 12 device rows, a day apart, each its own event
-    let mut ids = Vec::new();
-    for i in 0..12i64 {
-        let mut p = base.plan.clone();
-        p.id = format!("wh-proof00000000{i:02}");
-        p.at_ms = T0 + i * DAY;
-        p.trigger.time_ms = T0 + i * DAY;
-        p.trigger.fingerprint = format!("fp-proof-{i}");
-        ids.push(p.id.clone());
-        kora.with_real_mut(|e| e.take_tentacle_plan(p, T0 + i * DAY));
-    }
-    let proof = |kora: &Kora| -> Value {
-        let s = kora.scorecard(REAL, 30);
-        s["proof"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["playbook"] == pb.as_str() && p["device"] == "DV-13")
-            .cloned()
-            .unwrap()
-    };
-    // ten right over 9 days: not enough
+    let days: Vec<i64> = (0..10).chain([20, 21]).collect();
+    let ids = add_rows(&kora, &base, "DV-13", "proof", &days);
+    // ten agent marks over 9 days: progress, short of 14 days
     for id in &ids[..10] {
-        kora.mark_as(
-            REAL,
-            id,
-            Verdict::Agreed,
-            "ok",
-            "remote-claude",
-            Who::Agent,
-            Some("remote"),
-            T0,
-        )
-        .unwrap();
+        agent_mark(&kora, id, Verdict::Agreed, "remote-claude", T0);
     }
-    let p = proof(&kora);
-    assert_eq!(p["agreed"], 10);
-    assert_eq!(p["agreed_by_agent"], 10);
-    assert_eq!(p["enough"], false, "only {} days", p["span_days"]);
-    // the 11th is 11 days after the first: still short of 14
-    // (12 rows only reach day 11), so push two later events out
-    for (n, i) in [(10usize, 20i64), (11, 21)] {
-        let mut p = base.plan.clone();
-        p.id = format!("wh-proofx0000000{n:02}");
-        p.at_ms = T0 + i * DAY;
-        p.trigger.time_ms = T0 + i * DAY;
-        p.trigger.fingerprint = format!("fp-proof-x{n}");
-        kora.with_real_mut(|e| e.take_tentacle_plan(p.clone(), T0 + i * DAY));
-        kora.mark_as(
-            REAL,
-            &p.id,
-            Verdict::Agreed,
-            "ok",
-            "remote-claude",
-            Who::Agent,
-            Some("remote"),
-            T0,
-        )
-        .unwrap();
+    let p = proof_of(&kora, &pb, "DV-13");
+    assert_eq!(p["agents_only"]["agreed"], 10);
+    assert_eq!(p["agents_only"]["rule_met"], false);
+    // twelve over 21 days: the agents' rule is met, but agents alone are
+    // never "enough"
+    for id in &ids[10..] {
+        agent_mark(&kora, id, Verdict::Agreed, "remote-claude", T0);
     }
-    let p = proof(&kora);
-    assert_eq!(p["agreed"], 12);
+    let p = proof_of(&kora, &pb, "DV-13");
+    assert_eq!(p["agents_only"]["rule_met"], true, "{p}");
+    assert_eq!(p["with_flynn"]["agreed"], 0);
+    assert_eq!(p["enough"], false);
+    let sum = kora.score_summary(REAL);
+    assert_eq!(sum["proof_ready"], json!([]));
+    assert_eq!(sum["agents_only_progress"], json!([format!("{pb}@DV-13")]));
+    assert!(sum["proof_note"].as_str().unwrap().contains("Flynn"));
+    // Flynn marks them right: his marks win and now it is enough
+    for id in &ids {
+        kora.mark(REAL, id, Verdict::Agreed, "yes", "flynn (portal)", T0 + 1)
+            .unwrap();
+    }
+    let p = proof_of(&kora, &pb, "DV-13");
+    assert_eq!(p["with_flynn"]["agreed"], 12);
     assert_eq!(p["enough"], true, "{p}");
     assert_eq!(
         kora.score_summary(REAL)["proof_ready"],
         json!([format!("{pb}@DV-13")])
     );
-    let pbs = kora.scorecard(REAL, 30)["playbooks"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert!(
-        pbs.iter()
-            .any(|x| x["playbook"] == pb.as_str() && x["enforce_evidence"] == true)
-    );
-    // one wrong ends it
-    kora.mark_as(
+    let evidence = |kora: &Kora| {
+        kora.scorecard(REAL, 40)["playbooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["playbook"] == pb.as_str())
+            .unwrap()["enforce_evidence"]
+            .clone()
+    };
+    assert_eq!(evidence(&kora), true);
+    // B1: another device of the same playbook has a wrong: the playbook is
+    // no longer evidence, though DV-13 alone still passes
+    let other = add_rows(&kora, &base, "DV-14", "proofb", &[0]);
+    kora.mark(
+        REAL,
+        &other[0],
+        Verdict::Wrong,
+        "no",
+        "flynn (portal)",
+        T0 + 2,
+    )
+    .unwrap();
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["enough"], true);
+    assert_eq!(evidence(&kora), false);
+    // one wrong of Flynn's on DV-13 ends that device's proof; marking it
+    // right again restores it
+    kora.mark(
         REAL,
         &ids[0],
         Verdict::Wrong,
         "no",
-        "remote-claude",
-        Who::Agent,
-        Some("remote"),
-        T0 + 1,
+        "flynn (portal)",
+        T0 + 3,
     )
     .unwrap();
-    assert_eq!(proof(&kora)["enough"], false);
-    // nine right is not ten
-    kora.mark_as(
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["enough"], false);
+    kora.mark(
         REAL,
         &ids[0],
         Verdict::Agreed,
         "ok",
-        "remote-claude",
-        Who::Agent,
-        Some("remote"),
-        T0 + 2,
+        "flynn (portal)",
+        T0 + 4,
     )
     .unwrap();
-    kora.mark_as(
-        REAL,
-        &ids[1],
-        Verdict::Noise,
-        "n",
-        "remote-claude",
-        Who::Agent,
-        Some("remote"),
-        T0 + 2,
-    )
-    .unwrap();
-    kora.mark_as(
-        REAL,
-        &ids[2],
-        Verdict::Noise,
-        "n",
-        "remote-claude",
-        Who::Agent,
-        Some("remote"),
-        T0 + 2,
-    )
-    .unwrap();
-    assert_eq!(proof(&kora)["agreed"], 10);
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["enough"], true);
+    // two noise rows leave ten right
+    kora.mark(REAL, &ids[1], Verdict::Noise, "n", "flynn (portal)", T0 + 5)
+        .unwrap();
+    kora.mark(REAL, &ids[2], Verdict::Noise, "n", "flynn (portal)", T0 + 5)
+        .unwrap();
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["with_flynn"]["agreed"], 10);
     // the daily summary names scored, right, wrong, noise, missed per playbook
     let s = kora.score_summary(REAL);
     for k in ["scored", "right", "wrong", "noise", "missed", "unscored"] {
         assert!(s[k].is_u64(), "{k}");
     }
     assert!(s["by_playbook"][0]["playbook"].is_string());
-    let b = kora.brief_block(T0);
-    assert_eq!(b["score"]["right"], 10);
+    assert!(kora.brief_block(T0)["score"]["right"].is_u64());
+}
+
+#[test]
+fn one_burst_and_one_late_row_is_not_fourteen_days() {
+    let t = Tmp::new("burst");
+    let kora = with_rows(&t);
+    let base = kora_rows(&kora)[0].clone();
+    let pb = base.plan.playbook.clone();
+    // nine rows on day 0 and one on day 15: ten right, 15 days, two days
+    let mut days = vec![0i64; 9];
+    days.push(15);
+    let ids = add_rows(&kora, &base, "DV-13", "burst", &days);
+    for id in &ids {
+        kora.mark(REAL, id, Verdict::Agreed, "ok", "flynn (portal)", T0)
+            .unwrap();
+    }
+    let p = proof_of(&kora, &pb, "DV-13");
+    assert_eq!(p["with_flynn"]["agreed"], 10);
+    assert_eq!(p["with_flynn"]["days_with_rows"], 2);
+    assert_eq!(p["enough"], false, "{p}");
+}
+
+#[test]
+fn another_agents_mark_cannot_wash_out_a_wrong() {
+    let t = Tmp::new("launder");
+    let kora = with_rows(&t);
+    let id = kora_rows(&kora)[0].plan.id.clone();
+    let a = who();
+    let mut b = who();
+    b.agent = "other-claude".into();
+    b.session = "s-2-bbbb".into();
+    let mark = |c: &Caller, v: &str, key: &str, at: i64| {
+        let ops = json!([{"op": "kora_score", "target": id, "verdict": v, "note": "n"}]);
+        let plan = kora.score_plan(&ops, c, at).unwrap();
+        let done = apply_as(&kora, &plan, key, c, at + 1).unwrap();
+        (plan, done)
+    };
+    mark(&a, "wrong", "k-launder-0001", T0);
+    // B says right: A's wrong stays, the plan says so, nothing is laundered
+    let ops = json!([{"op": "kora_score", "target": id, "verdict": "right", "note": "n"}]);
+    let plan = kora.score_plan(&ops, &b, T0 + 10).unwrap();
+    assert_eq!(plan["ops"][0]["other_agents_wrongs_that_stay"], 1);
+    assert_eq!(plan["ops"][0]["replaces_your_earlier_mark"], 0);
+    apply_as(&kora, &plan, "k-launder-0002", &b, T0 + 11).unwrap();
+    let s = kora.scorecard(REAL, 14);
+    assert_eq!(s["totals"]["wrong"], 1);
+    assert_eq!(s["totals"]["agreed"], 0);
+    // the same agent in a different session cannot retire it either
+    let mut a2 = who();
+    a2.session = "s-9-zzzz".into();
+    mark(&a2, "right", "k-launder-0003", T0 + 20);
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["wrong"], 1);
+    // the same agent in the same session corrects its own mark
+    let (plan, _) = mark(&a, "right", "k-launder-0004", T0 + 30);
+    assert_eq!(plan["ops"][0]["replaces_your_earlier_mark"], 1);
+    let s = kora.scorecard(REAL, 14);
+    assert_eq!(s["totals"]["wrong"], 0);
+    assert_eq!(s["totals"]["agreed"], 1);
+    // Flynn's mark overrides all of it
+    kora.mark(REAL, &id, Verdict::Wrong, "no", "flynn (portal)", T0 + 40)
+        .unwrap();
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["wrong"], 1);
+}
+
+#[test]
+fn a_plan_is_capped_cannot_overlap_and_apply_must_expect_its_rows() {
+    let t = Tmp::new("caps");
+    let kora = with_rows(&t);
+    let rows = kora_rows(&kora);
+    let id = rows[0].plan.id.clone();
+    // two ops on one row
+    let ops = json!([
+        {"op": "kora_score", "target": id, "verdict": "right", "note": "n"},
+        {"op": "kora_score", "target": id, "verdict": "wrong", "note": "n"}
+    ]);
+    let e = kora.score_plan(&ops, &who(), T0).unwrap_err();
+    assert_eq!(e.code, "invalid_argument");
+    assert!(e.message.contains("overlap"), "{}", e.message);
+    // over 500 rows in one plan
+    let base = rows[0].clone();
+    let days: Vec<i64> = vec![1; 501];
+    add_rows(&kora, &base, "DV-13", "many", &days);
+    let ops = json!([{"op": "kora_score",
+        "where": {"playbook": base.plan.playbook, "device": "DV-13"},
+        "verdict": "noise", "note": "n"}]);
+    let e = kora.score_plan(&ops, &who(), T0).unwrap_err();
+    assert_eq!(e.code, "too_many");
+    // apply must send the plan's own row count
+    let ops = json!([{"op": "kora_score", "target": id, "verdict": "right", "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), T0).unwrap();
+    assert_eq!(plan["next_call"]["arguments"]["expect_rows"], 1);
+    let pid = plan["plan_id"].as_str().unwrap();
+    for wrong in [None, Some(7)] {
+        let e = kora
+            .score_apply(pid, "k-caps-0001", wrong, &who(), T0 + 1)
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+    }
+    // the plan is still there for the right number
+    kora.score_apply(pid, "k-caps-0002", Some(1), &who(), T0 + 2)
+        .unwrap();
+}
+
+#[test]
+fn notes_are_scrubbed_labelled_and_an_agent_has_a_daily_limit() {
+    let t = Tmp::new("scrub");
+    let kora = with_rows(&t);
+    let id = kora_rows(&kora)[0].plan.id.clone();
+    let ops = json!([{"op": "kora_score", "target": id, "verdict": "noise",
+        "note": "token was Bearer abcdefghijklmnopqrstuvwxyz0123456789 in the log"}]);
+    let plan = kora.score_plan(&ops, &who(), T0).unwrap();
+    let done = apply(&kora, &plan, "k-scrub-0001", T0 + 1).unwrap();
+    assert_eq!(done["audit"]["session"], "s-1-aaaa");
+    let row = view_rows(&kora)
+        .into_iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap();
+    let note = row["score"]["note"].as_str().unwrap();
+    assert!(!note.contains("abcdefghijklmnop"), "{note}");
+    assert!(
+        row["score"]["note_source"]
+            .as_str()
+            .unwrap()
+            .contains("agent")
+    );
+    assert_eq!(row["score"]["session"], "s-1-aaaa");
+    // 51 missed records in a day is over the limit; nothing is written
+    let ops: Vec<Value> = (0..51)
+        .map(|i| {
+            json!({"op": "kora_miss", "device": "DV-13", "time_ms": T0 + i * 60_000,
+            "what": format!("thing {i}")})
+        })
+        .collect();
+    let plan = kora.score_plan(&json!(ops), &who(), T0 + 5).unwrap();
+    let before = kora.with_real(|e| e.marks().len());
+    let e = apply(&kora, &plan, "k-scrub-0002", T0 + 6).unwrap_err();
+    assert_eq!(e.code, "too_many");
+    assert_eq!(kora.with_real(|e| e.marks().len()), before);
 }
 
 #[test]

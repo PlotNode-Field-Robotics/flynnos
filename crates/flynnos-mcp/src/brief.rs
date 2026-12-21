@@ -141,9 +141,11 @@ pub struct KoraRefusal {
 pub type KoraScorePlan =
     Arc<dyn Fn(&Value, &KoraCaller, i64) -> Result<Value, KoraRefusal> + Send + Sync>;
 
-/// `apply` of such a plan: plan id, idempotency key, caller, time now (ms).
-pub type KoraScoreApply =
-    Arc<dyn Fn(&str, &str, &KoraCaller, i64) -> Result<Value, KoraRefusal> + Send + Sync>;
+/// `apply` of such a plan: plan id, idempotency key, `expect_rows` (must be
+/// the plan's row count), caller, time now (ms).
+pub type KoraScoreApply = Arc<
+    dyn Fn(&str, &str, Option<u64>, &KoraCaller, i64) -> Result<Value, KoraRefusal> + Send + Sync,
+>;
 
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
@@ -205,6 +207,9 @@ pub struct BriefCfg {
     pub kora_score_plan: Option<KoraScorePlan>,
     /// `apply` of a Kora scoring plan (FT-1363).
     pub kora_score_apply: Option<KoraScoreApply>,
+    /// The ticket (`FT-n`) where each applied Kora scoring plan leaves one
+    /// comment (agent, session, door, plan digest, counts). Empty: none.
+    pub kora_score_log: String,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -238,6 +243,7 @@ impl Default for BriefCfg {
             kora_read: None,
             kora_score_plan: None,
             kora_score_apply: None,
+            kora_score_log: String::new(),
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
         }

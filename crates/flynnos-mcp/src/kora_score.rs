@@ -92,6 +92,7 @@ where
         &self,
         plan_id: &str,
         key: &str,
+        expect_rows: Option<u64>,
         who: &Ident,
         actor: &Actor,
     ) -> CallToolResult {
@@ -106,8 +107,21 @@ where
             );
         };
         let now = self.store.read(|_, now| now);
-        match apply(plan_id, key, &Self::kora_caller(who, actor), now) {
-            Ok(data) => {
+        match apply(
+            plan_id,
+            key,
+            expect_rows,
+            &Self::kora_caller(who, actor),
+            now,
+        ) {
+            Ok(mut data) => {
+                // one comment on the log ticket for the whole plan: who,
+                // from which session and door, which plan, how many, which
+                // verdicts. A replay does not write a second one. If it
+                // cannot be written the marks stand and the answer says so.
+                if data["replayed"] != true {
+                    data["ledger_comment"] = self.kora_audit_comment(&data["audit"], key, actor);
+                }
                 let replayed = data["replayed"] == true;
                 let mws = json!({"shape": "write-result/0.2",
                     "outcome": if replayed { "replayed" } else { "applied" },
@@ -122,6 +136,36 @@ where
             Err(KoraRefusal { code, message }) => {
                 write_refused(op, code_of(code), message, json!({}), json!({}))
             }
+        }
+    }
+
+    fn kora_audit_comment(&self, audit: &Value, key: &str, actor: &Actor) -> Value {
+        let log = self.brief_cfg.kora_score_log.as_str();
+        if log.is_empty() {
+            return json!({"written": false, "why": "no log ticket is set"});
+        }
+        let item = match self.id_arg(&json!(log), "/id") {
+            Ok(i) => i,
+            Err(e) => return json!({"written": false, "why": e.message}),
+        };
+        let body = format!(
+            "Kora scoring by agent {} (session {}, door {}): plan {} digest {}, {} rows, {} marks stored, verdicts {}. These are an agent's marks (evidence only, never Flynn's).",
+            audit["agent"].as_str().unwrap_or("?"),
+            audit["session"].as_str().unwrap_or("?"),
+            audit["door"].as_str().unwrap_or("?"),
+            audit["plan"].as_str().unwrap_or("?"),
+            audit["plan_digest"].as_str().unwrap_or("?"),
+            audit["rows"],
+            audit["marked"],
+            audit["verdicts"],
+        );
+        let ckey = format!("kora-score-{key}");
+        match self
+            .tron
+            .comment(&self.principal(actor), item, &body, &ckey)
+        {
+            Ok(_) => json!({"written": true, "on": log}),
+            Err(f) => json!({"written": false, "on": log, "why": f.message}),
         }
     }
 

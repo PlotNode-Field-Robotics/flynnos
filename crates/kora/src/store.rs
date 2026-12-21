@@ -329,6 +329,11 @@ impl Store {
         files::append_line(&self.root.join("marks.jsonl"), m).map_err(|e| self.err("marks", e))
     }
 
+    /// Several marks, one open of the file (FT-1363).
+    pub fn append_marks(&self, m: &[Mark]) -> Result<(), String> {
+        files::append_lines(&self.root.join("marks.jsonl"), m).map_err(|e| self.err("marks", e))
+    }
+
     /// Every incident, newest snapshot per id, in first-seen order.
     pub fn load_incidents(&self) -> Vec<IncidentRecord> {
         let all: Vec<IncidentRecord> = files::read_lines(&self.root.join("incidents.jsonl"));

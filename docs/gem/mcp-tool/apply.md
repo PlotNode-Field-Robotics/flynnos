@@ -2,7 +2,7 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: 6b1404ed9f92dc9b
+spec_hash: e4cc659ead0e1890
 ---
 
 # apply
@@ -25,7 +25,7 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
   - `mark_seen`, alone, see [mark_seen](../plan-op/mark_seen.md);
   - `confirm_words`, alone, see [confirm_words](../plan-op/confirm_words.md);
   - read-only `device` ops, see [device](../plan-op/device.md).
-- `plan_id` of a Kora scoring plan (`pl-k3`): stores the marks of [kora_score](../plan-op/kora_score.md) and [kora_miss](../plan-op/kora_miss.md) as an agent's. Those ops never go inline.
+- `plan_id` of a Kora scoring plan (`pl-k3`) with `expect_rows`, the plan's `rows` (it must match): stores the marks of [kora_score](../plan-op/kora_score.md) and [kora_miss](../plan-op/kora_miss.md) as an agent's. Those ops never go inline.
 - `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold. A plan already carries it. Give it here only for an inline `update`, `close` or `reopen`.
 - `release_after`: true releases that claim after the write went through. It needs `claim`; without it nothing is written. The result says `data.released`, or `data.released.failed` with the `release` call to make, and the edit stands either way. Retrying with the same key finishes the release.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `apply` is gated by the freshness gate, except for `mark_seen` and read-only device ops.

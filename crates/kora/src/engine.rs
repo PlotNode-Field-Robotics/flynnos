@@ -81,6 +81,9 @@ pub struct Engine {
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
     marks: BTreeMap<String, Mark>,
+    /// Every mark per target, oldest first (FT-1363): proof looks at who
+    /// said `wrong`, not only at the newest mark.
+    history: BTreeMap<String, Vec<Mark>>,
     dirty: BTreeSet<String>,
     /// Would-haves not written to disk (file at its cap, or an error).
     pub unwritten_would_haves: u64,
@@ -167,7 +170,9 @@ impl Engine {
         let skip = all.len().saturating_sub(RECENT_WOULD_HAVES);
         let would_haves: VecDeque<StoredWouldHave> = all.into_iter().skip(skip).collect();
         let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
+        let mut history: BTreeMap<String, Vec<Mark>> = BTreeMap::new();
         for m in store.load_marks() {
+            history.entry(m.target.clone()).or_default().push(m.clone());
             if marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
                 marks.insert(m.target.clone(), m);
             }
@@ -183,6 +188,7 @@ impl Engine {
             cross: BTreeMap::new(),
             would_haves,
             marks,
+            history,
             dirty: BTreeSet::new(),
             unwritten_would_haves: 0,
         }
@@ -220,14 +226,52 @@ impl Engine {
         &self.marks
     }
 
+    /// How many marks, and how many missed records among them, an agent
+    /// wrote since `since_ms`.
+    pub fn agent_marks_since(&self, by: &str, since_ms: i64) -> (u64, u64) {
+        let (mut all, mut miss) = (0, 0);
+        for m in self.history.values().flatten() {
+            if m.who == crate::model::Who::Agent && m.by == by && m.at_ms >= since_ms {
+                all += 1;
+                if m.is_miss_record() {
+                    miss += 1;
+                }
+            }
+        }
+        (all, miss)
+    }
+
+    /// Every mark of a target, oldest first.
+    pub fn mark_history(&self, target: &str) -> &[Mark] {
+        self.history.get(target).map_or(&[], Vec::as_slice)
+    }
+
+    /// Store several marks with one open of the file; none is kept in
+    /// memory unless the write went through.
+    pub fn add_marks(&mut self, ms: Vec<Mark>) -> Result<(), String> {
+        self.store.append_marks(&ms)?;
+        for m in ms {
+            self.keep_mark(m);
+        }
+        Ok(())
+    }
+
+    fn keep_mark(&mut self, m: Mark) {
+        self.history
+            .entry(m.target.clone())
+            .or_default()
+            .push(m.clone());
+        if self.marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
+            self.marks.insert(m.target.clone(), m);
+        }
+    }
+
     /// Store a mark (the newest per target wins).
     pub fn add_mark(&mut self, m: Mark) -> Result<(), String> {
         // every mark is kept in the file (history); the effective one is the
         // newest, and an agent's never takes the place of Flynn's (FT-1363)
         self.store.append_mark(&m)?;
-        if self.marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
-            self.marks.insert(m.target.clone(), m);
-        }
+        self.keep_mark(m);
         Ok(())
     }
 

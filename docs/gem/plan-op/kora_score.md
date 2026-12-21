@@ -17,23 +17,29 @@ Scores what Kora would have done in warn mode: one suggestion, a list of them, o
   - `target`: one id, a would-have (`wh-...`; its device copy counts too) or, for `missed`, an incident id, or a `miss-...` record to keep (`missed`) or withdraw (`noise`).
   - `targets`: 1 to 200 such ids.
   - `where`: `playbook`, `device` and `day` (`YYYY-MM-DD`, home time zone), at least one of them. Only rows with no mark yet are covered, unless `include_scored` is `true`.
+
+One op covers at most 500 rows and one plan at most 500 in all. Two ops of one plan may not cover the same row.
 - `ns`: `real` (default) or `lab`.
 
-No other key is allowed. The mark's writer and door are taken from your connection and cannot be sent. It goes alone in its plan (or beside `kora_miss`), never with item ops, and it has no inline `apply`: the plan has to show how many rows it covers first.
+No other key is allowed. The mark's writer, session and door are taken from your connection and cannot be sent. The note is run through the log scrubber before it is stored, and it shows as an agent's note, not device logs. An agent may write 2000 marks and 50 missed records in 24 hours. It goes alone in its plan (or beside `kora_miss`), never with item ops, and it has no inline `apply`: the plan has to show how many rows it covers first.
 
 ## What comes back
 
-`plan` returns a `plan_id` (like `pl-k3`), `rows` and, per op, how many rows it covers by playbook, device and day, how many already carry Flynn's mark (yours is then kept in the history but not counted, because his mark wins), how many replace your own earlier mark, and a sample. Nothing is written. `apply` with the `plan_id` stores one mark per row and says how many it stored, how many count and how many stay as history only. A device copy and a Kora copy of one event are one row. Old `new_template` rows are not rows.
+`plan` returns a `plan_id` (like `pl-k3`), `rows` and, per op, how many rows it covers by playbook, device and day, how many already carry Flynn's mark (yours is then kept in the history but not counted, because his mark wins), how many replace your own earlier mark, and a sample. Nothing is written. `apply` with the `plan_id` and `expect_rows` (the plan's `rows`, which must match) stores one mark per row and says how many it stored, how many count and how many stay as history only. A device copy and a Kora copy of one event are one row. Old `new_template` rows are not rows.
 
-`missed` on an incident id stores one `miss-` record for that occurrence only (the plan names it under `occurrences`): a problem that comes back reopens its old incident and is a new occurrence, which a score of the first does not cover.
+`missed` on an incident id stores one `miss-` record for that incident as it was opened at that time (the plan names it under `occurrences`); it says nothing about later returns of the problem.
 
-A newer mark of yours on the same row replaces your older one; every mark stays in the history. Enough proof to talk about turning an action on is at least 10 right and none wrong over 14 days, per playbook and device, and it is only evidence: turning an action on is Flynn's own decision.
+Every mark stays in the history. Your newer mark replaces your older one; another agent's mark does not wash out a `wrong`: it counts until Flynn marks the row or the same agent, in the same session, marks it again (the plan says `other_agents_wrongs_that_stay`). Flynn's mark wins over every agent's.
+
+Proof is evidence for Flynn, not permission. For a playbook and device it needs at least 10 rows Flynn marked right, none wrong (an agent's `wrong` counts), over at least 14 days and on at least 3 different days. Agents' right marks show apart as `agents_only` progress and are never enough. Each applied plan leaves one comment on the Kora log ticket with the agent, session, door, plan digest, counts and verdicts.
 
 ## When it fails
 
 - `invalid_argument`: no `verdict` or `note`, none or more than one of `target`, `targets`, `where`, an empty `where`, a bad day, or a key that is not listed, such as `by`.
 - `not_found`: an id is not a counted would-have, or no row matches (rows already scored are left out).
+- `too_many`: over 500 rows, or the agent's daily limit.
 - `not_supported`: Kora is off, or the op is mixed with item ops, or sent to `apply` without a plan.
+- `invalid_argument` also covers ops that cover the same row, and an `expect_rows` that is not the plan's `rows` (the plan stays for a retry).
 - `plan_not_found`, `plan_expired`: plan again.
 
 ## Example

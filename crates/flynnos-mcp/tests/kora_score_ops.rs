@@ -30,11 +30,15 @@ fn core(seen: &Seen) -> Core<MemStore> {
         Ok(json!({"plan_id": "pl-k1", "rows": 3}))
     }));
     let s = Arc::clone(seen);
-    cfg.kora_score_apply = Some(Arc::new(move |plan, key, who, _| {
+    cfg.kora_score_log = "FT-1".into();
+    cfg.kora_score_apply = Some(Arc::new(move |plan, key, rows, who, _| {
         s.lock()
             .unwrap()
-            .push((format!("apply {plan} {key}"), who.clone()));
-        Ok(json!({"marked": 3, "counted": 2, "kept_as_history_only": 1}))
+            .push((format!("apply {plan} {key} {rows:?}"), who.clone()));
+        Ok(json!({"marked": 3, "counted": 2, "kept_as_history_only": 1,
+            "audit": {"agent": who.agent, "session": who.session, "door": who.door,
+                "plan": plan, "plan_digest": "d", "rows": 3, "marked": 3,
+                "verdicts": {"agreed": 3}}}))
     }));
     core_of(rich_schema()).with_brief_cfg(cfg)
 }
@@ -71,9 +75,12 @@ fn plan_then_apply_reach_kora_with_the_callers_own_identity() {
         &c,
         &who,
         "apply",
-        json!({"plan_id": "pl-k1", "idempotency_key": "k-kora-score-0001"}),
+        json!({"plan_id": "pl-k1", "expect_rows": 3, "idempotency_key": "k-kora-score-0001"}),
     );
     assert!(!err, "{a}");
+    // the plan's comment goes on the log ticket; here there is none, so the
+    // answer says it was not written, and the marks stand
+    assert_eq!(a["data"]["ledger_comment"]["written"], false, "{a}");
     assert_eq!(a["mws"]["outcome"], "applied");
     assert_eq!(a["data"]["marked"], 3);
     let seen = seen.lock().unwrap();
@@ -84,6 +91,7 @@ fn plan_then_apply_reach_kora_with_the_callers_own_identity() {
         assert_eq!(c.door, "remote");
     }
     assert!(seen[1].0.contains("pl-k1") && seen[1].0.contains("k-kora-score-0001"));
+    assert!(seen[1].0.contains("Some(3)"), "{}", seen[1].0);
 }
 
 #[test]

@@ -14,6 +14,10 @@
 //! Warn mode only: nothing here acts on a device.
 
 use crate::daemon::Runtime;
+
+/// Where each applied Kora scoring plan leaves its one ledger comment: the
+/// Kora epic, so the agent, session, door and counts are on the record.
+const SCORE_LOG_TICKET: &str = "FT-1359";
 use crate::logging;
 use disc_store_file::FileStore;
 use flynnos_items::ids::display;
@@ -490,8 +494,9 @@ pub fn brief_cfg(
                 .map_err(score_refusal)
         }));
         let a = Arc::clone(k);
-        cfg.kora_score_apply = Some(Arc::new(move |plan, key, who, now| {
-            a.score_apply(plan, key, &score_caller(who), now)
+        cfg.kora_score_log = SCORE_LOG_TICKET.to_string();
+        cfg.kora_score_apply = Some(Arc::new(move |plan, key, rows, who, now| {
+            a.score_apply(plan, key, rows, &score_caller(who), now)
                 .map_err(score_refusal)
         }));
     }

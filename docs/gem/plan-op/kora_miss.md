@@ -19,7 +19,7 @@ Records something that went wrong on a device that Kora never saw, with the devi
 - `id`: a `miss-...` record to correct. Its device, time and playbook stay unless you send new ones.
 - `ns`: `real` (default) or `lab`.
 
-No other key is allowed. The same device, minute, template and words are the same record, so sending it twice stores it once. It goes alone in its plan (or beside `kora_score`), and needs `plan` first.
+No other key is allowed. `what` is run through the log scrubber and shows as an agent's note, not device logs. An agent may write 50 missed records in 24 hours. The same device, minute, template and words are the same record, so sending it twice stores it once. It goes alone in its plan (or beside `kora_score`), and needs `plan` first.
 
 ## What comes back
 

@@ -1923,7 +1923,7 @@ where
         }
         let pid = args["plan_id"].as_str().unwrap_or("");
         if inline.is_none() && crate::kora_score::is_plan_id(pid) {
-            return self.apply_kora_plan(pid, &key, who, &actor);
+            return self.apply_kora_plan(pid, &key, args["expect_rows"].as_u64(), who, &actor);
         }
         let n = if inline.is_some() {
             Some(0)

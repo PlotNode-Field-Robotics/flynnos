@@ -83,7 +83,11 @@ pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>)
         "blocked": p.blocked,
         "notes": p.notes,
         "score": verdict.map(|m| json!({"verdict": m.verdict, "by": m.by, "who": m.who,
-            "door": m.door, "at_ms": m.at_ms, "note": m.note})),
+            "door": m.door, "session": m.session, "at_ms": m.at_ms, "note": m.note,
+            "note_source": match m.who {
+                crate::model::Who::Agent => "an agent's note (written by the agent named in by, through the door shown), not device logs and not Flynn's",
+                crate::model::Who::Flynn => "Flynn's note",
+            }})),
     })
 }
 
@@ -402,7 +406,6 @@ impl Kora {
         let g = lock(&self.inner);
         let ns = q.ns.as_deref().unwrap_or(REAL);
         let eng = if ns == LAB { &g.lab } else { &g.real };
-        let marks = eng.marks();
         let limit = q.limit.unwrap_or(100).min(MAX_ROWS);
         let mut total = 0usize;
         let mut rows = Vec::new();
@@ -411,7 +414,7 @@ impl Kora {
         let (groups, _) = crate::score::groups(eng);
         for grp in groups.iter().rev() {
             let w = grp.head;
-            let mark = crate::score::verdict_of(marks, grp);
+            let mark = crate::score::verdict_of(eng, grp);
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
                 || q.day

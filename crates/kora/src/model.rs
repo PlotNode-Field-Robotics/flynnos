@@ -180,6 +180,11 @@ pub struct Mark {
     /// the connection, never from what the agent said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<String>,
+    /// The session an agent's mark came from (the connection's, never what
+    /// the call said): a mark can only be corrected by the same agent in
+    /// the same session, or by Flynn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// A `missed` record with no incident: the device it was about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
