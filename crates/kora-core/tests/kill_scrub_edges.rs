@@ -891,7 +891,9 @@ fn families() {
     // FT-1292: `secret="` and a long value with no closing quote now takes
     // the rest of the line, and again for PR 853: a bearer or basic value now
     // ends at white space, a quote or a delimiter, not at the first character
-    // outside base64.
+    // outside base64. Only 64 contexts moved, all `\u{e9}Authorization: Bearer
+    // <token>\u{e9} end`: the glued letter used to stay behind `<secret>`
+    // and now goes with it (pinned in `scrub_forge_leaks_r5.rs`).
     let want: [u64; 5] = [
         0xc502_1820_9318_5d04,
         0x3f9b_6ade_e600_1273,

@@ -338,3 +338,41 @@ fn a_bearer_value_on_the_next_line_goes() {
         );
     }
 }
+
+/// The `contexts` family of `kill_scrub_edges.rs` moved for 64 inputs of one
+/// shape when the bearer value widened (PR 853, checked by printing every
+/// output on main and on the branch in CI and comparing them): a header
+/// behind a letter (`é`), so that the header rule does not fire (`\b`), and a
+/// token with the same letter glued behind it. The letter used to stay
+/// behind the placeholder; it is now part of the value. The kind count is
+/// the same. These are the inputs, with their outputs on both sides.
+#[test]
+fn a_letter_glued_to_a_bearer_value_goes_with_it() {
+    for (line, want) in [
+        (
+            "\u{e9}Authorization: Bearer JTRGL9SD\u{e9} end",
+            "\u{e9}Authorization: Bearer <secret> end",
+        ),
+        (
+            "\u{e9}Authorization: Bearer 3yV9S+SVFpcvvJfr2lE+\u{e9} end",
+            "\u{e9}Authorization: Bearer <secret> end",
+        ),
+        (
+            "\u{e9}Authorization: Bearer -f6s0cwk8Rgz4q7n\u{e9} end",
+            "\u{e9}Authorization: Bearer <secret> end",
+        ),
+        (
+            "\u{e9}Authorization: Bearer GA7FP2G33LYBM7KTLHDS\u{e9} end",
+            "\u{e9}Authorization: Bearer <secret> end",
+        ),
+        (
+            "\u{e9}Authorization: Bearer 9IErdZbRCh1kxiXEZzUUeWifv__sIer7npybzXK\u{e9} end",
+            "\u{e9}Authorization: Bearer <secret> end",
+        ),
+    ] {
+        let r = Scrubber::new().scrub(line);
+        assert_eq!(r.text, want, "{line:?}");
+        assert_eq!(r.redactions.counts.get("auth_header"), Some(&1), "{line:?}");
+        assert_eq!(r.redactions.counts.len(), 1, "{line:?}");
+    }
+}
