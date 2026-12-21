@@ -1003,7 +1003,10 @@ fn a_busy_tentacle_exits_soon_after_sigterm() {
         dir.join("log").display(),
         fake.display()
     );
-    for name in tentacle::config::Collectors::NAMES.iter().filter(|n| **n != "journal") {
+    for name in tentacle::config::Collectors::NAMES
+        .iter()
+        .filter(|n| **n != "journal")
+    {
         toml.push_str(&format!("[collectors.{name}]\nenabled = false\n"));
     }
     let conf = dir.join("tentacle.toml");
@@ -1040,12 +1043,16 @@ fn a_busy_tentacle_exits_soon_after_sigterm() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let took = stop_at.elapsed();
-    if status.is_none() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
+    let exited = status.is_some();
+    let status = match status {
+        Some(s) => s,
+        None => {
+            let _ = c.kill();
+            c.wait().unwrap()
+        }
+    };
     let log = std::fs::read_to_string(&errlog).unwrap_or_default();
-    let status = status.unwrap_or_else(|| panic!("still running {took:?} after SIGTERM:\n{log}"));
+    assert!(exited, "still running {took:?} after SIGTERM:\n{log}");
     assert!(status.success(), "{status:?}\n{log}");
     assert!(took < std::time::Duration::from_secs(10), "{took:?}\n{log}");
     assert!(log.contains("tentacle: stopped"), "{log}");
