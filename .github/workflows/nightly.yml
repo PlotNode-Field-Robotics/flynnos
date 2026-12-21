@@ -31,6 +31,9 @@ on:
       filter:
         description: 'Only mutants whose name matches this regex, e.g. " in cells$" (one shard, no sharding); empty = all'
         default: ""
+      mem_limit_gb:
+        description: 'Heap cap per test process in GB (0 = none, to reproduce a runaway mutant)'
+        default: "4"
 
 permissions: {}
 
@@ -39,7 +42,8 @@ defaults:
     shell: bash # -eo pipefail: a failed command piped into tee still fails the step
 
 concurrency:
-  group: nightly-${{ github.ref }}-${{ github.event_name }}
+  # a dispatched run gets its own group, so two proofs can run side by side
+  group: nightly-${{ github.ref }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'scheduled' }}
   cancel-in-progress: true
 
 env:
@@ -93,17 +97,39 @@ jobs:
           df -h / | tail -n 1
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
 
+      # Why the cap on memory: five runs in a row (12-20, 12-21 and three proof
+      # runs) lost the runner of shards 1, 4 and 7 right after the same mutant
+      # (the next ones in order turn a loop counter, `i += 1` into `i *= 1`, so a
+      # loop that pushes into a Vec or String never ends and eats memory at GB
+      # per second). The cap is a heap limit on each test executable only (cargo's
+      # target runner, not rustc): the runaway aborts that one test, cargo-mutants
+      # records the mutant as caught or timed out, and the shard goes on.
+      - name: Cap the memory of each test process
+        env:
+          LIMIT_GB: ${{ inputs.mem_limit_gb || '4' }}
+        run: |
+          if [ "$LIMIT_GB" != 0 ]; then
+            runner="$RUNNER_TEMP/capped-test-runner"
+            printf '#!/bin/sh\nexec prlimit --data=%s -- "$@"\n' "$((LIMIT_GB * 1073741824))" > "$runner"
+            chmod +x "$runner"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$runner" >> "$GITHUB_ENV"
+            echo "test processes are capped at $LIMIT_GB GB of heap"
+          else
+            echo "::warning::no memory cap on the test processes (mem_limit_gb=0)"
+          fi
+
       - name: Mutate this shard (100 minute cap)
         env:
           SHARD: ${{ matrix.k }}
           FILTER: ${{ inputs.filter }}
         run: |
           set +e
-          # What the runner was doing, for the next time one is lost: every 20 s
-          # the memory, the disk and the biggest processes (uploaded below).
+          # What the runner was doing, for the next time one is lost: a line every
+          # 15 s in the job log (a lost runner uploads nothing, the log it keeps).
           ( while true; do
-              { date -u +%T; free -m | sed -n 2p; df -m / /tmp | tail -n +2; ps -eo rss,comm --sort=-rss | head -n 4; } >> "$RUNNER_TEMP/runner-watch.log"
-              sleep 20
+              line="watch $(date -u +%T) mem_used_MB=$(free -m | awk 'NR==2{print $3}') mem_avail_MB=$(free -m | awk 'NR==2{print $7}') disk_free_MB=$(df -m --output=avail / | tail -n 1) top=$(ps -eo rss,comm --sort=-rss | sed -n 2p | tr -s ' ')"
+              echo "$line"
+              sleep 15
             done ) &
           # portal-live's gem_real test spawns the real flynnos-mcp binary, but
           # cargo-mutants tests each scratch tree for the mutated packages only, so
@@ -162,16 +188,6 @@ jobs:
             mutants.out/outcomes.json
           retention-days: 14
           if-no-files-found: warn
-
-      # A separate artifact: the report job reads only mutants-shard-*, and a file
-      # from outside the workspace would change that artifact's folder layout.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: runner-watch-shard-${{ matrix.k }}
-          path: ${{ runner.temp }}/runner-watch.log
-          retention-days: 14
-          if-no-files-found: ignore
 
   kani:
     runs-on: ubuntu-24.04
