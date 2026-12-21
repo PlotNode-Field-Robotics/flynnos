@@ -53,7 +53,13 @@ fn session(h: &mut u64, lines: &[String]) -> Vec<String> {
     for l in lines {
         let r = s.scrub(l);
         if DUMP.load(std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("CTX\t{l:?}\t{:?}\t{:?}", r.text, r.redactions.counts);
+            let hx = |t: &str| t.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+            eprintln!(
+                "CTXH\t{}\t{}\t{}",
+                hx(l),
+                hx(&r.text),
+                hx(&format!("{:?}", r.redactions.counts))
+            );
         }
         fnv(h, &r.text);
         fnv(h, &format!("{:?}\n", r.redactions.counts));
