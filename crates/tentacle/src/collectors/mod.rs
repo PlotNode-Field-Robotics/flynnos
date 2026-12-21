@@ -275,6 +275,11 @@ pub trait Poll: Send {
     fn startup_delay(&self) -> Duration {
         Duration::ZERO
     }
+    /// Set when the last poll was tolerated but not clean (a slow call): the
+    /// collector is then shown with this note, not as plainly healthy.
+    fn degraded(&self) -> Option<String> {
+        None
+    }
     /// One poll: push events into `out`.
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String>;
 }
@@ -302,7 +307,10 @@ impl<P: Poll> Collector for Polled<P> {
                 sink.emit(e);
             }
             match res {
-                Ok(()) => sink.set_ok(),
+                Ok(()) => match self.0.degraded() {
+                    Some(why) => sink.set_idle(&why),
+                    None => sink.set_ok(),
+                },
                 Err(e) => sink.set_error(&e),
             }
             if !sink.sleep(self.0.interval()) {

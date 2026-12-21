@@ -30,7 +30,9 @@ use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_th
 use kora_core::drain::Change;
 use kora_core::planner::PlannerState;
 use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
-use kora_core::{DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Source, WouldHave};
+use kora_core::{
+    DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Severity, Source, WouldHave,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::RunMode;
@@ -146,6 +148,38 @@ const TREND_GAP_MS: i64 = 3 * 3600 * 1000;
 pub const TREND_FLOOR_PCT: f64 = 85.0;
 /// Most histories kept or restored.
 const MAX_SERIES: usize = 64;
+/// Memory is called short when available memory is under this share of the
+/// total (used at or above `100 - this`)...
+pub const MEM_LOW_PCT: f64 = 10.0;
+/// ...for this many samples in a row (the metrics collector samples about
+/// once a minute), a plain alert that needs no history: the early warning
+/// a trend cannot give before an out-of-memory kill.
+const MEM_LOW_SAMPLES: u32 = 5;
+/// Said again at most this often while it lasts.
+const MEM_LOW_REPEAT_MS: i64 = 3600 * 1000;
+
+/// Does a sampling interval allow a trend at all? A trend needs
+/// [`TREND_MIN_POINTS`] samples in a day, one per 10 minutes at most, and
+/// no silence over [`TREND_GAP_MS`]. Returns what is wrong, for the start-up
+/// log.
+pub fn trend_sampling_problem(what: &str, interval_s: u64) -> Option<String> {
+    let step_ms = i64::try_from(interval_s.saturating_mul(1000))
+        .unwrap_or(i64::MAX)
+        .max(SERIES_STEP_MS);
+    let per_day = TREND_MIN_SPAN_MS / step_ms;
+    if step_ms > TREND_GAP_MS {
+        Some(format!(
+            "{what} is sampled every {interval_s} s, longer than the {} h a trend history may have a hole: trend warnings can never fire",
+            TREND_GAP_MS / 3_600_000
+        ))
+    } else if per_day < i64::try_from(TREND_MIN_POINTS).unwrap_or(i64::MAX) {
+        Some(format!(
+            "{what} is sampled every {interval_s} s, which gives {per_day} samples a day; a trend needs {TREND_MIN_POINTS}: trend warnings can never fire"
+        ))
+    } else {
+        None
+    }
+}
 const TREND_REPEAT_MS: i64 = 6 * 3600 * 1000;
 /// Most fingerprints held for deduplication at once.
 pub const MAX_PENDING: usize = 4096;
@@ -173,6 +207,9 @@ pub struct Pipeline {
     started_ms: i64,
     pending: BTreeMap<String, Pending>,
     series: BTreeMap<String, Series>,
+    /// Samples in a row with memory short, and when it was last said.
+    mem_low_run: u32,
+    mem_low_said_ms: Option<i64>,
     /// Counters.
     pub stats: Stats,
 }
@@ -230,6 +267,8 @@ impl Pipeline {
             started_ms: now_ms,
             pending: BTreeMap::new(),
             series: BTreeMap::new(),
+            mem_low_run: 0,
+            mem_low_said_ms: None,
             stats: Stats::default(),
         })
     }
@@ -278,6 +317,18 @@ impl Pipeline {
             }
             while sr.points.len() > SERIES_POINTS {
                 sr.points.pop_front();
+            }
+            // An alert time later than the newest sample (plus an hour of
+            // slack) cannot be true: a damaged or edited file. Taking it
+            // would silence the warning for good.
+            if let Some(a) = sr.last_alert_ms
+                && sr
+                    .points
+                    .back()
+                    .is_none_or(|(t, _)| a > t.saturating_add(3_600_000))
+            {
+                problems.push("a trend alert time was in the future; dropped".to_string());
+                sr.last_alert_ms = None;
             }
             self.series.insert(k, sr);
         }
@@ -495,6 +546,9 @@ impl Pipeline {
             },
             _ => return,
         };
+        if metric == "mem_used_pct" {
+            self.memory_floor(e, value, now_ms, outs);
+        }
         let key = format!("{metric}|{subject}");
         let threshold = self.s.trend_threshold;
         let horizon = self.s.trend_horizon_ms;
@@ -509,13 +563,32 @@ impl Pipeline {
         {
             return;
         }
-        // A clock that went back, or a long silence: start the history again.
-        if series
+        // A clock that went back, or a long silence: start the history again,
+        // and say so once, so a missing trend has an explanation.
+        let restarted = series
             .points
             .back()
-            .is_some_and(|(t, _)| e.time_ms <= *t || e.time_ms - *t > TREND_GAP_MS)
-        {
+            .filter(|(t, _)| e.time_ms <= *t || e.time_ms - *t > TREND_GAP_MS)
+            .map(|(t, _)| e.time_ms - *t);
+        if let Some(gap) = restarted {
             series.points.clear();
+            series.last_alert_ms = None;
+            let why = if gap <= 0 {
+                "the clock went back".to_string()
+            } else {
+                format!("no sample for {} h", gap / 3_600_000)
+            };
+            let note = Event::new(
+                &self.s.device,
+                Source::Metrics,
+                e.time_ms,
+                Severity::Info,
+                format!("trend history for {metric} on {subject} restarted: {why}"),
+            )
+            .with_field("detector", "trend_history")
+            .with_field("metric", metric.to_string())
+            .with_field("subject", subject.clone());
+            outs.push(Out::Event(note));
         }
         series.points.push_back((e.time_ms, value));
         while series.points.len() > SERIES_POINTS {
@@ -557,6 +630,46 @@ impl Pipeline {
             .to_event(&self.s.device, e.time_ms);
             self.admit(f, now_ms, outs);
         }
+    }
+
+    /// A plain alert for memory that stays short (FT-1362): available memory
+    /// under [`MEM_LOW_PCT`] for [`MEM_LOW_SAMPLES`] samples in a row. It
+    /// needs no history, so it works in the first minute after an update and
+    /// on a fast leak a trend would see too late.
+    fn memory_floor(&mut self, e: &Event, used_pct: f64, now_ms: i64, outs: &mut Vec<Out>) {
+        // A Mac keeps memory full on purpose (cache, compression); its own
+        // memory-pressure sample says when it is short.
+        if self.s.os.as_deref() == Some("macos") {
+            return;
+        }
+        if used_pct < 100.0 - MEM_LOW_PCT {
+            self.mem_low_run = 0;
+            return;
+        }
+        self.mem_low_run = self.mem_low_run.saturating_add(1);
+        if self.mem_low_run < MEM_LOW_SAMPLES
+            || self
+                .mem_low_said_ms
+                .is_some_and(|t| now_ms - t < MEM_LOW_REPEAT_MS)
+        {
+            return;
+        }
+        self.mem_low_said_ms = Some(now_ms);
+        let f = Event::new(
+            &self.s.device,
+            Source::Metrics,
+            e.time_ms,
+            Severity::Warning,
+            format!(
+                "memory short: {:.0}% in use (available under {MEM_LOW_PCT:.0}%) for {} samples",
+                used_pct, self.mem_low_run
+            ),
+        )
+        .with_field("detector", "memory_floor")
+        .with_field("metric", "mem_used_pct")
+        .with_field("subject", "memory")
+        .with_field("used_pct", format!("{used_pct:.1}"));
+        self.admit(f, now_ms, outs);
     }
 
     /// Close every dedup window older than the window.

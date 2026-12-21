@@ -135,6 +135,7 @@ impl Tracker {
                         format!("Failed with result '{result}'."),
                     )
                     .with_unit(u.id.clone())
+                    .with_field("unit_scope", "system")
                     .with_field("seen_by", "systemctl")
                     .with_field("result", result.to_string()),
                 );
@@ -148,6 +149,7 @@ impl Tracker {
                         "unit left the failed state",
                     )
                     .with_unit(u.id.clone())
+                    .with_field("unit_scope", "system")
                     .with_field("seen_by", "systemctl"),
                 );
             }
@@ -169,6 +171,7 @@ impl Tracker {
                             format!("restart loop: {climbed} restarts in {}s", window_ms / 1000),
                         )
                         .with_unit(u.id.clone())
+                        .with_field("unit_scope", "system")
                         .with_field("restarts", climbed.to_string())
                         .with_field("seen_by", "systemctl"),
                     );
@@ -296,7 +299,11 @@ impl Systemd {
                     Ok(None)
                 }
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // Any other failure ends the run of slow polls.
+                self.slow_in_a_row = 0;
+                Err(e)
+            }
         }
     }
 }
@@ -312,6 +319,15 @@ impl Poll for Systemd {
 
     fn startup_delay(&self) -> Duration {
         STARTUP_DELAY
+    }
+
+    fn degraded(&self) -> Option<String> {
+        (self.slow_in_a_row > 0).then(|| {
+            format!(
+                "slow: systemctl timed out on {} poll(s) in a row",
+                self.slow_in_a_row
+            )
+        })
     }
 
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
@@ -395,6 +411,26 @@ mod tests {
             )
             .unwrap_err();
         assert!(e.contains("cannot start"));
+    }
+
+    #[test]
+    fn a_slow_poll_does_not_report_the_collector_healthy() {
+        let mut p = poller();
+        let mut out = Vec::new();
+        assert_eq!(p.degraded(), None);
+        let _ = p.settle("DV-0", 1, slow(), &mut out);
+        assert!(p.degraded().unwrap().starts_with("slow:"));
+        // A different failure ends the run, so the count does not carry on.
+        let _ = p.settle(
+            "DV-0",
+            2,
+            Err("systemctl: cannot start: NotFound".into()),
+            &mut out,
+        );
+        assert_eq!(p.degraded(), None);
+        let _ = p.settle("DV-0", 3, slow(), &mut out);
+        let _ = p.settle("DV-0", 4, Ok(Vec::new()), &mut out);
+        assert_eq!(p.degraded(), None);
     }
 
     #[test]

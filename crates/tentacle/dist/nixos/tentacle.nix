@@ -113,11 +113,14 @@ in
         LogsDirectoryMode = "0750";
         AmbientCapabilities = [ "CAP_SYSLOG" ];
         CapabilityBoundingSet = [ "CAP_SYSLOG" ];
-        MemoryMax = "64M";
-        CPUQuota = "10%";
+        # Measured limits, see dist/tentacle.service (FT-1109).
+        MemoryMax = "128M";
+        MemorySwapMax = 0;
+        CPUQuota = "25%";
         TasksMax = 64;
         Nice = 10;
-        IOSchedulingClass = "idle";
+        IOSchedulingClass = "best-effort";
+        IOSchedulingPriority = 7;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;

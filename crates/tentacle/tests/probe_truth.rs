@@ -501,3 +501,255 @@ fn a_damaged_history_is_dropped_not_trusted() {
     let problems = q.restore(serde_json::from_value(v).unwrap());
     assert_eq!(problems.len(), 1, "{problems:?}");
 }
+
+// ---------- review round: scope, real failure wording, guessed lines ----------
+
+#[test]
+fn units_carry_the_scope_of_the_manager_that_wrote_them() {
+    let sys = parse(pid1("docker.service"));
+    assert_eq!(sys.field("unit_scope"), Some("system"));
+    let user = parse(user_manager("1000", "docker.service"));
+    assert_eq!(user.unit.as_deref(), Some("docker.service"));
+    assert_eq!(user.field("unit_scope"), Some("user:1000"));
+    // A plain service line is about a system unit.
+    let line = parse(json!({
+        "MESSAGE": "x", "_SYSTEMD_UNIT": "ssh.service", "_TRANSPORT": "stdout",
+    }));
+    assert_eq!(line.field("unit_scope"), Some("system"));
+    // The kernel has no unit and no scope.
+    let k = parse(json!({ "MESSAGE": "x", "_TRANSPORT": "kernel" }));
+    assert_eq!(k.field("unit_scope"), None);
+}
+
+fn would_haves(out: &[Out]) -> Vec<String> {
+    out.iter()
+        .filter_map(|o| match o {
+            Out::WouldHave(w) => Some(w.playbook.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_user_unit_named_like_a_system_unit_does_not_trigger_system_playbooks() {
+    let failed = |scope: Option<&str>| {
+        let mut e = Event::new(
+            "DV-0",
+            Source::Systemd,
+            1,
+            Severity::Error,
+            "docker.service: Failed with result 'exit-code'.",
+        )
+        .with_unit("docker.service");
+        if let Some(s) = scope {
+            e = e.with_field("unit_scope", s);
+        }
+        e
+    };
+    let mut p = pipeline();
+    let sys = would_haves(&p.process(failed(Some("system")), 1));
+    assert!(sys.contains(&"unit_failed".to_string()), "{sys:?}");
+    let mut p = pipeline();
+    let user = would_haves(&p.process(failed(Some("user:1000")), 1));
+    assert!(!user.contains(&"unit_failed".to_string()), "{user:?}");
+}
+
+#[test]
+fn real_failure_wording_keeps_a_level_less_error_line_an_error() {
+    for m in [
+        "listen tcp 0.0.0.0:8080: bind: address already in use",
+        "accept: too many open files",
+        "dial tcp 10.0.0.9:1883: connect: no route to host",
+        "lookup broker.example: Name or service not known",
+        "rpc error: context deadline exceeded",
+        "process exited with code 3",
+        "main process exited, status=137/KILL",
+        "Exit status 1",
+        "child killed by SIGKILL",
+        "caught SIGSEGV",
+        "got SIGABRT",
+        "read: ECONNRESET",
+        "Worker was OOM killed",
+        "oom",
+        "goroutine 1 [running]:",
+        "thread main stack backtrace:",
+        "java.lang.NullPointerException",
+    ] {
+        let e = parse(docker_line(m, "3"));
+        assert_eq!(e.severity, Severity::Error, "{m}");
+    }
+    // Zero exits, and words that merely contain "oom", are not failures.
+    for m in [
+        "process exited with code 0",
+        "status=0/SUCCESS",
+        "the room is ready, zoom level 3",
+        "pack_3917 volt=[3.31] soc=88",
+    ] {
+        let e = parse(docker_line(m, "3"));
+        assert_eq!(e.severity, Severity::Info, "{m}");
+    }
+}
+
+#[test]
+fn a_guessed_line_from_a_warn_only_app_is_not_dropped() {
+    use tentacle::collectors::quiet::Quiet;
+    let q = Quiet::new(Vec::new(), Vec::new()).with_warn_only_apps(vec!["app_batmon".into()]);
+    // The word INFO: routine, dropped, as before.
+    let info = parse(docker_line("13:16:38 INFO [x] polled", "3"));
+    assert!(q.drops(&info));
+    // No level word and no failure: the level was only a guess, so the
+    // line is forwarded rather than lost without trace.
+    let guessed = parse(docker_line("pack_3917 volt=[3.31, 3.30]", "3"));
+    assert!(guessed.fields.contains_key("level_guess"));
+    assert!(!q.drops(&guessed));
+}
+
+// ---------- memory: the plain floor, with no history ----------
+
+fn mem(t: i64, pct: f64) -> Event {
+    Event::new("DV-0", Source::Metrics, t, Severity::Info, "metrics sample")
+        .with_field("sample", "metrics")
+        .with_field("mem_used_pct", format!("{pct:.1}"))
+}
+
+fn floor_alerts(p: &mut Pipeline, from_s: i64, pcts: &[f64]) -> Vec<i64> {
+    let mut at = Vec::new();
+    for (i, pct) in pcts.iter().enumerate() {
+        let t = T0 + (from_s + i as i64) * 60_000;
+        let hit = p.process(mem(t, *pct), t).iter().any(|o| {
+            matches!(o, Out::Event(e)
+                if e.fields.get("detector").map(String::as_str) == Some("memory_floor"))
+        });
+        if hit {
+            at.push(i as i64);
+        }
+    }
+    at
+}
+
+#[test]
+fn a_fast_memory_leak_is_caught_by_the_floor_with_no_history() {
+    let mut p = pipeline();
+    // 60% to 99% in 40 one-minute samples: no trend could see it in time.
+    let pcts: Vec<f64> = (0..40).map(|i| 60.0 + i as f64).collect();
+    let at = floor_alerts(&mut p, 0, &pcts);
+    // 90% is reached at sample 30; the fifth sample in a row is sample 34.
+    assert_eq!(at, vec![34], "said once, after five samples");
+}
+
+#[test]
+fn a_memory_blip_or_a_mac_does_not_trip_the_floor() {
+    let mut p = pipeline();
+    let blip = [95.0, 96.0, 70.0, 95.0, 96.0, 97.0, 70.0, 95.0, 95.0, 95.0];
+    assert!(floor_alerts(&mut p, 0, &blip).is_empty());
+    let mut s = Settings::new("DV-0");
+    s.os = Some("macos".into());
+    s.warmup_ms = 0;
+    let mut mac = Pipeline::new(s, T0).unwrap();
+    assert!(floor_alerts(&mut mac, 0, &[97.0; 20]).is_empty());
+}
+
+// ---------- history restarts, sampling, saved state ----------
+
+#[test]
+fn a_restarted_history_is_said_once() {
+    let mut p = pipeline();
+    for n in 0..5 {
+        feed(&mut p, n, 50.0);
+    }
+    let said = |p: &mut Pipeline, n: i64| {
+        let t = T0 + n * STEP;
+        p.process(disk(t, 50.0), t)
+            .iter()
+            .filter(|o| {
+                matches!(o, Out::Event(e)
+                    if e.fields.get("detector").map(String::as_str) == Some("trend_history"))
+            })
+            .count()
+    };
+    assert_eq!(said(&mut p, 5), 0, "an ordinary sample says nothing");
+    assert_eq!(said(&mut p, 5 + 40), 1, "a 6 h hole restarts it, once");
+    assert_eq!(said(&mut p, 5 + 41), 0);
+}
+
+#[test]
+fn a_sampling_setting_that_can_never_make_a_trend_is_reported() {
+    use tentacle::pipeline::trend_sampling_problem as bad;
+    assert!(bad("memory", 60).is_none());
+    assert!(bad("disk", 300).is_none());
+    assert!(bad("disk", 600).is_none());
+    assert!(bad("disk", 900).unwrap().contains("96 samples a day"));
+    assert!(bad("disk", 4 * 3600).unwrap().contains("never fire"));
+}
+
+#[test]
+fn an_alert_time_in_the_future_is_refused() {
+    let mut p = pipeline();
+    for n in 0..3 {
+        feed(&mut p, n, 50.0);
+    }
+    let mut v = serde_json::to_value(p.state().unwrap()).unwrap();
+    v["series"]["disk_used_pct|/mnt/media"]["last_alert_ms"] =
+        serde_json::json!(T0 + 100 * 86_400_000);
+    let mut q = pipeline();
+    let problems = q.restore(serde_json::from_value(v).unwrap());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let back = serde_json::to_value(q.state().unwrap()).unwrap();
+    assert!(back["series"]["disk_used_pct|/mnt/media"]["last_alert_ms"].is_null());
+}
+
+// ---------- FT-1377: the summary names who ----------
+
+#[test]
+fn a_mac_summary_names_the_processes_behind_the_lines() {
+    let mut r = Rollup::new(oslog::quiet_rules(), false, oslog::QUIET_WINDOW_S);
+    for (who, n) in [("contactsd", 3), ("imagent", 2), ("duetexpertd", 1)] {
+        for _ in 0..n {
+            let e = mac(
+                "kernel",
+                "Error",
+                &format!("Sandbox: {who}(77) deny(1) mach-lookup com.apple.tccd.system"),
+            );
+            assert!(r.add(&e, 1_000));
+        }
+    }
+    let out = r.flush("DV-0", 400_000, false);
+    assert_eq!(out.len(), 1);
+    assert!(
+        out[0]
+            .message
+            .contains("[names: contactsd 3, imagent 2, duetexpertd 1]")
+    );
+    assert_eq!(
+        out[0].field("who"),
+        Some("contactsd 3, imagent 2, duetexpertd 1")
+    );
+}
+
+#[test]
+fn the_names_in_a_summary_are_few() {
+    use tentacle::collectors::rollup::{RollupLine, who_of};
+    assert_eq!(
+        who_of("Process Claude.44554 Created X"),
+        Some("Claude".into())
+    );
+    assert_eq!(
+        who_of("3 duplicate reports for Sandbox: a(1) deny(1) x"),
+        Some("a".into())
+    );
+    assert_eq!(who_of("nothing here"), None);
+    let rule = RollupLine {
+        name: "power".into(),
+        identifier: "powerd".into(),
+        message: "Process *".into(),
+        upto: Severity::Notice,
+        level: Severity::Info,
+    };
+    let mut r = Rollup::new(vec![rule], false, 60);
+    for i in 0..8 {
+        let e = mac("powerd", "Default", &format!("Process proc{i}.9 Created a"));
+        assert!(r.add(&e, 1_000));
+    }
+    let out = r.flush("DV-0", 70_000, false);
+    assert!(out[0].message.contains("+3 more"), "{}", out[0].message);
+}

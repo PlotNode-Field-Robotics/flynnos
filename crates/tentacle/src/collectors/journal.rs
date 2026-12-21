@@ -228,12 +228,14 @@ pub fn mount_path(unit: &str) -> Option<String> {
 /// - a user manager: `_COMM=systemd`, `_SYSTEMD_UNIT=user@<uid>.service`,
 ///   `_SYSTEMD_USER_UNIT=init.scope`, `_UID=<uid>`, with `USER_UNIT=`.
 ///
+/// The second part is the scope: `system`, or `user:<uid>` (FT-1369).
+///
 /// Anything else (a forged `UNIT=`) gives None, and the line stays an
 /// ordinary journal line of its real unit.
-pub fn trusted_unit(obj: &serde_json::Map<String, Value>) -> Option<String> {
+pub fn trusted_unit(obj: &serde_json::Map<String, Value>) -> Option<(String, String)> {
     let unit_of = field(obj, "_SYSTEMD_UNIT");
     if field(obj, "_PID").as_deref() == Some("1") && unit_of.as_deref() == Some("init.scope") {
-        return field(obj, "UNIT");
+        return field(obj, "UNIT").map(|u| (u, "system".to_string()));
     }
     let uid = unit_of
         .as_deref()
@@ -245,7 +247,7 @@ pub fn trusted_unit(obj: &serde_json::Map<String, Value>) -> Option<String> {
         && field(obj, "_SYSTEMD_USER_UNIT").as_deref() == Some("init.scope")
         && field(obj, "_UID").as_deref() == Some(uid)
     {
-        return field(obj, "USER_UNIT");
+        return field(obj, "USER_UNIT").map(|u| (u, format!("user:{uid}")));
     }
     None
 }
@@ -292,14 +294,67 @@ const FAILURE_WORDS: &[&str] = &[
     "unavailable",
 ];
 
+/// Phrases that name a failure without any of the words above (lower case).
+const FAILURE_PHRASES: &[&str] = &[
+    "address already in use",
+    "too many open files",
+    "no route to host",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "deadline exceeded",
+    "sigkill",
+    "sigsegv",
+    "sigabrt",
+    "sigbus",
+    "stack trace",
+    "stacktrace",
+    "stack backtrace",
+    "goroutine ",
+    "oomkilled",
+    "oom-kill",
+    "oom_kill",
+];
+
+/// Does `lower` say a program ended with a non-zero number: "exit code 3",
+/// "exited with 137", "exit status 1", "status=2/INVALIDARGUMENT"?
+fn nonzero_exit(lower: &str) -> bool {
+    for key in ["exit code", "exited with", "exit status", "status="] {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(key) {
+            let rest = &lower[from + i + key.len()..];
+            let rest = rest.trim_start_matches([' ', ':', '=']);
+            let rest = rest.strip_prefix("code ").unwrap_or(rest);
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() && digits.parse::<u64>().is_ok_and(|n| n != 0) {
+                return true;
+            }
+            from += i + key.len();
+        }
+    }
+    false
+}
+
 /// Does the text name a failure? A line from the error stream that does
-/// stays an error even when it names no level.
+/// stays an error even when it names no level. Beyond the words in
+/// [`NEVER_DROP`] and [`FAILURE_WORDS`]: whole phrases (a port in use, too
+/// many open files, no route to host, a deadline exceeded), kill signals,
+/// `ECONN...` errors, the start of a stack trace, an out-of-memory kill and
+/// a non-zero exit number.
 pub fn names_a_failure(msg: &str) -> bool {
     let lower = strip_ansi(msg).to_ascii_lowercase();
-    NEVER_DROP
+    if NEVER_DROP
         .iter()
         .chain(FAILURE_WORDS)
+        .chain(FAILURE_PHRASES)
         .any(|w| lower.contains(w))
+        || nonzero_exit(&lower)
+    {
+        return true;
+    }
+    // Whole tokens, so "room" and "zoom" are not "oom".
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|t| t == "oom" || t.starts_with("econn") || t.starts_with("enotfound"))
 }
 
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
@@ -320,15 +375,19 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     // sender, so any local program can set them (FT-1369). They count only
     // when journald's own `_`-fields (which a sender cannot set) show the
     // real systemd or the real Docker daemon wrote the entry.
-    let about_unit = trusted_unit(obj);
+    let about = trusted_unit(obj);
     let container = trusted_container(obj);
     let kernel = transport == "kernel";
-    let (source, unit) = if kernel {
-        (Source::Kmsg, None)
-    } else if about_unit.is_some() {
-        (Source::Systemd, about_unit)
+    // `scope` says whose systemd the unit is: `system`, or `user:<uid>` for a
+    // user's own manager, which can run a unit named like a system one.
+    let (source, unit, scope) = if kernel {
+        (Source::Kmsg, None, None)
+    } else if let Some((u, scope)) = about {
+        (Source::Systemd, Some(u), Some(scope))
     } else {
-        (Source::Journal, field(obj, "_SYSTEMD_UNIT"))
+        let u = field(obj, "_SYSTEMD_UNIT");
+        let scope = u.is_some().then(|| "system".to_string());
+        (Source::Journal, u, scope)
     };
     let mut severity = Severity::from_syslog(priority);
     let mut guessed = false;
@@ -360,6 +419,9 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
             e = e.with_field("mount", cut(&path, 200));
         }
         e = e.with_unit(u);
+        if let Some(scope) = scope {
+            e = e.with_field("unit_scope", scope);
+        }
     }
     if let Some(c) = container.filter(|c| !c.is_empty() && c.len() <= kora_core::wire::MAX_ID) {
         e = e.with_container(c);
