@@ -659,7 +659,7 @@ mod tests {
         let unpack = s.find("sudo -n tar").unwrap();
         let pin = s.find("does not match the pinned hash").unwrap();
         let prev = s.find("tentacle.prev.new").unwrap();
-        let run = s.find("\"$D/macos/install.sh\"").unwrap();
+        let run = s.rfind("\"$D/macos/install.sh\"").unwrap();
         assert!(call < power && power < right && right < owned && owned < stage);
         assert!(stage < put && put < sums && sums < unpack && unpack < pin);
         assert!(pin < prev && prev < run);

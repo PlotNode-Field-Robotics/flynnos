@@ -326,9 +326,12 @@ impl Flynn for Fx {
             }
             if n.no_sudo && n.kind == "mac" {
                 return fail(
-                    7,
+                    65,
                     "the updater login has no admin right without a password here",
                 );
+            }
+            if n.install_exit != 0 && n.kind == "mac" {
+                return fail(n.install_exit, "curl: (7) Failed to connect");
             }
             let node = self.nodes.iter_mut().find(|x| x.id == dev.id).unwrap();
             if n.break_conn {
