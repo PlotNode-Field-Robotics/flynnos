@@ -24,7 +24,9 @@
 //!    `user:pass@host.domain` with no scheme (pip, cargo and scp style), and
 //!    a credential-like token straight after `scheme://` in the host or
 //!    user part (`redis://<base64>`, `https://<token>@host`); a plain host
-//!    name and the URL path are kept;
+//!    name and the URL path are kept. In front of an `@`, every segment but
+//!    the last is part of the credential, a plain one too
+//!    (`<base64>/2dvdwp/<base64>@host`, FT-1350);
 //! 4. JSON Web Tokens, GitHub tokens, AWS access key ids, Slack tokens and
 //!    `sk-` style API keys, also when glued to a short option
 //!    (`mysql -pAKIA...`) or after `_`; base64 characters glued straight
@@ -43,9 +45,19 @@
 //!    password rather than a compiler flag or a port (`-pthread`, `-p2222`
 //!    stay). In prose (`with password Xy7...`, `API key: ...`), the word after `password`,
 //!    `secret`, `token` or `api key` goes when it has three or more letters
-//!    and a digit, or looks random. A few words may sit between the cue and
-//!    the colon (`secret found in: X`); then only a random-looking token of
-//!    20 or more characters goes;
+//!    and a digit, or looks random (after `password` from 6 characters, after
+//!    the others from 8). A few words may sit between the cue and the colon
+//!    (`secret found in: X`, `password for api key: X`); then a random-looking
+//!    token goes, and after any cue but `token` so does a value of 4 or more
+//!    characters that has a digit and a letter or a symbol (`Xy7kQ2p`,
+//!    `p@ss!`) and is not a number, a number with a unit (`3600s`), a version
+//!    (`v2.1.0`), a path or a plain word (FT-1338). `curl --user name:pass`,
+//!    `-u name:pass` and `--proxy-user name:pass` lose the password when it
+//!    reads as one (a digit with a letter, a symbol, both cases, a random
+//!    token; not `1000:1000` or `www-data:www-data`, FT-1351). A value a rule
+//!    in this group or in 5 removed, of 12 or more characters, goes from the
+//!    rest of the line too: `"secret":"X"` and then `"header":"X"`, or
+//!    `WebSocket X ... session token X` (FT-1340, FT-1352);
 //! 7. e-mail addresses;
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
@@ -57,9 +69,13 @@
 //! 10. MAC addresses;
 //! 11. long high-entropy strings: hex of 32+ characters, and hex or
 //!     base64 / base64url tokens of 20+ characters with enough entropy
-//!     (see [`looks_secret`]), and base64 or hex that decodes to text in
+//!     (see [`looks_secret`]; from 40 characters, 4.6 bits per character and
+//!     a class change at 30% of them are enough even when a word-like run or
+//!     two make the token read as an identifier, FT-1340, FT-1351), and
+//!     base64 or hex that decodes to text in
 //!     which any secret rule fires, or that is a `user:password` pair (HTTP
-//!     Basic; the password with a letter and a digit) (an AWS key id, an `sk-` key, a private
+//!     Basic; the password with a letter and a digit, or both cases, or 8 or
+//!     more letters of one case with 6 or more different, FT-1338) (an AWS key id, an `sk-` key, a private
 //!     key block or `password=` in base64 or hex; base64 of upper-case
 //!     letters and digits has too little entropy on its own). UUIDs, paths
 //!     and ordinary identifiers are kept. A hash labelled with its
@@ -404,7 +420,7 @@ fn patterns() -> &'static Patterns {
             ),
             // `with password VALUE` in prose (judged in code, `prose_value`).
             prose: r(
-                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)((?:[ \t]+[a-z]{1,12}){0,3}[ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{8,256})"#,
+                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)((?:[ \t]+[a-z]{1,12}){0,3}[ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{4,256})"#,
             ),
             // A run of non-space text, for decoding (rule 1).
             run: r(r"\S+"),
@@ -825,11 +841,15 @@ impl Scrubber {
             self.pem = Some(0);
         }
 
+        // Values removed by a secret rule on this line, so the same text
+        // standing anywhere else on the line goes too (FT-1340, FT-1352).
+        let mut seen: Vec<String> = Vec::new();
+
         // The value of a secret flag first, before a rule that takes the
         // flag's name for a value (`Basic --auth-token x`) hides it
         // (FT-1232). The same cut runs again with the key/value rules.
         let mut n_flags = 0u32;
-        s = cut_flags(p, &s, &mut n_flags);
+        s = cut_flags(p, &s, &mut n_flags, &mut seen);
         red.add("key_value", n_flags);
 
         // 3. URL credentials (keep the scheme), then `user:pass@host` with
@@ -886,7 +906,20 @@ impl Scrubber {
             else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
-            match scrub_url_run(run.as_str(), !at.as_str().is_empty(), &mut n, depth) {
+            // The e-mail rule needs a dot in the host; with none (`@cache:6379`)
+            // it does not take the last segment, so that goes here (FT-1350).
+            let host = s[m.end()..]
+                .split(|c: char| c == ':' || c == '/' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            let dotless = !at.as_str().is_empty() && !host.contains('.');
+            match scrub_url_run(
+                run.as_str(),
+                !at.as_str().is_empty(),
+                dotless,
+                &mut n,
+                depth,
+            ) {
                 Some(clean) => Scan::Replace(format!("{}{clean}{}", scheme.as_str(), at.as_str())),
                 None => Scan::Resume(m.end()),
             }
@@ -904,7 +937,7 @@ impl Scrubber {
             if !user.as_str().contains('/') {
                 return Scan::Resume(m.start() + 1);
             }
-            match scrub_url_run(user.as_str(), true, &mut n, depth) {
+            match scrub_url_run(user.as_str(), true, false, &mut n, depth) {
                 Some(clean) => Scan::Replace(format!("{}{clean}@{}", lead.as_str(), host.as_str())),
                 None => Scan::Resume(m.start() + 1),
             }
@@ -997,6 +1030,7 @@ impl Scrubber {
                     return c[0].to_string();
                 }
                 n += 1;
+                remember(&mut seen, value);
                 let scheme = c.get(2).map_or("", |m| m.as_str());
                 let gap = c.get(3).map_or("", |m| m.as_str());
                 format!("{}{scheme}{gap}<secret>", &c[1])
@@ -1007,6 +1041,7 @@ impl Scrubber {
             .auth_header
             .replace_all(&s, |c: &Captures| {
                 n2 += 1;
+                remember(&mut seen, &c[0][c[1].len() + c[2].len()..]);
                 format!("{}{}<secret>", &c[1], &c[2])
             })
             .into_owned();
@@ -1086,6 +1121,7 @@ impl Scrubber {
             // `token='abc = x`: a quote that is never closed takes the rest
             // of the line. What follows is part of the secret, never the
             // name of the next pair (FT-1292).
+            remember(&mut seen, unquote(val.as_str()));
             if let Some(end) = unclosed_quote_end(&s, val.as_str(), val.end()) {
                 return Scan::ReplaceTo(
                     format!(
@@ -1113,7 +1149,7 @@ impl Scrubber {
                 value_end(&s, val.end(), val.as_str()),
             )
         });
-        s = cut_flags(p, &s, &mut n);
+        s = cut_flags(p, &s, &mut n, &mut seen);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
         // flag (`-pthread`) or a port (`-p2222`, `-p8080:80`).
@@ -1131,6 +1167,7 @@ impl Scrubber {
                 return Scan::Resume(m.start() + 1);
             }
             n += 1;
+            remember(&mut seen, unquote(v));
             Scan::ReplaceTo(
                 format!("{}{}", &src[m.start()..val.start()], redact_value(v)),
                 value_end(&src, val.end(), v),
@@ -1146,10 +1183,14 @@ impl Scrubber {
             // Words between the cue and the separator (`secret found in: X`)
             // ask more of the value: it must read as a random token.
             let worded = gap.as_str().bytes().any(|b| b.is_ascii_alphabetic());
+            let word = cue.as_str().to_ascii_lowercase();
             let secret = if worded {
-                token_like(val.as_str())
+                token_like(val.as_str()) || cue_value(val.as_str(), word.starts_with("pass"))
             } else {
-                prose_value(cue.as_str(), val.as_str())
+                // A value of 4 to 7 characters is read only after
+                // `password` (`with password hunter2`).
+                val.len() >= if word.starts_with("pass") { 6 } else { 8 }
+                    && prose_value(cue.as_str(), val.as_str())
             };
             if !secret {
                 // Words between the cue and the colon may hold another cue
@@ -1158,6 +1199,7 @@ impl Scrubber {
                 return Scan::Resume(if worded { cue.end() } else { gap.end() });
             }
             n += 1;
+            remember(&mut seen, val.as_str());
             // A value longer than the pattern's cap goes whole.
             let rest = s[val.end()..]
                 .find(|c: char| c.is_whitespace() || "\"'<>,;".contains(c))
@@ -1168,6 +1210,9 @@ impl Scrubber {
             )
         });
         red.add("key_value", n);
+        // The same value again elsewhere on the line.
+        let again = forget_seen(&mut s, &mut seen);
+        red.add("key_value", again);
 
         // 7. e-mail addresses.
         s = replace_count(&p.email, &s, "<email>", "email", &mut red);
@@ -1421,6 +1466,49 @@ fn placeholder(kind: &str, addr: &str, map: &mut BTreeMap<String, usize>, max: u
     format!("<{kind}:{i}>")
 }
 
+/// Shortest value remembered by [`remember`]: a shorter one (`admin`,
+/// `true`) is as likely a word as a secret, and a word is not hidden
+/// wherever it stands.
+const SEEN_MIN: usize = 12;
+
+/// Most values remembered on one line, so the second pass stays cheap.
+const SEEN_MAX: usize = 64;
+
+/// Remember a value a secret rule removed from this line (see
+/// [`forget_seen`]). A placeholder, a value with white space and one shorter
+/// than [`SEEN_MIN`] are not, nor is a word of lower-case letters.
+fn remember(seen: &mut Vec<String>, v: &str) {
+    let v = v.trim_matches(['"', '\'', '\\']);
+    if v.len() >= SEEN_MIN
+        && seen.len() < SEEN_MAX
+        && !v.contains(char::is_whitespace)
+        && !v.contains(['<', '>'])
+        // A plain word (`authentication`) is no secret to hide elsewhere on
+        // the line, even when a rule cut it where it stood.
+        && !v.bytes().all(|b| b.is_ascii_lowercase() || b"-_.".contains(&b))
+    {
+        seen.push(v.to_string());
+    }
+}
+
+/// Replace every other copy of a removed value on the line (`"secret":"X"`
+/// and then `"header":"X"`, or `WebSocket X ... session token X`): a value a
+/// rule has judged a secret is a secret wherever it stands. Longest values
+/// first. Returns how many copies went.
+fn forget_seen(s: &mut String, seen: &mut Vec<String>) -> u32 {
+    seen.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    seen.dedup();
+    let mut gone = 0u32;
+    for v in seen.iter() {
+        let n = s.matches(v.as_str()).count();
+        if n > 0 {
+            *s = s.replace(v.as_str(), "<secret>");
+            gone += n as u32;
+        }
+    }
+    gone
+}
+
 /// Is `s` exactly one of the scrubber's own placeholders?
 fn is_placeholder(s: &str) -> bool {
     patterns().placeholder.is_match(s)
@@ -1431,7 +1519,7 @@ fn is_placeholder(s: &str) -> bool {
 /// takes the flag name for a value, like `Basic --auth-token`, would
 /// otherwise leave the real value behind, FT-1232) and once in its place
 /// among the key/value rules. A value already cut is left alone.
-fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
+fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
     let spaced_at = p.space_password_command.find(s).map(|m| m.start());
     scan(&p.flag_value, s, |c| {
         let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
@@ -1439,6 +1527,23 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
         else {
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
+        // `curl --user name:password`: the part after the colon goes.
+        let box_cmd = container_command(&s[..m.start()]);
+        if let Some(user) = user_pair(dash.as_str(), name.as_str(), val.as_str(), box_cmd) {
+            *n += 1;
+            remember(seen, &user.1);
+            return Scan::ReplaceTo(
+                format!(
+                    "{}{}{}{}{}",
+                    &s[m.start()..dash.start()],
+                    dash.as_str(),
+                    name.as_str(),
+                    gap.as_str(),
+                    user.0
+                ),
+                val.end(),
+            );
+        }
         // `-p x` is a password only after a command that says so.
         let short = dash.as_str() == "-"
             && name.as_str() == "p"
@@ -1447,6 +1552,7 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
             return Scan::Resume(dash.start().max(m.start() + 1));
         }
         *n += 1;
+        remember(seen, unquote(val.as_str()));
         let end = value_end(s, val.end(), val.as_str());
         let head = format!(
             "{}{}{}{}",
@@ -1467,6 +1573,84 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32) -> String {
         }
         Scan::ReplaceTo(format!("{head}{}", redact_value(val.as_str())), end)
     })
+}
+
+/// Is the command the flag belongs to a container or user command
+/// (`docker run -u app:grp`, `sudo -u app:grp`)? The command is the first
+/// word of the part after the last `|`, `&`, `;` or `(` (a path or a
+/// leading `sudo` does not matter), not any earlier word on the line.
+fn container_command(before: &str) -> bool {
+    let part = before
+        .rsplit(['|', '&', ';', '(', '\n'])
+        .next()
+        .unwrap_or("");
+    let mut words = part.split_whitespace();
+    let mut first = words.next().unwrap_or("");
+    if first == "sudo"
+        && let Some(next) = words.next()
+        && !next.starts_with('-')
+    {
+        first = next;
+    }
+    let name = first.rsplit('/').next().unwrap_or("");
+    ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
+        .iter()
+        .any(|k| name.eq_ignore_ascii_case(k))
+}
+
+/// `--user name:password`, `-u name:password`, `--proxy-user name:password`
+/// (curl and kin): the value with the password cut, and the password. `None`
+/// for another flag, for a value with no colon, and for a pair that reads as
+/// a user and a group (`--user 1000:1000`, `-u www-data:www-data`, `--user
+/// app:Staff`): a password has a digit with a letter, a symbol or a capital
+/// after a small letter, and is 6 or more characters (FT-1351).
+fn user_pair(
+    dash: &str,
+    name: &str,
+    val: &str,
+    container_command: bool,
+) -> Option<(String, String)> {
+    let name = name.to_ascii_lowercase();
+    let flag = match dash {
+        "-" => name == "u",
+        _ => name == "user" || name == "proxy-user",
+    };
+    if !flag {
+        return None;
+    }
+    let quote = closed_quote(val).unwrap_or("");
+    if quote.is_empty() && val.starts_with(['"', '\'', '\\']) {
+        return None;
+    }
+    let inner = unquote(val);
+    let (user, pass) = inner.split_once(':')?;
+    // After a container command `-u name:group` is a user and a group, so a
+    // group in mixed case (`app:AppGroup`) is not a password there.
+    let box_cmd = dash == "-" && container_command;
+    pair_password(pass, !box_cmd)
+        .then(|| (format!("{quote}{user}:<secret>{quote}"), pass.to_string()))
+}
+
+/// Does the part after the colon of a `user:pass` pair read as a password?
+/// One judge for `curl --user name:pass` and for the decoded pair of HTTP
+/// Basic (FT-1338, FT-1351): 6 or more characters with a letter and a digit,
+/// a symbol (not `-_.`), both cases (`alpha_mixed`), 8 or more letters of one
+/// case with 6 or more different (`spread_letters`), or a random token.
+fn pair_password(pass: &str, alpha_mixed: bool) -> bool {
+    let letter = pass.bytes().any(|b| b.is_ascii_alphabetic());
+    let digit = pass.bytes().any(|b| b.is_ascii_digit());
+    let lower = pass.bytes().any(|b| b.is_ascii_lowercase());
+    let upper = pass.bytes().any(|b| b.is_ascii_uppercase());
+    let symbol = pass
+        .bytes()
+        .any(|b| !b.is_ascii_alphanumeric() && !b"-_.".contains(&b));
+    pass.len() >= 6
+        && !is_placeholder(pass)
+        && ((letter && digit)
+            || symbol
+            || (alpha_mixed && upper && lower)
+            || spread_letters(pass)
+            || looks_secret(pass))
 }
 
 /// Is a value one closed quoted word (`'password'`, `"key"`, `\"key\"`)
@@ -2285,18 +2469,35 @@ fn cut_hex_ends(piece: &str, depth: u8) -> Option<String> {
 /// a secret by [`looks_secret`]) is a secret, and so is a run that is base64
 /// as a whole. Returns the scrubbed run, or `None` to leave it to the later
 /// rules.
-fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32, depth: u8) -> Option<String> {
+fn scrub_url_run(
+    run: &str,
+    userinfo: bool,
+    dotless: bool,
+    n: &mut u32,
+    depth: u8,
+) -> Option<String> {
     let (first, rest) = match run.find('/') {
         Some(i) => (&run[..i], &run[i..]),
         None => (run, ""),
     };
+    // An `@` after the run: all of it is the user part, a credential, so a
+    // plain name between its segments is part of it
+    // (`<base64>/2dvdwp/<base64>@host`, FT-1350). The last segment is left
+    // to the e-mail rule as before (`<base64>/<last>@host` reads
+    // `<secret>/<email>`), so no host name that rule hid is shown. With a host
+    // that has no dot the e-mail rule does not apply and the last segment
+    // goes too (`dotless`, `redis://<base64>/mypass@cache:6379`).
+    let before_at = userinfo;
     let userinfo = userinfo && rest.is_empty();
     if credential_like(first, userinfo, depth) {
         *n += 1;
-        let tail: Vec<&str> = rest
-            .split('/')
-            .map(|seg| {
-                if plain_segment(seg) && !looks_secret(seg) {
+        let segs: Vec<&str> = rest.split('/').collect();
+        let tail: Vec<&str> = segs
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                let inner = before_at && (dotless || i + 1 < segs.len());
+                if seg.is_empty() || (!inner && plain_segment(seg) && !looks_secret(seg)) {
                     seg
                 } else {
                     "<secret>"
@@ -2390,7 +2591,7 @@ fn base64_decode(tok: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => 63,
             _ => return None,
         };
-        acc = (acc << 6) | u32::from(v);
+        acc = acc * 64 + u32::from(v);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -2423,7 +2624,9 @@ fn hides_secret(tok: &str, depth: u8) -> bool {
 /// Is decoded text a `user:password` pair, what HTTP Basic carries? The
 /// password part needs a letter and a digit, so `host:8080` is not one; a
 /// password of eight or more letters with both cases and no digit counts
-/// too (FT-1330), so `host:Production` (one case) is not one either.
+/// too (FT-1330), and so does one of eight or more letters of one case with
+/// six or more different (`spread_letters`, FT-1338), so `aaaaa:aaaaaaaaa`
+/// is not one.
 fn basic_credential(text: &str) -> bool {
     if !patterns().basic_pair.is_match(text) {
         return false;
@@ -2433,13 +2636,41 @@ fn basic_credential(text: &str) -> bool {
     let mixed_case = pass.len() >= 8
         && pass.bytes().any(|b| b.is_ascii_uppercase())
         && pass.bytes().any(|b| b.is_ascii_lowercase());
-    letter && (pass.bytes().any(|b| b.is_ascii_digit()) || mixed_case)
+    (letter && (pass.bytes().any(|b| b.is_ascii_digit()) || mixed_case || spread_letters(pass)))
+        || pair_password(pass, false)
+}
+
+/// Is a password of letters in one case, 8 or more of them and 6 or more
+/// of them different, worth cutting (FT-1338)? A decoded pair of a name, a
+/// colon and a run of that many different letters (`aaaaa:qkzxvbnrtw`) is a
+/// credential far more often than a pair of words: whoever base64-encodes
+/// `host:word` for a log has put a Basic credential there, and hiding a word
+/// that was none costs a few characters of a log line. `aaaaaaaa`,
+/// `aaaabbbb` and the like (fewer than 6 different letters) stay, as does a
+/// password with a symbol or only digits.
+fn spread_letters(pass: &str) -> bool {
+    let b = pass.as_bytes();
+    if b.len() < 8
+        || !b.iter().all(u8::is_ascii_alphabetic)
+        || (b.iter().any(u8::is_ascii_uppercase) && b.iter().any(u8::is_ascii_lowercase))
+    {
+        return false;
+    }
+    let mut seen = [false; 26];
+    for c in b {
+        seen[usize::from(c.to_ascii_lowercase() - b'a')] = true;
+    }
+    seen.iter().filter(|s| **s).count() >= 6
 }
 
 /// What a token decodes to when that is text (UTF-8 with no control
 /// characters other than newline, carriage return and tab): as hex when
 /// it is hex of whole bytes, otherwise as base64. Random bytes, which is
 /// what a real digest or random key decodes to, are almost never text.
+/// Every caller passes a token of 20 or more characters (10 or more bytes), so
+/// no minimum length is checked here: a `< 8` check could not be reached by
+/// any input, and a mutant of it could not be told from the original
+/// (FT-1345).
 fn decoded_text(tok: &str) -> Option<String> {
     let core = tok.trim_end_matches('=');
     let raw = if core.len() == tok.len() && core.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2448,19 +2679,24 @@ fn decoded_text(tok: &str) -> Option<String> {
         }
         core.as_bytes()
             .chunks(2)
-            .map(|p| (hex_val(p[0]) << 4) | hex_val(p[1]))
+            .map(|p| hex_pair(p[0], p[1]))
             .collect()
     } else {
         base64_decode(tok)?
     };
-    if raw.len() < 8 {
-        return None;
-    }
     let text = String::from_utf8(raw).ok()?;
     let control = text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
     (!control).then_some(text)
+}
+
+/// The byte two hex digits spell (the caller checked both are hex digits).
+/// Plain arithmetic, not `<< 4` and `|`: the low four bits of the first
+/// product are zero, so the `|` and the `^` of that form could not be told
+/// apart by any input (FT-1344, FT-1348).
+fn hex_pair(hi: u8, lo: u8) -> u8 {
+    hex_val(hi) * 16 + hex_val(lo)
 }
 
 /// The value of one hex digit (the caller checked it is one).
@@ -2535,7 +2771,7 @@ fn percent_decode(s: &str) -> String {
             && b[i + 1].is_ascii_hexdigit()
             && b[i + 2].is_ascii_hexdigit()
         {
-            out.push((hex_val(b[i + 1]) << 4) | hex_val(b[i + 2]));
+            out.push(hex_pair(b[i + 1], b[i + 2]));
             i += 3;
         } else {
             out.push(b[i]);
@@ -2645,13 +2881,160 @@ fn prose_value(word: &str, v: &str) -> bool {
     if is_placeholder(v) || v.contains("://") {
         return false;
     }
-    if looks_secret(v) {
+    if token_like(v) {
         return true;
     }
     let letters = v.bytes().filter(u8::is_ascii_alphabetic).count();
     let digit = v.bytes().any(|b| b.is_ascii_digit());
     let password = word.to_ascii_lowercase().starts_with("pass");
     letters >= 3 && digit && (password || !identifier_like(v))
+}
+
+/// Is a value after a strong cue and a few words (`secret found in: X`,
+/// `password for api key: X`) a secret whatever its length (FT-1338)? A value
+/// of 4 or more characters is one when it has a symbol from `!@#$%^&*+=~|?`, or
+/// a digit with a letter and no more than 10 characters (`Xy7kQ2p`, `p@ss!`), and is not a word, a path, a number with
+/// or without a unit (`3600s`, `12:30:45`) or a version (`v2.1.0`). A plain
+/// word (`config.yaml`, `rotated`, `none`) stays: it is as likely prose as a
+/// password.
+fn cue_value(v: &str, pass_cue: bool) -> bool {
+    let v = v.trim_matches(['(', ')', '[', ']']);
+    if v.len() < 4 || is_placeholder(v) || v.contains(['/', '\\']) || v.starts_with(['~', '.']) {
+        return false;
+    }
+    let letter = v.bytes().any(|b| b.is_ascii_alphabetic());
+    let digit = v.bytes().any(|b| b.is_ascii_digit());
+    let symbol = v.bytes().any(|b| b"!@#$%^&*+=~|?".contains(&b));
+    // `3600s`, `250ms`, `1.5MB`, `12days`: a number and a real unit.
+    let number = v.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let unit = number.len() < v.len()
+        && [
+            "s", "ms", "us", "ns", "m", "min", "mins", "h", "hr", "hrs", "d", "day", "days", "w",
+            "wk", "week", "weeks", "month", "months", "y", "yr", "year", "years", "b", "kb", "mb",
+            "gb", "tb", "kib", "mib", "gib", "tib", "k", "g", "hz", "khz", "mhz", "ghz", "v", "mv",
+            "ma", "pct", "rpm", "sec", "secs", "seconds", "minutes", "hours",
+        ]
+        .iter()
+        .any(|u| number.eq_ignore_ascii_case(u));
+    // `v2.1.0`, `1.2.3-rc1`.
+    let version = v.trim_start_matches(['v', 'V']).split('.').count() >= 2
+        && v.trim_start_matches(['v', 'V'])
+            .split('.')
+            .all(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()));
+    // `min=8`, `retries=3`: a setting word and a number.
+    let setting = v.split_once('=').is_some_and(|(k, n)| {
+        [
+            "min",
+            "max",
+            "len",
+            "length",
+            "retries",
+            "retry",
+            "timeout",
+            "ttl",
+            "port",
+            "count",
+            "limit",
+            "size",
+            "interval",
+            "delay",
+            "age",
+            "expires",
+            "threads",
+            "workers",
+            "level",
+            "rounds",
+            "cost",
+            "iterations",
+        ]
+        .contains(&k)
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    });
+    if unit || version || setting || algorithm_name(v) || device_name(v, pass_cue) {
+        return false;
+    }
+    // Longer than 19, a letter-and-digit word is a name or an id as often as
+    // a password (`ExampleServiceConfigurationLoader2026`): the token judge
+    // decides.
+    symbol || (letter && digit && v.len() <= 19)
+}
+
+/// `SHA256`, `AES-256-GCM`, `md5`, `rsa2048`: a known algorithm and size, an
+/// exact list (case and `-`/`_` ignored), not a prefix with anything after
+/// it (`md5Xk9QzPm4Rt7WvB` is a secret).
+fn algorithm_name(v: &str) -> bool {
+    let norm: String = v
+        .bytes()
+        .filter(|b| *b != b'-' && *b != b'_')
+        .map(|b| char::from(b.to_ascii_lowercase()))
+        .collect();
+    [
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha3256",
+        "sha3384",
+        "sha3512",
+        "md4",
+        "md5",
+        "aes128",
+        "aes192",
+        "aes256",
+        "aes128gcm",
+        "aes256gcm",
+        "aes128cbc",
+        "aes256cbc",
+        "rsa1024",
+        "rsa2048",
+        "rsa3072",
+        "rsa4096",
+        "ed25519",
+        "ed448",
+        "x25519",
+        "crc16",
+        "crc32",
+        "crc64",
+        "blake2b",
+        "blake2s",
+        "blake3",
+        "chacha20",
+        "chacha20poly1305",
+        "sm3",
+        "sm4",
+        "hmacsha1",
+        "hmacsha256",
+        "hmacsha512",
+        "ecdsap256",
+        "ecdsap384",
+        "ecdsap521",
+    ]
+    .contains(&norm.as_str())
+}
+
+/// `DV-13`, `web01`: a device id (2 or 3 capitals, a hyphen, 1 to 4 digits)
+/// or, after a cue that is not `password`, a host name from a short list of
+/// roles and a number (`web01`, `db2`, `nas1`). After `password` only the
+/// device id: `admin1` and `root123` are common passwords. In doubt, cut.
+fn device_name(v: &str, pass_cue: bool) -> bool {
+    let letters = v.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (head, rest) = v.split_at(letters);
+    if let Some(digits) = rest.strip_prefix('-') {
+        return (2..=3).contains(&head.len())
+            && head.bytes().all(|b| b.is_ascii_uppercase())
+            && (1..=4).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    !pass_cue
+        && (1..=3).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && [
+            "web", "db", "app", "nas", "srv", "node", "host", "pi", "rpi", "nuc", "vm", "gw", "dc",
+            "dns", "ntp", "proxy", "cache", "api", "worker", "router", "switch", "ap",
+        ]
+        .contains(&head.to_ascii_lowercase().as_str())
 }
 
 /// Does a value read as a random token even though the general judge
@@ -2758,7 +3141,7 @@ fn joined_secret(carry: &str, head: &str) -> bool {
     // digits (`AKIA` + 16 characters, then more of the same token).
     let id_start = AWS_PREFIXES.split('|').any(|p| carry.starts_with(p))
         && head.bytes().all(|b| b.is_ascii_alphanumeric());
-    (id_start || !looks_secret(carry)) && (looks_secret(&joined) || partial_secret(&joined))
+    (id_start || !judge(carry, false)) && (looks_secret(&joined) || partial_secret(&joined))
 }
 
 /// Does the start of a line read as the rest of a token cut at the end of
@@ -2976,11 +3359,31 @@ const MAX_IDENT_RUNS: f64 = 0.45;
 /// character. A random 34 to 40 character token has a few word-like runs and
 /// about 0.4 class changes, just under the identifier limit
 /// (`MAX_IDENT_RUNS`); a real identifier of that length is mostly words.
-fn random_long(tok: &str) -> bool {
-    tok.len() >= 32
+fn random_long(tok: &str, wide: bool) -> bool {
+    (tok.len() >= 32
         && wordiness(tok) < 0.45
         && entropy(tok) >= 4.4
-        && class_runs(tok) >= MIN_RANDOM_RUNS
+        && class_runs(tok) >= MIN_RANDOM_RUNS)
+        || (wide && very_random(tok))
+}
+
+/// Shortest token [`very_random`] judges (a 256-bit key is 43 characters).
+const VERY_RANDOM_MIN: usize = 40;
+
+/// A token of 40 or more characters that is random by its numbers alone: an
+/// entropy of 4.6 bits per character or more (an identifier of that length
+/// has 4.4 at most, a sentence in camel case less), a class change at 30% of
+/// the characters or more and under 60% in word-like runs. A random 43 to 49
+/// character token reaches a word-like share of 0.47 by chance, which the
+/// check above refuses at 0.45 (FT-1340, FT-1351: a 43 character token with
+/// 47% and a 49 character one at 0.347 class changes leaked). Under 40
+/// characters the check above stands: such a token is also a long word by
+/// chance too often (`secret found in: mZvF...` stays).
+fn very_random(tok: &str) -> bool {
+    tok.len() >= VERY_RANDOM_MIN
+        && entropy(tok) >= 4.6
+        && class_runs(tok) >= 0.30
+        && wordiness(tok) < 0.6
 }
 
 /// Fewest class changes per character a long random token has (see
@@ -3001,6 +3404,14 @@ const MIN_RANDOM_RUNS: f64 = 0.35;
 ///   entropy is near what a random token of that length has
 ///   (at least `min(4.0, log2(len) - 0.9)` bits per character).
 pub fn looks_secret(tok: &str) -> bool {
+    judge(tok, true)
+}
+
+/// [`looks_secret`], with or without [`very_random`] (`wide`). The check that
+/// a carried line end is no secret on its own (`joined_secret`) asks for the
+/// narrow judge it always asked: a wider one there would keep the start of
+/// the next line visible that the join used to take.
+fn judge(tok: &str, wide: bool) -> bool {
     if tok.len() < 20 || patterns().uuid.is_match(tok) {
         return false;
     }
@@ -3024,11 +3435,11 @@ pub fn looks_secret(tok: &str) -> bool {
     if core.contains(['-', '_'])
         && core
             .split(['-', '_'])
-            .any(|part| part.len() >= 20 && part.len() < core.len() && looks_secret(part))
+            .any(|part| part.len() >= 20 && part.len() < core.len() && judge(part, wide))
     {
         return true;
     }
-    if (identifier_like(core) && !random_long(core)) || dashed_name(core) {
+    if (identifier_like(core) && !random_long(core, wide)) || dashed_name(core) {
         return false;
     }
     let len = core.len() as f64;
@@ -3080,5 +3491,124 @@ mod next_char_tests {
         assert_eq!(next_char("a\u{20ac}", 1), 4);
         assert_eq!(next_char("ab", 1), 2);
         assert_eq!(next_char("ab", 2), 3);
+    }
+}
+
+/// Tests aimed at the Forge's surviving mutants of private helpers
+/// (FT-1342, FT-1343, FT-1344, FT-1346, FT-1347, FT-1348, FT-1349). The ones
+/// that need no private function are in `tests/scrub_forge_leaks_r6.rs`.
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+
+    /// FT-1343, `hides_something`: a kind with a count of 0 hides nothing
+    /// (the `counts` map is public, so a caller can build one), and the
+    /// address, escape and MAC kinds are privacy rules, not secrets.
+    #[test]
+    fn hides_something_needs_a_count_and_a_secret_kind() {
+        let mut r = Redactions::default();
+        assert!(!r.hides_something());
+        r.counts.insert("email", 0);
+        assert!(!r.hides_something());
+        r.counts.insert("email", 1);
+        assert!(r.hides_something());
+        for kind in ["escape", "ipv4", "ipv6", "mac"] {
+            let mut r = Redactions::default();
+            r.counts.insert(kind, 3);
+            assert!(!r.hides_something(), "{kind}");
+        }
+    }
+
+    /// FT-1342, `any_secret`: a secret kind with a count of 0 is no secret.
+    #[test]
+    fn any_secret_needs_a_count() {
+        let mut r = Redactions::default();
+        r.counts.insert("aws", 0);
+        assert!(!r.any_secret());
+        r.counts.insert("aws", 1);
+        assert!(r.any_secret());
+        let mut r = Redactions::default();
+        r.counts.insert("email", 5);
+        assert!(!r.any_secret());
+    }
+
+    /// FT-1344, `base64_decode`: both alphabets, with and without padding.
+    #[test]
+    fn base64_decode_reads_both_alphabets() {
+        assert_eq!(base64_decode("YWJjZGVmZ2g="), Some(b"abcdefgh".to_vec()));
+        assert_eq!(base64_decode("YWJjZGVmZ2g"), Some(b"abcdefgh".to_vec()));
+        assert_eq!(base64_decode("+/+/"), Some(vec![0xFB, 0xFF, 0xBF]));
+        assert_eq!(base64_decode("-_-_"), Some(vec![0xFB, 0xFF, 0xBF]));
+        assert_eq!(base64_decode("QUJD"), Some(b"ABC".to_vec()));
+        // One character left over is not whole base64.
+        assert_eq!(base64_decode("QUJDR"), None);
+    }
+
+    /// FT-1348, `percent_decode` and the shared hex pair: every digit
+    /// position counts, in both cases.
+    #[test]
+    fn percent_decode_reads_two_hex_digits() {
+        assert_eq!(percent_decode("a%41%7a%2Fz"), "aAz/z");
+        assert_eq!(percent_decode("%41"), "A");
+        assert_eq!(percent_decode("%7e%7E"), "~~");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(hex_pair(b'f', b'f'), 255);
+        assert_eq!(hex_pair(b'1', b'0'), 16);
+        assert_eq!(hex_pair(b'0', b'1'), 1);
+        assert_eq!(hex_pair(b'A', b'b'), 0xAB);
+        assert_eq!(
+            decoded_text("616263646566676869"),
+            Some("abcdefghi".to_string())
+        );
+    }
+
+    /// FT-1347, `mixed_word`: a full-width digit folds to a digit, not to a
+    /// look-alike letter, so a word with Latin letters, a digit and only
+    /// full-width digits is not mixed-script; a real look-alike makes it so.
+    #[test]
+    fn mixed_word_wants_a_look_alike_letter() {
+        let digits_only = "Abcdefghij1\u{FF11}\u{FF12}\u{FF13}\u{FF14}\u{FF15}";
+        assert!(digits_only.chars().count() >= MIXED_WORD_MIN);
+        assert!(!mixed_word(digits_only));
+        let letter = "Abcdefghij1\u{0430}bcde";
+        assert!(letter.chars().count() >= MIXED_WORD_MIN);
+        assert!(mixed_word(letter));
+        // The same word one character short.
+        assert!(!mixed_word("Abcdefghij1\u{0430}bcd"));
+        // A full-width letter is a look-alike too.
+        assert!(mixed_word("Abcdefghij1\u{FF41}bcde"));
+    }
+
+    /// FT-1346, `env_key_value`: 16 characters is long enough, 15 is not.
+    #[test]
+    fn env_key_value_starts_at_16_characters() {
+        assert!(env_key_value("SIGNING_KEY", "Xk9QzPm4Rt7WvB2n"));
+        assert!(!env_key_value("SIGNING_KEY", "Xk9QzPm4Rt7WvB2"));
+        assert!(!env_key_value("PRIMARY_KEY", "id"));
+        assert!(!env_key_value("signing_key", "Xk9QzPm4Rt7WvB2n"));
+    }
+
+    /// FT-1349, `value_end`: a value shorter than the pattern's cap ends
+    /// where the pattern ended it, one of exactly 256 characters, or a quote
+    /// and 256, runs on to the next delimiter.
+    #[test]
+    fn value_end_runs_on_only_for_a_value_at_the_cap() {
+        let short = "a".repeat(255);
+        let s = format!("{short}tail more");
+        assert_eq!(value_end(&s, 255, &short), 255);
+        let at_cap = "a".repeat(256);
+        let s = format!("{at_cap}tail more");
+        assert_eq!(value_end(&s, 256, &at_cap), 260);
+        let quoted = format!("'{}", "a".repeat(256));
+        let s = format!("{quoted}tail more");
+        assert_eq!(value_end(&s, 257, &quoted), 261);
+        // A short value with a delimiter next to it is not extended.
+        assert_eq!(value_end("x \" next", 4, "\" "), 4);
+        // A closed quote is whole as it stands.
+        let closed = format!("'{}'", "a".repeat(300));
+        let s = format!("{closed}tail more");
+        assert_eq!(value_end(&s, closed.len(), &closed), closed.len());
     }
 }

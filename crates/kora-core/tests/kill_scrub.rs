@@ -804,10 +804,21 @@ fn the_corpus_scrubs_the_way_it_did() {
     // user part (see the PR). The fourth (`sessions`) was re-blessed for FT-1232:
     // a key id with ten or more characters after `AKIA` (cut short at the end
     // of a line) now reads `<aws-key>` where it read `<secret>` (see the PR).
+    // The first three were re-blessed for FT-1338 to FT-1352 (all moves only
+    // cut more; 11 texts changed, checked one by one against the old output,
+    // the old visible text is always a superset of the new): (1) a bare
+    // 40-60 character upper-case-and-digit token (`K8XT9...REM6K`, bare, after
+    // `SHA256:`, with `=` or `==`, after a glued letter) used to read as an
+    // identifier by word-likeness and now reads `<secret>` (4.6 bits per
+    // character, class change at 30%, FT-1340); (2) in front of an `@` every
+    // segment but the last is credential, so `<secret>/x/<secret>@host` is
+    // `<secret>/<secret>/<secret>@host` (FT-1350); (3) the WireGuard line
+    // `PublicKey = X PrivateKey = X` loses the identical copy too (a value cut
+    // once goes from the rest of the line, FT-1352). `sessions` did not move.
     let want: [u64; 4] = [
-        0x4378_ac84_a709_99e3,
-        0xbaec_67f0_38a4_6ea1,
-        0xc0a8_6787_23ef_2797,
+        0xf391_c4e1_c80f_da15,
+        0xbe3e_d9b7_3084_446b,
+        0x9f55_e9d1_1404_bf72,
         0xce1e_8fbc_37af_4f2d,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
