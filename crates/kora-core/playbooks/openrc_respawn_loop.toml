@@ -1,6 +1,6 @@
-# Starter playbook: openrc_respawn_loop (Services). FT-1171. Hand written. Records only; restarting would repeat the loop.
+# Starter playbook: openrc_respawn_loop (Services). FT-1171. Hand written. Records only; restarting would repeat the loop. Source is journal (FT-1383), see alpine_repo_unreachable.
 [playbook.openrc_respawn_loop]
-match     = { source = "app", template = "*supervise-daemon*" }
+match     = { source = "journal", template = "*supervise-daemon*" }
 severity  = "high"
 explain   = "An Alpine service keeps being respawned by supervise-daemon: {message}"
 remedy    = ["record:openrc_respawn_loop"]

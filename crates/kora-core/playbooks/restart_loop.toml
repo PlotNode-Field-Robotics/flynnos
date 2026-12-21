@@ -1,7 +1,22 @@
 # Starter playbook: restart_loop (Services). Design v2 section 4.
+# FT-1384: the loop arrives in four shapes, all from systemd itself (source systemd, which
+# Tentacle gives only for lines journald proves systemd wrote, or its own systemctl poll):
+#   1. "Start request repeated too quickly" (the start limit was hit);
+#   2. Tentacle's own "restart loop: N restarts in Ns" (NRestarts climbing, polled);
+#   3. the start limit gave up: "Failed with result 'start-limit-hit'." (what a loop with
+#      the default 100 ms pause ends in);
+#   4. "Scheduled restart job, restart counter is at N", one per restart, the only line of a
+#      loop whose start limit is off (Restart=always, StartLimitIntervalSec=0). One such
+#      line is an ordinary restart, so it needs a burst (min_count 3, the same as the
+#      collector's threshold).
 [playbook.restart_loop]
-match     = { source = "systemd", words = ["start$|start request|restart$", "too quickly|too rapidly|too frequently|too soon|too often|too fast"] }
-confirm   = ["unit_restarts_above:{unit}:5"]
+match     = { source = "systemd", any = [
+  { words = ["start$|start request|restart$", "too quickly|too rapidly|too frequently|too soon|too often|too fast"] },
+  { words = ["restart loop"] },
+  { words = ["start-limit-hit"] },
+  { words = ["restart counter is at"], min_count = 3 },
+] }
+confirm   = ["unit_restarts_above:{unit}:3"]
 severity  = "high"
 explain   = "{unit} is stuck in a restart loop: {message}"
 remedy    = ["record:restart_loop"]

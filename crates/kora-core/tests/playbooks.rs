@@ -664,34 +664,34 @@ fn mount_missing_ignores_quiet_lines_and_other_units() {
 case!(
     alpine_repo_unreachable,
     ev(
-        Source::App,
+        Source::Journal,
         "WARNING: updating and opening http://192.0.2.40/alpine/v3.25/main: IO ERROR"
     )
 );
 case!(
     alpine_pkg_missing,
     ev(
-        Source::App,
+        Source::Journal,
         "ERROR: unable to select packages: pg-not-a-real-package (no such package)"
     )
 );
 case!(
     apk_untrusted_key,
     ev(
-        Source::App,
+        Source::Journal,
         "ERROR: http://192.0.2.40/alpine/v3.25/main: UNTRUSTED signature"
     )
 );
 case!(
     openrc_respawn_loop,
     ev(
-        Source::App,
+        Source::Journal,
         "supervise-daemon: pg-api respawning too fast, stopping"
     )
 );
 case!(
     openrc_service_crashed,
-    ev(Source::App, " * status: crashed")
+    ev(Source::Journal, " * status: crashed")
 );
 case!(
     pacman_db_locked,
@@ -739,6 +739,156 @@ case!(
     clock_jump,
     ev(Source::Journal, "Clock change detected. Flushing caches.")
 );
+
+/// FT-1383: the sources the playbooks name are the ones Tentacle really gives
+/// (`crates/tentacle/tests/playbook_sources.rs` goes from raw input to here).
+#[test]
+fn alpine_and_openrc_lines_come_as_journal_lines() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for (id, msg) in [
+        (
+            "alpine_repo_unreachable",
+            "Dec 21 18:57:50 pg-ct user.notice pg-apk: WARNING: updating and opening http://192.0.2.40/alpine/v3.25/main/x86_64/APKINDEX.tar.gz: Operation timed out",
+        ),
+        (
+            "alpine_pkg_missing",
+            "Dec 21 18:57:50 pg-ct user.err pg-apk: ERROR: unable to select packages:",
+        ),
+        (
+            "apk_untrusted_key",
+            "Dec 21 18:57:50 pg-ct user.err pg-apk: ERROR: http://192.0.2.40/alpine/v3.25/main: UNTRUSTED signature",
+        ),
+        (
+            "openrc_respawn_loop",
+            "Dec 21 18:55:21 pg-ct daemon.info supervise-daemon[441]: Supervisor command line: supervise-daemon pg-api --start",
+        ),
+        (
+            "openrc_service_crashed",
+            "Dec 21 18:55:21 pg-ct daemon.err openrc: * status: crashed",
+        ),
+    ] {
+        // A container's log line carries no level of its own (info), so the
+        // match cannot lean on the severity.
+        let e = Event::new(DEV, Source::Journal, T0, Severity::Info, msg).with_container("pg-ct");
+        let hits = p.matching(&e, &ctx);
+        assert!(hits.contains(&id), "{id}: {hits:?}");
+        let app = Event::new(DEV, Source::App, T0, Severity::Info, msg);
+        assert!(!p.matching(&app, &ctx).contains(&id), "{id} as app");
+    }
+    // The mirror playbook needs a problem word: the success lines of the same
+    // repository stay quiet.
+    let ok = Event::new(
+        DEV,
+        Source::Journal,
+        T0,
+        Severity::Info,
+        "Dec 21 18:58:01 pg-ct user.notice pg-apk: v3.25.1 [http://192.0.2.40/alpine/v3.25/main]",
+    );
+    assert!(!p.matching(&ok, &ctx).contains(&"alpine_repo_unreachable"));
+}
+
+/// FT-1383: systemd writes "Found ordering cycle" about a unit, which Tentacle
+/// gives as `systemd`; the line without a unit is `journal`. Both fire.
+#[test]
+fn service_order_cycle_fires_from_systemd_and_journal() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let cyc = "pg-beta.service: Found ordering cycle: pg-alpha.service/start after pg-beta.service/start - after pg-alpha.service";
+    for src in [Source::Systemd, Source::Journal] {
+        let e = ev(src, cyc).with_unit("pg-alpha.service");
+        assert!(
+            p.matching(&e, &ctx).contains(&"service_order_cycle"),
+            "{src:?}"
+        );
+    }
+    let e = ev(
+        Source::Journal,
+        "Requested transaction contains an unfixable cyclic ordering dependency: Transaction order is cyclic. See system logs for details.",
+    );
+    assert!(p.matching(&e, &ctx).contains(&"service_order_cycle"));
+    for src in [Source::Kmsg, Source::App, Source::Docker, Source::Metrics] {
+        let e = ev(src, cyc);
+        assert!(
+            !p.matching(&e, &ctx).contains(&"service_order_cycle"),
+            "{src:?}"
+        );
+    }
+}
+
+/// FT-1384: a crash loop arrives as one of four systemd lines; a lone restart
+/// is not a loop, and the same words from an ordinary program are not
+/// systemd's.
+#[test]
+fn restart_loop_matches_the_shapes_of_a_loop() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let unit = "pg-crashloop.service";
+    let hit = |e: &Event| p.matching(e, &ctx).contains(&"restart_loop");
+    assert!(hit(&ev(
+        Source::Systemd,
+        "Start request repeated too quickly."
+    )
+    .with_unit(unit)));
+    assert!(hit(&ev(
+        Source::Systemd,
+        "Failed with result 'start-limit-hit'."
+    )
+    .with_unit(unit)));
+    let own = ev(Source::Systemd, "restart loop: 5 restarts in 600s").with_unit(unit);
+    assert!(hit(&own));
+    let counter = ev(
+        Source::Systemd,
+        "Scheduled restart job, restart counter is at 1.",
+    )
+    .with_unit(unit);
+    assert!(!hit(&counter), "one restart is not a loop");
+    let mut burst = counter.clone();
+    burst.count = 3;
+    assert!(hit(&burst));
+    for src in [Source::Journal, Source::App, Source::Docker] {
+        let mut e = own.clone();
+        e.source = src;
+        assert!(!hit(&e), "{src:?}");
+        let mut b = burst.clone();
+        b.source = src;
+        assert!(!hit(&b), "{src:?}");
+    }
+}
+
+/// FT-1383: `source` takes a name or a list, and `any` adds alternatives.
+#[test]
+fn source_lists_and_any_load_and_match() {
+    let text = r#"
+[playbook.demo]
+match   = { source = ["journal", "systemd"], any = [ { words = ["alpha"] }, { words = ["beta"], min_count = 2 } ] }
+severity = "normal"
+explain = "demo"
+remedy  = ["record:demo"]
+"#;
+    let pbs = playbook::parse(text).expect("loads");
+    let m = &pbs[0].matcher;
+    let none = BTreeSet::new();
+    assert!(m.matches(&ev(Source::Journal, "an alpha line"), &none));
+    assert!(m.matches(&ev(Source::Systemd, "an alpha line"), &none));
+    assert!(!m.matches(&ev(Source::Kmsg, "an alpha line"), &none));
+    assert!(!m.matches(&ev(Source::Journal, "a beta line"), &none));
+    let mut two = ev(Source::Journal, "a beta line");
+    two.count = 2;
+    assert!(m.matches(&two, &none));
+    assert!(!m.matches(&ev(Source::Journal, "a gamma line"), &none));
+    for bad in [
+        r#"match = { source = ["journal", "nope"], words = ["x"] }"#,
+        r#"match = { source = [], words = ["x"] }"#,
+        r#"match = { source = "journal", any = [ {} ] }"#,
+        r#"match = { source = "journal", any = [ { any = [ { words = ["x"] } ] } ] }"#,
+    ] {
+        let t = format!(
+            "[playbook.demo]\n{bad}\nseverity = \"normal\"\nexplain = \"d\"\nremedy = [\"record:demo\"]\n"
+        );
+        assert!(playbook::parse(&t).is_err(), "{bad}");
+    }
+}
 
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
