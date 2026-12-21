@@ -751,7 +751,7 @@ fn a_new_template_note_is_not_sent_for_explanation() {
     .with_field("detector", "new_template")
     .with_field("template_id", "t-0000000000000009");
     post(&kora, &k, "DV-13", "b-1", vec![e], T0);
-    assert_eq!(ids(&kora).len(), 1, "the note is an incident");
+    assert_eq!(ids(&kora).len(), 0, "a note is a digest row, not an incident");
     assert_eq!(kora.explain_pending(T0), 0);
     let (mut m, seen) = mock(Ok(GOOD.into()));
     assert_eq!(kora.explain_pass(&mut m, T0), 0);

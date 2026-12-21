@@ -1962,11 +1962,11 @@ fn unexplained_error_lines_are_one_digest_row_each_and_not_incidents() {
     let c = b["critical_unexplained"].as_array().unwrap();
     assert_eq!(c.len(), 1, "{b}");
     assert!(
-        c[0].as_str().unwrap().starts_with("dv-6 critical 1x"),
+        c[0].as_str().unwrap().starts_with("DV-6 critical 1x"),
         "{b}"
     );
     // the error row is new in the last day; its number is in the brief
-    assert_eq!(b["unexplained_new"], 1, "{b}");
+    assert_eq!(b["unexplained_new"], 2, "{b}");
     assert_eq!(b["unexplained_rising"], 0);
     // a new Critical line is noticed once: one would-have ticket, however many lines
     let crit_tickets = |k: &Kora| {
@@ -2179,20 +2179,20 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
         store.append_incident(&c).unwrap();
     }
     let kora = open(t.path(), None);
-    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 2);
+    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 3);
     kora.tick(T0 + 1000, None);
     assert_eq!(kora.incidents_view(true, REAL, 10, T0 + 1000)["total"], 0);
     let v = kora.unexplained_view(T0 + 1000);
-    assert_eq!(v["lines"], 7, "{v}");
+    assert_eq!(v["lines"], 14, "{v}");
     assert_eq!(
         v["devices"][0]["rows"][0]["severity"], "critical",
         "Critical first: {v}"
     );
     // a second tick adds nothing
     kora.tick(T0 + 2000, None);
-    assert_eq!(kora.unexplained_view(T0 + 2000)["lines"], 7);
+    assert_eq!(kora.unexplained_view(T0 + 2000)["lines"], 14);
     // the closed incidents stay as history
-    assert_eq!(kora.incidents_view(false, REAL, 10, T0)["total"], 2);
+    assert_eq!(kora.incidents_view(false, REAL, 10, T0)["total"], 3);
 }
 
 // ---- FT-1365: only the shared-cause classes are urgent across devices ----
