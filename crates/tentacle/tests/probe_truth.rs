@@ -821,7 +821,7 @@ fn timed_trace(lines: &[(i64, &str)]) -> Vec<Event> {
 }
 
 #[test]
-fn a_warning_with_a_traceback_makes_no_error_events() {
+fn a_warning_with_a_traceback_makes_one_error_its_exception_line() {
     let ev = trace_lines(&[
         "2026-01-02 03:04:05.678 WARNING (MainThread) [homeassistant.components.x] Update failed",
         "Traceback (most recent call last):",
@@ -833,10 +833,11 @@ fn a_warning_with_a_traceback_makes_no_error_events() {
     let errors = ev.iter().filter(|e| e.severity >= Severity::Error).count();
     assert_eq!(
         errors,
-        0,
+        1,
         "{:?}",
         ev.iter().map(|e| e.severity).collect::<Vec<_>>()
     );
+    assert_eq!(ev[5].severity, Severity::Error);
     // Every line is still forwarded, none dropped.
     assert_eq!(ev.len(), 6);
 }
