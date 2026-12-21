@@ -1,6 +1,13 @@
 # Starter playbook: openrc_respawn_loop (Services). FT-1171. Hand written. Records only; restarting would repeat the loop. Source is journal (FT-1383), see alpine_repo_unreachable.
+# FT-1383: supervise-daemon says "Supervisor command line" and "Child command line" at every normal
+# start, so those never match. A respawn is its own line, "<cmd>, pid N, exited with return code N"
+# (warn); one exit is an ordinary crash, so it takes 3 lines (min_count 2: the first line, then
+# two repeats). The give-up wording is a loop by itself.
 [playbook.openrc_respawn_loop]
-match     = { source = "journal", template = "*supervise-daemon*" }
+match     = { source = "journal", words = ["supervise-daemon"], any = [
+  { words = ["exited with return code"], min_count = 2 },
+  { words = ["respawning too fast|respawn limit|respawn attempts"] },
+] }
 severity  = "high"
 explain   = "An Alpine service keeps being respawned by supervise-daemon: {message}"
 remedy    = ["record:openrc_respawn_loop"]

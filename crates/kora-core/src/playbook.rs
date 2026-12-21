@@ -27,6 +27,15 @@
 //! must not match (an event with no unit passes), and `not_device_role`, a
 //! role the device and the things the event is about must not have.
 //!
+//! `no_container = true` (FT-1383) refuses a line that came from a container;
+//! a tool's own words (dnf, apt) count only when no container wrote them.
+//!
+//! `min_count` is the count on the event Tentacle delivers: the first line of
+//! a burst is delivered alone (count 1), and the folded repeats follow as one
+//! event whose count is the number of repeats after the first (FT-1385). So
+//! `min_count = 2` means the line was seen at least three times. Tentacle's own
+//! planner and Kora's read the same number.
+//!
 //! `any` (FT-1384) is a list of further match tables: the parts around it are
 //! shared and the event must also match at least one entry (one level only).
 //! It lets one playbook name one problem as the different lines it arrives in.
@@ -137,6 +146,9 @@ pub const CHECKS: &[&str] = &[
     "fs_errors",
     "unit_failed",
     "unit_active",
+    // `unit_restarts_above:<unit>:<n>` holds when the unit was restarted at
+    // least n times (>= n) within the last 10 minutes; not the lifetime
+    // NRestarts, which a unit that ran for weeks would carry forever (FT-1367).
     "unit_restarts_above",
     "timer_missed",
     "container_unhealthy",
@@ -374,6 +386,9 @@ pub struct Match {
     pub unit: Option<String>,
     /// A glob on the container.
     pub container: Option<String>,
+    /// The line must not come from a container (FT-1383): a container's own
+    /// log can say anything, so a tool's own words are only believed outside.
+    pub no_container: bool,
     /// Globs on fields (see [`Event::field`]).
     pub fields: BTreeMap<String, String>,
     /// A role the device (or the thing it is about) must have.
@@ -421,6 +436,9 @@ impl Match {
         if let Some(p) = &self.not_unit
             && e.unit.as_deref().is_some_and(|u| glob::matches(p, u))
         {
+            return false;
+        }
+        if self.no_container && e.container.is_some() {
             return false;
         }
         let glob_on = |pat: &Option<String>, val: Option<&str>| match pat {
@@ -870,6 +888,8 @@ struct RawMatch {
     unit: Option<String>,
     container: Option<String>,
     #[serde(default)]
+    no_container: bool,
+    #[serde(default)]
     fields: BTreeMap<String, String>,
     device_role: Option<String>,
     not_unit: Option<String>,
@@ -1004,6 +1024,7 @@ fn build_match(raw: RawMatch, nested: bool) -> Result<Match, String> {
         not_words,
         unit: raw.unit,
         container: raw.container,
+        no_container: raw.no_container,
         fields: raw.fields,
         device_role: raw.device_role,
         not_unit: raw.not_unit,
