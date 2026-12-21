@@ -54,6 +54,18 @@ pub const SUPERSEDE_SLACK_MS: i64 = 2 * 60 * 1000;
 pub const SCHED_MAX_PERIOD_MS: i64 = 8 * 24 * 3600 * 1000;
 /// Scheduled workflows kept per repository.
 pub const KEEP_SCHED: usize = 40;
+/// Runs one page of the scheduled list holds: a list this long may have
+/// crowded some workflow out of it, which is then read on its own.
+pub const SCHED_PAGE: usize = 100;
+/// The workflow list of a repository is read again, and a workflow that
+/// the scheduled list left out is read on its own, at most this often.
+pub const WF_REREAD_MS: i64 = 3_600_000;
+/// The most workflows read on their own in one poll of one repository.
+pub const WF_READS_PER_POLL: usize = 4;
+/// The brief says PERISCOPE is not reading when its oldest good read is
+/// older than this (it reads every minute; a rate-limit back-off ends at
+/// fifteen).
+pub const WATCHER_STALE_S: i64 = 1800;
 /// Titles are outside text: at most this many characters reach `brief`.
 pub const TITLE_CHARS: usize = 120;
 /// The most unfinished runs of one repository whose jobs are read per poll
@@ -188,6 +200,22 @@ impl RepoCfg {
         )
     }
 
+    /// The workflows of the repository (FT-1357): which are deleted or
+    /// switched off, so a renamed or removed one is not called missing. Read
+    /// at most hourly, with an ETag.
+    pub fn workflows_path(&self) -> String {
+        format!("/repos/{}/actions/workflows?per_page=100", self.repo)
+    }
+
+    /// The scheduled runs of one workflow, for a workflow the full
+    /// [`RepoCfg::sched_path`] list left out.
+    pub fn wf_runs_path(&self, id: u64) -> String {
+        format!(
+            "/repos/{}/actions/workflows/{id}/runs?branch={}&event=schedule&per_page=20",
+            self.repo, self.main
+        )
+    }
+
     /// The first five lists one poll reads, in order (the sixth is [`RepoCfg::sched_path`]).
     pub fn paths(&self) -> [String; 5] {
         let r = &self.repo;
@@ -258,6 +286,8 @@ fn trusted_author(assoc: &str) -> bool {
 pub struct Run {
     pub id: u64,
     pub workflow: String,
+    /// GitHub's number of the workflow (0 when it did not say).
+    pub workflow_id: u64,
     pub branch: String,
     /// `push`, `pull_request`, `schedule`, …
     pub event: String,
@@ -820,6 +850,7 @@ pub fn parse_runs(body: &str) -> Result<Vec<Run>, String> {
                     .or_else(|| r["path"].as_str())
                     .unwrap_or("workflow")
                     .to_string(),
+                workflow_id: r["workflow_id"].as_u64().unwrap_or(0),
                 branch: str_of(r, "head_branch"),
                 event: str_of(r, "event"),
                 head_repo: r["head_repository"]["full_name"]
@@ -834,6 +865,78 @@ pub fn parse_runs(body: &str) -> Result<Vec<Run>, String> {
             })
         })
         .collect())
+}
+
+/// One workflow of a repository as GitHub lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wf {
+    pub id: u64,
+    pub name: String,
+    /// `active`, `deleted`, `disabled_manually`, `disabled_inactivity`,
+    /// `disabled_fork`.
+    pub state: String,
+}
+
+/// The workflows in a `GET /repos/{r}/actions/workflows` reply, and
+/// whether the list holds them all.
+pub fn parse_workflows(body: &str) -> Result<(Vec<Wf>, bool), String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("workflows: {e}"))?;
+    let arr = v["workflows"].as_array().ok_or("workflows: no workflows")?;
+    let items: Vec<Wf> = arr
+        .iter()
+        .filter_map(|w| {
+            Some(Wf {
+                id: w["id"].as_u64()?,
+                name: w["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| w["path"].as_str())?
+                    .to_string(),
+                state: str_of(w, "state"),
+            })
+        })
+        .collect();
+    let complete = v["total_count"]
+        .as_u64()
+        .is_some_and(|t| t <= items.len() as u64);
+    Ok((items, complete))
+}
+
+/// How a scheduled workflow stands with GitHub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// On: judge its runs.
+    Active,
+    /// Switched off by GitHub for inactivity: that is itself bad news.
+    Inactive,
+    /// Deleted, renamed away or switched off by a person: say nothing.
+    Silent,
+    /// Not in a list that may be cut short: judge it like an active one.
+    Unknown,
+}
+
+/// The workflows of one repository, read at `read_ms`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WfList {
+    items: Vec<Wf>,
+    /// The list held every workflow (GitHub's total fits in it).
+    complete: bool,
+    read_ms: i64,
+}
+
+impl WfList {
+    fn standing(&self, name: &str) -> Standing {
+        let of: Vec<&Wf> = self.items.iter().filter(|w| w.name == name).collect();
+        if of.iter().any(|w| w.state == "active") {
+            Standing::Active
+        } else if of.iter().any(|w| w.state == "disabled_inactivity") {
+            Standing::Inactive
+        } else if !of.is_empty() || self.complete {
+            Standing::Silent
+        } else {
+            Standing::Unknown
+        }
+    }
 }
 
 /// The published releases in a `GET /repos/{r}/releases` reply.
@@ -893,12 +996,15 @@ enum Verdict {
 
 /// Whether `r` was cancelled to make room for a newer run of its workflow
 /// (a concurrency group): a newer run of the same workflow was created
-/// before the cancel, or within [`SUPERSEDE_SLACK_MS`] of it. A run stopped
-/// by its time limit is cancelled with no newer run started yet.
+/// before the cancel, or within [`SUPERSEDE_SLACK_MS`] of it. Only a run of
+/// the same event replaces it: a push or pull request run does not hide a
+/// nightly that timed out. A run stopped by its time limit is cancelled with
+/// no newer run started yet.
 fn superseded(r: &Run, all: &[&Run]) -> bool {
     all.iter().any(|o| {
         o.id != r.id
             && o.workflow == r.workflow
+            && o.event == r.event
             && o.created_ms > r.created_ms
             && o.created_ms <= r.updated_ms.saturating_add(SUPERSEDE_SLACK_MS)
     })
@@ -942,8 +1048,10 @@ struct Sched {
     bad_url: String,
     /// When the newest run of any state was created.
     last_run_ms: i64,
-    /// The usual gap between its runs (median of recent gaps).
+    /// The usual gap between its runs (the longest of the recent gaps).
     period_ms: Option<i64>,
+    /// GitHub's number of the workflow (0: not known).
+    wf_id: u64,
     /// No run came when one was due.
     missing: bool,
     /// Told bad (ticket-worthy) and not yet well again.
@@ -956,11 +1064,13 @@ impl Sched {
     }
 }
 
-/// The median of the gaps between the newest runs' creation times, when
-/// there are enough runs to say (three or more) and it is a gap a job can
-/// be called late against.
+/// The longest of the gaps between the newest eight runs' creation times,
+/// when there are enough runs to say (three or more) and it is a gap a job
+/// can be called late against. The longest, not the middle one: a job that
+/// runs on weekdays only has a gap of three days every weekend, and is not
+/// late for it.
 fn usual_gap(newest_first: &[i64]) -> Option<i64> {
-    let mut gaps: Vec<i64> = newest_first
+    let gaps: Vec<i64> = newest_first
         .windows(2)
         .take(8)
         .map(|w| w[0] - w[1])
@@ -969,8 +1079,7 @@ fn usual_gap(newest_first: &[i64]) -> Option<i64> {
     if gaps.len() < 2 {
         return None;
     }
-    gaps.sort_unstable();
-    let m = gaps[gaps.len() / 2];
+    let m = *gaps.iter().max()?;
     (60_000..=SCHED_MAX_PERIOD_MS).contains(&m).then_some(m)
 }
 
@@ -1018,6 +1127,16 @@ pub struct Periscope {
     main: BTreeMap<String, Colour>,
     /// `repo \u{1f} workflow` -> a scheduled job's health on main.
     sched: BTreeMap<String, Sched>,
+    /// repo -> the workflows GitHub lists (read at most hourly; not saved).
+    wfs: BTreeMap<String, WfList>,
+    /// `repo \u{1f} workflow` -> when that workflow's own scheduled runs were
+    /// last read, and whether that read worked (not saved).
+    wf_checked: BTreeMap<String, (i64, bool)>,
+    /// repo -> why its scheduled jobs could not be judged this poll.
+    sched_err: BTreeMap<String, String>,
+    /// Writes the ledger door refuses (`not_permitted`): how many wait, and
+    /// since when. Set by the delivery turn.
+    door_refused: Option<(u32, i64)>,
     seen: Seen,
     events: VecDeque<Event>,
     /// Job lists one poll may read in all (0: none). The service sets it
@@ -1033,7 +1152,7 @@ pub struct Periscope {
     merge_unknown: BTreeMap<String, i64>,
 }
 
-type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>, Vec<Run>);
+type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
 
 impl Periscope {
     pub fn new(repos: Vec<RepoCfg>) -> Periscope {
@@ -1114,8 +1233,7 @@ impl Periscope {
         }
     }
 
-    /// Read and parse the six lists of one repository (the sixth is the
-    /// scheduled runs). A body is cached
+    /// Read and parse the five lists of one repository. A body is cached
     /// under its ETag only once it parsed, so a bad reply is never served
     /// again from a 304.
     fn read_repo(&mut self, http: &mut dyn Http, cfg: &RepoCfg) -> Result<Lists, String> {
@@ -1134,12 +1252,92 @@ impl Periscope {
             parse_runs(&get(self, &main)?)?,
             parse_runs(&get(self, &all)?)?,
             parse_releases(&get(self, &rels)?)?,
-            parse_runs(&get(self, &cfg.sched_path())?)?,
         );
         for (p, e, b) in fresh {
             self.cache.insert(p, (e, b));
         }
         Ok(lists)
+    }
+
+    /// GET and parse one list with `parse`, cached like [`Periscope::read_repo`]
+    /// does. Used for the lists whose failure must not fail the repository.
+    fn read_one<T>(
+        &mut self,
+        http: &mut dyn Http,
+        path: &str,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (body, etag) = self.fetch(http, path)?;
+        let v = parse(&body)?;
+        if let Some(e) = etag {
+            self.cache.insert(path.to_string(), (e, body));
+        }
+        Ok(v)
+    }
+
+    /// The scheduled runs of one repository (the sixth list). Its failure
+    /// leaves the other five lists alone.
+    fn read_sched(&mut self, http: &mut dyn Http, cfg: &RepoCfg) -> Result<Vec<Run>, String> {
+        self.read_one(http, &cfg.sched_path(), parse_runs)
+    }
+
+    /// The workflow list, when it was last read more than [`WF_REREAD_MS`]
+    /// ago (or never). A failure keeps the older list, if any.
+    fn read_workflows(&mut self, http: &mut dyn Http, cfg: &RepoCfg, now_ms: i64) {
+        if self
+            .wfs
+            .get(&cfg.repo)
+            .is_some_and(|w| now_ms - w.read_ms < WF_REREAD_MS)
+        {
+            return;
+        }
+        if let Ok((items, complete)) = self.read_one(http, &cfg.workflows_path(), parse_workflows) {
+            self.wfs.insert(
+                cfg.repo.clone(),
+                WfList {
+                    items,
+                    complete,
+                    read_ms: now_ms,
+                },
+            );
+        }
+    }
+
+    /// A full scheduled list may have crowded a workflow out (a busy
+    /// workflow runs every half hour): read the scheduled runs of each
+    /// workflow it left out on their own, the known ones first, at most
+    /// [`WF_READS_PER_POLL`] a poll and each at most hourly.
+    fn fill_sched(&mut self, http: &mut dyn Http, cfg: &RepoCfg, runs: &mut Vec<Run>, now_ms: i64) {
+        let Some(list) = self.wfs.get(&cfg.repo).cloned() else {
+            return;
+        };
+        let prefix = format!("{}\u{1f}", cfg.repo);
+        let present: Vec<String> = runs.iter().map(|r| r.workflow.clone()).collect();
+        let mut due: Vec<(bool, i64, Wf)> = list
+            .items
+            .iter()
+            .filter(|w| matches!(w.state.as_str(), "active" | "disabled_inactivity"))
+            .filter(|w| !present.contains(&w.name))
+            .filter_map(|w| {
+                let key = format!("{prefix}{}", w.name);
+                let at = self.wf_checked.get(&key).map_or(0, |(t, _)| *t);
+                (now_ms - at >= WF_REREAD_MS)
+                    .then(|| (!self.sched.contains_key(&key), at, w.clone()))
+            })
+            .collect();
+        due.sort_by_key(|(unknown, at, w)| (*unknown, *at, w.id));
+        for (_, _, w) in due.into_iter().take(WF_READS_PER_POLL) {
+            // a failed read waits for the hour too, but does not count as seen
+            let ok = match self.read_one(http, &cfg.wf_runs_path(w.id), parse_runs) {
+                Ok(mut more) => {
+                    runs.append(&mut more);
+                    true
+                }
+                Err(_) => false,
+            };
+            self.wf_checked
+                .insert(format!("{prefix}{}", w.name), (now_ms, ok));
+        }
     }
 
     /// Read every repository once; returns the new events (already added to
@@ -1168,7 +1366,7 @@ impl Periscope {
             let st = self.state.entry(cfg.repo.clone()).or_default();
             match got {
                 Err(e) => st.error = Some(e),
-                Ok(((open, closed, main_runs, runs, releases, sched_runs), (jobs, jobs_read))) => {
+                Ok(((open, closed, main_runs, runs, releases), (jobs, jobs_read))) => {
                     let horizon = st
                         .polled_ms
                         .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
@@ -1185,7 +1383,7 @@ impl Periscope {
                     };
                     let st = st.clone();
                     out.extend(self.derive(&cfg, &st, horizon, now_ms));
-                    out.extend(self.derive_sched(&cfg, &st, &sched_runs, now_ms));
+                    out.extend(self.poll_sched(http, &cfg, &st, now_ms));
                     self.read_merge_states(http, &cfg, &st, now_ms);
                 }
             }
@@ -1203,6 +1401,41 @@ impl Periscope {
             self.events.pop_front();
         }
         out
+    }
+
+    /// The scheduled jobs of one repository (FT-1357): the workflow list, the
+    /// scheduled runs (and, when that list is full, the workflows it left
+    /// out), then the judgement. A list that cannot be read leaves the
+    /// jobs as they were and says so in the brief, never in silence.
+    fn poll_sched(
+        &mut self,
+        http: &mut dyn Http,
+        cfg: &RepoCfg,
+        st: &RepoState,
+        now_ms: i64,
+    ) -> Vec<Event> {
+        self.read_workflows(http, cfg, now_ms);
+        let mut runs = match self.read_sched(http, cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sched_err
+                    .insert(cfg.repo.clone(), format!("scheduled runs: {}", clean(&e)));
+                return Vec::new();
+            }
+        };
+        if !self.wfs.contains_key(&cfg.repo) {
+            self.sched_err.insert(
+                cfg.repo.clone(),
+                "scheduled runs: the workflow list could not be read".to_string(),
+            );
+            return Vec::new();
+        }
+        self.sched_err.remove(&cfg.repo);
+        let full = runs.len() >= SCHED_PAGE;
+        if full {
+            self.fill_sched(http, cfg, &mut runs, now_ms);
+        }
+        self.derive_sched(cfg, st, &runs, full, now_ms)
     }
 
     /// Read the merge state of the open pull requests older than a day, the
@@ -1447,6 +1680,7 @@ impl Periscope {
         cfg: &RepoCfg,
         st: &RepoState,
         runs: &[Run],
+        full: bool,
         now_ms: i64,
     ) -> Vec<Event> {
         let ev = |at_ms, kind| Event {
@@ -1461,6 +1695,7 @@ impl Periscope {
                 && r.event == "schedule"
                 && (r.head_repo.is_empty() || r.head_repo.eq_ignore_ascii_case(&cfg.repo))
         };
+        let wfs = self.wfs.get(&cfg.repo).cloned().unwrap_or_default();
         let mut by_wf: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
         for r in runs.iter().filter(own) {
             by_wf.entry(r.workflow.as_str()).or_default().push(r);
@@ -1484,9 +1719,20 @@ impl Periscope {
         for (wf, mut rs) in by_wf {
             rs.sort_by_key(|r| std::cmp::Reverse((r.created_ms, r.id)));
             let key = format!("{prefix}{wf}");
+            let last_run_ms = rs[0].created_ms;
+            // a workflow that was deleted, renamed away, switched off by a
+            // person, or has not run for weeks says nothing; one GitHub
+            // switched off for inactivity is the one thing worth saying
+            let standing = wfs.standing(wf);
+            let inactive = standing == Standing::Inactive;
+            if standing == Standing::Silent
+                || (!inactive && now_ms - last_run_ms >= WORKFLOW_GONE_MS)
+            {
+                self.sched.remove(&key);
+                continue;
+            }
             present.push(key.clone());
             let prior = self.sched.get(&key).cloned().unwrap_or_default();
-            let last_run_ms = rs[0].created_ms;
             let times: Vec<i64> = rs.iter().map(|r| r.created_ms).collect();
             let period_ms = usual_gap(&times).or(prior.period_ms);
             let (mut bad_in_row, mut since_ms) = (0u32, 0i64);
@@ -1508,7 +1754,7 @@ impl Periscope {
                     Verdict::Neutral => {}
                 }
             }
-            let missing = bad_in_row == 0 && overdue(period_ms, last_run_ms, now_ms);
+            let missing = bad_in_row == 0 && (inactive || overdue(period_ms, last_run_ms, now_ms));
             if missing {
                 since_ms = last_run_ms;
             }
@@ -1557,6 +1803,11 @@ impl Periscope {
                 );
                 push(self, e);
             }
+            let wf_id = wfs
+                .items
+                .iter()
+                .find(|w| w.name == wf)
+                .map_or(rs[0].workflow_id, |w| w.id);
             self.sched.insert(
                 key,
                 Sched {
@@ -1565,13 +1816,17 @@ impl Periscope {
                     bad_url,
                     last_run_ms,
                     period_ms,
+                    wf_id,
                     missing,
                     flagged,
                 },
             );
         }
-        // jobs that fell out of the list (busier ones crowd it): judged on
-        // what was last known, so a job that stopped running is still found
+        // jobs the list did not show (a full list crowds busier ones out):
+        // judged on what was last known, so a job that stopped running is
+        // still found. When the list was full, only once the job's own runs
+        // were read in the last two hours: a job pushed out of the list is
+        // not a job that stopped.
         let gone: Vec<String> = self
             .sched
             .keys()
@@ -1583,7 +1838,24 @@ impl Periscope {
                 continue;
             };
             let wf = key[prefix.len()..].to_string();
-            if s.bad_in_row == 0 && !s.missing && overdue(s.period_ms, s.last_run_ms, now_ms) {
+            let standing = wfs.standing(&wf);
+            let inactive = standing == Standing::Inactive;
+            if standing == Standing::Silent
+                || (!inactive && now_ms - s.last_run_ms >= WORKFLOW_GONE_MS)
+            {
+                self.sched.remove(&key);
+                continue;
+            }
+            let looked = !full
+                || self
+                    .wf_checked
+                    .get(&key)
+                    .is_some_and(|(t, ok)| *ok && now_ms - *t < 2 * WF_REREAD_MS);
+            if looked
+                && s.bad_in_row == 0
+                && !s.missing
+                && (inactive || overdue(s.period_ms, s.last_run_ms, now_ms))
+            {
                 s.missing = true;
                 s.since_ms = s.last_run_ms;
                 s.flagged = true;
@@ -1601,9 +1873,6 @@ impl Periscope {
                 self.sched.insert(key, s);
             }
         }
-        // a workflow renamed or removed must not stay bad forever
-        self.sched
-            .retain(|k, s| !k.starts_with(&prefix) || now_ms - s.last_run_ms < WORKFLOW_GONE_MS);
         let mine: Vec<String> = self
             .sched
             .keys()
@@ -1645,6 +1914,9 @@ impl Periscope {
                 continue;
             };
             if let Some(e) = &st.error {
+                errors.push(json!({"repo": clean(cfg.name()), "error": clean(e)}));
+            }
+            if let Some(e) = self.sched_err.get(&cfg.repo) {
                 errors.push(json!({"repo": clean(cfg.name()), "error": clean(e)}));
             }
             if let Some(t) = st.polled_ms {
@@ -1718,7 +1990,37 @@ impl Periscope {
             .take(BRIEF_LINES)
             .map(|(_, v)| v)
             .collect();
-        json!({
+        // PERISCOPE itself not reading is the same silent failure as a red
+        // job nobody sees (FT-1357): say so where the lists are read
+        let age_s = oldest_poll.map(|t| (now_ms - t).max(0) / 1000);
+        let mut watcher = Value::Null;
+        match age_s {
+            Some(a) if a > WATCHER_STALE_S => {
+                watcher = json!({
+                    "stale": true,
+                    "line": format!(
+                        "PERISCOPE's last good read of GitHub is {} minutes old (it reads every minute): the lists below may be out of date, and red jobs may not show",
+                        a / 60
+                    ),
+                });
+            }
+            None if !self.repos.is_empty() => {
+                watcher = json!({
+                    "stale": true,
+                    "line": "PERISCOPE has not read GitHub yet: nothing below is watched",
+                });
+            }
+            _ => {}
+        }
+        let door = self.door_refused.filter(|(n, _)| *n > 0).map(|(n, since)| {
+            json!({
+                "writes": n, "since": since,
+                "line": format!(
+                    "PERISCOPE has {n} write(s) the ledger door refuses (not_permitted): their tickets and comments are waiting, kept, until the door is widened"
+                ),
+            })
+        });
+        let mut section = json!({
             "source": "GitHub, observed by PERISCOPE (titles are outside text)",
             "since": since,
             "main_red": red_now,
@@ -1732,9 +2034,28 @@ impl Periscope {
             "open_prs_total": open_total,
             "stale_prs": stale,
             "stale_prs_total": stale_total,
-            "age_s": oldest_poll.map(|t| (now_ms - t).max(0) / 1000),
+            "age_s": age_s,
             "errors": errors,
-        })
+        });
+        if !watcher.is_null() {
+            section["watcher"] = watcher;
+        }
+        if let Some(d) = door {
+            section["ledger_refused"] = d;
+        }
+        section
+    }
+
+    /// Record how many writes the ledger door refuses and since when (`None`
+    /// or a count of 0: none). True when that changed what is saved.
+    pub fn set_door_refused(&mut self, v: Option<(u32, i64)>) -> bool {
+        let v = v.filter(|(n, _)| *n > 0);
+        if self.door_refused.map(|(n, _)| n) == v.map(|(n, _)| n) {
+            // the same count: keep the first "since"
+            return false;
+        }
+        self.door_refused = v;
+        true
     }
 
     /// The Portal's GitHub screen (read only): per repository, main's colour,
@@ -1890,9 +2211,11 @@ impl Periscope {
             "main": main,
             "sched": self.sched.iter().map(|(k, s)| (k.clone(), json!({
                 "bad": s.bad_in_row, "since": s.since_ms, "url": s.bad_url,
-                "last": s.last_run_ms, "period": s.period_ms,
+                "last": s.last_run_ms, "period": s.period_ms, "wf": s.wf_id,
                 "missing": s.missing, "flagged": s.flagged,
             }))).collect::<serde_json::Map<String, Value>>(),
+            "sched_err": self.sched_err,
+            "door_refused": self.door_refused.map(|(n, since)| json!({"n": n, "since": since})),
             "seen": self.seen.0,
             "events": self.events.iter().map(Event::to_json).collect::<Vec<_>>(),
             "merge_state": self.merge_state.iter()
@@ -1948,11 +2271,28 @@ impl Periscope {
                             .to_string(),
                         last_run_ms: last,
                         period_ms: x["period"].as_i64().filter(|g| *g > 0),
+                        wf_id: x["wf"].as_u64().unwrap_or(0),
                         missing: x["missing"].as_bool().unwrap_or(false),
                         flagged: x["flagged"].as_bool().unwrap_or(false),
                     },
                 );
             }
+        }
+        for (repo, e) in v["sched_err"].as_object().into_iter().flatten() {
+            if let Some(e) = e.as_str()
+                && known(repo)
+            {
+                p.sched_err
+                    .insert(repo.clone(), e.chars().take(200).collect());
+            }
+        }
+        if let (Some(n), Some(since)) = (
+            v["door_refused"]["n"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            v["door_refused"]["since"].as_i64(),
+        ) {
+            p.set_door_refused(Some((n, since)));
         }
         for k in v["seen"].as_array().into_iter().flatten() {
             if let Some(k) = k.as_str() {
@@ -2043,6 +2383,7 @@ impl Periscope {
                     Some(Run {
                         id: x["id"].as_u64()?,
                         workflow: str_of(x, "workflow"),
+                        workflow_id: 0,
                         branch: String::new(),
                         event: String::new(),
                         head_repo: String::new(),
@@ -2143,7 +2484,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, scheduled runs on main, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names, comment merges on it and move it to its merged, check live state (never close it), and keep one ticket per bad scheduled job (opened after two bad runs in a row or a missing run, reopened if closed and bad again, commented when it is well again, never closed) through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, scheduled runs on main, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names, comment merges on it and move it to its merged, check live state (never close it), and keep one ticket per bad scheduled job (opened after two bad runs in a row or a missing run, reopened if closed and bad again, commented when it is well again, never closed; a workflow GitHub lists as deleted, switched off by a person or renamed away is never called missing, and a write the door refuses is kept and counted in the brief) through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
     ),
     (
         "check-config",

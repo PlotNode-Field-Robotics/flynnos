@@ -189,22 +189,22 @@ fn command(id: &str) -> &'static str {
     let (program, rest) = id.split_once(' ').unwrap_or((id, ""));
     let word = rest.split(' ').next().unwrap_or("");
     match program {
-        "flynnos" => match word {
-            "check" | "show" | "gen" => "flynnos check",
-            "apply" | "keep" | "revert-now" | "revert-due" | "rollback" | "try-watch"
-            | "--dry-run" | "--yes" | "--try" | "--expect" | "--why" | "--restart"
-            | "--unrecorded" | "--ledger-data" | "--flynnosd-target" | "--portal-target" => {
-                "flynnos apply"
+        "flynnos" => {
+            match word {
+                "check" | "show" | "gen" => "flynnos check",
+                "apply" | "keep" | "revert-now" | "revert-due" | "rollback" | "try-watch"
+                | "--dry-run" | "--yes" | "--try" | "--expect" | "--why" | "--restart"
+                | "--unrecorded" | "--ledger-data" | "--flynnosd-target" | "--portal-target" => {
+                    "flynnos apply"
+                }
+                "migrate" | "config" | "--undo" | "--flynnosd" | "--portal" | "--out"
+                | "--force" => "flynnos migrate",
+                "bridge" | "--from" | "--expires" | "--worker" | "--no-limits" | "--live"
+                | "--data" | "--exe" | "--read-only" | "--allow-ops" | "--allow-tools"
+                | "--limit" => "flynnos bridge",
+                _ => "flynnos",
             }
-            "migrate" | "config" | "--undo" | "--flynnosd" | "--portal" | "--out" | "--force" => {
-                "flynnos migrate"
-            }
-            "bridge" | "--from" | "--expires" | "--worker" | "--no-limits" | "--live"
-            | "--data" | "--exe" | "--read-only" | "--allow-ops" | "--allow-tools" => {
-                "flynnos bridge"
-            }
-            _ => "flynnos",
-        },
+        }
         "flynnos-bridge" => "flynnos bridge",
         "flynnos-anchor" => "flynnos-anchor",
         "flynnos-copy" => "flynnos-copy",

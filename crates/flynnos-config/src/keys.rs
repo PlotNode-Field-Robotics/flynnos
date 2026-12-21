@@ -256,6 +256,8 @@ pub struct Door {
     pub read_only: Option<bool>,
     pub allow_tools: Option<String>,
     pub allow_ops: Option<String>,
+    /// `--limit OP:name=value:...`, repeatable (FT-1357).
+    pub limits: Vec<String>,
     pub exe: Option<String>,
     pub data: Option<String>,
     /// `--from` patterns; empty: use all of `allowed_from`.
@@ -276,6 +278,20 @@ fn plain(what: &str, s: &str) -> Result<(), String> {
     {
         return Err(format!(
             "{what} may hold only letters, digits and . _ , / : - (it ends up in a shell command)"
+        ));
+    }
+    Ok(())
+}
+
+/// [`plain`] that also allows `+` (the joiner of a limit's field list).
+fn plain_limit(what: &str, s: &str) -> Result<(), String> {
+    if s.is_empty()
+        || !s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ',' | '/' | ':' | '-' | '+' | '=')
+        })
+    {
+        return Err(format!(
+            "{what} may hold only letters, digits and . _ , / : - + = (it ends up in a shell command)"
         ));
     }
     Ok(())
@@ -377,6 +393,18 @@ pub fn keyline(d: &Door, pubkey: &str, p: &Policy) -> Result<(String, Vec<String
         }
         plain("--allow-ops", o)?;
         cmd.push_str(&format!(" --allow-ops {o}"));
+    }
+    // limits (FT-1357): the door's own parser says whether they make sense
+    // for the tools and ops listed
+    if !d.limits.is_empty() {
+        let (Some(t), Some(o)) = (&d.allow_tools, &d.allow_ops) else {
+            return Err("--limit needs --allow-tools and --allow-ops".into());
+        };
+        flynnos_mcp::hub::allow::AllowSpec::parse(t, Some(o))?.with_limits(&d.limits)?;
+        for l in &d.limits {
+            plain_limit("--limit", l)?;
+            cmd.push_str(&format!(" --limit {l}"));
+        }
     }
 
     let mut line = format!("restrict,from=\"{}\"", from.join(","));
@@ -621,6 +649,51 @@ mod tests {
         p.allowed_from = vec!["desk?.x".into()];
         assert!(policy_findings(&text("desk?.x"), &p, &today()).is_empty());
         assert_eq!(policy_findings(&text("desk*.x"), &p, &today()).len(), 1);
+    }
+
+    #[test]
+    fn the_keyline_carries_the_limits_of_a_door_and_checks_them() {
+        let p = policy();
+        let ok = Door {
+            name: "periscope".into(),
+            read_only: Some(false),
+            allow_tools: Some("brief,find,get,comment,plan,apply".into()),
+            allow_ops: Some("link,update,create,reopen".into()),
+            limits: vec![
+                "create:kind=bug:category=flynnos.ci:fields=subject+body+tags+priority+parent"
+                    .into(),
+                "reopen:tag=periscope:by=periscope".into(),
+                "update:fields=status+waiting_on+prs".into(),
+            ],
+            ..Door::default()
+        };
+        let (line, _) = keyline(&ok, &pubkey(1), &p).unwrap();
+        assert!(
+            line.contains(" --allow-ops link,update,create,reopen --limit create:kind=bug:category=flynnos.ci:fields=subject+body+tags+priority+parent --limit reopen:tag=periscope:by=periscope --limit update:fields=status+waiting_on+prs\""),
+            "{line}"
+        );
+        assert!(policy_findings(&line, &p, &today()).is_empty());
+        for bad in [
+            Door {
+                allow_ops: Some("link,update".into()),
+                ..ok.clone()
+            },
+            Door {
+                allow_tools: None,
+                allow_ops: None,
+                ..ok.clone()
+            },
+            Door {
+                limits: vec!["create:kind=bug".into()],
+                ..ok.clone()
+            },
+            Door {
+                limits: vec!["reopen:tag=a;b".into()],
+                ..ok.clone()
+            },
+        ] {
+            assert!(keyline(&bad, &pubkey(1), &p).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

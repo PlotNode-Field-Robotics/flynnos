@@ -56,7 +56,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "bridge keyline",
-        "bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--exe PATH] [--data FILE]",
+        "bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--limit OP:name=value:...]... [--exe PATH] [--data FILE]",
         "print the full recommended authorized_keys line for a door and a public key (restrict, from=, the forced command, expiry-time for a worker key); never edits authorized_keys",
     ),
     (
@@ -170,6 +170,10 @@ pub const FLAGS: &[(&str, &str)] = &[
     (
         "--allow-ops",
         "LIST: bridge keyline, with --allow-tools, the op kinds plan and apply may carry",
+    ),
+    (
+        "--limit",
+        "OP:name=value:...: bridge keyline, with that op in --allow-ops, narrow it (repeat for more ops): create (kind, category, fields), update (fields), reopen, close, void (kind, tag, by of the one item acted on)",
     ),
     (
         "--exe",

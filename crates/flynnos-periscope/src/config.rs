@@ -15,6 +15,7 @@
 //! [ledger]                                          # optional: write into the ledger
 //! door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
 //! events_ticket = "FT-1"                            # optional: one comment per meaningful event
+//! sched_parent = "FT-2"                             # optional: the epic a bad scheduled job's ticket goes under
 //! deploy_state = "/usr/local/share/flynnos/arcade-build"  # optional: say "live on ARCADE"
 //! [webhook]                                         # optional: GitHub webhooks hurry the poll
 //! listen = "127.0.0.1:8790"                         # loopback only; Caddy proxies one path here
@@ -102,6 +103,9 @@ pub struct LedgerCfg {
     pub door: Vec<String>,
     /// Where each meaningful event is also commented, if anywhere.
     pub events_ticket: Option<String>,
+    /// The ticket (an epic) a new scheduled-job ticket goes under, if any
+    /// (`sched_parent`, a ticket id like "FT-12").
+    pub sched_parent: Option<String>,
     /// The file `scripts/arcade-update.sh` writes (`<sha> <epoch>`) when it
     /// deploys: with it, a merged ticket whose merge the deployed build
     /// holds is commented "live on ARCADE". None: that step is off.
@@ -208,6 +212,11 @@ fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
         Some(toml::Value::String(s)) if crate::ledger::valid_ticket(&s) => Some(s),
         Some(_) => return Err("ledger: `events_ticket` must be a ticket id like \"FT-12\"".into()),
     };
+    let sched_parent = match t.remove("sched_parent") {
+        None => None,
+        Some(toml::Value::String(s)) if crate::ledger::valid_ticket(&s) => Some(s),
+        Some(_) => return Err("ledger: `sched_parent` must be a ticket id like \"FT-12\"".into()),
+    };
     let deploy_state = match t.remove("deploy_state") {
         None => None,
         Some(toml::Value::String(s)) if Path::new(&s).is_absolute() && !s.contains('\0') => {
@@ -221,6 +230,7 @@ fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
     Ok(Some(LedgerCfg {
         door,
         events_ticket,
+        sched_parent,
         deploy_state,
     }))
 }

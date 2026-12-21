@@ -539,7 +539,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             &mut reload,
         );
         // the ledger writes waiting (none unless `[ledger]` is set)
-        crate::deliver::turn(cfg, &mut session, now_ms());
+        crate::deliver::turn(cfg, &mut p, &mut session, now_ms());
         wait(cfg, start, next, &rx, &mut slots);
     }
 }
@@ -892,7 +892,11 @@ mod tests {
         );
         assert_eq!(next, 60);
         let sent = &http.inner().sent;
-        assert_eq!(sent.len(), 12, "six lists for each of the two repos");
+        assert_eq!(
+            sent.len(),
+            14,
+            "six lists and the workflow list for each of the two repos"
+        );
         for (owner, tok) in sent {
             let want = if owner == ORG {
                 "tok-SYNTHETIC-ORG"

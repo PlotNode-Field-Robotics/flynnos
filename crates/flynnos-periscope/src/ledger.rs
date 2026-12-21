@@ -480,7 +480,13 @@ pub struct Pending {
     /// ticket, so it never holds up the writes behind it. Saved as
     /// `next`, so the sit-out holds across turns.
     pub next_ms: i64,
+    /// When the door first refused it as not permitted (0: it did not): it
+    /// is kept, not dropped, until the door is widened. Saved as `blocked`.
+    pub blocked_ms: i64,
 }
+
+/// How long a write the door refuses is kept for.
+pub const MAX_BLOCKED_MS: i64 = 30 * 24 * 3600 * 1000;
 
 /// How long a write may wait on a claimed ticket.
 pub const MAX_WAIT_MS: i64 = 7 * 24 * 3600 * 1000;
@@ -499,6 +505,10 @@ pub enum Outcome {
     /// The ticket is claimed by someone else: keep it without counting a
     /// try, until it has waited [`MAX_WAIT_MS`].
     Wait,
+    /// The door does not allow it (`not_permitted`): keep it without
+    /// counting a try, until it has waited [`MAX_BLOCKED_MS`], and let the
+    /// writes behind it go. The brief says how many wait so.
+    Blocked,
     /// The door failed: keep it as it is and stop this turn.
     Unreachable,
 }
@@ -569,6 +579,7 @@ impl Outbox {
                 tries: 0,
                 since_ms: now_ms,
                 next_ms: 0,
+                blocked_ms: 0,
             });
             return Offered {
                 queued: true,
@@ -581,6 +592,7 @@ impl Outbox {
             tries: 0,
             since_ms: now_ms,
             next_ms: 0,
+            blocked_ms: 0,
         });
         Offered {
             queued: true,
@@ -619,6 +631,7 @@ impl Outbox {
             Outcome::Refused { gone } => {
                 let p = &mut self.pending[i];
                 p.tries += 1;
+                p.blocked_ms = 0;
                 if *gone || p.tries >= MAX_TRIES {
                     self.pending.remove(i);
                     // never offered again: a refused link would be refused again
@@ -637,6 +650,23 @@ impl Outbox {
                     true
                 } else {
                     // to the back, and sit out a while: never a head-of-line block
+                    p.blocked_ms = 0;
+                    p.next_ms = now_ms + WAIT_RETRY_MS;
+                    self.pending.push_back(p);
+                    false
+                }
+            }
+            Outcome::Blocked => {
+                let Some(mut p) = self.pending.remove(i) else {
+                    return false;
+                };
+                if p.blocked_ms == 0 {
+                    p.blocked_ms = now_ms;
+                }
+                if now_ms - p.blocked_ms > MAX_BLOCKED_MS {
+                    self.mark_done(key.to_string());
+                    true
+                } else {
                     p.next_ms = now_ms + WAIT_RETRY_MS;
                     self.pending.push_back(p);
                     false
@@ -644,6 +674,18 @@ impl Outbox {
             }
             Outcome::Unreachable => false,
         }
+    }
+
+    /// How many writes the door refuses, and since when the oldest was
+    /// first refused.
+    pub fn blocked(&self) -> (u32, Option<i64>) {
+        let mut n = 0u32;
+        let mut since: Option<i64> = None;
+        for p in self.pending.iter().filter(|p| p.blocked_ms > 0) {
+            n = n.saturating_add(1);
+            since = Some(since.map_or(p.blocked_ms, |s: i64| s.min(p.blocked_ms)));
+        }
+        (n, since)
     }
 
     pub fn to_json(&self) -> Value {
@@ -657,6 +699,9 @@ impl Outbox {
                 v["since"] = json!(p.since_ms);
                 if p.next_ms > 0 {
                     v["next"] = json!(p.next_ms);
+                }
+                if p.blocked_ms > 0 {
+                    v["blocked"] = json!(p.blocked_ms);
                 }
                 v
             }).collect::<Vec<_>>(),
@@ -695,6 +740,7 @@ impl Outbox {
                         .as_i64()
                         .unwrap_or(0)
                         .clamp(0, now_ms.saturating_add(WAIT_RETRY_MS));
+                    last.blocked_ms = p["blocked"].as_i64().unwrap_or(0).clamp(0, now_ms);
                 }
             }
         }
@@ -773,9 +819,16 @@ pub mod calls {
 
     /// The `find` of a scheduled job's tickets in `state` (`open` or
     /// `closed`): all that carry the scheduled-job tags, with their bodies.
-    pub fn find_sched(state: &str, cursor: Option<&str>) -> Value {
+    pub fn find_sched(state: &str, key: &str, cursor: Option<&str>) -> Value {
+        // the words of the key narrow the search (the key line is in the body
+        // and the search reads bodies); the exact line is checked after
+        let words: Vec<&str> = key
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .collect();
         let mut q = json!({"filter": {"tags": super::SCHED_FIND_TAGS}, "state": state,
-                           "fields": ["id", "body"], "limit": 200});
+                           "kinds": ["bug"], "text": words.join(" ").chars().take(200).collect::<String>(),
+                           "fields": ["id", "body"], "limit": 50});
         if let Some(c) = cursor {
             q["cursor"] = json!(c);
         }
@@ -812,11 +865,15 @@ pub mod calls {
     }
 
     /// The `plan` that makes a scheduled job's ticket.
-    pub fn plan_create(subject: &str, body: &str) -> Value {
-        json!({"ops": [{
+    pub fn plan_create(subject: &str, body: &str, parent: Option<&str>) -> Value {
+        let mut op = json!({
             "op": "create", "kind": "bug", "subject": subject, "body": body,
             "category": "flynnos.ci", "tags": super::SCHED_TAGS, "priority": "high",
-        }]})
+        });
+        if let Some(p) = parent.filter(|p| super::valid_ticket(p)) {
+            op["parent"] = json!(p);
+        }
+        json!({"ops": [op]})
     }
 
     /// The `plan` that reopens a scheduled job's closed ticket.
@@ -845,13 +902,16 @@ pub mod calls {
     }
 
     /// How a refused reply is settled: a claimed (locked) ticket waits; a
-    /// missing or closed one (`not_found`, `illegal_state`) is gone for
-    /// good; anything else counts a try.
+    /// door that does not allow the write (`not_permitted`) keeps it,
+    /// blocked; a missing, voided or closed ticket (`not_found`, `voided`,
+    /// `illegal_state`) is gone for good; anything else counts a try.
     pub fn refused(reply: &Value) -> super::Outcome {
         let c = codes(reply);
         let has = |k: &str| c.iter().any(|x| x == k);
-        if has("not_found") || has("illegal_state") {
+        if has("not_found") || has("illegal_state") || has("voided") {
             super::Outcome::Refused { gone: true }
+        } else if has("not_permitted") || has("not_on_this_door") {
+            super::Outcome::Blocked
         } else if has("locked") {
             super::Outcome::Wait
         } else {
