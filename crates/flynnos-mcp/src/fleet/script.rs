@@ -584,16 +584,14 @@ mod tests {
             ha_backup_remove("0123abcd"),
         ]
         .join("\n");
-        for bad in [
-            "ha core",
-            "ha supervisor",
-            "ha host",
-            "ha os",
-            "reboot",
-            "homeassistant",
-        ] {
+        for bad in ["ha core", "ha supervisor", "ha host", "ha os", "reboot"] {
             assert!(!all.contains(bad), "{bad}");
         }
+        // Home Assistant is only ever named to say it is NOT restored
+        assert!(
+            !all.replace("--homeassistant=false", "")
+                .contains("homeassistant")
+        );
         for line in all.lines().filter(|l| l.starts_with("ha ")) {
             assert!(
                 line.starts_with("ha addons")
