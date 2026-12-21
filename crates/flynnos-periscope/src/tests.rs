@@ -2283,7 +2283,15 @@ fn a_workflow_list_that_cannot_be_read_holds_judgement_back_and_says_so() {
     assert!(e.contains("workflow list could not be read"), "{e}");
     // it recovers on the next poll and then judges
     gh.fail = None;
-    let ev = p.poll(&mut gh, now + 60_000);
+    // not at once: a failing list is not read again every minute
+    let calls = gh.calls;
+    p.poll(&mut gh, now + 60_000);
+    assert!(
+        !gh.paths[calls..]
+            .iter()
+            .any(|x| x.contains("actions/workflows"))
+    );
+    let ev = p.poll(&mut gh, now + WF_RETRY_MS + 60_000);
     assert_eq!(sched_kinds(&ev).len(), 1, "{ev:?}");
     assert_eq!(p.brief_section(0, now, None)["errors"], json!([]));
 }

@@ -1204,7 +1204,7 @@ mod tests {
         assert_eq!(since, Some(1_000));
         // the door is widened: it goes through at the next try
         d.refuse = None;
-        let sent = deliver(&mut d, &mut o, &mut Some("s".into()), None, 100 * 60_000);
+        let sent = deliver(&mut d, &mut o, &mut Some("s".into()), None, 100 * 3_600_000);
         assert_eq!(sent.done, 1);
         assert_eq!(o.blocked(), (0, None));
         // a refused write is only dropped after a month

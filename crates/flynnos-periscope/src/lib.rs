@@ -60,6 +60,9 @@ pub const SCHED_PAGE: usize = 100;
 /// The workflow list of a repository is read again, and a workflow that
 /// the scheduled list left out is read on its own, at most this often.
 pub const WF_REREAD_MS: i64 = 3_600_000;
+/// A workflow list that failed to read is tried again after this long (the
+/// hourly request cap counts the lists a poll reads, not a failing extra).
+pub const WF_RETRY_MS: i64 = 30 * 60 * 1000;
 /// The most workflows read on their own in one poll of one repository.
 pub const WF_READS_PER_POLL: usize = 4;
 /// The brief says PERISCOPE is not reading when its oldest good read is
@@ -1132,6 +1135,8 @@ pub struct Periscope {
     /// `repo \u{1f} workflow` -> when that workflow's own scheduled runs were
     /// last read, and whether that read worked (not saved).
     wf_checked: BTreeMap<String, (i64, bool)>,
+    /// repo -> when its workflow list last failed to read (not saved).
+    wf_failed: BTreeMap<String, i64>,
     /// repo -> why its scheduled jobs could not be judged this poll.
     sched_err: BTreeMap<String, String>,
     /// Writes the ledger door refuses (`not_permitted`): how many wait, and
@@ -1291,15 +1296,28 @@ impl Periscope {
         {
             return;
         }
-        if let Ok((items, complete)) = self.read_one(http, &cfg.workflows_path(), parse_workflows) {
-            self.wfs.insert(
-                cfg.repo.clone(),
-                WfList {
-                    items,
-                    complete,
-                    read_ms: now_ms,
-                },
-            );
+        if self
+            .wf_failed
+            .get(&cfg.repo)
+            .is_some_and(|t| now_ms - t < WF_RETRY_MS)
+        {
+            return;
+        }
+        match self.read_one(http, &cfg.workflows_path(), parse_workflows) {
+            Ok((items, complete)) => {
+                self.wf_failed.remove(&cfg.repo);
+                self.wfs.insert(
+                    cfg.repo.clone(),
+                    WfList {
+                        items,
+                        complete,
+                        read_ms: now_ms,
+                    },
+                );
+            }
+            Err(_) => {
+                self.wf_failed.insert(cfg.repo.clone(), now_ms);
+            }
         }
     }
 
