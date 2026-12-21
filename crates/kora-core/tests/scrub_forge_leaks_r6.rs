@@ -456,3 +456,58 @@ fn names_after_a_cue_stay() {
         assert_eq!(one(line), want, "{line}");
     }
 }
+
+/// Review of PR 857, round 3: exceptions after a cue are exact lists, and
+/// anything else with a letter and a digit goes.
+#[test]
+fn exceptions_after_a_cue_are_exact() {
+    all(&[
+        (
+            "secret for node: md5Xk9QzPm4Rt7WvB",
+            "secret for node: <secret>",
+        ),
+        (
+            "secret for node: sha256Xk9QzPm4Rt7",
+            "secret for node: <secret>",
+        ),
+        (
+            "password expires in: 2024summer",
+            "password expires in: <secret>",
+        ),
+        (
+            "password expires in: 9monkeys",
+            "password expires in: <secret>",
+        ),
+        (
+            "password for api key: admin1",
+            "password for api key: <secret>",
+        ),
+        (
+            "password for api key: root123",
+            "password for api key: <secret>",
+        ),
+        ("password policy: pin=1234", "password policy: <secret>"),
+        ("password policy: min=8x", "password policy: <secret>"),
+        (
+            "user id 5 ran curl -u admin:AppGroup x",
+            "user id 5 ran curl -u admin:<secret> x",
+        ),
+        (
+            "echo ok | curl -u admin:AppGroup x",
+            "echo ok | curl -u admin:<secret> x",
+        ),
+    ]);
+    for line in [
+        "secret for node: DV-13",
+        "token expired for node: db2",
+        "password hash: sha-256",
+        "password algorithm: AES-256",
+        "password expires in: 90days",
+        "password policy: retries=3",
+        "echo ok | docker run -u app:AppGroup img",
+        "sudo docker run -u app:AppGroup img",
+        "/usr/bin/docker run -u app:AppGroup img",
+    ] {
+        assert_eq!(one(line), line, "{line}");
+    }
+}

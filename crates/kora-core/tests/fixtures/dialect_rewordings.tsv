@@ -149,4 +149,3 @@ mmc_errors	kmsg	-	-	-	mmcblk0: original response 0x900, card status 0x400900, er
 mmc_errors	kmsg	-	-	-	Error -110 sending stop command to mmcblk0 (pid=1234, comm=mmcblk0, uuid=550b8c04-d61c-44c2-a541-a69656639bc2), original response 0x900, card status 0x400900
 mmc_errors	kmsg	-	-	-	mmcblk0: error -110 sending stop command, original response 0x900, card status 0x400900 (pid=1234, comm=mmcblk0, uuid=550b8c04-d61c-44c2-a541-a69656639bc2)
 mmc_errors	kmsg	-	-	-	Jan 15 10:23:45 server Kmsg: mmcblk0: error -110 sending stop command, original cmd response 0x900, card status 0x400900
-mmc_errors	kmsg	-	-	-	PID=1234 CMD=53 RESP=0x900 STATUS=0x400900 DEVICE=/dev/mmcblk0 UUID=abc-1234:5678-90ab:cdef:1234

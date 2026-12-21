@@ -1528,15 +1528,7 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
         // `curl --user name:password`: the part after the colon goes.
-        let box_cmd = s[..m.start()]
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| {
-                [
-                    "docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps", "id",
-                ]
-                .iter()
-                .any(|k| w.eq_ignore_ascii_case(k))
-            });
+        let box_cmd = container_command(&s[..m.start()]);
         if let Some(user) = user_pair(dash.as_str(), name.as_str(), val.as_str(), box_cmd) {
             *n += 1;
             remember(seen, &user.1);
@@ -1581,6 +1573,29 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
         }
         Scan::ReplaceTo(format!("{head}{}", redact_value(val.as_str())), end)
     })
+}
+
+/// Is the command the flag belongs to a container or user command
+/// (`docker run -u app:grp`, `sudo -u app:grp`)? The command is the first
+/// word of the part after the last `|`, `&`, `;` or `(` (a path or a
+/// leading `sudo` does not matter), not any earlier word on the line.
+fn container_command(before: &str) -> bool {
+    let part = before
+        .rsplit(['|', '&', ';', '(', '\n'])
+        .next()
+        .unwrap_or("");
+    let mut words = part.split_whitespace();
+    let mut first = words.next().unwrap_or("");
+    if first == "sudo"
+        && let Some(next) = words.next()
+        && !next.starts_with('-')
+    {
+        first = next;
+    }
+    let name = first.rsplit('/').next().unwrap_or("");
+    ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
+        .iter()
+        .any(|k| name.eq_ignore_ascii_case(k))
 }
 
 /// `--user name:password`, `-u name:password`, `--proxy-user name:password`
@@ -2890,23 +2905,49 @@ fn cue_value(v: &str, pass_cue: bool) -> bool {
     let letter = v.bytes().any(|b| b.is_ascii_alphabetic());
     let digit = v.bytes().any(|b| b.is_ascii_digit());
     let symbol = v.bytes().any(|b| b"!@#$%^&*+=~|?".contains(&b));
-    // `3600s`, `250ms`, `1.5MB`, `12days`: a number and a short unit.
+    // `3600s`, `250ms`, `1.5MB`, `12days`: a number and a real unit.
     let number = v.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
     let unit = number.len() < v.len()
-        && number.len() <= 7
-        && number.bytes().all(|b| b.is_ascii_lowercase())
-        || number.len() < v.len()
-            && number.len() <= 3
-            && number.bytes().all(|b| b.is_ascii_alphabetic());
+        && [
+            "s", "ms", "us", "ns", "m", "min", "mins", "h", "hr", "hrs", "d", "day", "days", "w",
+            "wk", "week", "weeks", "month", "months", "y", "yr", "year", "years", "b", "kb", "mb",
+            "gb", "tb", "kib", "mib", "gib", "tib", "k", "g", "hz", "khz", "mhz", "ghz", "v", "mv",
+            "ma", "pct", "rpm", "sec", "secs", "seconds", "minutes", "hours",
+        ]
+        .iter()
+        .any(|u| number.eq_ignore_ascii_case(u));
     // `v2.1.0`, `1.2.3-rc1`.
     let version = v.trim_start_matches(['v', 'V']).split('.').count() >= 2
         && v.trim_start_matches(['v', 'V'])
             .split('.')
             .all(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()));
-    // `min=8`, `retries=3`: a setting and a number.
+    // `min=8`, `retries=3`: a setting word and a number.
     let setting = v.split_once('=').is_some_and(|(k, n)| {
-        !k.is_empty()
-            && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        [
+            "min",
+            "max",
+            "len",
+            "length",
+            "retries",
+            "retry",
+            "timeout",
+            "ttl",
+            "port",
+            "count",
+            "limit",
+            "size",
+            "interval",
+            "delay",
+            "age",
+            "expires",
+            "threads",
+            "workers",
+            "level",
+            "rounds",
+            "cost",
+            "iterations",
+        ]
+        .contains(&k)
             && !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     });
@@ -2919,35 +2960,81 @@ fn cue_value(v: &str, pass_cue: bool) -> bool {
     symbol || (letter && digit && v.len() <= 19)
 }
 
-/// `SHA256`, `AES-256-GCM`, `md5`, `rsa2048`: an algorithm and its size.
+/// `SHA256`, `AES-256-GCM`, `md5`, `rsa2048`: a known algorithm and size, an
+/// exact list (case and `-`/`_` ignored), not a prefix with anything after
+/// it (`md5Xk9QzPm4Rt7WvB` is a secret).
 fn algorithm_name(v: &str) -> bool {
-    let low = v.to_ascii_lowercase();
+    let norm: String = v
+        .bytes()
+        .filter(|b| *b != b'-' && *b != b'_')
+        .map(|b| char::from(b.to_ascii_lowercase()))
+        .collect();
     [
-        "sha", "md", "aes", "rsa", "crc", "hmac", "ecdsa", "ed", "blake", "argon", "bcrypt",
-        "pbkdf", "scrypt", "des", "sm", "chacha", "poly",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha3256",
+        "sha3384",
+        "sha3512",
+        "md4",
+        "md5",
+        "aes128",
+        "aes192",
+        "aes256",
+        "aes128gcm",
+        "aes256gcm",
+        "aes128cbc",
+        "aes256cbc",
+        "rsa1024",
+        "rsa2048",
+        "rsa3072",
+        "rsa4096",
+        "ed25519",
+        "ed448",
+        "x25519",
+        "crc16",
+        "crc32",
+        "crc64",
+        "blake2b",
+        "blake2s",
+        "blake3",
+        "chacha20",
+        "chacha20poly1305",
+        "sm3",
+        "sm4",
+        "hmacsha1",
+        "hmacsha256",
+        "hmacsha512",
+        "ecdsap256",
+        "ecdsap384",
+        "ecdsap521",
     ]
-    .iter()
-    .any(|a| {
-        low.strip_prefix(a).is_some_and(|rest| {
-            let rest = rest.trim_start_matches(['-', '_']);
-            rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
-                && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-    })
+    .contains(&norm.as_str())
 }
 
-/// `DV-13`, `web01`, `node7`: a short name and a number, a device or a host
-/// rather than a password. After `password` only up to 5 letters count
-/// (`hunter2` is still a password there), after the other cues up to 8.
+/// `DV-13`, `web01`: a device id (2 or 3 capitals, a hyphen, 1 to 4 digits)
+/// or, after a cue that is not `password`, a host name from a short list of
+/// roles and a number (`web01`, `db2`, `nas1`). After `password` only the
+/// device id: `admin1` and `root123` are common passwords. In doubt, cut.
 fn device_name(v: &str, pass_cue: bool) -> bool {
     let letters = v.bytes().take_while(u8::is_ascii_alphabetic).count();
-    let rest = v[letters..].trim_start_matches('-');
-    letters >= 1
-        && letters <= if pass_cue { 5 } else { 8 }
+    let (head, rest) = v.split_at(letters);
+    if let Some(digits) = rest.strip_prefix('-') {
+        return (2..=3).contains(&head.len())
+            && head.bytes().all(|b| b.is_ascii_uppercase())
+            && (1..=4).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    !pass_cue
         && (1..=3).contains(&rest.len())
         && rest.bytes().all(|b| b.is_ascii_digit())
+        && [
+            "web", "db", "app", "nas", "srv", "node", "host", "pi", "rpi", "nuc", "vm", "gw", "dc",
+            "dns", "ntp", "proxy", "cache", "api", "worker", "router", "switch", "ap",
+        ]
+        .contains(&head.to_ascii_lowercase().as_str())
 }
 
 /// Does a value read as a random token even though the general judge
