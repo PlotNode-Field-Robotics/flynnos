@@ -130,6 +130,15 @@ journald log driver (`_COMM=dockerd`, `_SYSTEMD_UNIT=docker.service`). Every
 unit event carries `unit_scope`: `system`, or `user:<uid>` for a user's own
 systemd manager; playbooks about units (a `unit` glob or the systemd source)
 match system scope only.
+**Tracebacks.** The Docker log driver logs every stderr line as an error, so a
+container line with no level word of its own is judged by its wording, and a
+Python traceback is judged by the line right before it (within 5 s): after a
+`WARNING`, the `Traceback` header, the frames, a blank line and a chain line
+("During handling of the above exception...") are lowered to warning, and the
+exception line keeps its own level. A warning that logs a trace therefore
+gives one Error, and a crash with no such line before it is all kept as it
+was. Chained tracebacks stay together.
+
 Known limits, with no code to change them: containers run by **podman**
 (conmon), by **snap**'s docker, or by **rootless Docker** are not trusted, so
 their lines keep no container name and stay ordinary journal lines of the

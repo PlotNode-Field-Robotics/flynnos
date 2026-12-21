@@ -903,12 +903,55 @@ fn a_crash_after_an_old_warning_keeps_its_error_level() {
     ]);
     assert_eq!(ev[2].severity, Severity::Error);
     assert_eq!(ev[3].severity, Severity::Error);
-    // Right after the warning, within seconds, it is the warning's traceback.
+    // Right after the warning, the header and the frames are the warning's
+    // detail; the exception line keeps its own level: one Error, never none.
     let ev = timed_trace(&[
         (100, warn),
         (101, crash[0]),
         (101, crash[1]),
         (101, crash[2]),
     ]);
-    assert!(ev[1..].iter().all(|e| e.severity <= Severity::Warning));
+    assert!(ev[1..3].iter().all(|e| e.severity <= Severity::Warning));
+    assert_eq!(ev[3].severity, Severity::Error);
+    assert_eq!(
+        ev.iter().filter(|e| e.severity >= Severity::Error).count(),
+        1
+    );
+}
+
+#[test]
+fn a_chained_traceback_under_a_warning_errors_only_on_its_exception_lines() {
+    let ev = timed_trace(&[
+        (100, "2026-01-02 03:04:05.678 WARNING (MainThread) [x] slow"),
+        (100, "Traceback (most recent call last):"),
+        (100, "  File \"/app/a.py\", line 1, in a"),
+        (100, "KeyError: 'k'"),
+        (101, ""),
+        (
+            101,
+            "During handling of the above exception, another exception occurred:",
+        ),
+        (101, ""),
+        (101, "Traceback (most recent call last):"),
+        (101, "  File \"/app/b.py\", line 2, in b"),
+        (101, ""),
+        (101, "    still the body"),
+        (102, "RuntimeError: second"),
+    ]);
+    let errors: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.severity >= Severity::Error)
+        .map(|(i, _)| i)
+        .collect();
+    // Only the two exception lines; not the chain line or the second header.
+    assert_eq!(errors, vec![3, 11]);
+    // A chain line after the gap is not part of it.
+    let ev = timed_trace(&[
+        (100, "2026-01-02 03:04:05.678 WARNING (MainThread) [x] slow"),
+        (100, "Traceback (most recent call last):"),
+        (100, "KeyError: 'k'"),
+        (200, "Traceback (most recent call last):"),
+    ]);
+    assert_eq!(ev[3].severity, Severity::Error);
 }

@@ -492,6 +492,9 @@ struct Prev {
     level: Severity,
     /// A traceback header was seen: its body is coming.
     inside: bool,
+    /// The traceback's exception line was seen; a chain line or a new
+    /// header may still follow.
+    closed: bool,
     /// When the previous line was logged.
     time_ms: i64,
 }
@@ -529,6 +532,7 @@ impl TraceContext {
                 Prev {
                     level: s,
                     inside: false,
+                    closed: false,
                     time_ms: e.time_ms,
                 },
             );
@@ -542,29 +546,38 @@ impl TraceContext {
             return;
         }
         let msg = e.message.trim_end();
+        let blank = msg.trim().is_empty();
         let head = msg.trim() == "Traceback (most recent call last):";
         let chain = msg.starts_with("The above exception was the direct cause")
             || msg.starts_with("During handling of the above exception");
-        let frame_or_body = python_frame(msg) || msg.starts_with([' ', '\t']) || chain;
-        // Not a traceback line, or a body with no header before it: the
-        // previous line did not open one.
-        if !(head || prev.inside) {
+        let frame_or_body = python_frame(msg) || msg.starts_with([' ', '\t']) || chain || blank;
+        if !(head || prev.inside || (prev.closed && (blank || chain))) {
+            // Not a traceback line, or a body with no header before it: the
+            // previous line did not open one.
             return;
         }
         // The exception line closes a traceback: not indented, after a body.
+        // It keeps its own level, so a crash is never hidden, and the entry
+        // stays "closed" for a blank line, a chain line or a new header.
         let closing = prev.inside && !frame_or_body && !head;
-        if !closing {
+        prev.time_ms = e.time_ms;
+        if closing {
+            prev.inside = false;
+            prev.closed = true;
+        } else if blank && prev.closed {
+            // A blank line after the exception: still the same chain.
+        } else {
             prev.inside = true;
-            prev.time_ms = e.time_ms;
-            self.last.insert(c, prev);
+            prev.closed = false;
         }
+        self.last.insert(c, prev);
         if prev.level >= Severity::Error {
             // The traceback of a real error is the error's own detail.
             if e.severity < Severity::Error {
                 e.severity = Severity::Error;
                 e.fields.remove("level_guess");
             }
-        } else if e.severity > prev.level {
+        } else if !closing && e.severity > prev.level {
             e.severity = prev.level;
             e.fields
                 .insert("level_guess".into(), "traceback_context".into());
