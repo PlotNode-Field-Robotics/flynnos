@@ -22,6 +22,10 @@ mkdir -p "$OUT"
 img() { [ "$1" = bookworm ] && echo "$IMG_bookworm" || echo "$IMG_trixie"; }
 job_of() { case $1 in a) echo "smoke.sh";; b) echo "soak.sh";; c) echo "pressure.sh";; d) echo "kill9.sh";; esac; }
 
+# The twin's user has no entry in the image's /etc/passwd, and ssh and ssh-keygen
+# refuse to run as a uid with no name: give the runner's uid one (read-only).
+printf 'root:x:0:0:root:/root:/bin/sh\ntwin:x:%s:%s:twin:/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" >"$OUT/passwd"
+
 run_twin() { # twin letter
   local t=$1 d="$OUT/twin-$1" s
   mkdir -p "$d"
@@ -34,9 +38,11 @@ run_twin() { # twin letter
   # owns the mounted /out, so the twin can write its results.
   docker run --rm -i --name "twin-$t" --user "$(id -u):$(id -g)" -e HOME=/tmp --memory 2g --memory-swap 2g --cpus "$CPUS_EACH" \
     --network none --pids-limit 256 --read-only --tmpfs /tmp:rw,exec,size=256m \
+    -v "$OUT/passwd:/etc/passwd:ro" \
     -e SOAK_SECONDS="$SOAK_SECONDS" \
     -v "$BIN_DIR:/opt/bin:ro" -v "$here:/twin:ro" \
     -v "$SRC_DIR:/src:ro" -v "$BIN_DIR/release:/tmp/target/release:ro" -v "$d:/out" \
+    --tmpfs /tmp/target/tmp:rw,exec,size=64m \
     "$(img "$BASE")" "/twin/$(job_of "$t")" >"$d/job.log" 2>&1
   echo $? >"$d/job.rc"
   echo "base=$BASE cpus=$CPUS_EACH wall=$(awk -v s="$s" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')s" >"$d/meta"
