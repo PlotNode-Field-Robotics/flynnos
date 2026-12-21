@@ -99,9 +99,14 @@ const ROWS: &[Row] = &[
             "EXT4-fs: remounting sdb1 read-only",
             "EXT4-fs (device=sdb1) (pid=1234 comm=ext4fs): remounting filesystem read-only",
             "Jan 15 10:23:45 host01 Kmsg: EXT4-fs (sdb1): Remounting filesystem read-only",
+            "EXT4-fs (sdb1): filesystem remounted in read-only mode",
+            "EXT4-fs (sdb1): Re-mounted read-only after an error",
         ],
         &[
             "EXT4-fs (sdb1): re-mounted. Opts: (null)",
+            "EXT4-fs (sdb1): re-mounted. Opts: errors=remount-ro",
+            "EXT4-fs (sdb1): filesystem remounted in read-write mode",
+            "systemd[1]: Remounted Root and Kernel File Systems.",
             "EXT4-fs (sdb1): Remounting filesystem read-write",
             "systemd[1]: Starting Remount Root and Kernel File Systems...",
         ],
@@ -174,8 +179,12 @@ const ROWS: &[Row] = &[
             "error: pg-pkg: signature from \"Synthetic Packager\" is unknown trust; required key missing from keyring",
             "fatal: pg-pkg: signature from \"Synthetic Packager\" unrecognized; expected key not found in keyring",
             "error: pg-pkg: could not verify \"Synthetic Packager\" signature; required key absent from keyring",
+            "error: pg-pkg: signature from \"Synthetic Packager\" rejected due to missing required key in keyring",
+            "error: pg-pkg: signature rejected, missing key in the keyring",
         ],
         &[
+            "pacman-key: key in keyring refreshed",
+            "gpg: required key in keyring is valid",
             "pacman-key: keyring initialised",
             "gpg: keyring '/etc/pacman.d/gnupg/pubring.kbx' created",
             "ssh-agent: key added to the agent",
@@ -190,8 +199,12 @@ const ROWS: &[Row] = &[
             "Failed to fetch core.db from 192.0.2.30: Connection timeout",
             "[ERROR] Failed to retrieve core.db from 192.0.2.30: Connection timed out",
             "FATAL: Unable to fetch 'core.db' from 192.0.2.30 : Connection timed out",
+            "Connection timed out while fetching core.db from 192.0.2.30",
+            "pacman: timeout while downloading extra.db from 192.0.2.30",
         ],
         &[
+            "Fetching core.db from 192.0.2.30: done",
+            "Connection timed out while fetching the weather from api.example.invalid",
             "W: Failed to fetch http://mirror.example.invalid/debian/dists/stable/InRelease  Temporary failure",
             "app: failed to retrieve user avatar",
             "pacman -Syu: nothing to do",
@@ -258,6 +271,20 @@ const ROWS: &[Row] = &[
         ],
     ),
     (
+        "thermal_throttle",
+        Source::Kmsg,
+        &[
+            "CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)",
+            "CPU0: Core temperature over limit, processor clock rate reduced (total occurrences = 1)",
+            "thermal thermal_zone0: critical temperature, cpu clock speed lowered",
+        ],
+        &[
+            "CPU0: Core temperature/speed normal",
+            "CPU0: Core temperature normal, processor clock rate normal",
+            "cpufreq: cpu clock rate reduced by the powersave governor",
+        ],
+    ),
+    (
         "unit_failed",
         Source::Systemd,
         &[
@@ -284,8 +311,10 @@ const ROWS: &[Row] = &[
             "The held packages were modified and -y was invoked without --allow-change-held-packages",
             "pid=1234 comm=apt uuid=550e8400: Held packages were changed and -y was used without --allow-change-held-packages",
             "Held packages were altered while -y was used without --allow-change-held",
+            "Packages were altered while held and the -y flag was provided without --allow-change-held-packages",
         ],
         &[
+            "Packages were altered while held by the admin",
             "The following packages have been kept back",
             "apt: held packages are listed in /etc/apt/preferences",
             "Reading package lists... Done",
@@ -379,6 +408,74 @@ fn lossy_rewrites_are_not_matched_on_purpose() {
             "pi_undervoltage",
             Source::Kmsg,
             "hwmon hwmon1: Voltage threshold breached",
+        ),
+        // Forge round r202612202230-2ded0b9 (FT-1266 to FT-1277): lines that
+        // lost the fact the playbook needs, or that no software prints.
+        (
+            "disk_io_errors",
+            Source::Kmsg,
+            "Kmsg: sector 123456 READ failed on sdb (pid=1234, comm=unknown, uuid=abc-1234-5678) op 0x0 flags 0x0 phys_seg 1 prio class 0",
+        ),
+        (
+            "ext4_errors",
+            Source::Kmsg,
+            "Error reading directory lblock 0 for inode #2 (comm ls) in ext4_find_entry:1455 (EXT4-fs) on device sdb1",
+        ),
+        (
+            "fs_readonly",
+            Source::Kmsg,
+            "EXT4-fs (sdb1): mounting filesystem read-only",
+        ),
+        (
+            "fs_readonly",
+            Source::Kmsg,
+            "EXT4-fs (sdb1): read-only mount requested after failure",
+        ),
+        (
+            "pacman_db_locked",
+            Source::Journal,
+            "Failed to start transaction: database lock unavailable.",
+        ),
+        (
+            "restart_loop",
+            Source::Systemd,
+            "sonarr.service: Service started repeatedly within the time limit.",
+        ),
+        (
+            "service_order_cycle",
+            Source::Journal,
+            "systemd[1]: A circular dependency detected involving pg-a.service and the start unit of pg-b.service.",
+        ),
+        (
+            "service_order_cycle",
+            Source::Journal,
+            "systemd[1]: Found a loop in the unit ordering: pg-a.service requires pg-b.service/start, which in turn requires pg-a.service.",
+        ),
+        (
+            "smart_worsening",
+            Source::Smart,
+            "/dev/sdb [SAT] SMART Prefailure Attribute 5 Reallocated_Sector_Ct changed: 100 to 98",
+        ),
+        (
+            "smart_worsening",
+            Source::Smart,
+            "Process ID: 5678 Thread ID: 9012 Device: /dev/sdb [SAT] Attribute: 5 Reallocated_Sector_Ct Value shift observed: 100 -> 98",
+        ),
+        (
+            "unit_failed",
+            Source::Systemd,
+            "jellyfin.service: Result: exit-code.",
+        ),
+        (
+            "unit_failed",
+            Source::Systemd,
+            "jellyfin.service: Exit status: exit-code.",
+        ),
+        // Not English (FT-1191).
+        (
+            "held_package_block",
+            Source::Journal,
+            "\u{41f}\u{430}\u{43a}\u{435}\u{442}\u{44b} \u{431}\u{44b}\u{43b}\u{438} \u{438}\u{437}\u{43c}\u{435}\u{43d}\u{435}\u{43d}\u{44b} --allow-change-held-packages",
         ),
     ];
     for (id, src, msg) in cases {
