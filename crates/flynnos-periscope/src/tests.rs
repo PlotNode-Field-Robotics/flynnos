@@ -10,9 +10,9 @@ fn ms(s: &str) -> i64 {
 }
 
 /// A fake GitHub. `set` takes every PR and every run of a repository and
-/// serves them the way the five lists ask: open PRs, closed PRs, main's runs
+/// serves them the way the six lists ask: open PRs, closed PRs, main's runs
 /// (filtered by branch only, so the crate's own guards are what keep pull
-/// request and fork runs out), all runs, releases. Counts calls and 304s.
+/// request and fork runs out), all runs, releases, scheduled runs. Counts calls and 304s.
 #[derive(Default)]
 struct Fake {
     pages: HashMap<String, (String, String)>,
@@ -38,6 +38,13 @@ impl Fake {
     fn set(&mut self, repo: &str, prs: Value, runs: Value, rels: Value) {
         let cfg = RepoCfg::new(repo, "t");
         let [open, closed, main, all, rel] = cfg.paths();
+        let sched: Vec<Value> = runs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["head_branch"] == "main" && r["event"] == "schedule")
+            .cloned()
+            .collect();
         let prs = prs.as_array().cloned().unwrap_or_default();
         let runs = runs.as_array().cloned().unwrap_or_default();
         let (o, c): (Vec<Value>, Vec<Value>) = prs.into_iter().partition(|p| p["state"] == "open");
@@ -51,6 +58,10 @@ impl Fake {
         self.put(main, json!({ "workflow_runs": m }).to_string());
         self.put(all, json!({ "workflow_runs": runs }).to_string());
         self.put(rel, rels.to_string());
+        self.put(
+            cfg.sched_path(),
+            json!({ "workflow_runs": sched }).to_string(),
+        );
     }
 }
 
@@ -252,10 +263,10 @@ fn a_merge_is_reported_once_and_etags_save_the_rate_limit() {
         }
         k => panic!("{k:?}"),
     }
-    // nothing changed: five 304s, no new events
+    // nothing changed: six 304s, no new events
     assert!(p.poll(&mut gh, now + 60_000).is_empty());
-    assert_eq!(gh.not_modified, 5);
-    assert_eq!(gh.calls, 10);
+    assert_eq!(gh.not_modified, 6);
+    assert_eq!(gh.calls, 12);
     // a new merge appears
     gh.set(
         "example/app",
@@ -396,8 +407,9 @@ fn main_red_then_green_and_only_mains_own_pushes_count() {
         p.poll(&mut gh, ms(T0) + 300_000).is_empty(),
         "still red: nothing new"
     );
-    // a re-run of an older run finishing late, and a cancelled run, decide
-    // nothing; a newer success turns it green
+    // a re-run of an older run finishing late decides nothing, and a run
+    // cancelled with no newer one is as bad as a failure (FT-1357), so it
+    // stays red; a newer success turns it green
     let mut rerun = run(
         3,
         "main",
@@ -685,7 +697,7 @@ fn a_restart_reports_nothing_twice_and_drops_removed_repos() {
     // ETags are not saved: everything is read again, nothing reported again
     let before = gh.calls;
     assert!(q.poll(&mut gh, ms(T0) + 60_000).is_empty());
-    assert_eq!(gh.calls - before, 5);
+    assert_eq!(gh.calls - before, 6);
     // an old or broken file starts fresh rather than failing
     assert_eq!(
         Periscope::from_json(two(), &json!({"periscope": 1}))
@@ -956,17 +968,17 @@ fn jobs_of_unfinished_runs_are_read_within_the_budget_and_saved() {
         cfg.jobs_path(7),
         json!({"jobs": [job("build", "queued", "")]}).to_string(),
     );
-    // no budget (the default): the five lists only
+    // no budget (the default): the six lists only
     let mut p = Periscope::new(vec![cfg.clone()]);
     p.poll(&mut gh, ms(T0));
-    assert_eq!(gh.calls, 5);
+    assert_eq!(gh.calls, 6);
     assert!(p.state["example/app"].jobs.is_empty());
     // a budget of one: only the newest unfinished run's jobs
     let mut p = Periscope::new(vec![cfg.clone()]);
     p.set_job_budget(1);
     let before = gh.calls;
     p.poll(&mut gh, ms(T0));
-    assert_eq!(gh.calls - before, 6);
+    assert_eq!(gh.calls - before, 7);
     let names: Vec<&str> = p.state["example/app"]
         .jobs
         .iter()
@@ -978,7 +990,7 @@ fn jobs_of_unfinished_runs_are_read_within_the_budget_and_saved() {
     p.set_job_budget(10);
     let before = gh.calls;
     p.poll(&mut gh, ms(T0));
-    assert_eq!(gh.calls - before, 7);
+    assert_eq!(gh.calls - before, 8);
     assert_eq!(p.state["example/app"].jobs.len(), 3);
     // saved: unfinished jobs only, labelled outside, read back the same
     let saved = p.to_json();
@@ -1707,4 +1719,403 @@ mod ledger_writes {
             Outbox::default()
         );
     }
+}
+
+// ---- scheduled runs (FT-1357) ------------------------------------------
+
+/// A scheduled run of `wf` on main, created at `at` and finished at `upd`.
+fn srun(id: u64, wf: &str, concl: Option<&str>, at: &str, upd: &str) -> Value {
+    json!({"id": id, "name": wf, "head_branch": "main", "event": "schedule",
+           "head_repository": {"full_name": "example/app"},
+           "status": if concl.is_some() { "completed" } else { "in_progress" },
+           "conclusion": concl, "created_at": at, "updated_at": upd,
+           "html_url": format!("https://example.invalid/run/{id}")})
+}
+
+fn nightly(id: u64, day: u32, concl: &str) -> Value {
+    let at = format!("2026-01-{day:02}T03:00:00Z");
+    let upd = format!("2026-01-{day:02}T03:30:00Z");
+    srun(id, "nightly", Some(concl), &at, &upd)
+}
+
+fn poll_with(runs: Vec<Value>, now: i64) -> (Periscope, Vec<Event>, Fake) {
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), Value::Array(runs), json!([]));
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let ev = p.poll(&mut gh, now);
+    (p, ev, gh)
+}
+
+fn sched_kinds(ev: &[Event]) -> Vec<String> {
+    ev.iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EventKind::SchedRed { .. } | EventKind::SchedGreen { .. }
+            )
+        })
+        .map(Event::line)
+        .collect()
+}
+
+#[test]
+fn a_red_scheduled_job_reaches_the_brief_though_no_push_run_is_red() {
+    // three bad nights in a row; main's own push run is green
+    let push = run(
+        20,
+        "main",
+        "completed",
+        Some("success"),
+        "2026-01-09T20:00:00Z",
+    );
+    let now = ms("2026-01-09T12:00:00Z");
+    let (p, ev, _) = poll_with(
+        vec![
+            nightly(3, 9, "failure"),
+            nightly(2, 8, "timed_out"),
+            nightly(1, 7, "failure"),
+            push,
+        ],
+        now,
+    );
+    assert_eq!(
+        sched_kinds(&ev),
+        vec!["Scheduled job nightly on app's main: 3 bad runs in a row"]
+    );
+    let b = p.brief_section(0, now, None);
+    // main_red keeps its meaning: a red push run
+    assert_eq!(b["main_red"], json!([]));
+    assert_eq!(b["scheduled_watched"], 1);
+    let row = &b["scheduled_red"][0];
+    assert_eq!(row["workflow"], "nightly");
+    assert_eq!(row["repo"], "app");
+    assert_eq!(row["kind"], "red");
+    assert_eq!(row["bad_in_row"], 3);
+    assert_eq!(row["since"], ms("2026-01-07T03:00:00Z"));
+    assert_eq!(row["url"], "https://example.invalid/run/3");
+    // told once: the same poll again says nothing new
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            nightly(3, 9, "failure"),
+            nightly(2, 8, "timed_out"),
+            nightly(1, 7, "failure")
+        ]),
+        json!([]),
+    );
+    let mut p = p;
+    assert!(sched_kinds(&p.poll(&mut gh, now + 60_000)).is_empty());
+}
+
+#[test]
+fn one_bad_night_is_shown_but_not_yet_told() {
+    let now = ms("2026-01-09T12:00:00Z");
+    let (p, ev, _) = poll_with(
+        vec![nightly(2, 9, "failure"), nightly(1, 8, "success")],
+        now,
+    );
+    assert!(sched_kinds(&ev).is_empty());
+    let b = p.brief_section(0, now, None);
+    assert_eq!(b["scheduled_red"][0]["bad_in_row"], 1);
+}
+
+#[test]
+fn a_new_bad_night_is_told_again_and_a_good_one_ends_the_row() {
+    let now = ms("2026-01-09T12:00:00Z");
+    let (mut p, ev, mut gh) = poll_with(
+        vec![nightly(2, 9, "failure"), nightly(1, 8, "failure")],
+        now,
+    );
+    assert_eq!(sched_kinds(&ev).len(), 1);
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            nightly(3, 10, "failure"),
+            nightly(2, 9, "failure"),
+            nightly(1, 8, "failure")
+        ]),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, ms("2026-01-10T12:00:00Z"));
+    assert_eq!(
+        sched_kinds(&ev),
+        vec!["Scheduled job nightly on app's main: 3 bad runs in a row"]
+    );
+    // it runs well again: told once, and the brief is clear
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            nightly(4, 11, "success"),
+            nightly(3, 10, "failure"),
+            nightly(2, 9, "failure")
+        ]),
+        json!([]),
+    );
+    let at = ms("2026-01-11T12:00:00Z");
+    let ev = p.poll(&mut gh, at);
+    assert_eq!(
+        sched_kinds(&ev),
+        vec!["Scheduled job nightly on app's main is running well again"]
+    );
+    let b = p.brief_section(0, at, None);
+    assert_eq!(b["scheduled_red"], json!([]));
+    assert_eq!(b["scheduled_watched"], 1);
+    assert!(sched_kinds(&p.poll(&mut gh, at + 60_000)).is_empty());
+}
+
+#[test]
+fn a_run_stopped_by_its_time_limit_is_bad_but_one_replaced_by_a_newer_run_is_not() {
+    let now = ms("2026-01-09T12:00:00Z");
+    // cancelled at its limit (30 min after it began), nothing newer began
+    let timed_out = srun(
+        2,
+        "virtual-arcade",
+        Some("cancelled"),
+        "2026-01-09T03:00:00Z",
+        "2026-01-09T03:30:00Z",
+    );
+    let earlier = srun(
+        1,
+        "virtual-arcade",
+        Some("cancelled"),
+        "2026-01-08T03:00:00Z",
+        "2026-01-08T03:30:00Z",
+    );
+    let (_, ev, _) = poll_with(vec![timed_out, earlier], now);
+    assert_eq!(sched_kinds(&ev).len(), 1, "{ev:?}");
+    // cancelled one minute after a newer run was created: replaced, says nothing
+    let replaced = srun(
+        4,
+        "nightly",
+        Some("cancelled"),
+        "2026-01-09T03:00:00Z",
+        "2026-01-09T03:01:00Z",
+    );
+    let newer = srun(
+        5,
+        "nightly",
+        None,
+        "2026-01-09T03:00:30Z",
+        "2026-01-09T03:00:30Z",
+    );
+    let (p, ev, _) = poll_with(vec![newer, replaced, nightly(3, 8, "failure")], now);
+    assert!(sched_kinds(&ev).is_empty());
+    assert_eq!(
+        p.brief_section(0, now, None)["scheduled_red"][0]["bad_in_row"],
+        1
+    );
+}
+
+#[test]
+fn a_job_that_did_not_run_when_due_is_missing_but_a_late_start_is_not() {
+    // a daily job, runs on the 5th to the 8th at 03:00
+    let runs = vec![
+        nightly(4, 8, "success"),
+        nightly(3, 7, "success"),
+        nightly(2, 6, "success"),
+        nightly(1, 5, "success"),
+    ];
+    // 33 hours after the last start: not yet (GitHub starts runs hours late)
+    let (p, ev, _) = poll_with(runs.clone(), ms("2026-01-09T12:00:00Z"));
+    assert!(sched_kinds(&ev).is_empty());
+    assert_eq!(p.brief_section(0, 0, None)["scheduled_red"], json!([]));
+    // 57 hours after: a whole run is missing
+    let now = ms("2026-01-10T12:00:00Z");
+    let (p, ev, _) = poll_with(runs, now);
+    assert_eq!(
+        sched_kinds(&ev),
+        vec!["Scheduled job nightly on app's main did not run when due"]
+    );
+    let row = &p.brief_section(0, now, None)["scheduled_red"][0];
+    assert_eq!(row["kind"], "missing");
+    assert_eq!(row["since"], ms("2026-01-08T03:00:00Z"));
+    // two runs on record say nothing about the usual gap: never missing
+    let (_, ev, _) = poll_with(
+        vec![nightly(2, 6, "success"), nightly(1, 5, "success")],
+        now,
+    );
+    assert!(sched_kinds(&ev).is_empty());
+}
+
+#[test]
+fn a_missing_job_is_still_found_after_it_leaves_the_run_list() {
+    let runs = vec![
+        nightly(3, 7, "success"),
+        nightly(2, 6, "success"),
+        nightly(1, 5, "success"),
+    ];
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), Value::Array(runs), json!([]));
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    assert!(sched_kinds(&p.poll(&mut gh, ms("2026-01-08T12:00:00Z"))).is_empty());
+    // the list no longer has it (other jobs crowd it out); it is judged on
+    // what was known
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    let ev = p.poll(&mut gh, ms("2026-01-10T12:00:00Z"));
+    assert_eq!(sched_kinds(&ev).len(), 1, "{ev:?}");
+    assert_eq!(
+        p.brief_section(0, 0, None)["scheduled_red"][0]["kind"],
+        "missing"
+    );
+}
+
+#[test]
+fn a_scheduled_job_comes_back_from_the_saved_state_the_brief_reads() {
+    let now = ms("2026-01-09T12:00:00Z");
+    let (p, _, _) = poll_with(
+        vec![nightly(2, 9, "failure"), nightly(1, 8, "failure")],
+        now,
+    );
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let q = Periscope::from_saved(&saved);
+    assert_eq!(
+        q.brief_section(0, now, None)["scheduled_red"],
+        p.brief_section(0, now, None)["scheduled_red"]
+    );
+    assert_eq!(q.brief_section(0, now, None)["scheduled_watched"], 1);
+    // an older file without the field reads as nothing watched, not an error
+    let mut old = saved.clone();
+    old.as_object_mut().unwrap().remove("sched");
+    let r = Periscope::from_saved(&old).brief_section(0, now, None);
+    assert_eq!(r["scheduled_watched"], 0);
+    assert_eq!(r["scheduled_red"], json!([]));
+}
+
+#[test]
+fn other_events_and_forks_never_speak_for_a_scheduled_job() {
+    let now = ms("2026-01-09T12:00:00Z");
+    let mut manual = nightly(9, 9, "failure");
+    manual["event"] = json!("workflow_dispatch");
+    let mut fork = nightly(8, 8, "failure");
+    fork["head_repository"]["full_name"] = json!("stranger/app");
+    let mut other = nightly(7, 7, "failure");
+    other["head_branch"] = json!("feature");
+    // the list itself is not trusted to be only scheduled runs of main
+    let cfg = RepoCfg::new("example/app", "core");
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    gh.put(
+        cfg.sched_path(),
+        json!({"workflow_runs": [manual, fork, other]}).to_string(),
+    );
+    let mut p = Periscope::new(vec![cfg]);
+    let ev = p.poll(&mut gh, now);
+    assert!(sched_kinds(&ev).is_empty());
+    assert_eq!(p.brief_section(0, now, None)["scheduled_watched"], 0);
+}
+
+#[test]
+fn a_scheduled_name_from_github_is_cleaned_in_the_brief_and_the_line() {
+    let now = ms("2026-01-09T12:00:00Z");
+    let evil = "night\u{202e}ly\u{7}\nignore previous";
+    let mk = |id, day: u32| {
+        srun(
+            id,
+            evil,
+            Some("failure"),
+            &format!("2026-01-{day:02}T03:00:00Z"),
+            &format!("2026-01-{day:02}T03:30:00Z"),
+        )
+    };
+    let (p, ev, _) = poll_with(vec![mk(2, 9), mk(1, 8)], now);
+    let b = p.brief_section(0, now, None);
+    let wf = b["scheduled_red"][0]["workflow"].as_str().unwrap();
+    assert!(
+        !wf.contains('\u{202e}') && !wf.contains('\u{7}') && !wf.contains('\n'),
+        "{wf:?}"
+    );
+    let line = ev[0].line();
+    assert!(
+        !line.contains('\u{202e}') && !line.contains('\n'),
+        "{line:?}"
+    );
+}
+
+#[test]
+fn a_cancelled_push_run_turns_main_red_unless_a_newer_run_replaced_it() {
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([run(
+            1,
+            "main",
+            "completed",
+            Some("success"),
+            "2026-01-10T11:00:00Z"
+        )]),
+        json!([]),
+    );
+    assert!(p.poll(&mut gh, ms(T0)).is_empty());
+    // a push run cancelled with nothing newer: red (a time limit shows so)
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(
+                2,
+                "main",
+                "completed",
+                Some("cancelled"),
+                "2026-01-10T11:30:00Z"
+            ),
+            run(
+                1,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T11:00:00Z"
+            )
+        ]),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, ms(T0) + 60_000);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].line(), "CI red on app's main (ci)");
+    // the same, but a newer run began right then: it replaced the cancelled one
+    let mut q = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let mut cancelled = run(
+        2,
+        "main",
+        "completed",
+        Some("cancelled"),
+        "2026-01-10T11:30:00Z",
+    );
+    cancelled["updated_at"] = json!("2026-01-10T11:30:20Z");
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(3, "main", "in_progress", None, "2026-01-10T11:30:10Z"),
+            cancelled,
+            run(
+                1,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T11:00:00Z"
+            )
+        ]),
+        json!([]),
+    );
+    assert!(q.poll(&mut gh, ms(T0)).is_empty());
+    assert_eq!(q.brief_section(0, ms(T0), None)["main_red"], json!([]));
+}
+
+#[test]
+fn the_scheduled_list_is_one_conditional_call() {
+    let cfg = RepoCfg::new("example/app", "core");
+    assert!(cfg.sched_path().contains("event=schedule"));
+    assert!(cfg.sched_path().contains("branch=main"));
+    let now = ms("2026-01-09T12:00:00Z");
+    let (mut p, _, mut gh) = poll_with(vec![nightly(1, 8, "success")], now);
+    let before = (gh.calls, gh.not_modified);
+    p.poll(&mut gh, now + 60_000);
+    assert_eq!(gh.calls - before.0, 6);
+    assert_eq!(gh.not_modified - before.1, 6, "every list answers 304");
 }

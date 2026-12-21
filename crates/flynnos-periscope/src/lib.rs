@@ -2,10 +2,10 @@
 //!
 //! Agents should never need to check GitHub themselves. A small task on
 //! ARCADE calls [`Periscope::poll`] about once a minute with a read-only
-//! token behind an [`Http`] transport. Per repository it reads five REST
+//! token behind an [`Http`] transport. Per repository it reads six REST
 //! lists: open pull requests, recently updated pull requests (for merges),
 //! main's own push runs (for main's colour), all recent runs (for the
-//! queue) and releases. Each carries its ETag, so an unchanged list costs a
+//! queue), releases and main's scheduled runs (nightly jobs, FT-1357). Each carries its ETag, so an unchanged list costs a
 //! `304` and no rate limit.
 //!
 //! What comes back is kept two ways:
@@ -41,6 +41,19 @@ pub const KEEP_SEEN: usize = 500;
 pub const BRIEF_LINES: usize = 10;
 /// A workflow with no run on main for this long drops out of main's colour.
 pub const WORKFLOW_GONE_MS: i64 = 14 * 24 * 3600 * 1000;
+/// A scheduled job opens a ticket after this many bad runs in a row.
+pub const SCHED_TICKET_AFTER: u32 = 2;
+/// GitHub starts scheduled runs late, often by hours: a job is only called
+/// missing once it is this much later than one and a half of its usual gaps.
+pub const SCHED_SLACK_MS: i64 = 6 * 3600 * 1000;
+/// A run cancelled this long (or less) after a newer run of the same
+/// workflow was created counts as replaced by it, not as a failure.
+pub const SUPERSEDE_SLACK_MS: i64 = 2 * 60 * 1000;
+/// A scheduled job whose usual gap is longer than this is never judged
+/// missing: too few runs to say when the next one is due.
+pub const SCHED_MAX_PERIOD_MS: i64 = 8 * 24 * 3600 * 1000;
+/// Scheduled workflows kept per repository.
+pub const KEEP_SCHED: usize = 40;
 /// Titles are outside text: at most this many characters reach `brief`.
 pub const TITLE_CHARS: usize = 120;
 /// The most unfinished runs of one repository whose jobs are read per poll
@@ -165,7 +178,17 @@ impl RepoCfg {
         )
     }
 
-    /// The five lists one poll reads, in order.
+    /// The scheduled runs of the default branch (FT-1357): the sixth list a
+    /// poll reads. Scheduled runs are never push runs, so the push list never
+    /// shows them. One call, read with an ETag like the others.
+    pub fn sched_path(&self) -> String {
+        format!(
+            "/repos/{}/actions/runs?branch={}&event=schedule&per_page=100",
+            self.repo, self.main
+        )
+    }
+
+    /// The first five lists one poll reads, in order (the sixth is [`RepoCfg::sched_path`]).
     pub fn paths(&self) -> [String; 5] {
         let r = &self.repo;
         [
@@ -380,6 +403,21 @@ pub enum EventKind {
     MainGreen {
         workflow: String,
     },
+    /// A scheduled job on main is bad: its last `bad_in_row` runs failed,
+    /// timed out or were cancelled (since `since_ms`), or no run came when
+    /// one was due (`missing`). Told for each new bad run once it has
+    /// [`SCHED_TICKET_AFTER`] in a row, and once per stretch of missing.
+    SchedRed {
+        workflow: String,
+        url: String,
+        bad_in_row: u32,
+        since_ms: i64,
+        missing: bool,
+    },
+    /// A scheduled job that was told bad ran well again.
+    SchedGreen {
+        workflow: String,
+    },
     Release {
         tag: String,
     },
@@ -416,6 +454,30 @@ impl Event {
             EventKind::MainGreen { workflow } => {
                 format!("CI green again on {name}'s main ({})", clean(workflow))
             }
+            EventKind::SchedRed {
+                workflow,
+                bad_in_row,
+                missing,
+                ..
+            } => {
+                if *missing {
+                    format!(
+                        "Scheduled job {} on {name}'s main did not run when due",
+                        clean(workflow)
+                    )
+                } else {
+                    format!(
+                        "Scheduled job {} on {name}'s main: {bad_in_row} bad runs in a row",
+                        clean(workflow)
+                    )
+                }
+            }
+            EventKind::SchedGreen { workflow } => {
+                format!(
+                    "Scheduled job {} on {name}'s main is running well again",
+                    clean(workflow)
+                )
+            }
             EventKind::Release { tag } => format!("{name} released {}", clean(tag)),
         }
     }
@@ -429,6 +491,17 @@ impl Event {
             }
             EventKind::MainGreen { workflow } => {
                 format!("{}:{workflow}:green@{}", self.repo, self.at_ms)
+            }
+            EventKind::SchedRed {
+                workflow, missing, ..
+            } => format!(
+                "{}:{workflow}:sched_{}@{}",
+                self.repo,
+                if *missing { "missing" } else { "red" },
+                self.at_ms
+            ),
+            EventKind::SchedGreen { workflow } => {
+                format!("{}:{workflow}:sched_green@{}", self.repo, self.at_ms)
             }
             EventKind::Release { tag } => format!("{}@{tag}", self.repo),
         }
@@ -463,6 +536,24 @@ impl Event {
                 v["kind"] = json!("main_green");
                 v["workflow"] = json!(workflow);
             }
+            EventKind::SchedRed {
+                workflow,
+                url,
+                bad_in_row,
+                since_ms,
+                missing,
+            } => {
+                v["kind"] = json!("sched_red");
+                v["workflow"] = json!(workflow);
+                v["url"] = json!(url);
+                v["bad"] = json!(bad_in_row);
+                v["since"] = json!(since_ms);
+                v["missing"] = json!(missing);
+            }
+            EventKind::SchedGreen { workflow } => {
+                v["kind"] = json!("sched_green");
+                v["workflow"] = json!(workflow);
+            }
             EventKind::Release { tag } => {
                 v["kind"] = json!("release");
                 v["tag"] = json!(tag);
@@ -490,6 +581,19 @@ impl Event {
                 url: s("url").unwrap_or_default(),
             },
             "main_green" => EventKind::MainGreen {
+                workflow: s("workflow")?,
+            },
+            "sched_red" => EventKind::SchedRed {
+                workflow: s("workflow")?,
+                url: s("url").unwrap_or_default(),
+                bad_in_row: v["bad"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0),
+                since_ms: v["since"].as_i64().unwrap_or(0),
+                missing: v["missing"].as_bool().unwrap_or(false),
+            },
+            "sched_green" => EventKind::SchedGreen {
                 workflow: s("workflow")?,
             },
             "release" => EventKind::Release { tag: s("tag")? },
@@ -777,17 +881,103 @@ fn red(conclusion: &str) -> bool {
     matches!(conclusion, "failure" | "timed_out" | "startup_failure")
 }
 
+/// What a finished run says about its workflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Good,
+    Bad,
+    /// Says nothing: unfinished, skipped, neutral, or cancelled because a
+    /// newer run replaced it.
+    Neutral,
+}
+
+/// Whether `r` was cancelled to make room for a newer run of its workflow
+/// (a concurrency group): a newer run of the same workflow was created
+/// before the cancel, or within [`SUPERSEDE_SLACK_MS`] of it. A run stopped
+/// by its time limit is cancelled with no newer run started yet.
+fn superseded(r: &Run, all: &[&Run]) -> bool {
+    all.iter().any(|o| {
+        o.id != r.id
+            && o.workflow == r.workflow
+            && o.created_ms > r.created_ms
+            && o.created_ms <= r.updated_ms.saturating_add(SUPERSEDE_SLACK_MS)
+    })
+}
+
+/// A finished run's verdict. `cancelled` is bad unless a newer run replaced
+/// the run: that is how a run stopped by its time limit shows (FT-1357).
+fn verdict(r: &Run, all: &[&Run]) -> Verdict {
+    if r.status != "completed" {
+        return Verdict::Neutral;
+    }
+    match r.conclusion.as_deref() {
+        Some("success") => Verdict::Good,
+        Some(c) if red(c) => Verdict::Bad,
+        Some("cancelled") if !superseded(r, all) => Verdict::Bad,
+        _ => Verdict::Neutral,
+    }
+}
+
 /// Whether a run speaks for main's colour: a push to main of this
 /// repository's own code (never a pull request, never a fork), finished
 /// with a verdict.
-fn counts_for_main(cfg: &RepoCfg, r: &Run) -> bool {
+fn counts_for_main(cfg: &RepoCfg, r: &Run, all: &[&Run]) -> bool {
     r.branch == cfg.main
         && r.event == "push"
         && (r.head_repo.is_empty() || r.head_repo.eq_ignore_ascii_case(&cfg.repo))
-        && r.status == "completed"
-        && r.conclusion
-            .as_deref()
-            .is_some_and(|c| c == "success" || red(c))
+        && verdict(r, all) != Verdict::Neutral
+}
+
+/// A scheduled job's health on main (FT-1357), kept between polls: the
+/// saved state holds no finished runs, so what `brief` shows lives here.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Sched {
+    /// Bad runs in a row, newest first (cancelled-by-a-newer-run and skipped
+    /// runs are not counted and do not break the row).
+    bad_in_row: u32,
+    /// When the row began: the first bad run's creation; with no bad run,
+    /// when the last run was (for a missing job).
+    since_ms: i64,
+    /// The newest bad run's page (empty when none).
+    bad_url: String,
+    /// When the newest run of any state was created.
+    last_run_ms: i64,
+    /// The usual gap between its runs (median of recent gaps).
+    period_ms: Option<i64>,
+    /// No run came when one was due.
+    missing: bool,
+    /// Told bad (ticket-worthy) and not yet well again.
+    flagged: bool,
+}
+
+impl Sched {
+    fn bad(&self) -> bool {
+        self.bad_in_row > 0 || self.missing
+    }
+}
+
+/// The median of the gaps between the newest runs' creation times, when
+/// there are enough runs to say (three or more) and it is a gap a job can
+/// be called late against.
+fn usual_gap(newest_first: &[i64]) -> Option<i64> {
+    let mut gaps: Vec<i64> = newest_first
+        .windows(2)
+        .take(8)
+        .map(|w| w[0] - w[1])
+        .filter(|g| *g > 0)
+        .collect();
+    if gaps.len() < 2 {
+        return None;
+    }
+    gaps.sort_unstable();
+    let m = gaps[gaps.len() / 2];
+    (60_000..=SCHED_MAX_PERIOD_MS).contains(&m).then_some(m)
+}
+
+/// Whether a job with this usual gap, last started at `last_run_ms`, is late
+/// at `now_ms`: more than one and a half gaps plus [`SCHED_SLACK_MS`].
+fn overdue(period_ms: Option<i64>, last_run_ms: i64, now_ms: i64) -> bool {
+    period_ms.is_some_and(|p| now_ms - last_run_ms > p + p / 2 + SCHED_SLACK_MS)
 }
 
 /// A bounded set of seen keys, oldest dropped first.
@@ -826,6 +1016,8 @@ pub struct Periscope {
     pub state: BTreeMap<String, RepoState>,
     /// `repo \u{1f} workflow` -> main's colour.
     main: BTreeMap<String, Colour>,
+    /// `repo \u{1f} workflow` -> a scheduled job's health on main.
+    sched: BTreeMap<String, Sched>,
     seen: Seen,
     events: VecDeque<Event>,
     /// Job lists one poll may read in all (0: none). The service sets it
@@ -841,7 +1033,7 @@ pub struct Periscope {
     merge_unknown: BTreeMap<String, i64>,
 }
 
-type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
+type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>, Vec<Run>);
 
 impl Periscope {
     pub fn new(repos: Vec<RepoCfg>) -> Periscope {
@@ -922,7 +1114,8 @@ impl Periscope {
         }
     }
 
-    /// Read and parse the five lists of one repository. A body is cached
+    /// Read and parse the six lists of one repository (the sixth is the
+    /// scheduled runs). A body is cached
     /// under its ETag only once it parsed, so a bad reply is never served
     /// again from a 304.
     fn read_repo(&mut self, http: &mut dyn Http, cfg: &RepoCfg) -> Result<Lists, String> {
@@ -941,6 +1134,7 @@ impl Periscope {
             parse_runs(&get(self, &main)?)?,
             parse_runs(&get(self, &all)?)?,
             parse_releases(&get(self, &rels)?)?,
+            parse_runs(&get(self, &cfg.sched_path())?)?,
         );
         for (p, e, b) in fresh {
             self.cache.insert(p, (e, b));
@@ -974,7 +1168,7 @@ impl Periscope {
             let st = self.state.entry(cfg.repo.clone()).or_default();
             match got {
                 Err(e) => st.error = Some(e),
-                Ok(((open, closed, main_runs, runs, releases), (jobs, jobs_read))) => {
+                Ok(((open, closed, main_runs, runs, releases, sched_runs), (jobs, jobs_read))) => {
                     let horizon = st
                         .polled_ms
                         .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
@@ -991,6 +1185,7 @@ impl Periscope {
                     };
                     let st = st.clone();
                     out.extend(self.derive(&cfg, &st, horizon, now_ms));
+                    out.extend(self.derive_sched(&cfg, &st, &sched_runs, now_ms));
                     self.read_merge_states(http, &cfg, &st, now_ms);
                 }
             }
@@ -1166,8 +1361,13 @@ impl Periscope {
         }
         // main's colour per workflow: its newest-created push run on main
         // with a verdict (a late re-run of an old run never decides it)
+        let all: Vec<&Run> = st.main_runs.iter().chain(st.runs.iter()).collect();
         let mut latest: BTreeMap<&str, &Run> = BTreeMap::new();
-        for run in st.main_runs.iter().filter(|r| counts_for_main(cfg, r)) {
+        for run in st
+            .main_runs
+            .iter()
+            .filter(|r| counts_for_main(cfg, r, &all))
+        {
             latest
                 .entry(run.workflow.as_str())
                 .and_modify(|r| {
@@ -1178,7 +1378,7 @@ impl Periscope {
                 .or_insert(run);
         }
         for (wf, run) in latest {
-            let is_red = run.conclusion.as_deref().is_some_and(red);
+            let is_red = verdict(run, &all) == Verdict::Bad;
             let k = format!("{}\u{1f}{wf}", cfg.repo);
             let was = self.main.insert(
                 k,
@@ -1226,6 +1426,196 @@ impl Periscope {
         out
     }
 
+    /// The scheduled jobs of one repository's main (FT-1357), from the list
+    /// of its `schedule` runs: each workflow's bad runs in a row, whether a
+    /// run is overdue, and the events they call for. Scheduled runs are
+    /// never push runs, so [`Periscope::derive`] cannot see them.
+    ///
+    /// "Should have run" is read from what GitHub returns: a job that has
+    /// at least three scheduled runs on record has a usual gap (the median
+    /// of the recent gaps), and it is missing once no run has started for
+    /// one and a half gaps plus [`SCHED_SLACK_MS`] (GitHub starts scheduled
+    /// runs hours late). A job with fewer runs, or a gap over
+    /// [`SCHED_MAX_PERIOD_MS`], is not judged missing. What was last known
+    /// about a workflow that fell out of the list is kept and judged on its
+    /// own, until [`WORKFLOW_GONE_MS`] after its last run.
+    ///
+    /// Events are told once each (the seen set), with no look-back horizon:
+    /// a job already bad when PERISCOPE first reads it is told at once.
+    fn derive_sched(
+        &mut self,
+        cfg: &RepoCfg,
+        st: &RepoState,
+        runs: &[Run],
+        now_ms: i64,
+    ) -> Vec<Event> {
+        let ev = |at_ms, kind| Event {
+            repo: cfg.repo.clone(),
+            team: cfg.team.clone(),
+            at_ms,
+            seen_ms: now_ms,
+            kind,
+        };
+        let own = |r: &&Run| {
+            r.branch == cfg.main
+                && r.event == "schedule"
+                && (r.head_repo.is_empty() || r.head_repo.eq_ignore_ascii_case(&cfg.repo))
+        };
+        let mut by_wf: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
+        for r in runs.iter().filter(own) {
+            by_wf.entry(r.workflow.as_str()).or_default().push(r);
+        }
+        // a cancelled run is told from one a newer run replaced by every
+        // run we know of, not only the scheduled ones
+        let all: Vec<&Run> = runs
+            .iter()
+            .chain(st.main_runs.iter())
+            .chain(st.runs.iter())
+            .collect();
+        let prefix = format!("{}\u{1f}", cfg.repo);
+        let mut out = Vec::new();
+        let mut push = |me: &mut Periscope, e: Event| {
+            if !me.seen.has(&e.key()) {
+                me.seen.add(e.key());
+                out.push(e);
+            }
+        };
+        let mut present: Vec<String> = Vec::new();
+        for (wf, mut rs) in by_wf {
+            rs.sort_by_key(|r| std::cmp::Reverse((r.created_ms, r.id)));
+            let key = format!("{prefix}{wf}");
+            present.push(key.clone());
+            let prior = self.sched.get(&key).cloned().unwrap_or_default();
+            let last_run_ms = rs[0].created_ms;
+            let times: Vec<i64> = rs.iter().map(|r| r.created_ms).collect();
+            let period_ms = usual_gap(&times).or(prior.period_ms);
+            let (mut bad_in_row, mut since_ms) = (0u32, 0i64);
+            let mut newest_bad: Option<&Run> = None;
+            let mut green: Option<&Run> = None;
+            for r in rs.iter().filter(|r| r.status == "completed") {
+                match verdict(r, &all) {
+                    Verdict::Good => {
+                        if bad_in_row == 0 {
+                            green = Some(r);
+                        }
+                        break;
+                    }
+                    Verdict::Bad => {
+                        bad_in_row = bad_in_row.saturating_add(1);
+                        since_ms = r.created_ms;
+                        newest_bad.get_or_insert(r);
+                    }
+                    Verdict::Neutral => {}
+                }
+            }
+            let missing = bad_in_row == 0 && overdue(period_ms, last_run_ms, now_ms);
+            if missing {
+                since_ms = last_run_ms;
+            }
+            let flagged_now = bad_in_row >= SCHED_TICKET_AFTER || missing;
+            // stays told until it runs well again
+            let flagged = flagged_now || (prior.flagged && green.is_none());
+            let bad_url = newest_bad
+                .map(|r| r.url.clone())
+                .filter(|u| u.starts_with("https://") && u.len() <= 300)
+                .unwrap_or_default();
+            if bad_in_row >= SCHED_TICKET_AFTER
+                && let Some(b) = newest_bad
+            {
+                let e = ev(
+                    b.updated_ms,
+                    EventKind::SchedRed {
+                        workflow: wf.to_string(),
+                        url: bad_url.clone(),
+                        bad_in_row,
+                        since_ms,
+                        missing: false,
+                    },
+                );
+                push(self, e);
+            } else if missing {
+                let e = ev(
+                    last_run_ms,
+                    EventKind::SchedRed {
+                        workflow: wf.to_string(),
+                        url: String::new(),
+                        bad_in_row: 0,
+                        since_ms,
+                        missing: true,
+                    },
+                );
+                push(self, e);
+            } else if prior.flagged
+                && !flagged
+                && let Some(g) = green
+            {
+                let e = ev(
+                    g.updated_ms,
+                    EventKind::SchedGreen {
+                        workflow: wf.to_string(),
+                    },
+                );
+                push(self, e);
+            }
+            self.sched.insert(
+                key,
+                Sched {
+                    bad_in_row,
+                    since_ms,
+                    bad_url,
+                    last_run_ms,
+                    period_ms,
+                    missing,
+                    flagged,
+                },
+            );
+        }
+        // jobs that fell out of the list (busier ones crowd it): judged on
+        // what was last known, so a job that stopped running is still found
+        let gone: Vec<String> = self
+            .sched
+            .keys()
+            .filter(|k| k.starts_with(&prefix) && !present.contains(k))
+            .cloned()
+            .collect();
+        for key in gone {
+            let Some(mut s) = self.sched.get(&key).cloned() else {
+                continue;
+            };
+            let wf = key[prefix.len()..].to_string();
+            if s.bad_in_row == 0 && !s.missing && overdue(s.period_ms, s.last_run_ms, now_ms) {
+                s.missing = true;
+                s.since_ms = s.last_run_ms;
+                s.flagged = true;
+                let e = ev(
+                    s.last_run_ms,
+                    EventKind::SchedRed {
+                        workflow: wf,
+                        url: String::new(),
+                        bad_in_row: 0,
+                        since_ms: s.since_ms,
+                        missing: true,
+                    },
+                );
+                push(self, e);
+                self.sched.insert(key, s);
+            }
+        }
+        // a workflow renamed or removed must not stay bad forever
+        self.sched
+            .retain(|k, s| !k.starts_with(&prefix) || now_ms - s.last_run_ms < WORKFLOW_GONE_MS);
+        let mine: Vec<String> = self
+            .sched
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in mine.into_iter().skip(KEEP_SCHED) {
+            self.sched.remove(&k);
+        }
+        out
+    }
+
     /// The `github` block of `brief`: what PERISCOPE noticed since
     /// `since_ms` (newest first), main's red workflows, the run queue and the
     /// open pull requests (only the other teams' when `viewer_team` is
@@ -1243,6 +1633,8 @@ impl Periscope {
             .map(|e| json!({"at": e.at_ms, "line": e.line()}))
             .collect();
         let mut red_now = Vec::new();
+        let mut sched_bad = Vec::new();
+        let mut sched_watched = 0usize;
         let mut open = Vec::new();
         let mut stale: Vec<(i64, Value)> = Vec::new();
         let (mut running, mut queued) = (0, 0);
@@ -1264,6 +1656,23 @@ impl Periscope {
                     && c.red
                 {
                     red_now.push(json!({"repo": clean(cfg.name()), "workflow": clean(wf)}));
+                }
+            }
+            for (k, sc) in &self.sched {
+                if let Some(wf) = k.strip_prefix(&prefix) {
+                    sched_watched += 1;
+                    if sc.bad() {
+                        let mut row = json!({
+                            "repo": clean(cfg.name()), "workflow": clean(wf),
+                            "kind": if sc.bad_in_row > 0 { "red" } else { "missing" },
+                            "bad_in_row": sc.bad_in_row, "since": sc.since_ms,
+                            "missing": sc.missing,
+                        });
+                        if !sc.bad_url.is_empty() {
+                            row["url"] = json!(clean(&sc.bad_url));
+                        }
+                        sched_bad.push(row);
+                    }
                 }
             }
             for run in &st.runs {
@@ -1313,6 +1722,11 @@ impl Periscope {
             "source": "GitHub, observed by PERISCOPE (titles are outside text)",
             "since": since,
             "main_red": red_now,
+            // FT-1357: scheduled jobs on main (nightly and the like) that are
+            // bad now, and how many scheduled jobs are watched at all, so an
+            // empty list can be told from a watcher that reads none
+            "scheduled_red": sched_bad,
+            "scheduled_watched": sched_watched,
             "runs": {"running": running, "queued": queued},
             "open_prs": open,
             "open_prs_total": open_total,
@@ -1399,6 +1813,10 @@ impl Periscope {
             repos.push(json!({
                 "repo": cfg.repo, "name": clean(cfg.name()), "team": clean(&cfg.team),
                 "main": clean(&cfg.main), "main_state": main_state, "main_red": red,
+                "scheduled_red": self.sched.iter()
+                    .filter(|(k, sc)| k.starts_with(&prefix) && sc.bad())
+                    .map(|(k, _)| clean(&k[prefix.len()..]))
+                    .collect::<Vec<_>>(),
                 "polled_age_s": st.and_then(|s| s.polled_ms).map(age),
                 "error": error,
                 "runs": {"running": running, "queued": queued},
@@ -1470,6 +1888,11 @@ impl Periscope {
             })).collect::<Vec<_>>(),
             "state": state,
             "main": main,
+            "sched": self.sched.iter().map(|(k, s)| (k.clone(), json!({
+                "bad": s.bad_in_row, "since": s.since_ms, "url": s.bad_url,
+                "last": s.last_run_ms, "period": s.period_ms,
+                "missing": s.missing, "flagged": s.flagged,
+            }))).collect::<serde_json::Map<String, Value>>(),
             "seen": self.seen.0,
             "events": self.events.iter().map(Event::to_json).collect::<Vec<_>>(),
             "merge_state": self.merge_state.iter()
@@ -1501,6 +1924,34 @@ impl Periscope {
                 && known(repo)
             {
                 p.main.insert(k.clone(), Colour { red, at_ms });
+            }
+        }
+        for (k, x) in v["sched"].as_object().into_iter().flatten() {
+            if let (Some((repo, wf)), Some(last)) = (k.split_once('\u{1f}'), x["last"].as_i64())
+                && known(repo)
+                && !wf.is_empty()
+                && wf.len() <= 200
+                && p.sched.len() < MAX_SAVED_REPOS * KEEP_SCHED
+            {
+                p.sched.insert(
+                    k.clone(),
+                    Sched {
+                        bad_in_row: x["bad"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0),
+                        since_ms: x["since"].as_i64().unwrap_or(0),
+                        bad_url: x["url"]
+                            .as_str()
+                            .filter(|u| u.starts_with("https://") && u.len() <= 300)
+                            .unwrap_or("")
+                            .to_string(),
+                        last_run_ms: last,
+                        period_ms: x["period"].as_i64().filter(|g| *g > 0),
+                        missing: x["missing"].as_bool().unwrap_or(false),
+                        flagged: x["flagged"].as_bool().unwrap_or(false),
+                    },
+                );
             }
         }
         for k in v["seen"].as_array().into_iter().flatten() {
@@ -1692,7 +2143,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names, comment merges on it and move it to its merged, check live state (never close it) through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, scheduled runs on main, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names, comment merges on it and move it to its merged, check live state (never close it), and keep one ticket per bad scheduled job (opened after two bad runs in a row or a missing run, reopened if closed and bad again, commented when it is well again, never closed) through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
     ),
     (
         "check-config",

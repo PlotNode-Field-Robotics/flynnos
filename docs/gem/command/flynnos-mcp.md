@@ -118,7 +118,7 @@ With `plan` or `apply` in `--allow-tools`, this lists the only kinds of change t
 - Every name must be a known op kind. Give the flag once. It is refused without `plan` or `apply` in `--allow-tools`.
 
 ```
-restrict,from="192.0.2.10",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope --read-only false --allow-tools brief,get,comment,plan,apply --allow-ops link" ssh-ed25519 AAAA... flynnos-periscope
+restrict,from="192.0.2.10",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope --read-only false --allow-tools brief,find,get,comment,plan,apply --allow-ops link,update,create,reopen" ssh-ed25519 AAAA... flynnos-periscope
 ```
 
 ### --shortcut

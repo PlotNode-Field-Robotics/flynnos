@@ -54,10 +54,15 @@ pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
 /// The most job lists one poll reads, whatever the headroom.
 pub const MAX_JOB_READS: usize = 10;
 
+/// The lists one poll reads per repository: open and closed pull requests,
+/// main's push runs, all recent runs, releases, and (FT-1357) main's
+/// scheduled runs.
+pub const LISTS_PER_POLL: u64 = 6;
+
 /// Requests an hour for `repos` repositories polled every `interval_s`
-/// seconds: five lists per repository per poll, rounded up.
+/// seconds: [`LISTS_PER_POLL`] lists per repository per poll, rounded up.
 pub fn requests_per_hour(repos: usize, interval_s: u64) -> u64 {
-    (repos as u64 * 5 * 3600).div_ceil(interval_s.max(1))
+    (repos as u64 * LISTS_PER_POLL * 3600).div_ceil(interval_s.max(1))
 }
 
 /// Which token a repository is read with.
@@ -440,24 +445,24 @@ impl Config {
     }
 
     /// The rate cap, for all tokens together (they may share one account's
-    /// pool): every repository x 5 lists x polls an hour must stay within
+    /// pool): every repository x 6 lists x polls an hour must stay within
     /// [`MAX_REQUESTS_PER_HOUR`].
     pub fn check_rate(&self) -> Result<(), String> {
         let n = self.repos.len();
         let rate = requests_per_hour(n, self.poll_spacing_s());
         if rate > MAX_REQUESTS_PER_HOUR {
-            let min_interval = (n as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
+            let min_interval = (n as u64 * LISTS_PER_POLL * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
             if let Some(w) = &self.webhook {
                 return Err(format!(
                     "{n} repositories polled as often as every {}s (`[webhook] min_gap_s`) is \
-                     {rate} requests an hour (5 lists each, all tokens together), over the \
+                     {rate} requests an hour (6 lists each, all tokens together), over the \
                      limit of {MAX_REQUESTS_PER_HOUR}; use `min_gap_s` of {min_interval} or \
                      more (and `interval_s` at least that), or fewer repositories",
                     w.min_gap_s
                 ));
             }
             return Err(format!(
-                "{n} repositories every {}s is {rate} requests an hour (5 lists each, all \
+                "{n} repositories every {}s is {rate} requests an hour (6 lists each, all \
                  tokens together), over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` \
                  of {min_interval} or more, or fewer repositories",
                 self.interval_s
@@ -506,7 +511,7 @@ impl Config {
     }
 
     /// Job lists all repositories together may read per interval: what the
-    /// rate cap leaves after the five lists per repository, at most
+    /// rate cap leaves after the six lists per repository, at most
     /// [`MAX_JOB_READS`]. So adding jobs never makes a config the cap
     /// accepted send more than the cap.
     pub fn job_budget(&self) -> usize {
@@ -780,18 +785,18 @@ token_file = "/etc/flynnos/secrets/github-readonly"
 
     #[test]
     fn too_many_requests_an_hour_is_refused_with_a_clear_message() {
-        // 20 repos x 5 lists x 60 polls an hour = 6000: over the limit
+        // 20 repos x 6 lists x 60 polls an hour = 7200: over the limit
         let many: String = (0..20).map(|i| format!("\"o/r{i}\" = \"t\"\n")).collect();
         let head = "state_dir = \"/x\"\ntoken_file = \"/y\"\n";
         let at = |interval: u64| format!("interval_s = {interval}\n{head}[repos]\n{many}");
         let e = Config::parse(&at(60)).unwrap_err();
-        assert!(e.contains("6000 requests an hour"), "{e}");
-        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
-        // exactly at the limit is fine: 20 x 5 x 3600 / 90 = 4000
-        assert!(Config::parse(&at(90)).is_ok());
-        assert!(Config::parse(&at(89)).is_err());
-        assert_eq!(requests_per_hour(1, 30), 600);
-        assert_eq!(requests_per_hour(2, 60), 600);
+        assert!(e.contains("7200 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 108 or more"), "{e}");
+        // exactly at the limit is fine: 20 x 6 x 3600 / 108 = 4000
+        assert!(Config::parse(&at(108)).is_ok());
+        assert!(Config::parse(&at(107)).is_err());
+        assert_eq!(requests_per_hour(1, 30), 720);
+        assert_eq!(requests_per_hour(2, 60), 720);
     }
 
     const TWO: &str = r#"

@@ -2,13 +2,16 @@
 //!
 //! The door is a child process speaking MCP on its stdio, normally `ssh` to
 //! this machine's own sshd with a key whose forced command is `flynnos-mcp
-//! --data … --agent periscope --allow-tools brief,get,comment,plan,apply
-//! --allow-ops link,update` (a narrow door, FT-452: the server refuses
-//! anything else; `update` is for the one move of FT-1123). So PERISCOPE opens no listener (RL-57), it
-//! never touches the store itself, and every write goes through the normal
-//! write path stamped with its own agent name. It sends only `brief` (for a
-//! session), `get`, `comment`, and a `plan` of one `link` or one `update`
-//! op (a status move, never a close) with its `apply`.
+//! --data … --agent periscope --allow-tools brief,find,get,comment,plan,apply
+//! --allow-ops link,update,create,reopen` (a narrow door, FT-452: the server
+//! refuses anything else; `update` is for the one move of FT-1123, `create`
+//! and `reopen` for the ticket of a scheduled job, FT-1357). So PERISCOPE
+//! opens no listener (RL-57), it never touches the store itself, and every
+//! write goes through the normal write path stamped with its own agent name.
+//! It sends only `brief` (for a session), `find` (the tickets of scheduled
+//! jobs, by their key), `get`, `comment`, and a `plan` of one `link`,
+//! `update`, `create` or `reopen` op (a status move, never a close) with its
+//! `apply`.
 //!
 //! The outbox lives in `state_dir/outbox.json` (mode 0640): new writes are
 //! queued right after each poll, and the queue is sent after it, a bounded
@@ -83,6 +86,168 @@ fn judge(body: &Value, session: &mut Option<String>) -> Outcome {
     calls::refused(body)
 }
 
+/// A scheduled job's ticket as found.
+struct Found {
+    id: String,
+    version: String,
+    open: bool,
+}
+
+/// The ticket of the job `key`, open ones first, then closed ones (a closed
+/// ticket is not "already ticketed": the job may be bad again, FT-1328). The
+/// search is paged and must add up to the total it reports, or nothing is
+/// decided: a half-read list could make a second ticket.
+fn locate(
+    door: &mut dyn Door,
+    session: &mut Option<String>,
+    key: &str,
+) -> Result<Option<Found>, Outcome> {
+    for state in ["open", "closed"] {
+        let mut rows: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut total = None;
+        for page in 0..50 {
+            let args = with_session(
+                calls::find_sched(state, cursor.as_deref()),
+                session.as_deref(),
+            );
+            let r = match door.call("find", args) {
+                Ok(r) => r,
+                Err(_) => return Err(Outcome::Unreachable),
+            };
+            if r.is_error {
+                return Err(judge(&r.body, session));
+            }
+            let (got, next, t) = calls::find_page(&r.body);
+            if page == 0 {
+                total = t;
+            }
+            rows.extend(got);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        // an unfinished or unaccounted search decides nothing: try again later
+        if cursor.is_some() || total.is_some_and(|t| t != rows.len() as u64) {
+            return Err(Outcome::Unreachable);
+        }
+        if let Some((id, version)) = calls::with_key(&rows, key) {
+            return Ok(Some(Found {
+                id,
+                version,
+                open: state == "open",
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Plan, then apply, one op under `key`.
+fn write_op(
+    door: &mut dyn Door,
+    session: &mut Option<String>,
+    plan: Value,
+    key: &str,
+) -> Result<(), Outcome> {
+    let plan = match door.call("plan", with_session(plan, session.as_deref())) {
+        Ok(r) => r,
+        Err(_) => return Err(Outcome::Unreachable),
+    };
+    let Some(id) = plan.body["plan_id"].as_str().filter(|_| !plan.is_error) else {
+        return Err(judge(&plan.body, session));
+    };
+    match door.call(
+        "apply",
+        with_session(calls::apply(id, key), session.as_deref()),
+    ) {
+        Ok(r) if !r.is_error => Ok(()),
+        Ok(r) => Err(judge(&r.body, session)),
+        Err(_) => Err(Outcome::Unreachable),
+    }
+}
+
+/// One comment under `key`.
+fn comment_on(
+    door: &mut dyn Door,
+    session: &mut Option<String>,
+    ticket: &str,
+    body: &str,
+    key: &str,
+) -> Result<(), Outcome> {
+    match door.call(
+        "comment",
+        with_session(calls::comment(ticket, body, key), session.as_deref()),
+    ) {
+        Ok(r) if !r.is_error => Ok(()),
+        Ok(r) => Err(judge(&r.body, session)),
+        Err(_) => Err(Outcome::Unreachable),
+    }
+}
+
+/// A scheduled job gone bad: its one ticket is made, reopened or commented.
+fn sched_bad(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -> Outcome {
+    let Write::SchedBad {
+        repo,
+        workflow,
+        bad_in_row,
+        since_ms,
+        missing,
+        url,
+    } = &p.write
+    else {
+        return Outcome::Done;
+    };
+    let key = crate::ledger::sched_key(repo, workflow);
+    let found = match locate(door, session, &key) {
+        Ok(f) => f,
+        Err(o) => return o,
+    };
+    let comment = crate::ledger::sched_bad_comment(*bad_in_row, *since_ms, *missing, url);
+    let done = match found {
+        None => {
+            let subject = crate::ledger::sched_subject(repo, workflow, *missing);
+            let body =
+                crate::ledger::sched_body(repo, workflow, *bad_in_row, *since_ms, *missing, url);
+            write_op(
+                door,
+                session,
+                calls::plan_create(&subject, &body),
+                &format!("{}:create", p.key),
+            )
+        }
+        Some(f) if f.open => comment_on(door, session, &f.id, &comment, &format!("{}:c", p.key)),
+        Some(f) => write_op(
+            door,
+            session,
+            calls::plan_reopen(&f.id, &f.version),
+            &format!("{}:reopen", p.key),
+        )
+        .and_then(|()| comment_on(door, session, &f.id, &comment, &format!("{}:c", p.key))),
+    };
+    done.map_or_else(|o| o, |()| Outcome::Done)
+}
+
+/// A scheduled job well again: a comment on its open ticket, if it has one.
+fn sched_green(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -> Outcome {
+    let Write::SchedGreen { repo, workflow } = &p.write else {
+        return Outcome::Done;
+    };
+    let key = crate::ledger::sched_key(repo, workflow);
+    match locate(door, session, &key) {
+        Ok(Some(f)) if f.open => comment_on(
+            door,
+            session,
+            &f.id,
+            crate::ledger::SCHED_GREEN_COMMENT,
+            &p.key,
+        )
+        .map_or_else(|o| o, |()| Outcome::Done),
+        Ok(_) => Outcome::Done,
+        Err(o) => o,
+    }
+}
+
 /// Send one write.
 pub fn send_one(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -> Outcome {
     let s = session.clone();
@@ -142,6 +307,8 @@ pub fn send_one(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) 
                 Err(_) => Outcome::Unreachable,
             }
         }
+        Write::SchedBad { .. } => sched_bad(door, session, p),
+        Write::SchedGreen { .. } => sched_green(door, session, p),
         Write::Comment { ticket, body } => {
             match call("comment", calls::comment(ticket, body, &p.key)) {
                 Ok(r) if !r.is_error => Outcome::Done,
@@ -558,5 +725,307 @@ mod tests {
         let o = load_outbox(&cfg, 0);
         assert_eq!(o.pending().next().unwrap().key, "link:FT-3:example/app#4");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- scheduled jobs (FT-1357) --------------------------------------
+
+    /// A door that holds the tickets of scheduled jobs: `find` answers by
+    /// state, `plan` and `apply` and `comment` just say yes. Records calls.
+    #[derive(Default)]
+    struct SchedDoor {
+        calls: Vec<(String, Value)>,
+        open: Vec<Value>,
+        closed: Vec<Value>,
+        /// What `counts.total` says (the real row count when `None`).
+        total: Option<u64>,
+        /// Hand the open rows out one at a time, with a cursor.
+        paged: bool,
+    }
+
+    fn row(id: &str, key: &str, v: u32) -> Value {
+        json!({"id": id, "v": format!("v:{v}"),
+               "body": format!("some text\nperiscope-key: {key}\nmore")})
+    }
+
+    impl Door for SchedDoor {
+        fn call(&mut self, tool: &str, args: Value) -> Result<Reply, DoorError> {
+            self.calls.push((tool.to_string(), args.clone()));
+            let body = match tool {
+                "find" => {
+                    let q = &args["queries"][0];
+                    let rows = if q["state"] == "open" {
+                        &self.open
+                    } else {
+                        &self.closed
+                    };
+                    let (page, next) = if self.paged && q["state"] == "open" {
+                        match q["cursor"].as_str() {
+                            None => (rows[..1].to_vec(), Some("c1")),
+                            Some(_) => (rows[1..].to_vec(), None),
+                        }
+                    } else {
+                        (rows.clone(), None)
+                    };
+                    let mut r = json!({"rows": page,
+                        "counts": {"total": self.total.unwrap_or(rows.len() as u64)}});
+                    if let Some(n) = next {
+                        r["next_cursor"] = json!(n);
+                    }
+                    json!({"results": [r]})
+                }
+                "plan" => json!({"plan_id": "pl-1"}),
+                _ => json!({"data": {}}),
+            };
+            Ok(Reply {
+                body,
+                is_error: false,
+            })
+        }
+    }
+
+    fn bad(workflow: &str) -> Pending {
+        Pending {
+            key: "sched:example/app:nightly:red@5".into(),
+            write: Write::SchedBad {
+                repo: "example/app".into(),
+                workflow: workflow.into(),
+                bad_in_row: 3,
+                since_ms: 1_767_000_000_000,
+                missing: false,
+                url: "https://example.invalid/run/3".into(),
+            },
+            tries: 0,
+            since_ms: 0,
+            next_ms: 0,
+        }
+    }
+
+    fn tools(d: &SchedDoor) -> Vec<&str> {
+        d.calls.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[test]
+    fn a_job_with_no_ticket_gets_one_made_with_its_key_in_the_body() {
+        let mut d = SchedDoor::default();
+        let mut s = Some("s-1".to_string());
+        assert_eq!(send_one(&mut d, &mut s, &bad("nightly")), Outcome::Done);
+        // both states are searched (closed ones too), then plan and apply
+        assert_eq!(tools(&d), ["find", "find", "plan", "apply"]);
+        assert_eq!(d.calls[0].1["queries"][0]["state"], "open");
+        assert_eq!(d.calls[1].1["queries"][0]["state"], "closed");
+        let op = &d.calls[2].1["ops"][0];
+        assert_eq!(op["op"], "create");
+        assert_eq!(op["kind"], "bug");
+        assert_eq!(op["subject"], "Scheduled job red: app/nightly");
+        let body = op["body"].as_str().unwrap();
+        assert!(
+            body.contains("periscope-key: sched:example/app/nightly"),
+            "{body}"
+        );
+        assert!(body.contains("3 scheduled runs in a row"), "{body}");
+        assert_eq!(op["tags"], json!(["ci", "periscope", "github"]));
+        // only what the narrow door allows
+        for (t, _) in &d.calls {
+            assert!(["find", "plan", "apply", "comment", "get"].contains(&t.as_str()));
+        }
+        assert!(d.calls.iter().all(|(_, a)| a["session"] == "s-1"));
+    }
+
+    #[test]
+    fn a_job_with_an_open_ticket_gets_a_comment_not_a_second_ticket() {
+        let mut d = SchedDoor {
+            open: vec![
+                row("FT-7", "sched:example/app/other", 1),
+                row("FT-9", "sched:example/app/nightly", 4),
+            ],
+            ..SchedDoor::default()
+        };
+        let mut s = None;
+        assert_eq!(send_one(&mut d, &mut s, &bad("nightly")), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "comment"]);
+        assert_eq!(d.calls[1].1["id"], "FT-9");
+        assert!(
+            d.calls[1].1["body"]
+                .as_str()
+                .unwrap()
+                .contains("3 bad scheduled runs in a row")
+        );
+    }
+
+    #[test]
+    fn a_closed_ticket_is_reopened_when_the_job_is_bad_again() {
+        // FT-1328: a closed ticket must not count as "already ticketed"
+        let mut d = SchedDoor {
+            closed: vec![
+                row("FT-3", "sched:example/app/nightly", 2),
+                row("FT-12", "sched:example/app/nightly", 5),
+            ],
+            ..SchedDoor::default()
+        };
+        let mut s = None;
+        assert_eq!(send_one(&mut d, &mut s, &bad("nightly")), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "find", "plan", "apply", "comment"]);
+        let op = &d.calls[2].1["ops"][0];
+        assert_eq!(op["op"], "reopen");
+        assert_eq!(op["id"], "FT-12", "the newest ticket of the key");
+        assert_eq!(op["expected_version"], "v:5");
+        assert_eq!(d.calls[4].1["id"], "FT-12");
+        // an open ticket wins over a closed one
+        let mut d = SchedDoor {
+            open: vec![row("FT-20", "sched:example/app/nightly", 1)],
+            closed: vec![row("FT-12", "sched:example/app/nightly", 5)],
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &bad("nightly")), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "comment"]);
+        assert_eq!(d.calls[1].1["id"], "FT-20");
+    }
+
+    #[test]
+    fn the_key_is_matched_whole_and_other_text_is_never_a_key() {
+        let mut d = SchedDoor {
+            open: vec![
+                // a longer workflow name that starts the same, and prose
+                // that merely mentions the key
+                row("FT-1", "sched:example/app/nightly-2", 1),
+                json!({"id": "FT-2", "v": "v:1",
+                       "body": "see periscope-key: sched:example/app/nightly for more"}),
+            ],
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &bad("nightly")), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "find", "plan", "apply"]);
+    }
+
+    #[test]
+    fn a_search_that_does_not_add_up_decides_nothing() {
+        // the total says 2 but one row came: a ticket could be hiding
+        let mut d = SchedDoor {
+            open: vec![row("FT-1", "sched:example/app/x", 1)],
+            total: Some(2),
+            ..SchedDoor::default()
+        };
+        assert_eq!(
+            send_one(&mut d, &mut None, &bad("nightly")),
+            Outcome::Unreachable
+        );
+        assert!(!tools(&d).contains(&"plan"));
+        // paged results are followed to the end, and found on a later page
+        let mut d = SchedDoor {
+            open: vec![
+                row("FT-1", "sched:example/app/x", 1),
+                row("FT-2", "sched:example/app/nightly", 1),
+            ],
+            paged: true,
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &bad("nightly")), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "find", "comment"]);
+        assert_eq!(d.calls[1].1["queries"][0]["cursor"], "c1");
+        assert_eq!(d.calls[2].1["id"], "FT-2");
+    }
+
+    #[test]
+    fn a_job_well_again_comments_on_its_open_ticket_only() {
+        let green = Pending {
+            key: "sched:example/app:nightly:green@9".into(),
+            write: Write::SchedGreen {
+                repo: "example/app".into(),
+                workflow: "nightly".into(),
+            },
+            tries: 0,
+            since_ms: 0,
+            next_ms: 0,
+        };
+        let mut d = SchedDoor {
+            open: vec![row("FT-9", "sched:example/app/nightly", 4)],
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &green), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "comment"]);
+        assert!(
+            d.calls[1].1["body"]
+                .as_str()
+                .unwrap()
+                .contains("ran well again")
+        );
+        // no ticket, or only a closed one: nothing is written
+        for closed in [vec![], vec![row("FT-9", "sched:example/app/nightly", 4)]] {
+            let mut d = SchedDoor {
+                closed,
+                ..SchedDoor::default()
+            };
+            assert_eq!(send_one(&mut d, &mut None, &green), Outcome::Done);
+            assert_eq!(tools(&d), ["find", "find"]);
+        }
+    }
+
+    #[test]
+    fn a_bad_scheduled_event_queues_one_write_and_survives_the_outbox_file() {
+        use crate::ledger::{Outbox, writes_for};
+        let mut p = Periscope::new(vec![crate::RepoCfg::new("example/app", "core")]);
+        p.state
+            .insert("example/app".into(), crate::RepoState::default());
+        let red = Event {
+            repo: "example/app".into(),
+            team: "core".into(),
+            at_ms: 5,
+            seen_ms: 6,
+            kind: crate::EventKind::SchedRed {
+                workflow: "nightly".into(),
+                url: "https://example.invalid/run/3".into(),
+                bad_in_row: 3,
+                since_ms: 1,
+                missing: false,
+            },
+        };
+        let green = Event {
+            at_ms: 9,
+            kind: crate::EventKind::SchedGreen {
+                workflow: "nightly".into(),
+            },
+            ..red.clone()
+        };
+        let w = writes_for(&p, &[red.clone(), green.clone()], None);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, format!("sched:{}", red.key()));
+        let mut o = Outbox::default();
+        for (k, x) in w {
+            assert!(o.offer(k, x, 0).queued);
+        }
+        // a second poll's identical events add nothing
+        assert!(
+            !o.offer(format!("sched:{}", red.key()), bad("nightly").write, 1)
+                .queued
+        );
+        let back = Outbox::from_json(&serde_json::from_str(&o.to_json().to_string()).unwrap(), 0);
+        assert_eq!(back, o);
+        // the events survive state.json too
+        for e in [red, green] {
+            assert_eq!(Event::from_json(&e.to_json()), Some(e));
+        }
+    }
+
+    #[test]
+    fn the_key_and_subject_of_a_job_are_plain_whatever_github_calls_it() {
+        use crate::ledger::{sched_key, sched_subject};
+        let wf = "night\u{202e}ly run/æ\nx";
+        let k = sched_key("example/app", wf);
+        assert!(k.starts_with("sched:example/app/night"), "{k}");
+        assert!(k.bytes().all(|b| (0x20..0x7f).contains(&b)), "{k}");
+        assert_eq!(
+            sched_key("example/app", "a".repeat(500).as_str()).len(),
+            "sched:example/app/".len() + 80
+        );
+        let long = sched_subject("example/app", &"w".repeat(300), true);
+        assert_eq!(long.chars().count(), 80);
+        assert!(long.starts_with("Scheduled job missing: app/"), "{long}");
+    }
+
+    #[test]
+    fn days_are_written_in_utc() {
+        assert_eq!(crate::ledger::day_of(0), "1970-01-01");
+        assert_eq!(crate::ledger::day_of(951_868_800_000), "2000-03-01");
+        assert_eq!(crate::ledger::day_of(1_798_000_000_000 - 1), "2026-12-23");
     }
 }
