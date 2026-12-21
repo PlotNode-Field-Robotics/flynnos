@@ -335,7 +335,8 @@ fn nonzero_exit(lower: &str) -> bool {
 }
 
 /// A Python traceback frame: `File "...", line N`.
-pub fn python_frame(lower: &str) -> bool {
+pub fn python_frame(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
     let t = lower.trim_start();
     let Some(rest) = t.strip_prefix("file \"") else {
         return false;
