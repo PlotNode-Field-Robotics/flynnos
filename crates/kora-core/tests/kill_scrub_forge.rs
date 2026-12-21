@@ -2,7 +2,8 @@
 //! r202612202230-2ded0b9 (FT-1278 to FT-1286). Each test names the line it
 //! guards and the mutant it fails on. Two survivors are equivalent mutants
 //! with no test possible (FT-1279 `next_char`, FT-1282 `quoted_word`); the
-//! reasons are in the tickets. All secrets are synthetic.
+//! reasons are in the tickets. FT-1283 turned out to be a real leak, fixed in
+//! `open_quoted_word`. All secrets are synthetic.
 
 use kora_core::scrub::Scrubber;
 
@@ -51,18 +52,42 @@ fn a_secret_flag_glued_to_what_follows_takes_no_value() {
     assert!(!out.contains("hunter2pw"), "{out:?}");
 }
 
-/// `quoted_word`, `&&` after `inner.len() > 1` (FT-1283, `&&` to `||`): only
-/// a closed quoted word names the pair after it. An unclosed quote does
-/// not, so the text after it is not read as a pair.
+/// FT-1283: a secret name after an opening quote that is never closed
+/// still has its value redacted, with any whitespace around the separator.
+/// (A closed quoted name already did.)
 #[test]
-fn an_unclosed_quote_is_not_the_name_of_the_next_pair() {
-    // A closed quoted name starts the next pair: its value goes.
-    let out = one("note: 'password' : hunter2");
-    assert!(!out.contains("hunter2"), "{out:?}");
-    // An unclosed one does not (the value is seven characters, too short
-    // for the prose rule, so only the pair rule could take it).
-    let out = one("note: 'password : hunter2");
-    assert!(out.contains("hunter2"), "{out:?}");
+fn a_secret_key_after_an_unclosed_quote_is_redacted() {
+    for line in [
+        "note: 'password : hunter2",
+        "note: 'password   :   hunter2",
+        "note: 'password\t:\thunter2",
+        "note: 'password = hunter2",
+        "note: \"passwd : hunter2",
+        "note: 'secret : hunter2",
+        "note: 'token = hunter2",
+        "note: 'api_key : hunter2",
+        "note: 'password: hunter2",
+        "'password : hunter2",
+        "note: 'password' : hunter2",
+    ] {
+        let out = one(line);
+        assert!(!out.contains("hunter2"), "{line:?} -> {out:?}");
+        assert!(out.contains("<secret>"), "{line:?} -> {out:?}");
+    }
+}
+
+/// The same words in plain prose, with no separator, stay as written.
+#[test]
+fn secret_words_in_plain_prose_are_left_alone() {
+    for line in [
+        "note: passwordless login is enabled",
+        "note: see the password policy for details",
+        "note: 'password policy applies here",
+        "the token bucket refills every second",
+        "note: secretary was away",
+    ] {
+        assert_eq!(one(line), line, "{line:?}");
+    }
 }
 
 /// `scheme_credential_end`, the first `||` of the guard (FT-1284, `||` to

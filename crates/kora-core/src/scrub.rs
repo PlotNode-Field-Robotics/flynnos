@@ -1050,10 +1050,11 @@ impl Scrubber {
                 // starts the next pair.
                 // A quoted name (`'password' = 'x'`, Python-repr style, FT-1235)
                 // starts the next pair too, whatever the spacing.
-                let names_next = (!v.starts_with(['"', '\'', '\\']) || quoted_word(v))
-                    && s[val.end()..]
-                        .trim_start_matches([' ', '\t'])
-                        .starts_with([':', '=']);
+                let names_next =
+                    (!v.starts_with(['"', '\'', '\\']) || quoted_word(v) || open_quoted_word(v))
+                        && s[val.end()..]
+                            .trim_start_matches([' ', '\t'])
+                            .starts_with([':', '=']);
                 return Scan::Resume(if v.contains(['=', ':']) || names_next {
                     val.start()
                 } else if value_cut(&s, val.end()) {
@@ -1438,6 +1439,18 @@ fn quoted_word(v: &str) -> bool {
     inner.len() > 1
         && inner.ends_with(q)
         && !inner[..inner.len() - 1].contains(|c: char| c.is_whitespace() || c == q)
+}
+
+/// Is a value an opening quote and one word whose quote is never closed
+/// (`'password` in `note: 'password : x`)? Like a closed quoted word, it may
+/// be the name of the pair after it, so the secret is not skipped with it.
+fn open_quoted_word(v: &str) -> bool {
+    let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    let rest = &v[1..];
+    !rest.is_empty()
+        && !rest.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == q)
 }
 
 /// Is a flag's value only an authorization scheme word?
