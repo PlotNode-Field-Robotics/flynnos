@@ -139,7 +139,14 @@ impl Rollup {
                     && matches(&r.identifier, ident)
                     && matches(&r.message, &e.message)
                 {
-                    return Some((i, ident.to_string()));
+                    // Rules that share a name count together, under the
+                    // first of them (one summary per name and source).
+                    let first = self
+                        .lines
+                        .iter()
+                        .position(|o| o.name == r.name)
+                        .unwrap_or(i);
+                    return Some((first, ident.to_string()));
                 }
             }
         }

@@ -271,6 +271,10 @@ pub trait Poll: Send {
     fn name(&self) -> &'static str;
     /// Time between polls.
     fn interval(&self) -> Duration;
+    /// Wait this long after start before the first poll (default none).
+    fn startup_delay(&self) -> Duration {
+        Duration::ZERO
+    }
     /// One poll: push events into `out`.
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String>;
 }
@@ -284,6 +288,10 @@ impl<P: Poll> Collector for Polled<P> {
     }
 
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        let first = self.0.startup_delay();
+        if !first.is_zero() && !sink.sleep(first) {
+            return Ok(());
+        }
         loop {
             if sink.stopped() {
                 return Ok(());

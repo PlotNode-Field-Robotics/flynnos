@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
-use super::quiet::Quiet;
+use super::quiet::{NEVER_DROP, Quiet};
 use super::rollup::Rollup;
 use super::{Collector, Cursor, Sink, cut};
 use crate::util::now_ms;
@@ -218,6 +218,90 @@ pub fn mount_path(unit: &str) -> Option<String> {
     Some(out)
 }
 
+/// The unit a systemd entry is about, only when systemd itself wrote it
+/// (FT-1369). `UNIT=` and `USER_UNIT=` are ordinary sender-set fields, so
+/// the `SYSLOG_IDENTIFIER` ("systemd") is no proof: any program can claim
+/// it. What a sender cannot set are journald's own `_`-fields, from the
+/// kernel's credentials of the sending process. Real entries (seen with
+/// `journalctl -o json` on a server and a media box):
+/// - the system manager: `_PID=1`, `_SYSTEMD_UNIT=init.scope`, with `UNIT=`;
+/// - a user manager: `_COMM=systemd`, `_SYSTEMD_UNIT=user@<uid>.service`,
+///   `_SYSTEMD_USER_UNIT=init.scope`, `_UID=<uid>`, with `USER_UNIT=`.
+///
+/// Anything else (a forged `UNIT=`) gives None, and the line stays an
+/// ordinary journal line of its real unit.
+pub fn trusted_unit(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let unit_of = field(obj, "_SYSTEMD_UNIT");
+    if field(obj, "_PID").as_deref() == Some("1") && unit_of.as_deref() == Some("init.scope") {
+        return field(obj, "UNIT");
+    }
+    let uid = unit_of
+        .as_deref()
+        .and_then(|u| u.strip_prefix("user@"))
+        .and_then(|u| u.strip_suffix(".service"))
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(uid) = uid
+        && field(obj, "_COMM").as_deref() == Some("systemd")
+        && field(obj, "_SYSTEMD_USER_UNIT").as_deref() == Some("init.scope")
+        && field(obj, "_UID").as_deref() == Some(uid)
+    {
+        return field(obj, "USER_UNIT");
+    }
+    None
+}
+
+/// A container's name, only when the Docker daemon wrote the entry through
+/// its journald log driver (FT-1369): `_COMM=dockerd` and
+/// `_SYSTEMD_UNIT=docker.service`, which a sender cannot set. A
+/// `CONTAINER_NAME=` from any other program is ignored.
+pub fn trusted_container(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if field(obj, "_COMM").as_deref() == Some("dockerd")
+        && field(obj, "_SYSTEMD_UNIT").as_deref() == Some("docker.service")
+    {
+        return field(obj, "CONTAINER_NAME");
+    }
+    None
+}
+
+/// More words that mean a real failure, beside [`NEVER_DROP`] (lower case).
+const FAILURE_WORDS: &[&str] = &[
+    "exception",
+    "traceback",
+    "unable",
+    "cannot",
+    "can't",
+    "could not",
+    "couldn't",
+    "unreachable",
+    "not found",
+    "no such",
+    "crash",
+    "fatal",
+    "segfault",
+    "segmentation",
+    "out of memory",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "reset by peer",
+    "broken pipe",
+    "no space",
+    "read-only",
+    "corrupt",
+    "lost connection",
+    "unavailable",
+];
+
+/// Does the text name a failure? A line from the error stream that does
+/// stays an error even when it names no level.
+pub fn names_a_failure(msg: &str) -> bool {
+    let lower = strip_ansi(msg).to_ascii_lowercase();
+    NEVER_DROP
+        .iter()
+        .chain(FAILURE_WORDS)
+        .any(|w| lower.contains(w))
+}
+
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
 pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -232,25 +316,36 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     let transport = field(obj, "_TRANSPORT").unwrap_or_default();
     let identifier = field(obj, "SYSLOG_IDENTIFIER");
     let pid = field(obj, "_PID");
-    let about_unit = field(obj, "UNIT").or_else(|| field(obj, "USER_UNIT"));
-    let from_systemd = identifier.as_deref() == Some("systemd") || pid.as_deref() == Some("1");
+    // `UNIT=`, `USER_UNIT=` and `CONTAINER_NAME=` are written by the
+    // sender, so any local program can set them (FT-1369). They count only
+    // when journald's own `_`-fields (which a sender cannot set) show the
+    // real systemd or the real Docker daemon wrote the entry.
+    let about_unit = trusted_unit(obj);
+    let container = trusted_container(obj);
     let kernel = transport == "kernel";
     let (source, unit) = if kernel {
         (Source::Kmsg, None)
-    } else if from_systemd && about_unit.is_some() {
+    } else if about_unit.is_some() {
         (Source::Systemd, about_unit)
     } else {
         (Source::Journal, field(obj, "_SYSTEMD_UNIT"))
     };
     let mut severity = Severity::from_syslog(priority);
+    let mut guessed = false;
     // A container's or service's own stdout: the line's own level word
     // wins over the stream's level (not for the kernel or systemd itself).
     let own_stream = !kernel
         && source == Source::Journal
-        && (field(obj, "CONTAINER_NAME").is_some()
-            || matches!(transport.as_str(), "stdout" | "stderr" | "journal"));
+        && (container.is_some() || matches!(transport.as_str(), "stdout" | "stderr" | "journal"));
     if own_stream && let Some(s) = level_word(&message) {
         severity = s;
+    } else if container.is_some() && severity == Severity::Error && !names_a_failure(&message) {
+        // The Docker journal driver logs every stderr line at error whatever
+        // it says (FT-1361). A line that names no level and no failure
+        // ("pack_3917 volt=[...]") is not an error. It is still forwarded,
+        // as info, and marked so the count of such lines stays visible.
+        severity = Severity::Info;
+        guessed = true;
     }
     let mut e = Event::new(
         device,
@@ -266,10 +361,11 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
         }
         e = e.with_unit(u);
     }
-    if let Some(c) =
-        field(obj, "CONTAINER_NAME").filter(|c| !c.is_empty() && c.len() <= kora_core::wire::MAX_ID)
-    {
+    if let Some(c) = container.filter(|c| !c.is_empty() && c.len() <= kora_core::wire::MAX_ID) {
         e = e.with_container(c);
+    }
+    if guessed {
+        e = e.with_field("level_guess", "stream_error_no_level");
     }
     if let Some(i) = identifier {
         e = e.with_field("identifier", cut(&i, 128));
@@ -533,6 +629,7 @@ mod mount_tests {
         // not a mount unit: no mount field
         let other = serde_json::json!({
             "MESSAGE": "boom", "SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "UNIT": "ssh.service",
+            "_SYSTEMD_UNIT": "init.scope",
         });
         let e = parse_line("DV-0", other.to_string().as_bytes())
             .unwrap()
@@ -551,7 +648,10 @@ mod level_tests {
             "SYSLOG_IDENTIFIER": "addon_example", "MESSAGE": msg,
         });
         if container {
+            // As the Docker daemon's journald log driver writes it.
             v["CONTAINER_NAME"] = "addon_example".into();
+            v["_COMM"] = "dockerd".into();
+            v["_SYSTEMD_UNIT"] = "docker.service".into();
         }
         parse_line("DV-0", v.to_string().as_bytes()).unwrap()
     }
@@ -638,6 +738,7 @@ mod level_tests {
             "PRIORITY": "3", "_TRANSPORT": "journal",
             "SYSLOG_IDENTIFIER": "hassio_supervisor",
             "CONTAINER_NAME": "hassio_supervisor", "MESSAGE": bytes,
+            "_COMM": "dockerd", "_SYSTEMD_UNIT": "docker.service",
         });
         let e = parse_line("DV-0", v.to_string().as_bytes()).unwrap();
         assert_eq!(e.event.severity, Severity::Info);
@@ -667,12 +768,13 @@ mod level_tests {
                 .severity,
             Severity::Error
         );
-        // No level word: the stream's level stands.
+        // No level word and no failure in the text: not an error (FT-1361),
+        // and the event says its level was a guess, so it stays countable.
+        let e = entry("journal", "3", true, "No matching connection for device");
+        assert_eq!(e.event.severity, Severity::Info);
         assert_eq!(
-            entry("journal", "3", true, "No matching connection for device")
-                .event
-                .severity,
-            Severity::Error
+            e.event.fields.get("level_guess").map(String::as_str),
+            Some("stream_error_no_level")
         );
     }
 

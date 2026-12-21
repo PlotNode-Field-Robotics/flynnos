@@ -184,6 +184,23 @@ impl Tracker {
     }
 }
 
+/// How long one `systemctl` call may take. The Tentacle runs under a
+/// 10% CPU quota, a 64 MB memory cap and idle I/O priority, and it is
+/// busiest in its first minute after a start (a rollout restarts it
+/// twice, about 10 s apart): a call that answers in 12 ms by hand can wait
+/// longer than 20 s then (FT-1109).
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Polls in a row that may time out before the collector is called
+/// stalled. Each slow poll is counted, and reported when the next poll
+/// answers, so no stall is hidden; only a one-off wait is not an alarm.
+pub const STALL_AFTER: u32 = 3;
+
+/// Wait this long after the Tentacle starts before the first poll, so the
+/// start-up burst is over (journal catch-up, the other collectors' first
+/// polls, the second restart of a rollout).
+pub const STARTUP_DELAY: Duration = Duration::from_secs(20);
+
 /// The systemd poller.
 pub struct Systemd {
     systemctl: String,
@@ -191,6 +208,8 @@ pub struct Systemd {
     threshold: u32,
     window_ms: i64,
     tracker: Tracker,
+    /// Polls in a row that timed out.
+    slow_in_a_row: u32,
 }
 
 impl Systemd {
@@ -202,6 +221,82 @@ impl Systemd {
             threshold: threshold.max(1),
             window_ms: i64::try_from(window.as_millis()).unwrap_or(600_000),
             tracker: Tracker::new(),
+            slow_in_a_row: 0,
+        }
+    }
+
+    /// One look at systemd: the units' states, or why not.
+    fn look(&self) -> Result<Vec<UnitState>, String> {
+        let list = run_cmd(
+            &[
+                self.systemctl.clone(),
+                "list-units".into(),
+                "--all".into(),
+                "--type=service".into(),
+                "--output=json".into(),
+                "--no-pager".into(),
+                "--plain".into(),
+            ],
+            CALL_TIMEOUT,
+        )?;
+        let units = parse_list(&list.stdout)?;
+        let mut states = Vec::new();
+        for chunk in units.chunks(100) {
+            let mut argv = vec![
+                self.systemctl.clone(),
+                "show".into(),
+                "--no-pager".into(),
+                "--property=Id,ActiveState,Result,NRestarts".into(),
+                "--".into(),
+            ];
+            argv.extend(chunk.iter().cloned());
+            let o = run_cmd(&argv, CALL_TIMEOUT)?;
+            states.extend(parse_show(&String::from_utf8_lossy(&o.stdout)));
+        }
+        Ok(states)
+    }
+
+    /// Account for one poll's outcome: a call that timed out is counted
+    /// and tolerated up to [`STALL_AFTER`] polls in a row; any other
+    /// failure, or the last straw, is an error. A good poll after slow
+    /// ones leaves one info event saying how many were slow.
+    fn settle(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+        r: Result<Vec<UnitState>, String>,
+        out: &mut Vec<Event>,
+    ) -> Result<Option<Vec<UnitState>>, String> {
+        match r {
+            Ok(states) => {
+                if self.slow_in_a_row > 0 {
+                    out.push(
+                        Event::new(
+                            device,
+                            Source::Systemd,
+                            now_ms,
+                            Severity::Info,
+                            format!(
+                                "systemctl was slow: {} poll(s) timed out before it answered",
+                                self.slow_in_a_row
+                            ),
+                        )
+                        .with_field("slow_polls", self.slow_in_a_row.to_string())
+                        .with_field("seen_by", "systemctl"),
+                    );
+                    self.slow_in_a_row = 0;
+                }
+                Ok(Some(states))
+            }
+            Err(e) if e.contains("timed out") => {
+                self.slow_in_a_row += 1;
+                if self.slow_in_a_row >= STALL_AFTER {
+                    Err(format!("{e} ({} polls in a row)", self.slow_in_a_row))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 }
@@ -215,36 +310,95 @@ impl Poll for Systemd {
         self.interval
     }
 
+    fn startup_delay(&self) -> Duration {
+        STARTUP_DELAY
+    }
+
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
-        let t = Duration::from_secs(20);
-        let list = run_cmd(
-            &[
-                self.systemctl.clone(),
-                "list-units".into(),
-                "--all".into(),
-                "--type=service".into(),
-                "--output=json".into(),
-                "--no-pager".into(),
-                "--plain".into(),
-            ],
-            t,
-        )?;
-        let units = parse_list(&list.stdout)?;
-        let mut states = Vec::new();
-        for chunk in units.chunks(100) {
-            let mut argv = vec![
-                self.systemctl.clone(),
-                "show".into(),
-                "--no-pager".into(),
-                "--property=Id,ActiveState,Result,NRestarts".into(),
-                "--".into(),
-            ];
-            argv.extend(chunk.iter().cloned());
-            let o = run_cmd(&argv, t)?;
-            states.extend(parse_show(&String::from_utf8_lossy(&o.stdout)));
+        let r = self.look();
+        if let Some(states) = self.settle(device, now_ms, r, out)? {
+            self.tracker
+                .update(device, now_ms, &states, self.threshold, self.window_ms, out);
         }
-        self.tracker
-            .update(device, now_ms, &states, self.threshold, self.window_ms, out);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poller() -> Systemd {
+        Systemd::new(
+            "systemctl".into(),
+            Duration::from_secs(30),
+            3,
+            Duration::from_secs(600),
+        )
+    }
+
+    fn slow() -> Result<Vec<UnitState>, String> {
+        Err("systemctl: timed out after 45s".into())
+    }
+
+    #[test]
+    fn a_slow_poll_is_counted_and_only_the_third_in_a_row_is_a_stall() {
+        let mut p = poller();
+        let mut out = Vec::new();
+        assert_eq!(p.settle("DV-0", 1, slow(), &mut out), Ok(None));
+        assert_eq!(p.settle("DV-0", 2, slow(), &mut out), Ok(None));
+        assert!(out.is_empty());
+        let e = p.settle("DV-0", 3, slow(), &mut out).unwrap_err();
+        assert!(
+            e.contains("timed out") && e.contains("3 polls in a row"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_good_poll_after_slow_ones_says_how_many_were_slow() {
+        let mut p = poller();
+        let mut out = Vec::new();
+        let _ = p.settle("DV-0", 1, slow(), &mut out);
+        let _ = p.settle("DV-0", 2, slow(), &mut out);
+        let got = p.settle("DV-0", 3, Ok(Vec::new()), &mut out).unwrap();
+        assert_eq!(got, Some(Vec::new()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].severity, Severity::Info);
+        assert_eq!(
+            out[0].fields.get("slow_polls").map(String::as_str),
+            Some("2")
+        );
+        // The count starts again: one more slow poll is not yet a stall.
+        assert_eq!(p.settle("DV-0", 4, slow(), &mut out), Ok(None));
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_timeout_is_a_stall_at_once() {
+        let mut p = poller();
+        let mut out = Vec::new();
+        let e = p
+            .settle(
+                "DV-0",
+                1,
+                Err("systemctl list-units: not JSON".into()),
+                &mut out,
+            )
+            .unwrap_err();
+        assert_eq!(e, "systemctl list-units: not JSON");
+        let e = p
+            .settle(
+                "DV-0",
+                2,
+                Err("systemctl: cannot start: NotFound".into()),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(e.contains("cannot start"));
+    }
+
+    #[test]
+    fn the_collector_waits_out_the_start_up_burst() {
+        assert_eq!(poller().startup_delay(), STARTUP_DELAY);
     }
 }
