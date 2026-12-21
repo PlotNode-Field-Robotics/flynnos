@@ -68,8 +68,12 @@ pub trait Flynn {
     fn comment(&mut self, key: &str, ticket: &str, body: &str) -> Result<(), String>;
     /// The question item with this id, if it exists and is a question.
     fn question(&mut self, id: &str) -> Result<Option<Question>, String>;
-    /// Ask Flynn; the id of the question item that was created.
-    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<String, String>;
+    /// Write the question to Flynn. Ok means it was written, not that it
+    /// can be found yet: look it up with `find_ask`.
+    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<(), String>;
+    /// Look a question up by its nonce: the id of our own question that
+    /// carries it. Ok(None) means the lookup clearly found nothing.
+    fn find_ask(&mut self, nonce: &str) -> Result<Option<String>, String>;
 }
 
 pub trait Clock {
@@ -220,6 +224,91 @@ struct Ctx<'a> {
     clock: &'a dyn Clock,
     v: &'a Verified,
     state: &'a State,
+}
+
+/// The longest subject FlynnOS accepts.
+pub const MAX_SUBJECT: usize = 80;
+/// How long to wait before asking again when a written question could not be
+/// found at all.
+const REASK_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The subject of the HA app question: short, with the whole nonce in it.
+pub fn ha_ask_subject(latest: &str, nonce: &str) -> String {
+    format!("HA Tentacle app {latest}? [{nonce}]")
+}
+
+fn ha_ask_body(name: &str, have: &str, latest: &str, epic: &str, nonce: &str) -> String {
+    format!(
+        "The Tentacle app on {name} can update from {have} to {latest} (Supervisor store). Updating restarts the app only, not Home Assistant. The updater does it after you answer approve; any other answer leaves it as it is. Parent: {epic}. Ref: {nonce}"
+    )
+}
+
+/// Ask Flynn once, or find the question an earlier run already wrote. A
+/// question that was written but not found again is remembered (nonce and key)
+/// and looked up again before anything is asked a second time.
+fn ask_ha(cx: &mut Ctx, d: &Dev, have: &str, latest: &str) -> Outcome {
+    if let Some(m) = cx.state.ha_unconfirmed(&d.id, latest) {
+        return match cx.flynn.find_ask(&m.nonce) {
+            Err(e) => {
+                Outcome::Unreachable(format!("cannot look for the question: {}", clean(&e, 100)))
+            }
+            Ok(Some(id)) => save_ha_ask(cx, d, have, latest, &id),
+            Ok(None) => {
+                let now = cx.clock.now_ms();
+                if now - m.at_ms < REASK_MS {
+                    Outcome::Waiting(
+                        "asked Flynn, but the question is not found yet; not asking again today"
+                            .into(),
+                    )
+                } else {
+                    // a lookup that clearly found nothing, and a day has passed
+                    cx.state.clear_ha_unconfirmed(&d.id, latest);
+                    ask_ha_new(cx, d, have, latest)
+                }
+            }
+        };
+    }
+    ask_ha_new(cx, d, have, latest)
+}
+
+fn ask_ha_new(cx: &mut Ctx, d: &Dev, have: &str, latest: &str) -> Outcome {
+    let nonce = cx.clock.nonce();
+    let subject = ha_ask_subject(latest, &nonce);
+    if subject.chars().count() > MAX_SUBJECT {
+        return Outcome::Unreachable("cannot ask Flynn: the question subject is too long".into());
+    }
+    let body = ha_ask_body(&d.name, have, latest, &cx.cfg.epic, &nonce);
+    let key = format!("tentacle-update-ask-{}-{latest}-{nonce}", d.id);
+    // remember it before it is written, so a run that dies in between never asks twice
+    let at = cx.clock.now_ms();
+    if let Err(e) = cx.state.set_ha_unconfirmed(&d.id, latest, &nonce, &key, at) {
+        return Outcome::Unreachable(format!("cannot keep the ask marker: {e}"));
+    }
+    if let Err(e) = cx.flynn.ask(&key, &nonce, &subject, &body) {
+        // the write may have landed even though the call failed: keep the
+        // marker so the next run looks for it instead of asking blindly
+        return Outcome::Unreachable(format!("cannot ask Flynn: {}", clean(&e, 100)));
+    }
+    match cx.flynn.find_ask(&nonce) {
+        Ok(Some(id)) => save_ha_ask(cx, d, have, latest, &id),
+        Ok(None) => Outcome::Unreachable(
+            "asked Flynn, but the question was not found again; will look again next run".into(),
+        ),
+        Err(e) => Outcome::Unreachable(format!(
+            "asked Flynn, but cannot look for it yet: {}",
+            clean(&e, 100)
+        )),
+    }
+}
+
+fn save_ha_ask(cx: &mut Ctx, d: &Dev, have: &str, latest: &str, id: &str) -> Outcome {
+    match cx.state.set_ha_ask(&d.id, latest, id) {
+        Ok(()) => {
+            cx.state.clear_ha_unconfirmed(&d.id, latest);
+            Outcome::Waiting(format!("asked Flynn to approve {have} to {latest}"))
+        }
+        Err(e) => Outcome::Unreachable(format!("asked, but cannot keep its id: {e}")),
+    }
 }
 
 fn clean(s: &str, max: usize) -> String {
@@ -961,25 +1050,7 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             if cx.cfg.dry_run {
                 return Outcome::Waiting("dry run: would ask Flynn".into());
             }
-            let nonce = cx.clock.nonce();
-            let subject = clean(
-                &format!("Update HA Tentacle app to {latest}? Restarts the app. [{nonce}]"),
-                80,
-            );
-            let body = format!(
-                "The Tentacle app on {} can update from {have} to {latest} (Supervisor store). Updating restarts the app only, not Home Assistant. The updater does it after you answer approve; any other answer leaves it as it is. Parent: {}.",
-                d.name, cx.cfg.epic
-            );
-            let key = format!("tentacle-update-ask-{}-{latest}-{nonce}", d.id);
-            return match cx.flynn.ask(&key, &nonce, &subject, &body) {
-                Ok(id) => match cx.state.set_ha_ask(&d.id, &latest, &id) {
-                    Ok(()) => {
-                        Outcome::Waiting(format!("asked Flynn to approve {have} to {latest}"))
-                    }
-                    Err(e) => Outcome::Unreachable(format!("asked, but cannot keep its id: {e}")),
-                },
-                Err(e) => Outcome::Unreachable(format!("cannot ask Flynn: {}", clean(&e, 100))),
-            };
+            return ask_ha(cx, d, &have, &latest);
         }
         Some(id) => match cx.flynn.question(&id) {
             Err(e) => {
