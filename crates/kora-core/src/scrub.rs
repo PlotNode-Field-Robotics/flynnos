@@ -370,9 +370,10 @@ fn patterns() -> &'static Patterns {
             // `bearer="x"`, `"bearer": "x"`: the separator and an opening quote
             // stay, the value goes up to white space, a quote, a backslash or a
             // delimiter, whatever characters it holds (FT-1337). White space
-            // here never crosses a line (`bearer:\nDocumentation`).
+            // after the word may be a line break (`Bearer\n<token>`); with a
+            // `:` or `=` it never crosses a line (`bearer:\nDocumentation`).
             auth_header: r(
-                r#"(?i)\b(bearer|basic)([ \t]+|(?:\\*["'])?[ \t]*[:=][ \t]*(?:\\*["'])?)[^\s"'\\<>,;&]{8,}"#,
+                r#"(?i)\b(bearer|basic)(\s+|(?:\\*["'])?[ \t]*[:=][ \t]*(?:\\*["'])?)[^\s"'\\<>,;&]{8,}"#,
             ),
             // Any `name = value` / `name: value`; the name is judged in code
             // (`secret_name`), so camelCase and run-together names count.

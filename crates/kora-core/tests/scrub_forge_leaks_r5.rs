@@ -319,11 +319,22 @@ fn bearer_and_basic_in_json_and_with_tabs_go() {
 /// White space between the word and its value never crosses a line.
 #[test]
 fn bearer_and_basic_do_not_reach_over_a_line_end() {
-    for line in [
-        "bearer:\nDocumentation",
-        "bearer\nDocumentation",
-        "basic =\nconfiguration",
-    ] {
+    for line in ["bearer:\nDocumentation", "basic =\nconfiguration"] {
         assert_eq!(one(line), line, "{line:?}");
+    }
+}
+
+/// A line break after the word is still white space: the value on the next
+/// line goes (it did on main, `\s+`).
+#[test]
+fn a_bearer_value_on_the_next_line_goes() {
+    assert_eq!(one("Bearer\nhunter2hunter2"), "Bearer\n<secret>");
+    assert_eq!(one("basic\n aGVsbG86d29ybGQ0"), "basic\n <secret>");
+    for line in ["Bearer\r\nhunter2hunter2", "bearer\r hunter2hunter2"] {
+        let out = one(line);
+        assert!(
+            out.contains("<secret>") && !out.contains("hunter2hunter2"),
+            "{line:?} -> {out:?}"
+        );
     }
 }
