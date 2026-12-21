@@ -25,10 +25,13 @@
 //! else), and plans are recorded, never run.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_threshold};
 use kora_core::drain::Change;
-use kora_core::planner::PlannerState;
+use kora_core::planner::{
+    FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, PlannerState, Units,
+};
 use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
 use kora_core::{
     DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Severity, Source, WouldHave,
@@ -72,6 +75,17 @@ pub struct Settings {
     /// the Tentacle's own and its findings included, carries `os = macos`
     /// and kora-core's planner never gives it a Linux act or pause step.
     pub os: Option<String>,
+    /// The file the installer writes when a Tentacle update starts
+    /// ([`crate::update_quiet`]); `None` turns the update quiet off.
+    pub update_marker: Option<PathBuf>,
+    /// Where systemd unit files live, to learn which services a timer
+    /// starts (a timer job that failed is restarted at most once).
+    pub unit_dirs: Vec<PathBuf>,
+    /// The units loaded on this device, filled by the systemd collector.
+    /// `None` means no unit list is kept (a Mac, tests): the planner then
+    /// checks only the shape of a unit name. With one, a missing or stale
+    /// list makes the planner leave every unit step out (FT-1354).
+    pub units: Option<crate::collectors::systemd::UnitInventory>,
 }
 
 impl Settings {
@@ -87,6 +101,9 @@ impl Settings {
             trend_threshold: 95.0,
             trend_horizon_ms: 7 * 24 * 3600 * 1000,
             os: None,
+            update_marker: None,
+            unit_dirs: Vec::new(),
+            units: None,
         }
     }
 }
@@ -210,6 +227,9 @@ pub struct Pipeline {
     /// Samples in a row with memory short, and when it was last said.
     mem_low_run: u32,
     mem_low_said_ms: Option<i64>,
+    /// Units whose stop just timed out, by unit, when (FT-1356).
+    stop_timeouts: BTreeMap<String, i64>,
+    timers: crate::update_quiet::TimerJobs,
     /// Counters.
     pub stats: Stats,
 }
@@ -258,6 +278,7 @@ impl Pipeline {
     /// A fresh pipeline with the embedded starter playbooks.
     pub fn new(s: Settings, now_ms: i64) -> Result<Pipeline, String> {
         let planner = Planner::starter().map_err(|e| e.to_string())?;
+        let s_dirs = s.unit_dirs.clone();
         Ok(Pipeline {
             s,
             scrubbers: BTreeMap::new(),
@@ -269,6 +290,8 @@ impl Pipeline {
             series: BTreeMap::new(),
             mem_low_run: 0,
             mem_low_said_ms: None,
+            stop_timeouts: BTreeMap::new(),
+            timers: crate::update_quiet::TimerJobs::new(s_dirs, std::time::Duration::from_secs(60)),
             stats: Stats::default(),
         })
     }
@@ -353,6 +376,32 @@ impl Pipeline {
         if let Some(os) = &self.s.os {
             e.fields.insert("os".to_string(), os.clone());
         }
+        // FT-1356: what the planner needs from this device, only for the
+        // events it can matter for (a read of the marker and of the unit
+        // files is not made for every journal line). Both fields are the
+        // device's own; a log line cannot set them (they are written over).
+        e.fields.remove(FIELD_UPDATE_STARTED_MS);
+        e.fields.remove(FIELD_TIMER_JOB);
+        let tentacle_unit = e.unit.as_deref().is_some_and(|u| u.starts_with("tentacle"));
+        if (tentacle_unit || e.message.contains("stalled"))
+            && let Some(ms) = self
+                .s
+                .update_marker
+                .as_deref()
+                .and_then(crate::update_quiet::update_started_ms)
+        {
+            e.fields
+                .insert(FIELD_UPDATE_STARTED_MS.to_string(), ms.to_string());
+        }
+        if let Some(u) = e.unit.as_deref()
+            && e.message
+                .to_ascii_lowercase()
+                .contains("result 'exit-code'")
+            && self.timers.is_job(u)
+        {
+            e.fields
+                .insert(FIELD_TIMER_JOB.to_string(), "yes".to_string());
+        }
     }
 
     fn normalise(&self, mut e: Event) -> Event {
@@ -418,6 +467,7 @@ impl Pipeline {
         if stripped.len() != e.message.len() {
             e.message = stripped.to_string();
         }
+        self.mark_stop_timeout(&mut e, now_ms);
         let sample = e.fields.contains_key("sample");
         if sample {
             e.refresh_fingerprint();
@@ -446,6 +496,33 @@ impl Pipeline {
             self.admit(f, now_ms, &mut outs);
         }
         outs
+    }
+
+    /// FT-1356: remember a unit whose stop timed out (systemd says so in its
+    /// own words), and set `stop_timeout=yes` on the `Failed with result
+    /// 'timeout'` that follows it within two minutes. A start timeout has no
+    /// stop line before it, so it is never marked. A log line cannot set the
+    /// field itself: it is taken off first.
+    fn mark_stop_timeout(&mut self, e: &mut Event, now_ms: i64) {
+        e.fields.remove(FIELD_STOP_TIMEOUT);
+        let Some(unit) = e.unit.clone() else {
+            return;
+        };
+        let m = e.message.to_ascii_lowercase();
+        if m.contains("timed out") && (m.contains("'stop-") || m.contains("stopping timed out")) {
+            if self.stop_timeouts.len() >= 256 {
+                self.stop_timeouts.clear();
+            }
+            self.stop_timeouts.insert(unit, now_ms);
+        } else if m.contains("result 'timeout'")
+            && self
+                .stop_timeouts
+                .get(&unit)
+                .is_some_and(|t| now_ms >= *t && now_ms - *t <= 120_000)
+        {
+            e.fields
+                .insert(FIELD_STOP_TIMEOUT.to_string(), "yes".to_string());
+        }
     }
 
     /// Deduplicate, then emit.
@@ -519,6 +596,11 @@ impl Pipeline {
         let ctx = PlanContext {
             now_ms,
             roles,
+            units: self
+                .s
+                .units
+                .as_ref()
+                .map_or(Units::Unchecked, |i| i.units_at(now_ms)),
             ..PlanContext::default()
         };
         for wh in self.planner.plan(e, &ctx).plans {

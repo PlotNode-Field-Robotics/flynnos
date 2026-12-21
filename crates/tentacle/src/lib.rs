@@ -37,6 +37,7 @@ pub mod push;
 pub mod sdnotify;
 pub mod spool;
 pub mod sys;
+pub mod update_quiet;
 pub mod util;
 
 /// This Tentacle's version.
