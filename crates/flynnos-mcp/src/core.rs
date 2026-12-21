@@ -405,6 +405,29 @@ where
         Some(format!("{origin}/i/{id}"))
     }
 
+    /// The tags and creator of a ticket by its id, for a door's limited
+    /// `reopen` (FT-1357). `None` when there is no such ticket.
+    fn item_facts(&self, id: &str) -> Option<crate::hub::allow::ItemFacts> {
+        self.store.read(|v, _| {
+            let it = v
+                .items
+                .values()
+                .find(|it| !it.voided && id_str(self, v, it.id).eq_ignore_ascii_case(id))?;
+            Some(crate::hub::allow::ItemFacts {
+                kind: it.kind.clone(),
+                tags: it
+                    .fields
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect(),
+                created_by: it.created.agent.clone(),
+            })
+        })
+    }
+
     /// Narrow this core to a door's allowlist (`None` leaves it as it is).
     pub fn with_door_allow(mut self, spec: Option<crate::hub::allow::AllowSpec>) -> Self {
         if let Some(s) = spec {
@@ -570,7 +593,7 @@ where
         // a narrow door (FT-452): refused here, before any handler or TRON;
         // `dispatch` logs the refusal like any other
         if let Some(a) = &self.door_allow
-            && let Err(m) = a.check(name, args.as_ref())
+            && let Err(m) = a.check_with(name, args.as_ref(), &|id| self.item_facts(id))
         {
             if a.ssh_elsewhere() {
                 // the scoped remote profile: say it is not on this door and
