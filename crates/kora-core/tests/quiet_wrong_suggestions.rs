@@ -414,19 +414,19 @@ fn real_faults_during_and_after_an_update_still_show() {
         ),
         started,
     );
-    // It shows as the restart loop it is (FT-1384): that plan covers the unit,
-    // so unit_failed does not also restart it.
+    // It shows as the restart loop it is (FT-1384). The plan covers nothing until
+    // its check passes, so unit_failed still plans too.
     let mut p = Planner::starter().unwrap();
     assert!(plan_of(&mut p, &e, &ctx(T0), "restart_loop").is_some());
-    assert!(matches!(
-        why_suppressed(
+    assert!(
+        plan_of(
             &mut Planner::starter().unwrap(),
             &e,
             &ctx(T0),
             "unit_failed"
-        ),
-        Some(SuppressReason::Superseded { .. })
-    ));
+        )
+        .is_some()
+    );
     // Another unit failing during the window, even by a timeout.
     let e = updating(
         unit_event(

@@ -387,6 +387,46 @@ impl Planner {
     /// and cooldown.
     pub fn resolved(&mut self, playbook: &str, device: &str, key: &str) {
         self.state.tracks.remove(&track_key(playbook, device, key));
+        // What this plan covered is covered no longer: the same unit failing
+        // later is a new problem (FT-1384 review).
+        let prefix = format!("~supersede|{device}|");
+        let suffix = format!("|{playbook}|{key}");
+        self.state
+            .tracks
+            .retain(|k, _| !(k.starts_with(&prefix) && k.ends_with(&suffix)));
+    }
+
+    /// The check behind `playbook`'s plan for `key` passed (the problem is
+    /// real): the playbooks it supersedes stay quiet for this unit until the
+    /// plan is resolved or an hour has passed. A plan that is only suggested
+    /// covers nothing, so a failed unit is still reported until then. A
+    /// plan that escalates counts as confirmed.
+    pub fn confirmed(&mut self, playbook: &str, device: &str, key: &str, unit: &str, now_ms: i64) {
+        self.cover(playbook, device, key, unit, now_ms);
+    }
+
+    fn cover(&mut self, playbook: &str, device: &str, key: &str, unit: &str, now_ms: i64) {
+        let targets: Vec<String> = self
+            .playbooks
+            .iter()
+            .find(|p| p.id == playbook)
+            .map(|p| p.supersedes.clone())
+            .unwrap_or_default();
+        for target in targets {
+            let k = supersede_key(&target, device, unit, playbook, key);
+            if !self.state.tracks.contains_key(&k)
+                && !make_room(&mut self.state.tracks, &self.playbooks, now_ms)
+            {
+                continue; // no room: the target keeps planning, which is safe
+            }
+            self.state.tracks.insert(
+                k,
+                Track {
+                    last_ms: now_ms,
+                    tries: 1,
+                },
+            );
+        }
     }
 
     /// The ids of the playbooks an event matches (no state change).
@@ -486,16 +526,12 @@ impl Planner {
                     tries: next,
                 },
             );
-            if let Some(unit) = event.unit.as_deref() {
-                for target in &pb.supersedes {
-                    self.state.tracks.insert(
-                        supersede_key(target, &event.device, unit),
-                        Track {
-                            last_ms: ctx.now_ms,
-                            tries: 1,
-                        },
-                    );
-                }
+            if escalated
+                && !pb.supersedes.is_empty()
+                && let Some(unit) = event.unit.as_deref()
+            {
+                let (id, device, unit) = (pb.id.clone(), event.device.clone(), unit.to_string());
+                self.cover(&id, &device, &key, &unit, ctx.now_ms);
             }
             out.plans.push(plan);
         }
@@ -506,19 +542,19 @@ impl Planner {
     /// `pb`, if any.
     fn superseded_by(&self, pb: &Playbook, event: &Event, now_ms: i64) -> Option<String> {
         let unit = event.unit.as_deref()?;
-        let t = self
-            .state
+        let prefix = format!("~supersede|{}|{}|{unit}|", event.device, pb.id);
+        self.state
             .tracks
-            .get(&supersede_key(&pb.id, &event.device, unit))?;
-        if now_ms >= t.last_ms && now_ms - t.last_ms < SUPERSEDE_MS {
-            let by = self
-                .playbooks
-                .iter()
-                .find(|p| p.supersedes.contains(&pb.id))?;
-            Some(by.id.clone())
-        } else {
-            None
-        }
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .find(|(_, t)| now_ms >= t.last_ms && now_ms - t.last_ms < SUPERSEDE_MS)
+            .map(|(k, _)| {
+                k[prefix.len()..]
+                    .split('|')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
     }
 }
 
@@ -529,8 +565,8 @@ const SUPERSEDE_MS: i64 = 3_600_000;
 /// The track that says `target` has no plan to make for `unit` on `device`.
 /// The `~` prefix is no playbook id, so the entry is always idle (it may be
 /// forgotten when the state is full) and no playbook can own it.
-fn supersede_key(target: &str, device: &str, unit: &str) -> String {
-    format!("~supersede|{device}|{target}|{unit}")
+fn supersede_key(target: &str, device: &str, unit: &str, by: &str, key: &str) -> String {
+    format!("~supersede|{device}|{target}|{unit}|{by}|{key}")
 }
 
 /// Make room for one more track by forgetting idle ones, oldest first.

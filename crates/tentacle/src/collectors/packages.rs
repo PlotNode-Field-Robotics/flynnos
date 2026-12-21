@@ -40,7 +40,14 @@ pub struct Pending {
     /// How old the newest pacman sync database is, seconds (only when the
     /// count is unknown; `None` when there is no sync database).
     pub sync_db_age_s: Option<u64>,
+    /// The names of the packages waiting (updates and held back), as far as the
+    /// tool listed them: the standing facts are the same only when these are
+    /// (FT-1385), not just their count.
+    pub names: Vec<String>,
 }
+
+/// The most package names kept for the facts key.
+const MAX_NAMES: usize = 4000;
 
 /// Parse `apt-get -s upgrade` output (stdout and stderr together).
 pub fn parse_apt(text: &str) -> Pending {
@@ -49,6 +56,7 @@ pub fn parse_apt(text: &str) -> Pending {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Inst ") {
             p.updates += 1;
+            add_name(&mut p.names, rest.split_whitespace().next());
             if rest.to_ascii_lowercase().contains("security") {
                 p.security += 1;
             }
@@ -62,6 +70,9 @@ pub fn parse_apt(text: &str) -> Pending {
         if in_kept {
             if line.starts_with(' ') {
                 p.kept_back += line.split_whitespace().count() as u64;
+                for n in line.split_whitespace() {
+                    add_name(&mut p.names, Some(n));
+                }
                 continue;
             }
             in_kept = false;
@@ -71,6 +82,38 @@ pub fn parse_apt(text: &str) -> Pending {
         }
     }
     p
+}
+
+fn add_name(names: &mut Vec<String>, n: Option<&str>) {
+    if let Some(n) = n
+        && names.len() < MAX_NAMES
+    {
+        names.push(cut(n, 128).to_string());
+    }
+}
+
+/// The package names `dnf check-update` lists (same lines as [`parse_dnf_check`]).
+pub fn dnf_check_names(text: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for l in text.lines() {
+        let cols: Vec<&str> = l.split_whitespace().collect();
+        if cols.len() == 3 && cols[0].contains('.') && !l.starts_with(' ') {
+            add_name(&mut v, Some(cols[0]));
+        }
+    }
+    v
+}
+
+/// The package names `checkupdates` lists (same lines as [`parse_pacman`]).
+pub fn pacman_names(text: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for l in text.lines() {
+        let l = strip_ansi(l);
+        if l.contains(" -> ") {
+            add_name(&mut v, l.split_whitespace().next());
+        }
+    }
+    v
 }
 
 /// Parse `dnf check-update` (exit 100 when there are updates): one
@@ -155,6 +198,7 @@ pub fn pacman_pending(check: Checkupdates<'_>, sync_db_age_s: Option<u64>) -> Pe
             ..
         } => Pending {
             updates: parse_pacman(stdout),
+            names: pacman_names(stdout),
             ..Pending::default()
         },
         Checkupdates::Ran { code: Some(2), .. } => Pending::default(),
@@ -333,11 +377,22 @@ pub fn events(
 pub const STANDING_QUIET_MS: i64 = 24 * 3_600_000;
 
 /// The standing facts of a poll as one line: how many updates, security
-/// updates and held packages wait, whether a reboot is waiting, and whether
-/// the count is unknown. Equal lines are the same facts.
+/// updates and held packages wait, which packages they are, whether a reboot
+/// is waiting, and whether the count is unknown. Equal lines are the same facts.
 pub fn facts_key(p: &Pending, reboot: bool) -> String {
+    // The names, not just the count: one update swapped for another is news.
+    let mut names = p.names.clone();
+    names.sort();
+    names.dedup();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a
+    for n in &names {
+        for b in n.bytes().chain(std::iter::once(0)) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
     format!(
-        "updates={} security={} kept_back={} reboot={} unknown={}",
+        "updates={} security={} kept_back={} reboot={} unknown={} names={h:016x}",
         p.updates, p.security, p.kept_back, reboot, p.updates_unknown
     )
 }
@@ -486,6 +541,7 @@ impl Poll for Packages {
                 .unwrap_or(0);
                 Pending {
                     updates: parse_dnf_check(&String::from_utf8_lossy(&o.stdout)),
+                    names: dnf_check_names(&String::from_utf8_lossy(&o.stdout)),
                     security: sec,
                     ..Pending::default()
                 }

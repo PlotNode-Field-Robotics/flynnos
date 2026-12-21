@@ -26,8 +26,34 @@ impl Poll for Failing {
     }
 }
 
+/// Fails after `ok_polls` good ones.
+struct WorksThenFails {
+    ok_polls: u32,
+    err: String,
+}
+
+impl Poll for WorksThenFails {
+    fn name(&self) -> &'static str {
+        "smart"
+    }
+    fn interval(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    fn poll(&mut self, _: &str, _: i64, _: &mut Vec<Event>) -> Result<(), String> {
+        if self.ok_polls > 0 {
+            self.ok_polls -= 1;
+            return Ok(());
+        }
+        Err(self.err.clone())
+    }
+}
+
 /// Run a polled collector for a moment; what its state says afterwards.
 fn state_after(err: String) -> (bool, Option<String>) {
+    state_after_poll(Polled(Failing(err)))
+}
+
+fn state_after_poll<P: Poll + 'static>(poll: Polled<P>) -> (bool, Option<String>) {
     let (tx, _rx) = mpsc::sync_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let states: States = Arc::new(Mutex::new(BTreeMap::new()));
@@ -45,7 +71,8 @@ fn state_after(err: String) -> (bool, Option<String>) {
         std::thread::sleep(Duration::from_millis(300));
         s2.store(true, Ordering::Relaxed);
     });
-    Polled(Failing(err)).run(&mut sink).unwrap();
+    let mut poll = poll;
+    poll.run(&mut sink).unwrap();
     t.join().unwrap();
     let m = states.lock().unwrap();
     let st = m.get("smart").expect("a state");
@@ -74,6 +101,21 @@ fn a_program_that_is_not_installed_is_not_a_stalled_collector() {
         assert!(!ok, "{e}");
         assert_eq!(why.as_deref(), Some(e));
     }
+}
+
+#[test]
+fn a_collector_that_worked_and_lost_its_program_is_stalled() {
+    let e = run_cmd(
+        &["pg-no-such-program-installed".into()],
+        Duration::from_secs(2),
+    )
+    .expect_err("cannot start");
+    let (ok, why) = state_after_poll(Polled(WorksThenFails {
+        ok_polls: 2,
+        err: e.clone(),
+    }));
+    assert!(!ok, "it was there and is gone: that is a stall");
+    assert_eq!(why.as_deref(), Some(e.as_str()));
 }
 
 fn pending() -> Pending {
@@ -140,4 +182,65 @@ fn a_restart_does_not_repeat_what_was_told_but_a_change_or_a_day_does() {
     assert!(!packages::already_told(None, &key, t));
     // A clock that went back does not keep it quiet for ever.
     assert!(!packages::already_told(Some((&key, t + 1_000)), &key, t));
+}
+
+#[test]
+fn the_same_count_of_other_packages_is_news() {
+    let apt = |a: &str, b: &str| {
+        packages::parse_apt(&format!(
+            "Inst {a} [1.0] (1.1 Debian-Security:12/stable-security [amd64])\nInst {b} [2.0] (2.1 Debian:12/stable [amd64])\n"
+        ))
+    };
+    let one = apt("pg-libfoo", "pg-libbar");
+    assert_eq!(one.updates, 2);
+    assert_eq!(one.names, ["pg-libfoo", "pg-libbar"]);
+    let same_other_order = apt("pg-libbar", "pg-libfoo");
+    assert_eq!(
+        packages::facts_key(&one, false),
+        packages::facts_key(&same_other_order, false),
+        "the same packages in another order are the same facts"
+    );
+    let other = apt("pg-libfoo", "pg-libbaz");
+    assert_eq!(other.updates, one.updates);
+    let t = 1_800_000_000_000;
+    assert!(!packages::already_told(
+        Some((&packages::facts_key(&one, false), t - 1_000)),
+        &packages::facts_key(&other, false),
+        t
+    ));
+    // dnf and pacman name their packages too.
+    assert_eq!(
+        packages::dnf_check_names("pg-kernel.x86_64 6.1 updates\npg-glibc.x86_64 2.4 updates\n"),
+        ["pg-kernel.x86_64", "pg-glibc.x86_64"]
+    );
+    assert_eq!(
+        packages::pacman_names("pg-linux 6.1-1 -> 6.1-2\n"),
+        ["pg-linux"]
+    );
+}
+
+/// A real fault in the first minutes after a start is still planned: only the
+/// standing package facts and the not-installed collectors are quiet.
+#[test]
+fn a_unit_failing_right_after_a_start_still_plans() {
+    use kora_core::{Severity, Source};
+    use tentacle::pipeline::{Out, Pipeline, Settings};
+    let mut p = Pipeline::new(Settings::new("DV-0"), 0).expect("pipeline");
+    let e = Event::new(
+        "DV-0",
+        Source::Systemd,
+        1_000,
+        Severity::Warning,
+        "Failed with result 'exit-code'.",
+    )
+    .with_unit("pg-web.service");
+    let out = p.process(e, 1_500);
+    let planned: Vec<String> = out
+        .iter()
+        .filter_map(|o| match o {
+            Out::WouldHave(w) => Some(w.playbook.clone()),
+            Out::Event(_) => None,
+        })
+        .collect();
+    assert!(planned.contains(&"unit_failed".to_string()), "{planned:?}");
 }

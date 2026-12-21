@@ -917,31 +917,42 @@ fn unit_failed_ignores_job_outcome_lines() {
     assert!(hit(&own));
 }
 
-/// FT-1384: once a unit is named a restart loop, `unit_failed` stops
-/// planning a reset and restart for it (a different unit still gets one), and
-/// the cover ends after an hour.
+/// FT-1384 (review): a restart loop covers `unit_failed` for its unit only once
+/// the loop is confirmed (its check passed, or it escalated), only for that
+/// unit, and only until the loop is resolved or an hour has passed.
 #[test]
 fn a_unit_in_a_restart_loop_is_not_restarted_again() {
     let mut p = planner();
     let at = |ms: i64| ctx_at(T0 + ms, &[]);
     let failed =
         |unit: &str| ev(Source::Systemd, "Failed with result 'exit-code'.").with_unit(unit);
+    let unit = "pg-crashloop.service";
     // The first failure is an ordinary failed unit.
-    let out = p.plan(&failed("pg-crashloop.service"), &at(0));
+    let out = p.plan(&failed(unit), &at(0));
     assert_eq!(out.plans.len(), 1);
     assert_eq!(out.plans[0].playbook, "unit_failed");
-    // The loop is named.
+    // The loop is named. That alone covers nothing: until its check passes,
+    // the unit's failure still plans.
     let mut burst = ev(
         Source::Systemd,
         "Scheduled restart job, restart counter is at 1.",
     )
-    .with_unit("pg-crashloop.service");
+    .with_unit(unit);
     burst.count = 5;
     let out = p.plan(&burst, &at(5_000));
     assert_eq!(out.plans.len(), 1);
     assert_eq!(out.plans[0].playbook, "restart_loop");
-    // A later failure of the same unit (cooldown over) makes no plan.
-    let out = p.plan(&failed("pg-crashloop.service"), &at(11 * 60_000));
+    let key = out.plans[0].key.clone();
+    let out = p.plan(&failed(unit), &at(11 * 60_000));
+    assert_eq!(
+        out.plans.len(),
+        1,
+        "not confirmed yet: {:?}",
+        out.suppressed
+    );
+    // The check passes: the unit's failure makes no further plan.
+    p.confirmed("restart_loop", DEV, &key, unit, T0 + 12 * 60_000);
+    let out = p.plan(&failed(unit), &at(13 * 60_000 + 3_600_000 / 2));
     assert!(out.plans.is_empty(), "{:?}", out.plans);
     assert_eq!(
         out.suppressed[0].reason,
@@ -950,19 +961,52 @@ fn a_unit_in_a_restart_loop_is_not_restarted_again() {
         }
     );
     // Another unit still gets its plan.
-    let out = p.plan(&failed("other.service"), &at(11 * 60_000));
+    let out = p.plan(&failed("other.service"), &at(14 * 60_000));
     assert_eq!(out.plans.len(), 1);
-    // After an hour the cover is gone.
-    let out = p.plan(&failed("pg-crashloop.service"), &at(2 * 3_600_000));
-    assert_eq!(out.plans.len(), 1);
+    // The loop closes; the same unit failing 20 minutes later plans again.
+    p.resolved("restart_loop", DEV, &key);
+    let out = p.plan(&failed(unit), &at(14 * 60_000 + 20 * 60_000 + 3_600_000));
+    assert_eq!(out.plans.len(), 1, "{:?}", out.suppressed);
     assert_eq!(out.plans[0].playbook, "unit_failed");
-    // One event that is both: the loop wins whichever playbook comes first.
+    // Without being resolved the cover still ends after an hour.
     let mut p = planner();
-    let both = ev(Source::Systemd, "Failed with result 'start-limit-hit'.")
-        .with_unit("pg-crashloop.service");
-    let out = p.plan(&both, &at(0));
-    let ids: Vec<&str> = out.plans.iter().map(|w| w.playbook.as_str()).collect();
-    assert_eq!(ids, ["restart_loop"]);
+    p.confirmed("restart_loop", DEV, "fp-x", unit, T0);
+    assert!(p.plan(&failed(unit), &at(30 * 60_000)).plans.is_empty());
+    assert_eq!(p.plan(&failed(unit), &at(2 * 3_600_000)).plans.len(), 1);
+    // A loop that escalates counts as confirmed.
+    let mut p = planner();
+    let mut burst = ev(Source::Systemd, "restart loop: 8 restarts in 600s").with_unit(unit);
+    burst.count = 1;
+    assert_eq!(p.plan(&burst, &at(0)).plans[0].playbook, "restart_loop");
+    let out = p.plan(&burst, &at(2 * 3_600_000)); // after the cooldown: escalated
+    assert_eq!(out.plans[0].playbook, "restart_loop");
+    assert!(
+        p.plan(&failed(unit), &at(2 * 3_600_000 + 1_000))
+            .plans
+            .is_empty()
+    );
+}
+
+/// The cover is kept in the planner's own table, so it cannot grow it past
+/// `MAX_TRACKS` (it goes through `make_room`).
+#[test]
+fn the_restart_loop_cover_respects_the_track_limit() {
+    let mut p = planner();
+    let mut st = PlannerState::default();
+    for i in 0..MAX_TRACKS {
+        // live, escalated tracks nothing may evict
+        st.tracks.insert(
+            format!("unit_failed|{DEV}|fp-{i:05}"),
+            Track {
+                last_ms: T0,
+                tries: 99,
+            },
+        );
+    }
+    p.set_state(st).expect("state");
+    p.confirmed("restart_loop", DEV, "fp-x", "pg-crashloop.service", T0);
+    assert_eq!(p.state().tracks.len(), MAX_TRACKS);
+    assert!(!p.state().tracks.keys().any(|k| k.starts_with("~supersede")));
 }
 
 /// Every playbook in the pack has a case above.
