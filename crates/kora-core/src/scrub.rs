@@ -301,7 +301,7 @@ fn patterns() -> &'static Patterns {
         // A value escaped inside a JSON string (`\"x\"`, any number of
         // backslashes) comes first, so its backslash is not taken as a
         // bare value.
-        let value = r#"(\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
+        let value = r#"(\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256}|["'][ \t]+)"#;
         // In front of a known token shape: a word boundary, or a short
         // option the token is glued to (`mysql -pAKIA...`), or `_`
         // (`AWS_KEY_AKIA...`), or a literal `\n`, `\r` or `\t` escape
@@ -1504,7 +1504,7 @@ fn unclosed_quote_end(s: &str, val: &str, end: usize) -> Option<usize> {
         return None;
     }
     let rest = s.get(end..)?;
-    Some(end + rest.find('\n').unwrap_or(rest.len()))
+    Some(end + rest.find(['\n', '\r']).unwrap_or(rest.len()))
 }
 
 /// Where a redacted value really ends. A bare value that filled the

@@ -162,3 +162,48 @@ fn a_closed_quote_a_bare_value_and_prose_end_where_they_did() {
         "it's the token = <secret> per second"
     );
 }
+
+/// FT-1292, review: a lone quote followed by white space still opens a value
+/// that is never closed, so the whole rest of the line goes (spaces, a tab,
+/// `:` and `=` inside, multibyte text, `\r\n` endings).
+#[test]
+fn an_unclosed_quote_followed_by_white_space_takes_the_rest_of_the_line() {
+    for (line, want) in [
+        ("token='  abc def = x", "token='<secret>"),
+        ("token=\" hunter2 x", "token=\"<secret>"),
+        ("token='\tabc", "token='<secret>"),
+        ("token='   abc: x = y", "token='<secret>"),
+        ("password: '  a:b=c d", "password: '<secret>"),
+        ("token='p\u{e4}ss w\u{f6}rt", "token='<secret>"),
+        ("token='  p\u{e4}ss w\u{f6}rt \u{20ac}9", "token='<secret>"),
+        ("token='  ", "token='<secret>"),
+    ] {
+        assert_eq!(one(line), want, "{line:?}");
+    }
+    // Line endings stay, the value goes; the next line is its own.
+    for line in [
+        "token='  abc def\nnext line = 1",
+        "token='  abc def\r\nnext line = 1",
+    ] {
+        let out = one(line);
+        assert!(out.starts_with("token='<secret>"), "{line:?} -> {out:?}");
+        assert!(out.ends_with("\nnext line = 1"), "{line:?} -> {out:?}");
+        assert!(
+            !out.contains("abc") && !out.contains("def"),
+            "{line:?} -> {out:?}"
+        );
+    }
+}
+
+/// Near misses: a lone quote with nothing after it, a quote closed later on
+/// the line, a name that is not a secret, and prose.
+#[test]
+fn white_space_after_a_quote_changes_nothing_else() {
+    assert_eq!(one("token='"), "token='");
+    assert_eq!(one("token=' ' tail"), "token='<secret>' tail");
+    assert_eq!(one("token=''"), "token='<secret>'");
+    assert_eq!(one("note: '  x = y"), "note: '  x = y");
+    assert_eq!(one("tok='  abc = x"), "tok='  abc = x");
+    assert_eq!(one("passwordless login"), "passwordless login");
+    assert_eq!(one("the token bucket = 5"), "the token bucket = 5");
+}
