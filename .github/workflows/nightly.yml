@@ -337,6 +337,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          FILTER: ${{ inputs.filter }}
         run: |
           set -uo pipefail
           export LC_ALL=C
@@ -351,51 +354,83 @@ jobs:
           }
 
           # 1. New mutation survivors and timeouts, listed separately. The key drops line and column, so moving code does not make one new.
+          # A key can stand for several mutants (the same change at two places in one
+          # function), so the lists keep one line per mutant and the counts are compared.
           shopt -s nullglob
-          key() { sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort -u; }
-          cat "$RUNNER_TEMP"/shards/*/missed.txt 2>/dev/null | key > "$RUNNER_TEMP/now.txt"
-          cat "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null | key > "$RUNNER_TEMP/tnow.txt"
+          key() { sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort; }
+          cat "$RUNNER_TEMP"/shards/*/missed.txt 2>/dev/null | key > "$RUNNER_TEMP/fresh.txt"
+          cat "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null | key > "$RUNNER_TEMP/tfresh.txt"
           # Each night tests one tenth of the mutants (rotation), so the lists in the issue
-          # keep what earlier nights found: a line leaves only when this night tested that
-          # mutant and it was caught (or no longer exists in a tested file's slice).
+          # keep what earlier nights found. A key leaves a list only when tonight tested at
+          # least as many mutants with that key as the list holds. Findings in code that has
+          # since been deleted are NOT pruned (the shards do not upload their mutant lists);
+          # they stay until the size cap below drops them.
           cat "$RUNNER_TEMP"/shards/*/{caught,missed,timeout,unviable}.txt 2>/dev/null | key > "$RUNNER_TEMP/tested.txt"
-          cp "$RUNNER_TEMP/now.txt" "$RUNNER_TEMP/fresh.txt"; cp "$RUNNER_TEMP/tnow.txt" "$RUNNER_TEMP/tfresh.txt"
           title="nightly: mutation survivors"
           num=$(find_issue "$title" all)
           : > "$RUNNER_TEMP/before.txt"; : > "$RUNNER_TEMP/tbefore.txt"
           if [ -n "$num" ]; then
             gh issue view "$num" --repo "$repo" --json body --jq .body > "$RUNNER_TEMP/oldbody.md"
-            sed -n '/<!-- survivors:start -->/,/<!-- survivors:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/before.txt" || true
-            sed -n '/<!-- timeouts:start -->/,/<!-- timeouts:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/tbefore.txt" || true
+            # only the lines between a start marker and the FIRST end marker after it, and
+            # never a line that holds a marker (the body can be edited by hand)
+            list_of() { awk -v t="$1" '$0 == "<!-- " t ":start -->" { if (!on && !done) on = 1; next }
+                                       $0 == "<!-- " t ":end -->" { if (on) { on = 0; done = 1 } next }
+                                       on && /^- / && !/<!--/ { sub(/^- /, ""); print }' "$RUNNER_TEMP/oldbody.md" | key; }
+            list_of survivors > "$RUNNER_TEMP/before.txt"
+            list_of timeouts > "$RUNNER_TEMP/tbefore.txt"
           fi
-          comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/new.txt"
-          comm -13 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnew.txt"
-          # the lists to write: earlier findings not re-tested tonight, plus tonight's
-          { comm -23 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/tested.txt"; cat "$RUNNER_TEMP/fresh.txt"; } | sort -u > "$RUNNER_TEMP/now.txt"
-          { comm -23 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tested.txt"; cat "$RUNNER_TEMP/tfresh.txt"; } | sort -u > "$RUNNER_TEMP/tnow.txt"
+          # merge OLD TESTED FRESH -> the list to write; new OLD FRESH -> what is new
+          merge() { awk -v a="$1" -v b="$2" 'FILENAME == a { old[$0]++; next } FILENAME == b { tested[$0]++; next } { fresh[$0]++ }
+            END { for (k in old) all[k]; for (k in fresh) all[k];
+                  for (k in all) { n = fresh[k] + 0; if (tested[k] < old[k]) n = (old[k] > n ? old[k] : n); for (i = 0; i < n; i++) print k } }' "$1" "$2" "$3" | sort; }
+          added() { awk -v a="$1" 'FILENAME == a { old[$0]++; next } { fresh[$0]++ }
+            END { for (k in fresh) for (i = old[k] + 0; i < fresh[k]; i++) print k }' "$1" "$2" | sort; }
+          added "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/new.txt"
+          added "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnew.txt"
+          merge "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/tested.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/now.txt"
+          merge "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tested.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnow.txt"
           echo "survivors now: $(wc -l < "$RUNNER_TEMP/now.txt"), new: $(wc -l < "$RUNNER_TEMP/new.txt"); timeouts now: $(wc -l < "$RUNNER_TEMP/tnow.txt"), new: $(wc -l < "$RUNNER_TEMP/tnew.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
+          fail=0
+          # Only the scheduled run, or a dispatch on main without a filter, writes the shared
+          # issue. A run on another branch, or one filtered to a few mutants, only prints.
+          write_ok=false
+          if [ "$EVENT_NAME" = schedule ] || { [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" = refs/heads/main ] && [ -z "$FILTER" ]; }; then write_ok=true; fi
+          if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ] || ! cmp -s "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" || ! cmp -s "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt"; then
+            # a GitHub issue body holds 65536 characters: each list is cut on a line to its budget
+            cut_list() { awk -v budget="$1" '{ n += length($0) + 3; if (n > budget) { cut++ ; next } print "- " $0 } END { if (cut) print "CUT " cut > "/dev/stderr" }' "$2"; }
+            cut_list 38000 "$RUNNER_TEMP/now.txt" > "$RUNNER_TEMP/now.list" 2> "$RUNNER_TEMP/now.cut"
+            cut_list 14000 "$RUNNER_TEMP/tnow.txt" > "$RUNNER_TEMP/tnow.list" 2> "$RUNNER_TEMP/tnow.cut"
             {
               echo "Mutation testing found changes the tests did not notice, or that made the tests time out. Run: $run_url"
               echo
-              echo "Each line is written as file, then the mutation (line numbers left out). The lists are rewritten each time new ones appear."
+              echo "Each line is written as file, then the mutation (line numbers left out). Each night tests one tenth of the mutants; the lists keep earlier nights' findings until a later night tests the same mutants again."
               echo
               echo "Survivors (tests ran and did not notice):"
               echo '<!-- survivors:start -->'
-              sed 's/^/- /' "$RUNNER_TEMP/now.txt"
+              cat "$RUNNER_TEMP/now.list"
               echo '<!-- survivors:end -->'
               echo
               echo "Timeouts (the tests did not finish; the mutation may be a loop that never ends):"
               echo '<!-- timeouts:start -->'
-              sed 's/^/- /' "$RUNNER_TEMP/tnow.txt"
+              cat "$RUNNER_TEMP/tnow.list"
               echo '<!-- timeouts:end -->'
+              for f in now tnow; do
+                [ -s "$RUNNER_TEMP/$f.cut" ] && { echo; echo "Size cap: $(sed 's/CUT //' "$RUNNER_TEMP/$f.cut") lines of the $([ $f = now ] && echo survivors || echo timeouts) list are not shown (a GitHub issue body is limited); they come back when their slice is tested again."; }
+              done
             } > "$RUNNER_TEMP/body.md"
-            if [ -n "$num" ]; then
-              gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
+            if [ -s "$RUNNER_TEMP/now.cut" ] || [ -s "$RUNNER_TEMP/tnow.cut" ]; then
+              echo "::warning::the survivors issue body was cut to fit GitHub's size limit"
+            fi
+            if [ "$write_ok" != true ]; then
+              { echo; echo "Not written to the issue (event $EVENT_NAME, ref $REF, filter '${FILTER:-}'). The body it would have:"; echo '```'; head -c 20000 "$RUNNER_TEMP/body.md"; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$num" ]; then
+              gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md" || { echo "::error::could not update the survivors issue #$num"; fail=1; }
               gh issue reopen "$num" --repo "$repo" 2>/dev/null || true
-              { echo "New in $run_url :"; echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"; } | gh issue comment "$num" --repo "$repo" --body-file -
+              if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
+                { echo "New in $run_url :"; echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"; } | head -c 60000 | gh issue comment "$num" --repo "$repo" --body-file - || { echo "::error::could not comment on the survivors issue #$num"; fail=1; }
+              fi
             else
-              gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
+              gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md" || { echo "::error::could not create the survivors issue"; fail=1; }
             fi
           fi
 
@@ -433,3 +468,5 @@ jobs:
               gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
             fi
           fi
+
+          [ "$fail" = 0 ]
