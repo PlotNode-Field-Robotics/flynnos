@@ -1132,7 +1132,7 @@ fn cooldown_then_tries_then_escalation() {
         Some(SuppressReason::Escalated)
     ));
     // Resolved: it starts over.
-    p.resolved("unit_failed", &e.fingerprint);
+    p.resolved("unit_failed", DEV, &e.fingerprint);
     assert_eq!(
         find(&p.plan(&e, &ctx_at(t, &[]))).expect("again").attempt,
         1

@@ -11,13 +11,72 @@
 //! restart loop warning.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use kora_core::planner::Units;
 
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 
 use super::Poll;
 use crate::util::run_cmd;
+
+/// A list of units and when it was made, unix ms.
+type Listed = (BTreeSet<String>, i64);
+
+/// The units loaded on this device, as the last poll saw them (FT-1354).
+/// The systemd collector fills it; the pipeline reads it for every plan, so
+/// no `systemctl` call is made per event. It goes stale: a list older than
+/// `max_age_ms` (or never filled) reads as [`Units::Unknown`], and the
+/// planner then makes no unit step.
+#[derive(Debug, Clone)]
+pub struct UnitInventory {
+    inner: Arc<Mutex<Option<Listed>>>,
+    max_age_ms: i64,
+}
+
+impl UnitInventory {
+    /// An empty inventory whose list is good for `max_age_ms`.
+    pub fn new(max_age_ms: i64) -> UnitInventory {
+        UnitInventory {
+            inner: Arc::new(Mutex::new(None)),
+            max_age_ms,
+        }
+    }
+
+    /// Replace the list (a poll that listed these units at `at_ms`).
+    pub fn set(&self, units: BTreeSet<String>, at_ms: i64) {
+        if let Ok(mut g) = self.inner.lock() {
+            *g = Some((units, at_ms));
+        }
+    }
+
+    /// Forget the list (a poll that failed): the next read is unknown.
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            *g = None;
+        }
+    }
+
+    /// What is known at `now_ms`: the list when it is fresh, else unknown.
+    /// A list stamped in the future (a clock that stepped back) is not
+    /// trusted either.
+    pub fn units_at(&self, now_ms: i64) -> Units {
+        match self.inner.lock() {
+            Ok(g) => match g.as_ref() {
+                Some((u, at))
+                    if *at <= now_ms.saturating_add(60_000)
+                        && now_ms.saturating_sub(*at) <= self.max_age_ms =>
+                {
+                    Units::Known(u.clone())
+                }
+                _ => Units::Unknown,
+            },
+            Err(_) => Units::Unknown,
+        }
+    }
+}
 
 /// One unit as `systemctl show` gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -191,6 +250,7 @@ pub struct Systemd {
     threshold: u32,
     window_ms: i64,
     tracker: Tracker,
+    inventory: Option<UnitInventory>,
 }
 
 impl Systemd {
@@ -202,7 +262,15 @@ impl Systemd {
             threshold: threshold.max(1),
             window_ms: i64::try_from(window.as_millis()).unwrap_or(600_000),
             tracker: Tracker::new(),
+            inventory: None,
         }
+    }
+
+    /// Also publish every loaded unit to this inventory on each poll.
+    #[must_use]
+    pub fn with_inventory(mut self, inventory: UnitInventory) -> Systemd {
+        self.inventory = Some(inventory);
+        self
     }
 }
 
@@ -217,19 +285,38 @@ impl Poll for Systemd {
 
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
         let t = Duration::from_secs(20);
-        let list = run_cmd(
+        // One listing serves both: the services to watch and, for the
+        // planner, every unit a restart could name (FT-1354). A unit that
+        // failed and is no longer loaded is not in it.
+        let listed = run_cmd(
             &[
                 self.systemctl.clone(),
                 "list-units".into(),
                 "--all".into(),
-                "--type=service".into(),
+                "--type=service,timer,socket,mount,path,target".into(),
                 "--output=json".into(),
                 "--no-pager".into(),
                 "--plain".into(),
             ],
             t,
-        )?;
-        let units = parse_list(&list.stdout)?;
+        )
+        .and_then(|l| parse_list(&l.stdout));
+        let all = match listed {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(inv) = &self.inventory {
+                    inv.clear();
+                }
+                return Err(e);
+            }
+        };
+        if let Some(inv) = &self.inventory {
+            inv.set(all.iter().cloned().collect(), now_ms);
+        }
+        let units: Vec<String> = all
+            .into_iter()
+            .filter(|u| u.ends_with(".service"))
+            .collect();
         let mut states = Vec::new();
         for chunk in units.chunks(100) {
             let mut argv = vec![
