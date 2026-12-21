@@ -377,7 +377,12 @@ fn the_unit_list_survives_a_restart_of_kora() {
                 "DV-13",
                 "b-1",
                 vec![failed("b.service", T0)],
-                vec![hb("DV-13", 1, T0, Some(report(&["b.service"], true)))],
+                vec![hb(
+                    "DV-13",
+                    1,
+                    T0,
+                    Some(report(&["b.service", "c.service", "e.service"], true)),
+                )],
                 T0,
             ),
             T0,
@@ -386,10 +391,11 @@ fn the_unit_list_survives_a_restart_of_kora() {
         kora.with_real_mut(|e| e.flush().unwrap());
     }
     // a new Kora over the same folder still has the list (it ages by the
-    // clock, not by the restart)
+    // clock, not by the restart); another unit, as b.service is in its
+    // cooldown, which is kept across the restart too
     let kora = open(t.path());
     let plan_id = kora.with_real_mut(|e| {
-        e.process(&failed("b.service", T0 + MIN), T0 + MIN)
+        e.process(&failed("c.service", T0 + MIN), T0 + MIN)
             .plans
             .into_iter()
             .next()
@@ -399,7 +405,7 @@ fn the_unit_list_survives_a_restart_of_kora() {
     assert!(restarts(&p), "{:?}", p.actions);
     // ... and after a quarter of an hour of nothing she has let it go
     let plan_id = kora.with_real_mut(|e| {
-        e.process(&failed("b.service", T0 + 40 * MIN), T0 + 40 * MIN)
+        e.process(&failed("e.service", T0 + 40 * MIN), T0 + 40 * MIN)
             .plans
             .into_iter()
             .next()
