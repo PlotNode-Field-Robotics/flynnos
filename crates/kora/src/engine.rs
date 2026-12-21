@@ -90,6 +90,16 @@ pub struct Outcome {
     pub plans: Vec<String>,
 }
 
+impl Drop for Engine {
+    /// The digest is written at most every few seconds while running; the
+    /// last changes go to disk when the namespace closes.
+    fn drop(&mut self) {
+        if self.digest_dirty {
+            let _ = self.store.save_json(DIGEST_FILE, &self.digest);
+        }
+    }
+}
+
 /// One namespace.
 pub struct Engine {
     pub cfg: EngineCfg,

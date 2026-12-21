@@ -510,7 +510,9 @@ fn a_drive_drop_becomes_one_incident_a_plan_a_ticket_and_one_alert() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].0.as_deref(), Some("FT-901"));
     assert!(
-        calls[1].1.body.contains("Seen: 2 time(s)"),
+        // the same problem reopens its old incident (FT-1360): one incident
+        // seen twice, its events added up
+        calls[1].1.body.contains("Seen: 1 time(s), 4 event(s)"),
         "{}",
         calls[1].1.body
     );
@@ -2201,8 +2203,8 @@ fn the_same_ordinary_problem_on_two_devices_is_not_urgent() {
 fn a_silence_opened_before_the_device_was_marked_sleepy_closes() {
     let t = Tmp::new("stalesilence");
     let kora = open(t.path(), None);
-    let k = enrol(&kora, "DV-8", T0);
-    go_silent(&kora, &k, "DV-8", "b-1", T0);
+    let k = enrol(&kora, "DV-4", T0);
+    go_silent(&kora, &k, "DV-4", "b-1", T0);
     assert_eq!(kora.take_alerts(), 1);
     assert_eq!(
         kora.incidents_view(true, REAL, 10, T0 + 12 * 60_000)["total"],
@@ -2214,7 +2216,7 @@ fn a_silence_opened_before_the_device_was_marked_sleepy_closes() {
     let kora = open_with(
         t.path(),
         None,
-        |c| c.sleepy_devices = vec!["DV-8".into()],
+        |c| c.sleepy_devices = vec!["DV-4".into()],
         later,
     );
     kora.tick(later + 1000, None);
