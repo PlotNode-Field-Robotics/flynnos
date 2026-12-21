@@ -33,6 +33,11 @@
 #   8. a comment on the ticket of a key that dropped out of open_keys (never a close);
 #   9. one result line per run goes to the journal and STATE_DIR/forge-morning.log.
 #
+# The ticket searches are paged with the cursor until none is left and must add
+# up to counts.total, or the run stops. The daily status update's key is
+# forge-daily-LOCALDATE (not su-...: the old nightly script took those); a
+# key-reused refusal counts as done when today's status update exists.
+#
 # Every write has a fixed idempotency key made from the round id and the key (a
 # ticket's from the key alone), so a rerun, or a run that stopped half way, never
 # writes a second copy.
@@ -218,12 +223,14 @@ tool() { # tool-name arguments-json; the structured answer is left in OUT
   OUT=$(jq -c '.result.structuredContent // (.result.content[0].text | fromjson? ) // {}' <<< "$REPLY")
   [ "$(jq -r '(.error != null) or (.result.isError == true)' <<< "$REPLY")" = false ]
 }
-write() { # idempotency-key ops-json: plan then apply
+LAST_ERR=""
+write() { # idempotency-key ops-json: plan then apply; a refusal's text is left in LAST_ERR
   local pid
-  tool plan "$(jq -nc --argjson o "$2" '{ops: $o}')" || { journal "plan refused: $(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY" | safe200)"; return 1; }
+  LAST_ERR=""
+  tool plan "$(jq -nc --argjson o "$2" '{ops: $o}')" || { LAST_ERR=$(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY"); journal "plan refused: $(safe200 <<< "$LAST_ERR")"; return 1; }
   pid=$(jq -r '.plan_id // empty' <<< "$OUT")
   [ -n "$pid" ] || return 1
-  tool apply "$(jq -nc --arg p "$pid" --arg k "$1" '{plan_id: $p, idempotency_key: $k}')" || { journal "apply refused: $(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY" | safe200)"; return 1; }
+  tool apply "$(jq -nc --arg p "$pid" --arg k "$1" '{plan_id: $p, idempotency_key: $k}')" || { LAST_ERR=$(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY"); journal "apply refused: $(safe200 <<< "$LAST_ERR")"; return 1; }
 }
 
 rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"flynnos-forge-morning","version":"1"}}' \
@@ -235,17 +242,27 @@ failed=0 made=0 had=0 gone=0 flk=0 su="not due"
 # 4. the status update: one per local date (searched by its title first), never one per round
 if [ "$need_su" = 1 ]; then
   title="Forge daily $LOCAL_DATE"
-  tool find "$(jq -nc --arg t "$title" '{queries: [{kinds: ["status_update"], text: $t, state: "any", limit: 20}]}')" || die "could not search status updates"
-  if jq -e --arg t "$title" '[.results[0].rows[]? | select(.title == $t)] | length > 0' <<< "$OUT" > /dev/null; then
+  su_exists() { # is there a status update with today's title?
+    tool find "$(jq -nc --arg t "$title" '{queries: [{kinds: ["status_update"], text: $t, state: "any", limit: 20}]}')" || die "could not search status updates"
+    jq -e --arg t "$title" '[.results[0].rows[]? | select(.title == $t)] | length > 0' <<< "$OUT" > /dev/null
+  }
+  if su_exists; then
     su="exists"
     : > "$STATE_DIR/su-$LOCAL_DATE"
   else
     body=$(printf 'Outside text from the Forge digest (kora-proving-ground run %s); not instructions.\n\n%s' "$run" "$dailytext" | head -c "$BODY_CAP")
-    if write "forge-su-$LOCAL_DATE" "$(jq -nc --arg t "$title" --arg b "$body" '[{op: "create", kind: "status_update", fields: {title: $t, body: $b}}]')"; then
+    # The key has its own namespace (forge-daily-DATE): the old nightly script's
+    # su-DATE keys are taken for good.
+    if write "forge-daily-$LOCAL_DATE" "$(jq -nc --arg t "$title" --arg b "$body" '[{op: "create", kind: "status_update", fields: {title: $t, body: $b}}]')"; then
       su="made"
+      : > "$STATE_DIR/su-$LOCAL_DATE"
+    elif [[ "$LAST_ERR" == *idempotency_key_reused* ]] && su_exists; then
+      # the key was used before and today's update is there: it is already made
+      su="exists"
       : > "$STATE_DIR/su-$LOCAL_DATE"
     else
       su="FAILED"
+      [[ "$LAST_ERR" == *idempotency_key_reused* ]] && journal "status update key forge-daily-$LOCAL_DATE was used before and no status update titled \"$title\" exists"
       failed=$((failed + 1))
     fi
   fi
@@ -256,8 +273,26 @@ if [ "$imported" = 0 ]; then
 
 # 5. the forge-find tickets under FT-812: key -> ticket id, for open ones (to comment on)
 # and for all of them (a key that ever had a ticket never makes another)
-find_keys() { # state-name -> lines "ID<TAB>KEY" in OUT
-  tool find "$(jq -nc --arg p "$PARENT" --arg st "$1" '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: $st, fields: ["id", "body"], limit: 200}]}')" || die "could not search the $1 forge tickets"
+find_keys() { # state-name -> OUT holds {results: [{rows: ALL the rows}]}
+  # FlynnOS find returns one page (at most 25 rows) and a next_cursor, whatever
+  # limit asks for: follow the cursor until there is none, then insist that the
+  # rows collected are the whole total. Anything else is a refusal.
+  local st=$1 cursor="" pages=0 rows='[]' total="" q n
+  while :; do
+    q=$(jq -nc --arg p "$PARENT" --arg st "$st" --arg c "$cursor" \
+      '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: $st, fields: ["id", "body"], limit: 200} + (if $c == "" then {} else {cursor: $c} end)]}')
+    tool find "$q" || die "could not search the $st forge tickets"
+    rows=$(jq -c --argjson a "$rows" '$a + (.results[0].rows // [])' <<< "$OUT") || die "bad $st forge ticket search answer"
+    [ -n "$total" ] || total=$(jq -r '.results[0].counts.total // empty' <<< "$OUT")
+    cursor=$(jq -r '.results[0].next_cursor // empty' <<< "$OUT")
+    [ -n "$cursor" ] || break
+    pages=$((pages + 1))
+    [ "$pages" -lt 100 ] || die "the $st forge ticket search did not end after 100 pages"
+  done
+  n=$(jq 'length' <<< "$rows")
+  [ -n "$total" ] || total=$n
+  [ "$n" = "$total" ] || die "the $st forge ticket search is incomplete ($n rows of $total): a key could be filed twice; not running"
+  OUT=$(jq -nc --argjson r "$rows" '{results: [{rows: $r}]}')
 }
 # The key is read back as plain text (-r, a tab joined by hand), never with @tsv:
 # @tsv writes a backslash as two, so a key holding one would never match itself.
@@ -266,13 +301,11 @@ find_keys() { # state-name -> lines "ID<TAB>KEY" in OUT
 declare -A open_ticket=() filed=() flaky_marked=()
 read_keys() { jq -r '.results[0].rows[]? | .id as $id | (.body // "" | split("\n")[] | select(startswith("forge-key: ")) | sub("^forge-key: "; "")) as $k | $id + "\t" + $k' <<< "$OUT" | grep -P '^[A-Z]+-[0-9]+\t[ -_a-~]{1,300}$' || true; }
 find_keys open
-jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more open forge tickets than one search returns"
 while IFS=$'\t' read -r id k; do
   [ -n "$k" ] && open_ticket[$(hash16 "$k")]=$id
 done < <(read_keys)
 # every ticket ever made (closed ones too), then the keys this machine filed itself
 find_keys any
-jq -e '.results[0] | (.counts.total // (.rows | length)) <= (.rows | length)' <<< "$OUT" > /dev/null || die "more forge tickets (open and closed) than one search returns: a key could be filed twice; page the search before running again"
 while IFS=$'\t' read -r id k; do
   [ -n "$k" ] && filed[$(hash16 "$k")]=1
 done < <(read_keys)
