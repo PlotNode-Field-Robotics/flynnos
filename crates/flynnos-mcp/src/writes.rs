@@ -1589,6 +1589,14 @@ where
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
         }
+        // Kora scoring ops (FT-1363): their own plan, in Kora, alone
+        if crate::kora_score::is_mixed(&args["ops"]) {
+            return self.kora_ops_misuse(op, false);
+        }
+        if crate::kora_score::is_batch(&args["ops"]) {
+            let r = self.plan_kora_ops(&args["ops"], who, &actor);
+            return self.gate_after_plan(who, note, r, Vec::new());
+        }
         match self
             .tron
             .plan(&self.principal(&actor), &args["ops"], presented.clone())
@@ -1900,6 +1908,10 @@ where
             if !masked.is_empty() {
                 return arg_refused(self.def(op), &masked);
             }
+            // Kora scoring ops need a plan: the plan shows the row count
+            if crate::kora_score::is_batch(ops) || crate::kora_score::is_mixed(ops) {
+                return self.kora_ops_misuse(op, true);
+            }
             // device ops: only reads apply without a plan
             if flynnos_tron::Tron::<S>::is_device_batch(ops) {
                 return self.apply_device_ops(Err(ops), &key, who, &self.principal(&actor));
@@ -1910,6 +1922,9 @@ where
             }
         }
         let pid = args["plan_id"].as_str().unwrap_or("");
+        if inline.is_none() && crate::kora_score::is_plan_id(pid) {
+            return self.apply_kora_plan(pid, &key, who, &actor);
+        }
         let n = if inline.is_some() {
             Some(0)
         } else {

@@ -135,12 +135,37 @@ impl Verdict {
     }
 }
 
-/// One scorecard mark. The newest mark for a target wins.
+/// Who made a mark. An agent's mark is evidence an agent gathered: it is
+/// never shown or counted as Flynn's, and Flynn's mark on the same target
+/// always wins over it (FT-1363).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Who {
+    /// A signed-in Portal person (and every mark written before agents could
+    /// mark).
+    #[default]
+    Flynn,
+    /// An agent, named by the door it came through.
+    Agent,
+}
+
+impl Who {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Who::Flynn => "flynn",
+            Who::Agent => "agent",
+        }
+    }
+}
+
+/// One scorecard mark. The newest mark for a target wins, except that an
+/// agent's mark never replaces Flynn's ([`Mark::replaces`]). Every mark stays
+/// in `marks.jsonl`, so a corrected mark leaves its history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mark {
     /// `real` or `lab`.
     pub ns: String,
-    /// A would-have id, or an incident id for `missed`.
+    /// A would-have id, an incident id for `missed`, or a `miss-...` id.
     pub target: String,
     pub verdict: Verdict,
     /// Who marked it (the Portal session's person or an agent name).
@@ -148,7 +173,43 @@ pub struct Mark {
     pub at_ms: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Flynn or an agent.
+    #[serde(default)]
+    pub who: Who,
+    /// The door an agent's mark came through (`remote`, `local`...): from
+    /// the connection, never from what the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<String>,
+    /// A `missed` record with no incident: the device it was about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// A `missed` record with no incident: when it happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_ms: Option<i64>,
+    /// A `missed` record: the playbook that should have caught it, if one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<String>,
 }
+
+impl Mark {
+    /// Should this mark become the effective one over `old` (same target)?
+    /// Newer wins, but an agent's mark never takes the place of Flynn's.
+    pub fn replaces(&self, old: &Mark) -> bool {
+        !(old.who == Who::Flynn && self.who == Who::Agent)
+    }
+
+    /// Is this a free-standing "missed" record (no incident behind it)?
+    pub fn is_miss_record(&self) -> bool {
+        self.target.starts_with(MISS_PREFIX)
+    }
+}
+
+/// The id prefix of a free-standing "missed" record.
+pub const MISS_PREFIX: &str = "miss-";
+
+/// The playbook a would-have must not be stored for: a new log line is a
+/// note, not a suggestion (FT-1363). The same name as the lab's novel class.
+pub const NOTE_PLAYBOOK: &str = "new_template";
 
 /// The longest scorecard note.
 pub const MAX_NOTE: usize = 500;

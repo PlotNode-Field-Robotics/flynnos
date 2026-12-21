@@ -2,7 +2,7 @@
 id: @kora
 kind: registry
 summary: Kora's open incidents, would-haves and device heartbeats, read-only; opens the inc- ids the brief lists
-spec_hash: d435975472a33220
+spec_hash: 9763d12e4a2eb209
 ---
 
 # @kora
@@ -11,9 +11,11 @@ Kora watches device logs and opens an incident when a device has trouble. The br
 
 ## What comes back
 
-- `get {"ids":["@kora"]}`: the counts of the brief block (`open_incidents`, `quiet_devices`, `would_haves_today`, `unscored`, `keys_waiting`), `open_total`, `open` (at most 50 open incidents, most urgent first, each with `id`, `devices`, `urgency`, `severity`, `count`, `last_ms`, `title`) and `per_device` (open incidents per device).
+- `get {"ids":["@kora"]}`: the counts of the brief block (`open_incidents`, `quiet_devices`, `would_haves_today`, `unscored`, `score`, `keys_waiting`), `open_total`, `open` (at most 50 open incidents, most urgent first, each with `id`, `devices`, `urgency`, `severity`, `count`, `last_ms`, `title`) and `per_device` (open incidents per device).
 - `get {"ids":["@kora/incidents"]}`: the Portal's open incident list (`total`, `incidents`).
-- `get {"ids":["@kora/would-haves"]}`: what Kora would have done, newest first, with the evidence and the exact actions.
+- `get {"ids":["@kora/would-haves"]}`: what Kora would have done, newest first, with the evidence and the exact actions, one row for each event (the device's copy and hers count once; old `new_template` notes are left out), with each row's `score` (`verdict`, `who`, `by`, `door`). To score her, see [kora_score](../plan-op/kora_score.md).
+- `get {"ids":["@kora/score"]}`: the short scoring summary the daily check reads (FT-1363): `scored`, `right`, `wrong`, `noise`, `missed`, `unscored` and `scored_by_agent` in total and per playbook (`by_playbook`), the playbook and device pairs with enough proof (`proof_ready`: at least 10 right and none wrong over 14 days) and how the device and Kora copies of one event were paired. It counts agent marks and Flynn's together and shows the agent part apart. It is evidence, never permission: turning an action on is Flynn's own decision.
+- `get {"ids":["@kora/scorecard"]}`: the scorecard behind it, one row per day and per playbook, and `proof` per playbook and device with each one's `span_days` and whether it is `enough`.
 - `get {"ids":["@kora/health"]}`: every device Kora knows, from the Portal's `/api/v1/kora/health`: `devices` (each with `device`, `name`, `state`, `last_heartbeat_ms`, `heartbeat_age_s`, `interval_s`, `tentacle_version`, `uptime_s`, `spool_depth`, `collectors_failing`, `open_incidents`), `waiting` (keys waiting for Flynn's accept) and `store`. The Tentacle fleet updater reads it to check that a device sends heartbeats from the version it just installed.
 - `get {"ids":["@kora/inc-<id>"]}`: one incident (ids that start `xinc-`, across devices, and `sinc-`, a silent device, open the same way): `devices`, `title`, `urgency`, `severity`, `open`, `opened_ms`, `last_ms`, `closed_ms`, `age_s`, `count`, `cause`, `events` (first 20), `playbooks`, `would_haves`, `ticket`.
 

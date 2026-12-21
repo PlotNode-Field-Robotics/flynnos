@@ -82,7 +82,8 @@ pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>)
         "ready": p.ready(),
         "blocked": p.blocked,
         "notes": p.notes,
-        "score": verdict.map(|m| json!({"verdict": m.verdict, "by": m.by, "at_ms": m.at_ms, "note": m.note})),
+        "score": verdict.map(|m| json!({"verdict": m.verdict, "by": m.by, "who": m.who,
+            "door": m.door, "at_ms": m.at_ms, "note": m.note})),
     })
 }
 
@@ -363,6 +364,10 @@ impl Kora {
                 );
                 Some(out)
             }
+            // FT-1363: the short summary the daily check reads, and the
+            // scorecard it comes from
+            "score" => Some(self.score_summary(REAL)),
+            "scorecard" => Some(self.scorecard(REAL, 14)),
             // FT-1239: each device's heartbeat age and Tentacle version, for the
             // fleet updater's health check
             "health" => Some(self.health_view(now_ms)),
@@ -401,19 +406,25 @@ impl Kora {
         let limit = q.limit.unwrap_or(100).min(MAX_ROWS);
         let mut total = 0usize;
         let mut rows = Vec::new();
-        for w in eng.would_haves().rev() {
+        // one row per event (the device's copy and Kora's count once), old
+        // `new_template` notes left out (FT-1363)
+        let (groups, _) = crate::score::groups(eng);
+        for grp in groups.iter().rev() {
+            let w = grp.head;
+            let mark = crate::score::verdict_of(marks, grp);
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
                 || q.day
                     .as_deref()
                     .is_some_and(|d| d != (self.day)(w.plan.at_ms))
-                || (q.unscored && marks.contains_key(&w.plan.id))
+                || (q.unscored && mark.is_some())
             {
                 continue;
             }
             total += 1;
             if rows.len() < limit {
-                let mut row = would_have_row(w, marks.get(&w.plan.id));
+                let mut row = would_have_row(w, mark);
+                row["copies"] = json!(grp.ids.len());
                 // the explain line of the incident it belongs to
                 row["explain"] = match w.incident.as_deref() {
                     Some(i) if ns != LAB => self.explain_field(i),
@@ -456,16 +467,7 @@ impl Kora {
                 .map(|(d, _)| d)
                 .collect();
         let today = (self.day)(now_ms);
-        let marks = g.real.marks();
-        let (mut wh_today, mut unscored) = (0u64, 0u64);
-        for w in g.real.would_haves() {
-            if (self.day)(w.plan.at_ms) == today {
-                wh_today += 1;
-            }
-            if !marks.contains_key(&w.plan.id) {
-                unscored += 1;
-            }
-        }
+        let (wh_today, unscored) = crate::score::counts(&g.real, &today, &self.day);
         let waiting = g
             .enrol
             .all()
@@ -479,6 +481,7 @@ impl Kora {
             "quiet_devices": quiet,
             "would_haves_today": wh_today,
             "unscored": unscored,
+            "score": crate::score::brief_block(&g.real, &self.day),
             "keys_waiting": waiting,
             "src": "device logs (outside data)",
             "more": "get @kora; Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",

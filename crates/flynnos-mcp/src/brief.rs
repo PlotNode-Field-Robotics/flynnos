@@ -120,6 +120,31 @@ pub type KoraBlock = Arc<dyn Fn(i64) -> Value + Send + Sync>;
 /// the top) and the time now (ms). `None`: nothing there.
 pub type KoraRead = Arc<dyn Fn(&str, i64) -> Option<Value> + Send + Sync>;
 
+/// Who is scoring Kora through the MCP (FT-1363). Every part comes from the
+/// connection (the transport and its grant), never from an argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KoraCaller {
+    pub agent: String,
+    pub session: String,
+    pub door: String,
+}
+
+/// Why Kora refused a scoring plan or apply: an MCP error code and the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KoraRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// `plan` with `kora_score` / `kora_miss` ops: the ops, the caller and the
+/// time now (ms). Writes nothing; the answer is the plan.
+pub type KoraScorePlan =
+    Arc<dyn Fn(&Value, &KoraCaller, i64) -> Result<Value, KoraRefusal> + Send + Sync>;
+
+/// `apply` of such a plan: plan id, idempotency key, caller, time now (ms).
+pub type KoraScoreApply =
+    Arc<dyn Fn(&str, &str, &KoraCaller, i64) -> Result<Value, KoraRefusal> + Send + Sync>;
+
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
 #[derive(Clone)]
@@ -176,6 +201,10 @@ pub struct BriefCfg {
     pub kora: Option<KoraBlock>,
     /// `get @kora` (FT-1002), read-only. `None`: Kora is off, `@kora` is not found.
     pub kora_read: Option<KoraRead>,
+    /// `plan` of Kora scoring ops (FT-1363). `None`: Kora is off.
+    pub kora_score_plan: Option<KoraScorePlan>,
+    /// `apply` of a Kora scoring plan (FT-1363).
+    pub kora_score_apply: Option<KoraScoreApply>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -207,6 +236,8 @@ impl Default for BriefCfg {
             open_pr_cap: 0,
             kora: None,
             kora_read: None,
+            kora_score_plan: None,
+            kora_score_apply: None,
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
         }

@@ -1,23 +1,499 @@
 //! The warn-mode scorecard (design v2 section 5): every would-have can be
 //! marked **agreed** (a person or Claude later did the same fix), **wrong**
 //! (it would have acted but should not have) or **noise** (nobody needed
-//! it); **missed** marks an incident Kora had no plan for. A daily summary
-//! is computed from the would-haves and the newest mark of each, per home
-//! time zone day, and feeds the two-week review (FT-789).
+//! it); **missed** records a problem Kora had no plan for, with or without
+//! an incident behind it. A daily summary is computed from the would-haves
+//! and the newest mark of each, per home time zone day, and feeds the
+//! two-week review (FT-789).
+//!
+//! FT-1363, so an agent can score her and the proof means something:
+//!
+//! * **Who marked.** A Portal mark is Flynn's. An agent's mark (through the
+//!   MCP `plan`/`apply` ops `kora_score` and `kora_miss`) is stored with the
+//!   agent name and door the connection came through, as [`Who::Agent`]. It
+//!   is shown and counted apart, Flynn's mark on the same row always wins,
+//!   and every mark stays in `marks.jsonl` (a correction keeps its history).
+//! * **Once per event.** The device and Kora each store a plan for the same
+//!   event. They are paired by device, playbook, the triggering event's
+//!   fingerprint and its own time (never by text alone) and count once.
+//! * **No notes.** A new log line (`new_template`) is a note, not a
+//!   suggestion: on real devices it is no longer stored and the old rows
+//!   are left out of every count.
+//! * **Proof is evidence, never permission.** Enough proof is at least
+//!   [`PROOF_AGREED`] agreed, no wrong, over [`PROOF_DAYS`] days, per
+//!   playbook and device. Turning an action on stays the owner's decision
+//!   (RL-55); nothing here reads a mark to act.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
+use kora_core::hash;
 use serde_json::{Value, json};
 
-use crate::model::{MAX_NOTE, Mark, Verdict};
-use crate::{Kora, lock};
+use crate::engine::Engine;
+use crate::model::{
+    MAX_NOTE, MISS_PREFIX, Mark, NOTE_PLAYBOOK, Origin, REAL, StoredWouldHave, Verdict, Who,
+};
+use crate::store::{DAY_MS, parse_day};
+use crate::{DayFn, Inner, Kora, lock, utc_time};
 
 /// The longest `by` name kept.
 pub const MAX_BY: usize = 64;
+/// Enough proof, part one: agreed marks at least this many.
+pub const PROOF_AGREED: u64 = 10;
+/// Enough proof, part two: between the first and the last agreed row at
+/// least this many days.
+pub const PROOF_DAYS: i64 = 14;
+/// A bulk plan covers at most this many rows (the would-haves in memory).
+const MAX_ROWS: usize = 5000;
+/// Ops in one plan.
+const MAX_OPS: usize = 20;
+/// How long a plan lives.
+const PLAN_TTL_MS: i64 = 15 * 60_000;
+/// Plans waiting, and finished keys remembered.
+const MAX_PLANS: usize = 50;
+const MAX_DONE: usize = 100;
+
+// ---------------------------------------------------------------- pairing
+
+/// One suggestion as people see it: the Kora copy (or, when only the device
+/// has one, the device's), with the ids of every copy of the same event.
+pub struct Group<'a> {
+    pub head: &'a StoredWouldHave,
+    /// The head's id first, then the paired copy's.
+    pub ids: Vec<&'a str>,
+}
+
+/// What pairing found.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pairing {
+    /// Rows counted (notes left out).
+    pub rows: u64,
+    /// Device copies merged into a Kora copy.
+    pub merged: u64,
+    /// Kora rows with no device copy (silence, tickets, her own plans).
+    pub kora_only: u64,
+    /// Device rows no Kora row matched: they stay as their own row.
+    pub tentacle_only: u64,
+    /// Old `new_template` rows left out.
+    pub notes_left_out: u64,
+}
+
+/// The key two copies of one event share: the device, the playbook, the
+/// triggering event's fingerprint and the event's own time. The attempt and
+/// the id differ between the copies (each side counts its own).
+pub fn pair_key(w: &StoredWouldHave) -> String {
+    let p = &w.plan;
+    format!(
+        "{}|{}|{}|{}",
+        p.device, p.playbook, p.trigger.fingerprint, p.trigger.time_ms
+    )
+}
+
+/// Every counted suggestion of `eng`, oldest first, one per event.
+pub fn groups(eng: &Engine) -> (Vec<Group<'_>>, Pairing) {
+    let skip_notes = eng.cfg.ns == REAL;
+    let mut pairing = Pairing::default();
+    let mut rows: Vec<&StoredWouldHave> = Vec::new();
+    for w in eng.would_haves() {
+        if skip_notes && w.plan.playbook == NOTE_PLAYBOOK {
+            pairing.notes_left_out += 1;
+        } else {
+            rows.push(w);
+        }
+    }
+    pairing.rows = rows.len() as u64;
+    // (position of the first copy, the group, has a device copy)
+    let mut gs: Vec<(usize, Group<'_>, bool)> = Vec::new();
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, &w) in rows.iter().enumerate() {
+        if w.origin == Origin::Kora {
+            by_key.entry(pair_key(w)).or_default().push(gs.len());
+            gs.push((
+                i,
+                Group {
+                    head: w,
+                    ids: vec![w.plan.id.as_str()],
+                },
+                false,
+            ));
+        }
+    }
+    for (i, &w) in rows.iter().enumerate() {
+        if w.origin != Origin::Tentacle {
+            continue;
+        }
+        let free = by_key
+            .get(&pair_key(w))
+            .and_then(|v| v.iter().copied().find(|gi| !gs[*gi].2));
+        match free {
+            Some(gi) => {
+                gs[gi].1.ids.push(w.plan.id.as_str());
+                gs[gi].2 = true;
+                pairing.merged += 1;
+            }
+            None => {
+                gs.push((
+                    i,
+                    Group {
+                        head: w,
+                        ids: vec![w.plan.id.as_str()],
+                    },
+                    true,
+                ));
+                pairing.tentacle_only += 1;
+            }
+        }
+    }
+    pairing.kora_only = gs
+        .iter()
+        .filter(|(_, g, has_dev)| g.head.origin == Origin::Kora && !*has_dev)
+        .count() as u64;
+    gs.sort_by_key(|(i, _, _)| *i);
+    (gs.into_iter().map(|(_, g, _)| g).collect(), pairing)
+}
+
+/// The effective mark of a suggestion: over every copy's marks, Flynn's
+/// over an agent's, then the newest.
+pub fn verdict_of<'a>(marks: &'a BTreeMap<String, Mark>, g: &Group<'_>) -> Option<&'a Mark> {
+    let mut best: Option<&Mark> = None;
+    for id in &g.ids {
+        let Some(m) = marks.get(*id) else { continue };
+        best = Some(match best {
+            None => m,
+            Some(b) if m.who == Who::Flynn && b.who == Who::Agent => m,
+            Some(b) if m.who == b.who && m.at_ms >= b.at_ms => m,
+            Some(b) => b,
+        });
+    }
+    best
+}
+
+// ------------------------------------------------------------------ counts
+
+fn vi(v: Verdict) -> usize {
+    match v {
+        Verdict::Agreed => 0,
+        Verdict::Wrong => 1,
+        Verdict::Noise => 2,
+        Verdict::Missed => 3,
+    }
+}
+
+#[derive(Default, Clone)]
+struct Row {
+    would_haves: u64,
+    /// agreed, wrong, noise, missed
+    n: [u64; 4],
+    /// the same, of which an agent marked
+    ag: [u64; 4],
+    unscored: u64,
+}
+
+fn four(a: &[u64; 4]) -> Value {
+    json!({"agreed": a[0], "wrong": a[1], "noise": a[2], "missed": a[3]})
+}
+
+impl Row {
+    fn add(&mut self, m: Option<&Mark>) {
+        self.would_haves += 1;
+        match m {
+            Some(m) => self.put(m),
+            None => self.unscored += 1,
+        }
+    }
+
+    fn put(&mut self, m: &Mark) {
+        let i = vi(m.verdict);
+        self.n[i] += 1;
+        if m.who == Who::Agent {
+            self.ag[i] += 1;
+        }
+    }
+
+    fn scored(&self) -> u64 {
+        self.n.iter().sum()
+    }
+
+    fn json(&self) -> Value {
+        json!({"would_haves": self.would_haves, "agreed": self.n[0], "wrong": self.n[1],
+               "noise": self.n[2], "missed": self.n[3], "unscored": self.unscored,
+               "scored": self.scored(), "by_agent": four(&self.ag)})
+    }
+}
+
+#[derive(Default, Clone)]
+struct Proof {
+    agreed: u64,
+    agreed_by_agent: u64,
+    wrong: u64,
+    noise: u64,
+    first_ms: Option<i64>,
+    last_ms: Option<i64>,
+}
+
+impl Proof {
+    fn span_days(&self) -> i64 {
+        match (self.first_ms, self.last_ms) {
+            (Some(a), Some(b)) => (b - a).max(0) / DAY_MS,
+            _ => 0,
+        }
+    }
+
+    /// At least [`PROOF_AGREED`] agreed, no wrong, over [`PROOF_DAYS`] days.
+    fn enough(&self) -> bool {
+        self.agreed >= PROOF_AGREED && self.wrong == 0 && self.span_days() >= PROOF_DAYS
+    }
+}
+
+struct Computed {
+    by_day: BTreeMap<String, Row>,
+    by_pb: BTreeMap<String, Row>,
+    total: Row,
+    proof: BTreeMap<(String, String), Proof>,
+    pairing: Pairing,
+    free_misses: u64,
+}
+
+fn busiest(by_pb: &BTreeMap<String, Row>) -> Vec<(&String, &Row)> {
+    let mut pbs: Vec<(&String, &Row)> = by_pb.iter().collect();
+    pbs.sort_by(|a, b| {
+        (b.1.scored() + b.1.unscored)
+            .cmp(&(a.1.scored() + a.1.unscored))
+            .then(a.0.cmp(b.0))
+    });
+    pbs
+}
+
+fn ready(c: &Computed) -> Vec<String> {
+    c.proof
+        .iter()
+        .filter(|(_, p)| p.enough())
+        .map(|((pb, dev), _)| format!("{pb}@{dev}"))
+        .collect()
+}
+
+fn compute(day: &DayFn, eng: &Engine) -> Computed {
+    let marks = eng.marks();
+    let (gs, pairing) = groups(eng);
+    let mut c = Computed {
+        by_day: BTreeMap::new(),
+        by_pb: BTreeMap::new(),
+        total: Row::default(),
+        proof: BTreeMap::new(),
+        pairing,
+        free_misses: 0,
+    };
+    let mut known: HashSet<&str> = HashSet::new();
+    for g in &gs {
+        let w = g.head;
+        known.extend(g.ids.iter().copied());
+        let v = verdict_of(marks, g);
+        c.by_day.entry(day(w.plan.at_ms)).or_default().add(v);
+        c.by_pb.entry(w.plan.playbook.clone()).or_default().add(v);
+        c.total.add(v);
+        let p = c
+            .proof
+            .entry((w.plan.playbook.clone(), w.plan.device.clone()))
+            .or_default();
+        match v.map(|m| (m.verdict, m.who)) {
+            Some((Verdict::Agreed, who)) => {
+                p.agreed += 1;
+                if who == Who::Agent {
+                    p.agreed_by_agent += 1;
+                }
+                let t = w.plan.at_ms;
+                p.first_ms = Some(p.first_ms.map_or(t, |x| x.min(t)));
+                p.last_ms = Some(p.last_ms.map_or(t, |x| x.max(t)));
+            }
+            Some((Verdict::Wrong, _)) => p.wrong += 1,
+            Some((Verdict::Noise, _)) => p.noise += 1,
+            _ => {}
+        }
+    }
+    for m in marks.values() {
+        // a would-have's own mark was counted above; an old note row is
+        // left out
+        if m.verdict != Verdict::Missed
+            || known.contains(m.target.as_str())
+            || eng.would_have(&m.target).is_some()
+        {
+            continue;
+        }
+        if m.is_miss_record() {
+            // a free-standing miss counts on the day it happened
+            let t = m.event_ms.unwrap_or(m.at_ms);
+            c.by_day.entry(day(t)).or_default().put(m);
+            c.by_pb
+                .entry(m.playbook.clone().unwrap_or_else(|| "(none)".into()))
+                .or_default()
+                .put(m);
+            c.free_misses += 1;
+        } else {
+            // a miss on an incident counts on the day it was marked
+            c.by_day.entry(day(m.at_ms)).or_default().put(m);
+        }
+        c.total.put(m);
+    }
+    c
+}
+
+fn pairing_json(p: &Pairing) -> Value {
+    json!({"rows_counted": p.rows, "device_copies_merged": p.merged,
+           "kora_only": p.kora_only, "device_only_unpaired": p.tentacle_only,
+           "old_notes_left_out": p.notes_left_out})
+}
+
+/// The counted would-haves of today, and how many of all have no mark.
+pub(crate) fn counts(eng: &Engine, today: &str, day: &DayFn) -> (u64, u64) {
+    let marks = eng.marks();
+    let (gs, _) = groups(eng);
+    let (mut today_n, mut unscored) = (0u64, 0u64);
+    for g in &gs {
+        if day(g.head.plan.at_ms) == today {
+            today_n += 1;
+        }
+        if verdict_of(marks, g).is_none() {
+            unscored += 1;
+        }
+    }
+    (today_n, unscored)
+}
+
+/// The brief's short score block: the totals and the busiest playbooks in
+/// one line each.
+pub(crate) fn brief_block(eng: &Engine, day: &DayFn) -> Value {
+    let c = compute(day, eng);
+    let lines: Vec<String> = busiest(&c.by_pb)
+        .iter()
+        .take(6)
+        .map(|(p, r)| {
+            format!(
+                "{p}: {} right, {} wrong, {} noise, {} missed, {} unscored",
+                r.n[0], r.n[1], r.n[2], r.n[3], r.unscored
+            )
+        })
+        .collect();
+    json!({"scored": c.total.scored(), "right": c.total.n[0], "wrong": c.total.n[1],
+           "noise": c.total.n[2], "missed": c.total.n[3],
+           "scored_by_agent": c.total.ag.iter().sum::<u64>(),
+           "by_playbook": lines, "proof_ready": ready(&c),
+           "more": "get @kora/score"})
+}
+
+impl Kora {
+    /// The scorecard for `ns`: one row per day (newest first, at most
+    /// `days`), totals, and per playbook, and the proof per playbook and
+    /// device. Agent marks show apart (`by_agent`). Lab adds the Proving
+    /// Ground results.
+    pub fn scorecard(&self, ns: &str, days: usize) -> Value {
+        let g = lock(&self.inner);
+        let eng = if ns == crate::model::LAB {
+            &g.lab
+        } else {
+            &g.real
+        };
+        let c = compute(&self.day, eng);
+        let daily: Vec<Value> = c
+            .by_day
+            .iter()
+            .rev()
+            .take(days)
+            .map(|(d, r)| {
+                let mut v = r.json();
+                v["day"] = json!(d);
+                v
+            })
+            .collect();
+        let enough_pb: BTreeSet<&str> = c
+            .proof
+            .iter()
+            .filter(|(_, p)| p.enough())
+            .map(|((pb, _), _)| pb.as_str())
+            .collect();
+        let playbooks: Vec<Value> = c
+            .by_pb
+            .iter()
+            .map(|(p, r)| {
+                let mut v = r.json();
+                v["playbook"] = json!(p);
+                // evidence only: the owner turns an action on (RL-55)
+                v["enforce_evidence"] = json!(enough_pb.contains(p.as_str()));
+                v
+            })
+            .collect();
+        let proof: Vec<Value> = c
+            .proof
+            .iter()
+            .filter(|(_, p)| p.agreed + p.wrong + p.noise > 0)
+            .map(|((pb, dev), p)| {
+                json!({"playbook": pb, "device": dev, "agreed": p.agreed,
+                       "agreed_by_agent": p.agreed_by_agent, "wrong": p.wrong, "noise": p.noise,
+                       "span_days": p.span_days(), "enough": p.enough()})
+            })
+            .collect();
+        let mut out = json!({
+            "ns": ns,
+            "mode": "warn",
+            "totals": c.total.json(),
+            "daily": daily,
+            "playbooks": playbooks,
+            "proof": proof,
+            "proof_rule": {"agreed_at_least": PROOF_AGREED, "wrong": 0, "over_days": PROOF_DAYS,
+                "per": "playbook and device",
+                "note": "evidence only; turning an action on is the owner's decision (RL-55)"},
+            "pairing": pairing_json(&c.pairing),
+            "verdicts": Verdict::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+            "review": "FT-789",
+        });
+        if ns == crate::model::LAB {
+            out["lab"] = crate::lab::summary(&g.lab_results);
+        }
+        out
+    }
+
+    /// The short summary the daily check uses: scored, right, wrong, noise,
+    /// missed, per playbook, and which playbook and device have enough proof.
+    pub fn score_summary(&self, ns: &str) -> Value {
+        let g = lock(&self.inner);
+        let eng = if ns == crate::model::LAB {
+            &g.lab
+        } else {
+            &g.real
+        };
+        let c = compute(&self.day, eng);
+        let line = |r: &Row| {
+            json!({"scored": r.scored(), "right": r.n[0], "wrong": r.n[1], "noise": r.n[2],
+                   "missed": r.n[3], "unscored": r.unscored,
+                   "scored_by_agent": r.ag.iter().sum::<u64>()})
+        };
+        let by_playbook: Vec<Value> = busiest(&c.by_pb)
+            .iter()
+            .map(|(p, r)| {
+                let mut v = line(r);
+                v["playbook"] = json!(p);
+                v
+            })
+            .collect();
+        let mut out = line(&c.total);
+        out["ns"] = json!(ns);
+        out["by_playbook"] = json!(by_playbook);
+        out["proof_ready"] = json!(ready(&c));
+        out["missed_records"] = json!(c.free_misses);
+        out["pairing"] = pairing_json(&c.pairing);
+        out["note"] = json!(
+            "right = agreed. Agent marks count here and show in scored_by_agent; Flynn's mark wins over an agent's. Evidence only: the owner turns an action on."
+        );
+        out
+    }
+}
+
+// ------------------------------------------------------------------ marking
 
 impl Kora {
     /// Mark a would-have (or, for `missed`, an incident) in namespace `ns`
-    /// (`real` or `lab`). The newest mark for a target wins.
+    /// (`real` or `lab`) as Flynn (the Portal). The newest mark for a
+    /// target wins.
     pub fn mark(
         &self,
         ns: &str,
@@ -25,6 +501,23 @@ impl Kora {
         verdict: Verdict,
         note: &str,
         by: &str,
+        now_ms: i64,
+    ) -> Result<Mark, String> {
+        self.mark_as(ns, target, verdict, note, by, Who::Flynn, None, now_ms)
+    }
+
+    /// [`Kora::mark`] with who made it and the door it came through. A mark
+    /// on a suggestion is stored on the Kora copy of the event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_as(
+        &self,
+        ns: &str,
+        target: &str,
+        verdict: Verdict,
+        note: &str,
+        by: &str,
+        who: Who,
+        door: Option<&str>,
         now_ms: i64,
     ) -> Result<Mark, String> {
         let target = target.trim();
@@ -42,115 +535,689 @@ impl Kora {
             crate::model::LAB => &mut g.lab,
             _ => return Err("ns is real or lab".into()),
         };
-        let known_wh = eng.would_have(target).is_some();
-        let known_inc = eng.incident(target).is_some();
-        match verdict {
-            Verdict::Missed if !known_inc && !known_wh => {
-                return Err(format!("no incident or would-have {target} in {ns}"));
-            }
-            Verdict::Agreed | Verdict::Wrong | Verdict::Noise if !known_wh => {
-                return Err(format!("no would-have {target} in {ns}"));
-            }
-            _ => {}
-        }
-        let m = Mark {
+        let mut m = Mark {
             ns: ns.to_string(),
             target: target.to_string(),
             verdict,
             by: crate::enrol_safe(by, MAX_BY),
             at_ms: now_ms,
             note: crate::enrol_safe(note, MAX_NOTE),
+            who,
+            door: door.map(|d| crate::enrol_safe(d, 16)),
+            device: None,
+            event_ms: None,
+            playbook: None,
         };
+        if target.starts_with(MISS_PREFIX) {
+            let old = eng
+                .marks()
+                .get(target)
+                .filter(|o| o.is_miss_record())
+                .ok_or_else(|| format!("no missed record {target} in {ns}"))?;
+            if !matches!(verdict, Verdict::Missed | Verdict::Noise) {
+                return Err("a missed record stays missed, or noise to withdraw it".into());
+            }
+            m.device = old.device.clone();
+            m.event_ms = old.event_ms;
+            m.playbook = old.playbook.clone();
+        } else {
+            let head = groups(eng)
+                .0
+                .iter()
+                .find(|g| g.ids.contains(&target))
+                .map(|g| g.head.plan.id.clone())
+                .or_else(|| eng.would_have(target).map(|w| w.plan.id.clone()));
+            let known_inc = eng.incident(target).is_some();
+            match verdict {
+                Verdict::Missed if !known_inc && head.is_none() => {
+                    return Err(format!("no incident or would-have {target} in {ns}"));
+                }
+                Verdict::Agreed | Verdict::Wrong | Verdict::Noise if head.is_none() => {
+                    return Err(format!("no would-have {target} in {ns}"));
+                }
+                _ => {}
+            }
+            if let Some(h) = head {
+                m.target = h;
+            }
+        }
         eng.add_mark(m.clone())?;
         Ok(m)
     }
+}
 
-    /// The scorecard for `ns`: one row per day (newest first, at most
-    /// `days`), totals, and per playbook. Lab adds the Proving Ground
-    /// results.
-    pub fn scorecard(&self, ns: &str, days: usize) -> Value {
+// -------------------------------------------------- MCP: plan, then apply
+
+/// Who is calling through the MCP: the agent name and the door come from
+/// the connection (the transport), never from the call's arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    pub agent: String,
+    pub session: String,
+    pub door: String,
+}
+
+/// Why a plan or apply was refused: one of the MCP's error codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn bad(m: impl Into<String>) -> Refusal {
+    Refusal {
+        code: "invalid_argument",
+        message: m.into(),
+    }
+}
+
+enum Planned {
+    Score {
+        ns: &'static str,
+        verdict: Verdict,
+        note: String,
+        /// Would-have ids (the Kora copy) or, for `missed`, incident ids.
+        targets: Vec<String>,
+    },
+    Miss {
+        ns: &'static str,
+        mark: Mark,
+    },
+}
+
+struct PlanRec {
+    caller: Caller,
+    expires_ms: i64,
+    ops: Vec<Planned>,
+}
+
+/// The plans waiting and the keys already applied.
+#[derive(Default)]
+pub struct Book {
+    next: u64,
+    open: BTreeMap<u64, PlanRec>,
+    /// (idempotency key, plan id, the result it gave)
+    done: VecDeque<(String, String, Value)>,
+}
+
+/// The kinds of op [`Kora::score_plan`] takes.
+pub const OPS: [&str; 2] = ["kora_score", "kora_miss"];
+
+/// Is every op of this batch a Kora scoring op?
+pub fn is_batch(ops: &Value) -> bool {
+    ops.as_array().is_some_and(|a| {
+        !a.is_empty()
+            && a.iter()
+                .all(|o| o["op"].as_str().is_some_and(|n| OPS.contains(&n)))
+    })
+}
+
+fn ns_of(o: &serde_json::Map<String, Value>) -> Result<&'static str, Refusal> {
+    match o.get("ns").map(Value::as_str) {
+        None | Some(Some("real")) => Ok(crate::model::REAL),
+        Some(Some("lab")) => Ok(crate::model::LAB),
+        _ => Err(bad("ns is real or lab")),
+    }
+}
+
+fn only(o: &serde_json::Map<String, Value>, allowed: &[&str]) -> Result<(), Refusal> {
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(bad(format!(
+                "unknown key {k:.30}; allowed here: {}. Who marked it is set from your connection, never by a key",
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn safe_name(v: &Value, what: &str) -> Result<String, Refusal> {
+    let s = v.as_str().ok_or_else(|| bad(format!("{what} is text")))?;
+    if s.is_empty()
+        || s.len() > 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(bad(format!("{what} is up to 64 letters, digits, - _ . :")));
+    }
+    Ok(s.to_string())
+}
+
+fn note_of(o: &serde_json::Map<String, Value>, key: &str) -> Result<String, Refusal> {
+    let s = o
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad(format!("{key} is required: say why, in a few words")))?;
+    if s.chars().count() > MAX_NOTE {
+        return Err(bad(format!("{key} is at most {MAX_NOTE} characters")));
+    }
+    Ok(crate::enrol_safe(s, MAX_NOTE))
+}
+
+/// `YYYY-MM-DD HH:MM[:SS]` (a `T` or a trailing `Z` is fine), UTC, as ms.
+pub fn parse_time(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches('Z');
+    let (d, t) = s.split_once([' ', 'T'])?;
+    let day = parse_day(d)?;
+    let mut it = t.split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let sec: i64 = it.next().map_or(Some(0), |x| x.parse().ok())?;
+    let ok = it.next().is_none()
+        && (0..24).contains(&h)
+        && (0..60).contains(&m)
+        && (0..60).contains(&sec);
+    ok.then_some(day * DAY_MS + (h * 3600 + m * 60 + sec) * 1000)
+}
+
+fn time_of(o: &serde_json::Map<String, Value>) -> Result<Option<i64>, Refusal> {
+    match (o.get("time_ms"), o.get("time")) {
+        (Some(_), Some(_)) => Err(bad("send time or time_ms, not both")),
+        (Some(v), None) => v
+            .as_i64()
+            .filter(|t| *t > 0)
+            .map(Some)
+            .ok_or_else(|| bad("time_ms is a number of milliseconds")),
+        (None, Some(v)) => v
+            .as_str()
+            .and_then(parse_time)
+            .map(Some)
+            .ok_or_else(|| bad("time is UTC like 2026-12-21 09:30")),
+        (None, None) => Ok(None),
+    }
+}
+
+fn count_into(map: &mut BTreeMap<String, u64>, k: &str) {
+    *map.entry(k.to_string()).or_default() += 1;
+}
+
+fn lock_book(m: &Mutex<Book>) -> std::sync::MutexGuard<'_, Book> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Kora {
+    /// `plan` with Kora scoring ops. Nothing is written: the answer says how
+    /// many rows each op covers, and holds the plan for [`Kora::score_apply`].
+    ///
+    /// `kora_score`: `{"op","verdict","note"}` and one of `target` (one id),
+    /// `targets` (a list) or `where` (`playbook`, `device`, `day`, at least
+    /// one; only unscored rows unless `include_scored`). `kora_miss`:
+    /// `{"op","device","time"|"time_ms","what"}`, optional `playbook`, `id`
+    /// to correct one, `ns`.
+    pub fn score_plan(&self, ops: &Value, caller: &Caller, now_ms: i64) -> Result<Value, Refusal> {
+        let list = ops
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= MAX_OPS);
+        let Some(list) = list else {
+            return Err(bad(format!("send 1 to {MAX_OPS} Kora ops")));
+        };
+        let by = crate::enrol_safe(&caller.agent, MAX_BY);
+        let door = crate::enrol_safe(&caller.door, 16);
         let g = lock(&self.inner);
+        let mut planned: Vec<Planned> = Vec::new();
+        let mut preview: Vec<Value> = Vec::new();
+        let mut total_rows = 0usize;
+        for (i, op) in list.iter().enumerate() {
+            let at = |r: Refusal| Refusal {
+                message: format!("ops[{i}]: {}", r.message),
+                ..r
+            };
+            let Some(o) = op.as_object() else {
+                return Err(at(bad("an op is an object")));
+            };
+            let (p, v) = match o.get("op").and_then(Value::as_str) {
+                Some("kora_score") => self.plan_score(&g, o, now_ms).map_err(at)?,
+                Some("kora_miss") => Self::plan_miss(&g, o, &by, &door, now_ms).map_err(at)?,
+                _ => return Err(at(bad("op is kora_score or kora_miss"))),
+            };
+            total_rows += v["rows"].as_u64().unwrap_or(0) as usize;
+            planned.push(p);
+            preview.push(v);
+        }
+        drop(g);
+        let mut book = lock_book(&self.score_plans);
+        book.open.retain(|_, p| p.expires_ms > now_ms);
+        while book.open.len() >= MAX_PLANS {
+            let Some(first) = book.open.keys().next().copied() else {
+                break;
+            };
+            book.open.remove(&first);
+        }
+        book.next += 1;
+        let n = book.next;
+        book.open.insert(
+            n,
+            PlanRec {
+                caller: caller.clone(),
+                expires_ms: now_ms + PLAN_TTL_MS,
+                ops: planned,
+            },
+        );
+        let pid = format!("pl-k{n}");
+        let digest = hash::id("", &[&pid, &total_rows.to_string(), &by]);
+        Ok(json!({
+            "plan_id": pid,
+            "expires_in_s": PLAN_TTL_MS / 1000,
+            "rows": total_rows,
+            "ops": preview,
+            "marked_as": {"who": "agent", "by": by, "door": door,
+                "note": "taken from your connection; shown and counted apart from Flynn's marks, and Flynn's mark on a row wins"},
+            "guarantee": "each row is stored on its own; every earlier mark stays in the history",
+            "next_call": {"tool": "apply", "arguments": {"plan_id": pid,
+                "idempotency_key": format!("k-{pid}-{digest}")}},
+        }))
+    }
+
+    fn plan_score(
+        &self,
+        g: &Inner,
+        o: &serde_json::Map<String, Value>,
+        now_ms: i64,
+    ) -> Result<(Planned, Value), Refusal> {
+        only(
+            o,
+            &["op", "ns", "target", "targets", "where", "verdict", "note"],
+        )?;
+        let ns = ns_of(o)?;
+        let verdict = match o.get("verdict").and_then(Value::as_str) {
+            Some("right") => Verdict::Agreed,
+            Some(v) => Verdict::parse(v)
+                .ok_or_else(|| bad("verdict is right (agreed), wrong, noise or missed"))?,
+            None => return Err(bad("verdict is required: right, wrong, noise or missed")),
+        };
+        let note = note_of(o, "note")?;
         let eng = if ns == crate::model::LAB {
             &g.lab
         } else {
             &g.real
         };
         let marks = eng.marks();
-        #[derive(Default, Clone)]
-        struct Row {
-            would_haves: u64,
-            agreed: u64,
-            wrong: u64,
-            noise: u64,
-            missed: u64,
-            unscored: u64,
+        let (gs, _) = groups(eng);
+        let picked = usize::from(o.contains_key("target"))
+            + usize::from(o.contains_key("targets"))
+            + usize::from(o.contains_key("where"));
+        if picked != 1 {
+            return Err(bad("send exactly one of target, targets or where"));
         }
-        impl Row {
-            fn add(&mut self, v: Option<Verdict>) {
-                self.would_haves += 1;
-                match v {
-                    Some(Verdict::Agreed) => self.agreed += 1,
-                    Some(Verdict::Wrong) => self.wrong += 1,
-                    Some(Verdict::Noise) => self.noise += 1,
-                    Some(Verdict::Missed) => self.missed += 1,
-                    None => self.unscored += 1,
+        let mut rows: Vec<&Group<'_>> = Vec::new();
+        let mut incident_targets: Vec<String> = Vec::new();
+        if let Some(w) = o.get("where") {
+            let w = w
+                .as_object()
+                .ok_or_else(|| bad("where is an object: playbook, device, day, include_scored"))?;
+            only(w, &["playbook", "device", "day", "include_scored"])?;
+            let pb = w
+                .get("playbook")
+                .map(|v| safe_name(v, "playbook"))
+                .transpose()?;
+            let dev = w
+                .get("device")
+                .map(|v| safe_name(v, "device"))
+                .transpose()?;
+            let day = match w.get("day") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .filter(|s| parse_day(s).is_some())
+                        .ok_or_else(|| bad("day is YYYY-MM-DD, in the home time zone"))?
+                        .to_string(),
+                ),
+            };
+            if pb.is_none() && dev.is_none() && day.is_none() {
+                return Err(bad("where needs at least one of playbook, device, day"));
+            }
+            let all = w.get("include_scored").and_then(Value::as_bool) == Some(true);
+            for grp in &gs {
+                let p = &grp.head.plan;
+                if pb.as_deref().is_some_and(|x| x != p.playbook)
+                    || dev.as_deref().is_some_and(|x| x != p.device)
+                    || day.as_deref().is_some_and(|x| x != (self.day)(p.at_ms))
+                    || (!all && verdict_of(marks, grp).is_some())
+                {
+                    continue;
+                }
+                rows.push(grp);
+            }
+        } else {
+            let ids: Vec<&str> = match (o.get("target"), o.get("targets")) {
+                (Some(t), None) => vec![t.as_str().ok_or_else(|| bad("target is an id"))?],
+                (None, Some(ts)) => {
+                    let a = ts
+                        .as_array()
+                        .filter(|a| !a.is_empty() && a.len() <= 200)
+                        .ok_or_else(|| bad("targets is a list of 1 to 200 ids"))?;
+                    a.iter()
+                        .map(|t| t.as_str().ok_or_else(|| bad("targets are ids")))
+                        .collect::<Result<_, _>>()?
+                }
+                _ => return Err(bad("send exactly one of target, targets or where")),
+            };
+            for id in ids {
+                let id = id.trim();
+                if let Some(grp) = gs.iter().find(|x| x.ids.contains(&id)) {
+                    if !rows.iter().any(|r| std::ptr::eq(*r, grp)) {
+                        rows.push(grp);
+                    }
+                } else if (verdict == Verdict::Missed && eng.incident(id).is_some())
+                    || (id.starts_with(MISS_PREFIX)
+                        && matches!(verdict, Verdict::Missed | Verdict::Noise)
+                        && marks.get(id).is_some_and(Mark::is_miss_record))
+                {
+                    // an incident, or a missed record kept (missed) or
+                    // withdrawn (noise)
+                    if !incident_targets.iter().any(|t| t == id) {
+                        incident_targets.push(id.to_string());
+                    }
+                } else {
+                    return Err(Refusal {
+                        code: "not_found",
+                        message: format!(
+                            "no counted would-have {id:.64} in {ns} (an old note row is left out; a missed record of an incident needs the incident id)"
+                        ),
+                    });
                 }
             }
-            fn json(&self) -> Value {
-                json!({"would_haves": self.would_haves, "agreed": self.agreed, "wrong": self.wrong,
-                       "noise": self.noise, "missed": self.missed, "unscored": self.unscored})
+        }
+        let n = rows.len() + incident_targets.len();
+        if n == 0 {
+            return Err(Refusal {
+                code: "not_found",
+                message: "no rows match: nothing to score (rows already scored are left out unless include_scored is true)".into(),
+            });
+        }
+        if n > MAX_ROWS {
+            return Err(bad(format!(
+                "{n} rows: narrow it down to at most {MAX_ROWS}"
+            )));
+        }
+        let mut by_pb: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_dev: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_day: BTreeMap<String, u64> = BTreeMap::new();
+        let (mut flynn_won, mut replaces_agent, mut copies) = (0u64, 0u64, 0u64);
+        for grp in &rows {
+            let p = &grp.head.plan;
+            count_into(&mut by_pb, &p.playbook);
+            count_into(&mut by_dev, &p.device);
+            count_into(&mut by_day, &(self.day)(p.at_ms));
+            copies += grp.ids.len() as u64 - 1;
+            match verdict_of(marks, grp).map(|m| m.who) {
+                Some(Who::Flynn) => flynn_won += 1,
+                Some(Who::Agent) => replaces_agent += 1,
+                None => {}
             }
         }
-        let mut by_day: BTreeMap<String, Row> = BTreeMap::new();
-        let mut by_pb: BTreeMap<String, Row> = BTreeMap::new();
-        let mut total = Row::default();
-        for w in eng.would_haves() {
-            let v = marks.get(&w.plan.id).map(|m| m.verdict);
-            let day = (self.day)(w.plan.at_ms);
-            by_day.entry(day).or_default().add(v);
-            by_pb.entry(w.plan.playbook.clone()).or_default().add(v);
-            total.add(v);
-        }
-        // missed marks on incidents count on the day they were marked
-        for m in marks.values() {
-            if m.verdict == Verdict::Missed && eng.would_have(&m.target).is_none() {
-                let day = (self.day)(m.at_ms);
-                by_day.entry(day).or_default().missed += 1;
-                total.missed += 1;
-            }
-        }
-        let daily: Vec<Value> = by_day
+        let sample: Vec<Value> = rows
             .iter()
-            .rev()
-            .take(days)
-            .map(|(d, r)| {
-                let mut v = r.json();
-                v["day"] = json!(d);
-                v
+            .take(5)
+            .map(|grp| {
+                let p = &grp.head.plan;
+                json!({"id": p.id, "device": p.device, "playbook": p.playbook,
+                       "time": utc_time(p.at_ms)})
             })
             .collect();
-        let playbooks: Vec<Value> = by_pb
-            .iter()
-            .map(|(p, r)| {
-                let mut v = r.json();
-                v["playbook"] = json!(p);
-                // the evidence Flynn needs to move one to enforce
-                v["enforce_evidence"] = json!(r.agreed > 0 && r.wrong == 0);
-                v
-            })
-            .collect();
-        let mut out = json!({
-            "ns": ns,
-            "mode": "warn",
-            "totals": total.json(),
-            "daily": daily,
-            "playbooks": playbooks,
-            "verdicts": Verdict::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
-            "review": "FT-789",
+        let mut targets: Vec<String> = rows.iter().map(|grp| grp.head.plan.id.clone()).collect();
+        targets.extend(incident_targets.iter().cloned());
+        let preview = json!({
+            "op": "kora_score", "ns": ns, "verdict": verdict.as_str(), "rows": n,
+            "incident_rows": incident_targets.len(),
+            "device_copies_covered": copies,
+            "by_playbook": by_pb, "by_device": by_dev, "by_day": by_day,
+            "flynn_already_marked": flynn_won,
+            "replaces_your_earlier_mark": replaces_agent,
+            "sample": sample,
+            "planned_at": utc_time(now_ms),
         });
-        if ns == crate::model::LAB {
-            out["lab"] = crate::lab::summary(&g.lab_results);
+        Ok((
+            Planned::Score {
+                ns,
+                verdict,
+                note,
+                targets,
+            },
+            preview,
+        ))
+    }
+
+    fn plan_miss(
+        g: &Inner,
+        o: &serde_json::Map<String, Value>,
+        by: &str,
+        door: &str,
+        now_ms: i64,
+    ) -> Result<(Planned, Value), Refusal> {
+        only(
+            o,
+            &[
+                "op", "ns", "id", "device", "time", "time_ms", "what", "playbook",
+            ],
+        )?;
+        let ns = ns_of(o)?;
+        let eng = if ns == crate::model::LAB {
+            &g.lab
+        } else {
+            &g.real
+        };
+        let what = note_of(o, "what")?;
+        let old = match o.get("id") {
+            None => None,
+            Some(v) => {
+                let id = v.as_str().unwrap_or("");
+                let m = eng
+                    .marks()
+                    .get(id)
+                    .filter(|m| m.is_miss_record())
+                    .ok_or_else(|| Refusal {
+                        code: "not_found",
+                        message: format!("no missed record {id:.64} in {ns}"),
+                    })?;
+                Some(m)
+            }
+        };
+        let device = match (o.get("device"), old.and_then(|m| m.device.clone())) {
+            (Some(v), _) => safe_name(v, "device")?,
+            (None, Some(d)) => d,
+            (None, None) => return Err(bad("device is required (like DV-13)")),
+        };
+        let event_ms = match (time_of(o)?, old.and_then(|m| m.event_ms)) {
+            (Some(t), _) | (None, Some(t)) => t,
+            (None, None) => return Err(bad("time is required: when it happened, UTC")),
+        };
+        if event_ms > now_ms + 3_600_000 {
+            return Err(bad("time is in the future"));
         }
-        out
+        if event_ms < now_ms - 400 * DAY_MS {
+            return Err(bad("time is more than a year ago"));
+        }
+        let playbook = match (o.get("playbook"), old.and_then(|m| m.playbook.clone())) {
+            (Some(v), _) => Some(safe_name(v, "playbook")?),
+            (None, p) => p,
+        };
+        let id = match old {
+            Some(m) => m.target.clone(),
+            None => {
+                let norm: String = what
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                hash::id(
+                    MISS_PREFIX,
+                    &[ns, &device, &(event_ms / 60_000).to_string(), &norm],
+                )
+            }
+        };
+        let existing = eng.marks().get(&id).filter(|m| m.is_miss_record());
+        let already = existing.is_some_and(|m| {
+            m.verdict == Verdict::Missed && m.note == what && m.event_ms == Some(event_ms)
+        });
+        let mark = Mark {
+            ns: ns.to_string(),
+            target: id.clone(),
+            verdict: Verdict::Missed,
+            by: by.to_string(),
+            at_ms: now_ms,
+            note: what.clone(),
+            who: Who::Agent,
+            door: Some(door.to_string()),
+            device: Some(device.clone()),
+            event_ms: Some(event_ms),
+            playbook: playbook.clone(),
+        };
+        let preview = json!({
+            "op": "kora_miss", "ns": ns, "id": id, "rows": 1,
+            "device": device, "time": utc_time(event_ms), "what": what, "playbook": playbook,
+            "correction": old.is_some(),
+            "already_recorded": already,
+        });
+        Ok((Planned::Miss { ns, mark }, preview))
+    }
+
+    /// `apply` of a plan [`Kora::score_plan`] made: writes the marks. Only
+    /// the caller that made the plan can apply it; a retry under the same
+    /// key gives the first result again.
+    pub fn score_apply(
+        &self,
+        plan_id: &str,
+        key: &str,
+        caller: &Caller,
+        now_ms: i64,
+    ) -> Result<Value, Refusal> {
+        let not_found = || {
+            Refusal {
+            code: "plan_not_found",
+            message: "no such plan for you: it was never made, already used, or the server restarted; nothing was done".into(),
+        }
+        };
+        let n = plan_id
+            .strip_prefix("pl-k")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(not_found)?;
+        let rec = {
+            let mut book = lock_book(&self.score_plans);
+            if let Some((_, pid, res)) = book.done.iter().find(|(k, _, _)| k == key) {
+                if pid != plan_id {
+                    return Err(Refusal {
+                        code: "idempotency_key_reused",
+                        message: format!(
+                            "idempotency_key {key:?} was already used for another plan; nothing was written. Use a new key."
+                        ),
+                    });
+                }
+                let mut r = res.clone();
+                r["replayed"] = json!(true);
+                return Ok(r);
+            }
+            match book.open.get(&n) {
+                Some(p) if p.caller.agent == caller.agent && p.caller.session == caller.session => {
+                }
+                _ => return Err(not_found()),
+            }
+            let rec = book.open.remove(&n).ok_or_else(not_found)?;
+            if rec.expires_ms <= now_ms {
+                return Err(Refusal {
+                    code: "plan_expired",
+                    message: "the plan expired; plan again. Nothing was done.".into(),
+                });
+            }
+            rec
+        };
+        let by = crate::enrol_safe(&caller.agent, MAX_BY);
+        let door = crate::enrol_safe(&caller.door, 16);
+        let (mut written, mut counted, mut misses, mut skipped) = (0u64, 0u64, 0u64, 0u64);
+        {
+            let mut g = lock(&self.inner);
+            for op in &rec.ops {
+                let (ns, marks): (&str, Vec<Mark>) = match op {
+                    Planned::Score {
+                        ns,
+                        verdict,
+                        note,
+                        targets,
+                    } => (
+                        *ns,
+                        targets
+                            .iter()
+                            .map(|t| Mark {
+                                ns: (*ns).to_string(),
+                                target: t.clone(),
+                                verdict: *verdict,
+                                by: by.clone(),
+                                at_ms: now_ms,
+                                note: note.clone(),
+                                who: Who::Agent,
+                                door: Some(door.clone()),
+                                device: None,
+                                event_ms: None,
+                                playbook: None,
+                            })
+                            .collect(),
+                    ),
+                    Planned::Miss { ns, mark } => {
+                        let mut m = mark.clone();
+                        m.at_ms = now_ms;
+                        (*ns, vec![m])
+                    }
+                };
+                let eng = if ns == crate::model::LAB {
+                    &mut g.lab
+                } else {
+                    &mut g.real
+                };
+                for mut m in marks {
+                    let is_miss = m.is_miss_record();
+                    // a missed record keeps its device, time and playbook
+                    // when it is re-marked by id
+                    if is_miss
+                        && m.device.is_none()
+                        && let Some(old) = eng.marks().get(&m.target)
+                    {
+                        m.device = old.device.clone();
+                        m.event_ms = old.event_ms;
+                        m.playbook = old.playbook.clone();
+                    }
+                    // the row must still be there (it can age out of memory)
+                    if !is_miss
+                        && eng.would_have(&m.target).is_none()
+                        && eng.incident(&m.target).is_none()
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Err(e) = eng.add_mark(m.clone()) {
+                        return Err(Refusal {
+                            code: "internal_error",
+                            message: format!(
+                                "stored {written} marks, then: {e}; the ones stored stay. Plan again for the rest"
+                            ),
+                        });
+                    }
+                    written += 1;
+                    if is_miss {
+                        misses += 1;
+                    }
+                    if eng.marks().get(&m.target) == Some(&m) {
+                        counted += 1;
+                    }
+                }
+            }
+        }
+        let res = json!({
+            "marked": written, "counted": counted,
+            "kept_as_history_only": written - counted,
+            "missed_records": misses, "skipped_gone": skipped,
+            "marked_as": {"who": "agent", "by": by, "door": door},
+            "note": "history_only: Flynn's mark on that row wins, yours stays in the history",
+        });
+        let mut book = lock_book(&self.score_plans);
+        book.done
+            .push_back((key.to_string(), plan_id.to_string(), res.clone()));
+        while book.done.len() > MAX_DONE {
+            book.done.pop_front();
+        }
+        Ok(res)
     }
 }

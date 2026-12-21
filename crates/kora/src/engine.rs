@@ -166,9 +166,11 @@ impl Engine {
         let all = store.load_would_haves();
         let skip = all.len().saturating_sub(RECENT_WOULD_HAVES);
         let would_haves: VecDeque<StoredWouldHave> = all.into_iter().skip(skip).collect();
-        let mut marks = BTreeMap::new();
+        let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
         for m in store.load_marks() {
-            marks.insert(m.target.clone(), m);
+            if marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
+                marks.insert(m.target.clone(), m);
+            }
         }
         Engine {
             grouper: IncidentGrouper::new(cfg.window_ms),
@@ -220,12 +222,22 @@ impl Engine {
 
     /// Store a mark (the newest per target wins).
     pub fn add_mark(&mut self, m: Mark) -> Result<(), String> {
+        // every mark is kept in the file (history); the effective one is the
+        // newest, and an agent's never takes the place of Flynn's (FT-1363)
         self.store.append_mark(&m)?;
-        self.marks.insert(m.target.clone(), m);
+        if self.marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
+            self.marks.insert(m.target.clone(), m);
+        }
         Ok(())
     }
 
     fn keep_would_have(&mut self, w: StoredWouldHave) {
+        // FT-1363: a new log line is a note, not a suggestion: on real
+        // devices it is no longer stored (old rows stay on disk, out of the
+        // counts). The lab keeps them: it scores novelty.
+        if self.cfg.ns == crate::model::REAL && w.plan.playbook == crate::model::NOTE_PLAYBOOK {
+            return;
+        }
         // past the file's cap, or on a write error, the in-memory copy
         // still serves; the count shows in the health view
         if !matches!(self.store.append_would_have(&w), Ok(true)) {

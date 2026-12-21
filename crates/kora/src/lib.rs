@@ -282,6 +282,9 @@ pub struct Kora {
     act_mode: std::sync::atomic::AtomicBool,
     /// The hosted explain line's cache and call counter (FT-1144).
     explain: explain::store::Store,
+    /// Scoring plans an agent made over the MCP, waiting to be applied
+    /// (FT-1363).
+    score_plans: Mutex<score::Book>,
 }
 
 impl std::fmt::Debug for Kora {
@@ -502,6 +505,7 @@ impl Kora {
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
             explain: explain::store::Store::open(dir),
+            score_plans: Mutex::new(score::Book::default()),
         };
         Ok(kora)
     }

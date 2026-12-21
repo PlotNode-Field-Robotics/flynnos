@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 0290877e3f258d5a
+spec_hash: fc0f815aa22afb0b
 ---
 
 # plan
@@ -23,6 +23,8 @@ Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expecte
 `create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`.
 
 A device op, `{"op":"device",...}`, goes alone in its plan, see [device](../plan-op/device.md).
+
+Kora scoring ops go alone in their plan too: [kora_score](../plan-op/kora_score.md) marks her suggestions right, wrong, noise or missed, one or many, and [kora_miss](../plan-op/kora_miss.md) records a miss she never saw. The plan says how many rows each covers; its `plan_id` looks like `pl-k3` and `apply` stores the marks as an agent's.
 
 To put a question to Flynn, use [ask](../plan-op/ask.md): `{"op":"ask","subject":"...","choices":[...],"on":["FT-5"]}`. `on` takes one id or a list. The question shows under `needs_flynn`, takes the category and parent of the first ticket in `on`, and each ticket in `on` waits on the owner; the preview names a `waiting_on` it replaces as `waiting_on_was`.
 
