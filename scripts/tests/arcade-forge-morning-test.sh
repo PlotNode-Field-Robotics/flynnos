@@ -65,13 +65,23 @@ while IFS= read -r line; do
           if [ "$(jq -r '.queries[0].kinds[0] // ""' <<< "$args")" = status_update ]; then
             t=$(jq -r '.queries[0].text' <<< "$args")
             rows=$(cat "$FAKE_DB"/su/*.json 2> /dev/null | jq -sc --arg t "$t" '[.[] | select(.title | contains($t)) | {id, title}]')
+            # a search that runs just before the update appears
+            if [ -f "$FAKE_DB/su_hide_once" ]; then rm "$FAKE_DB/su_hide_once"; rows='[]'; fi
           else
             [ "$(jq -r '.queries[0].filter.tags[0]' <<< "$args")" = forge-find ] || { refuse "$id" "unexpected find"; continue; }
             [ "$(jq -r '.queries[0].filter.parent' <<< "$args")" = FT-812 ] || { refuse "$id" "unexpected find"; continue; }
             rows=$(cat "$FAKE_DB"/tickets/*.json 2> /dev/null | jq -sc --arg st "$(jq -r '.queries[0].state // "open"' <<< "$args")" '[.[] | select($st == "any" or .status != "closed") | {id, body}]')
           fi
           [ -n "$rows" ] || rows='[]'
-          reply "$id" "$(jq -nc --argjson r "$rows" --argjson x "$([ -f "$FAKE_DB/extra" ] && cat "$FAKE_DB/extra" || echo 0)" '{results: [{rows: $r, counts: {total: (($r | length) + $x)}}]}')" ;;
+          # pages of $FAKE_DB/pagesize rows (real door: 25) with a next_cursor
+          # (the offset). Everything goes through files: a page can be over 100 KB.
+          ps=$([ -f "$FAKE_DB/pagesize" ] && cat "$FAKE_DB/pagesize" || echo 100000)
+          off=$(jq -r '.queries[0].cursor // "0"' <<< "$args")
+          printf '%s' "$rows" > "$FAKE_DB/rows.tmp"
+          jq -nc --argjson id "$id" --slurpfile r "$FAKE_DB/rows.tmp" --argjson x "$([ -f "$FAKE_DB/extra" ] && cat "$FAKE_DB/extra" || echo 0)" --argjson ps "$ps" --argjson off "$off" --argjson nt "$([ -f "$FAKE_DB/nototal" ] && echo true || echo false)" '
+            $r[0] as $r | {jsonrpc: "2.0", id: $id, result: {structuredContent: {results: [({rows: $r[$off:$off + $ps]}
+              + (if $nt then {} else {counts: {total: (($r | length) + $x)}} end)
+              + (if $off + $ps < ($r | length) then {next_cursor: (($off + $ps) | tostring)} else {} end))]}}}' ;;
         plan)
           bad=$(jq -r '[.ops[].op | select(. != "create" and . != "comment")] | length' <<< "$args")
           { [ "$bad" = 0 ] && [ ! -f "$FAKE_DB/refuse" ]; } || { refuse "$id" "$([ -s "$FAKE_DB/refuse" ] && cat "$FAKE_DB/refuse" || echo 'not_permitted: only create and comment')"; continue; }
@@ -80,6 +90,9 @@ while IFS= read -r line; do
           reply "$id" "{\"plan_id\":\"pl-$n\"}" ;;
         apply)
           p=$(jq -r '.plan_id' <<< "$args"); k=$(jq -r '.idempotency_key' <<< "$args")
+          if [ -f "$FAKE_DB/reused" ] && grep -qxF "$k" "$FAKE_DB/reused"; then
+            refuse "$id" "Not applied (idempotency_key_reused): first_receipt rc-10453"; continue
+          fi
           if [ -f "$FAKE_DB/keys/$k" ]; then reply "$id" '{"replayed":true}'; continue; fi
           : > "$FAKE_DB/keys/$k"
           while IFS= read -r op; do
@@ -495,8 +508,91 @@ note 2027-01-21 '["alpha-key"]' "[$(find_of trunc-key new)]"
 tickets_before=$(tickets)
 echo 5 > "$w/db/extra"
 out=$(TODAY=2027-01-21 run 2>&1); rc=$?
-[ "$rc" -ne 0 ] && grep -q 'than one search returns' <<< "$out" || no "a truncated ticket search was not refused"
+[ "$rc" -ne 0 ] && grep -q 'search is incomplete' <<< "$out" || no "an incomplete ticket search was not refused"
 [ "$(tickets)" -eq "$tickets_before" ] || no "a ticket was made after a truncated search"
 rm "$w/db/extra"
+
+# the real door gives 25 rows a page and a next_cursor: 25 + 19 tickets over two
+# pages are all read, so a key with a ticket on page 2 makes no second ticket
+for i in $(seq 1 44); do
+  jq -nc --arg id "FT-$((2000 + i))" --arg b "forge-key: page-key-$i" '{id: $id, status: "new", body: $b}' > "$w/db/tickets/p$i.json"
+done
+echo 25 > "$w/db/pagesize"
+note 2027-01-22 '["alpha-key"]' "[$(find_of page-key-40 new), $(find_of page-key-3 new)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-22 run 2>&1); rc=$?
+echo "$out"
+[ "$rc" -eq 0 ] || no "a paged search (25 + 19 rows) should succeed (rc $rc)"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a key on the second page made a second ticket"
+grep -q 'tickets made 0, already ticketed 2' <<< "$out" || no "the paged result line is wrong"
+# a search that does not add up (the total says more rows than the pages gave) is refused
+note 2027-01-23 '["alpha-key"]' "[$(find_of page-key-new new)]"
+tickets_before=$(tickets)
+echo 3 > "$w/db/extra"
+out=$(TODAY=2027-01-23 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] && grep -q 'search is incomplete (.* rows of .*)' <<< "$out" || no "a paged search whose rows miss the total was not refused"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a ticket was made after an incomplete paged search"
+rm "$w/db/extra" "$w/db/pagesize"
+rm -f "$w"/db/tickets/p*.json
+
+# FT-1289 review: big bodies. 60 tickets of 5000 bytes over 3 pages (about 300 KB):
+# nothing may travel as a command-line argument
+for i in $(seq 1 60); do
+  jq -nc --arg id "FT-$((3000 + i))" --arg b "forge-key: big-key-$i
+$(head -c 5000 /dev/zero | tr '\0' x)" '{id: $id, status: "new", body: $b}' > "$w/db/tickets/b$i.json"
+done
+echo 25 > "$w/db/pagesize"
+note 2027-01-26 '["alpha-key"]' "[$(find_of big-key-55 new), $(find_of big-key-2 new)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-26 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "60 tickets of 5000 bytes over 3 pages should succeed (rc $rc): $out"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a key among big bodies made a second ticket"
+grep -q 'tickets made 0, already ticketed 2' <<< "$out" || no "the big-bodies result line is wrong"
+rm -f "$w"/db/tickets/b*.json
+
+# no counts.total: refused when paged, or when one page is not short; fine for one short page
+for i in $(seq 1 44); do
+  jq -nc --arg id "FT-$((2000 + i))" --arg b "forge-key: page-key-$i" '{id: $id, status: "new", body: $b}' > "$w/db/tickets/p$i.json"
+done
+echo 25 > "$w/db/pagesize"
+touch "$w/db/nototal"
+note 2027-01-27 '["alpha-key"]' "[$(find_of nt-key new)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-27 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] && grep -q 'no counts.total' <<< "$out" || no "a paged search without counts.total was not refused"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a ticket was made after a search without counts.total"
+rm -f "$w/db/pagesize"   # 44 rows, one page, no cursor: still not short
+out=$(TODAY=2027-01-27 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] && grep -q 'no counts.total' <<< "$out" || no "a long single page without counts.total was not refused"
+rm -f "$w"/db/tickets/p*.json   # a few tickets left: one short page
+out=$(TODAY=2027-01-27 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "one short page without counts.total should be accepted (rc $rc): $out"
+rm -f "$w/db/nototal"
+
+# the daily status update has its own key namespace
+[ -f "$w/db/keys/forge-daily-2026-12-19" ] || no "the daily status update did not use the forge-daily-DATE key"
+ls "$w/db/keys" | grep -q '^forge-su-' && no "an old forge-su- key is still used"
+
+# a key-reused refusal with today's status update already there counts as done
+note 2027-01-24 '["alpha-key"]' "[]"
+printf 'forge-daily-2027-01-24\n' > "$w/db/reused"
+printf '%s\n' '{"id": "SU-9", "title": "Forge daily 2027-01-24", "body": "made by another path"}' > "$w/db/su/9.json"
+touch "$w/db/su_hide_once"
+sus_before=$(sus)
+out=$(TODAY=2027-01-24 run 2>&1); rc=$?
+echo "$out"
+[ "$rc" -eq 0 ] || no "a key-reused refusal with an existing status update should count as done (rc $rc)"
+grep -q 'status update exists' <<< "$out" || no "the key-reused result line should say exists"
+[ -f "$w/state/su-2027-01-24" ] || no "the daily mark was not set after a key-reused refusal"
+[ "$(sus)" -eq "$sus_before" ] || no "a status update was made after a key-reused refusal"
+
+# a key-reused refusal and no status update: reported clearly, run fails
+note 2027-01-25 '["alpha-key"]' "[]"
+printf 'forge-daily-2027-01-25\n' > "$w/db/reused"
+out=$(TODAY=2027-01-25 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] || no "a key-reused refusal with no status update should fail"
+grep -q 'status update FAILED' <<< "$out" && grep -q 'was used before and no status update titled "Forge daily 2027-01-25" exists' <<< "$out" || no "the key-reused failure was not reported clearly"
+[ ! -f "$w/state/su-2027-01-25" ] || no "the daily mark was set after a failed status update"
+rm -f "$w/db/reused"
 
 exit "$fail"
