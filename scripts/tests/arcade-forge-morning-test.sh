@@ -85,11 +85,25 @@ while IFS= read -r line; do
         plan)
           bad=$(jq -r '[.ops[].op | select(. != "create" and . != "comment")] | length' <<< "$args")
           { [ "$bad" = 0 ] && [ ! -f "$FAKE_DB/refuse" ]; } || { refuse "$id" "$([ -s "$FAKE_DB/refuse" ] && cat "$FAKE_DB/refuse" || echo 'not_permitted: only create and comment')"; continue; }
+          # the real door: a plan of only comments is refused, with its problems as a JSON line
+          if [ "$(jq -r 'all(.ops[]; .op == "comment")' <<< "$args")" = true ]; then
+            refuse "$id" "$(printf 'Error invalid_argument: 1 problem(s); no plan was made, nothing was written\n%s' '{"error":{"code":"invalid_argument","problems":[{"code":"invalid_argument","message":"comments alone are not a plan op","path":"/ops/0/op"}]}}')"
+            continue
+          fi
+          # a subject over 80 characters is refused too
+          if [ "$(jq -r '[.ops[] | select(.op == "create") | (.subject // "" | length)] | max // 0' <<< "$args")" -gt 80 ]; then
+            refuse "$id" "$(printf 'Error invalid_argument: 1 problem(s)\n%s' '{"error":{"problems":[{"message":"subject is over 80 characters","path":"/ops/0/subject"}]}}')"
+            continue
+          fi
           n=$(($(ls "$FAKE_DB/plans" | wc -l) + 1))
           jq -c '.ops' <<< "$args" > "$FAKE_DB/plans/pl-$n"
           reply "$id" "{\"plan_id\":\"pl-$n\"}" ;;
         apply)
-          p=$(jq -r '.plan_id' <<< "$args"); k=$(jq -r '.idempotency_key' <<< "$args")
+          p=$(jq -r '.plan_id // ""' <<< "$args"); k=$(jq -r '.idempotency_key' <<< "$args")
+          if [ -z "$p" ]; then # comments straight to apply, as the real door takes them
+            [ "$(jq -r 'all(.ops[]; .op == "comment")' <<< "$args")" = true ] || { refuse "$id" "apply needs a plan_id"; continue; }
+            n=$(($(ls "$FAKE_DB/plans" | wc -l) + 1)); jq -c '.ops' <<< "$args" > "$FAKE_DB/plans/pl-$n"; p=pl-$n
+          fi
           if [ -f "$FAKE_DB/reused" ] && grep -qxF "$k" "$FAKE_DB/reused"; then
             refuse "$id" "Not applied (idempotency_key_reused): first_receipt rc-10453"; continue
           fi
@@ -594,5 +608,43 @@ out=$(TODAY=2027-01-25 run 2>&1); rc=$?
 grep -q 'status update FAILED' <<< "$out" && grep -q 'was used before and no status update titled "Forge daily 2027-01-25" exists' <<< "$out" || no "the key-reused failure was not reported clearly"
 [ ! -f "$w/state/su-2027-01-25" ] || no "the daily mark was set after a failed status update"
 rm -f "$w/db/reused"
+
+# FT-1314 (importer refusals): a comment-only write goes straight to apply (the real
+# door refuses a plan of only comments), and the refusal's problems reach the journal
+note 2027-02-01 '["alpha-key","gone-key"]' "[$(find_of gone-key new 4 5)]"
+TODAY=2027-02-01 run > /dev/null 2>&1 || no "the gone-key night should succeed"
+note 2027-02-02 '["alpha-key"]' "[]"
+c0=$(wc -l < "$w/db/comments/log")
+out=$(TODAY=2027-02-02 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "a comment-only write (not seen) should succeed (rc $rc)"
+[ "$(wc -l < "$w/db/comments/log")" -eq $((c0 + 1)) ] || no "the not-seen comment was not written"
+! grep -q 'refused' <<< "$out" || no "a refusal in the not-seen night"
+
+# the problems line: path and message of every problem, on one line
+printf '%s' '{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"Error invalid_argument: 2 problem(s)\n{\"error\":{\"problems\":[{\"message\":\"subject is over 80 characters\",\"path\":\"/ops/0/subject\"},{\"message\":\"body too long\",\"path\":\"/ops/0/body\"}]}}"}]}}' > "$w/reply.json"
+probs=$(REPLY=$(cat "$w/reply.json") bash -c 'source <(sed -n "/^safeN()/p;/^problems()/,/^}/p" "$1"); problems' _ "$S")
+[ "$probs" = '/ops/0/body: body too long; /ops/0/subject: subject is over 80 characters' ] || no "the problems line is wrong: $probs"
+
+# a title over 80 characters: the subject is clamped to 80 on a word boundary with an ellipsis
+long='forge-tiny-classifier accuracy fell from 0.2655 to 0.0 and then went on and on about the cause of this regression'
+note 2027-02-03 '["alpha-key"]' "[$(jq -nc --arg t "$long" --arg k long-title-key '{key: $k, job: "explain-lab", kind: "regression", title: $t, detail: "d", run_id: 5, count: 2, of: 4, first_round: "r1", flaky: false}')]"
+out=$(TODAY=2027-02-03 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "a long title should now succeed (rc $rc): $out"
+sj=$(jq -r '.subject' "$(grep -l 'long-title-key' "$w/db"/tickets/*.json | head -n 1)")
+[ "${#sj}" -le 80 ] && [ "${sj: -1}" = '…' ] && [[ "$sj" == 'Forge: forge-tiny-classifier accuracy fell from 0.2655 to 0.0 and then went on…' ]] || no "the long subject is wrong: $sj"
+# a title of exactly the limit is kept as it is; a short one too
+sh=$(printf 'x%.0s' {1..73}) # 73 + "Forge: " = 80
+note 2027-02-04 '["alpha-key"]' "[$(jq -nc --arg t "$sh" --arg k exact-title-key '{key: $k, job: "explain-lab", kind: "x", title: $t, detail: "d", run_id: 5, count: 2, of: 4, first_round: "r1", flaky: false}')]"
+TODAY=2027-02-04 run > /dev/null 2>&1 || no "the exact-limit title night should succeed"
+[ "$(jq -r '.subject' "$(grep -l 'exact-title-key' "$w/db"/tickets/*.json | head -n 1)")" = "Forge: $sh" ] || no "a subject at the limit was changed"
+
+# a body over its cap is clamped (the 4000-char detail plus the header)
+big=$(printf 'word %.0s' {1..790})
+bigkey=big-body-key-$(printf 'k%.0s' {1..250})
+note 2027-02-05 '["alpha-key"]' "[$(jq -nc --arg t "$big" --arg k "$bigkey" '{key: $k, job: "explain-lab", kind: "x", title: "big", detail: $t, run_id: 5, count: 2, of: 4, first_round: "r1", flaky: false}')]"
+TODAY=2027-02-05 run > /dev/null 2>&1 || no "the big body night should succeed"
+bl=$(jq -r '.body | length' "$(grep -l 'big-body-key' "$w/db"/tickets/*.json | head -n 1)")
+[ "$bl" -le 3800 ] && [ "$bl" -gt 3700 ] || no "the body is not clamped to 3800 ($bl)"
+grep -q "forge-key: $bigkey" "$(grep -l 'big-body-key' "$w/db"/tickets/*.json | head -n 1)" || no "the clamped body lost the key line"
 
 exit "$fail"
