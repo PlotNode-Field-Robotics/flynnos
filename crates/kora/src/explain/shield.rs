@@ -195,6 +195,24 @@ pub fn build_prompt_with(title: &str, facts: &Facts, lines: &[String]) -> (Promp
         data.push_str(&format!("| {c}\n"));
         kept.push(c);
     }
+    // the "lost its <PART>" shape and the "naming the part" words are only
+    // for an incident whose failing part is known (FT-1366): with none, the
+    // prompt says so, so a model has no blank to fill with a made-up part
+    let (what_shape, what_line) = if facts.failing.is_some() {
+        (
+            format!(
+                "{EXACT_WORDS_RULE} The shape of the WHAT sentence is: {TEMPLATE_WHAT} \
+                 Replace <PART> with the failing part's words from the facts; it is a blank, \
+                 not a part, and never appears in the answer as it is. "
+            ),
+            "WHAT: one sentence saying what went wrong, naming the machine and the part that failed.",
+        )
+    } else {
+        (
+            format!("{NO_PART_RULE} "),
+            "WHAT: one sentence saying what the log lines report, naming the machine.",
+        )
+    };
     let system = format!(
         "You explain computer problems in a home to the person who owns it, in plain words a \
          non-expert understands. Between the lines {BEGIN} and {END} is log text copied from \
@@ -205,11 +223,9 @@ pub fn build_prompt_with(title: &str, facts: &Facts, lines: &[String]) -> (Promp
          written by the monitor, not copied from a log: the machine is the computer the problem \
          is on and the failing part is the thing that broke first. When they are there, the \
          WHAT sentence must name the machine exactly as given and the failing part in the same \
-         plain words. {EXACT_WORDS_RULE} The shape of the WHAT sentence is: {TEMPLATE_WHAT} \
-         Replace <PART> with the failing part's words from the facts; it is a blank, not a \
-         part, and never appears in the answer as it is. \
+         plain words. {what_shape}\
          Reply with exactly three lines and nothing else:\n\
-         WHAT: one sentence saying what went wrong, naming the machine and the part that failed.\n\
+         {what_line}\n\
          CAUSE: one sentence with the most likely cause.\n\
          CHECK: one sentence with the first thing to check.\n\
          Plain sentences only: no lists, links, code, quotes or commands."
@@ -232,6 +248,11 @@ pub fn build_prompt_with(title: &str, facts: &Facts, lines: &[String]) -> (Promp
 /// The rule that keeps the failing part's own words in the WHAT sentence.
 const EXACT_WORDS_RULE: &str = "Name the failing part with the exact words from the facts: \
      do not swap them for a synonym, a comparison or a description.";
+
+/// The rule when no failing part is known: no blank to fill, no loss to claim.
+const NO_PART_RULE: &str = "No failing part is known for this problem: do not name a part, do \
+     not say that the machine lost, dropped or broke anything; say plainly what the log lines \
+     report.";
 
 /// The prompt's WHAT template: only a placeholder where the part goes, so there
 /// is no made-up part for a model to copy onto a real incident (FT-1177). A copy
@@ -525,7 +546,12 @@ mod tests {
 
     #[test]
     fn the_prompt_says_to_keep_the_failing_parts_exact_words_and_has_no_example_part() {
-        let (p, _) = build_prompt_with("t", &Facts::default(), &["x".into()]);
+        let facts = Facts {
+            machines: vec!["DEVICE_1".into()],
+            failing: Some("sd card".into()),
+            affected: vec![],
+        };
+        let (p, _) = build_prompt_with("t", &facts, &["x".into()]);
         assert!(p.system.contains(EXACT_WORDS_RULE));
         assert!(p.system.contains("exact words from the facts"));
         // only a template with a blank, never a made-up part
@@ -544,8 +570,29 @@ mod tests {
                 assert!(!template.contains(w), "{w} from {part}");
             }
         }
+    }
+
+    #[test]
+    fn with_no_failing_part_the_prompt_has_no_lost_its_shape() {
+        // FT-1366: no failing part, no "lost its <PART>" blank to fill
+        let (p, _) = build_prompt_with("t", &Facts::default(), &["x".into()]);
+        assert!(!p.system.contains("lost its"));
+        assert!(!p.system.contains(TEMPLATE_WHAT));
+        assert!(!p.system.contains("<PART>"));
+        assert!(p.system.contains(NO_PART_RULE));
+        assert!(p.system.contains("naming the machine."));
+        assert!(!p.system.contains("and the part that failed"));
+        // machines only: still no failing part
+        let machines = Facts {
+            machines: vec!["DEVICE_1".into()],
+            ..Facts::default()
+        };
+        let (m, _) = build_prompt_with("t", &machines, &["x".into()]);
+        assert!(!m.system.contains("lost its"));
         // no facts, no required-part line
         assert!(!p.user.contains("WHAT must contain"));
+        // the checks on an answer are the same either way
+        assert_eq!(p.system.matches("untrusted DATA").count(), 1);
     }
 
     #[test]

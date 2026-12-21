@@ -18,10 +18,12 @@ use kora_core::planned::Window;
 use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
-    Cause, Event, Evidence, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V, WouldHave,
+    Cause, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V,
+    WouldHave,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::digest::{Digest, Notice};
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
@@ -62,6 +64,25 @@ struct Saved {
     held_silence: BTreeMap<String, (String, i64)>,
 }
 
+/// What a reopened incident keeps from before it came back.
+#[derive(Debug, Clone)]
+struct Alias {
+    /// The record's id.
+    id: String,
+    /// Events counted before it came back.
+    base_count: u64,
+    /// Its events before it came back.
+    base_events: Vec<IncidentEvent>,
+}
+
+/// The most events a reopened incident keeps.
+const MAX_REOPENED_EVENTS: usize = 30;
+/// Most grouper-to-record links kept.
+const MAX_ALIASES: usize = 2000;
+/// The digest is written at most this often.
+const DIGEST_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const DIGEST_FILE: &str = "digest.json";
+
 #[derive(Debug, Default)]
 struct CrossTrack {
     /// device to last time the class was seen there.
@@ -77,6 +98,16 @@ pub struct Outcome {
     pub touched: Vec<String>,
     /// Would-haves made (ids).
     pub plans: Vec<String>,
+}
+
+impl Drop for Engine {
+    /// The digest is written at most every few seconds while running; the
+    /// last changes go to disk when the namespace closes.
+    fn drop(&mut self) {
+        if self.digest_dirty {
+            let _ = self.store.save_json(DIGEST_FILE, &self.digest);
+        }
+    }
 }
 
 /// One namespace.
@@ -103,8 +134,18 @@ pub struct Engine {
     would_haves: VecDeque<StoredWouldHave>,
     marks: BTreeMap<String, Mark>,
     dirty: BTreeSet<String>,
+    /// Error lines no playbook explains and no open incident holds (FT-1360).
+    digest: Digest,
+    digest_dirty: bool,
+    digest_saved: Option<std::time::Instant>,
+    /// A grouper incident whose record is an older, closed incident of the
+    /// same problem that came back (FT-1360): grouper id to record.
+    alias: BTreeMap<String, Alias>,
     /// Would-haves not written to disk (file at its cap, or an error).
     pub unwritten_would_haves: u64,
+    /// Things found wrong when the namespace opened (a damaged file kept
+    /// aside); Kora logs them.
+    pub open_warnings: Vec<String>,
 }
 
 fn sev_urgency(s: Severity) -> Urgency {
@@ -122,19 +163,30 @@ fn clean(s: &str, max: usize) -> String {
         .collect()
 }
 
-/// Playbook classes that only record (observe mode). The same one showing
-/// on several devices at once is not an outage, so it is low urgency: no
-/// phone alert and no ticket of its own (FT-1083), unless the severity is
-/// Critical.
+/// Playbook classes that only record (observe mode): notes, not problems.
 pub const OBSERVE_ONLY_CLASSES: &[&str] = &["new_template"];
 
-/// How urgent the same class on several devices at once is. A Critical
-/// severity keeps the normal urgency.
-pub fn cross_urgency(class: &str, severity: Severity) -> Urgency {
-    if OBSERVE_ONLY_CLASSES.contains(&class) && severity != Severity::Critical {
-        Urgency::Low
-    } else {
+/// The playbook classes whose appearing on several devices at once has a
+/// named shared cause (the router or DNS, the network link, the time source,
+/// the VPN provider). Only these are raised to urgent across devices
+/// (FT-1365); every other class keeps the urgency of its own incidents.
+pub const SHARED_CAUSE_CLASSES: &[&str] = &[
+    "dns_failing",
+    "link_flapping",
+    "clock_drift",
+    "vpn_down_qbittorrent",
+    // a shared power supply or a shared storage mount
+    "pi_undervoltage",
+    "mount_missing",
+];
+
+/// How urgent the same class on several devices at once is. `own` is the
+/// urgency of the per-device incident that is part of it.
+pub fn cross_urgency(class: &str, own: Urgency) -> Urgency {
+    if SHARED_CAUSE_CLASSES.contains(&class) {
         Urgency::Urgent
+    } else {
+        own
     }
 }
 
@@ -190,6 +242,14 @@ impl Engine {
         let all = store.load_would_haves();
         let skip = all.len().saturating_sub(RECENT_WOULD_HAVES);
         let would_haves: VecDeque<StoredWouldHave> = all.into_iter().skip(skip).collect();
+        let mut open_warnings = Vec::new();
+        let store_digest: Digest = match store.load_json_checked(DIGEST_FILE) {
+            Ok(d) => d.unwrap_or_default(),
+            Err(w) => {
+                open_warnings.push(w);
+                Digest::default()
+            }
+        };
         let mut marks = BTreeMap::new();
         for m in store.load_marks() {
             marks.insert(m.target.clone(), m);
@@ -209,7 +269,12 @@ impl Engine {
             would_haves,
             marks,
             dirty: BTreeSet::new(),
+            digest: store_digest,
+            digest_dirty: false,
+            digest_saved: None,
+            alias: BTreeMap::new(),
             unwritten_would_haves: 0,
+            open_warnings,
         }
     }
 
@@ -482,14 +547,91 @@ impl Engine {
         if matching.is_empty() && e.severity < Severity::Error {
             return out;
         }
+        // an error line no playbook explains is not an incident of its own
+        // (FT-1360): it joins an open incident it belongs to, else it is
+        // counted in the device's "unexplained errors" digest. Notes (a
+        // playbook that only records, like new_template) are not problems and
+        // are counted there too.
+        let notes_only = !matching.is_empty()
+            && matching
+                .iter()
+                .all(|m| OBSERVE_ONLY_CLASSES.contains(&m.as_str()));
+        if notes_only || (matching.is_empty() && !Self::joins_open(&self.grouper, map, e)) {
+            let notice = self.digest.note(e, now_ms);
+            self.digest_dirty = true;
+            for plan in planned.plans {
+                out.plans.push(plan.id.clone());
+                let w = StoredWouldHave {
+                    ns: self.cfg.ns.to_string(),
+                    origin: Origin::Kora,
+                    received_ms: now_ms,
+                    incident: None,
+                    evidence: Vec::new(),
+                    plan,
+                };
+                self.keep_would_have(w);
+            }
+            if notice != Notice::None {
+                self.record_critical_notice(e, notice, now_ms);
+            }
+            return out;
+        }
         let core = self.grouper.ingest(map, e).clone();
-        let id = core.id.clone();
+        let core_id = core.id.clone();
+        let fingerprint = format!("dev:{}:{}", e.device, core.cause.fingerprint);
+        // the id of the record: the grouper's own, or the older closed one
+        // of the same problem when it came back
+        let mut reopened = false;
+        let id = match self.alias.get(&core_id) {
+            Some(a) => a.id.clone(),
+            None if self.incidents.contains_key(&core_id) => core_id.clone(),
+            None => {
+                let old = self
+                    .incidents
+                    .values()
+                    .filter(|r| {
+                        r.kind == IncidentKind::Events
+                            && !r.is_open()
+                            && r.fingerprint == fingerprint
+                    })
+                    .max_by(|a, b| a.closed_ms.cmp(&b.closed_ms).then(a.id.cmp(&b.id)))
+                    .map(|r| r.id.clone());
+                match old {
+                    Some(old_id) => {
+                        if self.alias.len() >= MAX_ALIASES {
+                            self.alias.clear();
+                        }
+                        let (base_count, base_events) = self
+                            .incidents
+                            .get(&old_id)
+                            .map(|r| (r.count, r.events.clone()))
+                            .unwrap_or_default();
+                        self.alias.insert(
+                            core_id.clone(),
+                            Alias {
+                                id: old_id.clone(),
+                                base_count,
+                                base_events,
+                            },
+                        );
+                        reopened = true;
+                        old_id
+                    }
+                    None => core_id.clone(),
+                }
+            }
+        };
+        let (base_count, base_events) = self
+            .alias
+            .get(&core_id)
+            .map(|a| (a.base_count, a.base_events.clone()))
+            .unwrap_or_default();
         let rec = self
             .incidents
             .entry(id.clone())
             .or_insert_with(|| IncidentRecord {
                 id: id.clone(),
-                fingerprint: format!("dev:{}:{}", e.device, core.cause.fingerprint),
+                fingerprint: fingerprint.clone(),
                 kind: IncidentKind::Events,
                 devices: vec![e.device.clone()],
                 title: String::new(),
@@ -506,13 +648,34 @@ impl Engine {
                 cross: None,
                 ticket: None,
                 alerted_ms: None,
+                reopens: 0,
             });
-        rec.opened_ms = core.opened_ms;
+        if reopened {
+            // it starts again with the weight of this occurrence, not the
+            // worst it ever had
+            rec.reopens = rec.reopens.saturating_add(1);
+            rec.urgency = Urgency::Low;
+            rec.alerted_ms = None;
+        }
+        rec.opened_ms = if base_count > 0 {
+            rec.opened_ms.min(core.opened_ms)
+        } else {
+            core.opened_ms
+        };
         rec.last_ms = core.last_ms;
-        rec.count = core.count;
+        rec.count = base_count.saturating_add(core.count);
         rec.severity = core.severity;
         rec.cause = core.cause.clone();
-        rec.events = core.events.clone();
+        let mut events = core.events.clone();
+        for old in base_events {
+            if events.len() >= MAX_REOPENED_EVENTS {
+                break;
+            }
+            if !events.iter().any(|x| x.fingerprint == old.fingerprint) {
+                events.push(old);
+            }
+        }
+        rec.events = events;
         rec.closed_ms = None;
         for p in &matching {
             if !rec.playbooks.contains(p) {
@@ -549,7 +712,8 @@ impl Engine {
         }
         // the same problem on several devices at once
         for class in &matching {
-            if let Some(x) = self.cross_note(class, &e.device, e.time_ms, e.severity) {
+            let own = self.incidents.get(&id).map_or(Urgency::Low, |r| r.urgency);
+            if let Some(x) = self.cross_note(class, &e.device, e.time_ms, e.severity, own) {
                 if let Some(r) = self.incidents.get_mut(&id) {
                     r.cross = Some(x.clone());
                 }
@@ -561,9 +725,174 @@ impl Engine {
         out
     }
 
+    /// A Critical line no playbook explains is news the first time and when
+    /// it returns after a quiet spell: Kora would have opened a ticket for it
+    /// (warn mode: recorded, nothing written), never one per line.
+    fn record_critical_notice(&mut self, e: &Event, notice: Notice, now_ms: i64) {
+        let kind = match notice {
+            Notice::First => "first seen",
+            _ => "back after a quiet spell",
+        };
+        let subject = format!(
+            "Kora: {}: critical line no playbook explains ({kind}): {}",
+            e.device,
+            clean(&e.message, 120)
+        );
+        let id = hash::id(
+            "wh-ticket-",
+            &[&e.device, &e.fingerprint, kind, &e.time_ms.to_string()],
+        );
+        if self.would_have(&id).is_some() {
+            return;
+        }
+        let plan = WouldHave {
+            v: WOULD_HAVE_V,
+            id,
+            device: e.device.clone(),
+            playbook: "open_ticket".into(),
+            mode: Mode::Warn,
+            at_ms: now_ms,
+            key: format!("unexplained:{}:{}", e.device, e.fingerprint),
+            urgency: Urgency::High,
+            explain: format!("Warn mode: Kora would have opened a ticket: {subject}"),
+            trigger: Evidence {
+                fingerprint: e.fingerprint.clone(),
+                source: e.source,
+                template: None,
+                message: clean(&e.message, 300),
+                time_ms: e.time_ms,
+                count: e.count,
+                unit: e.unit.clone(),
+                container: e.container.clone(),
+            },
+            preconditions: Vec::new(),
+            actions: vec![Step {
+                verb: "open_ticket".into(),
+                args: Vec::new(),
+            }],
+            expected: format!("a ticket \"{subject}\" exists"),
+            attempt: 1,
+            escalated: false,
+            blocked: Vec::new(),
+            notes: Vec::new(),
+        };
+        self.keep_would_have(StoredWouldHave {
+            ns: self.cfg.ns.to_string(),
+            origin: Origin::Kora,
+            received_ms: now_ms,
+            incident: None,
+            evidence: Vec::new(),
+            plan,
+        });
+    }
+
+    /// Would the grouper put this event into an incident that is open now
+    /// (the same device, within the window, the same line or a related
+    /// node)? Mirrors the grouper's own test, without changing it.
+    fn joins_open(grouper: &IncidentGrouper, map: &DependencyMap, e: &Event) -> bool {
+        let node = map.node_for(e).map(str::to_string);
+        grouper.open().iter().any(|inc| {
+            inc.device == e.device
+                && e.time_ms.saturating_sub(inc.last_ms) <= grouper.window_ms
+                && inc.last_ms.saturating_sub(e.time_ms) <= grouper.window_ms
+                && inc.events.iter().any(|ie| {
+                    ie.fingerprint == e.fingerprint
+                        || match (&node, &ie.node) {
+                            (Some(a), Some(b)) => map.related(a, b),
+                            _ => false,
+                        }
+                })
+        })
+    }
+
+    /// The unexplained-errors digest (FT-1360).
+    pub fn digest(&self) -> &Digest {
+        &self.digest
+    }
+
+    /// Open incidents made before the digest existed: error lines no
+    /// playbook explained. They move into the digest (counts, first and last
+    /// seen, sample) and close, once, so old noise does not stay open.
+    /// Returns how many were retired.
+    pub fn retire_unexplained(&mut self, now_ms: i64) -> usize {
+        let ids: Vec<String> = self
+            .incidents
+            .values()
+            .filter(|r| {
+                r.kind == IncidentKind::Events
+                    && r.is_open()
+                    // no playbook, or only notes (a playbook that just records):
+                    // neither is a problem, so the template, count and sample
+                    // go to the digest
+                    && r.playbooks.iter().all(|p| OBSERVE_ONLY_CLASSES.contains(&p.as_str()))
+                    && r.cross.is_none()
+                    && r.fingerprint.starts_with("dev:")
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        for id in &ids {
+            let Some(r) = self.incidents.get_mut(id) else {
+                continue;
+            };
+            let device = r.devices.first().cloned().unwrap_or_default();
+            // an event does not keep its own severity in an incident: the
+            // cause's line gets the incident's, any other line is at least
+            // Error. A Critical incident of several lines marks them all, so
+            // a Critical line is never lost.
+            let many = r.events.len() > 1;
+            if r.events.is_empty() {
+                self.digest.note_row(
+                    &device,
+                    &r.cause.fingerprint,
+                    &clean(&r.cause.message, crate::digest::SAMPLE_CHARS),
+                    r.severity,
+                    r.count.max(1),
+                    r.opened_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
+                    r.last_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
+                );
+            }
+            for ie in &r.events {
+                let sev = if !many
+                    || r.severity == Severity::Critical
+                    || ie.fingerprint == r.cause.fingerprint
+                {
+                    r.severity
+                } else {
+                    Severity::Error
+                };
+                self.digest.note_row(
+                    &device,
+                    &ie.fingerprint,
+                    &clean(&ie.message, crate::digest::SAMPLE_CHARS),
+                    sev,
+                    ie.count.max(1),
+                    ie.first_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
+                    ie.last_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
+                );
+            }
+            r.closed_ms = Some(now_ms);
+            self.dirty.insert(id.clone());
+        }
+        if !ids.is_empty() {
+            self.digest_dirty = true;
+        }
+        ids.len()
+    }
+
     /// Note `class` (a playbook id) on `device` at `t`; returns the open
     /// cross-device incident it belongs to, if there is one now.
-    fn cross_note(&mut self, class: &str, device: &str, t: i64, sev: Severity) -> Option<String> {
+    fn cross_note(
+        &mut self,
+        class: &str,
+        device: &str,
+        t: i64,
+        sev: Severity,
+        own: Urgency,
+    ) -> Option<String> {
         let window = self.cfg.window_ms;
         let min = self.cfg.cross_min_devices.max(2);
         let track = self.cross.entry(class.to_string()).or_default();
@@ -585,7 +914,7 @@ impl Engine {
                 r.last_ms = r.last_ms.max(t);
                 r.count = r.count.saturating_add(1);
                 r.severity = r.severity.max(sev);
-                r.urgency = r.urgency.max(cross_urgency(class, r.severity));
+                r.urgency = r.urgency.max(cross_urgency(class, own));
                 r.title = cross_title(class, r.devices.len()).0;
                 let _ = title;
             }
@@ -605,7 +934,7 @@ impl Engine {
             kind: IncidentKind::Cross,
             devices: devices.clone(),
             title: title.clone(),
-            urgency: cross_urgency(class, sev),
+            urgency: cross_urgency(class, own),
             severity: sev,
             opened_ms: first,
             last_ms: t,
@@ -623,6 +952,7 @@ impl Engine {
             cross: None,
             ticket: None,
             alerted_ms: None,
+            reopens: 0,
         };
         track.open = Some(id.clone());
         // the per-device incidents of this class join it
@@ -739,6 +1069,7 @@ impl Engine {
             cross: None,
             ticket: None,
             alerted_ms: None,
+            reopens: 0,
         };
         let evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
@@ -800,6 +1131,7 @@ impl Engine {
             cross: None,
             ticket: None,
             alerted_ms: None,
+            reopens: 0,
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -833,12 +1165,17 @@ impl Engine {
     /// the planner's tries for their keys. Returns the closed ids.
     pub fn close_stale(&mut self, now_ms: i64) -> Vec<String> {
         let mut closed = Vec::new();
+        self.retire_unexplained(now_ms);
         for core in self.grouper.close_stale(now_ms) {
-            if let Some(r) = self.incidents.get_mut(&core.id)
+            let rid = self
+                .alias
+                .remove(&core.id)
+                .map_or_else(|| core.id.clone(), |a| a.id);
+            if let Some(r) = self.incidents.get_mut(&rid)
                 && r.is_open()
             {
                 r.closed_ms = Some(now_ms);
-                closed.push(core.id.clone());
+                closed.push(rid);
             }
         }
         let window = self.cfg.window_ms;
@@ -917,6 +1254,23 @@ impl Engine {
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);
+        }
+        // the digest changes with every unexplained line: written at most
+        // every DIGEST_SAVE_EVERY, and not again until it changes
+        if self.digest_dirty
+            && self
+                .digest_saved
+                .is_none_or(|t| t.elapsed() >= DIGEST_SAVE_EVERY)
+        {
+            match self.store.save_json(DIGEST_FILE, &self.digest) {
+                Ok(()) => {
+                    self.digest_dirty = false;
+                    self.digest_saved = Some(std::time::Instant::now());
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
         }
         first_err.map_or(Ok(()), Err)
     }

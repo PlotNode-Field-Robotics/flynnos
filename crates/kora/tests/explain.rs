@@ -127,13 +127,35 @@ fn post(kora: &Kora, k: &Ed25519KeyPair, device: &str, id: &str, events: Vec<Eve
     assert!(r.status == 200 || r.status == 403, "{r:?}");
 }
 
-/// Enrol a key for `device`, then send it one error event.
+/// Enrol a key for `device`, then send it one error event that the
+/// `oom_kill` playbook explains (an unexplained error line is not an
+/// incident any more, FT-1360): the words are added after `msg`.
 fn incident_on(kora: &Kora, device: &str, msg: &str) {
+    incident_with(
+        kora,
+        device,
+        Source::Kmsg,
+        &format!("{msg} (out of memory, killed)"),
+    );
+}
+
+/// The same with the `unit_failed` playbook, so a second device's incident
+/// is of another class and no cross-device incident joins the two.
+fn unit_failed_on(kora: &Kora, device: &str, msg: &str) {
+    incident_with(
+        kora,
+        device,
+        Source::Systemd,
+        &format!("{msg} failed with result 'exit-code'"),
+    );
+}
+
+fn incident_with(kora: &Kora, device: &str, source: Source, msg: &str) {
     let k = tentacle();
     post(kora, &k, device, "b-hello", vec![], T0);
     let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
     kora.accept(device, &fp[..8], T0).unwrap();
-    let e = Event::new(device, Source::Kmsg, T0, Severity::Error, msg);
+    let e = Event::new(device, source, T0, Severity::Error, msg);
     post(kora, &k, device, "b-1", vec![e], T0);
 }
 
@@ -340,7 +362,7 @@ fn at_most_the_daily_limit_of_calls_are_made() {
         c.explain_calls_per_day = 1;
     });
     incident_on(&kora, "DV-13", "usb 2-1: USB disconnect on media box");
-    incident_on(&kora, "DV-4", "disk errors on bench");
+    unit_failed_on(&kora, "DV-4", "disk errors on bench");
     assert_eq!(ids(&kora).len(), 2);
     let (mut m, seen) = mock(Ok(GOOD.into()));
     kora.explain_pass(&mut m, T0);
@@ -708,4 +730,95 @@ mod http {
             "a model name must be @cf/vendor/model"
         );
     }
+}
+
+#[test]
+fn a_new_template_note_is_not_sent_for_explanation() {
+    // FT-1366: a note that is not a problem has nothing to explain
+    let t = Tmp::new("notemplate");
+    let kora = open(t.path(), on);
+    let k = tentacle();
+    post(&kora, &k, "DV-13", "b-hello", vec![], T0);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let e = Event::new(
+        "DV-13",
+        Source::Metrics,
+        T0,
+        Severity::Error,
+        "new template t-0000000000000009: something <*> never seen",
+    )
+    .with_field("detector", "new_template")
+    .with_field("template_id", "t-0000000000000009");
+    post(&kora, &k, "DV-13", "b-1", vec![e], T0);
+    assert_eq!(
+        ids(&kora).len(),
+        0,
+        "a note is a digest row, not an incident"
+    );
+    assert_eq!(kora.explain_pending(T0), 0);
+    let (mut m, seen) = mock(Ok(GOOD.into()));
+    assert_eq!(kora.explain_pass(&mut m, T0), 0);
+    assert!(seen.lock().unwrap().is_empty());
+    // a real problem still is
+    incident_on(&kora, "DV-4", "disk errors on bench");
+    assert_eq!(kora.explain_pending(T0), 1);
+}
+
+#[test]
+fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playbook() {
+    // FT-1366: the filter in run.rs. Notes (new_template) and closed
+    // incidents no playbook explained are not sent; the rest are.
+    use kora_core::wire::{Cause, IncidentEvent, Urgency};
+    let t = Tmp::new("candidates");
+    let kdir = t.path().join("kora");
+    kora::files::ensure_dir(&kdir).unwrap();
+    {
+        let store = kora::store::Store::open(&kdir.join("real")).unwrap();
+        let rec = |id: &str, playbooks: &[&str], closed: bool| kora::model::IncidentRecord {
+            id: id.into(),
+            fingerprint: format!("dev:DV-4:{id}"),
+            kind: kora::model::IncidentKind::Events,
+            devices: vec!["DV-4".into()],
+            title: "DV-4: a made-up error".into(),
+            urgency: Urgency::Normal,
+            severity: Severity::Error,
+            opened_ms: T0 - 60_000,
+            last_ms: T0,
+            closed_ms: closed.then_some(T0),
+            count: 1,
+            cause: Cause {
+                fingerprint: id.into(),
+                node: None,
+                message: "a made-up error".into(),
+                suspect: None,
+            },
+            events: vec![IncidentEvent {
+                fingerprint: id.into(),
+                node: None,
+                first_ms: T0 - 60_000,
+                last_ms: T0,
+                count: 1,
+                message: "a made-up error".into(),
+            }],
+            playbooks: playbooks.iter().map(|p| p.to_string()).collect(),
+            would_haves: Vec::new(),
+            cross: None,
+            ticket: None,
+            alerted_ms: None,
+            reopens: 0,
+        };
+        for r in [
+            rec("inc-note", &["new_template"], false),
+            rec("inc-old-noise", &[], true),
+            rec("inc-oom-closed", &["oom_kill"], true),
+            rec("inc-oom-open", &["oom_kill"], false),
+            rec("inc-open-none", &[], false),
+        ] {
+            store.append_incident(&r).unwrap();
+        }
+    }
+    let kora = open(t.path(), on);
+    // the note and the old closed noise are skipped; the other three go
+    assert_eq!(kora.explain_pending(T0), 3);
 }

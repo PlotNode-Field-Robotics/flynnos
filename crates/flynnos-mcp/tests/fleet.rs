@@ -67,6 +67,11 @@ struct Gh {
     resolved: Cell<u32>,
     /// every commit sha the checks were given
     shas: RefCell<Vec<String>>,
+    /// the release has no Mac build
+    no_mac: bool,
+    /// the Mac build's tarball, or only its installer, is not what was attested
+    tamper_mac_tarball: bool,
+    tamper_mac_install: bool,
 }
 impl Gh {
     fn good() -> Gh {
@@ -79,6 +84,9 @@ impl Gh {
             down: false,
             resolved: Cell::new(0),
             shas: RefCell::new(vec![]),
+            no_mac: false,
+            tamper_mac_tarball: false,
+            tamper_mac_install: false,
         }
     }
 }
@@ -106,16 +114,31 @@ impl Github for Gh {
         self.shas.borrow_mut().push(sha.into());
         Ok(self.on_main)
     }
-    fn download(&self, _: &str, names: &[String], dir: &Path) -> Result<(), String> {
+    fn download(&self, tag: &str, names: &[String], dir: &Path) -> Result<(), String> {
+        if self.no_mac && names.iter().any(|n| n.contains("apple-darwin")) {
+            return Err("release asset not found".into());
+        }
         let mut sums = String::new();
+        // the real SHA256SUMS always has the Mac line too
+        if !self.no_mac {
+            let mac = format!(
+                "tentacle-{}-aarch64-apple-darwin.tar.gz",
+                tag.trim_start_matches("tentacle-v")
+            );
+            sums.push_str(&format!(
+                "{}  {mac}\n",
+                sha256_hex(format!("tarball {mac}").as_bytes())
+            ));
+        }
         for n in names.iter().filter(|n| n.ends_with(".tar.gz")) {
             let body = format!("tarball {n}");
             sums.push_str(&format!("{}  {n}\n", sha256_hex(body.as_bytes())));
-            let on_disk = if self.tamper_tarball {
-                "evil".to_owned()
-            } else {
-                body
-            };
+            let on_disk =
+                if self.tamper_tarball || (self.tamper_mac_tarball && n.contains("apple-darwin")) {
+                    "evil".to_owned()
+                } else {
+                    body
+                };
             std::fs::write(dir.join(n), on_disk).unwrap();
         }
         std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
@@ -133,12 +156,14 @@ impl Github for Gh {
         self.shas.borrow_mut().push(sha.into());
         Ok(b"install.sh body".to_vec())
     }
-    fn tar_member(&self, _: &Path, _: &str) -> Result<Vec<u8>, String> {
-        Ok(if self.tamper_install {
-            b"other".to_vec()
-        } else {
-            b"install.sh body".to_vec()
-        })
+    fn tar_member(&self, _: &Path, member: &str) -> Result<Vec<u8>, String> {
+        Ok(
+            if self.tamper_install || (self.tamper_mac_install && member.contains("/macos/")) {
+                b"other".to_vec()
+            } else {
+                b"install.sh body".to_vec()
+            },
+        )
     }
     fn commit_subjects(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
         Ok(vec![
@@ -152,7 +177,7 @@ impl Github for Gh {
 struct Node {
     id: &'static str,
     name: &'static str,
-    kind: &'static str, // linux pikvm nixos ha
+    kind: &'static str, // linux pikvm nixos ha mac
     arch: &'static str,
     off: bool,
     broken: bool,          // the new version never becomes healthy
@@ -161,6 +186,10 @@ struct Node {
     drop_on_install: bool, // the binary is replaced, then the device goes off
     break_conn: bool,      // the connection breaks, nothing is changed
     rollback_fails: bool,
+    no_sudo: bool,          // a Mac whose login needs a password for admin rights
+    on_battery: bool,       // a Mac that is not on mains power
+    install_exit: i32, // a Mac install that stops with this exit before changing anything (curl's 7 ...)
+    switch_then_fail: bool, // the program is replaced, then the installer fails
     dirty: &'static str,
     build_fails: bool,
     ha_latest: &'static str,
@@ -180,6 +209,7 @@ struct Node {
     booting: RefCell<u32>,        // the old version reports `starting` for this many looks
     // the Tentacle version Kora's heartbeat reports for an HA app ("": the app's own version)
     hb_tentacle: &'static str,
+    hb_age_s: i64, // how old the heartbeat is (0: fresh)
     // state the fake changes
     now: RefCell<String>,
     prev: RefCell<String>,
@@ -205,6 +235,10 @@ impl Node {
             drop_on_install: false,
             break_conn: false,
             rollback_fails: false,
+            no_sudo: false,
+            on_battery: false,
+            install_exit: 0,
+            switch_then_fail: false,
             prev: RefCell::new(String::new()),
             dirty: "",
             build_fails: false,
@@ -224,6 +258,7 @@ impl Node {
             booting: RefCell::new(0),
             restored: RefCell::new(false),
             hb_tentacle: "",
+            hb_age_s: 0,
             now: RefCell::new(version.unwrap_or("").to_owned()),
         }
     }
@@ -346,14 +381,14 @@ impl Flynn for Fx {
             OLD.to_owned()
         } else if n.hb_wrong_after_restore && *n.restored.borrow() {
             "0.3.99".to_owned()
-        } else if n.kind == "ha" && !n.hb_tentacle.is_empty() {
+        } else if !n.hb_tentacle.is_empty() {
             n.hb_tentacle.to_owned()
         } else {
             v
         };
         Ok(Some(Hb {
             version: shown,
-            age_s: 5,
+            age_s: if n.hb_age_s > 0 { n.hb_age_s } else { 5 },
         }))
     }
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
@@ -405,15 +440,32 @@ impl Fx {
             })
         };
         let now = n.now.borrow().clone();
+        if cmd.contains("echo sudo=1") {
+            // the Mac's own probe
+            return ok(format!(
+                "os=Darwin\ntentacle={}\nactive=running\nsudo={}\nac={}\n",
+                if now.is_empty() {
+                    String::new()
+                } else {
+                    format!("tentacle {now}")
+                },
+                u8::from(!n.no_sudo),
+                u8::from(!n.on_battery)
+            ));
+        }
         if cmd.contains("echo \"arch=") {
             let mut s = format!("arch={}\n", n.arch);
             match n.kind {
+                "mac" => s.push_str("os=Darwin\n"),
                 "nixos" => s.push_str("nixos=1\n"),
                 "pikvm" => s.push_str("pikvm=1\n"),
                 "ha" => s.push_str("ha=1\n"),
                 _ => {}
             }
-            if n.kind != "ha" {
+            if n.kind == "mac" {
+                // the program is not on the login's PATH: the Linux probe sees nothing
+                s.push_str("tentacle=\nactive=\n");
+            } else if n.kind != "ha" {
                 s.push_str(&format!(
                     "tentacle={}\nactive=active\n",
                     if now.is_empty() {
@@ -433,7 +485,19 @@ impl Fx {
             };
             return ok(format!("active={active}\nversion={now}\n"));
         }
-        if cmd.contains("sha256sum -c --strict") {
+        if cmd.contains("sha256sum -c --strict") || cmd.contains("shasum -a 256 -c --strict") {
+            if n.on_battery && n.kind == "mac" {
+                return fail(66, "on battery: not updating a Mac that may sleep half way");
+            }
+            if n.no_sudo && n.kind == "mac" {
+                return fail(
+                    65,
+                    "the updater login has no admin right without a password here",
+                );
+            }
+            if n.install_exit != 0 && n.kind == "mac" {
+                return fail(n.install_exit, "curl: (7) Failed to connect");
+            }
             let node = self.nodes.iter_mut().find(|x| x.id == dev.id).unwrap();
             if n.break_conn {
                 return Err(RunErr::Other("the connection broke".into()));
@@ -451,22 +515,32 @@ impl Fx {
                 });
             }
             *node.now.borrow_mut() = "0.3.22".into();
+            if n.switch_then_fail {
+                return Ok(Out {
+                    exit: 1,
+                    stdout: saved,
+                    stderr: "install.sh: could not load the job".into(),
+                });
+            }
             if n.drop_on_install {
                 node.off = true;
                 return Err(RunErr::Off("the device went off".into()));
             }
             return ok(saved);
         }
-        if cmd.contains("tentacle.prev /usr/local/bin/tentacle") {
+        if cmd.contains("tentacle.prev /usr/local/bin/tentacle") || cmd.contains("kickstart -k") {
             let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
             let want = cmd
                 .split("= 'tentacle ")
                 .nth(1)
                 .and_then(|r| r.split('\'').next())
                 .unwrap_or("");
+            if n.rollback_fails && cmd.contains("kickstart -k") {
+                return fail(1, "launchctl: could not restart the job");
+            }
             if *node.prev.borrow() != want {
                 return fail(
-                    6,
+                    if n.kind == "mac" { 71 } else { 6 },
                     "tentacle.prev is not the running version before the install",
                 );
             }
@@ -2391,6 +2465,483 @@ fn a_backup_is_judged_by_its_own_date_not_by_the_try_time() {
         1,
         "the old one was not reused"
     );
+}
+
+// ---- the Macs (FT-1380) ----
+
+const MAC_OLD: &str = "0.3.2";
+
+fn with_mac(f: impl FnOnce(&mut Node)) -> Fx {
+    let mut mac = Node::new("DV-7", "MAC", "mac", "arm64", Some(MAC_OLD));
+    f(&mut mac);
+    Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        mac,
+    ])
+}
+
+fn mac_install_cmd(fx: &Fx) -> Option<String> {
+    fx.cmds("MAC")
+        .into_iter()
+        .find(|c| c.contains("shasum -a 256 -c --strict"))
+        .map(str::to_owned)
+}
+
+#[test]
+fn a_mac_is_updated_after_the_canary_with_the_mac_build_and_no_linux_tools() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-ok");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert_eq!(out(&r, "ARCADE"), Outcome::Updated(OLD.into()));
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    let canary = fx
+        .log
+        .iter()
+        .position(|(n, c)| n == "ARCADE" && c.contains("sha256sum -c --strict"))
+        .unwrap();
+    let mac = fx
+        .log
+        .iter()
+        .position(|(n, c)| n == "MAC" && c.contains("shasum -a 256 -c --strict"))
+        .unwrap();
+    assert!(canary < mac, "ARCADE is the canary");
+    let install = mac_install_cmd(&fx).unwrap();
+    assert!(install.contains("aarch64-apple-darwin"));
+    assert!(install.contains("macos/install.sh") && install.contains("--attested-elsewhere"));
+    assert!(install.contains("tentacle.prev"), "the old program is kept");
+    // (the shared first look is the one command every device gets, read only)
+    for c in fx
+        .cmds("MAC")
+        .into_iter()
+        .filter(|c| !c.contains("echo \"arch="))
+    {
+        for bad in ["systemctl", "sha256sum", "journalctl"] {
+            assert!(!c.contains(bad), "{bad}");
+        }
+    }
+    assert!(st.pending("DV-7").is_none());
+    assert!(fx.tickets.is_empty());
+}
+
+fn nuc_after_a_mac(off: bool) -> Node {
+    let mut nuc = Node::new("DV-9", "NUC", "linux", "x86_64", Some(OLD));
+    nuc.off = off;
+    nuc
+}
+
+#[test]
+fn a_mac_that_went_bad_is_put_back_proven_ticketed_and_halts_only_the_macs() {
+    // a Linux device that is off (so it is not updated yet) comes after the Mac
+    let mut fx = with_mac(|m| {
+        *m.now.borrow_mut() = OLD.into();
+        m.broken = true;
+    });
+    fx.nodes.push(nuc_after_a_mac(true));
+    let (cfg, st, clk) = setup("mac-broken");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("restored:"), "{w}");
+    assert!(!r.halted, "a Mac failure does not halt the Linux devices");
+    let t = fx
+        .tickets
+        .iter()
+        .find(|t| t.1.contains("update of MAC failed"))
+        .unwrap();
+    assert!(t.1.contains("Only the Macs are halted") && t.1.contains("halted-mac-0.3.22"));
+    assert!(!t.1.contains("rollout of 0.3.22 is halted"), "{}", t.1);
+    assert!(fx.touched("MAC", "launchctl kickstart -k system/org.flynnos.tentacle"));
+    assert_eq!(*fx.nodes[1].now.borrow(), OLD, "the old program is back");
+    assert!(
+        fx.tickets
+            .iter()
+            .any(|t| t.1.contains("update of MAC failed"))
+    );
+    assert!(st.pending("DV-7").is_none());
+    let v = flynnos_mcp::fleet::release::Version(0, 3, 22);
+    assert!(st.halted(v).is_none());
+    assert!(st.halted_mac(v).is_some());
+    // the Linux device is still tried (and the next run is not refused)
+    assert!(matches!(out(&r, "NUC"), Outcome::Waiting(_)));
+    fx.nodes[2].off = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert!(
+        matches!(out(&r, "NUC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("halted"), "{w}");
+}
+
+#[test]
+fn a_mac_that_could_not_be_put_back_waits_with_a_ticket_and_freezes_nobody() {
+    let mut fx = with_mac(|m| {
+        *m.now.borrow_mut() = OLD.into();
+        m.broken = true;
+        m.rollback_fails = true;
+    });
+    fx.nodes.push(nuc_after_a_mac(false));
+    let (cfg, st, clk) = setup("mac-restore-fails");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(
+        w.contains("RESTORE FAILED") && !w.contains("restored:"),
+        "{w}"
+    );
+    assert!(!r.halted);
+    assert!(
+        matches!(out(&r, "NUC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    assert!(
+        st.pending_devices().is_empty(),
+        "nothing keeps the fleet waiting"
+    );
+    assert!(
+        fx.tickets
+            .iter()
+            .any(|t| t.1.contains("update of MAC failed"))
+    );
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+}
+
+#[test]
+fn nothing_that_happens_before_the_switch_is_rolled_back_or_ticketed() {
+    // curl's 7 (a Wi-Fi drop), a refusal by install.sh before its switch, and a
+    // cut connection: the old program is still running, so nothing is put back
+    for case in ["curl7", "installer-refused", "line-dropped"] {
+        let mut fx = with_mac(|m| match case {
+            "curl7" => m.install_exit = 7,
+            "installer-refused" => m.fail_after_prev = true,
+            _ => m.break_conn = true,
+        });
+        let (cfg, st, clk) = setup(&format!("mac-presswitch-{case}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Waiting(w) = out(&r, "MAC") else {
+            panic!("{case}: {}", r.line());
+        };
+        assert!(w.contains("nothing was changed"), "{case}: {w}");
+        assert!(fx.tickets.is_empty(), "{case}: no ticket");
+        assert!(!r.halted && r.failed() == 0, "{case}");
+        assert!(!fx.touched("MAC", "kickstart"), "{case}: no rollback");
+        assert!(
+            st.halted_mac(flynnos_mcp::fleet::release::Version(0, 3, 22))
+                .is_none()
+        );
+        assert!(st.pending("DV-7").is_none(), "{case}");
+        // and a dropped line first waits for a running installer to finish
+        if case == "line-dropped" {
+            assert!(fx.touched("MAC", "pgrep -f"));
+        }
+    }
+}
+
+#[test]
+fn a_switch_that_then_failed_is_put_back() {
+    let mut fx = with_mac(|m| {
+        *m.now.borrow_mut() = OLD.into();
+        m.switch_then_fail = true;
+    });
+    let (cfg, st, clk) = setup("mac-switch-fail");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("restored:"), "{w}");
+    assert_eq!(*fx.nodes[1].now.borrow(), OLD);
+    assert!(!r.halted);
+}
+
+#[test]
+fn a_mac_without_a_password_free_admin_right_is_left_alone_with_a_plain_ticket() {
+    let mut fx = with_mac(|m| m.no_sudo = true);
+    let (cfg, st, clk) = setup("mac-nosudo");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("hand update"), "{w}");
+    assert!(!r.halted);
+    assert!(mac_install_cmd(&fx).is_none(), "nothing was run");
+    assert_eq!(fx.tickets.len(), 1);
+    let (key, text) = &fx.tickets[0];
+    assert!(key.contains("hand"));
+    assert!(text.contains("Nothing was installed") && text.contains("sudo bash install.sh"));
+    assert!(text.contains("the updater does neither"));
+    // no sudoers change was ever sent
+    assert!(fx.cmds("MAC").iter().all(|c| !c.contains("sudoers")));
+}
+
+#[test]
+fn a_mac_on_battery_waits_and_nothing_starts() {
+    let mut fx = with_mac(|m| m.on_battery = true);
+    let (cfg, st, clk) = setup("mac-battery");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("battery"), "{w}");
+    assert!(mac_install_cmd(&fx).is_none());
+    assert!(fx.tickets.is_empty() && !r.halted);
+    assert!(st.pending("DV-7").is_none());
+}
+
+#[test]
+fn an_asleep_mac_is_waiting_not_a_failure() {
+    let mut fx = with_mac(|m| m.off = true);
+    let (cfg, st, clk) = setup("mac-asleep");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("off (") || w.contains("asleep or away"), "{w}");
+    assert_eq!(r.failed(), 0);
+    assert!(fx.tickets.is_empty());
+}
+
+#[test]
+fn a_mac_that_falls_asleep_mid_install_is_settled_later_and_holds_nobody_back() {
+    let mut nuc = Node::new("DV-9", "NUC", "linux", "x86_64", Some(OLD));
+    nuc.off = true;
+    let mut fx = with_mac(|m| m.drop_on_install = true);
+    fx.nodes.push(nuc);
+    let (cfg, st, clk) = setup("mac-midinstall");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Waiting(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(st.pending_devices(), ["DV-7"]);
+    assert!(fx.tickets.is_empty() && !r.halted);
+    // still asleep at the next run: the NUC (back on) is not held up by it
+    fx.nodes[2].off = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert!(
+        matches!(out(&r, "NUC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    assert!(matches!(out(&r, "MAC"), Outcome::Waiting(_)));
+    // awake and healthy on the new version: settled
+    fx.nodes[1].off = false;
+    fx.nodes[1].drop_on_install = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert_eq!(out(&r, "MAC"), Outcome::Current);
+    assert!(st.pending("DV-7").is_none());
+}
+
+#[test]
+fn a_device_that_reports_a_version_is_never_called_not_installed() {
+    // Linux: the probe finds nothing, Kora hears 0.3.2
+    let mut odd = Node::new("DV-4", "ODD", "linux", "aarch64", None);
+    odd.hb_tentacle = "0.3.2";
+    let mut fx = Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        odd,
+        Node::new("DV-3", "BARE", "linux", "aarch64", None),
+    ]);
+    let (cfg, st, clk) = setup("hb-not-installed");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "ODD") else {
+        panic!("{}", r.line());
+    };
+    assert!(
+        w.contains("needs a hand update") && w.contains("0.3.2"),
+        "{w}"
+    );
+    assert!(!w.contains("not installed"));
+    // and only a device that Kora does not hear is "not installed"
+    let Outcome::Skipped(s) = out(&r, "BARE") else {
+        panic!("{}", r.line());
+    };
+    assert!(s.contains("no Tentacle installed"), "{s}");
+}
+
+#[test]
+fn a_mac_whose_program_is_not_where_it_should_be_needs_a_hand_update() {
+    let mut fx = with_mac(|m| {
+        *m.now.borrow_mut() = String::new();
+        m.hb_tentacle = "0.3.2";
+    });
+    let (cfg, st, clk) = setup("mac-notfound");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(
+        w.contains("needs a hand update") && !w.contains("not installed"),
+        "{w}"
+    );
+    assert!(mac_install_cmd(&fx).is_none());
+}
+
+#[test]
+fn a_release_without_a_verified_mac_build_stops_only_the_macs() {
+    let gh = Gh {
+        no_mac: true,
+        ..Gh::good()
+    };
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-nobuild");
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert_eq!(out(&r, "ARCADE"), Outcome::Updated(OLD.into()));
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("no verified Mac build"), "{w}");
+    assert!(mac_install_cmd(&fx).is_none());
+    // a Mac build that fails its checks is the same
+    let gh = Gh {
+        tamper_install: true,
+        ..Gh::good()
+    };
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-badbuild");
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    // the Linux checks refuse the release first: nothing at all is touched
+    assert!(r.refused.is_some() && fx.log.is_empty());
+}
+
+#[test]
+fn a_mac_already_on_the_release_is_current_and_a_dry_run_changes_nothing() {
+    let mut fx = with_mac(|m| *m.now.borrow_mut() = "0.3.22".into());
+    let (cfg, st, clk) = setup("mac-current");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(out(&r, "MAC"), Outcome::Current, "{}", r.line());
+    assert!(mac_install_cmd(&fx).is_none());
+    // dry run: says what it would do, writes no ticket, runs no install
+    let mut fx = with_mac(|m| m.no_sudo = true);
+    // the canary is already current, so the dry run gets as far as the Mac
+    *fx.nodes[0].now.borrow_mut() = "0.3.22".into();
+    let (mut cfg, st, clk) = setup("mac-dry");
+    cfg.dry_run = true;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "MAC"), Outcome::Waiting(_)));
+    assert!(fx.tickets.is_empty() && fx.statuses.is_empty());
+    assert!(mac_install_cmd(&fx).is_none());
+}
+
+#[test]
+fn a_mac_build_that_fails_only_its_own_checks_stops_only_the_macs() {
+    for (label, gh) in [
+        (
+            "mac tarball",
+            Gh {
+                tamper_mac_tarball: true,
+                ..Gh::good()
+            },
+        ),
+        (
+            "mac install.sh",
+            Gh {
+                tamper_mac_install: true,
+                ..Gh::good()
+            },
+        ),
+    ] {
+        let mut fx = with_mac(|_| {});
+        let (cfg, st, clk) = setup(&format!("mac-only-{}", label.replace(' ', "")));
+        let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+        assert_eq!(r.refused, None, "{label}: {}", r.line());
+        assert_eq!(out(&r, "ARCADE"), Outcome::Updated(OLD.into()), "{label}");
+        let Outcome::Waiting(w) = out(&r, "MAC") else {
+            panic!("{label}: {}", r.line());
+        };
+        assert!(w.contains("no verified Mac build"), "{label}: {w}");
+        assert!(mac_install_cmd(&fx).is_none(), "{label}");
+    }
+}
+
+#[test]
+fn kora_not_answering_does_not_turn_uninstalled_devices_into_unreachable() {
+    // heard long ago is not "heard": an old heartbeat does not count either
+    let mut odd = Node::new("DV-4", "ODD", "linux", "aarch64", None);
+    odd.hb_tentacle = "0.3.2";
+    odd.hb_age_s = 3 * 24 * 3600;
+    let mut fx = Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        odd,
+    ]);
+    let (cfg, st, clk) = setup("hb-old");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ODD"), Outcome::Skipped(_)),
+        "{}",
+        r.line()
+    );
+}
+
+#[test]
+fn a_mac_stop_that_never_mends_is_ticketed_once_and_network_drops_never() {
+    // 68: a folder that is not root-owned: at once
+    let mut fx = with_mac(|m| m.install_exit = 68);
+    let (cfg, st, clk) = setup("mac-stuck-68");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Waiting(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].0.contains("stuck") && fx.tickets[0].0.ends_with("-68"));
+    // curl's network codes never make a ticket, however often
+    for code in [6, 7, 28, 35, 56] {
+        let mut fx = with_mac(|m| m.install_exit = code);
+        let (cfg, st, clk) = setup(&format!("mac-net-{code}"));
+        for _ in 0..4 {
+            let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+            assert!(matches!(out(&r, "MAC"), Outcome::Waiting(_)), "{code}");
+        }
+        assert!(fx.tickets.is_empty(), "{code}: {:?}", fx.tickets);
+    }
+    // every stop that may never mend: six runs of each, exactly one ticket at
+    // its source (the fake does not drop repeated keys)
+    for code in [64, 65, 67, 68, 69, 22, 60] {
+        let mut fx = with_mac(|m| m.install_exit = code);
+        let (cfg, st, clk) = setup(&format!("mac-once-{code}"));
+        for _ in 0..6 {
+            run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        }
+        assert_eq!(fx.tickets.len(), 1, "{code}: {:?}", fx.tickets);
+    }
+    // the hand update ticket (no passwordless right): once
+    let mut fx = with_mac(|m| m.no_sudo = true);
+    let (cfg, st, clk) = setup("mac-once-hand");
+    for _ in 0..6 {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    assert_eq!(fx.tickets.len(), 1, "{:?}", fx.tickets);
+    // a good install forgets the counts: two curl-22 runs, a good one, then
+    // two more still make no ticket
+    let (cfg, st, clk) = setup("mac-reset");
+    let mut fx = with_mac(|m| m.install_exit = 22);
+    for _ in 0..2 {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    for n in fx.nodes.iter_mut().filter(|n| n.kind == "mac") {
+        n.install_exit = 0;
+    }
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(fx.tickets.is_empty(), "{:?}", fx.tickets);
 }
 
 #[test]
