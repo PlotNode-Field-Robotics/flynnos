@@ -1,6 +1,15 @@
 # Starter playbook: reboot_needed (Updates). Design v2 section 4.
 [playbook.reboot_needed]
-match     = { source = "packages", template = "*System restart required*" }
+# FT-1383: two sources. Tentacle's own check (packages) gives Debian's "System restart required",
+# and for dnf its own poll of "needs-restarting -r", but only every few hours; the line the
+# tool itself prints ("Reboot is required to fully utilize these updates.") reaches Tentacle
+# as an ordinary journal line the moment someone runs it. A journal line can be forged by any
+# program, so it only starts the plan: the confirm check reads the machine's own flag, and
+# nothing acts without it.
+match     = { source = ["packages", "journal"], any = [
+  { source = "packages", template = "*System restart required*" },
+  { source = "journal", words = ["reboot is required|restart is required|reboot is needed|reboot required|restart required"] },
+] }
 confirm   = ["reboot_required:yes"]
 severity  = "normal"
 explain   = "A reboot is needed to finish updates."

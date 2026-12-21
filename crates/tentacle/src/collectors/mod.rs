@@ -256,6 +256,24 @@ impl Sink {
     }
 }
 
+/// Does this error say the program the collector reads from is not installed
+/// (`util::run_cmd`'s "cannot start: entity not found")? Such a collector has
+/// nothing to read on this machine: it is idle ("not present"), not stalled
+/// (FT-1385), and is not restarted by a plan.
+pub fn not_present(err: &str) -> bool {
+    err.contains("cannot start: entity not found")
+}
+
+/// Mark the collector from its error: idle when the program is not installed,
+/// failing otherwise.
+fn note_failure(sink: &Sink, err: &str) {
+    if not_present(err) {
+        sink.set_idle(&format!("not present: {err}"));
+    } else {
+        sink.set_error(err);
+    }
+}
+
 /// A collector: runs until stopped, or returns an error (it is then
 /// restarted with a growing pause, and reported as stalled).
 pub trait Collector: Send {
@@ -295,7 +313,7 @@ impl<P: Poll> Collector for Polled<P> {
             }
             match res {
                 Ok(()) => sink.set_ok(),
-                Err(e) => sink.set_error(&e),
+                Err(e) => note_failure(sink, &e),
             }
             if !sink.sleep(self.0.interval()) {
                 return Ok(());
@@ -318,7 +336,7 @@ pub fn spawn(
                 match c.run(&mut sink) {
                     Ok(()) => return,
                     Err(e) => {
-                        sink.set_error(&e);
+                        note_failure(&sink, &e);
                         if !sink.sleep(pause) {
                             return;
                         }

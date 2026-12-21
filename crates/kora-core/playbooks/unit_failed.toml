@@ -2,8 +2,11 @@
 # Never on a PiKVM or a kvmd unit (FT-829): restarting kvmd-otg drops the
 # target machine's USB keyboard, mouse and drive; kvmd_down records those.
 # The planner also blocks any unit step on kvmd* (planner::NEVER_TOUCH_UNITS).
+# FT-1385: a "Job x/start failed with result 'dependency'" line is the job's outcome, not the
+# unit failing (the unit that really failed has its own "Failed with result" line), and a
+# device unit (a missing disk) cannot be restarted: such lines are not a unit to restart.
 [playbook.unit_failed]
-match     = { source = "systemd", words = ["failed with result|failed with exit|exited with result|entered failed state"], not_unit = "kvmd*", not_device_role = "pikvm" }
+match     = { source = "systemd", words = ["failed with result|failed with exit|exited with result|entered failed state"], not_words = ["job"], not_unit = "kvmd*", not_device_role = "pikvm" }
 confirm   = ["unit_failed:{unit}"]
 severity  = "normal"
 explain   = "{unit} failed: {message}"

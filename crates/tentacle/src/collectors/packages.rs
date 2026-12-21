@@ -328,11 +328,48 @@ pub fn events(
     out
 }
 
+/// How long a restarted Tentacle stays quiet about standing facts it already
+/// reported (FT-1385).
+pub const STANDING_QUIET_MS: i64 = 24 * 3_600_000;
+
+/// The standing facts of a poll as one line: how many updates, security
+/// updates and held packages wait, whether a reboot is waiting, and whether
+/// the count is unknown. Equal lines are the same facts.
+pub fn facts_key(p: &Pending, reboot: bool) -> String {
+    format!(
+        "updates={} security={} kept_back={} reboot={} unknown={}",
+        p.updates, p.security, p.kept_back, reboot, p.updates_unknown
+    )
+}
+
+/// Is this event a standing fact (something that stays true until someone
+/// acts) rather than new trouble? Updates waiting, held packages, a reboot
+/// waiting, an old sync database. An interrupted dpkg and the tools' own
+/// problem lines are not standing.
+pub fn is_standing(e: &Event) -> bool {
+    let m = e.message.as_str();
+    m.ends_with("updates pending")
+        || m.ends_with("have been kept back")
+        || m == "*** System restart required ***"
+        || (m.contains("sync database") && m.ends_with("update count unknown"))
+}
+
+/// Should a Tentacle that has just started stay quiet about its standing
+/// facts? Yes when it told the same ones less than a day ago: `remembered`
+/// is the stored `(facts, time)`.
+pub fn already_told(remembered: Option<(&str, i64)>, key: &str, now_ms: i64) -> bool {
+    remembered.is_some_and(|(k, t)| k == key && now_ms >= t && now_ms - t < STANDING_QUIET_MS)
+}
+
 /// The packages poller.
 pub struct Packages {
     root: PathBuf,
     proc_root: PathBuf,
     interval: Duration,
+    /// Where the standing facts last told are kept, so a restart does not
+    /// tell them again (FT-1385).
+    memory: Option<PathBuf>,
+    first_poll: bool,
 }
 
 impl Packages {
@@ -342,6 +379,26 @@ impl Packages {
             root,
             proc_root,
             interval,
+            memory: None,
+            first_poll: true,
+        }
+    }
+
+    /// Remember the standing facts told in `path` (FT-1385).
+    pub fn with_memory(mut self, path: PathBuf) -> Packages {
+        self.memory = Some(path);
+        self
+    }
+
+    fn remembered(&self) -> Option<(String, i64)> {
+        let text = std::fs::read_to_string(self.memory.as_ref()?).ok()?;
+        let (key, at) = text.trim_end().rsplit_once('\n')?;
+        Some((key.to_string(), at.parse().ok()?))
+    }
+
+    fn remember(&self, key: &str, now_ms: i64) {
+        if let Some(p) = &self.memory {
+            let _ = crate::util::write_atomic(p, format!("{key}\n{now_ms}\n").as_bytes(), 0o600);
         }
     }
 
@@ -455,7 +512,18 @@ impl Poll for Packages {
         };
         let reboot = self.reboot_required(mgr, t);
         let dpkg = mgr == Manager::Apt && self.dpkg_interrupted();
-        out.extend(events(device, now_ms, mgr, &pending, reboot, dpkg));
+        let mut evs = events(device, now_ms, mgr, &pending, reboot, dpkg);
+        // A restart is not news: the facts told less than a day ago and still
+        // the same are not told again. Anything else in the poll still is.
+        let key = facts_key(&pending, reboot);
+        let first = std::mem::replace(&mut self.first_poll, false);
+        let old = self.remembered();
+        if first && already_told(old.as_ref().map(|(k, t)| (k.as_str(), *t)), &key, now_ms) {
+            evs.retain(|e| !is_standing(e));
+        } else {
+            self.remember(&key, now_ms);
+        }
+        out.extend(evs);
         Ok(())
     }
 }

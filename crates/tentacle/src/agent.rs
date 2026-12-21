@@ -322,11 +322,14 @@ fn build_collectors(
     }
     if c.packages.enabled {
         v.push((
-            Box::new(Polled(collectors::packages::Packages::new(
-                PathBuf::from("/"),
-                cfg.proc_root.clone(),
-                secs(c.packages.interval_s, 6 * 3600),
-            ))),
+            Box::new(Polled(
+                collectors::packages::Packages::new(
+                    PathBuf::from("/"),
+                    cfg.proc_root.clone(),
+                    secs(c.packages.interval_s, 6 * 3600),
+                )
+                .with_memory(state_dir.join("packages.facts")),
+            )),
             c.packages.max_events_per_min,
         ));
     }

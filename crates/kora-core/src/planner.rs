@@ -298,6 +298,12 @@ pub enum SuppressReason {
     /// A Tentacle update is going on and this is the noise it makes
     /// (FT-1356).
     Updating,
+    /// Another playbook already has a plan for this unit that covers it: a
+    /// unit in a restart loop is not restarted again (FT-1384).
+    Superseded {
+        /// The playbook that has the plan.
+        by: String,
+    },
     /// The planner already remembers [`MAX_TRACKS`] keys and none is idle,
     /// so this new key was refused rather than forgetting a live one.
     /// Treat it as a warning: something is flooding distinct keys.
@@ -395,12 +401,24 @@ impl Planner {
     /// Plan for one event.
     pub fn plan(&mut self, event: &Event, ctx: &PlanContext) -> PlanOutcome {
         let mut out = PlanOutcome::default();
-        for i in 0..self.playbooks.len() {
+        // Playbooks that cover others go first, so one event that matches
+        // both is settled the same whichever comes first in the pack.
+        let mut order: Vec<usize> = (0..self.playbooks.len()).collect();
+        order.sort_by_key(|&i| self.playbooks[i].supersedes.is_empty());
+        for i in order {
             let pb = &self.playbooks[i];
             if !pb.matcher.matches(event, &ctx.roles) {
                 continue;
             }
             let key = plan_key(pb, event);
+            if let Some(by) = self.superseded_by(pb, event, ctx.now_ms) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::Superseded { by },
+                });
+                continue;
+            }
             let started = event
                 .field(FIELD_UPDATE_STARTED_MS)
                 .and_then(|v| v.parse::<i64>().ok());
@@ -468,10 +486,51 @@ impl Planner {
                     tries: next,
                 },
             );
+            if let Some(unit) = event.unit.as_deref() {
+                for target in &pb.supersedes {
+                    self.state.tracks.insert(
+                        supersede_key(target, &event.device, unit),
+                        Track {
+                            last_ms: ctx.now_ms,
+                            tries: 1,
+                        },
+                    );
+                }
+            }
             out.plans.push(plan);
         }
         out
     }
+
+    /// The playbook that has a recent plan for this event's unit and covers
+    /// `pb`, if any.
+    fn superseded_by(&self, pb: &Playbook, event: &Event, now_ms: i64) -> Option<String> {
+        let unit = event.unit.as_deref()?;
+        let t = self
+            .state
+            .tracks
+            .get(&supersede_key(&pb.id, &event.device, unit))?;
+        if now_ms >= t.last_ms && now_ms - t.last_ms < SUPERSEDE_MS {
+            let by = self
+                .playbooks
+                .iter()
+                .find(|p| p.supersedes.contains(&pb.id))?;
+            Some(by.id.clone())
+        } else {
+            None
+        }
+    }
+}
+
+/// How long a plan keeps covering the playbooks it supersedes: its own
+/// cooldown at most, an hour.
+const SUPERSEDE_MS: i64 = 3_600_000;
+
+/// The track that says `target` has no plan to make for `unit` on `device`.
+/// The `~` prefix is no playbook id, so the entry is always idle (it may be
+/// forgotten when the state is full) and no playbook can own it.
+fn supersede_key(target: &str, device: &str, unit: &str) -> String {
+    format!("~supersede|{device}|{target}|{unit}")
 }
 
 /// Make room for one more track by forgetting idle ones, oldest first.

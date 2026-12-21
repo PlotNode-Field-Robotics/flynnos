@@ -17,9 +17,12 @@ match     = { source = "systemd", any = [
   { words = ["restart counter is at"], min_count = 3 },
 ] }
 confirm   = ["unit_restarts_above:{unit}:3"]
+# While this has a plan for a unit, unit_failed makes none for it: restarting a unit that
+# keeps crashing does not help (FT-1384).
 severity  = "high"
 explain   = "{unit} is stuck in a restart loop: {message}"
 remedy    = ["record:restart_loop"]
+supersedes = ["unit_failed"]
 expect    = "restarting again would not help; Flynn looks at the cause"
 cooldown  = "1h"
 max_tries = 1

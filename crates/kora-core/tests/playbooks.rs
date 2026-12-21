@@ -890,6 +890,77 @@ remedy  = ["record:demo"]
     }
 }
 
+/// FT-1385: a job's outcome line ("Job x.device/start failed with result
+/// 'timeout'") is not a unit to restart; the unit's own line still is.
+#[test]
+fn unit_failed_ignores_job_outcome_lines() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let hit = |e: &Event| p.matching(e, &ctx).contains(&"unit_failed");
+    let job = ev(
+        Source::Systemd,
+        "Job dev-disk-cloud-resource\\x2dpart1.device/start failed with result 'timeout'.",
+    )
+    .with_unit("dev-disk-cloud-resource\\x2dpart1.device");
+    assert!(!hit(&job));
+    let dep = ev(
+        Source::Systemd,
+        "Job systemd-fsck@dev-disk-cloud-resource\\x2dpart1.service/start failed with result 'dependency'.",
+    )
+    .with_unit("systemd-fsck@dev-disk-cloud-resource\\x2dpart1.service");
+    assert!(!hit(&dep));
+    let own = ev(Source::Systemd, "Failed with result 'exit-code'.").with_unit("jellyfin.service");
+    assert!(hit(&own));
+}
+
+/// FT-1384: once a unit is named a restart loop, `unit_failed` stops
+/// planning a reset and restart for it (a different unit still gets one), and
+/// the cover ends after an hour.
+#[test]
+fn a_unit_in_a_restart_loop_is_not_restarted_again() {
+    let mut p = planner();
+    let at = |ms: i64| ctx_at(T0 + ms, &[]);
+    let failed =
+        |unit: &str| ev(Source::Systemd, "Failed with result 'exit-code'.").with_unit(unit);
+    // The first failure is an ordinary failed unit.
+    let out = p.plan(&failed("pg-crashloop.service"), &at(0));
+    assert_eq!(out.plans.len(), 1);
+    assert_eq!(out.plans[0].playbook, "unit_failed");
+    // The loop is named.
+    let mut burst = ev(
+        Source::Systemd,
+        "Scheduled restart job, restart counter is at 1.",
+    )
+    .with_unit("pg-crashloop.service");
+    burst.count = 5;
+    let out = p.plan(&burst, &at(5_000));
+    assert_eq!(out.plans.len(), 1);
+    assert_eq!(out.plans[0].playbook, "restart_loop");
+    // A later failure of the same unit (cooldown over) makes no plan.
+    let out = p.plan(&failed("pg-crashloop.service"), &at(11 * 60_000));
+    assert!(out.plans.is_empty(), "{:?}", out.plans);
+    assert_eq!(
+        out.suppressed[0].reason,
+        SuppressReason::Superseded {
+            by: "restart_loop".into()
+        }
+    );
+    // Another unit still gets its plan.
+    let out = p.plan(&failed("other.service"), &at(11 * 60_000));
+    assert_eq!(out.plans.len(), 1);
+    // After an hour the cover is gone.
+    let out = p.plan(&failed("pg-crashloop.service"), &at(2 * 3_600_000));
+    assert_eq!(out.plans.len(), 1);
+    assert_eq!(out.plans[0].playbook, "unit_failed");
+    // One event that is both: the loop wins whichever playbook comes first.
+    let mut p = planner();
+    let both = ev(Source::Systemd, "Failed with result 'start-limit-hit'.")
+        .with_unit("pg-crashloop.service");
+    let out = p.plan(&both, &at(0));
+    let ids: Vec<&str> = out.plans.iter().map(|w| w.playbook.as_str()).collect();
+    assert_eq!(ids, ["restart_loop"]);
+}
+
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
     "usb_drive_dropped",

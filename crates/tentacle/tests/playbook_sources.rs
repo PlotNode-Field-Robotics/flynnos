@@ -174,6 +174,30 @@ fn tentacles_own_events_reach_their_playbooks() {
 }
 
 #[test]
+fn the_tools_own_words_in_the_journal_reach_reboot_and_dpkg() {
+    // As the exam saw dnf say it (a command's output through the journal).
+    let reboot = entry(json!({
+        "_PID": "2201", "_SYSTEMD_UNIT": "session-14.scope", "_COMM": "dnf5",
+        "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "pg-needs-restarting", "PRIORITY": "6",
+        "MESSAGE": "Reboot is required to fully utilize these updates.",
+    }));
+    assert!(hits(&reboot).contains(&"reboot_needed".into()));
+    let dpkg = entry(json!({
+        "_PID": "2202", "_SYSTEMD_UNIT": "session-14.scope", "_COMM": "dpkg",
+        "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "pg-dpkg", "PRIORITY": "6",
+        "MESSAGE": "dpkg: error processing package pg-broken (--install):",
+    }));
+    assert!(hits(&dpkg).contains(&"dpkg_interrupted".into()));
+    // Not a line about something else.
+    let other = entry(json!({
+        "_PID": "2203", "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "app", "PRIORITY": "6",
+        "MESSAGE": "Reading package lists... Done",
+    }));
+    let h = hits(&other);
+    assert!(!h.contains(&"reboot_needed".into()) && !h.contains(&"dpkg_interrupted".into()));
+}
+
+#[test]
 fn docker_health_and_death_events_reach_their_playbooks() {
     let unhealthy = docker::parse_event(
         "DV-0",
@@ -220,7 +244,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("disk_filling_trend", &[Metrics]),
         ("disk_io_errors", &[Kmsg]),
         ("dns_failing", &[Network]),
-        ("dpkg_interrupted", &[Packages]),
+        ("dpkg_interrupted", &[Packages, Journal]),
         ("ext4_errors", &[Kmsg]),
         ("failed_login_burst", &[Journal]),
         ("fs_readonly", &[Kmsg]),
@@ -257,7 +281,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("pacman_mirror_unreachable", &[Journal]),
         ("pi_throttled", &[Metrics]),
         ("pi_undervoltage", &[Kmsg]),
-        ("reboot_needed", &[Packages]),
+        ("reboot_needed", &[Packages, Journal]),
         ("restart_loop", &[Systemd]),
         ("security_updates_waiting", &[Packages]),
         ("segfault_burst", &[Kmsg]),
