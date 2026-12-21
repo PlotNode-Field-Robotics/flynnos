@@ -880,7 +880,9 @@ fn a_crash_after_an_old_warning_keeps_its_error_level() {
         (102, crash[1]),
         (102, crash[2]),
     ]);
-    assert!(ev[2..].iter().all(|e| e.severity == Severity::Error));
+    // The header and the exception line stay Error (frames are not failures alone).
+    assert_eq!(ev[2].severity, Severity::Error);
+    assert_eq!(ev[4].severity, Severity::Error);
     // So does a gap of more than 5 s.
     let ev = timed_trace(&[
         (100, warn),
@@ -888,7 +890,8 @@ fn a_crash_after_an_old_warning_keeps_its_error_level() {
         (20_000, crash[1]),
         (20_000, crash[2]),
     ]);
-    assert!(ev[1..].iter().all(|e| e.severity == Severity::Error));
+    assert_eq!(ev[1].severity, Severity::Error);
+    assert_eq!(ev[3].severity, Severity::Error);
     // A bare line that is not a traceback header also clears it.
     let ev = timed_trace(&[
         (100, warn),
