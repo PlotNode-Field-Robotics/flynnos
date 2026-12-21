@@ -30,7 +30,8 @@
 //!    (`mysql -pAKIA...`) or after `_`; base64 characters glued straight
 //!    on after one (`<jwt>/K6qq...`) go with it;
 //! 5. `Authorization:` header values (`Bearer`, `Basic`, `Token`, or no
-//!    scheme at all), and any other `Bearer` / `Basic` value;
+//!    scheme at all), and any other `Bearer` / `Basic` value, also as
+//!    `bearer=x` or `basic: x`;
 //! 6. secret key/value pairs: `password=`, `"accessToken": "..."`,
 //!    `DBPASSWORD=`, `--token x` and similar (the key stays, the value goes,
 //!    quoted values whole). Key names are matched case-insensitively on
@@ -42,7 +43,9 @@
 //!    password rather than a compiler flag or a port (`-pthread`, `-p2222`
 //!    stay). In prose (`with password Xy7...`, `API key: ...`), the word after `password`,
 //!    `secret`, `token` or `api key` goes when it has three or more letters
-//!    and a digit, or looks random;
+//!    and a digit, or looks random. A few words may sit between the cue and
+//!    the colon (`secret found in: X`); then only a random-looking token of
+//!    20 or more characters goes;
 //! 7. e-mail addresses;
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
@@ -275,6 +278,7 @@ struct Patterns {
     password_command: Regex,
     space_password_command: Regex,
     nested_tail: Regex,
+    nested_bare: Regex,
     bare_userinfo: Regex,
     placeholder: Regex,
     email: Regex,
@@ -362,7 +366,11 @@ fn patterns() -> &'static Patterns {
             authorization: r(
                 r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]*=["'][^\s"']{1,256}["']?|[^\s"',;]+)"#,
             ),
-            auth_header: r(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=\-]{8,}"),
+            // `Bearer x`, `basic x`, and the key forms `bearer=x`, `basic: x`,
+            // `bearer="x"` (the separator and an opening quote stay, FT-1337).
+            auth_header: r(
+                r#"(?i)\b(bearer|basic)(\s+|\s*[:=]\s*["']?)[A-Za-z0-9._~+/=\-]{8,}"#,
+            ),
             // Any `name = value` / `name: value`; the name is judged in code
             // (`secret_name`), so camelCase and run-together names count.
             // No `\b` in front: a name may start with `_` or a digit
@@ -381,6 +389,9 @@ fn patterns() -> &'static Patterns {
             nested_tail: r(
                 r#"\A([ \t]*[:=])?[ \t]*(?:\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|["'][^\s"']{1,256})"#,
             ),
+            // The bare value after a nested secret key and white space
+            // (`credentials: access_key: X`).
+            nested_bare: r(r#"\A[ \t]+[^\s"'&,;}]{1,256}"#),
             // `<userinfo>@host.domain` with no scheme, the user part
             // including `/` (a base64 credential): judged in code like the
             // user part of a URL (`scrub_url_run`).
@@ -389,7 +400,7 @@ fn patterns() -> &'static Patterns {
             ),
             // `with password VALUE` in prose (judged in code, `prose_value`).
             prose: r(
-                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)([ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{8,256})"#,
+                r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)((?:[ \t]+[a-z]{1,12}){0,3}[ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{8,256})"#,
             ),
             // A run of non-space text, for decoding (rule 1).
             run: r(r"\S+"),
@@ -1126,7 +1137,15 @@ impl Scrubber {
             let (Some(m), Some(gap), Some(val)) = (c.get(0), c.get(2), c.get(3)) else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
-            if !prose_value(&c[1], val.as_str()) {
+            // Words between the cue and the separator (`secret found in: X`)
+            // ask more of the value: it must read as a random token.
+            let worded = gap.as_str().bytes().any(|b| b.is_ascii_alphabetic());
+            let secret = if worded {
+                token_like(val.as_str())
+            } else {
+                prose_value(&c[1], val.as_str())
+            };
+            if !secret {
                 return Scan::Resume(gap.end());
             }
             n += 1;
@@ -1595,12 +1614,21 @@ fn nested_end(s: &str, val: &str, end: usize) -> Option<usize> {
     // backslash is part of the bare value (`api_key=\"x\"`).
     let core = val.trim_end_matches('\\');
     let from = end - (val.len() - core.len());
-    let m = patterns().nested_tail.captures(s.get(from..)?)?;
-    // Either the value ends in a separator or one comes before the quote.
-    if !core.ends_with(['=', ':']) && m.get(1).is_none() {
+    let rest = s.get(from..)?;
+    if let Some(m) = patterns().nested_tail.captures(rest) {
+        // Either the value ends in a separator or one comes before the quote.
+        if core.ends_with(['=', ':']) || m.get(1).is_some() {
+            return Some(from + m.get(0)?.end());
+        }
+    }
+    // `credentials: access_key: X`: the value is itself a secret key and
+    // its own bare value follows after white space (FT-1324, FT-1325).
+    let inner = core.strip_suffix([':', '='])?;
+    if !secret_name(inner) {
         return None;
     }
-    Some(from + m.get(0)?.end())
+    let m = patterns().nested_bare.find(rest)?;
+    Some(from + m.end())
 }
 
 /// Longest key name the key/value pattern matches, in bytes (its names
@@ -2384,13 +2412,19 @@ fn hides_secret(tok: &str, depth: u8) -> bool {
 }
 
 /// Is decoded text a `user:password` pair, what HTTP Basic carries? The
-/// password part needs a letter and a digit, so `host:8080` is not one.
+/// password part needs a letter and a digit, so `host:8080` is not one; a
+/// password of eight or more letters with both cases and no digit counts
+/// too (FT-1330), so `host:Production` (one case) is not one either.
 fn basic_credential(text: &str) -> bool {
     if !patterns().basic_pair.is_match(text) {
         return false;
     }
     let pass = text.split_once(':').map_or("", |(_, p)| p);
-    pass.bytes().any(|b| b.is_ascii_alphabetic()) && pass.bytes().any(|b| b.is_ascii_digit())
+    let letter = pass.bytes().any(|b| b.is_ascii_alphabetic());
+    let mixed_case = pass.len() >= 8
+        && pass.bytes().any(|b| b.is_ascii_uppercase())
+        && pass.bytes().any(|b| b.is_ascii_lowercase());
+    letter && (pass.bytes().any(|b| b.is_ascii_digit()) || mixed_case)
 }
 
 /// What a token decodes to when that is text (UTF-8 with no control
@@ -2609,6 +2643,31 @@ fn prose_value(word: &str, v: &str) -> bool {
     let digit = v.bytes().any(|b| b.is_ascii_digit());
     let password = word.to_ascii_lowercase().starts_with("pass");
     letters >= 3 && digit && (password || !identifier_like(v))
+}
+
+/// Does a value read as a random token even though the general judge
+/// ([`looks_secret`]) takes it for an identifier by chance (a few word-like
+/// runs in 35 characters)? 20 or more base64 or url-safe characters, a
+/// capital, a small letter and a digit, and a class change at 35% of the
+/// characters or more (`MIN_RANDOM_RUNS`, what a random token has and
+/// `ExampleServiceConfigurationLoader2026`, at about 15%, has not). Used
+/// only after a cue word in prose (`secret found in: X`), never alone.
+fn token_like(v: &str) -> bool {
+    if is_placeholder(v) || v.contains("://") {
+        return false;
+    }
+    if looks_secret(v) {
+        return true;
+    }
+    let core = v.trim_end_matches('=');
+    core.len() >= 20
+        && core
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/_-".contains(&b))
+        && core.bytes().any(|b| b.is_ascii_uppercase())
+        && core.bytes().any(|b| b.is_ascii_lowercase())
+        && core.bytes().any(|b| b.is_ascii_digit())
+        && class_runs(core) >= MIN_RANDOM_RUNS
 }
 
 /// The token characters at the end of `s` (a base64 `=` pad included),
@@ -2966,6 +3025,30 @@ pub fn looks_secret(tok: &str) -> bool {
     let len = core.len() as f64;
     let need = (len.log2() - 0.9).min(4.0);
     entropy(core) >= need
+}
+
+#[cfg(test)]
+mod parse_ipv4_tests {
+    use super::parse_ipv4;
+
+    /// `parse_ipv4` is only reached with parts of one to three digits (the
+    /// address pattern), so its own checks are tested directly (FT-1336): a
+    /// part of four digits is refused even with leading zeros that would fit
+    /// a byte, and so is an empty or a non-digit part.
+    #[test]
+    fn a_part_over_three_digits_or_not_digits_is_refused() {
+        assert_eq!(
+            parse_ipv4("010.000.002.001").unwrap().to_string(),
+            "10.0.2.1"
+        );
+        assert_eq!(parse_ipv4("0001.2.3.4"), None);
+        assert_eq!(parse_ipv4("1.2.3.0004"), None);
+        assert_eq!(parse_ipv4("1.2.3.4a"), None);
+        assert_eq!(parse_ipv4("1..3.4"), None);
+        assert_eq!(parse_ipv4("1.2.3"), None);
+        assert_eq!(parse_ipv4("1.2.3.4.5"), None);
+        assert_eq!(parse_ipv4("256.2.3.4"), None);
+    }
 }
 
 #[cfg(test)]

@@ -377,6 +377,13 @@ fn login_new_network_takes_the_journal_wordings() {
 #[test]
 fn lossy_rewrites_are_not_matched_on_purpose() {
     let cases: &[(&str, Source, &str)] = &[
+        // Forge round r202612210653-30eb558 (FT-1329): a constant name in
+        // capitals with underscores for spaces, which no kernel prints.
+        (
+            "usb_reset",
+            Source::Kmsg,
+            "PID=12345 COMM=xhci_hcd USB_DEVICE_2-1_RESET_HIGH_SPEED_DEVICE_3",
+        ),
         ("conflicting_packages", Source::Journal, "</think>"),
         ("container_unhealthy", Source::Docker, "</think>"),
         (
