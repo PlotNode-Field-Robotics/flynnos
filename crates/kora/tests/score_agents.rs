@@ -765,16 +765,21 @@ fn notes_are_scrubbed_labelled_and_an_agent_has_a_daily_limit() {
             .contains("agent")
     );
     assert_eq!(row["score"]["session"], "s-1-aaaa");
-    // 51 missed records in a day is over the limit; nothing is written
-    let ops: Vec<Value> = (0..51)
-        .map(|i| {
-            json!({"op": "kora_miss", "device": "DV-13", "time_ms": T0 + i * 60_000,
-            "what": format!("thing {i}")})
-        })
-        .collect();
-    let plan = kora.score_plan(&json!(ops), &who(), T0 + 5).unwrap();
+    // 51 missed records in a day is over the limit (20 ops per plan, so
+    // three plans); the plan that crosses it writes nothing
+    let miss_plan = |from: i64, n: i64, at: i64| {
+        let ops: Vec<Value> = (from..from + n)
+            .map(|i| {
+                json!({"op": "kora_miss", "device": "DV-13", "time_ms": T0 + i * 60_000,
+                "what": format!("thing {i}")})
+            })
+            .collect();
+        kora.score_plan(&json!(ops), &who(), at).unwrap()
+    };
+    apply(&kora, &miss_plan(0, 20, T0 + 5), "k-scrub-0002", T0 + 6).unwrap();
+    apply(&kora, &miss_plan(20, 20, T0 + 7), "k-scrub-0003", T0 + 8).unwrap();
     let before = kora.with_real(|e| e.marks().len());
-    let e = apply(&kora, &plan, "k-scrub-0002", T0 + 6).unwrap_err();
+    let e = apply(&kora, &miss_plan(40, 11, T0 + 9), "k-scrub-0004", T0 + 10).unwrap_err();
     assert_eq!(e.code, "too_many");
     assert_eq!(kora.with_real(|e| e.marks().len()), before);
 }
