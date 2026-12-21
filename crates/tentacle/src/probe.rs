@@ -46,6 +46,10 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(3);
 pub const MAX_SPAWNS_PER_MIN: usize = 30;
 /// How long an answer is kept.
 pub const CACHE_TTL: Duration = Duration::from_secs(15);
+/// After a program ran out of its time, no program is started for this long:
+/// a hung `systemctl` (a unit stuck in a state change) costs one time limit,
+/// not one per event.
+pub const BREAKER: Duration = Duration::from_secs(60);
 /// Most checks answered for one event.
 pub const MAX_CHECKS_PER_EVENT: usize = 8;
 /// How old a package fact may be and still answer.
@@ -93,6 +97,8 @@ pub struct ProbeCfg {
 struct State {
     cache: BTreeMap<String, (Instant, Option<bool>)>,
     spawns: VecDeque<Instant>,
+    /// No program is started before this.
+    quiet_until: Option<Instant>,
 }
 
 /// The prober. Cheap to clone (the state is shared).
@@ -156,6 +162,9 @@ impl Prober {
             return false;
         };
         let now = Instant::now();
+        if g.quiet_until.is_some_and(|t| now < t) {
+            return false;
+        }
         while g
             .spawns
             .front()
@@ -168,6 +177,25 @@ impl Prober {
         }
         g.spawns.push_back(now);
         true
+    }
+
+    /// Run a program for a check, within the budget and the breaker. A time
+    /// out opens the breaker; nothing here answers by guessing.
+    fn run_probe(&self, argv: &[String]) -> Option<crate::util::CmdOutput> {
+        if !self.spawn_ok() {
+            return None;
+        }
+        match run_cmd(argv, PROBE_LIMIT) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                if e.contains("timed out")
+                    && let Ok(mut g) = self.state.lock()
+                {
+                    g.quiet_until = Some(Instant::now() + BREAKER);
+                }
+                None
+            }
+        }
     }
 
     /// One answer, or `None` when it cannot be given.
@@ -192,21 +220,49 @@ impl Prober {
         }
         let arg = |i: usize| args.get(i).copied();
         match verb {
-            "unit_failed" => self
-                .unit_prop(arg(0)?, "ActiveState")
-                .map(|s| s == "failed"),
-            "unit_active" => self
-                .unit_prop(arg(0)?, "ActiveState")
-                .map(|s| s == "active"),
+            // failed is failed; a crash loop (activating, auto-restart) is
+            // failed too; anything still changing state is not answered,
+            // so it is never read as "gone"
+            "unit_failed" => match self.unit_prop(arg(0)?, "ActiveState")?.as_str() {
+                "failed" => Some(true),
+                "active" | "inactive" => Some(false),
+                "activating" => {
+                    (self.unit_prop(arg(0)?, "SubState")? == "auto-restart").then_some(true)
+                }
+                _ => None,
+            },
+            "unit_active" => match self.unit_prop(arg(0)?, "ActiveState")?.as_str() {
+                "active" => Some(true),
+                "failed" | "inactive" => Some(false),
+                _ => None,
+            },
             "unit_restarts_above" => {
                 let n: u64 = arg(1)?.parse().ok()?;
                 let r: u64 = self.unit_prop(arg(0)?, "NRestarts")?.parse().ok()?;
                 Some(r > n)
             }
-            "container_stopped" => self.container(arg(0)?, |s, _| s != "running"),
-            "container_running" => self.container(arg(0)?, |s, _| s == "running"),
-            "container_unhealthy" => self.container(arg(0)?, |_, h| h == "unhealthy"),
-            "container_healthy" => self.container(arg(0)?, |_, h| h == "healthy"),
+            // a missing container, one that is starting, restarting or
+            // paused, or one with no health check is not answered
+            "container_stopped" => self.container(arg(0)?, |s, _| match s {
+                "exited" | "dead" => Some(true),
+                "running" => Some(false),
+                _ => None,
+            }),
+            "container_running" => self.container(arg(0)?, |s, _| match s {
+                "running" => Some(true),
+                "exited" | "dead" => Some(false),
+                _ => None,
+            }),
+            "container_unhealthy" => self.container(arg(0)?, |s, h| match (s, h) {
+                ("running", "unhealthy") => Some(true),
+                ("running", "healthy") => Some(false),
+                _ => None,
+            }),
+            "container_healthy" => self.container(arg(0)?, |s, h| match (s, h) {
+                ("running", "healthy") => Some(true),
+                ("running", "unhealthy") => Some(false),
+                _ => None,
+            }),
             "reboot_required" => self.reboot_required(),
             "security_updates_pending" => {
                 let n: u64 = arg(0)?.parse().ok()?;
@@ -252,22 +308,15 @@ impl Prober {
         if unit.starts_with('-') || !kora_core::planner::plausible_unit(unit) {
             return None;
         }
-        if !self.spawn_ok() {
-            return None;
-        }
-        let o = run_cmd(
-            &[
-                self.cfg.systemctl.clone(),
-                "show".into(),
-                format!("--property={prop}"),
-                "--value".into(),
-                "--no-pager".into(),
-                "--".into(),
-                unit.to_string(),
-            ],
-            PROBE_LIMIT,
-        )
-        .ok()?;
+        let o = self.run_probe(&[
+            self.cfg.systemctl.clone(),
+            "show".into(),
+            format!("--property={prop}"),
+            "--value".into(),
+            "--no-pager".into(),
+            "--".into(),
+            unit.to_string(),
+        ])?;
         if o.code != Some(0) {
             return None;
         }
@@ -349,10 +398,10 @@ impl Prober {
     }
 
     fn disk_used_pct(&self, mount: &str) -> Option<f64> {
-        if !mount.starts_with('/') || !self.spawn_ok() {
+        if !mount.starts_with('/') {
             return None;
         }
-        let o = run_cmd(&["df".into(), "-P".into(), mount.to_string()], PROBE_LIMIT).ok()?;
+        let o = self.run_probe(&["df".into(), "-P".into(), mount.to_string()])?;
         if o.code != Some(0) {
             return None;
         }
@@ -367,8 +416,9 @@ impl Prober {
     }
 
     /// `f(state, health)` over a container's Docker state. A container that
-    /// does not exist is not stopped, not running and not unhealthy.
-    fn container(&self, name: &str, f: impl Fn(&str, &str) -> bool) -> Option<bool> {
+    /// does not exist (it may be recreated a moment later under the same
+    /// name) is not answered.
+    fn container(&self, name: &str, f: impl Fn(&str, &str) -> Option<bool>) -> Option<bool> {
         let ok = !name.is_empty()
             && name.len() <= 128
             && name.as_bytes()[0].is_ascii_alphanumeric()
@@ -379,8 +429,8 @@ impl Prober {
             return None;
         }
         match docker_inspect(&self.cfg.docker_socket, name)? {
-            None => Some(false),
-            Some((state, health)) => Some(f(&state, &health)),
+            None => None,
+            Some((state, health)) => f(&state, &health),
         }
     }
 }

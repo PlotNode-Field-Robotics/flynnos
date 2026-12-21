@@ -645,4 +645,30 @@ mod tests {
             assert!(r.contains("n + 600"));
         }
     }
+
+    #[test]
+    fn the_rollback_writer_leaves_a_window_the_planner_believes() {
+        use std::process::Command;
+        let d = std::env::temp_dir().join(format!("rollback-planned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let body = PLANNED_ROLLBACK.replace("/run/", "$D/");
+        let st = Command::new("sh")
+            .arg("-c")
+            .arg(format!("sudo() {{ shift; \"$@\"; }}\n{body}"))
+            .env("D", &d)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let text = std::fs::read_to_string(d.join("tentacle-planned")).unwrap();
+        let w = kora_core::planned::Window::parse(&text).unwrap();
+        assert_eq!(
+            (w.what.as_str(), w.who.as_str()),
+            ("rollback", "fleet-updater")
+        );
+        assert_eq!(w.units, vec!["tentacle.service".to_string()]);
+        assert_eq!(w.end_ms - w.start_ms, 600_000);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no leftovers");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

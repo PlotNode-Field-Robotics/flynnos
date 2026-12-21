@@ -244,8 +244,11 @@ explains is quiet: the stall of the `systemd` collector, the stop timeout of a
 unit the marker names (or of a `tentacle*` unit for work on the Tentacle), and
 the silence of the device. A crash, another unit, a disk, memory or a drive
 dropping in the same minutes is still planned for. A unit that is still failed
-when the window ends is said again, with `after_planned_work=yes` and its
-checks. The older `/run/tentacle-update` (plain seconds, ten minutes) is still
+when the window ends, and a collector that is still stalled (no "running
+again" came), is said again, with `after_planned_work=yes` and its checks. The
+list of what was kept quiet is saved with the Tentacle's state, so the restart
+the work itself causes does not lose it. The marker is opened without
+following a link and the opened file is checked, not its name. The older `/run/tentacle-update` (plain seconds, ten minutes) is still
 read, so an old install script and a new Tentacle still agree.
 
 ### Other systemd Linux

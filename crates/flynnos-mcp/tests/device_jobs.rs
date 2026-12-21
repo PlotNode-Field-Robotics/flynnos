@@ -185,7 +185,10 @@ fn a_reboot_is_planned_work_for_kora_and_other_commands_are_not() {
     r.ok("device", run("sudo reboot"));
     let text = std::fs::read_to_string(dir.join("DV-1-device_job.window")).unwrap();
     let w = kora_core::planned::Window::parse(&text).unwrap();
-    assert_eq!((w.what.as_str(), w.who.as_str()), ("device_job", "device-tool"));
+    assert_eq!(
+        (w.what.as_str(), w.who.as_str()),
+        ("device_job", "device-tool")
+    );
     assert_eq!(w.device, "DV-1");
     assert!(w.units.is_empty());
     assert_eq!(w.end_ms - w.start_ms, 10 * 60_000);

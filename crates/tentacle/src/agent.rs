@@ -676,6 +676,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         planned_owner: crate::planned_marker::Owner::Root,
         unit_dirs: crate::update_quiet::default_unit_dirs(),
         prober,
+        sys_root: Some("/sys".into()),
     };
     let mut pipeline = Pipeline::new(settings, started)?;
     let state_file = state_dir.join("pipeline.json");
