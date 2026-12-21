@@ -1,13 +1,16 @@
 # Starter playbook: memory_leak_trend (Memory and CPU). Design v2 section 4.
+# Report only (FT-1354). The trend is for the whole machine: its subject is
+# the word "memory", not a unit, so there is nothing to restart. The planner
+# also takes any unit step whose target is not a unit name out of a plan.
 [playbook.memory_leak_trend]
 match     = { source = "metrics", fields = { detector = "trend", metric = "mem_used_pct" } }
 confirm   = ["memory_used_above:70"]
 severity  = "normal"
 incident  = "group by subject for 1d"
-explain   = "Memory keeps growing for {subject}: {message}"
-remedy    = ["restart_unit:{subject}", "verify:unit_active:{subject}"]
-expect    = "{subject} runs again with its memory back to normal"
+explain   = "Memory keeps growing on this device: {message}"
+remedy    = ["record:memory_growth"]
+expect    = "Flynn finds which process grows and fixes it"
 cooldown  = "1d"
-max_tries = 2
+max_tries = 1
 escalate  = ["ticket:fingerprint"]
 mode      = "warn"
