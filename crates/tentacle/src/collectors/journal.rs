@@ -515,6 +515,12 @@ impl TraceContext {
             return;
         }
         if let Some(s) = level_word(&e.message) {
+            // Only a warning or an error opens a traceback; an info or
+            // debug line before one is unrelated to it.
+            if s < Severity::Warning {
+                self.last.remove(&c);
+                return;
+            }
             if self.last.len() >= TRACE_CONTAINERS && !self.last.contains_key(&c) {
                 self.last.clear();
             }
