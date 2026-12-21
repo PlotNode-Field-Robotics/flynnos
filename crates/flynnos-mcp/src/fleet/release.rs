@@ -10,6 +10,12 @@ pub const REPO_DEFAULT: &str = "PlotNode-Field-Robotics/flynnos";
 pub const WORKFLOW: &str = ".github/workflows/tentacle-release.yml";
 /// The two Linux targets a release carries that this updater installs.
 pub const TARGETS: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+/// The Apple Silicon Mac build the same workflow makes (FT-1380). Checked
+/// apart from the Linux targets: a release without it, or with a Mac build
+/// that does not verify, never stops the Linux devices.
+pub const MAC_TARGET: &str = "aarch64-apple-darwin";
+/// The Mac installer in the repository.
+pub const MAC_INSTALL_SH_PATH: &str = "crates/tentacle/dist/macos/install.sh";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version(pub u32, pub u32, pub u32);
@@ -120,6 +126,62 @@ pub struct Verified {
     /// sha256 of `dist/install.sh`, the same in the tarball and in git at the tag.
     pub install_sh: String,
     pub dir: PathBuf,
+    /// The checked Mac build, or the plain reason there is none to install.
+    pub mac: Result<MacPin, String>,
+}
+
+/// What a Mac install is pinned to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacPin {
+    /// sha256 of the Mac tarball.
+    pub sha: String,
+    /// sha256 of `dist/macos/install.sh`, the same in the tarball and in git at the tag.
+    pub install_sh: String,
+}
+
+/// The Mac build, with the same checks as the Linux ones: attestation, the
+/// checksum line, and the installer pinned to the file at the tag. It is
+/// downloaded into its own folder so nothing the Linux checks read is touched.
+fn verify_mac(
+    gh: &dyn Github,
+    v: Version,
+    commit: &str,
+    sums: &BTreeMap<String, String>,
+    work: &Path,
+) -> Result<MacPin, String> {
+    let tag = v.tag();
+    let n = v.tarball(MAC_TARGET);
+    let want = sums
+        .get(&n)
+        .ok_or_else(|| format!("SHA256SUMS has no line for {n}: {tag} has no Mac build"))?;
+    let dir = work.join("mac");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("work dir: {e}"))?;
+    gh.download(&tag, std::slice::from_ref(&n), &dir)
+        .map_err(|e| format!("download of {n} failed: {e}"))?;
+    let file = dir.join(&n);
+    gh.attest(&file, &tag, commit)
+        .map_err(|e| format!("attestation of {n} refused: {e}"))?;
+    let bytes = std::fs::read(&file).map_err(|e| format!("{n}: {e}"))?;
+    if &sha256_hex(&bytes) != want {
+        return Err(format!("{n} does not match SHA256SUMS"));
+    }
+    let pinned = sha256_hex(
+        &gh.file_at_tag(commit, MAC_INSTALL_SH_PATH)
+            .map_err(|e| format!("cannot read the Mac install.sh at {tag}: {e}"))?,
+    );
+    let member = format!("tentacle-{v}-{MAC_TARGET}/dist/macos/install.sh");
+    let inside = gh
+        .tar_member(&file, &member)
+        .map_err(|e| format!("the Mac install.sh is not in {n}: {e}"))?;
+    if sha256_hex(&inside) != pinned {
+        return Err(format!(
+            "the Mac install.sh in {n} differs from the one at {tag}"
+        ));
+    }
+    Ok(MacPin {
+        sha: want.clone(),
+        install_sh: pinned,
+    })
 }
 
 /// Where `install.sh` is in the repository.
@@ -186,6 +248,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
             ));
         }
     }
+    let mac = verify_mac(gh, v, &commit, &sums, work);
     // a tag that moved while this ran is not trusted
     let again = gh
         .resolve_tag(&tag)
@@ -200,6 +263,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
         sha,
         install_sh: pinned,
         dir: work.to_owned(),
+        mac,
     })
 }
 

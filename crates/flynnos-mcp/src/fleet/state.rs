@@ -11,6 +11,8 @@ pub struct Pending {
     pub target: Version,
     pub prev: Version,
     pub pikvm: bool,
+    /// A Mac (launchd, not systemd): settled and put back with the Mac scripts.
+    pub mac: bool,
 }
 
 pub struct State {
@@ -37,6 +39,43 @@ impl State {
 
     pub fn halt(&self, v: Version, why: &str) -> Result<(), String> {
         std::fs::write(self.file("halted", v), why).map_err(|e| format!("halt file: {e}"))
+    }
+
+    /// The Macs only are halted on this version (a Mac failed it). The Linux
+    /// devices are not: only `halted-<version>` stops everyone.
+    pub fn halted_mac(&self, v: Version) -> Option<String> {
+        std::fs::read_to_string(self.file("halted-mac", v)).ok()
+    }
+
+    pub fn halt_mac(&self, v: Version, why: &str) -> Result<(), String> {
+        std::fs::write(self.file("halted-mac", v), why).map_err(|e| format!("halt file: {e}"))
+    }
+
+    /// Count one more time that a failure that may never fix itself happened
+    /// on a device for a version (`code` is the exit code). Returns the count.
+    pub fn repeat_bump(&self, dev: &str, v: Version, code: i32) -> u32 {
+        let Ok(f) = self.dev_file("repeat", &format!("{dev}-{v}-{code}")) else {
+            return 0;
+        };
+        let n = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(f, n.to_string());
+        n
+    }
+
+    /// Forget every repeat counter of a device (after a good install).
+    pub fn repeat_reset(&self, dev: &str) {
+        let prefix = format!("repeat-{dev}-");
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
 
     /// A failure that must halt the release as soon as the release is known
@@ -85,7 +124,13 @@ impl State {
                 "{} {} {}",
                 p.target,
                 p.prev,
-                if p.pikvm { "pikvm" } else { "linux" }
+                if p.mac {
+                    "mac"
+                } else if p.pikvm {
+                    "pikvm"
+                } else {
+                    "linux"
+                }
             ),
         )
         .map_err(|e| format!("pending file: {e}"))
@@ -97,11 +142,12 @@ impl State {
         let mut it = text.split_whitespace();
         let target = Version::parse(it.next()?)?;
         let prev = Version::parse(it.next()?)?;
-        let pikvm = it.next()? == "pikvm";
+        let kind = it.next()?;
         Some(Pending {
             target,
             prev,
-            pikvm,
+            pikvm: kind == "pikvm",
+            mac: kind == "mac",
         })
     }
 
@@ -449,6 +495,18 @@ mod tests {
         s.set_recorded(v, "k1").unwrap();
         assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));
         assert!(s.halted(Version(0, 3, 23)).is_none());
+        assert!(s.halted_mac(v).is_none());
+        assert_eq!(s.repeat_bump("DV-7", v, 22), 1);
+        assert_eq!(s.repeat_bump("DV-7", v, 22), 2);
+        assert_eq!(s.repeat_bump("DV-7", v, 60), 1);
+        assert_eq!(s.repeat_bump("DV-70", v, 60), 1);
+        s.repeat_reset("DV-7");
+        assert_eq!(s.repeat_bump("DV-7", v, 22), 1);
+        assert_eq!(s.repeat_bump("DV-70", v, 60), 2, "another device is kept");
+        s.halt_mac(v, "a Mac failed").unwrap();
+        assert_eq!(s.halted_mac(v).as_deref(), Some("a Mac failed"));
+        assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));
+        assert!(s.halted_mac(Version(0, 3, 23)).is_none());
         assert!(s.commented(v));
         assert_eq!(s.recorded(v).as_deref(), Some("k1"));
         let _ = std::fs::remove_dir_all(&d);
@@ -462,10 +520,19 @@ mod tests {
             target: Version(0, 3, 22),
             prev: Version(0, 3, 21),
             pikvm: true,
+            mac: false,
         };
         assert!(s.pending("DV-5").is_none());
         s.set_pending("DV-5", &p).unwrap();
         assert_eq!(s.pending("DV-5"), Some(p));
+        let m = Pending {
+            pikvm: false,
+            mac: true,
+            ..p
+        };
+        s.set_pending("DV-7", &m).unwrap();
+        assert_eq!(s.pending("DV-7"), Some(m));
+        s.clear_pending("DV-7");
         assert_eq!(s.pending_devices(), ["DV-5"]);
         s.clear_pending("DV-5");
         assert!(s.pending_devices().is_empty());
