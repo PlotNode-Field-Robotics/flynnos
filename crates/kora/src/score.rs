@@ -697,8 +697,9 @@ enum Planned {
         note: String,
         /// Would-have ids (the Kora copy) or `miss-` ids kept or withdrawn.
         targets: Vec<String>,
-        /// `missed` on an incident: one record for that occurrence of it
-        /// (a problem that comes back is a new occurrence, FT-1363).
+        /// `missed` on an incident: one record for the incident as it was
+        /// opened at that time. A problem that comes back is not covered
+        /// per occurrence yet: FT-1402.
         misses: Vec<Mark>,
     },
     Miss {
