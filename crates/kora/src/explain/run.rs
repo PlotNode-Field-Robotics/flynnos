@@ -90,6 +90,9 @@ impl Kora {
             .filter(|r| !self.explain.has(&r.id))
             // a note that is not a problem (new_template) has nothing to explain
             // (FT-1366)
+            // a closed incident no playbook explained is old noise: the daily
+            // cap goes to open ones and to ones with a playbook (FT-1366)
+            .filter(|r| r.is_open() || !r.playbooks.is_empty())
             .filter(|r| {
                 r.playbooks.is_empty()
                     || !r

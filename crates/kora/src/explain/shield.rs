@@ -565,10 +565,6 @@ mod tests {
         let sys = p.system.to_lowercase();
         let template = TEMPLATE_WHAT.to_lowercase();
         for part in LAB_PARTS {
-            if part == "sd card" {
-                // the one part this incident names, in the user's facts
-                continue;
-            }
             assert!(!sys.contains(part), "{part}");
             for w in part.split(' ') {
                 assert!(!template.contains(w), "{w} from {part}");

@@ -16,14 +16,22 @@ use kora_core::wire::{Event, Severity};
 use serde::{Deserialize, Serialize};
 
 /// Most rows (templates) one device's digest holds.
-pub const MAX_TEMPLATES: usize = 100;
+pub const MAX_TEMPLATES: usize = 300;
+/// A Critical row that was quiet this long and then returns is noticed again.
+pub const QUIET_SPELL_MS: i64 = 6 * HOUR_MS;
+/// A row first seen within this long is "new".
+pub const NEW_WITHIN_MS: i64 = 24 * HOUR_MS;
+/// A row not seen for this long may be pushed out even if it once returned.
+pub const STALE_RETURNING_MS: i64 = 14 * DAY_MS;
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
 /// Longest sample line kept.
 pub const SAMPLE_CHARS: usize = 240;
 /// Most devices the digest keeps a table for.
 pub const MAX_DEVICES: usize = 256;
 
 /// One template's row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     pub fingerprint: String,
     /// One line as the device sent it (scrubbed on the device), the first
@@ -35,10 +43,83 @@ pub struct Row {
     pub count: u64,
     pub first_ms: i64,
     pub last_ms: i64,
+    /// Distinct UTC days it was seen on: a rare row that keeps coming back
+    /// over days is kept ahead of one-off templates.
+    #[serde(default)]
+    pub days: u32,
+    #[serde(default)]
+    pub last_day: i64,
+    /// The hour (since 1970) of `hour_n`, the lines counted in it.
+    #[serde(default)]
+    pub hour: i64,
+    #[serde(default)]
+    pub hour_n: u64,
+    /// Typical lines per hour before this one (a running average).
+    #[serde(default)]
+    pub base: f32,
+}
+
+/// Why a row is worth a look besides being Critical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flag {
+    /// First seen in the last 24 hours.
+    New,
+    /// Its hourly rate rose sharply.
+    Rising,
+}
+
+impl Row {
+    /// New or rising, for an error-level row (notes never flag).
+    pub fn flag(&self, now_ms: i64) -> Option<Flag> {
+        if self.severity < Severity::Error {
+            return None;
+        }
+        let hour = now_ms.div_euclid(HOUR_MS);
+        if self.hour >= hour - 1
+            && self.hour_n >= 10
+            && self.hour_n as f32 >= 5.0 * self.base.max(1.0)
+        {
+            return Some(Flag::Rising);
+        }
+        (now_ms.saturating_sub(self.first_ms) < NEW_WITHIN_MS).then_some(Flag::New)
+    }
+
+    fn touch(&mut self, count: u64, last_ms: i64) {
+        let day = last_ms.div_euclid(DAY_MS);
+        if day != self.last_day {
+            self.days = self.days.saturating_add(1);
+            self.last_day = day;
+        }
+        let hour = last_ms.div_euclid(HOUR_MS);
+        if hour == self.hour {
+            self.hour_n = self.hour_n.saturating_add(count);
+        } else if hour > self.hour {
+            // the hour just ended joins the average; a gap lets it fade
+            self.base = if hour == self.hour + 1 {
+                self.base * 0.75 + self.hour_n as f32 * 0.25
+            } else {
+                self.base * 0.25
+            };
+            self.hour = hour;
+            self.hour_n = count;
+        }
+    }
+}
+
+/// Whether a line is worth a ticket of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// Nothing new.
+    None,
+    /// A Critical line seen for the first time (or a row that became Critical).
+    First,
+    /// A Critical row that was quiet for a spell and is back.
+    Returned,
 }
 
 /// One device's table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceDigest {
     #[serde(default)]
     pub rows: BTreeMap<String, Row>,
@@ -54,7 +135,7 @@ pub struct DeviceDigest {
 }
 
 /// Every device's table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Digest {
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceDigest>,
@@ -69,7 +150,7 @@ fn clean(s: &str, max: usize) -> String {
 
 impl Digest {
     /// Count an event that no playbook explains.
-    pub fn note(&mut self, e: &Event) {
+    pub fn note(&mut self, e: &Event) -> Notice {
         self.note_row(
             &e.device,
             &e.fingerprint,
@@ -78,11 +159,11 @@ impl Digest {
             e.count.max(1),
             e.time_ms,
             e.time_ms,
-        );
+        )
     }
 
     /// Count `count` lines of one template seen from `first_ms` to
-    /// `last_ms`.
+    /// `last_ms`. Says whether a Critical line is news.
     #[allow(clippy::too_many_arguments)]
     pub fn note_row(
         &mut self,
@@ -93,37 +174,54 @@ impl Digest {
         count: u64,
         first_ms: i64,
         last_ms: i64,
-    ) {
+    ) -> Notice {
         if !self.devices.contains_key(device) && self.devices.len() >= MAX_DEVICES {
-            return;
+            return Notice::None;
         }
         let d = self.devices.entry(device.to_string()).or_default();
         d.lines = d.lines.saturating_add(count);
         if let Some(r) = d.rows.get_mut(fingerprint) {
+            let was = r.severity;
+            let gap = last_ms.saturating_sub(r.last_ms);
             r.count = r.count.saturating_add(count);
             r.first_ms = r.first_ms.min(first_ms);
-            r.last_ms = r.last_ms.max(last_ms);
             r.severity = r.severity.max(severity);
-            return;
+            r.touch(count, last_ms);
+            r.last_ms = r.last_ms.max(last_ms);
+            return if r.severity != Severity::Critical {
+                Notice::None
+            } else if was != Severity::Critical {
+                Notice::First
+            } else if gap >= QUIET_SPELL_MS {
+                Notice::Returned
+            } else {
+                Notice::None
+            };
         }
         if d.rows.len() >= MAX_TEMPLATES {
-            // the row to make room: least severe, then oldest
+            // the row to make room: least severe, then a one-off before one
+            // that keeps returning, then the oldest
             let victim = d
                 .rows
                 .iter()
-                .min_by_key(|(k, r)| (r.severity, r.last_ms, (*k).clone()))
-                .map(|(k, r)| (k.clone(), r.severity, r.count));
+                .min_by_key(|(k, r)| (r.severity, r.days.min(2), r.last_ms, (*k).clone()))
+                .map(|(k, r)| (k.clone(), r.severity, r.days, r.last_ms, r.count));
             match victim {
-                Some((k, sev, n)) if sev <= severity => {
+                Some((k, sev, days, vlast, n))
+                    if sev < severity
+                        || (sev == severity
+                            && (days <= 1
+                                || last_ms.saturating_sub(vlast) > STALE_RETURNING_MS)) =>
+                {
                     d.rows.remove(&k);
                     d.dropped_templates = d.dropped_templates.saturating_add(1);
                     d.dropped_lines = d.dropped_lines.saturating_add(n);
                 }
                 _ => {
-                    // every row is worse than this line: it is only counted
+                    // every row is worth more than this line: it is only counted
                     d.dropped_templates = d.dropped_templates.saturating_add(1);
                     d.dropped_lines = d.dropped_lines.saturating_add(count);
-                    return;
+                    return Notice::None;
                 }
             }
         }
@@ -136,25 +234,50 @@ impl Digest {
                 count,
                 first_ms,
                 last_ms,
+                days: 1,
+                last_day: last_ms.div_euclid(DAY_MS),
+                hour: last_ms.div_euclid(HOUR_MS),
+                hour_n: count,
+                base: 0.0,
             },
         );
+        if severity == Severity::Critical {
+            Notice::First
+        } else {
+            Notice::None
+        }
     }
 
-    /// A device's rows, Critical first, then most lines, then newest.
-    pub fn sorted(&self, device: &str) -> Vec<&Row> {
+    /// A device's rows: Critical first, then new or rising ones, then most
+    /// lines, then newest.
+    pub fn sorted(&self, device: &str, now_ms: i64) -> Vec<&Row> {
         let mut v: Vec<&Row> = self
             .devices
             .get(device)
             .map(|d| d.rows.values().collect())
             .unwrap_or_default();
         v.sort_by(|a, b| {
-            b.severity
-                .cmp(&a.severity)
+            let rank = |r: &Row| (r.severity == Severity::Critical, r.flag(now_ms).is_some());
+            rank(b)
+                .cmp(&rank(a))
                 .then(b.count.cmp(&a.count))
                 .then(b.last_ms.cmp(&a.last_ms))
                 .then(a.fingerprint.cmp(&b.fingerprint))
         });
         v
+    }
+
+    /// (new, rising) error-level rows across all devices.
+    pub fn flagged(&self, now_ms: i64) -> (usize, usize) {
+        let (mut new, mut rising) = (0, 0);
+        for r in self.devices.values().flat_map(|d| d.rows.values()) {
+            match r.flag(now_ms) {
+                Some(Flag::New) => new += 1,
+                Some(Flag::Rising) => rising += 1,
+                None => {}
+            }
+        }
+        (new, rising)
     }
 
     /// The Critical rows of every device: (device, row), newest first.
@@ -187,6 +310,9 @@ impl Digest {
 mod tests {
     use super::*;
 
+    const H: i64 = HOUR_MS;
+    const D: i64 = DAY_MS;
+
     fn ev(device: &str, msg: &str, sev: Severity, t: i64) -> Event {
         Event::new(device, kora_core::wire::Source::Journal, t, sev, msg)
     }
@@ -206,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_pushes_out_the_least_severe_oldest_and_says_so() {
+    fn a_full_table_pushes_out_a_one_off_least_severe_oldest_and_says_so() {
         let mut d = Digest::default();
         for i in 0..MAX_TEMPLATES {
             d.note_row(
@@ -223,7 +349,7 @@ mod tests {
         let t = &d.devices["DV-1"];
         assert_eq!(t.rows.len(), MAX_TEMPLATES);
         assert!(t.rows.contains_key("crit"));
-        assert!(!t.rows.contains_key("f0"), "the oldest error row went");
+        assert!(!t.rows.contains_key("f0"), "the oldest one-off went");
         assert_eq!((t.dropped_templates, t.dropped_lines), (1, 2));
         // a lesser line never pushes a worse row out; it is only counted
         let mut full = Digest::default();
@@ -238,13 +364,104 @@ mod tests {
     }
 
     #[test]
-    fn critical_rows_are_listed_first() {
+    fn a_rare_row_that_keeps_returning_outlives_one_off_templates() {
         let mut d = Digest::default();
-        d.note(&ev("DV-1", "many errors", Severity::Error, 1));
-        d.note(&ev("DV-1", "many errors", Severity::Error, 2));
-        d.note(&ev("DV-1", "one critical", Severity::Critical, 3));
-        let s = d.sorted("DV-1");
-        assert_eq!(s[0].sample, "one critical");
+        // a rare row seen on three different days
+        for day in 0..3 {
+            d.note_row("DV-1", "rare", "x", Severity::Error, 1, day * D, day * D);
+        }
+        // then a table's worth of one-offs, oldest first, the rare row oldest of all
+        for i in 0..(MAX_TEMPLATES as i64 * 2) {
+            d.note_row(
+                "DV-1",
+                &format!("one{i}"),
+                "x",
+                Severity::Error,
+                1,
+                3 * D + i,
+                3 * D + i,
+            );
+        }
+        let t = &d.devices["DV-1"];
+        assert_eq!(t.rows.len(), MAX_TEMPLATES);
+        assert!(t.rows.contains_key("rare"), "the returning row stayed");
+        assert_eq!(t.rows["rare"].days, 3);
+        assert!(t.dropped_templates > 0);
+    }
+
+    #[test]
+    fn critical_rows_are_listed_first_then_new_or_rising_then_the_rest() {
+        let now = 100 * D;
+        let mut d = Digest::default();
+        // an old, frequent row
+        d.note_row(
+            "DV-1",
+            "old",
+            "old",
+            Severity::Error,
+            500,
+            now - 10 * D,
+            now - D,
+        );
+        // a new rare one
+        d.note_row("DV-1", "new", "new", Severity::Error, 1, now - H, now - H);
+        d.note_row(
+            "DV-1",
+            "crit",
+            "crit",
+            Severity::Critical,
+            1,
+            now - 5 * D,
+            now - 5 * D,
+        );
+        let s: Vec<&str> = d
+            .sorted("DV-1", now)
+            .iter()
+            .map(|r| r.fingerprint.as_str())
+            .collect();
+        assert_eq!(s, ["crit", "new", "old"]);
+        assert_eq!(d.devices["DV-1"].rows["new"].flag(now), Some(Flag::New));
+        assert_eq!(d.devices["DV-1"].rows["old"].flag(now), None);
+        assert_eq!(d.flagged(now), (1, 0));
         assert_eq!(d.critical().len(), 1);
+    }
+
+    #[test]
+    fn a_sharp_rise_in_the_hourly_rate_is_flagged() {
+        let t0 = 100 * D;
+        let mut d = Digest::default();
+        // a steady trickle for a day: 1 line an hour
+        for h in 0..24 {
+            d.note_row("DV-1", "x", "x", Severity::Error, 1, t0 + h * H, t0 + h * H);
+        }
+        let now = t0 + 25 * H;
+        assert_ne!(d.devices["DV-1"].rows["x"].flag(now), Some(Flag::Rising));
+        // then 40 lines in one hour
+        d.note_row("DV-1", "x", "x", Severity::Error, 40, now, now);
+        assert_eq!(d.devices["DV-1"].rows["x"].flag(now), Some(Flag::Rising));
+        // notes (below error) never flag
+        d.note_row("DV-1", "n", "n", Severity::Notice, 50, now, now);
+        assert_eq!(d.devices["DV-1"].rows["n"].flag(now), None);
+    }
+
+    #[test]
+    fn a_critical_line_is_news_once_and_again_after_a_quiet_spell() {
+        let mut d = Digest::default();
+        let c =
+            |d: &mut Digest, t: i64| d.note_row("DV-1", "c", "boom", Severity::Critical, 1, t, t);
+        assert_eq!(c(&mut d, 0), Notice::First);
+        assert_eq!(c(&mut d, H), Notice::None, "a repeat is not news");
+        assert_eq!(c(&mut d, 2 * H), Notice::None);
+        assert_eq!(c(&mut d, 2 * H + QUIET_SPELL_MS), Notice::Returned);
+        // an error row that becomes critical is news too
+        let mut d = Digest::default();
+        assert_eq!(
+            d.note_row("DV-1", "e", "x", Severity::Error, 1, 0, 0),
+            Notice::None
+        );
+        assert_eq!(
+            d.note_row("DV-1", "e", "x", Severity::Critical, 1, 5, 5),
+            Notice::First
+        );
     }
 }

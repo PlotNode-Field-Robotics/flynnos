@@ -21,7 +21,7 @@ use kora_core::wire::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::digest::Digest;
+use crate::digest::{Digest, Notice};
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
@@ -122,6 +122,9 @@ pub struct Engine {
     alias: BTreeMap<String, Alias>,
     /// Would-haves not written to disk (file at its cap, or an error).
     pub unwritten_would_haves: u64,
+    /// Things found wrong when the namespace opened (a damaged file kept
+    /// aside); Kora logs them.
+    pub open_warnings: Vec<String>,
 }
 
 fn sev_urgency(s: Severity) -> Urgency {
@@ -151,6 +154,9 @@ pub const SHARED_CAUSE_CLASSES: &[&str] = &[
     "link_flapping",
     "clock_drift",
     "vpn_down_qbittorrent",
+    // a shared power supply or a shared storage mount
+    "pi_undervoltage",
+    "mount_missing",
 ];
 
 /// How urgent the same class on several devices at once is. `own` is the
@@ -212,7 +218,14 @@ impl Engine {
         let all = store.load_would_haves();
         let skip = all.len().saturating_sub(RECENT_WOULD_HAVES);
         let would_haves: VecDeque<StoredWouldHave> = all.into_iter().skip(skip).collect();
-        let store_digest: Digest = store.load_json(DIGEST_FILE).unwrap_or_default();
+        let mut open_warnings = Vec::new();
+        let store_digest: Digest = match store.load_json_checked(DIGEST_FILE) {
+            Ok(d) => d.unwrap_or_default(),
+            Err(w) => {
+                open_warnings.push(w);
+                Digest::default()
+            }
+        };
         let mut marks = BTreeMap::new();
         for m in store.load_marks() {
             marks.insert(m.target.clone(), m);
@@ -234,6 +247,7 @@ impl Engine {
             digest_saved: None,
             alias: BTreeMap::new(),
             unwritten_would_haves: 0,
+            open_warnings,
         }
     }
 
@@ -415,10 +429,31 @@ impl Engine {
         }
         // an error line no playbook explains is not an incident of its own
         // (FT-1360): it joins an open incident it belongs to, else it is
-        // counted in the device's "unexplained errors" digest
-        if matching.is_empty() && !Self::joins_open(&self.grouper, map, e) {
-            self.digest.note(e);
+        // counted in the device's "unexplained errors" digest. Notes (a
+        // playbook that only records, like new_template) are not problems and
+        // are counted there too.
+        let notes_only = !matching.is_empty()
+            && matching
+                .iter()
+                .all(|m| OBSERVE_ONLY_CLASSES.contains(&m.as_str()));
+        if notes_only || (matching.is_empty() && !Self::joins_open(&self.grouper, map, e)) {
+            let notice = self.digest.note(e);
             self.digest_dirty = true;
+            for plan in planned.plans {
+                out.plans.push(plan.id.clone());
+                let w = StoredWouldHave {
+                    ns: self.cfg.ns.to_string(),
+                    origin: Origin::Kora,
+                    received_ms: now_ms,
+                    incident: None,
+                    evidence: Vec::new(),
+                    plan,
+                };
+                self.keep_would_have(w);
+            }
+            if notice != Notice::None {
+                self.record_critical_notice(e, notice, now_ms);
+            }
             return out;
         }
         let core = self.grouper.ingest(map, e).clone();
@@ -496,7 +531,11 @@ impl Engine {
                 reopens: 0,
             });
         if reopened {
+            // it starts again with the weight of this occurrence, not the
+            // worst it ever had
             rec.reopens = rec.reopens.saturating_add(1);
+            rec.urgency = Urgency::Low;
+            rec.alerted_ms = None;
         }
         rec.opened_ms = if base_count > 0 {
             rec.opened_ms.min(core.opened_ms)
@@ -505,7 +544,7 @@ impl Engine {
         };
         rec.last_ms = core.last_ms;
         rec.count = base_count.saturating_add(core.count);
-        rec.severity = rec.severity.max(core.severity);
+        rec.severity = core.severity;
         rec.cause = core.cause.clone();
         let mut events = core.events.clone();
         for old in base_events {
@@ -566,6 +605,67 @@ impl Engine {
         out
     }
 
+    /// A Critical line no playbook explains is news the first time and when
+    /// it returns after a quiet spell: Kora would have opened a ticket for it
+    /// (warn mode: recorded, nothing written), never one per line.
+    fn record_critical_notice(&mut self, e: &Event, notice: Notice, now_ms: i64) {
+        let kind = match notice {
+            Notice::First => "first seen",
+            _ => "back after a quiet spell",
+        };
+        let subject = format!(
+            "Kora: {}: critical line no playbook explains ({kind}): {}",
+            e.device,
+            clean(&e.message, 120)
+        );
+        let id = hash::id(
+            "wh-ticket-",
+            &[&e.device, &e.fingerprint, kind, &e.time_ms.to_string()],
+        );
+        if self.would_have(&id).is_some() {
+            return;
+        }
+        let plan = WouldHave {
+            v: WOULD_HAVE_V,
+            id,
+            device: e.device.clone(),
+            playbook: "open_ticket".into(),
+            mode: Mode::Warn,
+            at_ms: now_ms,
+            key: format!("unexplained:{}:{}", e.device, e.fingerprint),
+            urgency: Urgency::High,
+            explain: format!("Warn mode: Kora would have opened a ticket: {subject}"),
+            trigger: Evidence {
+                fingerprint: e.fingerprint.clone(),
+                source: e.source,
+                template: None,
+                message: clean(&e.message, 300),
+                time_ms: e.time_ms,
+                count: e.count,
+                unit: e.unit.clone(),
+                container: e.container.clone(),
+            },
+            preconditions: Vec::new(),
+            actions: vec![Step {
+                verb: "open_ticket".into(),
+                args: Vec::new(),
+            }],
+            expected: format!("a ticket \"{subject}\" exists"),
+            attempt: 1,
+            escalated: false,
+            blocked: Vec::new(),
+            notes: Vec::new(),
+        };
+        self.keep_would_have(StoredWouldHave {
+            ns: self.cfg.ns.to_string(),
+            origin: Origin::Kora,
+            received_ms: now_ms,
+            incident: None,
+            evidence: Vec::new(),
+            plan,
+        });
+    }
+
     /// Would the grouper put this event into an incident that is open now
     /// (the same device, within the window, the same line or a related
     /// node)? Mirrors the grouper's own test, without changing it.
@@ -612,6 +712,11 @@ impl Engine {
                 continue;
             };
             let device = r.devices.first().cloned().unwrap_or_default();
+            // an event does not keep its own severity in an incident: the
+            // cause's line gets the incident's, any other line is at least
+            // Error. A Critical incident of several lines marks them all, so
+            // a Critical line is never lost.
+            let many = r.events.len() > 1;
             if r.events.is_empty() {
                 self.digest.note_row(
                     &device,
@@ -624,11 +729,19 @@ impl Engine {
                 );
             }
             for ie in &r.events {
+                let sev = if !many
+                    || r.severity == Severity::Critical
+                    || ie.fingerprint == r.cause.fingerprint
+                {
+                    r.severity
+                } else {
+                    Severity::Error
+                };
                 self.digest.note_row(
                     &device,
                     &ie.fingerprint,
                     &clean(&ie.message, crate::digest::SAMPLE_CHARS),
-                    r.severity,
+                    sev,
                     ie.count.max(1),
                     ie.first_ms,
                     ie.last_ms,

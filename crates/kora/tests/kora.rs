@@ -511,8 +511,8 @@ fn a_drive_drop_becomes_one_incident_a_plan_a_ticket_and_one_alert() {
     assert_eq!(calls[1].0.as_deref(), Some("FT-901"));
     assert!(
         // the same problem reopens its old incident (FT-1360): one incident
-        // seen twice, its events added up
-        calls[1].1.body.contains("Seen: 1 time(s), 4 event(s)"),
+        // seen twice, its events added up, and the ticket says it came back
+        calls[1].1.body.contains("Seen: 2 time(s), 4 event(s)"),
         "{}",
         calls[1].1.body
     );
@@ -615,7 +615,7 @@ fn a_silent_tentacle_opens_an_incident_and_alerts_then_closes() {
     );
     kora.tick(T0 + 120_000, None);
     assert_eq!(kora.take_alerts(), 0, "two minutes is within three misses");
-    let late = T0 + 12 * 60_000;
+    let late = T0 + 4 * 60_000;
     kora.tick(late, None);
     assert_eq!(kora.take_alerts(), 1);
     let inc = kora.incidents_view(true, REAL, 10, late);
@@ -1021,7 +1021,7 @@ fn go_silent(kora: &Kora, k: &Ed25519KeyPair, device: &str, id: &str, from: i64)
         .status,
         200
     );
-    let late = from + 12 * 60_000;
+    let late = from + 4 * 60_000;
     kora.tick(late, None);
     late
 }
@@ -1720,108 +1720,87 @@ fn a_refused_ticket_write_is_said_once_and_backs_off() {
     );
 }
 
+fn new_template_note(d: &str, t: i64, sev: Severity, n: u32) -> Event {
+    Event::new(
+        d,
+        Source::Metrics,
+        t,
+        sev,
+        format!("new template t-000000000000000{n}: something <*> never seen"),
+    )
+    .with_field("detector", "new_template")
+    .with_field("template_id", format!("t-000000000000000{n}"))
+}
+
 #[test]
-fn new_template_on_two_devices_is_a_quiet_cross_incident() {
+fn new_template_notes_are_digest_rows_not_incidents_and_not_cross_incidents() {
+    // FT-1360: a note that only records is not a problem
     let t = Tmp::new("xnewtemplate");
     let kora = open(t.path(), None);
     let ka = enrol(&kora, "DV-4", T0);
     let kb = enrol(&kora, "DV-6", T0);
-    let nt = |d: &str, t: i64| {
-        Event::new(
-            d,
-            Source::Metrics,
-            t,
-            Severity::Notice,
-            "new template t-0000000000000001: something <*> never seen",
-        )
-        .with_field("detector", "new_template")
-        .with_field("template_id", "t-0000000000000001")
-    };
-    assert_eq!(
-        post(
-            &kora,
-            &ka,
-            &batch_of("DV-4", "b-1", vec![nt("DV-4", T0)], vec![], T0),
-            T0
-        )
-        .status,
-        200
-    );
-    let t1 = T0 + 30_000;
-    assert_eq!(
-        post(
-            &kora,
-            &kb,
-            &batch_of("DV-6", "b-1", vec![nt("DV-6", t1)], vec![], t1),
-            t1
-        )
-        .status,
-        200
-    );
-    let inc = kora.incidents_view(true, REAL, 10, t1);
-    let cross: Vec<&serde_json::Value> = inc["incidents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|i| i["kind"] == "cross")
-        .collect();
-    assert_eq!(cross.len(), 1, "{inc}");
-    assert_eq!(cross[0]["urgency"], "low", "not urgent: {inc}");
-    assert_eq!(kora.take_alerts(), 0, "no phone alert for a new template");
-    let sink = Sink::default();
-    kora.tick(t1 + 1000, Some(&sink));
-    assert!(
-        sink.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, j)| !j.subject.contains("new_template")),
-        "no ticket for the cross incident"
-    );
-}
-
-#[test]
-fn a_critical_new_template_on_two_devices_keeps_its_own_urgency() {
-    let t = Tmp::new("xnewtemplatecrit");
-    let kora = open(t.path(), None);
-    let ka = enrol(&kora, "DV-4", T0);
-    let kb = enrol(&kora, "DV-6", T0);
-    let nt = |d: &str, t: i64| {
-        Event::new(
-            d,
-            Source::Metrics,
-            t,
-            Severity::Critical,
-            "new template t-0000000000000002: something <*> never seen",
-        )
-        .with_field("detector", "new_template")
-        .with_field("template_id", "t-0000000000000002")
-    };
     post(
         &kora,
         &ka,
-        &batch_of("DV-4", "b-1", vec![nt("DV-4", T0)], vec![], T0),
+        &batch_of(
+            "DV-4",
+            "b-1",
+            vec![new_template_note("DV-4", T0, Severity::Notice, 1)],
+            vec![],
+            T0,
+        ),
         T0,
     );
     let t1 = T0 + 30_000;
     post(
         &kora,
         &kb,
-        &batch_of("DV-6", "b-1", vec![nt("DV-6", t1)], vec![], t1),
+        &batch_of(
+            "DV-6",
+            "b-1",
+            vec![new_template_note("DV-6", t1, Severity::Notice, 1)],
+            vec![],
+            t1,
+        ),
         t1,
     );
-    let inc = kora.incidents_view(true, REAL, 10, t1);
-    let cross: Vec<&serde_json::Value> = inc["incidents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|i| i["kind"] == "cross")
-        .collect();
-    assert_eq!(cross.len(), 1, "{inc}");
-    // FT-1365: not one of the four shared-cause classes, so it keeps the
-    // urgency of its own incidents (high for a critical line), no phone alert
-    assert_eq!(cross[0]["urgency"], "high", "{inc}");
-    assert_eq!(kora.take_alerts(), 0);
+    assert_eq!(kora.incidents_view(true, REAL, 10, t1)["total"], 0);
+    assert_eq!(kora.take_alerts(), 0, "no phone alert for a new template");
+    let v = kora.unexplained_view(t1);
+    assert_eq!(v["lines"], 2, "{v}");
+    // notes never flag as new or rising: only error-level rows do
+    assert_eq!(kora.brief_block(t1)["unexplained_new"], 0);
+}
+
+#[test]
+fn a_critical_new_template_is_news_once_not_an_incident() {
+    let t = Tmp::new("xnewtemplatecrit");
+    let kora = open(t.path(), None);
+    let ka = enrol(&kora, "DV-4", T0);
+    for i in 0..3 {
+        let now = T0 + i * 1000;
+        post(
+            &kora,
+            &ka,
+            &batch_of(
+                "DV-4",
+                &format!("b-{i}"),
+                vec![new_template_note("DV-4", now, Severity::Critical, 2)],
+                vec![],
+                now,
+            ),
+            now,
+        );
+    }
+    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 0);
+    let tickets = kora.would_haves_view(&kora::views::WouldHaveQuery {
+        playbook: Some("open_ticket".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        tickets["total"], 1,
+        "one would-have ticket, not one per line: {tickets}"
+    );
 }
 
 #[test]
@@ -1986,11 +1965,65 @@ fn unexplained_error_lines_are_one_digest_row_each_and_not_incidents() {
         c[0].as_str().unwrap().starts_with("dv-6 critical 1x"),
         "{b}"
     );
+    // the error row is new in the last day; its number is in the brief
+    assert_eq!(b["unexplained_new"], 1, "{b}");
+    assert_eq!(b["unexplained_rising"], 0);
+    // a new Critical line is noticed once: one would-have ticket, however many lines
+    let crit_tickets = |k: &Kora| {
+        k.would_haves_view(&kora::views::WouldHaveQuery {
+            playbook: Some("open_ticket".into()),
+            ..Default::default()
+        })["total"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(crit_tickets(&kora), 1);
+    let again_crit = |t: i64| {
+        journal_error(
+            "DV-6",
+            t,
+            Severity::Critical,
+            "sudo: unknown account tried a root command",
+        )
+    };
+    let t2 = T0 + 60_000;
+    post(
+        &kora,
+        &k6,
+        &batch_of("DV-6", "b-2", vec![again_crit(t2)], vec![], t2),
+        t2,
+    );
+    assert_eq!(crit_tickets(&kora), 1, "a repeat is not news");
+    // and again after a quiet spell
+    let t3 = T0 + 7 * 3_600_000;
+    post(
+        &kora,
+        &k6,
+        &batch_of("DV-6", "b-3", vec![again_crit(t3)], vec![], t3),
+        t3,
+    );
+    assert_eq!(
+        crit_tickets(&kora),
+        2,
+        "back after a quiet spell is news again"
+    );
+    // days without a repeat: it leaves the brief but stays in the digest
+    let late = t3 + 4 * 86_400_000;
+    assert!(
+        kora.brief_block(late)["critical_unexplained"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        kora.unexplained_view(late)["devices"][1]["critical_templates"],
+        1
+    );
     // and the digest survives a restart
     drop(kora);
     let again = open(t.path(), None);
     let v = again.unexplained_view(T0 + 5000);
-    assert_eq!(v["lines"], 4, "{v}");
+    assert_eq!(v["lines"], 6, "{v}");
 }
 
 #[test]
@@ -2133,6 +2166,17 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
         store
             .append_incident(&rec("inc-b", "fb", 2, Severity::Critical))
             .unwrap();
+        // a Critical incident of two lines: neither is lost as Critical
+        let mut c = rec("inc-c", "fc", 3, Severity::Critical);
+        c.events.push(IncidentEvent {
+            fingerprint: "fd".into(),
+            node: None,
+            first_ms: T0 - 60_000,
+            last_ms: T0,
+            count: 4,
+            message: "another made-up error".into(),
+        });
+        store.append_incident(&c).unwrap();
     }
     let kora = open(t.path(), None);
     assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 2);
@@ -2207,7 +2251,7 @@ fn a_silence_opened_before_the_device_was_marked_sleepy_closes() {
     go_silent(&kora, &k, "DV-4", "b-1", T0);
     assert_eq!(kora.take_alerts(), 1);
     assert_eq!(
-        kora.incidents_view(true, REAL, 10, T0 + 12 * 60_000)["total"],
+        kora.incidents_view(true, REAL, 10, T0 + 4 * 60_000)["total"],
         1
     );
     drop(kora);
@@ -2232,34 +2276,63 @@ fn a_silence_opened_before_the_device_was_marked_sleepy_closes() {
 }
 
 #[test]
-fn no_silence_is_raised_in_the_first_minutes_after_kora_starts_and_one_after_that() {
-    let t = Tmp::new("grace");
-    let kora = open(t.path(), None);
-    let k = enrol(&kora, "DV-13", T0);
-    post(
-        &kora,
-        &k,
-        &batch_of("DV-13", "b-1", vec![], vec![hb("DV-13", 1, T0)], T0),
-        T0,
-    );
-    drop(kora);
-    // ARCADE was away for half an hour, then Kora starts
-    let start = T0 + 30 * 60_000;
-    let kora = open_with(t.path(), None, |_| {}, start);
-    kora.tick(start + 4 * 60_000, None);
-    assert_eq!(kora.take_alerts(), 0, "inside the first minutes");
+fn a_dead_always_on_device_still_alarms_across_restarts_one_after_another() {
+    // FT-1364: Kora's own downtime moves a device's last heartbeat forward,
+    // and no more; restarts every few minutes cannot hold an alarm back
+    let t = Tmp::new("restarts");
+    let k;
+    {
+        let kora = open(t.path(), None);
+        k = enrol(&kora, "DV-13", T0);
+        post(
+            &kora,
+            &k,
+            &batch_of("DV-13", "b-1", vec![], vec![hb("DV-13", 1, T0)], T0),
+            T0,
+        );
+        kora.tick(T0 + 2 * 60_000, None);
+        assert_eq!(kora.take_alerts(), 0, "two minutes is within three misses");
+    }
+    // the device is dead; Kora restarts every 6 minutes and runs for 2
+    let mut alerts = 0;
+    for i in 1..=3 {
+        let start = T0 + i * 6 * 60_000;
+        let kora = open_with(t.path(), None, |_| {}, start);
+        kora.tick(start + 2 * 60_000, None);
+        alerts += kora.take_alerts();
+    }
     assert_eq!(
-        kora.incidents_view(true, REAL, 10, start + 4 * 60_000)["total"],
-        0
+        alerts, 1,
+        "the silence was raised once, within the first restarts"
     );
-    // still quiet well after the start: an always-on device that went silent
-    // is urgent
-    let late = start + 11 * 60_000;
-    kora.tick(late, None);
+}
+
+#[test]
+fn a_restart_gives_no_grace_beyond_the_time_kora_was_away() {
+    let t = Tmp::new("downtime");
+    {
+        let kora = open(t.path(), None);
+        let k = enrol(&kora, "DV-13", T0);
+        post(
+            &kora,
+            &k,
+            &batch_of("DV-13", "b-1", vec![], vec![hb("DV-13", 1, T0)], T0),
+            T0,
+        );
+        kora.tick(T0 + 60_000, None);
+    }
+    // Kora was away 30 minutes; the device had 1 minute of Kora-up time
+    let start = T0 + 31 * 60_000;
+    let kora = open_with(t.path(), None, |_| {}, start);
+    kora.tick(start + 60_000, None);
+    assert_eq!(
+        kora.take_alerts(),
+        0,
+        "the 30 minutes away do not count against it"
+    );
+    // quiet 3 minutes of Kora's own time: silent, as on a Kora that never restarted
+    kora.tick(start + 4 * 60_000, None);
     assert_eq!(kora.take_alerts(), 1);
-    let inc = kora.incidents_view(true, REAL, 10, late);
-    assert_eq!(inc["incidents"][0]["kind"], "silence");
-    assert_eq!(inc["incidents"][0]["urgency"], "urgent");
 }
 
 // ---- FT-1366: nothing to explain for a note ----

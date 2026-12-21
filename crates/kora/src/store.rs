@@ -370,6 +370,39 @@ impl Store {
         serde_json::from_slice(&b).ok()
     }
 
+    /// Load a document saved by [`Store::save_json`]: `Ok(None)` when it is
+    /// not there; when it is damaged it is moved aside (`<name>.bad-<time>`)
+    /// and the problem is returned to be logged.
+    pub fn load_json_checked<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, String> {
+        let path = self.root.join(name);
+        let bytes = match files::read_capped(&path, 64 << 20) {
+            Ok(b) => b,
+            Err(_) if !path.exists() => return Ok(None),
+            Err(e) => return Err(self.err(name, std::io::Error::other(e.to_string()))),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let aside = self.root.join(format!("{name}.bad-{secs}"));
+                let moved = std::fs::rename(&path, &aside).is_ok();
+                Err(format!(
+                    "kora store: {name} is damaged ({e}); {}",
+                    if moved {
+                        "kept aside and started empty"
+                    } else {
+                        "could not be moved aside, started empty"
+                    }
+                ))
+            }
+        }
+    }
+
     /// Load the state document; `None` when missing or unreadable.
     pub fn load_state<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
         let b = files::read_capped(&self.root.join("state.json"), 64 << 20).ok()?;

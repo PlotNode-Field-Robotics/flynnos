@@ -19,6 +19,8 @@ pub const PROVENANCE: &str =
 pub const MAX_ROWS: usize = 500;
 /// Most rows one device shows in the unexplained-errors view.
 const MAX_DIGEST_ROWS: usize = 40;
+/// A Critical unexplained line with no repeat for this long leaves the brief.
+const CRITICAL_BRIEF_DAYS: i64 = 3;
 
 fn incident_json(r: &IncidentRecord, now_ms: i64, explain: Value) -> Value {
     json!({
@@ -454,7 +456,7 @@ impl Kora {
             .filter_map(|dev| {
                 let t = d.devices.get(dev)?;
                 let rows: Vec<Value> = d
-                    .sorted(dev)
+                    .sorted(dev, now_ms)
                     .into_iter()
                     .take(MAX_DIGEST_ROWS)
                     .map(|r| {
@@ -464,6 +466,10 @@ impl Kora {
                             "count": r.count,
                             "first_ms": r.first_ms,
                             "last_ms": r.last_ms,
+                            "first": utc_time(r.first_ms),
+                            "last": utc_time(r.last_ms),
+                            "days_seen": r.days,
+                            "flag": r.flag(now_ms),
                             "sample": crate::enrol_safe(&r.sample, crate::digest::SAMPLE_CHARS),
                         })
                     })
@@ -473,6 +479,7 @@ impl Kora {
                     "name": names.get(dev).cloned().unwrap_or_default(),
                     "templates": t.rows.len(),
                     "lines": t.lines,
+                    "new_or_rising": t.rows.values().filter(|r| r.flag(now_ms).is_some()).count(),
                     "critical_templates": t.rows.values().filter(|r| r.severity == kora_core::Severity::Critical).count(),
                     "dropped": {
                         "templates": t.dropped_templates,
@@ -488,7 +495,7 @@ impl Kora {
             "devices": devices,
             "lines": d.total_lines(),
             "provenance": PROVENANCE,
-            "note": "error lines no playbook explains: counted here, not made incidents; Critical first",
+            "note": "error lines no playbook explains: counted here, not made incidents; Critical first, then new (24 h) or rising rows",
         })
     }
 
@@ -507,12 +514,11 @@ impl Kora {
             .take(3)
             .map(|r| {
                 format!(
-                    "{} {:?}: {}",
+                    "{} {}: \"{}\"",
                     r.id,
-                    r.urgency,
+                    format!("{:?}", r.urgency).to_lowercase(),
                     crate::enrol_safe(&r.title, 100)
                 )
-                .to_lowercase()
             })
             .collect();
         let quiet: Vec<&String> =
@@ -538,25 +544,33 @@ impl Kora {
             .filter(|e| e.state == crate::enrol::EnrolState::Waiting)
             .count();
         // Critical error lines no playbook explains stay in front (FT-1360)
+        // while they keep coming back; one that has not repeated for
+        // CRITICAL_BRIEF_DAYS leaves the brief and stays in the digest
         let digest = g.real.digest();
+        let keep_from = now_ms.saturating_sub(CRITICAL_BRIEF_DAYS * crate::store::DAY_MS);
         let critical_unexplained: Vec<String> = digest
             .critical()
             .into_iter()
+            .filter(|(_, r)| r.last_ms >= keep_from)
             .take(3)
             .map(|(dev, r)| {
                 format!(
-                    "{dev} critical {}x: {}",
+                    "{dev} critical {}x \"{}\" first {} last {}",
                     r.count,
-                    crate::enrol_safe(&r.sample, 100)
+                    crate::enrol_safe(&r.sample, 100),
+                    utc_time(r.first_ms),
+                    utc_time(r.last_ms)
                 )
-                .to_lowercase()
             })
             .collect();
+        let (new_rows, rising_rows) = digest.flagged(now_ms);
         json!({
             "mode": "warn",
             "open_incidents": open.len(),
             "unexplained_lines": digest.total_lines(),
             "critical_unexplained": critical_unexplained,
+            "unexplained_new": new_rows,
+            "unexplained_rising": rising_rows,
             "top": top,
             "quiet_devices": quiet,
             "would_haves_today": wh_today,
