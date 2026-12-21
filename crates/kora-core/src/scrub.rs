@@ -301,7 +301,7 @@ fn patterns() -> &'static Patterns {
         // A value escaped inside a JSON string (`\"x\"`, any number of
         // backslashes) comes first, so its backslash is not taken as a
         // bare value.
-        let value = r#"(\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
+        let value = r#"(\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256}|["'][ \t]+)"#;
         // In front of a known token shape: a word boundary, or a short
         // option the token is glued to (`mysql -pAKIA...`), or `_`
         // (`AWS_KEY_AKIA...`), or a literal `\n`, `\r` or `\t` escape
@@ -1068,6 +1068,20 @@ impl Scrubber {
                 });
             }
             n += 1;
+            // `token='abc = x`: a quote that is never closed takes the rest
+            // of the line. What follows is part of the secret, never the
+            // name of the next pair (FT-1292).
+            if let Some(end) = unclosed_quote_end(&s, val.as_str(), val.end()) {
+                return Scan::ReplaceTo(
+                    format!(
+                        "{}{}{}",
+                        key.as_str(),
+                        sep.as_str(),
+                        redact_value(val.as_str())
+                    ),
+                    end,
+                );
+            }
             // `secret=api_key="x"`: the value is itself a key and the quote
             // ends the pattern's value; the quoted value goes with it
             // (FT-1231).
@@ -1480,6 +1494,17 @@ fn scheme_credential_end(s: &str, end: usize) -> Option<usize> {
         cred.find(char::is_whitespace).unwrap_or(cred.len())
     };
     (!is_placeholder(unquote(&cred[..len]))).then_some(at + len)
+}
+
+/// Where a secret's value ends when it opens with a quote that is never
+/// closed on its line (`token='abc def = x`): at the end of the line. `None`
+/// for a closed quote, an escaped one (`\"x`) or a bare value.
+fn unclosed_quote_end(s: &str, val: &str, end: usize) -> Option<usize> {
+    if !val.starts_with(['"', '\'']) || closed_quote(val).is_some() {
+        return None;
+    }
+    let rest = s.get(end..)?;
+    Some(end + rest.find(['\n', '\r']).unwrap_or(rest.len()))
 }
 
 /// Where a redacted value really ends. A bare value that filled the
