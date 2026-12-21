@@ -37,6 +37,7 @@
 
 pub mod batch;
 pub mod config;
+pub mod digest;
 pub mod engine;
 pub mod enrol;
 pub mod explain;
@@ -282,6 +283,9 @@ pub struct Kora {
     act_mode: std::sync::atomic::AtomicBool,
     /// The hosted explain line's cache and call counter (FT-1144).
     explain: explain::store::Store,
+    /// When this Kora started (the clock `open` was given): silence checks
+    /// wait [`STARTUP_GRACE_MS`] after it (FT-1364).
+    started_ms: i64,
 }
 
 impl std::fmt::Debug for Kora {
@@ -289,6 +293,12 @@ impl std::fmt::Debug for Kora {
         write!(f, "Kora({})", self.dir.display())
     }
 }
+
+/// How long after Kora starts no silence incident is opened (FT-1364): the
+/// devices keep their data while Kora is down and retry with a back-off, so
+/// right after a start they have not had a fair chance to speak. A device
+/// that is still quiet after this is silent for real.
+pub const STARTUP_GRACE_MS: i64 = 10 * 60_000;
 
 /// The days of batch ids remembered for idempotency.
 const BATCH_ID_DAYS: i64 = 3;
@@ -502,6 +512,7 @@ impl Kora {
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
             explain: explain::store::Store::open(dir),
+            started_ms: now_ms,
         };
         Ok(kora)
     }
@@ -887,9 +898,9 @@ impl Kora {
             g.outbox.insert(rec.fingerprint.clone(), job);
         }
         // a sleepy device's silence never reaches the phone (its incident
-        // is high, not urgent)
+        // is high, not urgent). A cross-device incident pages only when it
+        // is urgent, which only the shared-cause classes are (FT-1365).
         let urgent = rec.urgency == Urgency::Urgent
-            || (rec.kind == IncidentKind::Cross && rec.urgency >= Urgency::High)
             || (rec.kind == IncidentKind::Silence
                 && !rec
                     .devices
@@ -1054,13 +1065,32 @@ impl Kora {
                         now_ms,
                     )
                 };
-                if overdue && !h.silent {
+                // a device marked sleepy after its silence opened (or that
+                // spoke into a restart) is not overdue now: the old silence
+                // closes (FT-1364)
+                let stale_silence = sleepy && h.silent && !overdue;
+                if stale_silence {
+                    h.silent = false;
+                }
+                // right after Kora starts the devices have not had a fair
+                // chance to speak (FT-1364)
+                let grace = now_ms.saturating_sub(self.started_ms) < STARTUP_GRACE_MS;
+                let open_now = overdue && !h.silent && !grace;
+                if open_now {
                     h.silent = true;
-                    let (last, interval) = (h.last_ms, h.interval_ms);
-                    if let Some(id) = g.real.open_silence(&dev, now_ms, last, interval, sleepy) {
-                        self.log(Level::Warn, &format!("kora: {dev} went silent ({id})"));
-                        self.consider(&mut g, &id, now_ms);
-                    }
+                }
+                let (last, interval) = (h.last_ms, h.interval_ms);
+                if stale_silence && let Some(id) = g.real.close_silence(&dev, now_ms) {
+                    self.log(
+                        Level::Info,
+                        &format!("kora: {dev} is marked sleepy, its silence closed ({id})"),
+                    );
+                }
+                if open_now
+                    && let Some(id) = g.real.open_silence(&dev, now_ms, last, interval, sleepy)
+                {
+                    self.log(Level::Warn, &format!("kora: {dev} went silent ({id})"));
+                    self.consider(&mut g, &id, now_ms);
                 }
             }
             for id in g.real.close_stale(now_ms) {

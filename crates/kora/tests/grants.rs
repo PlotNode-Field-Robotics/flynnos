@@ -1056,7 +1056,7 @@ fn a_silent_watcher_is_one_incident_and_its_subjects_read_unknown() {
     };
     // a watched device is never silent on its own: it has no heartbeat
     assert_eq!(state(&h, "DV-12"), "watched");
-    let late = T0 + 4 * 60_000;
+    let late = T0 + 12 * 60_000;
     kora.tick(late, None);
     let inc = kora.incidents_view(true, REAL, 10, late);
     let silences: Vec<_> = inc["incidents"]

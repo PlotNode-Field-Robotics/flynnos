@@ -357,6 +357,19 @@ impl Store {
         files::write_atomic(&self.root.join("state.json"), &bytes).map_err(|e| self.err("state", e))
     }
 
+    /// Save a small JSON document next to the state document.
+    pub fn save_json<T: Serialize>(&self, name: &str, s: &T) -> Result<(), String> {
+        let bytes = serde_json::to_vec(s).map_err(|e| e.to_string())?;
+        files::write_atomic(&self.root.join(name), &bytes).map_err(|e| self.err(name, e))
+    }
+
+    /// Load a document saved by [`Store::save_json`]; `None` when missing or
+    /// unreadable.
+    pub fn load_json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        let b = files::read_capped(&self.root.join(name), 64 << 20).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+
     /// Load the state document; `None` when missing or unreadable.
     pub fn load_state<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
         let b = files::read_capped(&self.root.join("state.json"), 64 << 20).ok()?;

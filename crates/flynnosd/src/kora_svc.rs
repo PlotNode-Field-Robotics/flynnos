@@ -361,6 +361,7 @@ impl flynnos_portal_api::KoraSource for PortalKora {
             }),
             "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
             "grants" => self.0.grants_view(now),
+            "unexplained" => self.0.unexplained_view(now),
             _ => return None,
         })
     }

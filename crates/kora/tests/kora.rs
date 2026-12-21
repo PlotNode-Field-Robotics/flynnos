@@ -613,7 +613,7 @@ fn a_silent_tentacle_opens_an_incident_and_alerts_then_closes() {
     );
     kora.tick(T0 + 120_000, None);
     assert_eq!(kora.take_alerts(), 0, "two minutes is within three misses");
-    let late = T0 + 4 * 60_000;
+    let late = T0 + 12 * 60_000;
     kora.tick(late, None);
     assert_eq!(kora.take_alerts(), 1);
     let inc = kora.incidents_view(true, REAL, 10, late);
@@ -1019,7 +1019,7 @@ fn go_silent(kora: &Kora, k: &Ed25519KeyPair, device: &str, id: &str, from: i64)
         .status,
         200
     );
-    let late = from + 4 * 60_000;
+    let late = from + 12 * 60_000;
     kora.tick(late, None);
     late
 }
@@ -1779,7 +1779,7 @@ fn new_template_on_two_devices_is_a_quiet_cross_incident() {
 }
 
 #[test]
-fn a_critical_new_template_on_two_devices_keeps_its_normal_urgency() {
+fn a_critical_new_template_on_two_devices_keeps_its_own_urgency() {
     let t = Tmp::new("xnewtemplatecrit");
     let kora = open(t.path(), None);
     let ka = enrol(&kora, "DV-4", T0);
@@ -1816,10 +1816,10 @@ fn a_critical_new_template_on_two_devices_keeps_its_normal_urgency() {
         .filter(|i| i["kind"] == "cross")
         .collect();
     assert_eq!(cross.len(), 1, "{inc}");
-    assert_eq!(
-        cross[0]["urgency"], "urgent",
-        "critical stays urgent: {inc}"
-    );
+    // FT-1365: not one of the four shared-cause classes, so it keeps the
+    // urgency of its own incidents (high for a critical line), no phone alert
+    assert_eq!(cross[0]["urgency"], "high", "{inc}");
+    assert_eq!(kora.take_alerts(), 0);
 }
 
 #[test]
@@ -1912,3 +1912,352 @@ fn draining_an_old_outbox_in_warn_mode_opens_no_ticket() {
     let wh = kora.would_haves_view(&q);
     assert_eq!(wh["would_haves"].as_array().unwrap().len(), 1, "{wh}");
 }
+
+// ---- FT-1360: unexplained errors are a digest, not incidents ----
+
+fn journal_error(device: &str, t: i64, sev: Severity, msg: &str) -> Event {
+    Event::new(device, Source::Journal, t, sev, msg)
+}
+
+#[test]
+fn unexplained_error_lines_are_one_digest_row_each_and_not_incidents() {
+    let t = Tmp::new("digest");
+    let kora = open(t.path(), None);
+    let k4 = enrol(&kora, "DV-4", T0);
+    let k6 = enrol(&kora, "DV-6", T0);
+    let noisy = |t: i64| {
+        journal_error(
+            "DV-4",
+            t,
+            Severity::Error,
+            "thumbnail cache folder is missing",
+        )
+    };
+    let crit = journal_error(
+        "DV-6",
+        T0 + 500,
+        Severity::Critical,
+        "sudo: unknown account tried a root command",
+    );
+    post(
+        &kora,
+        &k4,
+        &batch_of(
+            "DV-4",
+            "b-1",
+            vec![noisy(T0), noisy(T0 + 1000), noisy(T0 + 2000)],
+            vec![],
+            T0,
+        ),
+        T0,
+    );
+    post(
+        &kora,
+        &k6,
+        &batch_of("DV-6", "b-1", vec![crit], vec![], T0),
+        T0,
+    );
+    // no incident, however many lines
+    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 0);
+    assert_eq!(kora.brief_block(T0)["open_incidents"], 0);
+    // nothing vanished: the count, first and last seen and a sample line
+    let v = kora.unexplained_view(T0);
+    let devs = v["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 2, "{v}");
+    let d4 = devs.iter().find(|d| d["device"] == "DV-4").unwrap();
+    assert_eq!(d4["templates"], 1);
+    assert_eq!(d4["lines"], 3);
+    let row = &d4["rows"][0];
+    assert_eq!(row["count"], 3);
+    assert_eq!(row["first_ms"], T0);
+    assert_eq!(row["last_ms"], T0 + 2000);
+    assert_eq!(row["sample"], "thumbnail cache folder is missing");
+    assert_eq!(d4["dropped"]["templates"], 0);
+    assert_eq!(v["lines"], 4);
+    // the same data over MCP, and a Critical line is in the brief
+    assert_eq!(kora.mcp_view("unexplained", T0).unwrap()["lines"], 4);
+    let b = kora.brief_block(T0);
+    assert_eq!(b["unexplained_lines"], 4);
+    let c = b["critical_unexplained"].as_array().unwrap();
+    assert_eq!(c.len(), 1, "{b}");
+    assert!(
+        c[0].as_str().unwrap().starts_with("dv-6 critical 1x"),
+        "{b}"
+    );
+    // and the digest survives a restart
+    drop(kora);
+    let again = open(t.path(), None);
+    let v = again.unexplained_view(T0 + 5000);
+    assert_eq!(v["lines"], 4, "{v}");
+}
+
+#[test]
+fn an_unexplained_line_that_belongs_to_an_open_incident_still_joins_it() {
+    let t = Tmp::new("digestjoin");
+    let maps = t.path().join("maps");
+    std::fs::create_dir_all(&maps).unwrap();
+    std::fs::write(maps.join("DV-13.toml"), MAP).unwrap();
+    let kora = open(t.path(), Some(&maps));
+    let k = enrol(&kora, "DV-13", T0);
+    let jf = Event::new(
+        "DV-13",
+        Source::Journal,
+        T0 + 2000,
+        Severity::Error,
+        "Library path not found",
+    )
+    .with_unit("jellyfin.service");
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-1", vec![usb_drop(T0), jf], vec![], T0),
+        T0,
+    );
+    let inc = kora.incidents_view(true, REAL, 10, T0);
+    assert_eq!(inc["total"], 1, "{inc}");
+    assert_eq!(inc["incidents"][0]["count"], 2);
+    assert_eq!(kora.unexplained_view(T0)["lines"], 0);
+}
+
+#[test]
+fn a_problem_that_comes_back_reopens_its_old_incident() {
+    let t = Tmp::new("reopen");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let oom = |t: i64| {
+        Event::new(
+            "DV-4",
+            Source::Kmsg,
+            t,
+            Severity::Error,
+            "Out of memory: Killed process 7 (x)",
+        )
+    };
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-4", "b-1", vec![oom(T0)], vec![], T0),
+        T0,
+    );
+    let events_incidents = |now: i64, open_only: bool| -> Vec<serde_json::Value> {
+        kora.incidents_view(open_only, REAL, 50, now)["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "events")
+            .cloned()
+            .collect()
+    };
+    let first = events_incidents(T0, true);
+    assert_eq!(first.len(), 1);
+    let id = first[0]["id"].as_str().unwrap().to_string();
+    // quiet for a window: it closes
+    let later = T0 + 40 * 60_000;
+    kora.tick(later, None);
+    assert!(events_incidents(later, true).is_empty());
+    // the same line an hour later: the old incident is open again, not a new one
+    let again = T0 + 100 * 60_000;
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-4", "b-2", vec![oom(again)], vec![], again),
+        again,
+    );
+    let all = events_incidents(again, false);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["id"], id.as_str());
+    assert_eq!(all[0]["open"], true);
+    assert_eq!(all[0]["reopens"], 1);
+    assert_eq!(all[0]["count"], 2);
+    assert_eq!(all[0]["opened_ms"], T0);
+    // it closes and reopens again: still one
+    kora.tick(again + 40 * 60_000, None);
+    let third = again + 100 * 60_000;
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-4", "b-3", vec![oom(third)], vec![], third),
+        third,
+    );
+    let all = events_incidents(third, false);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["reopens"], 2);
+}
+
+#[test]
+fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
+    use kora_core::wire::{Cause, IncidentEvent, Urgency};
+    let t = Tmp::new("retire");
+    let kdir = t.path().join("kora");
+    kora::files::ensure_dir(&kdir).unwrap();
+    {
+        let store = kora::store::Store::open(&kdir.join("real")).unwrap();
+        let rec = |id: &str, fp: &str, n: u64, sev: Severity| kora::model::IncidentRecord {
+            id: id.into(),
+            fingerprint: format!("dev:DV-4:{fp}"),
+            kind: kora::model::IncidentKind::Events,
+            devices: vec!["DV-4".into()],
+            title: "DV-4: a made-up error".into(),
+            urgency: Urgency::Normal,
+            severity: sev,
+            opened_ms: T0 - 60_000,
+            last_ms: T0,
+            closed_ms: None,
+            count: n,
+            cause: Cause {
+                fingerprint: fp.into(),
+                node: None,
+                message: "a made-up error".into(),
+                suspect: None,
+            },
+            events: vec![IncidentEvent {
+                fingerprint: fp.into(),
+                node: None,
+                first_ms: T0 - 60_000,
+                last_ms: T0,
+                count: n,
+                message: "a made-up error".into(),
+            }],
+            playbooks: Vec::new(),
+            would_haves: Vec::new(),
+            cross: None,
+            ticket: None,
+            alerted_ms: None,
+            reopens: 0,
+        };
+        store
+            .append_incident(&rec("inc-a", "fa", 5, Severity::Error))
+            .unwrap();
+        store
+            .append_incident(&rec("inc-b", "fb", 2, Severity::Critical))
+            .unwrap();
+    }
+    let kora = open(t.path(), None);
+    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 2);
+    kora.tick(T0 + 1000, None);
+    assert_eq!(kora.incidents_view(true, REAL, 10, T0 + 1000)["total"], 0);
+    let v = kora.unexplained_view(T0 + 1000);
+    assert_eq!(v["lines"], 7, "{v}");
+    assert_eq!(
+        v["devices"][0]["rows"][0]["severity"], "critical",
+        "Critical first: {v}"
+    );
+    // a second tick adds nothing
+    kora.tick(T0 + 2000, None);
+    assert_eq!(kora.unexplained_view(T0 + 2000)["lines"], 7);
+    // the closed incidents stay as history
+    assert_eq!(kora.incidents_view(false, REAL, 10, T0)["total"], 2);
+}
+
+// ---- FT-1365: only the shared-cause classes are urgent across devices ----
+
+#[test]
+fn the_same_ordinary_problem_on_two_devices_is_not_urgent() {
+    let t = Tmp::new("xordinary");
+    let kora = open(t.path(), None);
+    let ka = enrol(&kora, "DV-4", T0);
+    let kb = enrol(&kora, "DV-6", T0);
+    let oom = |d: &str, t: i64| {
+        Event::new(
+            d,
+            Source::Kmsg,
+            t,
+            Severity::Error,
+            "Out of memory: Killed process 7 (x)",
+        )
+    };
+    post(
+        &kora,
+        &ka,
+        &batch_of("DV-4", "b-1", vec![oom("DV-4", T0)], vec![], T0),
+        T0,
+    );
+    let t1 = T0 + 30_000;
+    post(
+        &kora,
+        &kb,
+        &batch_of("DV-6", "b-1", vec![oom("DV-6", t1)], vec![], t1),
+        t1,
+    );
+    let inc = kora.incidents_view(true, REAL, 10, t1);
+    let cross: Vec<&serde_json::Value> = inc["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "cross")
+        .collect();
+    assert_eq!(cross.len(), 1, "{inc}");
+    assert_ne!(cross[0]["urgency"], "urgent", "{inc}");
+    assert_eq!(
+        kora.take_alerts(),
+        0,
+        "no phone alert for a plain problem on two devices"
+    );
+}
+
+// ---- FT-1364: silence ----
+
+#[test]
+fn a_silence_opened_before_the_device_was_marked_sleepy_closes() {
+    let t = Tmp::new("stalesilence");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-8", T0);
+    go_silent(&kora, &k, "DV-8", "b-1", T0);
+    assert_eq!(kora.take_alerts(), 1);
+    assert_eq!(
+        kora.incidents_view(true, REAL, 10, T0 + 12 * 60_000)["total"],
+        1
+    );
+    drop(kora);
+    // the owner marks it sleepy (off on purpose) and Kora restarts
+    let later = T0 + 13 * 60_000;
+    let kora = open_with(
+        t.path(),
+        None,
+        |c| c.sleepy_devices = vec!["DV-8".into()],
+        later,
+    );
+    kora.tick(later + 1000, None);
+    assert_eq!(
+        kora.incidents_view(true, REAL, 10, later + 1000)["total"],
+        0
+    );
+    assert_eq!(
+        kora.health_view(later + 1000)["devices"][0]["state"],
+        "asleep"
+    );
+    assert_eq!(kora.take_alerts(), 0);
+}
+
+#[test]
+fn no_silence_is_raised_in_the_first_minutes_after_kora_starts_and_one_after_that() {
+    let t = Tmp::new("grace");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-1", vec![], vec![hb("DV-13", 1, T0)], T0),
+        T0,
+    );
+    drop(kora);
+    // ARCADE was away for half an hour, then Kora starts
+    let start = T0 + 30 * 60_000;
+    let kora = open_with(t.path(), None, |_| {}, start);
+    kora.tick(start + 4 * 60_000, None);
+    assert_eq!(kora.take_alerts(), 0, "inside the first minutes");
+    assert_eq!(
+        kora.incidents_view(true, REAL, 10, start + 4 * 60_000)["total"],
+        0
+    );
+    // still quiet well after the start: an always-on device that went silent
+    // is urgent
+    let late = start + 11 * 60_000;
+    kora.tick(late, None);
+    assert_eq!(kora.take_alerts(), 1);
+    let inc = kora.incidents_view(true, REAL, 10, late);
+    assert_eq!(inc["incidents"][0]["kind"], "silence");
+    assert_eq!(inc["incidents"][0]["urgency"], "urgent");
+}
+
+// ---- FT-1366: nothing to explain for a note ----

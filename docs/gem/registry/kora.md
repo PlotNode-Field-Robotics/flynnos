@@ -2,7 +2,7 @@
 id: @kora
 kind: registry
 summary: Kora's open incidents, would-haves and device heartbeats, read-only; opens the inc- ids the brief lists
-spec_hash: d435975472a33220
+spec_hash: 9763d12e4a2eb209
 ---
 
 # @kora
@@ -11,9 +11,10 @@ Kora watches device logs and opens an incident when a device has trouble. The br
 
 ## What comes back
 
-- `get {"ids":["@kora"]}`: the counts of the brief block (`open_incidents`, `quiet_devices`, `would_haves_today`, `unscored`, `keys_waiting`), `open_total`, `open` (at most 50 open incidents, most urgent first, each with `id`, `devices`, `urgency`, `severity`, `count`, `last_ms`, `title`) and `per_device` (open incidents per device).
+- `get {"ids":["@kora"]}`: the counts of the brief block (`open_incidents`, `unexplained_lines`, `critical_unexplained`, `quiet_devices`, `would_haves_today`, `unscored`, `keys_waiting`), `open_total`, `open` (at most 50 open incidents, most urgent first, each with `id`, `devices`, `urgency`, `severity`, `count`, `last_ms`, `title`) and `per_device` (open incidents per device).
 - `get {"ids":["@kora/incidents"]}`: the Portal's open incident list (`total`, `incidents`).
 - `get {"ids":["@kora/would-haves"]}`: what Kora would have done, newest first, with the evidence and the exact actions.
+- `get {"ids":["@kora/unexplained"]}`: the error lines no playbook explains, which are counted here and not made incidents: per device `templates`, `lines`, `critical_templates`, `dropped` (templates and lines pushed out when its table of 100 templates is full, and why) and `rows` (at most 40, Critical first, then most lines: `fingerprint`, `severity`, `count`, `first_ms`, `last_ms`, one `sample` line). A problem with a playbook is an incident; one that comes back reopens its old incident (`reopens` counts how often).
 - `get {"ids":["@kora/health"]}`: every device Kora knows, from the Portal's `/api/v1/kora/health`: `devices` (each with `device`, `name`, `state`, `last_heartbeat_ms`, `heartbeat_age_s`, `interval_s`, `tentacle_version`, `uptime_s`, `spool_depth`, `collectors_failing`, `open_incidents`), `waiting` (keys waiting for Flynn's accept) and `store`. The Tentacle fleet updater reads it to check that a device sends heartbeats from the version it just installed.
 - `get {"ids":["@kora/inc-<id>"]}`: one incident (ids that start `xinc-`, across devices, and `sinc-`, a silent device, open the same way): `devices`, `title`, `urgency`, `severity`, `open`, `opened_ms`, `last_ms`, `closed_ms`, `age_s`, `count`, `cause`, `events` (first 20), `playbooks`, `would_haves`, `ticket`.
 

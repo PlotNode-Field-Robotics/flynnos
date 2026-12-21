@@ -88,6 +88,15 @@ impl Kora {
             .real
             .incidents()
             .filter(|r| !self.explain.has(&r.id))
+            // a note that is not a problem (new_template) has nothing to explain
+            // (FT-1366)
+            .filter(|r| {
+                r.playbooks.is_empty()
+                    || !r
+                        .playbooks
+                        .iter()
+                        .all(|p| crate::engine::OBSERVE_ONLY_CLASSES.contains(&p.as_str()))
+            })
             .collect();
         v.sort_by(|a, b| {
             b.is_open()
@@ -316,6 +325,7 @@ mod tests {
             cross: None,
             ticket: None,
             alerted_ms: None,
+            reopens: 0,
         }
     }
 

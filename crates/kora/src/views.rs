@@ -17,6 +17,8 @@ pub const PROVENANCE: &str =
 
 /// Most rows a list view gives.
 pub const MAX_ROWS: usize = 500;
+/// Most rows one device shows in the unexplained-errors view.
+const MAX_DIGEST_ROWS: usize = 40;
 
 fn incident_json(r: &IncidentRecord, now_ms: i64, explain: Value) -> Value {
     json!({
@@ -40,6 +42,7 @@ fn incident_json(r: &IncidentRecord, now_ms: i64, explain: Value) -> Value {
         "cross": r.cross,
         "ticket": r.ticket,
         "alerted_ms": r.alerted_ms,
+        "reopens": r.reopens,
         "explain": explain,
     })
 }
@@ -358,7 +361,7 @@ impl Kora {
                 m.insert(
                     "more".into(),
                     json!(
-                        "get @kora/inc-<id> opens one; @kora/incidents and @kora/would-haves list"
+                        "get @kora/inc-<id> opens one; @kora/incidents and @kora/would-haves list; @kora/unexplained has the error lines no playbook explains"
                     ),
                 );
                 Some(out)
@@ -366,6 +369,8 @@ impl Kora {
             // FT-1239: each device's heartbeat age and Tentacle version, for the
             // fleet updater's health check
             "health" => Some(self.health_view(now_ms)),
+            // FT-1360: the unexplained-errors digest
+            "unexplained" => Some(self.unexplained_view(now_ms)),
             "incidents" => Some(self.incidents_view(true, REAL, 50, now_ms)),
             "would-haves" => Some(self.would_haves_view(&WouldHaveQuery {
                 ns: Some(REAL.to_string()),
@@ -427,6 +432,66 @@ impl Kora {
                "note": "warn mode: Kora did none of this; each row says what she would have done"})
     }
 
+    /// The "unexplained errors" digest (FT-1360): per device, the error
+    /// lines no playbook explains and no open incident holds, one row per
+    /// template (Critical first, then most lines) with the count, first and
+    /// last seen and one sample line, plus what a full table dropped. Real
+    /// devices only.
+    pub fn unexplained_view(&self, now_ms: i64) -> Value {
+        // the device directory is asked with the lock released
+        let ids: Vec<String> = lock(&self.inner)
+            .real
+            .digest()
+            .devices
+            .keys()
+            .cloned()
+            .collect();
+        let names = self.names(ids.iter());
+        let g = lock(&self.inner);
+        let d = g.real.digest();
+        let devices: Vec<Value> = ids
+            .iter()
+            .filter_map(|dev| {
+                let t = d.devices.get(dev)?;
+                let rows: Vec<Value> = d
+                    .sorted(dev)
+                    .into_iter()
+                    .take(MAX_DIGEST_ROWS)
+                    .map(|r| {
+                        json!({
+                            "fingerprint": r.fingerprint,
+                            "severity": r.severity,
+                            "count": r.count,
+                            "first_ms": r.first_ms,
+                            "last_ms": r.last_ms,
+                            "sample": crate::enrol_safe(&r.sample, crate::digest::SAMPLE_CHARS),
+                        })
+                    })
+                    .collect();
+                Some(json!({
+                    "device": dev,
+                    "name": names.get(dev).cloned().unwrap_or_default(),
+                    "templates": t.rows.len(),
+                    "lines": t.lines,
+                    "critical_templates": t.rows.values().filter(|r| r.severity == kora_core::Severity::Critical).count(),
+                    "dropped": {
+                        "templates": t.dropped_templates,
+                        "lines": t.dropped_lines,
+                        "why": format!("a device's digest holds {} templates; the least severe, oldest are pushed out and counted here", crate::digest::MAX_TEMPLATES),
+                    },
+                    "rows": rows,
+                }))
+            })
+            .collect();
+        json!({
+            "now_ms": now_ms,
+            "devices": devices,
+            "lines": d.total_lines(),
+            "provenance": PROVENANCE,
+            "note": "error lines no playbook explains: counted here, not made incidents; Critical first",
+        })
+    }
+
     /// The short "Kora" block of the brief: open incidents, quiet devices
     /// and today's would-haves.
     pub fn brief_block(&self, now_ms: i64) -> Value {
@@ -472,16 +537,33 @@ impl Kora {
             .iter()
             .filter(|e| e.state == crate::enrol::EnrolState::Waiting)
             .count();
+        // Critical error lines no playbook explains stay in front (FT-1360)
+        let digest = g.real.digest();
+        let critical_unexplained: Vec<String> = digest
+            .critical()
+            .into_iter()
+            .take(3)
+            .map(|(dev, r)| {
+                format!(
+                    "{dev} critical {}x: {}",
+                    r.count,
+                    crate::enrol_safe(&r.sample, 100)
+                )
+                .to_lowercase()
+            })
+            .collect();
         json!({
             "mode": "warn",
             "open_incidents": open.len(),
+            "unexplained_lines": digest.total_lines(),
+            "critical_unexplained": critical_unexplained,
             "top": top,
             "quiet_devices": quiet,
             "would_haves_today": wh_today,
             "unscored": unscored,
             "keys_waiting": waiting,
             "src": "device logs (outside data)",
-            "more": "get @kora; Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",
+            "more": "get @kora; get @kora/unexplained; Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",
         })
     }
 }
