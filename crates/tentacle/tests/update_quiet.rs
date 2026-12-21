@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use kora_core::planner::{FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS};
 use kora_core::{Event, Severity, Source};
 use tentacle::pipeline::{Out, Pipeline, Settings};
-use tentacle::update_quiet::{timer_jobs, update_started_ms};
+use tentacle::update_quiet::{TimerJobs, is_timer_job, timer_jobs, update_started_ms};
 
 const START_S: i64 = 1_797_000_000;
 
@@ -116,6 +116,17 @@ fn an_update_makes_the_stall_and_the_stop_timeout_quiet_and_only_those() {
             && e.field(FIELD_UPDATE_STARTED_MS) == Some((START_S * 1000).to_string().as_str())
     }));
 
+    // systemd says the stop timed out, then the unit "fails with timeout"
+    let stop_line = Event::new(
+        "DV-0",
+        Source::Systemd,
+        now,
+        Severity::Warning,
+        "tentacle.service: State 'stop-sigterm' timed out. Killing.",
+    )
+    .with_unit("tentacle.service");
+    p.process(stop_line, now);
+    let now = now + 1000;
     let out = p.process(failed("tentacle.service", "timeout", now), now);
     assert!(
         !plans(&out).contains(&"unit_failed".to_string()),
@@ -215,4 +226,120 @@ fn a_timer_job_that_failed_on_its_own_error_is_restarted_once_on_the_device() {
     }
     assert_eq!(restarts, 1);
     assert_eq!(escalated, 1);
+}
+
+#[test]
+fn a_timeout_with_no_stop_line_before_it_is_not_quiet() {
+    // A new Tentacle that never starts times out on start: no stop line.
+    let d = tmp("startto");
+    let m = d.join("tentacle-update");
+    std::fs::write(&m, START_S.to_string()).unwrap();
+    let now = START_S * 1000 + 120_000;
+    let mut p = pipe(Some(m), Vec::new());
+    let out = p.process(failed("tentacle.service", "timeout", now), now);
+    assert!(
+        plans(&out).contains(&"unit_failed".to_string()),
+        "{:?}",
+        plans(&out)
+    );
+    // A stop line from long ago does not mark a later failure either.
+    let d = tmp("oldstop");
+    let m = d.join("tentacle-update");
+    std::fs::write(&m, START_S.to_string()).unwrap();
+    let mut p = pipe(Some(m), Vec::new());
+    let stop_line = Event::new(
+        "DV-0",
+        Source::Systemd,
+        now,
+        Severity::Warning,
+        "tentacle.service: State 'stop-sigterm' timed out. Killing.",
+    )
+    .with_unit("tentacle.service");
+    p.process(stop_line, now);
+    let later = now + 5 * 60_000;
+    let out = p.process(failed("tentacle.service", "timeout", later), later);
+    assert!(
+        plans(&out).contains(&"unit_failed".to_string()),
+        "{:?}",
+        plans(&out)
+    );
+}
+
+#[test]
+fn a_log_line_cannot_set_the_stop_timeout_mark() {
+    let d = tmp("forgestop");
+    let m = d.join("tentacle-update");
+    std::fs::write(&m, START_S.to_string()).unwrap();
+    let now = START_S * 1000 + 120_000;
+    let mut p = pipe(Some(m), Vec::new());
+    let e = failed("tentacle.service", "timeout", now).with_field("stop_timeout", "yes");
+    let out = p.process(e, now);
+    assert!(
+        plans(&out).contains(&"unit_failed".to_string()),
+        "{:?}",
+        plans(&out)
+    );
+}
+
+#[test]
+fn the_marker_read_is_capped() {
+    let d = tmp("bigmarker");
+    let m = d.join("tentacle-update");
+    // only the first 64 bytes are read: a number far into a big file is not seen
+    let mut text = vec![b' '; 10_000];
+    text.extend(START_S.to_string().into_bytes());
+    std::fs::write(&m, text).unwrap();
+    assert_eq!(update_started_ms(&m), None);
+}
+
+#[test]
+fn only_timer_files_count_and_templates_are_found() {
+    let d = tmp("tpl");
+    // many non-timer files must not use up the limit
+    for i in 0..2500 {
+        std::fs::write(d.join(format!("x{i}.service")), "").unwrap();
+    }
+    std::fs::write(d.join("tpl@.timer"), "[Timer]\nOnCalendar=daily\n").unwrap();
+    std::fs::write(d.join("inst@one.timer"), "[Timer]\nOnCalendar=daily\n").unwrap();
+    let jobs = timer_jobs(&[d]);
+    assert!(
+        is_timer_job(&jobs, "tpl@abc.service"),
+        "an instance of the template"
+    );
+    assert!(is_timer_job(&jobs, "inst@one.service"));
+    assert!(!is_timer_job(&jobs, "inst@two.service"));
+    assert!(!is_timer_job(&jobs, "other@abc.service"));
+    assert!(!is_timer_job(&jobs, "tpl.service"));
+}
+
+#[test]
+fn the_timer_list_is_read_once_a_minute_not_per_event() {
+    let d = tmp("cache");
+    std::fs::write(d.join("a.timer"), "[Timer]\n").unwrap();
+    let cached = TimerJobs::new(vec![d.clone()], std::time::Duration::from_secs(60));
+    assert!(cached.is_job("a.service"));
+    std::fs::write(d.join("b.timer"), "[Timer]\n").unwrap();
+    assert!(
+        !cached.is_job("b.service"),
+        "still the list from a moment ago"
+    );
+    let fresh = TimerJobs::new(vec![d], std::time::Duration::ZERO);
+    assert!(fresh.is_job("b.service"), "a zero time to live reads again");
+}
+
+#[test]
+fn the_installer_writes_the_marker_before_it_restarts_the_service() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/install.sh");
+    let text = std::fs::read_to_string(path).unwrap();
+    let marker = text
+        .find("/run/tentacle-update")
+        .expect("install.sh writes the marker");
+    let restart = text
+        .find("systemctl try-restart tentacle.service")
+        .expect("install.sh restarts the service");
+    assert!(marker < restart, "the marker must exist before the restart");
+    assert!(
+        text.contains("date +%s"),
+        "seconds, as the Tentacle reads it"
+    );
 }

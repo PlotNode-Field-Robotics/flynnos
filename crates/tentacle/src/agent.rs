@@ -13,6 +13,7 @@ use std::time::Duration;
 use kora_core::wire::{CollectorState, HEARTBEAT_V, Mode, Urgency};
 use kora_core::{DependencyMap, Event, Heartbeat, Severity, Source};
 
+use crate::collectors::systemd::UnitInventory;
 use crate::collectors::{self, Collector, Cursor, Polled, Raw, Sink, States};
 use crate::config::{Act, Config};
 use crate::keys::DeviceKey;
@@ -227,6 +228,7 @@ fn build_collectors(
     state_dir: &Path,
     journal_cursor: Option<String>,
     kmsg_resume: Option<(String, u64)>,
+    units: Option<UnitInventory>,
 ) -> Vec<(Box<dyn Collector>, u32)> {
     let c = &cfg.collectors;
     let kmsg_live = Arc::new(AtomicBool::new(false));
@@ -274,12 +276,18 @@ fn build_collectors(
     }
     if c.systemd.enabled {
         v.push((
-            Box::new(Polled(collectors::systemd::Systemd::new(
-                c.systemd.systemctl.clone(),
-                secs(c.systemd.interval_s, 30),
-                c.systemd.restart_threshold,
-                Duration::from_secs(c.systemd.restart_window_s.max(60)),
-            ))),
+            Box::new(Polled({
+                let sd = collectors::systemd::Systemd::new(
+                    c.systemd.systemctl.clone(),
+                    secs(c.systemd.interval_s, 30),
+                    c.systemd.restart_threshold,
+                    Duration::from_secs(c.systemd.restart_window_s.max(60)),
+                );
+                match units {
+                    Some(inv) => sd.with_inventory(inv),
+                    None => sd,
+                }
+            })),
             c.systemd.max_events_per_min,
         ));
     }
@@ -612,6 +620,14 @@ pub fn run(opts: Options) -> Result<(), String> {
         }
         None => DependencyMap::default(),
     };
+    // FT-1354: the unit list the systemd collector keeps, read for every
+    // plan. A list older than three polls (and at least five minutes) is
+    // stale. A Mac has no systemd and is never acted on.
+    let units = (cfg.platform != crate::config::Platform::Macos).then(|| {
+        let poll_s =
+            i64::try_from(cfg.collectors.systemd.interval_s.unwrap_or(30).max(1)).unwrap_or(30);
+        UnitInventory::new(((poll_s * 3 + 60).max(300)) * 1000)
+    });
     let settings = Settings {
         device: cfg.device.clone(),
         roles: cfg.roles.clone(),
@@ -626,6 +642,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             .unwrap_or(i64::MAX),
         // Every event from a Mac says so (FT-832 item 4).
         os: (cfg.platform == crate::config::Platform::Macos).then(|| "macos".to_string()),
+        units: units.clone(),
         update_marker: Some(crate::update_quiet::DEFAULT_MARKER.into()),
         unit_dirs: crate::update_quiet::default_unit_dirs(),
     };
@@ -720,7 +737,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let (tx, rx) = sync_channel::<Raw>(4096);
     let queue_full = Arc::new(AtomicU64::new(0));
-    let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume);
+    let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units);
     let mut names = Vec::new();
     for (c, budget) in list {
         let name = c.name();

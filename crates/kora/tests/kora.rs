@@ -1912,3 +1912,100 @@ fn draining_an_old_outbox_in_warn_mode_opens_no_ticket() {
     let wh = kora.would_haves_view(&q);
     assert_eq!(wh["would_haves"].as_array().unwrap().len(), 1, "{wh}");
 }
+
+// ---------- FT-1354: Kora makes no unit step for a device whose units she does not know ----------
+
+fn failed_unit_event(unit: &str, t: i64) -> Event {
+    Event::new(
+        "DV-13",
+        Source::Systemd,
+        t,
+        Severity::Error,
+        format!("{unit}: Failed with result 'exit-code'."),
+    )
+    .with_unit(unit)
+}
+
+fn unit_failed_plan(kora: &Kora) -> Option<kora_core::WouldHave> {
+    kora.with_real(|e| {
+        e.would_haves()
+            .rev()
+            .find(|w| w.plan.playbook == "unit_failed" && w.plan.device == "DV-13")
+            .map(|w| w.plan.clone())
+    })
+}
+
+fn changes_unit(p: &kora_core::WouldHave) -> bool {
+    p.actions
+        .iter()
+        .any(|a| ["restart_unit", "reset_failed_unit"].contains(&a.verb.as_str()))
+}
+
+#[test]
+fn kora_makes_no_unit_step_for_a_device_whose_units_she_does_not_know() {
+    let t = Tmp::new("units-unknown");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    post(
+        &kora,
+        &k,
+        &batch_of(
+            "DV-13",
+            "b-1",
+            vec![failed_unit_event("jellyfin.service", T0)],
+            vec![],
+            T0,
+        ),
+        T0,
+    );
+    let plan = unit_failed_plan(&kora).expect("the failure is still reported");
+    assert!(!changes_unit(&plan), "{:?}", plan.actions);
+    assert!(!plan.ready());
+    assert!(
+        plan.blocked.iter().any(|b| b.contains("missing or stale")),
+        "{:?}",
+        plan.blocked
+    );
+}
+
+#[test]
+fn kora_keeps_the_restart_once_she_is_told_the_devices_units() {
+    let t = Tmp::new("units-known");
+    let kora = open(t.path(), None);
+    kora.with_real_mut(|e| {
+        e.set_device_units(
+            "DV-13",
+            std::collections::BTreeSet::from(["jellyfin.service".to_string()]),
+        );
+    });
+    let k = enrol(&kora, "DV-13", T0);
+    post(
+        &kora,
+        &k,
+        &batch_of(
+            "DV-13",
+            "b-1",
+            vec![
+                failed_unit_event("jellyfin.service", T0),
+                failed_unit_event("gone.service", T0 + 1000),
+            ],
+            vec![],
+            T0,
+        ),
+        T0,
+    );
+    let plans: Vec<_> = kora.with_real(|e| {
+        e.would_haves()
+            .filter(|w| w.plan.playbook == "unit_failed")
+            .map(|w| w.plan.clone())
+            .collect()
+    });
+    let jf = plans.iter().find(|p| changes_unit(p));
+    assert!(jf.is_some(), "the unit she knows keeps its restart");
+    // the unit she was not told of is reported with no restart
+    assert!(
+        plans
+            .iter()
+            .any(|p| !changes_unit(p) && p.blocked.iter().any(|b| b.contains("gone.service")))
+    );
+}

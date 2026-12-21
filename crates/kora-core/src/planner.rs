@@ -59,10 +59,24 @@ pub struct PlanContext {
     pub checks: BTreeMap<String, bool>,
     /// Services running before a maintenance run (for flows).
     pub was_running: BTreeSet<String>,
-    /// The units that exist on this device, when the caller knows them
-    /// (FT-1354). When set, a step that changes a unit not in the set is
-    /// taken out of the plan. Unset, only the shape of the name is checked.
-    pub known_units: Option<BTreeSet<String>>,
+    /// What the caller knows about the units on this device (FT-1354).
+    pub units: Units,
+}
+
+/// What a caller knows about the units that exist on a device. A step that
+/// changes a unit is only kept when the unit is one that exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Units {
+    /// Not checked against a list: only the shape of the name is. For a
+    /// caller with no unit concept (tests, a Mac, which is never acted on).
+    #[default]
+    Unchecked,
+    /// A fresh list of the units loaded on the device.
+    Known(BTreeSet<String>),
+    /// The device's list is missing or stale (no systemd collector, a poll
+    /// that failed, a device Kora has no list for). Nothing is guessed:
+    /// every unit step is taken out of the plan and the plan says why.
+    Unknown,
 }
 
 /// The event field the Tentacle sets, while a fleet update is going on
@@ -70,6 +84,10 @@ pub struct PlanContext {
 /// marker the installer leaves and stamps it on the events it makes, so
 /// the Tentacle's own planner and Kora's planner see the same thing.
 pub const FIELD_UPDATE_STARTED_MS: &str = "update_started_ms";
+
+/// The event field the Tentacle sets (`yes`) on a `Failed with result
+/// 'timeout'` event for a unit whose stop just timed out (FT-1356).
+pub const FIELD_STOP_TIMEOUT: &str = "stop_timeout";
 
 /// The event field the Tentacle sets (`yes`) on an event about a service
 /// that a systemd timer starts (FT-1356).
@@ -103,9 +121,39 @@ pub fn plausible_unit(name: &str) -> bool {
 }
 
 /// A unit systemd made on the fly for one job (`systemd-run`): it is gone
-/// once the job ends, so restarting it can only fail (FT-1356).
+/// once the job ends, so restarting it can only fail (FT-1356). Only
+/// systemd's own names count: `run-p<pid>-i<id>.service` and
+/// `run-p<pid>-i<id>.scope`, `run-u<n>.service` and `run-r<hex>.scope`
+/// (or `.service`). An admin's `run-nightly.service` is a normal unit.
 pub fn transient_unit(name: &str) -> bool {
-    name.starts_with("run-")
+    let Some(rest) = name.strip_prefix("run-") else {
+        return false;
+    };
+    let Some(stem) = rest
+        .strip_suffix(".service")
+        .or_else(|| rest.strip_suffix(".scope"))
+    else {
+        return false;
+    };
+    let mut parts = stem.split('-');
+    let first = parts.next().unwrap_or("");
+    let Some(kind) = first.chars().next() else {
+        return false;
+    };
+    let num = &first[1..];
+    let ok_first = !num.is_empty()
+        && match kind {
+            'p' | 'u' => num.bytes().all(|b| b.is_ascii_digit()),
+            'r' => num.bytes().all(|b| b.is_ascii_hexdigit()),
+            _ => false,
+        };
+    // only `run-p...` carries an invocation part, `-i<digits>`
+    ok_first
+        && parts.all(|p| {
+            kind == 'p'
+                && p.strip_prefix('i')
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Is a Tentacle update, started at `update_started_ms`, still going on at
@@ -119,18 +167,25 @@ pub fn update_in_progress(update_started_ms: Option<i64>, now_ms: i64) -> bool {
 
 /// FT-1356: is this event the noise a Tentacle update makes? Only two
 /// things, and only for the update window:
-/// - a `collector_stalled` event (the new process is warming up), and
-/// - a `unit_failed` event for a `tentacle*` unit whose result is a stop
-///   timeout or a kill (`'timeout'`, `'signal'`): the old process being
-///   replaced. A Tentacle that fails with its own exit code, and any other
-///   unit, still gets its plan.
+/// - a `collector_stalled` event of the **systemd** collector (its
+///   `systemctl` call times out while the units are being replaced). A stall
+///   fires once, when a collector goes from fine to broken, so any other
+///   collector is not quieted: a disk or docker collector that breaks after
+///   an install would otherwise never be planned.
+/// - a `unit_failed` event for a `tentacle*` unit with result `'timeout'`
+///   that the Tentacle saw right after systemd's own stop-timeout line
+///   (`State 'stop-sigterm' timed out`), so the field `stop_timeout=yes` is
+///   set: the old process being replaced. A start timeout, a crash
+///   (`'signal'`, `'exit-code'`, `'core-dump'`) and any other unit still get
+///   their plan.
 pub fn quiet_for_update(playbook_id: &str, e: &Event) -> bool {
     match playbook_id {
-        "collector_stalled" => true,
+        "collector_stalled" => e.field("collector") == Some("systemd"),
         "unit_failed" => {
             let tentacle = e.unit.as_deref().is_some_and(|u| u.starts_with("tentacle"));
-            let m = e.message.to_ascii_lowercase();
-            tentacle && (m.contains("result 'timeout'") || m.contains("result 'signal'"))
+            tentacle
+                && e.field(FIELD_STOP_TIMEOUT) == Some("yes")
+                && e.message.to_ascii_lowercase().contains("result 'timeout'")
         }
         _ => false,
     }
@@ -240,8 +295,6 @@ pub enum SuppressReason {
     },
     /// Already escalated; waiting for it to be resolved.
     Escalated,
-    /// The event is about a transient `run-*` unit that is gone (FT-1356).
-    TransientUnit,
     /// A Tentacle update is going on and this is the noise it makes
     /// (FT-1356).
     Updating,
@@ -324,10 +377,10 @@ impl Planner {
         self.flows.get(name)
     }
 
-    /// The problem behind `playbook` and `key` is fixed: forget its tries
+    /// The problem behind `playbook` and `key` on `device` is fixed: forget its tries
     /// and cooldown.
-    pub fn resolved(&mut self, playbook: &str, key: &str) {
-        self.state.tracks.remove(&track_key(playbook, key));
+    pub fn resolved(&mut self, playbook: &str, device: &str, key: &str) {
+        self.state.tracks.remove(&track_key(playbook, device, key));
     }
 
     /// The ids of the playbooks an event matches (no state change).
@@ -348,14 +401,6 @@ impl Planner {
                 continue;
             }
             let key = plan_key(pb, event);
-            if event.unit.as_deref().is_some_and(transient_unit) && changes_units(pb) {
-                out.suppressed.push(Suppressed {
-                    playbook: pb.id.clone(),
-                    key,
-                    reason: SuppressReason::TransientUnit,
-                });
-                continue;
-            }
             let started = event
                 .field(FIELD_UPDATE_STARTED_MS)
                 .and_then(|v| v.parse::<i64>().ok());
@@ -372,7 +417,7 @@ impl Planner {
             } else {
                 pb.max_tries
             };
-            let tk = track_key(&pb.id, &key);
+            let tk = track_key(&pb.id, &event.device, &key);
             let track = self.state.tracks.get(&tk).copied();
             if let Some(t) = track {
                 if t.tries > max_tries {
@@ -469,8 +514,10 @@ fn idle(track_key: &str, t: &Track, playbooks: &[Playbook], now_ms: i64) -> bool
     now_ms.saturating_sub(t.last_ms) >= quiet
 }
 
-fn track_key(playbook: &str, key: &str) -> String {
-    format!("{playbook}|{key}")
+/// One planner serves every device, so the device is part of the key: one
+/// device's cooldown or tries never silence another's (FT-1356 review).
+fn track_key(playbook: &str, device: &str, key: &str) -> String {
+    format!("{playbook}|{device}|{key}")
 }
 
 /// The grouping key of a plan.
@@ -564,11 +611,32 @@ fn build_plan(
     // `memory`, or a unit this device does not have, is taken out of the
     // plan (with its `verify:unit_active` for the same name) and the plan
     // is marked blocked with the reason.
-    let bad: BTreeSet<String> = actions
+    let units_why = |u: &str| -> Option<String> {
+        if transient_unit(u) {
+            // the failure is still planned and reported; only the restart
+            // of a job that no longer exists is left out
+            return Some(format!(
+                "{u} is a one-off job (a transient unit that is gone); no restart planned"
+            ));
+        }
+        if !plausible_unit(u) {
+            return Some(format!("{u} is not a known unit; no restart planned"));
+        }
+        match &ctx.units {
+            Units::Unchecked => None,
+            Units::Known(k) if k.contains(u) => None,
+            Units::Known(_) => Some(format!(
+                "{u} is not a known unit (not loaded on this device); no restart planned"
+            )),
+            Units::Unknown => Some(format!(
+                "{u}: this device's unit list is missing or stale; no restart planned"
+            )),
+        }
+    };
+    let bad: BTreeMap<String, String> = actions
         .iter()
         .filter_map(changed_unit)
-        .filter(|u| !plausible_unit(u) || ctx.known_units.as_ref().is_some_and(|k| !k.contains(*u)))
-        .map(str::to_string)
+        .filter_map(|u| units_why(u).map(|w| (u.to_string(), w)))
         .collect();
     if !bad.is_empty() {
         let before = actions.len();
@@ -578,11 +646,9 @@ fn build_plan(
                     .then(|| s.args.get(1).map(String::as_str))
                     .flatten()
             });
-            !target.is_some_and(|t| bad.contains(t))
+            !target.is_some_and(|t| bad.contains_key(t))
         });
-        for u in &bad {
-            blocked.push(format!("{u} is not a known unit; no restart planned"));
-        }
+        blocked.extend(bad.values().cloned());
         let removed = before - actions.len();
         notes.push(format!("{removed} unit steps removed: report only"));
         // Checks that were only there to see the restart worked mean

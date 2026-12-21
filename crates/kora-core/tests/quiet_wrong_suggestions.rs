@@ -9,8 +9,8 @@ use kora_core::Planner;
 use kora_core::detect::Finding;
 use kora_core::pack;
 use kora_core::planner::{
-    FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, PlanContext, SuppressReason, UPDATE_QUIET_MS,
-    plausible_unit,
+    FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, PlanContext, SuppressReason,
+    UPDATE_QUIET_MS, Units, plausible_unit, transient_unit,
 };
 use kora_core::playbook;
 use kora_core::wire::{Event, Severity, Source, WouldHave};
@@ -138,7 +138,7 @@ fn a_playbook_that_names_a_non_unit_has_the_step_taken_out() {
 fn a_unit_this_device_does_not_have_is_taken_out_when_the_units_are_known() {
     let mut p = pack_with_remedy("\"restart_unit:{subject}\"");
     let mut c = ctx(T0);
-    c.known_units = Some(BTreeSet::from(["a.service".to_string()]));
+    c.units = Units::Known(BTreeSet::from(["a.service".to_string()]));
     let w = plan_of(&mut p, &memory_trend("b.service"), &c, "t").unwrap();
     assert!(!changes_a_unit(&w));
     assert!(w.blocked.iter().any(|b| b.contains("b.service")));
@@ -197,37 +197,141 @@ fn what_looks_like_a_unit() {
 // ---------- FT-1356: transient run-* units ----------
 
 #[test]
-fn a_finished_one_off_job_gets_no_restart() {
-    for unit in ["run-p1234-i5678.service", "run-u42.service", "run-r9.scope"] {
+fn only_systemds_own_transient_names_are_one_off_jobs() {
+    for yes in [
+        "run-p1234-i5678.service",
+        "run-p1234-i5678.scope",
+        "run-u42.service",
+        "run-r1a2b3c.scope",
+        "run-r1a2b3c.service",
+    ] {
+        assert!(transient_unit(yes), "{yes}");
+    }
+    for no in [
+        "run-nightly.service",
+        "run-backup-job.service",
+        "runner.service",
+        "run-p.service",
+        "run-pabc.service",
+        "run-u42-i1.service",
+        "run-p1-x2.service",
+        "run-p1234-i5678.timer",
+        "run-.service",
+        "xrun-p1.service",
+    ] {
+        assert!(!transient_unit(no), "{no}");
+    }
+}
+
+#[test]
+fn a_finished_one_off_job_is_reported_once_without_a_restart() {
+    for unit in [
+        "run-p1234-i5678.service",
+        "run-u42.service",
+        "run-r9f.scope",
+    ] {
         let mut p = Planner::starter().unwrap();
         let e = unit_event(unit, &format!("{unit}: Failed with result 'exit-code'."));
-        let out = p.plan(&e, &ctx(T0));
+        let w = plan_of(&mut p, &e, &ctx(T0), "unit_failed").expect("still reported");
+        assert!(!changes_a_unit(&w), "{unit}: {:?}", w.actions);
         assert!(
-            !out.plans.iter().any(changes_a_unit),
-            "{unit}: {:?}",
-            out.plans
+            w.blocked.iter().any(|b| b.contains("one-off job")),
+            "{:?}",
+            w.blocked
         );
-        assert!(
-            !out.plans.iter().any(|w| w.playbook == "unit_failed"),
-            "{unit}"
-        );
-        assert_eq!(
-            why_suppressed(
-                &mut Planner::starter().unwrap(),
-                &e,
-                &ctx(T0),
-                "unit_failed"
-            ),
-            Some(SuppressReason::TransientUnit)
-        );
+        // Reported once for this job: the same job again is inside the cooldown.
+        assert!(plan_of(&mut p, &e, &ctx(T0 + 1000), "unit_failed").is_none());
     }
-    // A real unit with a similar name is still planned.
+    // An admin's own unit that merely starts with run- is a normal unit.
     let mut p = Planner::starter().unwrap();
     let e = unit_event(
-        "runner.service",
-        "runner.service: Failed with result 'exit-code'.",
+        "run-nightly.service",
+        "run-nightly.service: Failed with result 'exit-code'.",
     );
-    assert!(plan_of(&mut p, &e, &ctx(T0), "unit_failed").is_some());
+    let w = plan_of(&mut p, &e, &ctx(T0), "unit_failed").unwrap();
+    assert!(changes_a_unit(&w));
+    assert!(w.blocked.is_empty(), "{:?}", w.blocked);
+}
+
+// ---------- FT-1354: the unit list of the device ----------
+
+#[test]
+fn a_missing_or_stale_unit_list_blocks_the_unit_step_and_says_why() {
+    let mut p = Planner::starter().unwrap();
+    let mut c = ctx(T0);
+    c.units = Units::Unknown;
+    let e = unit_event(
+        "jellyfin.service",
+        "jellyfin.service: Failed with result 'exit-code'.",
+    );
+    let w = plan_of(&mut p, &e, &c, "unit_failed").expect("still reported");
+    assert!(!changes_a_unit(&w), "{:?}", w.actions);
+    assert!(!w.ready());
+    assert!(
+        w.blocked.iter().any(|b| b.contains("missing or stale")),
+        "{:?}",
+        w.blocked
+    );
+}
+
+#[test]
+fn a_failed_unit_that_is_no_longer_loaded_is_reported_without_a_restart() {
+    let mut p = Planner::starter().unwrap();
+    let mut c = ctx(T0);
+    c.units = Units::Known(BTreeSet::from(["other.service".to_string()]));
+    let e = unit_event(
+        "gone.service",
+        "gone.service: Failed with result 'exit-code'.",
+    );
+    let w = plan_of(&mut p, &e, &c, "unit_failed").expect("still reported");
+    assert!(!changes_a_unit(&w));
+    assert!(w.blocked.iter().any(|b| b.contains("not loaded")));
+    // and it is not silent after the tries run out: it escalates as usual
+    let mut t = T0;
+    let mut last = w;
+    for _ in 0..3 {
+        t += 11 * 60_000;
+        last = plan_of(
+            &mut p,
+            &e,
+            &{
+                let mut c = ctx(t);
+                c.units = Units::Known(BTreeSet::new());
+                c
+            },
+            "unit_failed",
+        )
+        .unwrap();
+    }
+    assert!(last.escalated);
+    assert!(last.actions.iter().any(|a| a.verb == "ticket"));
+}
+
+// ---------- FT-1356 review: one planner, many devices ----------
+
+#[test]
+fn one_devices_trend_does_not_silence_another() {
+    let mut p = Planner::starter().unwrap();
+    let on = |dev: &str| {
+        Finding::Trend {
+            metric: "mem_used_pct".into(),
+            subject: "memory".into(),
+            threshold: 95.0,
+            eta_ms: 86_400_000,
+        }
+        .to_event(dev, T0)
+    };
+    let a = plan_of(&mut p, &on("DV-1"), &ctx(T0), "memory_leak_trend").expect("first device");
+    assert_eq!(a.attempt, 1);
+    let b = plan_of(&mut p, &on("DV-2"), &ctx(T0 + 1000), "memory_leak_trend")
+        .expect("the second device is not silenced by the first");
+    assert_eq!(b.attempt, 1, "its own count, not the other device's");
+    // The first device is still inside its own cooldown.
+    assert!(plan_of(&mut p, &on("DV-1"), &ctx(T0 + 2000), "memory_leak_trend").is_none());
+    // Resolving one device leaves the other alone.
+    p.resolved("memory_leak_trend", "DV-1", &a.key);
+    assert!(plan_of(&mut p, &on("DV-1"), &ctx(T0 + 3000), "memory_leak_trend").is_some());
+    assert!(plan_of(&mut p, &on("DV-2"), &ctx(T0 + 4000), "memory_leak_trend").is_none());
 }
 
 // ---------- FT-1356: quiet while the Tentacle is updated ----------
@@ -251,6 +355,13 @@ fn updating(mut e: Event, started_ms: i64) -> Event {
 
 const STOP_TIMEOUT: &str = "tentacle.service: Failed with result 'timeout'.";
 
+/// The device saw systemd's stop-timeout line first and marked the failure.
+fn stop_timeout_event() -> Event {
+    let mut e = unit_event("tentacle.service", STOP_TIMEOUT);
+    e.fields.insert(FIELD_STOP_TIMEOUT.into(), "yes".into());
+    e
+}
+
 #[test]
 fn the_noise_of_a_tentacle_update_is_quiet_for_the_window() {
     let started = T0 - 2 * 60_000; // stalls show about 2 minutes in
@@ -266,7 +377,7 @@ fn the_noise_of_a_tentacle_update_is_quiet_for_the_window() {
         ),
         Some(SuppressReason::Updating)
     );
-    let e = updating(unit_event("tentacle.service", STOP_TIMEOUT), started);
+    let e = updating(stop_timeout_event(), started);
     let mut p = Planner::starter().unwrap();
     assert!(plan_of(&mut p, &e, &ctx(T0), "unit_failed").is_none());
     assert_eq!(
@@ -330,7 +441,7 @@ fn real_faults_during_and_after_an_update_still_show() {
         .is_some()
     );
     // The same noise after the window has ended: reported again by itself.
-    let e = updating(unit_event("tentacle.service", STOP_TIMEOUT), started);
+    let e = updating(stop_timeout_event(), started);
     let late = started + UPDATE_QUIET_MS;
     assert!(
         plan_of(
@@ -400,6 +511,83 @@ fn real_faults_during_and_after_an_update_still_show() {
             &e,
             &ctx(T0),
             "collector_stalled"
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn only_the_systemd_stall_and_only_a_stop_timeout_are_quiet() {
+    let started = T0 - 2 * 60_000;
+    // A stall of any other collector fires once and would never be seen again.
+    for other in ["disk", "smart", "docker", "journal"] {
+        let e = updating(
+            Event::new(
+                DEV,
+                Source::App,
+                T0,
+                Severity::Error,
+                format!("collector {other} stalled: no poll"),
+            )
+            .with_field("collector", other),
+            started,
+        );
+        assert!(
+            plan_of(
+                &mut Planner::starter().unwrap(),
+                &e,
+                &ctx(T0),
+                "collector_stalled"
+            )
+            .is_some(),
+            "{other}"
+        );
+    }
+    // A crash, a start timeout (no stop line before it, so no stop_timeout
+    // field), and a kill signal are all still planned for a new Tentacle.
+    for msg in [
+        "tentacle.service: Failed with result 'signal'.",
+        "tentacle.service: Failed with result 'core-dump'.",
+        "tentacle.service: Failed with result 'timeout'.",
+    ] {
+        let e = updating(unit_event("tentacle.service", msg), started);
+        assert!(
+            plan_of(
+                &mut Planner::starter().unwrap(),
+                &e,
+                &ctx(T0),
+                "unit_failed"
+            )
+            .is_some(),
+            "{msg}"
+        );
+    }
+    // The stop timeout with the device's mark is the one thing that is quiet.
+    let e = updating(stop_timeout_event(), started);
+    assert!(
+        plan_of(
+            &mut Planner::starter().unwrap(),
+            &e,
+            &ctx(T0),
+            "unit_failed"
+        )
+        .is_none()
+    );
+    // And not a 'signal' result even with the mark.
+    let mut e = updating(
+        unit_event(
+            "tentacle.service",
+            "tentacle.service: Failed with result 'signal'.",
+        ),
+        started,
+    );
+    e.fields.insert(FIELD_STOP_TIMEOUT.into(), "yes".into());
+    assert!(
+        plan_of(
+            &mut Planner::starter().unwrap(),
+            &e,
+            &ctx(T0),
+            "unit_failed"
         )
         .is_some()
     );
