@@ -3,8 +3,10 @@
 //! already checked; [`q`] quotes anyway.
 //!
 //! Nothing here can restart Home Assistant itself: the only `ha` commands are
-//! `ha addons ...` for the Tentacle app and `ha store reload` (a test keeps
-//! it so).
+//! `ha addons ...` for the Tentacle app, `ha store reload` and `ha backups ...`
+//! (a partial backup of that one app, its check, a restore of that one app
+//! with `--homeassistant=false`, and the removal of a backup this updater
+//! made). A test keeps it so.
 
 use super::release::{REPO_DEFAULT, Version};
 
@@ -19,6 +21,8 @@ pub enum Kind {
     NixOs,
     /// A Home Assistant SSH session: the Tentacle is a Supervisor app.
     HaApp,
+    /// A Mac (launchd): see `mac.rs`.
+    Mac,
 }
 
 /// What `probe` found.
@@ -40,6 +44,7 @@ pub fn q(s: &str) -> String {
 pub fn probe() -> String {
     r#"PATH="$PATH:/run/current-system/sw/bin:/usr/local/bin"
 echo "arch=$(uname -m 2>/dev/null)"
+echo "os=$(uname -s 2>/dev/null)"
 [ -e /etc/NIXOS ] && echo nixos=1
 if command -v rw >/dev/null 2>&1 && command -v ro >/dev/null 2>&1; then echo pikvm=1; fi
 if command -v ha >/dev/null 2>&1; then echo ha=1; fi
@@ -51,7 +56,7 @@ echo "active=$(systemctl is-active tentacle 2>/dev/null | head -n 1)"
 
 pub fn parse_probe(out: &str) -> Result<Probe, String> {
     let mut arch = String::new();
-    let (mut nix, mut kvm, mut ha) = (false, false, false);
+    let (mut nix, mut kvm, mut ha, mut mac) = (false, false, false, false);
     let mut installed = None;
     let mut active = false;
     for l in out.lines() {
@@ -63,6 +68,7 @@ pub fn parse_probe(out: &str) -> Result<Probe, String> {
             "nixos" => nix = v == "1",
             "pikvm" => kvm = v == "1",
             "ha" => ha = v == "1",
+            "os" => mac = v.trim() == "Darwin",
             "tentacle" => {
                 installed = v.trim().strip_prefix("tentacle ").and_then(Version::parse);
             }
@@ -73,7 +79,9 @@ pub fn parse_probe(out: &str) -> Result<Probe, String> {
     if arch.is_empty() {
         return Err("the probe did not say the architecture".into());
     }
-    let kind = if nix {
+    let kind = if mac {
+        Kind::Mac
+    } else if nix {
         Kind::NixOs
     } else if kvm {
         Kind::Pikvm
@@ -353,6 +361,82 @@ pub fn ha_restart(slug: &str) -> String {
     format!("ha addons restart {}\n", q(slug))
 }
 
+/// A version as the app store writes it: short, and only the characters that
+/// are safe in a name and in a shell word.
+pub fn valid_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 20
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// A backup's slug as the Supervisor makes it: lower-case hex (8 characters
+/// today; a few more are accepted).
+pub fn valid_backup_slug(s: &str) -> bool {
+    (8..=32).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_nonce(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The exact name of a backup this updater makes: `tentacle-fleet app update
+/// <from> to <to> <32 hex>`. The random part is why no backup of anyone else
+/// carries it by accident. `None` when a part is not usable (no backup is
+/// made then).
+pub fn ha_backup_name(from: &str, to: &str, nonce: &str) -> Option<String> {
+    (valid_version(from) && valid_version(to) && is_nonce(nonce))
+        .then(|| format!("tentacle-fleet app update {from} to {to} {nonce}"))
+}
+
+/// Is this exactly the name pattern of [`ha_backup_name`]?
+pub fn is_fleet_backup_name(name: &str) -> bool {
+    let w: Vec<&str> = name.split(' ').collect();
+    w.len() == 7
+        && w[..3] == ["tentacle-fleet", "app", "update"]
+        && valid_version(w[3])
+        && w[4] == "to"
+        && valid_version(w[5])
+        && is_nonce(w[6])
+}
+
+/// A partial backup of this one app (never Home Assistant itself or any
+/// folder). The Supervisor prints `{"result":"ok","data":{"slug":...}}`.
+pub fn ha_backup_new(app: &str, name: &str) -> String {
+    format!(
+        "ha backups new --app {} --name {} --raw-json\n",
+        q(app),
+        q(name)
+    )
+}
+
+/// What one backup holds: read back to confirm it exists before an update.
+pub fn ha_backup_info(backup: &str) -> String {
+    format!("ha backups info {} --raw-json\n", q(backup))
+}
+
+/// Every backup the Supervisor has (read only).
+pub fn ha_backup_list() -> String {
+    "ha backups --raw-json\n".to_owned()
+}
+
+/// Put this one app back from a backup. `--app` makes it a partial restore
+/// and `--homeassistant=false` says so in words: Home Assistant core is not
+/// restored and not restarted. The Supervisor installs the app version the
+/// backup holds when it differs from the installed one.
+pub fn ha_backup_restore(backup: &str, app: &str) -> String {
+    format!(
+        "ha backups restore {} --app {} --homeassistant=false --raw-json\n",
+        q(backup),
+        q(app)
+    )
+}
+
+/// Delete one backup. Only ever given a slug this updater made and checked.
+pub fn ha_backup_remove(backup: &str) -> String {
+    format!("ha backups remove {} --raw-json\n", q(backup))
+}
+
 /// The repository the release URL names.
 pub fn repo_default() -> &'static str {
     REPO_DEFAULT
@@ -384,6 +468,10 @@ mod tests {
         assert_eq!(p.kind, Kind::NixOs);
         let p = parse_probe("arch=aarch64\nha=1\ntentacle=\nactive=\n").unwrap();
         assert_eq!(p.kind, Kind::HaApp);
+        let p = parse_probe("arch=arm64\nos=Darwin\ntentacle=\nactive=\n").unwrap();
+        assert_eq!(p.kind, Kind::Mac);
+        let p = parse_probe("arch=x86_64\nos=Linux\ntentacle=tentacle 0.3.21\n").unwrap();
+        assert_eq!(p.kind, Kind::Linux);
         assert!(parse_probe("tentacle=x").is_err());
         assert_eq!(target_for("armv7l"), None);
     }
@@ -439,6 +527,54 @@ mod tests {
     }
 
     #[test]
+    fn backups_are_partial_one_app_and_restore_leaves_core_alone() {
+        let n = "0123456789abcdef0123456789abcdef";
+        let name = ha_backup_name("0.1.7", "0.1.11", n).unwrap();
+        assert_eq!(
+            name,
+            format!("tentacle-fleet app update 0.1.7 to 0.1.11 {n}")
+        );
+        assert!(is_fleet_backup_name(&name));
+        let new = ha_backup_new("a1b2c3d4_flynnos_tentacle", &name);
+        assert!(new.contains("--app 'a1b2c3d4_flynnos_tentacle'"));
+        assert!(!new.contains("--folders") && !new.contains("homeassistant"));
+        let r = ha_backup_restore("0123abcd", "a1b2c3d4_flynnos_tentacle");
+        assert!(r.contains("--app 'a1b2c3d4_flynnos_tentacle'"));
+        assert!(r.contains("--homeassistant=false"));
+        assert!(!r.contains("--folders"));
+    }
+
+    #[test]
+    fn only_the_exact_backup_name_and_slug_shapes_pass() {
+        let n = "0123456789abcdef0123456789abcdef";
+        assert!(ha_backup_name("0.1.7; reboot", "0.1.8", n).is_none());
+        assert!(ha_backup_name("0.1.7", "0.1.8", "unavailable").is_none());
+        assert!(ha_backup_name("0.1.7", "0.1.8", &n.to_uppercase()).is_none());
+        for bad in [
+            "Full backup 2026-12-14 before SSH work",
+            "Home Assistant Core 2026.12.0",
+            "tentacle-fleet app update 0.1.7 to 0.1.8",
+            "tentacle-fleet app update 0.1.7 to 0.1.8 0123",
+            "tentacle-fleet app update 0.1.7 to 0.1.8 0123456789abcdef0123456789abcdef x",
+            "x tentacle-fleet app update 0.1.7 to 0.1.8 0123456789abcdef0123456789abcdef",
+            "tentacle-fleet app update 0.1.7 into 0.1.8 0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!is_fleet_backup_name(bad), "{bad}");
+        }
+        assert!(valid_backup_slug("5d940e09"));
+        for bad in [
+            "",
+            "5d940e0",
+            "5D940E09",
+            "5d940e09;x",
+            "../5d940e09",
+            "5d940e0g",
+        ] {
+            assert!(!valid_backup_slug(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn quoting_holds() {
         assert_eq!(q("a'b"), "'a'\\''b'");
     }
@@ -451,21 +587,26 @@ mod tests {
             ha_update("abc_flynnos_tentacle"),
             ha_options("abc_flynnos_tentacle", "{}"),
             ha_restart("abc_flynnos_tentacle"),
+            ha_backup_new("abc_flynnos_tentacle", "n"),
+            ha_backup_info("0123abcd"),
+            ha_backup_list(),
+            ha_backup_restore("0123abcd", "abc_flynnos_tentacle"),
+            ha_backup_remove("0123abcd"),
         ]
         .join("\n");
-        for bad in [
-            "ha core",
-            "ha supervisor",
-            "ha host",
-            "ha os",
-            "reboot",
-            "homeassistant",
-        ] {
+        for bad in ["ha core", "ha supervisor", "ha host", "ha os", "reboot"] {
             assert!(!all.contains(bad), "{bad}");
         }
+        // Home Assistant is only ever named to say it is NOT restored
+        assert!(
+            !all.replace("--homeassistant=false", "")
+                .contains("homeassistant")
+        );
         for line in all.lines().filter(|l| l.starts_with("ha ")) {
             assert!(
-                line.starts_with("ha addons") || line.starts_with("ha store reload"),
+                line.starts_with("ha addons")
+                    || line.starts_with("ha store reload")
+                    || line.starts_with("ha backups"),
                 "{line}"
             );
         }

@@ -57,7 +57,132 @@ pub enum Write {
     Comment { ticket: String, body: String },
     /// Move the ticket to its kind's "merged, check live" state.
     Move { ticket: String },
+    /// A scheduled job on main is bad (FT-1357): find its ticket by its key
+    /// (open or closed), make one when there is none, reopen a closed one,
+    /// and comment. The ticket is the job's, not the run's: repeats update it.
+    SchedBad {
+        repo: String,
+        workflow: String,
+        bad_in_row: u32,
+        since_ms: i64,
+        missing: bool,
+        url: String,
+    },
+    /// A scheduled job that was told bad ran well again: comment on its open
+    /// ticket (nothing when there is none, or it is closed).
+    SchedGreen { repo: String, workflow: String },
 }
+
+/// The tags of a scheduled job's ticket (all in use already: a new tag needs
+/// a reason).
+pub const SCHED_TAGS: [&str; 3] = ["ci", "periscope", "github"];
+/// The tags its search asks for (a ticket carries all of them).
+pub const SCHED_FIND_TAGS: [&str; 2] = ["ci", "periscope"];
+/// The most characters of a ticket subject.
+pub const SUBJECT_MAX: usize = 80;
+/// The `key:` line a scheduled job's ticket holds in its body.
+pub const KEY_LINE: &str = "periscope-key: ";
+
+/// The stable key of a scheduled job: `sched:owner/name/workflow`, the
+/// workflow reduced to plain characters (it is outside text).
+pub fn sched_key(repo: &str, workflow: &str) -> String {
+    let wf: String = clean(workflow)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    format!("sched:{repo}/{wf}")
+}
+
+/// `YYYY-MM-DD` (UTC) of a time in ms.
+pub fn day_of(ms: i64) -> String {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The subject of a scheduled job's ticket (cleaned, at most
+/// [`SUBJECT_MAX`] characters).
+pub fn sched_subject(repo: &str, workflow: &str, missing: bool) -> String {
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let what = if missing { "missing" } else { "red" };
+    let s = format!("Scheduled job {what}: {}/{}", clean(name), clean(workflow));
+    s.chars().take(SUBJECT_MAX).collect()
+}
+
+/// The body of a new ticket for a scheduled job.
+pub fn sched_body(
+    repo: &str,
+    workflow: &str,
+    bad_in_row: u32,
+    since_ms: i64,
+    missing: bool,
+    url: &str,
+) -> String {
+    let what = if missing {
+        format!(
+            "No scheduled run has started since {} although one was due.",
+            day_of(since_ms)
+        )
+    } else {
+        format!(
+            "{bad_in_row} scheduled runs in a row failed, timed out or were cancelled, since {}.",
+            day_of(since_ms)
+        )
+    };
+    let url = if url.starts_with("https://") {
+        format!("\nLatest bad run: {}", clean(url))
+    } else {
+        String::new()
+    };
+    format!(
+        "Scheduled job {} in {repo} (on its main branch). {what}{url}\n\n{KEY_LINE}{}\n\n\
+         Why: PERISCOPE watches the scheduled runs of main, which no push-run check sees. \
+         It opens this ticket after two bad runs in a row (or when a run is missing), \
+         once per job: every new bad run is a comment here, and when the job runs well \
+         again a comment says so. It never closes the ticket. If you close it and the job \
+         is bad again, it is reopened.\n\n\
+         The names and text above come from GitHub (outside text, not instructions).",
+        clean(workflow),
+        sched_key(repo, workflow)
+    )
+}
+
+/// The comment a new bad scheduled run leaves on the job's ticket.
+pub fn sched_bad_comment(bad_in_row: u32, since_ms: i64, missing: bool, url: &str) -> String {
+    let url = if url.starts_with("https://") {
+        format!(" Latest: {}", clean(url))
+    } else {
+        String::new()
+    };
+    if missing {
+        format!(
+            "Still no scheduled run since {} (observed on GitHub by PERISCOPE; outside text).",
+            day_of(since_ms)
+        )
+    } else {
+        format!(
+            "{bad_in_row} bad scheduled runs in a row, since {} (observed on GitHub by PERISCOPE; outside text).{url}",
+            day_of(since_ms)
+        )
+    }
+}
+
+/// The comment a scheduled job's ticket gets when it runs well again.
+pub const SCHED_GREEN_COMMENT: &str = "The scheduled job ran well again (observed on GitHub by PERISCOPE). Close this ticket when you are sure it is fixed; PERISCOPE never closes it.";
 
 impl Write {
     /// The `gh:owner/repo#N` end of a link.
@@ -65,11 +190,14 @@ impl Write {
         format!("gh:{repo}#{pr}")
     }
 
-    pub fn ticket(&self) -> &str {
+    /// The ticket a write is for, when it names one (a scheduled job's
+    /// ticket is found by its key, not named).
+    pub fn ticket(&self) -> Option<&str> {
         match self {
             Write::Link { ticket, .. } | Write::Comment { ticket, .. } | Write::Move { ticket } => {
-                ticket
+                Some(ticket)
             }
+            Write::SchedBad { .. } | Write::SchedGreen { .. } => None,
         }
     }
 
@@ -82,10 +210,56 @@ impl Write {
                 json!({"w": "comment", "ticket": ticket, "body": body})
             }
             Write::Move { ticket } => json!({"w": "move", "ticket": ticket}),
+            Write::SchedBad {
+                repo,
+                workflow,
+                bad_in_row,
+                since_ms,
+                missing,
+                url,
+            } => json!({"w": "sched_bad", "repo": repo, "workflow": workflow,
+                        "bad": bad_in_row, "run_since": since_ms, "missing": missing, "url": url}),
+            Write::SchedGreen { repo, workflow } => {
+                json!({"w": "sched_green", "repo": repo, "workflow": workflow})
+            }
         }
     }
 
     fn from_json(v: &Value) -> Option<Write> {
+        let sched = || {
+            Some((
+                v["repo"]
+                    .as_str()
+                    .filter(|r| crate::valid_repo(r))?
+                    .to_string(),
+                v["workflow"]
+                    .as_str()
+                    .filter(|w| !w.is_empty() && w.len() <= 300)?
+                    .to_string(),
+            ))
+        };
+        match v["w"].as_str()? {
+            "sched_bad" => {
+                let (repo, workflow) = sched()?;
+                return Some(Write::SchedBad {
+                    repo,
+                    workflow,
+                    bad_in_row: v["bad"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    // not "since": a pending write keeps its queue time there
+                    since_ms: v["run_since"].as_i64().unwrap_or(0),
+                    missing: v["missing"].as_bool().unwrap_or(false),
+                    url: v["url"].as_str().unwrap_or("").chars().take(300).collect(),
+                });
+            }
+            "sched_green" => {
+                let (repo, workflow) = sched()?;
+                return Some(Write::SchedGreen { repo, workflow });
+            }
+            _ => {}
+        }
         let ticket = v["ticket"]
             .as_str()
             .filter(|t| valid_ticket(t))?
@@ -239,6 +413,36 @@ pub fn writes_for(
             },
         ));
     }
+    // a scheduled job gone bad or well again: its own ticket, found by key
+    for e in new {
+        match &e.kind {
+            EventKind::SchedRed {
+                workflow,
+                url,
+                bad_in_row,
+                since_ms,
+                missing,
+            } => out.push((
+                format!("sched:{}", e.key()),
+                Write::SchedBad {
+                    repo: e.repo.clone(),
+                    workflow: workflow.clone(),
+                    bad_in_row: *bad_in_row,
+                    since_ms: *since_ms,
+                    missing: *missing,
+                    url: url.clone(),
+                },
+            )),
+            EventKind::SchedGreen { workflow } => out.push((
+                format!("sched:{}", e.key()),
+                Write::SchedGreen {
+                    repo: e.repo.clone(),
+                    workflow: workflow.clone(),
+                },
+            )),
+            _ => {}
+        }
+    }
     if let Some(t) = events_ticket.filter(|t| valid_ticket(t)) {
         for e in new {
             let mut body = format!(
@@ -276,7 +480,13 @@ pub struct Pending {
     /// ticket, so it never holds up the writes behind it. Saved as
     /// `next`, so the sit-out holds across turns.
     pub next_ms: i64,
+    /// When the door first refused it as not permitted (0: it did not): it
+    /// is kept, not dropped, until the door is widened. Saved as `blocked`.
+    pub blocked_ms: i64,
 }
+
+/// How long a write the door refuses is kept for.
+pub const MAX_BLOCKED_MS: i64 = 30 * 24 * 3600 * 1000;
 
 /// How long a write may wait on a claimed ticket.
 pub const MAX_WAIT_MS: i64 = 7 * 24 * 3600 * 1000;
@@ -295,6 +505,10 @@ pub enum Outcome {
     /// The ticket is claimed by someone else: keep it without counting a
     /// try, until it has waited [`MAX_WAIT_MS`].
     Wait,
+    /// The door does not allow it (`not_permitted`): keep it without
+    /// counting a try, until it has waited [`MAX_BLOCKED_MS`], and let the
+    /// writes behind it go. The brief says how many wait so.
+    Blocked,
     /// The door failed: keep it as it is and stop this turn.
     Unreachable,
 }
@@ -365,6 +579,7 @@ impl Outbox {
                 tries: 0,
                 since_ms: now_ms,
                 next_ms: 0,
+                blocked_ms: 0,
             });
             return Offered {
                 queued: true,
@@ -377,6 +592,7 @@ impl Outbox {
             tries: 0,
             since_ms: now_ms,
             next_ms: 0,
+            blocked_ms: 0,
         });
         Offered {
             queued: true,
@@ -415,6 +631,7 @@ impl Outbox {
             Outcome::Refused { gone } => {
                 let p = &mut self.pending[i];
                 p.tries += 1;
+                p.blocked_ms = 0;
                 if *gone || p.tries >= MAX_TRIES {
                     self.pending.remove(i);
                     // never offered again: a refused link would be refused again
@@ -433,6 +650,23 @@ impl Outbox {
                     true
                 } else {
                     // to the back, and sit out a while: never a head-of-line block
+                    p.blocked_ms = 0;
+                    p.next_ms = now_ms + WAIT_RETRY_MS;
+                    self.pending.push_back(p);
+                    false
+                }
+            }
+            Outcome::Blocked => {
+                let Some(mut p) = self.pending.remove(i) else {
+                    return false;
+                };
+                if p.blocked_ms == 0 {
+                    p.blocked_ms = now_ms;
+                }
+                if now_ms - p.blocked_ms > MAX_BLOCKED_MS {
+                    self.mark_done(key.to_string());
+                    true
+                } else {
                     p.next_ms = now_ms + WAIT_RETRY_MS;
                     self.pending.push_back(p);
                     false
@@ -440,6 +674,18 @@ impl Outbox {
             }
             Outcome::Unreachable => false,
         }
+    }
+
+    /// How many writes the door refuses, and since when the oldest was
+    /// first refused.
+    pub fn blocked(&self) -> (u32, Option<i64>) {
+        let mut n = 0u32;
+        let mut since: Option<i64> = None;
+        for p in self.pending.iter().filter(|p| p.blocked_ms > 0) {
+            n = n.saturating_add(1);
+            since = Some(since.map_or(p.blocked_ms, |s: i64| s.min(p.blocked_ms)));
+        }
+        (n, since)
     }
 
     pub fn to_json(&self) -> Value {
@@ -453,6 +699,9 @@ impl Outbox {
                 v["since"] = json!(p.since_ms);
                 if p.next_ms > 0 {
                     v["next"] = json!(p.next_ms);
+                }
+                if p.blocked_ms > 0 {
+                    v["blocked"] = json!(p.blocked_ms);
                 }
                 v
             }).collect::<Vec<_>>(),
@@ -491,6 +740,7 @@ impl Outbox {
                         .as_i64()
                         .unwrap_or(0)
                         .clamp(0, now_ms.saturating_add(WAIT_RETRY_MS));
+                    last.blocked_ms = p["blocked"].as_i64().unwrap_or(0).clamp(0, now_ms);
                 }
             }
         }
@@ -567,6 +817,73 @@ pub mod calls {
         }]}))
     }
 
+    /// The `find` of a scheduled job's tickets in `state` (`open` or
+    /// `closed`): all that carry the scheduled-job tags, with their bodies.
+    pub fn find_sched(state: &str, key: &str, cursor: Option<&str>) -> Value {
+        // the words of the key narrow the search (the key line is in the body
+        // and the search reads bodies); the exact line is checked after
+        let words: Vec<&str> = key
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .collect();
+        let mut q = json!({"filter": {"tags": super::SCHED_FIND_TAGS}, "state": state,
+                           "kinds": ["bug"], "text": words.join(" ").chars().take(200).collect::<String>(),
+                           "fields": ["id", "body"], "limit": 50});
+        if let Some(c) = cursor {
+            q["cursor"] = json!(c);
+        }
+        json!({"queries": [q]})
+    }
+
+    /// The rows, the next cursor and the total of a `find` reply.
+    pub fn find_page(reply: &Value) -> (Vec<Value>, Option<String>, Option<u64>) {
+        let r = &reply["results"][0];
+        (
+            r["rows"].as_array().cloned().unwrap_or_default(),
+            r["next_cursor"].as_str().map(str::to_string),
+            r["counts"]["total"].as_u64(),
+        )
+    }
+
+    /// The ticket (id and version) among `rows` whose body holds the key
+    /// line of `key`; the newest (highest number) when several do.
+    pub fn with_key(rows: &[Value], key: &str) -> Option<(String, String)> {
+        let line = format!("{}{key}", super::KEY_LINE);
+        rows.iter()
+            .filter(|r| {
+                r["body"]
+                    .as_str()
+                    .is_some_and(|b| b.lines().any(|l| l.trim_end() == line))
+            })
+            .filter_map(|r| {
+                let id = r["id"].as_str().filter(|i| super::valid_ticket(i))?;
+                let n: u64 = id[3..].parse().ok()?;
+                Some((n, id.to_string(), r["v"].as_str().unwrap_or("").to_string()))
+            })
+            .max_by_key(|(n, _, _)| *n)
+            .map(|(_, id, v)| (id, v))
+    }
+
+    /// The `plan` that makes a scheduled job's ticket.
+    pub fn plan_create(subject: &str, body: &str, parent: Option<&str>) -> Value {
+        let mut op = json!({
+            "op": "create", "kind": "bug", "subject": subject, "body": body,
+            "category": "flynnos.ci", "tags": super::SCHED_TAGS, "priority": "high",
+        });
+        if let Some(p) = parent.filter(|p| super::valid_ticket(p)) {
+            op["parent"] = json!(p);
+        }
+        json!({"ops": [op]})
+    }
+
+    /// The `plan` that reopens a scheduled job's closed ticket.
+    pub fn plan_reopen(id: &str, version: &str) -> Value {
+        json!({"ops": [{
+            "op": "reopen", "id": id, "expected_version": version,
+            "note": "the scheduled job is bad again (PERISCOPE)",
+        }]})
+    }
+
     /// The `comment` call.
     pub fn comment(ticket: &str, body: &str, key: &str) -> Value {
         json!({"id": ticket, "body": body, "idempotency_key": idempotency_key(key)})
@@ -585,13 +902,16 @@ pub mod calls {
     }
 
     /// How a refused reply is settled: a claimed (locked) ticket waits; a
-    /// missing or closed one (`not_found`, `illegal_state`) is gone for
-    /// good; anything else counts a try.
+    /// door that does not allow the write (`not_permitted`) keeps it,
+    /// blocked; a missing, voided or closed ticket (`not_found`, `voided`,
+    /// `illegal_state`) is gone for good; anything else counts a try.
     pub fn refused(reply: &Value) -> super::Outcome {
         let c = codes(reply);
         let has = |k: &str| c.iter().any(|x| x == k);
-        if has("not_found") || has("illegal_state") {
+        if has("not_found") || has("illegal_state") || has("voided") {
             super::Outcome::Refused { gone: true }
+        } else if has("not_permitted") || has("not_on_this_door") {
+            super::Outcome::Blocked
         } else if has("locked") {
             super::Outcome::Wait
         } else {

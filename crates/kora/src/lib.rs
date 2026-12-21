@@ -37,6 +37,7 @@
 
 pub mod batch;
 pub mod config;
+pub mod digest;
 pub mod engine;
 pub mod enrol;
 pub mod explain;
@@ -192,6 +193,9 @@ struct Saved {
     raw_dropped: DayCount,
     #[serde(default)]
     raw_cap_day: Option<i64>,
+    /// The last time a tick ran: how long Kora was down is measured from it.
+    #[serde(default)]
+    alive_ms: Option<i64>,
 }
 
 /// One device's rate window. Kept across a restart, so a device that was
@@ -263,6 +267,9 @@ struct Inner {
     /// Ticket writes that failed, per fingerprint: (failures in a row, not
     /// before this time). Memory only (FT-991).
     ticket_retry: BTreeMap<String, (u32, i64)>,
+    /// The time of the last tick (saved, so a restart knows how long Kora
+    /// was away).
+    alive_ms: i64,
 }
 
 /// Kora.
@@ -437,13 +444,17 @@ impl Kora {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let mut hb = saved.hb;
-        // after a restart every device gets a fresh window before it can
-        // read as silent: ARCADE being away is not the device's fault
-        // (a sleepy device keeps its real last-seen time: its days-long
-        // clock is not reset by a restart of ARCADE)
+        // Kora's own downtime is not a device's silence: each device's last
+        // heartbeat moves forward by the time Kora was away, and no more. A
+        // restart never resets it, so restarts one after another cannot hold
+        // a real alarm back (FT-1364). A sleepy device keeps its real last-seen
+        // time: its days-long clock is not touched by a restart of ARCADE.
+        let downtime = saved
+            .alive_ms
+            .map_or(0, |a| now_ms.saturating_sub(a).max(0));
         for (d, h) in hb.iter_mut() {
             if !cfg.sleepy_devices.contains(d) {
-                h.last_ms = h.last_ms.max(now_ms);
+                h.last_ms = h.last_ms.saturating_add(downtime).min(now_ms);
             }
         }
         let lab_results = lab::load_results(&dir.join(LAB));
@@ -469,6 +480,9 @@ impl Kora {
                 }
             })
             .collect();
+        for w in real.open_warnings.iter().chain(lab.open_warnings.iter()) {
+            log(Level::Warn, w);
+        }
         let kora = Kora {
             cfg,
             dir: dir.to_path_buf(),
@@ -499,6 +513,7 @@ impl Kora {
                 raw_dropped: saved.raw_dropped,
                 raw_cap_day: saved.raw_cap_day,
                 ticket_retry: BTreeMap::new(),
+                alive_ms: now_ms,
             }),
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
@@ -536,6 +551,7 @@ impl Kora {
             rollup_id: g.rollup_id.clone(),
             raw_dropped: g.raw_dropped,
             raw_cap_day: g.raw_cap_day,
+            alive_ms: Some(g.alive_ms),
         };
         if let Ok(bytes) = serde_json::to_vec(&saved)
             && let Err(e) = files::write_atomic(&self.dir.join("kora.json"), &bytes)
@@ -895,14 +911,15 @@ impl Kora {
                 };
                 t.incidents.remove(&k);
             }
-            let (n_inc, n_ev) = (t.incidents.len(), t.events());
+            // a reopened incident is one id seen again: count each return
+            let (n_inc, n_ev) = (t.incidents.len() + rec.reopens as usize, t.events());
             let job = self.ticket_job(g, &rec, n_inc, n_ev);
             g.outbox.insert(rec.fingerprint.clone(), job);
         }
         // a sleepy device's silence never reaches the phone (its incident
-        // is high, not urgent)
+        // is high, not urgent). A cross-device incident pages only when it
+        // is urgent, which only the shared-cause classes are (FT-1365).
         let urgent = rec.urgency == Urgency::Urgent
-            || (rec.kind == IncidentKind::Cross && rec.urgency >= Urgency::High)
             || (rec.kind == IncidentKind::Silence
                 && !rec
                     .devices
@@ -972,6 +989,12 @@ impl Kora {
             utc_time(rec.opened_ms),
             utc_time(rec.last_ms)
         ));
+        if rec.reopens > 0 {
+            body.push_str(&format!(
+                "- Came back after closing: {} time(s)\n",
+                rec.reopens
+            ));
+        }
         if let Some(s) = &rec.cause.suspect {
             body.push_str(&format!("- Suspect: {}\n", enrol_safe(s, 120)));
         }
@@ -1067,13 +1090,29 @@ impl Kora {
                         now_ms,
                     )
                 };
-                if overdue && !h.silent {
+                // a device marked sleepy after its silence opened (or that
+                // spoke into a restart) is not overdue now: the old silence
+                // closes (FT-1364)
+                let stale_silence = sleepy && h.silent && !overdue;
+                if stale_silence {
+                    h.silent = false;
+                }
+                let open_now = overdue && !h.silent;
+                if open_now {
                     h.silent = true;
-                    let (last, interval) = (h.last_ms, h.interval_ms);
-                    if let Some(id) = g.real.open_silence(&dev, now_ms, last, interval, sleepy) {
-                        self.log(Level::Warn, &format!("kora: {dev} went silent ({id})"));
-                        self.consider(&mut g, &id, now_ms);
-                    }
+                }
+                let (last, interval) = (h.last_ms, h.interval_ms);
+                if stale_silence && let Some(id) = g.real.close_silence(&dev, now_ms) {
+                    self.log(
+                        Level::Info,
+                        &format!("kora: {dev} is marked sleepy, its silence closed ({id})"),
+                    );
+                }
+                if open_now
+                    && let Some(id) = g.real.open_silence(&dev, now_ms, last, interval, sleepy)
+                {
+                    self.log(Level::Warn, &format!("kora: {dev} went silent ({id})"));
+                    self.consider(&mut g, &id, now_ms);
                 }
             }
             for id in g.real.close_stale(now_ms) {
@@ -1095,6 +1134,7 @@ impl Kora {
             } else {
                 Vec::new()
             };
+            g.alive_ms = now_ms;
             self.save(&g);
             jobs
         };

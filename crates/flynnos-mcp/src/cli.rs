@@ -57,7 +57,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--join] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST]] [--shortcut card|capture]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--join] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST [--limit OP:name=value:...]...]] [--shortcut card|capture]";
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -120,6 +120,7 @@ where
     }
     let mut agent_flag = false;
     let (mut allow_tools, mut allow_ops): (Option<String>, Option<String>) = (None, None);
+    let mut limits: Vec<String> = Vec::new();
     let mut a = args.into_iter();
     while let Some(f) = a.next() {
         let mut val = |n: &str| a.next().ok_or_else(|| format!("{n} needs a value"));
@@ -183,6 +184,7 @@ where
             "--allow-ops" if allow_ops.is_some() => {
                 return Err("--allow-ops is given twice; give one list".into());
             }
+            "--limit" => limits.push(val("--limit")?),
             "--allow-tools" => allow_tools = Some(val("--allow-tools")?),
             "--allow-ops" => allow_ops = Some(val("--allow-ops")?),
             "--shortcut" if o.shortcut.is_some() => {
@@ -196,8 +198,13 @@ where
     o.allow = match (allow_tools, allow_ops) {
         (None, None) => None,
         (None, Some(_)) => return Err("--allow-ops needs --allow-tools".into()),
-        (Some(t), ops) => Some(crate::hub::allow::AllowSpec::parse(&t, ops.as_deref())?),
+        (Some(t), ops) => {
+            Some(crate::hub::allow::AllowSpec::parse(&t, ops.as_deref())?.with_limits(&limits)?)
+        }
     };
+    if o.allow.is_none() && !limits.is_empty() {
+        return Err("--limit needs --allow-tools and --allow-ops".into());
+    }
     // the shared service serves many clients: a door narrows its own
     // connection (each client's list travels in its hello), never the hub
     if o.shortcut.is_some() {

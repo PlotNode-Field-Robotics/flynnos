@@ -373,6 +373,7 @@ mod tests {
         for p in ok.paths() {
             assert!(path_ok(&p), "{p}");
         }
+        assert!(path_ok(&ok.sched_path()), "{}", ok.sched_path());
         for p in [
             "/user",
             "https://evil.example/repos/x",
