@@ -114,6 +114,7 @@ in
         AmbientCapabilities = [ "CAP_SYSLOG" ];
         CapabilityBoundingSet = [ "CAP_SYSLOG" ];
         # Measured limits, see dist/tentacle.service (FT-1109).
+        MemoryHigh = "112M";
         MemoryMax = "128M";
         MemorySwapMax = 0;
         CPUQuota = "25%";

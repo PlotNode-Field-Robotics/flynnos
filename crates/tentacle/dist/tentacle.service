@@ -53,6 +53,9 @@ CapabilityBoundingSet=CAP_SYSLOG
 # 100 ms periods). At the old limits it sat at its memory cap and in swap,
 # and a `systemctl` it started could wait longer than its own 20 s limit.
 # 128M leaves room above the peak; no swap, so it never runs from the disk.
+# MemoryHigh makes the kernel reclaim and slow it down before the hard cap
+# kills it.
+MemoryHigh=112M
 MemoryMax=128M
 MemorySwapMax=0
 CPUQuota=25%

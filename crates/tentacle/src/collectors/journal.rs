@@ -281,6 +281,8 @@ const FAILURE_WORDS: &[&str] = &[
     "fatal",
     "segfault",
     "segmentation",
+    "terminated",
+    "died",
     "out of memory",
     "unauthorized",
     "forbidden",
@@ -334,6 +336,17 @@ fn nonzero_exit(lower: &str) -> bool {
     false
 }
 
+/// A Python traceback frame: `File "...", line N`. It is part of an error
+/// that was already named by its other lines, so it stays with it.
+fn python_frame(lower: &str) -> bool {
+    let t = lower.trim_start();
+    let Some(rest) = t.strip_prefix("file \"") else {
+        return false;
+    };
+    rest.split_once("\", line ")
+        .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Does the text name a failure? A line from the error stream that does
 /// stays an error even when it names no level. Beyond the words in
 /// [`NEVER_DROP`] and [`FAILURE_WORDS`]: whole phrases (a port in use, too
@@ -348,6 +361,7 @@ pub fn names_a_failure(msg: &str) -> bool {
         .chain(FAILURE_PHRASES)
         .any(|w| lower.contains(w))
         || nonzero_exit(&lower)
+        || python_frame(&lower)
     {
         return true;
     }

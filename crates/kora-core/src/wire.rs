@@ -272,7 +272,12 @@ impl Event {
 
     /// Add a field. Fields do not change the fingerprint.
     pub fn with_field(mut self, key: impl Into<String>, value: impl Into<String>) -> Event {
-        self.fields.insert(key.into(), value.into());
+        let key = key.into();
+        let scope = key == "unit_scope";
+        self.fields.insert(key, value.into());
+        if scope {
+            self.refresh_fingerprint();
+        }
         self
     }
 
@@ -284,6 +289,18 @@ impl Event {
             .as_deref()
             .or(self.container.as_deref())
             .unwrap_or("");
+        // A unit of a user's own systemd manager is not the system unit of
+        // the same name (FT-1369): its scope is part of who it is, so the
+        // two never fold into one dedup window or one incident. System and
+        // scope-less events keep the fingerprints they always had.
+        let scoped;
+        let who = match self.fields.get("unit_scope").map(String::as_str) {
+            Some(s) if s != "system" && !s.is_empty() => {
+                scoped = format!("{who}@{s}");
+                scoped.as_str()
+            }
+            _ => who,
+        };
         self.fingerprint = fingerprint(&self.device, self.source, what, who);
     }
 

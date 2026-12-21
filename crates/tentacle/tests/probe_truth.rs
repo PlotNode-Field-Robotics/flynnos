@@ -574,6 +574,9 @@ fn real_failure_wording_keeps_a_level_less_error_line_an_error() {
         "goroutine 1 [running]:",
         "thread main stack backtrace:",
         "java.lang.NullPointerException",
+        "worker 7 terminated unexpectedly",
+        "the child process died",
+        "  File \"/app/main.py\", line 42, in run",
     ] {
         let e = parse(docker_line(m, "3"));
         assert_eq!(e.severity, Severity::Error, "{m}");
@@ -752,4 +755,39 @@ fn the_names_in_a_summary_are_few() {
     }
     let out = r.flush("DV-0", 70_000, false);
     assert!(out[0].message.contains("+3 more"), "{}", out[0].message);
+}
+
+#[test]
+fn a_user_failure_does_not_swallow_the_system_failure_that_follows() {
+    // One pipeline, one 30 s dedup window, the same unit and the same text:
+    // the user's unit fails first, then the real system unit.
+    let failed = |scope: &str| {
+        Event::new(
+            "DV-0",
+            Source::Systemd,
+            1,
+            Severity::Error,
+            "docker.service: Failed with result 'exit-code'.",
+        )
+        .with_unit("docker.service")
+        .with_field("unit_scope", scope)
+    };
+    let user = failed("user:1000");
+    let sys = failed("system");
+    assert_ne!(user.fingerprint, sys.fingerprint);
+    // System events keep the fingerprint they had before scopes existed.
+    let bare = Event::new(
+        "DV-0",
+        Source::Systemd,
+        1,
+        Severity::Error,
+        "docker.service: Failed with result 'exit-code'.",
+    )
+    .with_unit("docker.service");
+    assert_eq!(sys.fingerprint, bare.fingerprint);
+    let mut p = pipeline();
+    let first = would_haves(&p.process(user, 1));
+    assert!(!first.contains(&"unit_failed".to_string()), "{first:?}");
+    let second = would_haves(&p.process(sys, 2));
+    assert!(second.contains(&"unit_failed".to_string()), "{second:?}");
 }
