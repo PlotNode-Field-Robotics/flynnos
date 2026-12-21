@@ -61,6 +61,7 @@
   import { blocks, MAX_BLOCKS } from '../lib/markdown';
   import { addAll, dropZone, MAX_FILE_MB, pick, takeHeld, type Picked } from '../lib/upload';
   import { syncIndex } from '../lib/localIndex.svelte';
+  import { answerQuestion, sayAnswer } from '../lib/questionAnswer';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -146,6 +147,16 @@
   // the title is the heading; the other fields are the body
   const body = $derived(item ? item.fields.filter((f) => f.name !== headField && f.name !== 'title' && fieldText(f) !== '') : []);
   const desc = $derived(body.find((f) => f.name === 'body'));
+  // answering a question (FT-1262): a pick, then one passkey check for exactly that answer
+  /** The choice picked on a question (by place in its list), not yet answered. */
+  let choicePick = $state<{ id: string; i: number } | null>(null);
+  /** The passkey check is open. */
+  let answering = $state(false);
+  /** The plain line about the last answer try, for the question it was on. */
+  let answerNote = $state<{ id: string; state: 'saved' | 'failed'; text: string } | null>(null);
+  /** The answer just written on this page, kept to show the success state once the card is answered. */
+  let answeredNow = $state<{ id: string; choice: string } | null>(null);
+
   // a question still waiting for Flynn: its choices and the AI's pick go in the answer card
   const asking = $derived(!!item && item.kind === 'question' && !item.closed && !body.some((f) => f.name === 'answer'));
   const choiceList = $derived.by((): string[] => {
@@ -154,6 +165,9 @@
     return typeof v === 'string' && v ? [v] : [];
   });
   const recommend = $derived(body.find((f) => f.name === 'recommendation'));
+  const pickedI = $derived(item && choicePick && choicePick.id === item.id && choicePick.i < choiceList.length ? choicePick.i : null);
+  const doneHere = $derived(item && answeredNow && answeredNow.id === item.id ? answeredNow : null);
+  const qNote = $derived(item && answerNote && answerNote.id === item.id ? answerNote : null);
   const inCard = (name: string) => asking && (name === 'choices' || name === 'recommendation');
   // the grid: every set field but the heading, the description and what the card shows
   const props = $derived(body.filter((f) => f.name !== 'body' && !inCard(f.name)));
@@ -450,6 +464,28 @@
       } else {
         note = { where: e.name, state: 'failed', text: (e.name === 'kind' && kindBlocked(err)) || failText(err) };
       }
+    }
+  }
+
+  async function answerWithPasskey() {
+    if (!item || answering || pickedI === null) return;
+    const id = item.id;
+    const choice = choiceList[pickedI]!;
+    answering = true;
+    answerNote = null;
+    try {
+      await answerQuestion(id, item.v, choice);
+      void syncIndex();
+      answeredNow = { id, choice };
+      choicePick = null;
+      answerNote = { id, state: 'saved', text: 'Answered. Saved with your passkey.' };
+      await reload(id);
+    } catch (err) {
+      answerNote = { id, state: 'failed', text: sayAnswer(err) };
+      // a changed question: show it as it is now
+      if (err instanceof ApiFailure && (err.status === 409 || err.code === 'conflict')) await reload(id);
+    } finally {
+      answering = false;
     }
   }
 
@@ -1154,15 +1190,30 @@
         <div class="hand"><HandOff id={item.id} opened /></div>
       {/if}
 
-      {#if asking && (choiceList.length || recommend)}
+      {#if doneHere}
+        <section class="qcard answered" aria-labelledby="h-q" data-testid="question-card" data-state="answered">
+          <h2 id="h-q">Question · answered</h2>
+          <p class="gave" data-testid="answer-given"><b>{doneHere.choice}</b></p>
+          <p class="by" role="status" data-testid="answer-note">Answered by you, with your passkey.</p>
+        </section>
+      {:else if asking && (choiceList.length || recommend)}
         <section class="qcard" aria-labelledby="h-q" data-testid="question-card">
           <h2 id="h-q">Question · your answer needed</h2>
           {#if choiceList.length}
             <ol class="choices">
               {#each choiceList as c, i (i)}
-                <li class="choice" data-testid="choice">
+                <li class="choice" class:picked={pickedI === i} data-testid="choice" data-picked={pickedI === i ? 'true' : 'false'}>
                   <span>{String.fromCharCode(65 + (i % 26))}. {c}</span>
-                  <button class="pick" type="button" disabled title="Coming with owner passkey actions">Pick →</button>
+                  <button
+                    class="pick"
+                    type="button"
+                    aria-pressed={pickedI === i}
+                    disabled={answering}
+                    onclick={() => {
+                      if (item) choicePick = { id: item.id, i };
+                      answerNote = null;
+                    }}>{pickedI === i ? 'Picked' : 'Pick →'}</button
+                  >
                 </li>
               {/each}
             </ol>
@@ -1170,8 +1221,23 @@
           {#if recommend}
             <p class="rec" data-testid="recommendation"><b>AI recommends</b> · {@render plain(recommend, fieldText(recommend))}</p>
           {/if}
-          <!-- answering a question is owner-only (RL-56) and the passkey step-up does not take it yet -->
-          <button class="passkey" type="button" disabled title="Coming with owner passkey actions" data-testid="answer-passkey">Answer with Face ID / Touch ID</button>
+          {#if pickedI !== null}
+            <p class="your" data-testid="your-pick">Your answer: <b>{choiceList[pickedI]}</b></p>
+          {:else if choiceList.length}
+            <p class="your hint" data-testid="your-pick">Pick an answer first.</p>
+          {/if}
+          <!-- answering a question is owner-only (RL-56): one passkey check for exactly this answer -->
+          <button
+            class="passkey"
+            type="button"
+            disabled={pickedI === null || answering || !choiceList.length}
+            title={pickedI === null ? 'Pick an answer first' : undefined}
+            onclick={() => void answerWithPasskey()}
+            data-testid="answer-passkey">{answering ? 'Waiting for your passkey…' : 'Answer with Face ID / Touch ID'}</button
+          >
+          {#if qNote}
+            <p class="note" class:bad={qNote.state === 'failed'} role={qNote.state === 'failed' ? 'alert' : 'status'} data-testid="answer-note" data-state={qNote.state}>{qNote.text}</p>
+          {/if}
         </section>
       {/if}
 
@@ -1689,6 +1755,35 @@
   .passkey:disabled {
     cursor: not-allowed;
     opacity: 0.8;
+  }
+
+  .choice.picked {
+    border-color: var(--live);
+    background: color-mix(in srgb, var(--live) 14%, transparent);
+  }
+
+  .choice.picked .pick {
+    font-weight: 600;
+  }
+
+  .your {
+    margin: 2px 0;
+    font-size: var(--fs-s);
+  }
+
+  .your.hint {
+    color: var(--text-dim);
+  }
+
+  .gave {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .by {
+    margin: 0;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
   }
 
   .rec {

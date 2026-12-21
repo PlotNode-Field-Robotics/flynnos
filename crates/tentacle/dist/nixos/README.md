@@ -23,3 +23,5 @@ The binary is the release's static musl build fetched with `pkgs.fetchurl`; Nix 
 6. Healthy: commit `tentacle-pin.json` to the local repo. Not healthy: `nixos-rebuild switch --rollback`, `git checkout -- tentacle-pin.json`, a ticket. The older generation also stays in the boot menu.
 
 The host name is the device's name in FlynnOS, lower case (`Falcon` is `#falcon`). The CI check `scripts/check-tentacle-nixos.sh` parses and evaluates the module in a pinned Nix container.
+
+The updater's dirty-tree check (`nix_dirty`) ignores `tentacle-pin.json`, because the updater owns that file. So an uncommitted hand edit to only that file does not stop an update, and the next update overwrites it. Change the pin through the updater, not by hand.

@@ -1572,3 +1572,164 @@ fn f025_only_the_owner_writes_an_answer_by_any_path() {
     );
     assert_eq!(fields(&t, 2)["answer"], "white");
 }
+
+// ------------------------------- FT-1262: a passkey step-up answers a question
+
+/// A passkey short id (`Passkey.id`), not a credential id.
+const CRED: &str = "pk-0001";
+
+fn step_up() -> Principal {
+    Principal::web_owner("flynn", "portal:s-1", CRED)
+}
+
+/// FT-1 a task, FT-2 a question asked on it with two choices, FT-3 a task.
+fn seed_question<S: disc::Store>(t: &Tron<S>)
+where
+    S::Error: std::fmt::Debug,
+{
+    seed(t);
+    run(
+        t,
+        &agent(),
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Approve?", "choices": ["approve", "not now"]}]),
+        "ask-q",
+    );
+    run(
+        t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Other", "status": "todo"}}]),
+        "other",
+    );
+}
+
+fn answer_op(n: u64, v: u32, a: &str) -> Value {
+    json!([{"op": "answer", "id": format!("FT-{n}"), "expected_version": format!("v:{v}"), "answer": a}])
+}
+
+#[test]
+fn a_step_up_answers_a_question_with_one_of_its_choices_as_the_owner_on_the_web() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let v = version(&t, 2);
+    let ok = run(&t, &step_up(), answer_op(2, v, "approve"), "su-answer");
+    assert_eq!(fields(&t, 2)["answer"], "approve");
+    assert_eq!(fields(&t, 2)["status"], "answered");
+    assert!(closed(&t, 2));
+    let blob = t
+        .reader()
+        .read(|v, _| v.journal[&ok.committed.no].blob.clone());
+    assert_eq!(blob["role"], "owner");
+    assert_eq!(blob["channel"], "web");
+    assert_eq!(blob["passkey"], CRED);
+    // the wait it was asked on is cleared by the same answer
+    assert!(
+        fields(&t, 1).get("waiting_on").is_none(),
+        "{}",
+        fields(&t, 1)
+    );
+}
+
+#[test]
+fn a_step_up_refuses_an_answer_that_is_not_one_of_the_choices() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let v = version(&t, 2);
+    for a in ["gold", "Approve", "approve ", "", "approve, and delete it"] {
+        let r = refused(&t, &step_up(), answer_op(2, v, a));
+        assert_eq!(r.problems[0].code, "not_permitted", "{a:?}");
+        assert_eq!(r.problems[0].path, "/ops/0/answer", "{a:?}");
+    }
+    assert!(fields(&t, 2).get("answer").is_none(), "nothing was written");
+}
+
+#[test]
+fn a_step_up_answers_only_an_open_or_asked_question() {
+    let (t, _) = mem();
+    seed_question(&t);
+    // a task is not a question
+    let r = refused(&t, &step_up(), answer_op(1, version(&t, 1), "approve"));
+    assert_eq!(r.problems[0].code, "not_permitted");
+    assert_eq!(r.problems[0].path, "/ops/0/id");
+    // an answered question is not answered again
+    run(
+        &t,
+        &step_up(),
+        answer_op(2, version(&t, 2), "not now"),
+        "su-first",
+    );
+    let r = refused(&t, &step_up(), answer_op(2, version(&t, 2), "approve"));
+    assert_eq!(r.problems[0].code, "not_permitted");
+    assert_eq!(fields(&t, 2)["answer"], "not now");
+    // one that is not there
+    let r = refused(&t, &step_up(), answer_op(9, 1, "approve"));
+    assert_eq!(r.problems[0].code, "not_permitted");
+}
+
+#[test]
+fn the_answer_digest_binds_the_item_the_choice_and_the_version() {
+    let (t, _) = mem();
+    seed_question(&t);
+    // a second question, with the same choices
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "ask", "on": ["FT-3"], "title": "Again?", "choices": ["approve", "not now"]}]),
+        "ask-q2",
+    );
+    let digest = |n: u64, v: u32, a: &str| {
+        let p = plan(&t, &step_up(), answer_op(n, v, a));
+        t.step_up_action(&step_up(), p.n).expect("held")
+    };
+    let base = digest(2, version(&t, 2), "approve");
+    // each plan has its own id, so compare the named ops directly
+    let named = |n: u64, v: u32, a: &str| {
+        flynnos_tron::step_up::action_digest(
+            "portal:s-1",
+            1,
+            &answer_op(n, v, a),
+            "same-plan-digest",
+        )
+    };
+    let d = named(2, 2, "approve");
+    assert_ne!(d, named(2, 2, "not now"), "another choice");
+    assert_ne!(d, named(4, 2, "approve"), "another item");
+    assert_ne!(d, named(2, 3, "approve"), "another version");
+    assert_eq!(base.len(), 64);
+}
+
+#[test]
+fn an_answer_on_a_version_that_changed_its_status_is_a_conflict() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let old = version(&t, 2);
+    // the question moves on (its status) after the page showed it
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-2", "expected_version": format!("v:{old}"), "set": {"status": "open"}}]),
+        "a-change",
+    );
+    let r = refused(&t, &step_up(), answer_op(2, old, "approve"));
+    assert_eq!(r.lead, Some("conflict"), "{:?}", r.problems);
+    assert!(fields(&t, 2).get("answer").is_none());
+}
+
+#[test]
+fn a_plain_portal_person_cannot_answer_and_stays_human() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let me = Principal::web_human("flynn", "portal:s-1");
+    assert_eq!(me.role(), flynnos_tron::Role::Human);
+    let r = refused(&t, &me, answer_op(2, version(&t, 2), "approve"));
+    assert_eq!(r.problems[0].code, "not_permitted");
+    assert!(fields(&t, 2).get("answer").is_none());
+    // a step-up still runs only one op: an answer beside another is refused
+    let two = json!([
+        {"op": "answer", "id": "FT-2", "expected_version": format!("v:{}", version(&t, 2)), "answer": "approve"},
+        {"op": "tag", "id": "FT-1", "tags": ["x"]}
+    ]);
+    assert_eq!(
+        refused(&t, &step_up(), two).problems[0].code,
+        "not_permitted"
+    );
+}
