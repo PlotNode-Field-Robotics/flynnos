@@ -31,6 +31,9 @@ on:
       filter:
         description: 'Only mutants whose name matches this regex, e.g. " in cells$" (one shard, no sharding); empty = all'
         default: ""
+      slice:
+        description: 'Which tenth of every shard to test, 0 to 9 (empty = by the day number: each night the next one, all covered in 10 nights)'
+        default: ""
       mem_limit_gb:
         description: 'Heap cap per test process in GB (0 = none, to reproduce a runaway mutant)'
         default: "4"
@@ -126,10 +129,26 @@ jobs:
         env:
           SHARD: ${{ matrix.k }}
           FILTER: ${{ inputs.filter }}
+          SLICE_IN: ${{ inputs.slice }}
         run: |
           if ! [[ "$SHARD" =~ ^[0-7]$ ]]; then
             echo "::error::shard must be 0 to 7, got '$SHARD'"; exit 1
           fi
+          # Rotation, no saved state: the 8 shards are really 80 (8 x 10). Shard k
+          # of the night's slice j is cargo-mutants shard 8*j+k of 80, which is every
+          # 80th mutant from number 8*j+k. The slice comes from the day number, so
+          # each night is the next tenth and all of it is covered in 10 nights.
+          night=$(( $(date -u +%s) / 86400 % 10 ))
+          slice=${SLICE_IN:-$night}
+          if ! [[ "$slice" =~ ^[0-9]$ ]]; then
+            echo "::error::slice must be 0 to 9, got '$slice'"; exit 1
+          fi
+          shard="$((slice * 8 + SHARD))/80"
+          slice_text="slice $slice of 10 (night $((slice + 1)) of 10): every 80th mutant from number $((slice * 8 + SHARD)), cargo-mutants shard $shard"
+          if [ -n "$FILTER" ]; then shard="0/1"; slice_text="filter run: mutants matching the filter, no slice"; fi
+          echo "$slice_text"
+          echo "$slice_text" > "$RUNNER_TEMP/slice.txt"
+          echo "slice mutants in this shard: $(cargo mutants --list --workspace --shard "$shard" --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' ${FILTER:+--re "$FILTER"} | wc -l)"
           set +e
           # What the runner was doing, for the next time one is lost: a line every
           # 15 s in the job log (a lost runner uploads nothing, the log it keeps).
@@ -146,9 +165,8 @@ jobs:
           # Build it once here and hand its path to the tests.
           cargo build --locked -p flynnos-mcp
           export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
-          shard="$SHARD/8"
           extra=()
-          if [ -n "$FILTER" ]; then shard="0/1"; extra=(--re "$FILTER"); fi
+          if [ -n "$FILTER" ]; then extra=(--re "$FILTER"); fi
           # portal-live's codex_real test finds flynnos-mcp next to its own test
           # binary (not through FLYNNOS_MCP_BIN), which a scratch tree does not
           # have, so it panics there: it is skipped (after the second --, an
@@ -176,6 +194,7 @@ jobs:
         run: |
           {
             echo "### mutants shard $SHARD/8"
+            echo "- $(cat "$RUNNER_TEMP/slice.txt" 2>/dev/null || echo 'slice: unknown')"
             for f in caught missed timeout unviable; do
               printf -- '- %s: %s\n' "$f" "$(wc -l < "mutants.out/$f.txt" 2>/dev/null || echo 0)"
             done
@@ -336,6 +355,11 @@ jobs:
           key() { sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort -u; }
           cat "$RUNNER_TEMP"/shards/*/missed.txt 2>/dev/null | key > "$RUNNER_TEMP/now.txt"
           cat "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null | key > "$RUNNER_TEMP/tnow.txt"
+          # Each night tests one tenth of the mutants (rotation), so the lists in the issue
+          # keep what earlier nights found: a line leaves only when this night tested that
+          # mutant and it was caught (or no longer exists in a tested file's slice).
+          cat "$RUNNER_TEMP"/shards/*/{caught,missed,timeout,unviable}.txt 2>/dev/null | key > "$RUNNER_TEMP/tested.txt"
+          cp "$RUNNER_TEMP/now.txt" "$RUNNER_TEMP/fresh.txt"; cp "$RUNNER_TEMP/tnow.txt" "$RUNNER_TEMP/tfresh.txt"
           title="nightly: mutation survivors"
           num=$(find_issue "$title" all)
           : > "$RUNNER_TEMP/before.txt"; : > "$RUNNER_TEMP/tbefore.txt"
@@ -344,8 +368,11 @@ jobs:
             sed -n '/<!-- survivors:start -->/,/<!-- survivors:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/before.txt" || true
             sed -n '/<!-- timeouts:start -->/,/<!-- timeouts:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/tbefore.txt" || true
           fi
-          comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" > "$RUNNER_TEMP/new.txt"
-          comm -13 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt" > "$RUNNER_TEMP/tnew.txt"
+          comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/new.txt"
+          comm -13 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnew.txt"
+          # the lists to write: earlier findings not re-tested tonight, plus tonight's
+          { comm -23 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/tested.txt"; cat "$RUNNER_TEMP/fresh.txt"; } | sort -u > "$RUNNER_TEMP/now.txt"
+          { comm -23 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tested.txt"; cat "$RUNNER_TEMP/tfresh.txt"; } | sort -u > "$RUNNER_TEMP/tnow.txt"
           echo "survivors now: $(wc -l < "$RUNNER_TEMP/now.txt"), new: $(wc -l < "$RUNNER_TEMP/new.txt"); timeouts now: $(wc -l < "$RUNNER_TEMP/tnow.txt"), new: $(wc -l < "$RUNNER_TEMP/tnew.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
             {
