@@ -59,9 +59,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    # A build with a cold cache compiles the whole workspace in release (it took
-    # 20 minutes in 12-16 and passed 30 minutes by 12-20, which cancelled every
-    # nightly from 12-17 on); with the cache below it is the workspace crates only.
+    # The release build of the whole workspace takes about 30 minutes on this
+    # runner (measured 12-21: 31 minutes with an empty cargo cache and 30 with a
+    # full one, so a cache of the dependencies does not help: the time is the
+    # workspace's own crates and the 200+ test executables). It passed the old
+    # 30 minute limit by 12-20 and every night was cancelled from 12-17 on.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -76,50 +78,13 @@ jobs:
           echo "::error::simulate_failure was set"
           exit 1
 
-      # The crates.io downloads and the compiled dependencies (target/) are cached,
-      # keyed on Cargo.lock, the toolchain file and the build script, so a night with
-      # no dependency change compiles the workspace crates only. The workspace
-      # source is newer than the cached files, so cargo rebuilds what changed and a
-      # stale cache can only cost time. Saved by a scheduled or dispatched run that
-      # missed the exact key (a pull request never runs this workflow).
-      - name: Restore the cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/cargo/registry
-            ${{ runner.temp }}/cargo/git
-            ${{ runner.temp }}/cargo-target
-          key: virtual-arcade-build-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'arcade/build-in-bookworm.sh') }}
-          restore-keys: virtual-arcade-build-${{ hashFiles('rust-toolchain.toml') }}-
-
       - name: Build in the pinned bookworm container
         run: |
-          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/cargo/registry" "$RUNNER_TEMP/cargo/git" "$RUNNER_TEMP/cargo-target"
-          # The script builds in /tmp/target (the tests bake that path in) and uses
-          # /root/.cargo: the three cached folders are mounted there.
+          mkdir -p "$RUNNER_TEMP/bin"
           docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/bin:/out" \
-            -v "$GITHUB_WORKSPACE/arcade:/arcade:ro" \
-            -v "$RUNNER_TEMP/cargo/registry:/root/.cargo/registry" \
-            -v "$RUNNER_TEMP/cargo/git:/root/.cargo/git" \
-            -v "$RUNNER_TEMP/cargo-target:/tmp/target" \
-            "$BASE_BOOKWORM" /arcade/build-in-bookworm.sh /src /out 2>&1
+            -v "$GITHUB_WORKSPACE/arcade:/arcade:ro" "$BASE_BOOKWORM" /arcade/build-in-bookworm.sh /src /out 2>&1
           kind=$(file "$RUNNER_TEMP/bin/soak"); echo "$kind"
           grep -q 'ARM aarch64' <<<"$kind"
-          # the container wrote as root: hand it back so the cache save can read it
-          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/cargo-target" "$RUNNER_TEMP/bin"
-          du -sh "$RUNNER_TEMP/cargo-target" "$RUNNER_TEMP/cargo" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # Right after the build, before the upload: a build that compiled is worth keeping.
-      - name: Save the cargo cache
-        if: ${{ steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/cargo/registry
-            ${{ runner.temp }}/cargo/git
-            ${{ runner.temp }}/cargo-target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
