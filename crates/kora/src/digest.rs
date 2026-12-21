@@ -216,18 +216,18 @@ impl Digest {
             };
         }
         if d.rows.len() >= MAX_TEMPLATES {
-            // The row to make room: the least severe; among those one that
-            // is not protected (an Error-or-worse row under 24 h old or new
-            // is protected), then a one-off before one that keeps returning,
-            // then the oldest. A row is never pushed out for a lesser one.
+            // The row to make room: the least severe; among those a one-off
+            // before one that keeps returning, then one that is not
+            // protected (an Error-or-worse row under 24 h old), then the
+            // oldest. A row is never pushed out for a lesser one.
             let victim = d
                 .rows
                 .iter()
                 .min_by_key(|(k, r)| {
                     (
                         r.severity,
-                        r.protected(last_ms),
                         r.days.min(2),
+                        r.protected(last_ms),
                         r.last_ms,
                         (*k).clone(),
                     )
@@ -548,8 +548,9 @@ mod tests {
         d.note(&ev("DV-1", "boot", Severity::Error, 0), now); // a Pi at 1970
         d.note(&ev("DV-1", "later", Severity::Error, now + 400 * D), now); // far ahead
         let t = &d.devices["DV-1"];
-        assert_eq!(t.rows["boot"].first_ms, now - D);
-        assert_eq!(t.rows["later"].last_ms, now + D);
+        let by = |m: &str| t.rows.values().find(|r| r.sample == m).unwrap();
+        assert_eq!(by("boot").first_ms, now - D);
+        assert_eq!(by("later").last_ms, now + D);
         // a line from the future does not make a "quiet spell" for the next one
         assert_eq!(clamp_time(now + 3, now), now + 3);
     }
