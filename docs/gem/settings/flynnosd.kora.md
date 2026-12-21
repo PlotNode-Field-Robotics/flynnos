@@ -83,7 +83,7 @@ raw_mb_per_day = 256
 
 Value: integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts
 
-How many heartbeat intervals a Tentacle may stay quiet before Kora opens a silence incident and alerts the phone. With the usual one-minute heartbeat, 3 means about three minutes.
+How many heartbeat intervals a Tentacle may stay quiet before Kora opens a silence incident and alerts the phone. With the usual one-minute heartbeat, 3 means about three minutes. Kora also raises no silence incident in the first 10 minutes after she starts, because the devices keep their data while she is down and retry with a back-off.
 
 ```toml
 [kora]
@@ -95,7 +95,7 @@ heartbeat_misses = 3
 
 Value: list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone
 
-Devices that are often off for normal reasons, such as a laptop with its lid closed or away from home. When one stops sending heartbeats, Kora does not treat it as an outage: the device health page shows it as asleep, with the time it was last seen. Its Tentacle keeps what happens while it is away and sends it when it is back. Only after 7 days without a heartbeat does Kora open an incident, which gets a ticket but never a phone alert, and no heartbeat playbook is planned for it. A restart of the service does not reset that 7-day clock.
+Devices that are often off for normal reasons, such as a laptop with its lid closed or away from home. When one stops sending heartbeats, Kora does not treat it as an outage: the device health page shows it as asleep, with the time it was last seen. Its Tentacle keeps what happens while it is away and sends it when it is back. Only after 7 days without a heartbeat does Kora open an incident, which gets a ticket but never a phone alert, and no heartbeat playbook is planned for it. A restart of the service does not reset that 7-day clock. This list is where "off on purpose" is written down: FlynnOS's own device state only says whether a device answered, so an always-on device that dies (ARCADE, the media box, Home Assistant) must stay off this list to raise an urgent alarm. Adding a device whose silence is already open closes that silence at the next check.
 
 ```toml
 [kora]
