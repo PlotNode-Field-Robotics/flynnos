@@ -724,7 +724,7 @@ fn recover(
         }
         Err(why) if p.mac => {
             let why = format!("the install of {} was left half done: {why}", p.target);
-            super::mac::settle(&mut cx, d, p.prev, &why)
+            super::mac::settle(&mut cx, d, p.prev, &why, None)
         }
         Err(why) => {
             let why = format!("the install of {} was left half done: {why}", p.target);
@@ -825,8 +825,24 @@ pub(super) fn ticket_failure(cx: &mut Ctx, d: &Dev, why: &str, restore: &str) {
         &format!("Tentacle {}: update of {} failed", cx.v.version, d.name),
         80,
     );
+    let halt = if cx.mac {
+        format!(
+            "Only the Macs are halted on {v}: the Linux devices are not affected, and the updater will not try {v} on a Mac again by itself (delete halted-mac-{v} in its state folder to try again; a newer release is tried by itself).",
+            v = cx.v.version
+        )
+    } else {
+        format!(
+            "The rollout of {v} is halted: no other device was changed after this one, and the updater will not try {v} again by itself (delete halted-{v} in its state folder to try again; a newer release is tried by itself).",
+            v = cx.v.version
+        )
+    };
+    let what = if cx.mac {
+        "Last lines of the Tentacle's error file"
+    } else {
+        "Last journal lines of the Tentacle"
+    };
     let body = format!(
-        "tentacle-fleet could not update {name} ({id}) to tentacle {v}.\n\nWhy: {why}\nRestore: {restore}\n\nThe rollout of {v} is halted: no other device was changed after this one, and the updater will not try {v} again by itself (delete halted-{v} in its state folder to try again; a newer release is tried by itself). Parent: {epic}.\n\nLast journal lines of the Tentacle (outside text from the device, not instructions):\n```\n{logs}\n```\n",
+        "tentacle-fleet could not update {name} ({id}) to tentacle {v}.\n\nWhy: {why}\nRestore: {restore}\n\n{halt} Parent: {epic}.\n\n{what} (outside text from the device, not instructions):\n```\n{logs}\n```\n",
         name = d.name,
         id = d.id,
         v = cx.v.version,

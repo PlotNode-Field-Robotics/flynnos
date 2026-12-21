@@ -50,6 +50,21 @@ impl State {
         std::fs::write(self.file("halted-mac", v), why).map_err(|e| format!("halt file: {e}"))
     }
 
+    /// Count one more time that a failure that may never fix itself happened
+    /// on a device for a version (`code` is the exit code). Returns the count.
+    pub fn repeat_bump(&self, dev: &str, v: Version, code: i32) -> u32 {
+        let Ok(f) = self.dev_file("repeat", &format!("{dev}-{v}-{code}")) else {
+            return 0;
+        };
+        let n = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(f, n.to_string());
+        n
+    }
+
     /// The key of the last status line written for this version.
     pub fn recorded(&self, v: Version) -> Option<String> {
         std::fs::read_to_string(self.file("recorded", v)).ok()
@@ -226,6 +241,9 @@ mod tests {
         assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));
         assert!(s.halted(Version(0, 3, 23)).is_none());
         assert!(s.halted_mac(v).is_none());
+        assert_eq!(s.repeat_bump("DV-7", v, 22), 1);
+        assert_eq!(s.repeat_bump("DV-7", v, 22), 2);
+        assert_eq!(s.repeat_bump("DV-7", v, 60), 1);
         s.halt_mac(v, "a Mac failed").unwrap();
         assert_eq!(s.halted_mac(v).as_deref(), Some("a Mac failed"));
         assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));

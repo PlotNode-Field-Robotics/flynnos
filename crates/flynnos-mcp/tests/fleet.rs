@@ -1308,6 +1308,13 @@ fn a_mac_that_went_bad_is_put_back_proven_ticketed_and_halts_only_the_macs() {
     };
     assert!(w.contains("restored:"), "{w}");
     assert!(!r.halted, "a Mac failure does not halt the Linux devices");
+    let t = fx
+        .tickets
+        .iter()
+        .find(|t| t.1.contains("update of MAC failed"))
+        .unwrap();
+    assert!(t.1.contains("Only the Macs are halted") && t.1.contains("halted-mac-0.3.22"));
+    assert!(!t.1.contains("rollout of 0.3.22 is halted"), "{}", t.1);
     assert!(fx.touched("MAC", "launchctl kickstart -k system/org.flynnos.tentacle"));
     assert_eq!(*fx.nodes[1].now.borrow(), OLD, "the old program is back");
     assert!(
@@ -1639,4 +1646,40 @@ fn kora_not_answering_does_not_turn_uninstalled_devices_into_unreachable() {
         "{}",
         r.line()
     );
+}
+
+#[test]
+fn a_mac_stop_that_never_mends_is_ticketed_once_and_network_drops_never() {
+    // 68: a folder that is not root-owned: at once
+    let mut fx = with_mac(|m| m.install_exit = 68);
+    let (cfg, st, clk) = setup("mac-stuck-68");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Waiting(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].0.contains("stuck") && fx.tickets[0].0.ends_with("-68"));
+    // curl's network codes never make a ticket, however often
+    for code in [6, 7, 28, 35, 56] {
+        let mut fx = with_mac(|m| m.install_exit = code);
+        let (cfg, st, clk) = setup(&format!("mac-net-{code}"));
+        for _ in 0..4 {
+            let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+            assert!(matches!(out(&r, "MAC"), Outcome::Waiting(_)), "{code}");
+        }
+        assert!(fx.tickets.is_empty(), "{code}: {:?}", fx.tickets);
+    }
+    // 22 and 60 (refused downloads) repeating: a ticket on the third run
+    for code in [22, 60] {
+        let mut fx = with_mac(|m| m.install_exit = code);
+        let (cfg, st, clk) = setup(&format!("mac-curl-{code}"));
+        for run in 1..=3 {
+            run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+            let want = usize::from(run == 3);
+            assert_eq!(fx.tickets.len(), want, "{code} run {run}");
+        }
+        assert!(fx.tickets[0].0.contains("stuck"));
+    }
 }

@@ -120,7 +120,7 @@ pub fn probe() -> String {
         r#"{PATH_LINE}
 echo "os=$(uname -s 2>/dev/null)"
 echo "tentacle=$({PROGRAM} --version 2>/dev/null | head -n 1)"
-echo "active=$(launchctl print {JOB} 2>/dev/null | sed -n 's/^[[:space:]]*state = //p' | head -n 1)"
+echo "active=$({{ sudo -n launchctl print {JOB} 2>/dev/null || launchctl print {JOB} 2>/dev/null; }} | sed -n 's/^[[:space:]]*state = //p' | head -n 1)"
 if sudo -n true >/dev/null 2>&1; then echo sudo=1; else echo sudo=0; fi
 if pmset -g batt 2>/dev/null | head -n 1 | grep -q 'AC Power'; then echo ac=1; else echo ac=0; fi
 "#
@@ -156,7 +156,7 @@ pub fn parse_probe(out: &str) -> MacProbe {
 pub fn health() -> String {
     format!(
         r#"{PATH_LINE}
-st=$(launchctl print {JOB} 2>/dev/null | sed -n 's/^[[:space:]]*state = //p' | head -n 1)
+st=$({{ sudo -n launchctl print {JOB} 2>/dev/null || launchctl print {JOB} 2>/dev/null; }} | sed -n 's/^[[:space:]]*state = //p' | head -n 1)
 if [ "$st" = running ]; then echo active=active; else echo "active=$st"; fi
 echo "version=$({PROGRAM} --version 2>/dev/null | head -n 1 | sed 's/^tentacle //')"
 "#
@@ -167,8 +167,12 @@ echo "version=$({PROGRAM} --version 2>/dev/null | head -n 1 | sed 's/^tentacle /
 /// Mac, for the case that the connection dropped while the installer ran.
 /// `[t]` keeps the command from matching itself.
 pub fn wait_idle() -> String {
+    wait_idle_with(PATH_LINE)
+}
+
+pub fn wait_idle_with(path_line: &str) -> String {
     format!(
-        r#"{PATH_LINE}
+        r#"{path_line}
 n=0
 while pgrep -f '[t]entacle-fleet\.[A-Za-z0-9]+/.*install\.sh' >/dev/null 2>&1 && [ "$n" -lt 60 ]; do
   sleep 5
@@ -194,6 +198,16 @@ trap '' HUP PIPE
 L=@LIBEXEC@
 say() { { echo "$1" >&2; } 2>/dev/null || true; }
 CAF=""
+W=""
+S=""
+cleanup() {
+  local rc=$?
+  if [ -n "$W" ]; then rm -rf "$W"; fi
+  if [ -n "$S" ]; then sudo -n rm -rf "$S" >/dev/null 2>&1 || true; fi
+  # the hold is let go on every failure; on success it covers the health wait
+  if [ "$rc" -ne 0 ] && [ -n "$CAF" ]; then kill "$CAF" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
 refuse() {
   say "$2"
   if [ -n "$CAF" ]; then kill "$CAF" 2>/dev/null || true; fi
@@ -232,14 +246,13 @@ esac
 sudo -n true >/dev/null 2>&1 || refuse 65 'the updater login has no admin right without a password here'
 check_root_owned
 cur=$("$L/tentacle" --version 2>/dev/null || true)
-[ "$cur" != 'tentacle @VER@' ] || { say 'already @VER@'; exit 0; }
+if [ "$cur" = 'tentacle @VER@' ]; then
+  say 'already @VER@'
+  kill "$CAF" 2>/dev/null || true
+  exit 0
+fi
 W=$(mktemp -d)
 S=$(sudo -n mktemp -d @STAGE@/tentacle-fleet.XXXXXX)
-cleanup() {
-  rm -rf "$W"
-  sudo -n rm -rf "$S" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 F=@FILE@
 curl -fsSL --max-time 300 -o "$W/$F" @URL@
 printf '%s  %s\n' @SHA@ "$F" > "$W/SHA256SUMS"
@@ -272,7 +285,7 @@ check_root_owned
 sudo -n rm -f "$L/tentacle.new"
 sudo -n install -o root -g wheel -m 0755 "$L/tentacle.prev" "$L/tentacle.new"
 sudo -n mv -f "$L/tentacle.new" "$L/tentacle"
-if launchctl print @JOB@ >/dev/null 2>&1; then
+if sudo -n launchctl print @JOB@ >/dev/null 2>&1; then
   sudo -n launchctl kickstart -k @JOB@
 else
   sudo -n launchctl enable @JOB@
@@ -394,7 +407,13 @@ pub(super) fn restore(cx: &mut Ctx, d: &Dev, have: Version) -> String {
 /// The install or its health check failed (or the line dropped): look at the
 /// Mac as it really is, then decide. Never judged from a script's own
 /// progress words.
-pub(super) fn settle(cx: &mut Ctx, d: &Dev, have: Version, why: &str) -> Outcome {
+pub(super) fn settle(
+    cx: &mut Ctx,
+    d: &Dev,
+    have: Version,
+    why: &str,
+    code: Option<i32>,
+) -> Outcome {
     // the installer may still be running if the connection dropped
     let _ = run(
         cx,
@@ -423,6 +442,33 @@ pub(super) fn settle(cx: &mut Ctx, d: &Dev, have: Version, why: &str) -> Outcome
     if hl.active && hl.version == Some(have) {
         // still the old program, running: the switch never happened
         cx.state.clear_pending(&d.id);
+        // a download that keeps being refused (HTTP error, certificate) will
+        // not mend itself: one ticket after three runs. Network drops never.
+        if let Some(c @ (22 | 60)) = code
+            && cx.state.repeat_bump(&d.id, cx.v.version, c) >= 3
+            && !cx.cfg.dry_run
+        {
+            let key = format!("tentacle-update-stuck-{}-{}-{c}", cx.v.version, d.id);
+            let subject = clean(
+                &format!(
+                    "{}: Tentacle {} download keeps failing",
+                    d.name, cx.v.version
+                ),
+                80,
+            );
+            let body = format!(
+                "tentacle-fleet could not download the Mac build of {} for {} three runs in a row (curl exit {c}: {}). Nothing was changed on the Mac and the old Tentacle {have} is running. This does not usually mend itself: check that the release asset is reachable from that Mac. Parent: {}.",
+                cx.v.version,
+                d.name,
+                if c == 22 {
+                    "the server refused it"
+                } else {
+                    "the certificate was refused"
+                },
+                cx.cfg.epic
+            );
+            let _ = cx.flynn.file_ticket(&key, &subject, &body);
+        }
         return Outcome::Waiting(format!(
             "the install did not go through ({}); the old Tentacle {have} is still running and nothing was changed; tried again next run",
             clean(why, 160)
@@ -508,6 +554,14 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     if cx.cfg.dry_run {
         return Outcome::Waiting(format!("dry run: would update {have} to {}", cx.v.version));
     }
+    // another install (a cut line from an earlier run) may still be running
+    let _ = run(
+        cx,
+        d,
+        &wait_idle(),
+        "tentacle update: wait for a running install",
+        8,
+    );
     let script = install(&MacInstall {
         version: cx.v.version,
         target: super::release::MAC_TARGET,
@@ -534,6 +588,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         &format!("tentacle update to {}", cx.v.version),
         20,
     );
+    let mut code = None;
     let why = match res {
         Err(RunErr::Off(m)) => {
             // went to sleep or away mid-install: the pending record stays and
@@ -554,6 +609,22 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             let line = clean(o.stderr.lines().last().unwrap_or(""), 160);
             if o.exit == EXIT_NO_RIGHT {
                 file_hand_ticket(cx, d, have, "the updater's login lost its admin right");
+            }
+            if matches!(
+                o.exit,
+                EXIT_NOT_INSTALLED | EXIT_NO_HOLD | EXIT_NOT_ROOT_OWNED
+            ) {
+                // these never mend themselves: one ticket per version and device
+                let key = format!("tentacle-update-stuck-{}-{}-{}", cx.v.version, d.id, o.exit);
+                let subject = clean(
+                    &format!("{}: Tentacle {} cannot start here", d.name, cx.v.version),
+                    80,
+                );
+                let body = format!(
+                    "tentacle-fleet stopped on {} before changing anything (exit {}): {line}. This will not mend itself, so it is ticketed once; the updater tries again each run. Nothing was installed. Parent: {}.",
+                    d.name, o.exit, cx.cfg.epic
+                );
+                let _ = cx.flynn.file_ticket(&key, &subject, &body);
             }
             if o.exit == EXIT_HASH {
                 // a downloaded file that fails its own pinned hash is worth a look
@@ -576,11 +647,14 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
                 o.exit
             ));
         }
-        Ok(o) => Some(format!(
-            "install exit {}: {}",
-            o.exit,
-            clean(o.stderr.lines().last().unwrap_or(""), 160)
-        )),
+        Ok(o) => {
+            code = Some(o.exit);
+            Some(format!(
+                "install exit {}: {}",
+                o.exit,
+                clean(o.stderr.lines().last().unwrap_or(""), 160)
+            ))
+        }
     };
     let why = match why {
         Some(w) => Some(w),
@@ -590,7 +664,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         cx.state.clear_pending(&d.id);
         return Outcome::Updated(have.to_string());
     };
-    settle(cx, d, have, &why)
+    settle(cx, d, have, &why, code)
 }
 
 #[cfg(test)]
@@ -641,9 +715,9 @@ mod tests {
         for bad in ["install", "kickstart", "bootout", "rm ", "mv ", "tee", "> "] {
             assert!(!p.contains(bad), "{bad}");
         }
-        // the only sudo is the question whether a password would be needed
-        assert_eq!(p.matches("sudo -n").count(), 1);
-        assert!(p.contains("sudo -n true"));
+        // the only sudo: whether a password would be needed, and a read of the job
+        assert_eq!(p.matches("sudo -n").count(), 2);
+        assert!(p.contains("sudo -n true") && p.contains("sudo -n launchctl print"));
     }
 
     #[test]
@@ -798,7 +872,9 @@ case "$n" in
   uname) case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac ;;
   pmset)
     if [ "${STUB_BATTERY:-0}" = 1 ]; then echo "Now drawing from 'Battery Power'"; else echo "Now drawing from 'AC Power'"; fi ;;
-  caffeinate) exec sleep 20 ;;
+  caffeinate) echo $$ > "$STUB_ROOT/caf.pid"
+              exec /bin/sleep 30 ;;
+  sleep) exit 0 ;;
   sudo) [ "${STUB_NOSUDO:-0}" != 1 ] || exit 1
         shift
         exec "$@" ;;
@@ -821,9 +897,11 @@ case "$n" in
   install) a=("$@")
            n=${#a[@]}
            cp "${a[$((n - 2))]}" "${a[$((n - 1))]}" ;;
-  stat) echo "0 755" ;;
+  stat) echo "${STUB_STAT:-0 755}" ;;
   launchctl) if [ "$1" = print ]; then exit "${STUB_JOB_PRINT_EXIT:-0}"; fi ;;
-  pgrep) exit 1 ;;
+  pgrep) c=$(cat "$STUB_ROOT/count" 2>/dev/null || echo 0)
+         if [ "$c" -lt "${STUB_PGREP_RUNS:-0}" ]; then echo $((c + 1)) > "$STUB_ROOT/count"; exit 0; fi
+         exit 1 ;;
 esac
 exit 0
 "#;
@@ -855,6 +933,7 @@ exit 0
             "stat",
             "launchctl",
             "pgrep",
+            "sleep",
         ] {
             std::os::unix::fs::symlink(&stub, bin.join(n)).unwrap();
         }
@@ -881,9 +960,12 @@ exit 0
         let f = w.root.join("script.sh");
         std::fs::write(&f, script).unwrap();
         std::fs::write(&w.log, "").unwrap();
+        let _ = std::fs::remove_file(w.root.join("count"));
+        let _ = std::fs::remove_file(w.root.join("caf.pid"));
         let mut c = Command::new("bash");
         c.arg(&f)
             .env("STUB_LOG", &w.log)
+            .env("STUB_ROOT", &w.root)
             .env("STUB_DIRNAME", "tentacle-0.3.29-aarch64-apple-darwin");
         for (k, v) in vars {
             c.env(k, v);
@@ -893,6 +975,23 @@ exit 0
             o.status.code().unwrap_or(-1),
             std::fs::read_to_string(&w.log).unwrap(),
         )
+    }
+
+    /// Is the stand-in "stay awake" process of the last run still alive?
+    fn hold_alive(w: &World) -> bool {
+        // let the kill land
+        for _ in 0..20 {
+            let pid = std::fs::read_to_string(w.root.join("caf.pid")).unwrap_or_default();
+            let alive = Command::new("kill")
+                .args(["-0", pid.trim()])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !alive {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        true
     }
 
     fn done(w: World) {
@@ -928,6 +1027,70 @@ exit 0
         std::fs::remove_file(w.root.join("etc/tentacle.toml")).unwrap();
         let (rc, _) = run_sh(&w, &s, &[]);
         assert_eq!(rc, EXIT_NOT_INSTALLED);
+        done(w);
+    }
+
+    #[test]
+    fn the_hold_is_let_go_on_every_failure_and_kept_after_a_good_install() {
+        let w = world("hold");
+        let s = install_with(&w.env, &inst());
+        let (rc, _) = run_sh(&w, &s, &[]);
+        assert_eq!(rc, 0);
+        assert!(hold_alive(&w), "kept for the health check");
+        let _ = Command::new("kill")
+            .arg(
+                std::fs::read_to_string(w.root.join("caf.pid"))
+                    .unwrap()
+                    .trim(),
+            )
+            .output();
+        // a failure after the hold was taken lets go of it
+        for (var, val) in [("STUB_INSTALL_EXIT", "1"), ("STUB_CURL_EXIT", "7")] {
+            let (rc, _) = run_sh(&w, &s, &[(var, val)]);
+            assert_ne!(rc, 0);
+            assert!(!hold_alive(&w), "{var}");
+        }
+        // and so does "already on this version"
+        std::fs::write(
+            w.root.join("lx/tentacle"),
+            "#!/bin/bash\necho 'tentacle 0.3.29'\n",
+        )
+        .unwrap();
+        let (rc, _) = run_sh(&w, &s, &[]);
+        assert_eq!(rc, 0);
+        assert!(!hold_alive(&w), "already current");
+        done(w);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_root_owned_is_refused_before_anything_is_fetched() {
+        let w = world("owner");
+        let s = install_with(&w.env, &inst());
+        let (rc, log) = run_sh(&w, &s, &[("STUB_STAT", "501 755")]);
+        assert_eq!(rc, EXIT_NOT_ROOT_OWNED, "{log}");
+        assert!(!log.contains("curl") && !log.contains("mktemp"), "{log}");
+        // others can write to it
+        let (rc, _) = run_sh(&w, &s, &[("STUB_STAT", "0 777")]);
+        assert_eq!(rc, EXIT_NOT_ROOT_OWNED);
+        // the rollback checks too
+        let r = rollback_with(&w.env, Version(0, 3, 2));
+        let (rc, log) = run_sh(&w, &r, &[("STUB_STAT", "501 755")]);
+        assert_eq!(rc, EXIT_NOT_ROOT_OWNED);
+        assert!(!log.contains("launchctl"), "{log}");
+        done(w);
+    }
+
+    #[test]
+    fn wait_idle_waits_while_an_install_runs_and_then_goes_on() {
+        let w = world("idle");
+        let s = wait_idle_with(&w.env.path_line);
+        let (rc, log) = run_sh(&w, &s, &[("STUB_PGREP_RUNS", "3")]);
+        assert_eq!(rc, 0, "{log}");
+        assert_eq!(log.matches("pgrep").count(), 4, "{log}");
+        assert_eq!(log.matches("sleep 5").count(), 3, "{log}");
+        let (rc, log) = run_sh(&w, &s, &[]);
+        assert_eq!(rc, 0);
+        assert_eq!(log.matches("pgrep").count(), 1);
         done(w);
     }
 
