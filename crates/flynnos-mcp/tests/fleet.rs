@@ -5,15 +5,44 @@ use flynnos_mcp::fleet::release::{Github, sha256_hex};
 use flynnos_mcp::fleet::rollout::{
     Clock, Config, Dev, Flynn, Hb, Out, Outcome, Question, Report, RunErr, run_once,
 };
-use flynnos_mcp::fleet::state::State;
+use flynnos_mcp::fleet::state::{HaAttempt, State};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 const OLD: &str = "0.3.21";
 
+thread_local! {
+    /// the last time the updater asked the clock: the fake Supervisor stamps
+    /// the backups it makes with it
+    static NOW: Cell<i64> = const { Cell::new(0) };
+}
+
+/// `2026-12-21T18:04:05.123+00:00` for a time in milliseconds since the epoch.
+fn iso(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let rest = ms.rem_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}+00:00",
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1000 % 60,
+        rest % 1000
+    )
+}
+
 struct Clk(Cell<i64>);
 impl Clock for Clk {
     fn now_ms(&self) -> i64 {
+        NOW.with(|n| n.set(self.0.get()));
         self.0.get()
     }
     fn sleep(&self, s: u64) {
@@ -210,6 +239,8 @@ struct FBackup {
     version: String,
     folders: Vec<&'static str>,
     hass: bool,
+    /// when the fake Supervisor made it (ms since the epoch)
+    created_ms: i64,
 }
 
 struct Fx {
@@ -543,6 +574,7 @@ impl Fx {
                 version: now,
                 folders: vec![],
                 hass: false,
+                created_ms: NOW.with(Cell::get),
             });
             if n.new_then_fails {
                 return fail(1, "timed out waiting for the Supervisor");
@@ -560,10 +592,11 @@ impl Fx {
                 .map(|a| format!(r#"{{"slug":"{a}","version":"{}"}}"#, b.version))
                 .collect();
             return ok(format!(
-                r#"{{"result":"ok","data":{{"slug":"{}","name":"{}","type":"{}","date":"2026-12-21T18:04:05.123456+00:00","size":12.5,"size_bytes":13107200,"compressed":true,"protected":false,"supervisor_version":"2026.12.4","homeassistant":null,"location":null,"locations":[null],"folders":[],"homeassistant_exclude_database":false,"extra":{{}},"addons":[{}]}}}}"#,
+                r#"{{"result":"ok","data":{{"slug":"{}","name":"{}","type":"{}","date":"{}","size":12.5,"size_bytes":13107200,"compressed":true,"protected":false,"supervisor_version":"2026.12.4","homeassistant":null,"location":null,"locations":[null],"folders":[],"homeassistant_exclude_database":false,"extra":{{}},"addons":[{}]}}}}"#,
                 b.slug,
                 b.name,
                 b.typ,
+                iso(b.created_ms),
                 apps.join(",")
             ));
         }
@@ -918,6 +951,7 @@ fn old_fleet_backup(slug: &str, at: &str) -> FBackup {
         version: "0.1.5".into(),
         folders: vec![],
         hass: false,
+        created_ms: 0,
     }
 }
 
@@ -1156,9 +1190,11 @@ fn a_backup_that_can_never_be_confirmed_is_made_once_then_given_up_on() {
         later(&clk, 3);
         run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     }
-    // one backup in all, found again by its name each time; never an update
-    assert_eq!(fx.backups.len(), 1, "backups piled up");
-    assert_eq!(ha_count(&fx, "ha backups new"), 1);
+    // bounded by the tries: a backup that is more than a few hours old by its
+    // own date is not reused, so the third try made a second one, and then it
+    // gave up; never an update
+    assert_eq!(fx.backups.len(), 2, "backups piled up");
+    assert_eq!(ha_count(&fx, "ha backups new"), 2);
     assert!(!fx.touched("HA", "ha addons update"));
     assert_eq!(
         distinct_ticket_keys(&fx),
@@ -1461,6 +1497,7 @@ fn clean_up_deletes_only_its_own_old_backups_and_keeps_the_newest_three() {
         version: "0.1.5".into(),
         folders: vec!["share", "ssl"],
         hass: true,
+        created_ms: 0,
     });
     fx.backups.push(old_fleet_backup("f0000002", "9"));
     let mut forged = old_fleet_backup("f0000003", "8");
@@ -2233,4 +2270,171 @@ fn a_backup_from_hours_ago_is_not_reused_a_recent_one_is() {
         assert_eq!(fx.backups.len(), backups, "{hours}");
         assert_eq!(ha_count(&fx, "ha backups new"), backups, "{hours}");
     }
+}
+
+#[test]
+fn a_failed_settle_with_github_down_still_halts_the_release_when_it_is_back() {
+    // S1: the halt is not lost because the release could not be read
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    let (cfg, st, clk) = cut_after_update(&mut fx, "ha-halt-pending");
+    let mut gh = Gh::good();
+    gh.down = true;
+    later(&clk, 1);
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    assert!(
+        r.refused
+            .as_deref()
+            .unwrap()
+            .contains("cannot list releases")
+    );
+    assert!(matches!(out(&r, "HA"), Outcome::Failed(_)), "{}", r.line());
+    assert!(st.halt_pending().is_some());
+    // run 2: GitHub is back; the release is halted and nothing rolls out
+    let updates = ha_count(&fx, "ha addons update");
+    let news = ha_count(&fx, "ha backups new");
+    let arcade = fx.cmds("ARCADE").len();
+    later(&clk, 1);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        r.refused.as_deref().unwrap().contains("halted"),
+        "{}",
+        r.line()
+    );
+    assert!(
+        st.halted(flynnos_mcp::fleet::release::Version(0, 3, 22))
+            .is_some()
+    );
+    assert!(st.halt_pending().is_none());
+    assert_eq!(ha_count(&fx, "ha addons update"), updates);
+    assert_eq!(ha_count(&fx, "ha backups new"), news);
+    assert_eq!(fx.cmds("ARCADE").len(), arcade);
+}
+
+#[test]
+fn out_of_tries_means_no_reuse_even_of_a_good_backup() {
+    // S2: the tries are checked before a backup is reused
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-max-reuse");
+    let name = flynnos_mcp::fleet::script::ha_backup_name("0.1.7", "0.1.8", NONCE).unwrap();
+    st.set_ha_attempt(
+        "DV-9",
+        "0.1.8",
+        &HaAttempt {
+            nonce: NONCE.into(),
+            attempts: 3,
+            last_ms: clk.0.get(),
+            starts: 0,
+            start_ms: 0,
+        },
+    )
+    .unwrap();
+    fx.backups.push(FBackup {
+        slug: "c0000001".into(),
+        name,
+        typ: "partial",
+        addons: vec![APP.into()],
+        version: "0.1.7".into(),
+        folders: vec![],
+        hass: false,
+        created_ms: clk.0.get(),
+    });
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Unreachable(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("gave up"), "{w}");
+    assert!(!fx.touched("HA", "ha addons update"));
+}
+
+#[test]
+fn a_backup_is_judged_by_its_own_date_not_by_the_try_time() {
+    // S2: the try is recent but the backup's own date is 5 hours old
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-own-date");
+    let name = flynnos_mcp::fleet::script::ha_backup_name("0.1.7", "0.1.8", NONCE).unwrap();
+    st.set_ha_attempt(
+        "DV-9",
+        "0.1.8",
+        &HaAttempt {
+            nonce: NONCE.into(),
+            attempts: 1,
+            last_ms: clk.0.get() - 2 * 60 * 60 * 1000,
+            starts: 0,
+            start_ms: 0,
+        },
+    )
+    .unwrap();
+    fx.backups.push(FBackup {
+        slug: "c0000001".into(),
+        name,
+        typ: "partial",
+        addons: vec![APP.into()],
+        version: "0.1.7".into(),
+        folders: vec![],
+        hass: false,
+        created_ms: clk.0.get() - 5 * 60 * 60 * 1000,
+    });
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert_eq!(
+        ha_count(&fx, "ha backups new"),
+        1,
+        "the old one was not reused"
+    );
+}
+
+#[test]
+fn an_update_that_never_takes_is_not_started_again_at_once() {
+    // S3: a wait between starts
+    let mut fx = with_ha();
+    fx.cut = Some(("ha addons update", false));
+    let (cfg, st, clk) = setup("ha-starts-wait");
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(fx.dead);
+    fx.dead = false;
+    fx.cut = None;
+    clk.0.set(clk.0.get() + 30 * 60 * 1000);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("did not take"), "{w}");
+    assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
+    assert!(st.ha_pending("DV-9").is_none());
+    // an hour after the first start it goes ahead, with the same backup
+    clk.0.set(clk.0.get() + 40 * 60 * 1000);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert_eq!(fx.backups.len(), 1);
+}
+
+#[test]
+fn an_update_that_never_takes_is_given_up_on_after_three_starts() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-starts-giveup");
+    for i in 0..3 {
+        fx.cut = Some(("ha addons update", false));
+        later(&clk, 5);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(fx.dead, "start {i}");
+        fx.dead = false;
+        fx.cut = None;
+    }
+    assert!(fx.tickets.is_empty());
+    later(&clk, 5);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+    assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
+    // and it does not begin again by itself
+    later(&clk, 5);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
+    assert_eq!(fx.tickets.len(), 1);
 }

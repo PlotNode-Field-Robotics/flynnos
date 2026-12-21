@@ -39,6 +39,22 @@ impl State {
         std::fs::write(self.file("halted", v), why).map_err(|e| format!("halt file: {e}"))
     }
 
+    /// A failure that must halt the release as soon as the release is known
+    /// (it was settled while GitHub could not be asked). Applied and cleared
+    /// by the next run that knows the version.
+    pub fn halt_pending(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("halt-pending")).ok()
+    }
+
+    pub fn set_halt_pending(&self, why: &str) -> Result<(), String> {
+        std::fs::write(self.dir.join("halt-pending"), why)
+            .map_err(|e| format!("halt-pending file: {e}"))
+    }
+
+    pub fn clear_halt_pending(&self) {
+        let _ = std::fs::remove_file(self.dir.join("halt-pending"));
+    }
+
     /// The key of the last status line written for this version.
     pub fn recorded(&self, v: Version) -> Option<String> {
         std::fs::read_to_string(self.file("recorded", v)).ok()
@@ -230,17 +246,28 @@ impl State {
         let nonce = l.next()?.trim().to_owned();
         let attempts = l.next()?.trim().parse().ok()?;
         let last_ms = l.next()?.trim().parse().ok()?;
+        // older files have no start count
+        let starts = l.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        let start_ms = l.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
         Some(HaAttempt {
             nonce,
             attempts,
             last_ms,
+            starts,
+            start_ms,
         })
     }
 
     pub fn set_ha_attempt(&self, dev: &str, latest: &str, a: &HaAttempt) -> Result<(), String> {
         let f = self.dev_file("ha-attempt", &format!("{dev}-{latest}"))?;
-        std::fs::write(f, format!("{}\n{}\n{}\n", a.nonce, a.attempts, a.last_ms))
-            .map_err(|e| format!("attempt file: {e}"))
+        std::fs::write(
+            f,
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                a.nonce, a.attempts, a.last_ms, a.starts, a.start_ms
+            ),
+        )
+        .map_err(|e| format!("attempt file: {e}"))
     }
 
     pub fn clear_ha_attempt(&self, dev: &str, latest: &str) {
@@ -366,6 +393,11 @@ pub struct HaAttempt {
     pub nonce: String,
     pub attempts: u32,
     pub last_ms: i64,
+    /// Times the update command was started for this version, and when the
+    /// last start was (an update that never takes is not started again at
+    /// once, and not for ever).
+    pub starts: u32,
+    pub start_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +524,8 @@ mod tests {
             nonce: "0123456789abcdef0123456789abcdef".into(),
             attempts: 2,
             last_ms: 9,
+            starts: 1,
+            start_ms: 7,
         };
         assert!(s.ha_attempt("DV-9", "0.1.8").is_none());
         s.set_ha_attempt("DV-9", "0.1.8", &a).unwrap();

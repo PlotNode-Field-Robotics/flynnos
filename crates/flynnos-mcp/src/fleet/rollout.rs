@@ -250,6 +250,11 @@ pub fn run_once(
         .iter()
         .any(|(_, r)| matches!(r.outcome, Outcome::Failed(_)));
     rep.rows.extend(settled.iter().map(|(_, r)| r.clone()));
+    if settle_failed && !cfg.dry_run {
+        // The release may not be knowable now (GitHub down): remember that
+        // it must be halted as soon as it is.
+        let _ = state.set_halt_pending("the Tentacle app update on Home Assistant failed");
+    }
     let tags = match gh.release_tags() {
         Ok(t) => t,
         Err(e) => {
@@ -262,13 +267,18 @@ pub fn run_once(
         return rep;
     };
     rep.version = Some(v);
-    if settle_failed {
+    let halt_now = settle_failed || state.halt_pending().is_some();
+    if halt_now {
         rep.halted = true;
-        if !cfg.dry_run {
-            let _ = state.halt(
-                v,
-                "the Tentacle app update on Home Assistant failed and was settled",
-            );
+        if !cfg.dry_run
+            && state
+                .halt(
+                    v,
+                    "the Tentacle app update on Home Assistant failed and was settled",
+                )
+                .is_ok()
+        {
+            state.clear_halt_pending();
         }
     }
     // a device that was left mid-install is looked at first, even for a
@@ -303,7 +313,7 @@ pub fn run_once(
             return rep;
         }
         rep.rows.truncate(base);
-        rep.halted = settle_failed;
+        rep.halted = halt_now;
     }
     if let Some(why) = state.halted(v) {
         rep.refused = Some(format!(
@@ -984,6 +994,14 @@ const BACKUP_BACKOFF_MS: i64 = 60 * 60 * 1000;
 /// recently (and it holds the app at the version it is on).
 const BACKUP_REUSE_MS: i64 = 4 * 60 * 60 * 1000;
 
+/// Starts of the update command for one app version before the updater gives
+/// up on that version (an update that never takes). Between starts it waits
+/// [`BACKUP_BACKOFF_MS`] times the starts so far.
+const MAX_STARTS: u32 = 3;
+
+/// How far in the future a backup's own date may be (clock differences).
+const BACKUP_DATE_SLACK_MS: i64 = 10 * 60 * 1000;
+
 /// What the app's health check needs from Kora's heartbeat.
 #[derive(Clone, Copy)]
 enum HbCheck<'a> {
@@ -1128,6 +1146,50 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
             "dry run: would back up the app, then update {have} to {latest}"
         ));
     }
+    // An update that never takes is not started again at once, and not for
+    // ever: a wait between starts, and a ticket after the last.
+    if let Some(at) = cx.state.ha_attempt(&d.id, &latest) {
+        let now = cx.clock.now_ms();
+        if at.starts >= MAX_STARTS {
+            let marked = cx.state.set_ha_bad(
+                &d.id,
+                &latest,
+                &format!("the update was started {} times and never took", at.starts),
+            );
+            let subject = clean(
+                &format!(
+                    "HA Tentacle app {latest} on {}: the update never takes",
+                    d.name
+                ),
+                80,
+            );
+            let body = format!(
+                "tentacle-fleet started the update of the Tentacle app on {name} from {have} to {latest} {n} times; each time the app was found still on {have}. It will not start it again by itself: {latest} is recorded as not to be tried (ha-bad-{id}-{latest} in the updater's state folder; delete that file, or a newer app version, lets it try again). Parent: {epic}.",
+                name = d.name,
+                n = at.starts,
+                id = d.id,
+                epic = cx.cfg.epic,
+            );
+            let key = format!("tentacle-update-never-takes-ha-{latest}-{}", d.id);
+            let _ = cx.flynn.file_ticket(&key, &subject, &body);
+            if let Err(e) = marked {
+                return Outcome::Failed(format!(
+                    "the update never takes, and that could not be written down ({e}); stopped"
+                ));
+            }
+            cx.state.clear_ha_attempt(&d.id, &latest);
+            return Outcome::Unreachable(format!(
+                "the update was started {} times and never took; one ticket filed, {latest} is not started again by itself",
+                at.starts
+            ));
+        }
+        if at.starts > 0 && now - at.start_ms < BACKUP_BACKOFF_MS * i64::from(at.starts) {
+            return Outcome::Waiting(format!(
+                "the update was started {} time(s) and did not take; waiting before the next start",
+                at.starts
+            ));
+        }
+    }
     let backup = match ha_backup(cx, d, &slug, &have, &latest) {
         Ok(b) => b,
         Err(BackupErr::Wait(w)) => return Outcome::Waiting(w),
@@ -1146,6 +1208,23 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
             ));
         }
     };
+    // this start is counted before the update command runs
+    match cx.state.ha_attempt(&d.id, &latest) {
+        Some(mut at) => {
+            at.starts += 1;
+            at.start_ms = cx.clock.now_ms();
+            if let Err(e) = cx.state.set_ha_attempt(&d.id, &latest, &at) {
+                return Outcome::Unreachable(format!(
+                    "cannot keep the start count, so the app was not updated: {e}"
+                ));
+            }
+        }
+        None => {
+            return Outcome::Unreachable(
+                "no attempt record for the backup, so the app was not updated".into(),
+            );
+        }
+    }
     let hb_before = match cx.flynn.heartbeat(&d.id) {
         Ok(Some(h)) if script::valid_version(&h.version) => Some(h.version),
         _ => None,
@@ -1347,51 +1426,57 @@ fn ha_backup(
             nonce: cx.clock.nonce(),
             attempts: 0,
             last_ms: 0,
+            starts: 0,
+            start_ms: 0,
         });
     let bad_name =
         || BackupErr::Failed("no usable name for the backup (version or random part)".into());
     let mut name = script::ha_backup_name(have, latest, &at.nonce).ok_or_else(bad_name)?;
-    let mut unusable: Option<String> = None;
-    // A backup of that name that is already there, that this updater made a
-    // few hours ago and that holds the app at the version it is on, is reused:
-    // no new backup and no try spent (the update may never have taken). An
-    // older one, or one that does not check out, is not used: the name is
-    // changed and a new backup is made.
-    if let Some(found) = backup_by_name(cx, d, &name)? {
-        // "recent": the last try of this updater for this version began a few
-        // hours ago at most (every try, even one that is spent on a backup
-        // that is there but wrong, renews it)
-        let recent = at.attempts > 0 && now - at.last_ms <= BACKUP_REUSE_MS;
-        if recent {
-            match confirm_backup(cx, d, &found, &name, app, have) {
-                Ok(()) => {
-                    if !cx.state.ha_backups(&d.id).iter().any(|b| b.slug == found) {
-                        let rec = HaBackup {
-                            slug: found.clone(),
-                            at_ms: now,
-                            name: name.clone(),
-                        };
-                        cx.state.add_ha_backup(&d.id, rec).map_err(|e| {
-                            BackupErr::Failed(format!("cannot keep the backup record: {e}"))
-                        })?;
-                    }
-                    return Ok(found);
-                }
-                // recent, but wrong: it is not replaced by another one (that
-                // would pile up); the try is spent and the check's reason kept
-                Err(BackupErr::Failed(e)) => unusable = Some(e),
-                Err(e) => return Err(e),
-            }
-        } else {
-            at.nonce = cx.clock.nonce();
-            name = script::ha_backup_name(have, latest, &at.nonce).ok_or_else(bad_name)?;
-        }
-    }
     if at.attempts >= MAX_BACKUP_TRIES {
         return Err(BackupErr::GaveUp(format!(
             "{} tries did not give a confirmed backup",
             at.attempts
         )));
+    }
+    let mut unusable: Option<String> = None;
+    // A backup of that name that is already there, whose own date (from
+    // `ha backups info`) is no older than a few hours by the clock and that
+    // holds the app at the version it is on, is reused: no new backup and no
+    // try spent (the update may never have taken). An older one is not used:
+    // the name is changed and a new backup is made. A recent one that does not
+    // check out is not replaced (that would pile up): the try is spent.
+    if let Some(found) = backup_by_name(cx, d, &name)? {
+        match backup_info(cx, d, &found) {
+            Ok(data) => {
+                let fresh = data["date"]
+                    .as_str()
+                    .and_then(parse_date_ms)
+                    .is_some_and(|t| now - t <= BACKUP_REUSE_MS && t - now <= BACKUP_DATE_SLACK_MS);
+                if fresh {
+                    match check_backup(&data, &found, &name, app, have) {
+                        Ok(()) => {
+                            if !cx.state.ha_backups(&d.id).iter().any(|b| b.slug == found) {
+                                let rec = HaBackup {
+                                    slug: found.clone(),
+                                    at_ms: now,
+                                    name: name.clone(),
+                                };
+                                cx.state.add_ha_backup(&d.id, rec).map_err(|e| {
+                                    BackupErr::Failed(format!("cannot keep the backup record: {e}"))
+                                })?;
+                            }
+                            return Ok(found);
+                        }
+                        Err(e) => unusable = Some(e),
+                    }
+                } else {
+                    at.nonce = cx.clock.nonce();
+                    name = script::ha_backup_name(have, latest, &at.nonce).ok_or_else(bad_name)?;
+                }
+            }
+            Err(BackupErr::Failed(e)) => unusable = Some(e),
+            Err(e) => return Err(e),
+        }
     }
     if at.attempts > 0 && now - at.last_ms < BACKUP_BACKOFF_MS * i64::from(at.attempts) {
         return Err(BackupErr::Wait(format!(
@@ -1452,6 +1537,12 @@ fn confirm_backup(
     app: &str,
     have: &str,
 ) -> Result<(), BackupErr> {
+    let data = backup_info(cx, d, slug)?;
+    check_backup(&data, slug, name, app, have).map_err(BackupErr::Failed)
+}
+
+/// `ha backups info` for one backup: its `data`.
+fn backup_info(cx: &mut Ctx, d: &Dev, slug: &str) -> Result<Value, BackupErr> {
     let info = run_ok(
         cx,
         d,
@@ -1462,7 +1553,67 @@ fn confirm_backup(
     .map_err(|e| BackupErr::Failed(format!("ha backups info failed: {e}")))?;
     let info = json_of(&info.stdout)
         .ok_or_else(|| BackupErr::Failed("ha backups info gave no JSON".into()))?;
-    check_backup(&info["data"], slug, name, app, have).map_err(BackupErr::Failed)
+    Ok(info["data"].clone())
+}
+
+/// The Supervisor's date (`2026-12-21T18:04:05.123456+00:00`) as milliseconds
+/// since the epoch. `None` when it is not that shape.
+fn parse_date_ms(s: &str) -> Option<i64> {
+    if !looks_like_a_date(s) {
+        return None;
+    }
+    let b = s.as_bytes();
+    let n = |a: usize, l: usize| -> Option<i64> {
+        let t = s.get(a..a + l)?;
+        if t.bytes().all(|c| c.is_ascii_digit()) {
+            t.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (y, mo, d) = (n(0, 4)?, n(5, 2)?, n(8, 2)?);
+    let (h, mi) = (n(11, 2)?, n(14, 2)?);
+    let mut i = 16;
+    let mut sec = 0;
+    if b.get(i) == Some(&b':') {
+        sec = n(17, 2)?;
+        i = 19;
+    }
+    let mut ms = 0;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let st = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        let frac = format!("{:0<3}", &s[st..i]);
+        ms = frac[..3].parse().ok()?;
+    }
+    let off = match b.get(i) {
+        None | Some(b'Z') => 0,
+        Some(&c @ (b'+' | b'-')) => {
+            let hh = n(i + 1, 2)?;
+            let mm = if b.get(i + 3) == Some(&b':') {
+                n(i + 4, 2)?
+            } else {
+                n(i + 3, 2).unwrap_or(0)
+            };
+            let sign = if c == b'-' { -1 } else { 1 };
+            sign * (hh * 60 + mm) * 60_000
+        }
+        _ => return None,
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // days since 1970-01-01 (proleptic Gregorian)
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + ms - off)
 }
 
 /// The slug of the backup the Supervisor lists under exactly this name.
@@ -2203,6 +2354,41 @@ mod tests {
         assert!(with(&|v| v["date"] = Value::Null).contains("date"));
         assert!(with(&|v| v["size_bytes"] = json!(0)).contains("size"));
         assert!(with(&|v| v["size_bytes"] = Value::Null).contains("size"));
+    }
+
+    #[test]
+    fn the_supervisors_date_is_read_as_a_time() {
+        assert_eq!(parse_date_ms("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(
+            parse_date_ms("1970-01-01T00:16:40.000000+00:00"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            parse_date_ms("2026-12-21T18:04:05.123456+00:00"),
+            Some(1_797_876_245_123)
+        );
+        // an offset is taken off, Z is UTC, no offset is UTC
+        assert_eq!(
+            parse_date_ms("2026-12-21T20:04:05+02:00"),
+            Some(1_797_876_245_000)
+        );
+        assert_eq!(
+            parse_date_ms("2026-12-21T18:04:05Z"),
+            Some(1_797_876_245_000)
+        );
+        assert_eq!(
+            parse_date_ms("2026-12-21T18:04:05"),
+            Some(1_797_876_245_000)
+        );
+        for bad in [
+            "",
+            "x",
+            "2026-13-21T18:04:05",
+            "2026-12-21T25:04:05",
+            "2026-12-21T18:04:05*",
+        ] {
+            assert_eq!(parse_date_ms(bad), None, "{bad}");
+        }
     }
 
     #[test]
