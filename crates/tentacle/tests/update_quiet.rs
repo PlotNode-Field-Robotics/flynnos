@@ -124,6 +124,8 @@ fn an_update_makes_the_stall_and_the_stop_timeout_quiet_and_only_those() {
     );
 
     // The new Tentacle failing with its own error is still planned.
+    // (a minute later: the same line inside the dedup window is one event)
+    let now = now + 60_000;
     let out = p.process(failed("tentacle.service", "exit-code", now), now);
     assert!(
         plans(&out).contains(&"unit_failed".to_string()),
@@ -131,6 +133,7 @@ fn an_update_makes_the_stall_and_the_stop_timeout_quiet_and_only_those() {
         plans(&out)
     );
     // So is another service.
+    let now = now + 60_000;
     let out = p.process(failed("jellyfin.service", "timeout", now), now);
     assert!(
         plans(&out).contains(&"unit_failed".to_string()),

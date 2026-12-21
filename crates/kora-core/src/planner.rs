@@ -562,8 +562,8 @@ fn build_plan(
     }
     // FT-1354: a step that changes a unit must name one. A metric such as
     // `memory`, or a unit this device does not have, is taken out of the
-    // plan (with its `verify:unit_active` for the same name), and the plan
-    // says so; if nothing is left it only records.
+    // plan (with its `verify:unit_active` for the same name) and the plan
+    // is marked blocked with the reason.
     let bad: BTreeSet<String> = actions
         .iter()
         .filter_map(changed_unit)
@@ -585,9 +585,11 @@ fn build_plan(
         }
         let removed = before - actions.len();
         notes.push(format!("{removed} unit steps removed: report only"));
+        // Checks that were only there to see the restart worked mean
+        // nothing alone. (No step is added: a plan only ever holds verbs of
+        // its own playbook, and this one is already marked blocked.)
         if actions.iter().all(|s| s.verb == "verify") {
-            actions.retain(|s| s.verb != "verify");
-            actions.push(Step::new("record", &[pb.id.as_str()]));
+            actions.clear();
         }
     }
     for step in &actions {

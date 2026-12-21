@@ -117,11 +117,8 @@ fn a_playbook_that_names_a_non_unit_has_the_step_taken_out() {
     let e = memory_trend("memory");
     let w = plan_of(&mut p, &e, &ctx(T0), "t").unwrap();
     assert!(!changes_a_unit(&w), "{:?}", w.actions);
-    assert!(
-        w.actions.iter().all(|s| s.verb == "record"),
-        "{:?}",
-        w.actions
-    );
+    assert!(w.actions.is_empty(), "{:?}", w.actions);
+    assert!(!w.ready());
     assert!(
         w.blocked
             .iter()
