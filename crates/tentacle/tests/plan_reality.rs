@@ -38,9 +38,12 @@ fn fake_systemctl(dir: &Path) -> String {
         for a in \"$@\"; do last=\"$a\"; done\n\
         case \"$*\" in\n\
           *NRestarts*) echo 7; exit 0;;\n\
+          *SubState*) case \"$last\" in loop.service) echo auto-restart;; *) echo start;; esac; exit 0;;\n\
         esac\n\
         case \"$last\" in\n\
           failed.service) echo failed;;\n\
+          loop.service|starting.service) echo activating;;\n\
+          reload.service) echo reloading;;\n\
           fine.service) echo active;;\n\
           hang.service) sleep 30;;\n\
           *) echo inactive;;\n\
@@ -94,6 +97,62 @@ fn unit_checks_read_systemd_and_a_hung_systemctl_is_not_answered() {
         Prober::new(c, Facts::default()).answer("unit_failed:failed.service", T0),
         None
     );
+}
+
+#[test]
+fn a_unit_that_is_still_changing_state_is_never_read_as_gone() {
+    let d = tmp("changing");
+    let p = prober(&d);
+    // a crash loop is failed
+    assert_eq!(p.answer("unit_failed:loop.service", T0), Some(true));
+    // starting for the first time, or reloading: not answered
+    assert_eq!(p.answer("unit_failed:starting.service", T0), None);
+    assert_eq!(p.answer("unit_failed:reload.service", T0), None);
+    assert_eq!(p.answer("unit_active:starting.service", T0), None);
+    assert_eq!(p.answer("unit_active:reload.service", T0), None);
+    // and the pipeline makes no "already gone" record of a crash loop
+    let mut p = pipe(&d);
+    let o = p.process(failed("loop.service", T0), T0);
+    let w = plan_of(&o, "unit_failed").expect("a plan");
+    assert_eq!(w.preconditions[0].outcome, CheckOutcome::Passed);
+    assert!(w.actions.iter().any(|a| a.verb == "restart_unit"));
+    let o = p.process(failed("starting.service", T0 + 1000), T0 + 1000);
+    let w = plan_of(&o, "unit_failed").expect("a plan");
+    assert_eq!(w.preconditions[0].outcome, CheckOutcome::NotRun);
+    assert!(
+        w.actions.iter().all(|a| a.verb != "record"),
+        "{:?}",
+        w.actions
+    );
+}
+
+#[test]
+fn after_a_timeout_nothing_is_started_for_a_while() {
+    let d = tmp("breaker");
+    let p = prober(&d);
+    let t = std::time::Instant::now();
+    // the hung systemctl costs one time limit
+    assert_eq!(p.answer("unit_failed:hang.service", T0), None);
+    let first = t.elapsed();
+    assert!(first < std::time::Duration::from_secs(10));
+    // then many different checks cost nothing: no program is started, and
+    // none is answered, until the breaker closes
+    let t = std::time::Instant::now();
+    for i in 0..20 {
+        assert_eq!(p.answer(&format!("unit_failed:other{i}.service"), T0), None);
+    }
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        t.elapsed()
+    );
+    // files are still read: the breaker is for programs
+    put(
+        &d,
+        "proc/meminfo",
+        "MemTotal: 1000 kB\nMemAvailable: 200 kB\n",
+    );
+    assert_eq!(p.answer("memory_used_above:70", T0), Some(true));
 }
 
 #[test]
@@ -196,7 +255,7 @@ fn update_checks_come_from_the_packages_poll_while_it_is_fresh() {
 
 #[cfg(unix)]
 #[test]
-fn container_checks_read_docker_and_a_missing_container_is_not_stopped() {
+fn container_checks_read_docker_and_a_missing_container_is_not_answered() {
     use std::os::unix::net::UnixListener;
     let d = tmp("docker");
     let sock = d.join("docker.sock");
@@ -209,6 +268,10 @@ fn container_checks_read_docker_and_a_missing_container_is_not_stopped() {
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let body = if req.contains("/containers/stopped_one/json") {
                 Some(r#"{"State":{"Status":"exited"}}"#)
+            } else if req.contains("/containers/restarting_one/json") {
+                Some(r#"{"State":{"Status":"restarting"}}"#)
+            } else if req.contains("/containers/booting_one/json") {
+                Some(r#"{"State":{"Status":"running","Health":{"Status":"starting"}}}"#)
             } else if req.contains("/containers/sick_one/json") {
                 Some(r#"{"State":{"Status":"running","Health":{"Status":"unhealthy"}}}"#)
             } else {
@@ -226,7 +289,23 @@ fn container_checks_read_docker_and_a_missing_container_is_not_stopped() {
     assert_eq!(p.answer("container_running:stopped_one", T0), Some(false));
     assert_eq!(p.answer("container_unhealthy:sick_one", T0), Some(true));
     assert_eq!(p.answer("container_stopped:sick_one", T0), Some(false));
-    assert_eq!(p.answer("container_stopped:no_such", T0), Some(false));
+    // a missing container may be recreated a moment later: never "not
+    // stopped", "not unhealthy" or "not running", only not answered
+    for c in [
+        "container_stopped",
+        "container_running",
+        "container_unhealthy",
+        "container_healthy",
+    ] {
+        assert_eq!(p.answer(&format!("{c}:no_such"), T0), None, "{c}");
+    }
+    // still changing: not answered either
+    assert_eq!(p.answer("container_stopped:restarting_one", T0), None);
+    assert_eq!(p.answer("container_running:restarting_one", T0), None);
+    assert_eq!(p.answer("container_unhealthy:booting_one", T0), None);
+    assert_eq!(p.answer("container_healthy:booting_one", T0), None);
+    // no health check: not answered
+    assert_eq!(p.answer("container_unhealthy:stopped_one", T0), None);
     // a name that could climb out of the path is not asked about
     assert_eq!(p.answer("container_stopped:a/b", T0), None);
     // no socket: not answered
@@ -333,14 +412,40 @@ fn kmsg(msg: &str, t: i64) -> Event {
     Event::new("DV-0", Source::Kmsg, t, Severity::Error, msg)
 }
 
+/// A fake `/sys` with two USB drives: sdb1 on port 2-1, sdc1 on port 2-2,
+/// and an internal disk that is not on USB.
+fn usb_sys(root: &Path) {
+    for (name, port) in [("sdb1", "2-1"), ("sdc1", "2-2")] {
+        let disk = &name[..3];
+        let dev = root.join(format!(
+            "sys/devices/pci0000:00/0000:00:14.0/usb2/{port}/{port}:1.0/host6/target6:0:0/6:0:0:0/block/{disk}/{name}"
+        ));
+        std::fs::create_dir_all(&dev).unwrap();
+        let class = root.join("sys/class/block");
+        std::fs::create_dir_all(&class).unwrap();
+        std::os::unix::fs::symlink(&dev, class.join(name)).unwrap();
+    }
+    let sda = root
+        .join("sys/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1");
+    std::fs::create_dir_all(&sda).unwrap();
+    std::os::unix::fs::symlink(&sda, root.join("sys/class/block/sda1")).unwrap();
+}
+
 fn usb_pipe() -> Pipeline {
+    let d = tmp("usb");
+    usb_sys(&d);
     let mut s = Settings::new("DV-0");
     s.roles.insert("media_drive".to_string());
+    s.sys_root = Some(d.join("sys"));
     Pipeline::new(s, 0).unwrap()
 }
 
 fn usb_disconnect(t: i64) -> Event {
-    kmsg("usb 2-1: USB disconnect, device number 3", t)
+    usb_disconnect_of("2-1", t)
+}
+
+fn usb_disconnect_of(port: &str, t: i64) -> Event {
+    kmsg(&format!("usb {port}: USB disconnect, device number 3"), t)
         .with_field("uuid", "0000-TEST")
         .with_field("mount", "/mnt/media")
         .with_field("label", "media")
@@ -373,6 +478,74 @@ fn a_usb_disconnect_with_no_clean_unmount_still_gets_its_plan() {
     let late = T0 + 10 * 60_000;
     let o = p.process(usb_disconnect(late), late);
     assert!(plan_of(&o, "usb_drive_dropped").is_some());
+}
+
+#[test]
+fn a_clean_unmount_of_one_drive_does_not_hide_the_drop_of_another() {
+    let mut p = usb_pipe();
+    // drive A (sdb1, port 2-1) is unmounted properly ...
+    p.process(
+        kmsg("EXT4-fs (sdb1): unmounting filesystem 0000-TEST.", T0),
+        T0,
+    );
+    // ... and drive B (port 2-2) drops
+    let o = p.process(usb_disconnect_of("2-2", T0 + 60_000), T0 + 60_000);
+    assert!(plan_of(&o, "usb_drive_dropped").is_some());
+    assert_eq!(event_of(&o).field(FIELD_CLEAN_REMOVAL), None);
+    // an internal disk's unmount excuses no USB drive
+    let mut p = usb_pipe();
+    p.process(kmsg("EXT4-fs (sda1): unmounting filesystem x.", T0), T0);
+    let o = p.process(usb_disconnect(T0 + 1000), T0 + 1000);
+    assert!(plan_of(&o, "usb_drive_dropped").is_some());
+    // a drive that cannot be traced excuses nothing
+    let mut p = usb_pipe();
+    p.process(kmsg("EXT4-fs (sdz9): unmounting filesystem x.", T0), T0);
+    let o = p.process(usb_disconnect(T0 + 1000), T0 + 1000);
+    assert!(plan_of(&o, "usb_drive_dropped").is_some());
+    // the pair that belongs together still works, on the same port
+    let mut p = usb_pipe();
+    p.process(kmsg("EXT4-fs (sdc1): unmounting filesystem x.", T0), T0);
+    let o = p.process(usb_disconnect_of("2-2", T0 + 1000), T0 + 1000);
+    assert!(plan_of(&o, "usb_drive_dropped").is_none());
+}
+
+#[test]
+fn a_forged_kernel_line_in_the_journal_does_not_excuse_a_drop() {
+    // `logger -t kernel "EXT4-fs (sdb1): unmounting filesystem"`: a journal
+    // line with identifier "kernel", but not the kernel's transport
+    let mut p = usb_pipe();
+    let fake = |msg: &str, t: i64| {
+        Event::new("DV-0", Source::Journal, t, Severity::Error, msg)
+            .with_field("identifier", "kernel")
+            .with_field("transport", "syslog")
+    };
+    p.process(fake("EXT4-fs (sdb1): unmounting filesystem x.", T0), T0);
+    let mut drop = fake("usb 2-1: USB disconnect, device number 3", T0 + 1000)
+        .with_field("uuid", "0000-TEST")
+        .with_field("mount", "/mnt/media");
+    drop.source = Source::Kmsg; // the real disconnect, from the kernel
+    let o = p.process(drop, T0 + 1000);
+    assert!(plan_of(&o, "usb_drive_dropped").is_some());
+    // and a forged disconnect cannot be excused by a real unmount either
+    let mut p = usb_pipe();
+    p.process(kmsg("EXT4-fs (sdb1): unmounting filesystem x.", T0), T0);
+    let o = p.process(
+        fake("usb 2-1: USB disconnect, device number 3", T0 + 1000),
+        T0 + 1000,
+    );
+    assert_eq!(event_of(&o).field(FIELD_CLEAN_REMOVAL), None);
+    // a journal line the journal says came from the kernel does count
+    let mut p = usb_pipe();
+    let k = |msg: &str, t: i64| {
+        Event::new("DV-0", Source::Journal, t, Severity::Error, msg)
+            .with_field("transport", "kernel")
+    };
+    p.process(k("EXT4-fs (sdb1): unmounting filesystem x.", T0), T0);
+    let o = p.process(
+        k("usb 2-1: USB disconnect, device number 3", T0 + 1000),
+        T0 + 1000,
+    );
+    assert_eq!(event_of(&o).field(FIELD_CLEAN_REMOVAL), Some("yes"));
 }
 
 #[test]

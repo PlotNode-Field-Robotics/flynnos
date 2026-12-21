@@ -90,6 +90,10 @@ pub struct Settings {
     /// this device (FT-1367). `None` (a Mac, tests): no check is answered,
     /// so every one reads as not run.
     pub prober: Option<crate::probe::Prober>,
+    /// `/sys`: where an unmounted drive is traced to the USB port it hangs
+    /// on, so a clean unmount excuses only that port's disconnect
+    /// (FT-1367). `None`: no drive is traced and none is excused.
+    pub sys_root: Option<PathBuf>,
 }
 
 impl Settings {
@@ -109,6 +113,7 @@ impl Settings {
             unit_dirs: Vec::new(),
             units: None,
             prober: None,
+            sys_root: None,
         }
     }
 }
@@ -184,7 +189,7 @@ pub struct Pipeline {
     stop_timeouts: BTreeMap<String, i64>,
     /// When clean unmounts were read in the kernel log, newest last
     /// (FT-1367).
-    clean_unmounts: VecDeque<i64>,
+    clean_unmounts: VecDeque<(i64, String)>,
     timers: crate::update_quiet::TimerJobs,
     /// Counters.
     pub stats: Stats,
@@ -223,6 +228,34 @@ pub fn strip_unit_prefix<'a>(msg: &'a str, unit: Option<&str>, ident: Option<&st
         }
     }
     msg
+}
+
+/// The USB port a block device hangs on (`1-2`, `1-2.3`), from its sysfs
+/// path, while it is still there. `None` for anything that is not on USB
+/// or cannot be traced.
+pub fn usb_port_of_block(sys_root: &std::path::Path, name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let real = std::fs::canonicalize(sys_root.join("class/block").join(name)).ok()?;
+    real.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .rfind(|c| {
+            let mut it = c.splitn(2, '-');
+            let (bus, rest) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            !bus.is_empty()
+                && bus.bytes().all(|b| b.is_ascii_digit())
+                && !rest.is_empty()
+                && rest
+                    .split('.')
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_string)
 }
 
 fn clean_id(s: &str) -> String {
@@ -460,24 +493,47 @@ impl Pipeline {
     /// A log line cannot set the field itself: it is taken off first.
     fn mark_clean_removal(&mut self, e: &mut Event, now_ms: i64) {
         e.fields.remove(FIELD_CLEAN_REMOVAL);
+        // only the kernel's own words count: the kernel ring buffer, or a
+        // journal entry whose transport the journal itself says is the
+        // kernel. A syslog line any user can write (`logger -t kernel`)
+        // carries neither.
         let kernel = e.source == Source::Kmsg
             || (e.source == Source::Journal
-                && e.fields.get("identifier").map(String::as_str) == Some("kernel"));
+                && e.fields.get("transport").map(String::as_str) == Some("kernel"));
         if !kernel {
             return;
         }
         let m = e.message.to_ascii_lowercase();
         if m.contains("unmounting filesystem") && (m.starts_with("ext4-fs") || m.starts_with("xfs"))
         {
-            self.clean_unmounts.push_back(now_ms);
-            while self.clean_unmounts.len() > 16 {
-                self.clean_unmounts.pop_front();
+            // which drive: the name in the first parentheses, traced to
+            // the USB port it hangs on while it is still there
+            let port = m
+                .split_once('(')
+                .and_then(|(_, r)| r.split_once(')'))
+                .map(|(n, _)| n.trim().to_string())
+                .and_then(|n| {
+                    self.s
+                        .sys_root
+                        .as_deref()
+                        .and_then(|root| usb_port_of_block(root, &n))
+                });
+            if let Some(port) = port {
+                self.clean_unmounts.push_back((now_ms, port));
+                while self.clean_unmounts.len() > 16 {
+                    self.clean_unmounts.pop_front();
+                }
             }
         } else if m.contains("usb disconnect")
-            && self
-                .clean_unmounts
-                .iter()
-                .any(|t| now_ms >= *t && now_ms - *t <= CLEAN_REMOVAL_MS)
+            && let Some(gone) = m
+                .strip_prefix("usb ")
+                .and_then(|r| r.split(':').next())
+                .map(str::trim)
+            && self.clean_unmounts.iter().any(|(t, port)| {
+                now_ms >= *t
+                    && now_ms - *t <= CLEAN_REMOVAL_MS
+                    && (port == gone || port.starts_with(&format!("{gone}.")))
+            })
         {
             e.fields
                 .insert(FIELD_CLEAN_REMOVAL.to_string(), "yes".to_string());
