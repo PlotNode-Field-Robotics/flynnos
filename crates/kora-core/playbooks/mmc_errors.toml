@@ -1,9 +1,11 @@
 # Starter playbook: mmc_errors (Raspberry Pi). Design v2 section 4.
 # Matches on the stable words, not one wording (FT-1168): mmc (mmc0, mmcblk0) and an
-# error, failure, timeout or the like. Filesystem and block I/O lines about the card
+# error, failure, timeout or the like, or the card's own response or status
+# register in `key=0x` form (`RESP=0x900 STATUS=0x400900`), which a reworded line
+# keeps when it drops the word error (FT-1316). Filesystem and block I/O lines about the card
 # belong to ext4_errors and disk_io_errors, so they stay out.
 [playbook.mmc_errors]
-match     = { source = "kernel", words = ["mmc", "error|fail|unable|timeout|timed out|stuck"], not_words = ["i/o error", "ext4-fs", "xfs (", "btrfs error", "btrfs warning", "f2fs-fs"] }
+match     = { source = "kernel", words = ["mmc", "error|fail|unable|timeout|timed out|stuck|resp=0x|status=0x"], not_words = ["i/o error", "ext4-fs", "xfs (", "btrfs error", "btrfs warning", "f2fs-fs"] }
 confirm   = ["mmc_errors:1"]
 severity  = "high"
 explain   = "The SD card reports errors: {message}"

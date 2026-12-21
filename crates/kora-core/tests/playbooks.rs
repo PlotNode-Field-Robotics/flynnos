@@ -2033,7 +2033,9 @@ const WORD_PLAYBOOKS: &[&str] = &[
 /// Before this change the eight playbooks caught 8 of these 59 rewordings
 /// (usb_reset 0/8, mce_hardware_error 0/6, new_sudo_user 0/7, container_died
 /// 1/9, container_unhealthy 2/8, oom_kill 1/6, thermal_throttle 2/8,
-/// mmc_errors 2/7). Each one now catches at least nine in ten.
+/// mmc_errors 2/7). Each one now catches at least nine in ten. FT-1316 added
+/// a 60th: a key=value dump of the card's response and status that has no
+/// word error in it.
 #[test]
 fn dialect_rewordings_are_caught_by_the_word_playbooks() {
     let p = planner();
@@ -2057,7 +2059,7 @@ fn dialect_rewordings_are_caught_by_the_word_playbooks() {
         assert!(hit * 10 >= n * 9, "{id} caught {hit} of {n} rewordings");
         total = (total.0 + hit, total.1 + n);
     }
-    assert_eq!(total.1, 59, "the fixture set for the eight playbooks");
+    assert_eq!(total.1, 60, "the fixture set for the eight playbooks");
     assert!(total.0 >= 55, "caught {} of {}", total.0, total.1);
 }
 
@@ -2208,6 +2210,12 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
             Source::Kmsg,
             "blk_update_request: I/O error, dev mmcblk0, sector 123456 op 0x0:(READ)",
         ),
+        // FT-1316: a response or status register with no card in the line.
+        (
+            Source::Kmsg,
+            "usb 1-1: cmd resp=0x1 status=0x0 device ready",
+        ),
+        (Source::Kmsg, "mmc0: resp status ok, card status normal"),
     ];
     for (src, msg) in quiet {
         let e = ev(*src, msg);
