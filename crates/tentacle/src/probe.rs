@@ -1,0 +1,475 @@
+//! Answers to a playbook's confirm checks, read from this device (FT-1367).
+//!
+//! Before an event leaves the Tentacle, the checks of the playbooks it
+//! matches are answered here, so the Tentacle's own plan and Kora's plan
+//! can both see whether the problem is still there. A check **passes** when
+//! the problem is real (`unit_failed:x.service` passes when x is failed)
+//! and **fails** when it is not (the problem went away).
+//!
+//! Safe on a small device:
+//!
+//! - every answer is a read: a file in `/proc`, `/sys` or `/run`, a symlink
+//!   under `/dev/disk`, `systemctl show`, `df -P`, one `GET` to the Docker
+//!   socket. Nothing is changed and nothing is installed;
+//! - every program has a time limit and is killed with its process group
+//!   when it runs over; a Docker read has a connect-free socket, a read
+//!   timeout and a size cap;
+//! - a call gives up after [`CALL_BUDGET`] in all, and no more than
+//!   [`MAX_SPAWNS_PER_MIN`] programs or sockets are started in a minute;
+//!   answers are kept for [`CACHE_TTL`] so a burst of events asks once;
+//! - package-manager state is never queried here (that is slow on a Pi):
+//!   the packages collector's own last result is used, while it is no older
+//!   than [`FACT_MAX_AGE_MS`].
+//!
+//! **A check that cannot be answered is not answered**: no systemd, no
+//! Docker, no such file, a time limit, an exhausted budget, a check this
+//! module does not know, a Mac. [`Prober::answers`] leaves it out, and the
+//! planner reads a missing answer as "not run", never as yes.
+//!
+//! Check arguments come from the event through the playbook's placeholder
+//! rules (`kora_core::wire::safe_arg`), and are checked again here before
+//! they go anywhere near a program or a path.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::util::run_cmd;
+
+/// Longest time one call to [`Prober::answers`] may take in all.
+pub const CALL_BUDGET: Duration = Duration::from_secs(6);
+/// Time limit of one program or one Docker read.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(3);
+/// Most programs or sockets started in one minute.
+pub const MAX_SPAWNS_PER_MIN: usize = 30;
+/// How long an answer is kept.
+pub const CACHE_TTL: Duration = Duration::from_secs(15);
+/// Most checks answered for one event.
+pub const MAX_CHECKS_PER_EVENT: usize = 8;
+/// How old a package fact may be and still answer.
+pub const FACT_MAX_AGE_MS: i64 = 24 * 3600 * 1000;
+/// Most bytes read from the Docker socket for one container.
+const DOCKER_MAX_BYTES: u64 = 256 * 1024;
+
+/// What the packages collector last saw, for the update checks.
+#[derive(Debug, Clone, Default)]
+pub struct Facts(Arc<Mutex<BTreeMap<&'static str, (i64, u64)>>>);
+
+impl Facts {
+    /// Remember a value seen at `at_ms`.
+    pub fn set(&self, key: &'static str, at_ms: i64, value: u64) {
+        if let Ok(mut g) = self.0.lock() {
+            g.insert(key, (at_ms, value));
+        }
+    }
+
+    /// The value, when it was seen within `max_age_ms` before `now_ms`.
+    pub fn get(&self, key: &str, now_ms: i64, max_age_ms: i64) -> Option<u64> {
+        let g = self.0.lock().ok()?;
+        let (at, v) = g.get(key)?;
+        (*at <= now_ms.saturating_add(60_000) && now_ms.saturating_sub(*at) <= max_age_ms)
+            .then_some(*v)
+    }
+}
+
+/// Where the probes look. Tests point these at a temporary directory.
+#[derive(Debug, Clone)]
+pub struct ProbeCfg {
+    /// `systemctl`.
+    pub systemctl: String,
+    /// The Docker socket.
+    pub docker_socket: PathBuf,
+    /// `/` (a root for `run/`, `var/` and `dev/`).
+    pub root: PathBuf,
+    /// `/proc`.
+    pub proc_root: PathBuf,
+    /// `/sys`.
+    pub sys_root: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    cache: BTreeMap<String, (Instant, Option<bool>)>,
+    spawns: VecDeque<Instant>,
+}
+
+/// The prober. Cheap to clone (the state is shared).
+#[derive(Debug, Clone)]
+pub struct Prober {
+    cfg: Arc<ProbeCfg>,
+    facts: Facts,
+    state: Arc<Mutex<State>>,
+}
+
+impl Prober {
+    /// A prober over these places and package facts.
+    pub fn new(cfg: ProbeCfg, facts: Facts) -> Prober {
+        Prober {
+            cfg: Arc::new(cfg),
+            facts,
+            state: Arc::new(Mutex::new(State::default())),
+        }
+    }
+
+    /// Answer what can be answered of `checks` (rendered, `verb:arg:arg`).
+    /// The result holds only checks that were answered, in order, at most
+    /// [`MAX_CHECKS_PER_EVENT`] of them looked at.
+    pub fn answers(&self, checks: &[String], now_ms: i64) -> Vec<(String, bool)> {
+        let started = Instant::now();
+        let mut out = Vec::new();
+        for c in checks.iter().take(MAX_CHECKS_PER_EVENT) {
+            if started.elapsed() >= CALL_BUDGET {
+                break;
+            }
+            if let Some(v) = self.answer(c, now_ms) {
+                out.push((c.clone(), v));
+            }
+        }
+        out
+    }
+
+    fn cached(&self, check: &str) -> Option<Option<bool>> {
+        let g = self.state.lock().ok()?;
+        g.cache
+            .get(check)
+            .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+            .map(|(_, v)| *v)
+    }
+
+    fn remember(&self, check: &str, v: Option<bool>) {
+        if let Ok(mut g) = self.state.lock() {
+            if g.cache.len() >= 256 {
+                g.cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+                if g.cache.len() >= 256 {
+                    g.cache.clear();
+                }
+            }
+            g.cache.insert(check.to_string(), (Instant::now(), v));
+        }
+    }
+
+    /// May one more program or socket be started now? Counts it if so.
+    fn spawn_ok(&self) -> bool {
+        let Ok(mut g) = self.state.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        while g
+            .spawns
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            g.spawns.pop_front();
+        }
+        if g.spawns.len() >= MAX_SPAWNS_PER_MIN {
+            return false;
+        }
+        g.spawns.push_back(now);
+        true
+    }
+
+    /// One answer, or `None` when it cannot be given.
+    pub fn answer(&self, check: &str, now_ms: i64) -> Option<bool> {
+        if let Some(v) = self.cached(check) {
+            return v;
+        }
+        let v = self.compute(check, now_ms);
+        self.remember(check, v);
+        v
+    }
+
+    fn compute(&self, check: &str, now_ms: i64) -> Option<bool> {
+        let mut parts = check.split(':');
+        let verb = parts.next()?;
+        let args: Vec<&str> = parts.collect();
+        if args
+            .iter()
+            .any(|a| !kora_core::wire::safe_arg(a) || a.len() > 128)
+        {
+            return None;
+        }
+        let arg = |i: usize| args.get(i).copied();
+        match verb {
+            "unit_failed" => self
+                .unit_prop(arg(0)?, "ActiveState")
+                .map(|s| s == "failed"),
+            "unit_active" => self
+                .unit_prop(arg(0)?, "ActiveState")
+                .map(|s| s == "active"),
+            "unit_restarts_above" => {
+                let n: u64 = arg(1)?.parse().ok()?;
+                let r: u64 = self.unit_prop(arg(0)?, "NRestarts")?.parse().ok()?;
+                Some(r > n)
+            }
+            "container_stopped" => self.container(arg(0)?, |s, _| s != "running"),
+            "container_running" => self.container(arg(0)?, |s, _| s == "running"),
+            "container_unhealthy" => self.container(arg(0)?, |_, h| h == "unhealthy"),
+            "container_healthy" => self.container(arg(0)?, |_, h| h == "healthy"),
+            "reboot_required" => self.reboot_required(),
+            "security_updates_pending" => {
+                let n: u64 = arg(0)?.parse().ok()?;
+                let v = self.facts.get("security", now_ms, FACT_MAX_AGE_MS)?;
+                Some(v >= n)
+            }
+            "updates_pending" => {
+                let n: u64 = arg(0)?.parse().ok()?;
+                let v = self.facts.get("updates", now_ms, FACT_MAX_AGE_MS)?;
+                Some(v >= n)
+            }
+            "dpkg_interrupted" => {
+                let dpkg = self.cfg.root.join("var/lib/dpkg");
+                dpkg.is_dir().then(|| {
+                    std::fs::read_dir(dpkg.join("updates"))
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false)
+                })
+            }
+            "mount_missing" => self.mount(arg(0)?).map(|m| m.is_none()),
+            "mount_present" => self.mount(arg(0)?).map(|m| m.is_some()),
+            "mount_readonly" => self.mount(arg(0)?).map(|m| m == Some(true)),
+            "mount_writable" => self.mount(arg(0)?).map(|m| m == Some(false)),
+            "block_device_present" => self.block_device(arg(0)?),
+            "block_device_absent" => self.block_device(arg(0)?).map(|p| !p),
+            "memory_used_above" => {
+                let n: f64 = arg(0)?.parse().ok()?;
+                self.memory_used_pct().map(|u| u > n)
+            }
+            "temperature_above" => {
+                let n: f64 = arg(0)?.parse().ok()?;
+                self.temperature_c().map(|t| t > n)
+            }
+            "disk_used_above" => {
+                let n: f64 = arg(1)?.parse().ok()?;
+                self.disk_used_pct(arg(0)?).map(|u| u > n)
+            }
+            _ => None,
+        }
+    }
+
+    fn unit_prop(&self, unit: &str, prop: &str) -> Option<String> {
+        if unit.starts_with('-') || !kora_core::planner::plausible_unit(unit) {
+            return None;
+        }
+        if !self.spawn_ok() {
+            return None;
+        }
+        let o = run_cmd(
+            &[
+                self.cfg.systemctl.clone(),
+                "show".into(),
+                format!("--property={prop}"),
+                "--value".into(),
+                "--no-pager".into(),
+                "--".into(),
+                unit.to_string(),
+            ],
+            PROBE_LIMIT,
+        )
+        .ok()?;
+        if o.code != Some(0) {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        (!v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control)).then_some(v)
+    }
+
+    fn reboot_required(&self) -> Option<bool> {
+        // The Debian way. Another family has no such file, and no file
+        // there means nothing, so it is not answered.
+        let r = &self.cfg.root;
+        if r.join("var/run/reboot-required").exists() || r.join("run/reboot-required").exists() {
+            return Some(true);
+        }
+        r.join("var/lib/dpkg").is_dir().then_some(false)
+    }
+
+    /// `Some(None)`: not mounted. `Some(Some(ro))`: mounted. `None`: the
+    /// mount table could not be read.
+    fn mount(&self, path: &str) -> Option<Option<bool>> {
+        let text = read_capped(&self.cfg.proc_root.join("self/mountinfo"), 1 << 20)?;
+        let mut found = None;
+        for line in text.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f.len() < 7 {
+                continue;
+            }
+            if unescape_mount(f[4]) == path {
+                let ro = f[5].split(',').any(|o| o == "ro");
+                found = Some(ro);
+            }
+        }
+        Some(found)
+    }
+
+    fn block_device(&self, uuid: &str) -> Option<bool> {
+        if uuid.contains('/') {
+            return None;
+        }
+        let dir = self.cfg.root.join("dev/disk/by-uuid");
+        if !dir.is_dir() {
+            return None;
+        }
+        let here = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok();
+        Some(here(uuid) || here(&uuid.to_ascii_lowercase()) || here(&uuid.to_ascii_uppercase()))
+    }
+
+    fn memory_used_pct(&self) -> Option<f64> {
+        let text = read_capped(&self.cfg.proc_root.join("meminfo"), 64 * 1024)?;
+        let kb = |k: &str| -> Option<f64> {
+            text.lines()
+                .find_map(|l| l.strip_prefix(k))?
+                .trim_start_matches(':')
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        };
+        let total = kb("MemTotal")?;
+        let avail = kb("MemAvailable")?;
+        (total > 0.0).then(|| (total - avail) / total * 100.0)
+    }
+
+    fn temperature_c(&self) -> Option<f64> {
+        let rd = std::fs::read_dir(self.cfg.sys_root.join("class/thermal")).ok()?;
+        let mut best: Option<f64> = None;
+        for e in rd.flatten().take(32) {
+            if !e.file_name().to_string_lossy().starts_with("thermal_zone") {
+                continue;
+            }
+            if let Some(t) =
+                read_capped(&e.path().join("temp"), 64).and_then(|t| t.trim().parse::<f64>().ok())
+            {
+                let c = t / 1000.0;
+                best = Some(best.map_or(c, |b| b.max(c)));
+            }
+        }
+        best
+    }
+
+    fn disk_used_pct(&self, mount: &str) -> Option<f64> {
+        if !mount.starts_with('/') || !self.spawn_ok() {
+            return None;
+        }
+        let o = run_cmd(&["df".into(), "-P".into(), mount.to_string()], PROBE_LIMIT).ok()?;
+        if o.code != Some(0) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&o.stdout);
+        let line = text.lines().nth(1)?;
+        let pct = line
+            .split_whitespace()
+            .find_map(|w| w.strip_suffix('%'))?
+            .parse::<f64>()
+            .ok()?;
+        Some(pct)
+    }
+
+    /// `f(state, health)` over a container's Docker state. A container that
+    /// does not exist is not stopped, not running and not unhealthy.
+    fn container(&self, name: &str, f: impl Fn(&str, &str) -> bool) -> Option<bool> {
+        let ok = !name.is_empty()
+            && name.len() <= 128
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+        if !ok || !self.spawn_ok() {
+            return None;
+        }
+        match docker_inspect(&self.cfg.docker_socket, name)? {
+            None => Some(false),
+            Some((state, health)) => Some(f(&state, &health)),
+        }
+    }
+}
+
+fn read_capped(p: &std::path::Path, max: u64) -> Option<String> {
+    let mut s = String::new();
+    std::fs::File::open(p)
+        .ok()?
+        .take(max)
+        .read_to_string(&mut s)
+        .ok()?;
+    Some(s)
+}
+
+/// `\040` in a mount point is a space, and so on.
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let v = (u32::from(b[i + 1] - b'0') << 6)
+                | (u32::from(b[i + 2] - b'0') << 3)
+                | u32::from(b[i + 3] - b'0');
+            out.push(u8::try_from(v & 0xff).unwrap_or(b'?'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One read of `/containers/<name>/json`: `Some(None)` for no such
+/// container, `Some(Some((status, health)))` for one, `None` when Docker
+/// could not be read. Health is empty for a container without a health
+/// check.
+#[cfg(unix)]
+fn docker_inspect(socket: &std::path::Path, name: &str) -> Option<Option<(String, String)>> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(socket).ok()?;
+    s.set_read_timeout(Some(PROBE_LIMIT)).ok()?;
+    s.set_write_timeout(Some(PROBE_LIMIT)).ok()?;
+    s.write_all(
+        format!(
+            "GET /containers/{name}/json HTTP/1.0\r\nHost: docker\r\nUser-Agent: tentacle\r\nAccept: application/json\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .ok()?;
+    let mut buf = Vec::new();
+    let started = Instant::now();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if started.elapsed() >= PROBE_LIMIT || buf.len() as u64 >= DOCKER_MAX_BYTES {
+            return None;
+        }
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
+    let i = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..i]).into_owned();
+    let status: u16 = head.split(' ').nth(1)?.parse().ok()?;
+    match status {
+        404 => Some(None),
+        200 => {
+            let v: serde_json::Value = serde_json::from_slice(&buf[i + 4..]).ok()?;
+            let st = v.get("State")?;
+            let status = st.get("Status")?.as_str()?.to_string();
+            let health = st
+                .get("Health")
+                .and_then(|h| h.get("Status"))
+                .and_then(|h| h.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(Some((status, health)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn docker_inspect(_socket: &std::path::Path, _name: &str) -> Option<Option<(String, String)>> {
+    None
+}

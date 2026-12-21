@@ -446,6 +446,7 @@ fn batches_pass_koras_real_ingest_checks() {
         spool_depth: 0,
         spool_dropped: 0,
         collectors: Default::default(),
+        units: None,
     });
     let sp = spool_with(2);
     let mut ev = Vec::new();
@@ -500,6 +501,7 @@ fn batches_match_koras_ingest_shape() {
         spool_depth: 0,
         spool_dropped: 0,
         collectors: Default::default(),
+        units: None,
     });
     let sp = spool_with(2);
     let mut ev = Vec::new();
@@ -759,6 +761,7 @@ fn batches_respect_koras_caps() {
             spool_depth: 0,
             spool_dropped: 0,
             collectors: Default::default(),
+            units: None,
         });
     }
     let empty = std::sync::Mutex::new(Spool::in_memory(1 << 20));
@@ -1271,6 +1274,7 @@ fn hb(seq: u64) -> kora_core::Heartbeat {
         spool_depth: 0,
         spool_dropped: 0,
         collectors: Default::default(),
+        units: None,
     }
 }
 

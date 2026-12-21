@@ -333,6 +333,7 @@ pub struct Packages {
     root: PathBuf,
     proc_root: PathBuf,
     interval: Duration,
+    facts: Option<crate::probe::Facts>,
 }
 
 impl Packages {
@@ -342,7 +343,17 @@ impl Packages {
             root,
             proc_root,
             interval,
+            facts: None,
         }
+    }
+
+    /// Also tell the check prober what each poll found (FT-1367), so the
+    /// `security_updates_pending` and `updates_pending` checks are answered
+    /// from this poll and never by running the package manager again.
+    #[must_use]
+    pub fn with_facts(mut self, facts: crate::probe::Facts) -> Packages {
+        self.facts = Some(facts);
+        self
     }
 
     fn at(&self, p: &str) -> PathBuf {
@@ -453,6 +464,12 @@ impl Poll for Packages {
                 }
             }
         };
+        if let Some(f) = &self.facts {
+            f.set("security", now_ms, pending.security);
+            if !pending.updates_unknown {
+                f.set("updates", now_ms, pending.updates);
+            }
+        }
         let reboot = self.reboot_required(mgr, t);
         let dpkg = mgr == Manager::Apt && self.dpkg_interrupted();
         out.extend(events(device, now_ms, mgr, &pending, reboot, dpkg));

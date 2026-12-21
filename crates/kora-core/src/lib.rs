@@ -57,6 +57,7 @@ pub mod pack;
 pub mod planner;
 pub mod playbook;
 pub mod policy;
+pub mod reality;
 pub mod scrub;
 pub mod wire;
 

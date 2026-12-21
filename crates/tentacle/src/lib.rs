@@ -33,10 +33,12 @@ pub mod config;
 pub mod keys;
 pub mod out;
 pub mod pipeline;
+pub mod probe;
 pub mod push;
 pub mod sdnotify;
 pub mod spool;
 pub mod sys;
+pub mod unit_report;
 pub mod update_quiet;
 pub mod util;
 

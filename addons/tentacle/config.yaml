@@ -1,5 +1,5 @@
 name: FlynnOS Tentacle
-version: "0.1.12"
+version: "0.1.17"
 slug: flynnos_tentacle
 description: Kora's probe for Home Assistant. Reads the host journal and the Supervisor's own info endpoints and reports to Kora in warn mode. It never changes anything.
 url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/tentacle
