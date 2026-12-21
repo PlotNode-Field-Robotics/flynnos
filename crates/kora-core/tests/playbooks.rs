@@ -2034,8 +2034,8 @@ const WORD_PLAYBOOKS: &[&str] = &[
 /// (usb_reset 0/8, mce_hardware_error 0/6, new_sudo_user 0/7, container_died
 /// 1/9, container_unhealthy 2/8, oom_kill 1/6, thermal_throttle 2/8,
 /// mmc_errors 2/7). Each one now catches at least nine in ten. FT-1316 added
-/// a 60th: a key=value dump of the card's response and status that has no
-/// word error in it.
+/// a 60th: a key=value dump with the card's status register (an error bit set
+/// in 0x400900) and no word error in it; healthy dumps stay quiet.
 #[test]
 fn dialect_rewordings_are_caught_by_the_word_playbooks() {
     let p = planner();
@@ -2210,7 +2210,7 @@ fn word_playbooks_stay_quiet_on_normal_lines() {
             Source::Kmsg,
             "blk_update_request: I/O error, dev mmcblk0, sector 123456 op 0x0:(READ)",
         ),
-        // FT-1316: a response or status register with no card in the line.
+        // FT-1316: status registers with no card in the line, and healthy ones.
         (
             Source::Kmsg,
             "usb 1-1: cmd resp=0x1 status=0x0 device ready",

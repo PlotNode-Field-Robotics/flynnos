@@ -397,3 +397,62 @@ fn basic_letters_only_near_misses_stay() {
         assert_eq!(one(&line), "value=<secret> ok", "{pass}");
     }
 }
+
+/// FT-1338 (review of PR 857): a value of 11 to 19 letters and digits after a
+/// worded cue goes, the `token` cue too; one judge for a `user:pass` pair in
+/// `--user` and in Basic; the last segment before an `@` with a host that has
+/// no dot goes.
+#[test]
+fn review_fixes_go() {
+    all(&[
+        (
+            "password for api key: Xy7kQ2pLm9Rt",
+            "password for api key: <secret>",
+        ),
+        ("token for service: Xy7kQ2p9", "token for service: <secret>"),
+        (
+            "secret found in: Ab3Xk9QzPm4Rt7 ok",
+            "secret found in: <secret> ok",
+        ),
+        (
+            "password for api key: hunter2",
+            "password for api key: <secret>",
+        ),
+        ("curl -u admin:qkzxvbnrtw x", "curl -u admin:<secret> x"),
+        ("curl -u admin:p@ssword! x", "curl -u admin:<secret> x"),
+        (
+            "redis://Zk3Qm9Xv2LpRt8Ab/mypass@cache:6379",
+            "redis://<secret>/<secret>@cache:6379",
+        ),
+    ]);
+    // Basic: the decoded pair `deployer:p@ssword!` and `admin:qkzxvbnrtw`.
+    for (b64, _) in [
+        ("ZGVwbG95ZXI6cEBzc3dvcmQh", ()),
+        ("YWRtaW46cWt6eHZibnJ0dw==", ()),
+    ] {
+        assert_eq!(one(&format!("x {b64}")), "x <secret>", "{b64}");
+    }
+}
+
+/// Review of PR 857: plain names and algorithms after a cue stay, so Kora
+/// still sees what the line is about; a word that a rule cut once is not
+/// cut again elsewhere on the line.
+#[test]
+fn names_after_a_cue_stay() {
+    for line in [
+        "token expired for node: web01",
+        "secret for node: web01",
+        "password for api key: DV-13",
+        "password hash: SHA256",
+        "password algorithm: AES256",
+        "password expires in: 12days",
+        "password policy: min=8",
+        "docker run -u app:AppGroup img",
+        "sudo -u app:AppGroup x",
+        "secret found in: ExampleServiceConfigurationLoader2026 ok",
+        "Bearer authentication failed: authentication required",
+    ] {
+        let want = line.replace("Bearer authentication", "Bearer <secret>");
+        assert_eq!(one(line), want, "{line}");
+    }
+}

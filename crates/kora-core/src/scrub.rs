@@ -906,7 +906,20 @@ impl Scrubber {
             else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
-            match scrub_url_run(run.as_str(), !at.as_str().is_empty(), &mut n, depth) {
+            // The e-mail rule needs a dot in the host; with none (`@cache:6379`)
+            // it does not take the last segment, so that goes here (FT-1350).
+            let host = s[m.end()..]
+                .split(|c: char| c == ':' || c == '/' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            let dotless = !at.as_str().is_empty() && !host.contains('.');
+            match scrub_url_run(
+                run.as_str(),
+                !at.as_str().is_empty(),
+                dotless,
+                &mut n,
+                depth,
+            ) {
                 Some(clean) => Scan::Replace(format!("{}{clean}{}", scheme.as_str(), at.as_str())),
                 None => Scan::Resume(m.end()),
             }
@@ -924,7 +937,7 @@ impl Scrubber {
             if !user.as_str().contains('/') {
                 return Scan::Resume(m.start() + 1);
             }
-            match scrub_url_run(user.as_str(), true, &mut n, depth) {
+            match scrub_url_run(user.as_str(), true, false, &mut n, depth) {
                 Some(clean) => Scan::Replace(format!("{}{clean}@{}", lead.as_str(), host.as_str())),
                 None => Scan::Resume(m.start() + 1),
             }
@@ -1172,7 +1185,7 @@ impl Scrubber {
             let worded = gap.as_str().bytes().any(|b| b.is_ascii_alphabetic());
             let word = cue.as_str().to_ascii_lowercase();
             let secret = if worded {
-                token_like(val.as_str()) || (word != "token" && cue_value(val.as_str()))
+                token_like(val.as_str()) || cue_value(val.as_str(), word.starts_with("pass"))
             } else {
                 // A value of 4 to 7 characters is read only after
                 // `password` (`with password hunter2`).
@@ -1463,13 +1476,16 @@ const SEEN_MAX: usize = 64;
 
 /// Remember a value a secret rule removed from this line (see
 /// [`forget_seen`]). A placeholder, a value with white space and one shorter
-/// than [`SEEN_MIN`] are not.
+/// than [`SEEN_MIN`] are not, nor is a word of lower-case letters.
 fn remember(seen: &mut Vec<String>, v: &str) {
     let v = v.trim_matches(['"', '\'', '\\']);
     if v.len() >= SEEN_MIN
         && seen.len() < SEEN_MAX
         && !v.contains(char::is_whitespace)
         && !v.contains(['<', '>'])
+        // A plain word (`authentication`) is no secret to hide elsewhere on
+        // the line, even when a rule cut it where it stood.
+        && !v.bytes().all(|b| b.is_ascii_lowercase() || b"-_.".contains(&b))
     {
         seen.push(v.to_string());
     }
@@ -1512,7 +1528,16 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
         // `curl --user name:password`: the part after the colon goes.
-        if let Some(user) = user_pair(dash.as_str(), name.as_str(), val.as_str()) {
+        let box_cmd = s[..m.start()]
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| {
+                [
+                    "docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps", "id",
+                ]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k))
+            });
+        if let Some(user) = user_pair(dash.as_str(), name.as_str(), val.as_str(), box_cmd) {
             *n += 1;
             remember(seen, &user.1);
             return Scan::ReplaceTo(
@@ -1564,7 +1589,12 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
 /// a user and a group (`--user 1000:1000`, `-u www-data:www-data`, `--user
 /// app:Staff`): a password has a digit with a letter, a symbol or a capital
 /// after a small letter, and is 6 or more characters (FT-1351).
-fn user_pair(dash: &str, name: &str, val: &str) -> Option<(String, String)> {
+fn user_pair(
+    dash: &str,
+    name: &str,
+    val: &str,
+    container_command: bool,
+) -> Option<(String, String)> {
     let name = name.to_ascii_lowercase();
     let flag = match dash {
         "-" => name == "u",
@@ -1579,6 +1609,19 @@ fn user_pair(dash: &str, name: &str, val: &str) -> Option<(String, String)> {
     }
     let inner = unquote(val);
     let (user, pass) = inner.split_once(':')?;
+    // After a container command `-u name:group` is a user and a group, so a
+    // group in mixed case (`app:AppGroup`) is not a password there.
+    let box_cmd = dash == "-" && container_command;
+    pair_password(pass, !box_cmd)
+        .then(|| (format!("{quote}{user}:<secret>{quote}"), pass.to_string()))
+}
+
+/// Does the part after the colon of a `user:pass` pair read as a password?
+/// One judge for `curl --user name:pass` and for the decoded pair of HTTP
+/// Basic (FT-1338, FT-1351): 6 or more characters with a letter and a digit,
+/// a symbol (not `-_.`), both cases (`alpha_mixed`), 8 or more letters of one
+/// case with 6 or more different (`spread_letters`), or a random token.
+fn pair_password(pass: &str, alpha_mixed: bool) -> bool {
     let letter = pass.bytes().any(|b| b.is_ascii_alphabetic());
     let digit = pass.bytes().any(|b| b.is_ascii_digit());
     let lower = pass.bytes().any(|b| b.is_ascii_lowercase());
@@ -1586,10 +1629,13 @@ fn user_pair(dash: &str, name: &str, val: &str) -> Option<(String, String)> {
     let symbol = pass
         .bytes()
         .any(|b| !b.is_ascii_alphanumeric() && !b"-_.".contains(&b));
-    let secret = pass.len() >= 6
+    pass.len() >= 6
         && !is_placeholder(pass)
-        && ((letter && digit) || symbol || (upper && lower) || looks_secret(pass));
-    secret.then(|| (format!("{quote}{user}:<secret>{quote}"), pass.to_string()))
+        && ((letter && digit)
+            || symbol
+            || (alpha_mixed && upper && lower)
+            || spread_letters(pass)
+            || looks_secret(pass))
 }
 
 /// Is a value one closed quoted word (`'password'`, `"key"`, `\"key\"`)
@@ -2408,7 +2454,13 @@ fn cut_hex_ends(piece: &str, depth: u8) -> Option<String> {
 /// a secret by [`looks_secret`]) is a secret, and so is a run that is base64
 /// as a whole. Returns the scrubbed run, or `None` to leave it to the later
 /// rules.
-fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32, depth: u8) -> Option<String> {
+fn scrub_url_run(
+    run: &str,
+    userinfo: bool,
+    dotless: bool,
+    n: &mut u32,
+    depth: u8,
+) -> Option<String> {
     let (first, rest) = match run.find('/') {
         Some(i) => (&run[..i], &run[i..]),
         None => (run, ""),
@@ -2417,7 +2469,9 @@ fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32, depth: u8) -> Option<St
     // plain name between its segments is part of it
     // (`<base64>/2dvdwp/<base64>@host`, FT-1350). The last segment is left
     // to the e-mail rule as before (`<base64>/<last>@host` reads
-    // `<secret>/<email>`), so no host name that rule hid is shown.
+    // `<secret>/<email>`), so no host name that rule hid is shown. With a host
+    // that has no dot the e-mail rule does not apply and the last segment
+    // goes too (`dotless`, `redis://<base64>/mypass@cache:6379`).
     let before_at = userinfo;
     let userinfo = userinfo && rest.is_empty();
     if credential_like(first, userinfo, depth) {
@@ -2427,7 +2481,7 @@ fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32, depth: u8) -> Option<St
             .iter()
             .enumerate()
             .map(|(i, seg)| {
-                let inner = before_at && i + 1 < segs.len();
+                let inner = before_at && (dotless || i + 1 < segs.len());
                 if seg.is_empty() || (!inner && plain_segment(seg) && !looks_secret(seg)) {
                     seg
                 } else {
@@ -2567,7 +2621,8 @@ fn basic_credential(text: &str) -> bool {
     let mixed_case = pass.len() >= 8
         && pass.bytes().any(|b| b.is_ascii_uppercase())
         && pass.bytes().any(|b| b.is_ascii_lowercase());
-    letter && (pass.bytes().any(|b| b.is_ascii_digit()) || mixed_case || spread_letters(pass))
+    (letter && (pass.bytes().any(|b| b.is_ascii_digit()) || mixed_case || spread_letters(pass)))
+        || pair_password(pass, false)
 }
 
 /// Is a password of letters in one case, 8 or more of them and 6 or more
@@ -2827,7 +2882,7 @@ fn prose_value(word: &str, v: &str) -> bool {
 /// or without a unit (`3600s`, `12:30:45`) or a version (`v2.1.0`). A plain
 /// word (`config.yaml`, `rotated`, `none`) stays: it is as likely prose as a
 /// password.
-fn cue_value(v: &str) -> bool {
+fn cue_value(v: &str, pass_cue: bool) -> bool {
     let v = v.trim_matches(['(', ')', '[', ']']);
     if v.len() < 4 || is_placeholder(v) || v.contains(['/', '\\']) || v.starts_with(['~', '.']) {
         return false;
@@ -2835,19 +2890,64 @@ fn cue_value(v: &str) -> bool {
     let letter = v.bytes().any(|b| b.is_ascii_alphabetic());
     let digit = v.bytes().any(|b| b.is_ascii_digit());
     let symbol = v.bytes().any(|b| b"!@#$%^&*+=~|?".contains(&b));
-    // `3600s`, `250ms`, `1.5MB`: a number and a short unit.
+    // `3600s`, `250ms`, `1.5MB`, `12days`: a number and a short unit.
     let number = v.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
     let unit = number.len() < v.len()
-        && number.len() <= 3
-        && number.bytes().all(|b| b.is_ascii_alphabetic());
+        && number.len() <= 7
+        && number.bytes().all(|b| b.is_ascii_lowercase())
+        || number.len() < v.len()
+            && number.len() <= 3
+            && number.bytes().all(|b| b.is_ascii_alphabetic());
     // `v2.1.0`, `1.2.3-rc1`.
     let version = v.trim_start_matches(['v', 'V']).split('.').count() >= 2
         && v.trim_start_matches(['v', 'V'])
             .split('.')
             .all(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()));
-    // Longer than 10, a letter-and-digit word is a name or an id as often as
-    // a password (`Ab3Xk9QzPm4Rt7`, `Loader2026`): the token judge decides.
-    symbol || (letter && digit && !unit && !version && v.len() <= 10)
+    // `min=8`, `retries=3`: a setting and a number.
+    let setting = v.split_once('=').is_some_and(|(k, n)| {
+        !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    });
+    if unit || version || setting || algorithm_name(v) || device_name(v, pass_cue) {
+        return false;
+    }
+    // Longer than 19, a letter-and-digit word is a name or an id as often as
+    // a password (`ExampleServiceConfigurationLoader2026`): the token judge
+    // decides.
+    symbol || (letter && digit && v.len() <= 19)
+}
+
+/// `SHA256`, `AES-256-GCM`, `md5`, `rsa2048`: an algorithm and its size.
+fn algorithm_name(v: &str) -> bool {
+    let low = v.to_ascii_lowercase();
+    [
+        "sha", "md", "aes", "rsa", "crc", "hmac", "ecdsa", "ed", "blake", "argon", "bcrypt",
+        "pbkdf", "scrypt", "des", "sm", "chacha", "poly",
+    ]
+    .iter()
+    .any(|a| {
+        low.strip_prefix(a).is_some_and(|rest| {
+            let rest = rest.trim_start_matches(['-', '_']);
+            rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    })
+}
+
+/// `DV-13`, `web01`, `node7`: a short name and a number, a device or a host
+/// rather than a password. After `password` only up to 5 letters count
+/// (`hunter2` is still a password there), after the other cues up to 8.
+fn device_name(v: &str, pass_cue: bool) -> bool {
+    let letters = v.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let rest = v[letters..].trim_start_matches('-');
+    letters >= 1
+        && letters <= if pass_cue { 5 } else { 8 }
+        && (1..=3).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Does a value read as a random token even though the general judge
