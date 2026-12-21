@@ -576,6 +576,8 @@ fn real_failure_wording_keeps_a_level_less_error_line_an_error() {
         "java.lang.NullPointerException",
         "worker 7 terminated unexpectedly",
         "the child process died",
+        "ValueError: bad value",
+        "homeassistant.exceptions.HomeAssistantError: no answer",
     ] {
         let e = parse(docker_line(m, "3"));
         assert_eq!(e.severity, Severity::Error, "{m}");

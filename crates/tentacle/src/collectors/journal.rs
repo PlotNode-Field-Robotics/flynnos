@@ -345,6 +345,19 @@ pub fn python_frame(msg: &str) -> bool {
         .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// The last line of a Python traceback: `package.SomeError: text` or
+/// `SomeException: text`, one dotted name with no spaces before the colon.
+fn exception_line(lower: &str) -> bool {
+    let Some((name, _)) = lower.trim_start().split_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        && (name.ends_with("error") || name.ends_with("exception"))
+}
+
 /// Does the text name a failure? A line from the error stream that does
 /// stays an error even when it names no level. Beyond the words in
 /// [`NEVER_DROP`] and [`FAILURE_WORDS`]: whole phrases (a port in use, too
@@ -359,6 +372,7 @@ pub fn names_a_failure(msg: &str) -> bool {
         .chain(FAILURE_PHRASES)
         .any(|w| lower.contains(w))
         || nonzero_exit(&lower)
+        || exception_line(&lower)
     {
         return true;
     }
