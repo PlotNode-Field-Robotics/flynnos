@@ -283,6 +283,24 @@ impl State {
         })
     }
 
+    /// Device ids that have an app update begun and not settled.
+    pub fn ha_pending_devices(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("ha-pending-"))
+                    .map(str::to_owned)
+            })
+            .filter(|id| self.ha_pending(id).is_some())
+            .collect();
+        v.sort();
+        v
+    }
+
     pub fn set_ha_pending(&self, dev: &str, p: &HaPending) -> Result<(), String> {
         let f = self.dev_file("ha-pending", dev)?;
         let why: String = p

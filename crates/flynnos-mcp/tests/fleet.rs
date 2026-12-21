@@ -1905,3 +1905,49 @@ fn a_tag_that_moves_during_the_checks_is_refused() {
     assert!(r.refused.unwrap().contains("moved"), "refused");
     assert!(fx.log.is_empty(), "a device was touched");
 }
+
+#[test]
+fn a_begun_app_update_is_settled_even_when_another_device_halted_the_release() {
+    for bad in [false, true] {
+        let mut fx = with_ha();
+        fx.nodes[1].new_unhealthy = bad;
+        fx.cut = Some(("ha addons update", true));
+        let (cfg, st, clk) = setup(&format!("ha-halted-settle-{bad}"));
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(fx.dead, "{bad}");
+        assert!(st.ha_pending("DV-9").is_some(), "{bad}: marker");
+        // another device failed meanwhile: the release is halted
+        st.halt(
+            flynnos_mcp::fleet::release::Version(0, 3, 22),
+            "NUC failed; the rollout is halted",
+        )
+        .unwrap();
+        fx.dead = false;
+        fx.cut = None;
+        later(&clk, 3);
+        let arcade_before = fx.cmds("ARCADE").len();
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(r.refused.as_deref().unwrap().contains("halted"), "{bad}");
+        assert!(st.ha_pending("DV-9").is_none(), "{bad}: marker left");
+        if bad {
+            let Outcome::Failed(w) = out(&r, "HA") else {
+                panic!("{bad}: {}", r.line())
+            };
+            assert!(w.contains("restored from backup"), "{bad}: {w}");
+            assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
+            assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+            assert_eq!(fx.tickets.len(), 1);
+        } else {
+            assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+            assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.8");
+            assert!(!fx.touched("HA", "ha backups restore"));
+        }
+        // nothing else was touched while the release stays halted
+        assert_eq!(fx.cmds("ARCADE").len(), arcade_before, "{bad}");
+        assert!(
+            st.halted(flynnos_mcp::fleet::release::Version(0, 3, 22))
+                .is_some()
+        );
+        assert_core_untouched(&fx);
+    }
+}

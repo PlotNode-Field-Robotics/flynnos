@@ -287,10 +287,28 @@ pub fn run_once(
         rep.halted = false;
     }
     if let Some(why) = state.halted(v) {
-        rep.refused = Some(format!(
+        // A half-checked app update on Home Assistant never waits for a
+        // person to clear a halt. Settling needs only what the marker
+        // recorded (app, from, to, backup), not the release: health check,
+        // and a restore from the recorded backup if it is bad.
+        let settled = settle_ha_pending(cfg, flynn, clock, state, v);
+        let mut text = format!(
             "{v} is halted ({}); the next release is tried by itself, or delete halted-{v} in the state folder",
             clean(&why, 200)
-        ));
+        );
+        if !settled.is_empty() {
+            let line = settled
+                .iter()
+                .map(|r| format!("{}: {:?}", r.name, r.outcome))
+                .collect::<Vec<_>>()
+                .join("; ");
+            text.push_str(&format!(
+                "; settled a begun app update: {}",
+                clean(&line, 300)
+            ));
+        }
+        rep.refused = Some(text);
+        rep.rows = settled;
         return rep;
     }
     let verified = match release::verify(gh, v, &cfg.work_dir.join(v.to_string())) {
@@ -359,6 +377,49 @@ pub fn run_once(
         record(cfg, flynn, gh, state, &rep, v, prev);
     }
     rep
+}
+
+/// Settle app updates on Home Assistant that were begun and not finished,
+/// without the release (it may be halted): the marker names everything that is
+/// needed. Only the Tentacle app is touched, as in [`ha_flow`].
+fn settle_ha_pending(
+    cfg: &Config,
+    flynn: &mut dyn Flynn,
+    clock: &dyn Clock,
+    state: &State,
+    v: Version,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if cfg.dry_run || state.ha_pending_devices().is_empty() {
+        return rows;
+    }
+    let Ok(devs) = flynn.devices() else {
+        return rows;
+    };
+    let stub = Verified {
+        version: v,
+        sha: Default::default(),
+        install_sh: String::new(),
+        dir: PathBuf::new(),
+    };
+    for id in state.ha_pending_devices() {
+        let Some(d) = devs.iter().find(|d| d.id == id) else {
+            continue;
+        };
+        let mut cx = Ctx {
+            cfg,
+            flynn: &mut *flynn,
+            clock,
+            v: &stub,
+            state,
+        };
+        let outcome = ha_flow_with(&mut cx, d, true);
+        rows.push(Row {
+            name: d.name.clone(),
+            outcome,
+        });
+    }
+    rows
 }
 
 fn run(cx: &mut Ctx, d: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, RunErr> {
@@ -956,6 +1017,12 @@ fn ha_app_info(cx: &mut Ctx, d: &Dev, slug: &str, why: &str) -> Result<Value, St
 }
 
 fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
+    ha_flow_with(cx, d, false)
+}
+
+/// `settle_only`: do nothing but settle a begun update (used while the
+/// release is halted); a device with nothing to settle is left alone.
+fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
     let ls = match run(
         cx,
         d,
@@ -1006,6 +1073,9 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         if let Some(o) = ha_resume(cx, d, &slug, p, &cur) {
             return o;
         }
+    }
+    if settle_only {
+        return Outcome::Current;
     }
     if !update {
         // No newer app in the store. That is not "current": the app may still
