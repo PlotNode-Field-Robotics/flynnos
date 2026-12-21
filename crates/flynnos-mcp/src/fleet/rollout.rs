@@ -357,10 +357,11 @@ pub fn run_once(
             };
             let is_mac = state.pending(&id).is_some_and(|p| p.mac);
             let outcome = recover(cfg, flynn, clock, state, d);
-            // a laptop that is asleep or away is waiting, and holds nobody back
-            let unresolved = !matches!(outcome, Outcome::Current)
-                && !(is_mac && matches!(outcome, Outcome::Waiting(_)));
-            if matches!(outcome, Outcome::Failed(_)) {
+            // a laptop that is asleep, away, or could not be put back waits
+            // (with its ticket) and holds nobody back; its failure halts the
+            // Macs only
+            let unresolved = !matches!(outcome, Outcome::Current) && !is_mac;
+            if matches!(outcome, Outcome::Failed(_)) && !is_mac {
                 rep.halted = true;
             }
             blocked |= unresolved;
@@ -432,7 +433,9 @@ pub fn run_once(
             mac: false,
         };
         let outcome = update_device(&mut cx, d);
-        let bad = matches!(outcome, Outcome::Failed(_));
+        // a Mac that failed halts the Macs only (it wrote halted-mac itself)
+        let is_mac = cx.mac;
+        let bad = matches!(outcome, Outcome::Failed(_)) && !is_mac;
         let canary_blocked = i == 0 && !matches!(outcome, Outcome::Updated(_) | Outcome::Current);
         if bad {
             stop = Some(format!("{} failed; the rollout is halted", d.name));
@@ -489,23 +492,29 @@ fn update_device(cx: &mut Ctx, d: &Dev) -> Outcome {
     }
 }
 
+/// A heartbeat this recent (a few hours) counts as "Kora hears a version".
+const HEARD_RECENTLY_S: i64 = 6 * 3600;
+
 /// The probe found no Tentacle. "Not installed" is said only when Kora does
 /// not hear one either: a device whose heartbeat reports a version has a
 /// Tentacle the updater simply cannot see, and that is a hand update (FT-1380).
 fn not_found(cx: &mut Ctx, d: &Dev) -> Outcome {
     match cx.flynn.heartbeat(&d.id) {
-        Ok(Some(hb)) if !hb.version.trim().is_empty() => Outcome::Waiting(format!(
-            "needs a hand update: Kora hears Tentacle {} from {} ({}s ago), but the updater cannot find the program on it, so it cannot update it safely",
-            clean(&hb.version, 20),
-            d.name,
-            hb.age_s
-        )),
+        Ok(Some(hb)) if !hb.version.trim().is_empty() && hb.age_s <= HEARD_RECENTLY_S => {
+            Outcome::Waiting(format!(
+                "needs a hand update: Kora hears Tentacle {} from {} ({}s ago), but the updater cannot find the program on it, so it cannot update it safely",
+                clean(&hb.version, 20),
+                d.name,
+                hb.age_s
+            ))
+        }
         Ok(_) => Outcome::Skipped(
-            "no Tentacle installed here (and Kora hears none); not enrolling".into(),
+            "no Tentacle installed here (and Kora has heard none lately); not enrolling".into(),
         ),
-        Err(e) => Outcome::Unreachable(format!(
-            "cannot tell whether a Tentacle is installed: cannot read Kora: {}",
-            clean(&e, 100)
+        // Kora being unreadable is no reason to call every device unreachable
+        Err(e) => Outcome::Skipped(format!(
+            "no Tentacle found here, and Kora could not be read to check ({}); not enrolling",
+            clean(&e, 80)
         )),
     }
 }
@@ -629,11 +638,7 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
     let rb = run(
         cx,
         d,
-        &if cx.mac {
-            super::mac::rollback(have)
-        } else {
-            script::rollback(pikvm, have)
-        },
+        &script::rollback(pikvm, have),
         "tentacle update failed: restore tentacle.prev",
         5,
     );
@@ -717,6 +722,10 @@ fn recover(
             state.clear_pending(&d.id);
             Outcome::Current
         }
+        Err(why) if p.mac => {
+            let why = format!("the install of {} was left half done: {why}", p.target);
+            super::mac::settle(&mut cx, d, p.prev, &why)
+        }
         Err(why) => {
             let why = format!("the install of {} was left half done: {why}", p.target);
             let note = restore_std(&mut cx, d, p.pikvm, p.prev);
@@ -747,7 +756,7 @@ pub(super) fn check_health(
     check_health_for(cx, d, cx.v.version, since, once)
 }
 
-fn check_health_for(
+pub(super) fn check_health_for(
     cx: &mut Ctx,
     d: &Dev,
     target: Version,

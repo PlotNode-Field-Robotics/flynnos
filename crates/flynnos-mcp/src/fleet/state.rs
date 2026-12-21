@@ -40,6 +40,16 @@ impl State {
         std::fs::write(self.file("halted", v), why).map_err(|e| format!("halt file: {e}"))
     }
 
+    /// The Macs only are halted on this version (a Mac failed it). The Linux
+    /// devices are not: only `halted-<version>` stops everyone.
+    pub fn halted_mac(&self, v: Version) -> Option<String> {
+        std::fs::read_to_string(self.file("halted-mac", v)).ok()
+    }
+
+    pub fn halt_mac(&self, v: Version, why: &str) -> Result<(), String> {
+        std::fs::write(self.file("halted-mac", v), why).map_err(|e| format!("halt file: {e}"))
+    }
+
     /// The key of the last status line written for this version.
     pub fn recorded(&self, v: Version) -> Option<String> {
         std::fs::read_to_string(self.file("recorded", v)).ok()
@@ -215,6 +225,11 @@ mod tests {
         s.set_recorded(v, "k1").unwrap();
         assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));
         assert!(s.halted(Version(0, 3, 23)).is_none());
+        assert!(s.halted_mac(v).is_none());
+        s.halt_mac(v, "a Mac failed").unwrap();
+        assert_eq!(s.halted_mac(v).as_deref(), Some("a Mac failed"));
+        assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));
+        assert!(s.halted_mac(Version(0, 3, 23)).is_none());
         assert!(s.commented(v));
         assert_eq!(s.recorded(v).as_deref(), Some("k1"));
         let _ = std::fs::remove_dir_all(&d);
