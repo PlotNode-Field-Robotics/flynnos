@@ -25,6 +25,8 @@ No other key is allowed. The mark's writer and door are taken from your connecti
 
 `plan` returns a `plan_id` (like `pl-k3`), `rows` and, per op, how many rows it covers by playbook, device and day, how many already carry Flynn's mark (yours is then kept in the history but not counted, because his mark wins), how many replace your own earlier mark, and a sample. Nothing is written. `apply` with the `plan_id` stores one mark per row and says how many it stored, how many count and how many stay as history only. A device copy and a Kora copy of one event are one row. Old `new_template` rows are not rows.
 
+`missed` on an incident id stores one `miss-` record for that occurrence only (the plan names it under `occurrences`): a problem that comes back reopens its old incident and is a new occurrence, which a score of the first does not cover.
+
 A newer mark of yours on the same row replaces your older one; every mark stays in the history. Enough proof to talk about turning an action on is at least 10 right and none wrong over 14 days, per playbook and device, and it is only evidence: turning an action on is Flynn's own decision.
 
 ## When it fails

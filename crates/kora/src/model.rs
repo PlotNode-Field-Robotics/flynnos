@@ -189,6 +189,10 @@ pub struct Mark {
     /// A `missed` record: the playbook that should have caught it, if one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playbook: Option<String>,
+    /// A `missed` record about a line of the unexplained-errors digest, or
+    /// an incident's problem: the template (fingerprint) it was about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 impl Mark {

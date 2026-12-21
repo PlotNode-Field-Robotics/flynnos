@@ -631,3 +631,39 @@ fn time_text_is_utc_and_checked() {
     assert_eq!(parse_time("1970-13-01 00:00"), None);
     assert_eq!(parse_time("yesterday"), None);
 }
+
+#[test]
+fn a_miss_about_a_digest_row_or_an_incident_belongs_to_one_occurrence() {
+    let t = Tmp::new("occ");
+    let kora = with_rows(&t);
+    // a digest row (no incident): device + template + the row's own time
+    let a = json!([{"op": "kora_miss", "device": "DV-13", "template": "fp-aaaa1111",
+        "time_ms": T0, "what": "error line no playbook explains; the service was down"}]);
+    let b = json!([{"op": "kora_miss", "device": "DV-13", "template": "fp-bbbb2222",
+        "time_ms": T0, "what": "error line no playbook explains; the service was down"}]);
+    let pa = kora.score_plan(&a, &who(), T0 + 5).unwrap();
+    let pb = kora.score_plan(&b, &who(), T0 + 5).unwrap();
+    assert_eq!(pa["ops"][0]["template"], "fp-aaaa1111");
+    assert_ne!(
+        pa["ops"][0]["id"], pb["ops"][0]["id"],
+        "two templates at one minute are two records"
+    );
+    apply(&kora, &pa, "k-occ-0001", T0 + 5).unwrap();
+    // an incident: the plan names the occurrence the mark covers
+    let inc = kora.incidents_view(true, REAL, 10, T0 + 10)["incidents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ops = json!([{"op": "kora_score", "target": inc, "verdict": "missed",
+        "note": "she planned for it but missed the real cause"}]);
+    let p1 = kora.score_plan(&ops, &who(), T0 + 10).unwrap();
+    let occ = &p1["ops"][0]["occurrences"][0];
+    assert_eq!(occ["incident"], inc.as_str());
+    assert!(occ["record"].as_str().unwrap().starts_with("miss-"));
+    apply(&kora, &p1, "k-occ-0002", T0 + 10).unwrap();
+    // the same occurrence again is the same record, not a second one
+    let p2 = kora.score_plan(&ops, &who(), T0 + 20).unwrap();
+    assert_eq!(p2["ops"][0]["occurrences"][0]["record"], occ["record"]);
+    apply(&kora, &p2, "k-occ-0003", T0 + 20).unwrap();
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 2);
+}

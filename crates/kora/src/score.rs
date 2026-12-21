@@ -547,6 +547,7 @@ impl Kora {
             device: None,
             event_ms: None,
             playbook: None,
+            template: None,
         };
         if target.starts_with(MISS_PREFIX) {
             let old = eng
@@ -560,6 +561,7 @@ impl Kora {
             m.device = old.device.clone();
             m.event_ms = old.event_ms;
             m.playbook = old.playbook.clone();
+            m.template = old.template.clone();
         } else {
             let head = groups(eng)
                 .0
@@ -616,8 +618,11 @@ enum Planned {
         ns: &'static str,
         verdict: Verdict,
         note: String,
-        /// Would-have ids (the Kora copy) or, for `missed`, incident ids.
+        /// Would-have ids (the Kora copy) or `miss-` ids kept or withdrawn.
         targets: Vec<String>,
+        /// `missed` on an incident: one record for that occurrence of it
+        /// (a problem that comes back is a new occurrence, FT-1363).
+        misses: Vec<Mark>,
     },
     Miss {
         ns: &'static str,
@@ -960,10 +965,50 @@ impl Kora {
             })
             .collect();
         let mut targets: Vec<String> = rows.iter().map(|grp| grp.head.plan.id.clone()).collect();
-        targets.extend(incident_targets.iter().cloned());
+        let mut misses: Vec<Mark> = Vec::new();
+        let mut occurrences: Vec<Value> = Vec::new();
+        for t in &incident_targets {
+            match eng.incident(t) {
+                Some(inc) if !t.starts_with(MISS_PREFIX) => {
+                    let reopens = serde_json::to_value(inc)
+                        .ok()
+                        .and_then(|v| v.get("reopens").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    let id = hash::id(
+                        MISS_PREFIX,
+                        &[
+                            ns,
+                            "incident",
+                            t,
+                            &inc.opened_ms.to_string(),
+                            &reopens.to_string(),
+                        ],
+                    );
+                    occurrences.push(json!({"incident": t, "record": id, "reopens": reopens,
+                        "opened": utc_time(inc.opened_ms)}));
+                    misses.push(Mark {
+                        ns: ns.to_string(),
+                        target: id,
+                        verdict: Verdict::Missed,
+                        by: String::new(),
+                        at_ms: now_ms,
+                        note: note.clone(),
+                        who: Who::Agent,
+                        door: None,
+                        device: inc.devices.first().cloned(),
+                        event_ms: Some(inc.last_ms),
+                        playbook: inc.playbooks.first().cloned(),
+                        template: Some(inc.fingerprint.clone()),
+                    });
+                }
+                _ => targets.push(t.clone()),
+            }
+        }
         let preview = json!({
             "op": "kora_score", "ns": ns, "verdict": verdict.as_str(), "rows": n,
             "incident_rows": incident_targets.len(),
+            "occurrences": occurrences,
+            "occurrence_note": "an incident that comes back is a new occurrence: this mark covers only the one named here",
             "device_copies_covered": copies,
             "by_playbook": by_pb, "by_device": by_dev, "by_day": by_day,
             "flynn_already_marked": flynn_won,
@@ -977,6 +1022,7 @@ impl Kora {
                 verdict,
                 note,
                 targets,
+                misses,
             },
             preview,
         ))
@@ -992,7 +1038,7 @@ impl Kora {
         only(
             o,
             &[
-                "op", "ns", "id", "device", "time", "time_ms", "what", "playbook",
+                "op", "ns", "id", "device", "time", "time_ms", "what", "playbook", "template",
             ],
         )?;
         let ns = ns_of(o)?;
@@ -1036,6 +1082,10 @@ impl Kora {
             (Some(v), _) => Some(safe_name(v, "playbook")?),
             (None, p) => p,
         };
+        let template = match (o.get("template"), old.and_then(|m| m.template.clone())) {
+            (Some(v), _) => Some(safe_name(v, "template")?),
+            (None, t) => t,
+        };
         let id = match old {
             Some(m) => m.target.clone(),
             None => {
@@ -1046,7 +1096,13 @@ impl Kora {
                     .join(" ");
                 hash::id(
                     MISS_PREFIX,
-                    &[ns, &device, &(event_ms / 60_000).to_string(), &norm],
+                    &[
+                        ns,
+                        &device,
+                        &(event_ms / 60_000).to_string(),
+                        template.as_deref().unwrap_or(""),
+                        &norm,
+                    ],
                 )
             }
         };
@@ -1066,10 +1122,12 @@ impl Kora {
             device: Some(device.clone()),
             event_ms: Some(event_ms),
             playbook: playbook.clone(),
+            template: template.clone(),
         };
         let preview = json!({
             "op": "kora_miss", "ns": ns, "id": id, "rows": 1,
             "device": device, "time": utc_time(event_ms), "what": what, "playbook": playbook,
+            "template": template,
             "correction": old.is_some(),
             "already_recorded": already,
         });
@@ -1137,11 +1195,19 @@ impl Kora {
                         verdict,
                         note,
                         targets,
+                        misses,
                     } => (
                         *ns,
-                        targets
+                        misses
                             .iter()
-                            .map(|t| Mark {
+                            .cloned()
+                            .map(|mut m| {
+                                m.by = by.clone();
+                                m.door = Some(door.clone());
+                                m.at_ms = now_ms;
+                                m
+                            })
+                            .chain(targets.iter().map(|t| Mark {
                                 ns: (*ns).to_string(),
                                 target: t.clone(),
                                 verdict: *verdict,
@@ -1153,7 +1219,8 @@ impl Kora {
                                 device: None,
                                 event_ms: None,
                                 playbook: None,
-                            })
+                                template: None,
+                            }))
                             .collect(),
                     ),
                     Planned::Miss { ns, mark } => {
@@ -1178,6 +1245,7 @@ impl Kora {
                         m.device = old.device.clone();
                         m.event_ms = old.event_ms;
                         m.playbook = old.playbook.clone();
+                        m.template = old.template.clone();
                     }
                     // the row must still be there (it can age out of memory)
                     if !is_miss

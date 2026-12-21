@@ -15,10 +15,11 @@ Records something that went wrong on a device that Kora never saw, with the devi
 - `time` or `time_ms` (required for a new record): when it happened, UTC like `2026-12-21 09:30`, or milliseconds since 1970. Not in the future and not older than a year.
 - `what` (required): what happened and how it was fixed, up to 500 characters.
 - `playbook`: the playbook that should have caught it, if there is one.
+- `template`: for a line of the unexplained-errors digest (`get @kora/unexplained`), the row's `fingerprint`. A digest row is not an incident, so send its device, this template and the row's `last_ms` as `time_ms`. For a problem nobody logged at all, leave it out and say what happened.
 - `id`: a `miss-...` record to correct. Its device, time and playbook stay unless you send new ones.
 - `ns`: `real` (default) or `lab`.
 
-No other key is allowed. The same device, minute and words are the same record, so sending it twice stores it once. It goes alone in its plan (or beside `kora_score`), and needs `plan` first.
+No other key is allowed. The same device, minute, template and words are the same record, so sending it twice stores it once. It goes alone in its plan (or beside `kora_score`), and needs `plan` first.
 
 ## What comes back
 
