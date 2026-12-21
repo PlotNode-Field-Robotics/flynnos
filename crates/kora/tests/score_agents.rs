@@ -541,7 +541,7 @@ fn agent_mark(kora: &Kora, id: &str, v: Verdict, by: &str, at: i64) {
 }
 
 #[test]
-fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_marks() {
+fn ready_to_discuss_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_marks() {
     let t = Tmp::new("proof");
     let kora = with_rows(&t);
     let base = kora_rows(&kora)[0].clone();
@@ -556,28 +556,28 @@ fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_mark
     assert_eq!(p["agents_only"]["agreed"], 10);
     assert_eq!(p["agents_only"]["rule_met"], false);
     // twelve over 21 days: the agents' rule is met, but agents alone are
-    // never "enough"
+    // never ready to discuss
     for id in &ids[10..] {
         agent_mark(&kora, id, Verdict::Agreed, "remote-claude", T0);
     }
     let p = proof_of(&kora, &pb, "DV-13");
     assert_eq!(p["agents_only"]["rule_met"], true, "{p}");
     assert_eq!(p["with_flynn"]["agreed"], 0);
-    assert_eq!(p["enough"], false);
+    assert_eq!(p["ready_to_discuss"], false);
     let sum = kora.score_summary(REAL);
-    assert_eq!(sum["proof_ready"], json!([]));
+    assert_eq!(sum["ready_to_discuss_with_flynn"], json!([]));
     assert_eq!(sum["agents_only_progress"], json!([format!("{pb}@DV-13")]));
     assert!(sum["proof_note"].as_str().unwrap().contains("Flynn"));
-    // Flynn marks them right: his marks win and now it is enough
+    // Flynn marks them right: his marks win and now it is ready to discuss with him
     for id in &ids {
         kora.mark(REAL, id, Verdict::Agreed, "yes", "flynn (portal)", T0 + 1)
             .unwrap();
     }
     let p = proof_of(&kora, &pb, "DV-13");
     assert_eq!(p["with_flynn"]["agreed"], 12);
-    assert_eq!(p["enough"], true, "{p}");
+    assert_eq!(p["ready_to_discuss"], true, "{p}");
     assert_eq!(
-        kora.score_summary(REAL)["proof_ready"],
+        kora.score_summary(REAL)["ready_to_discuss_with_flynn"],
         json!([format!("{pb}@DV-13")])
     );
     let evidence = |kora: &Kora| {
@@ -586,7 +586,7 @@ fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_mark
             .unwrap()
             .iter()
             .find(|x| x["playbook"] == pb.as_str())
-            .unwrap()["enforce_evidence"]
+            .unwrap()["discuss_with_flynn"]
             .clone()
     };
     assert_eq!(evidence(&kora), true);
@@ -602,7 +602,7 @@ fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_mark
         T0 + 2,
     )
     .unwrap();
-    assert_eq!(proof_of(&kora, &pb, "DV-13")["enough"], true);
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["ready_to_discuss"], true);
     assert_eq!(evidence(&kora), false);
     // one wrong of Flynn's on DV-13 ends that device's proof; marking it
     // right again restores it
@@ -615,7 +615,7 @@ fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_mark
         T0 + 3,
     )
     .unwrap();
-    assert_eq!(proof_of(&kora, &pb, "DV-13")["enough"], false);
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["ready_to_discuss"], false);
     kora.mark(
         REAL,
         &ids[0],
@@ -625,7 +625,7 @@ fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_mark
         T0 + 4,
     )
     .unwrap();
-    assert_eq!(proof_of(&kora, &pb, "DV-13")["enough"], true);
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["ready_to_discuss"], true);
     // two noise rows leave ten right
     kora.mark(REAL, &ids[1], Verdict::Noise, "n", "flynn (portal)", T0 + 5)
         .unwrap();
@@ -639,6 +639,60 @@ fn enough_proof_is_ten_right_none_wrong_over_fourteen_days_and_needs_flynns_mark
     }
     assert!(s["by_playbook"][0]["playbook"].is_string());
     assert!(kora.brief_block(T0)["score"]["right"].is_u64());
+}
+
+#[test]
+fn ready_to_discuss_changes_no_mode_or_gate_and_nothing_reads_it() {
+    let t = Tmp::new("nogate");
+    let kora = with_rows(&t);
+    let base = kora_rows(&kora)[0].clone();
+    let pb = base.plan.playbook.clone();
+    let days: Vec<i64> = (0..10).chain([20, 21]).collect();
+    let ids = add_rows(&kora, &base, "DV-13", "gate", &days);
+    let before = kora.brief_block(T0 + 1)["mode"].clone();
+    let rows_before: Vec<Value> = view_rows(&kora).iter().map(|r| r["mode"].clone()).collect();
+    for id in &ids {
+        kora.mark(REAL, id, Verdict::Agreed, "yes", "flynn (portal)", T0)
+            .unwrap();
+    }
+    // the proof is there...
+    assert_eq!(proof_of(&kora, &pb, "DV-13")["ready_to_discuss"], true);
+    assert_eq!(
+        kora.score_summary(REAL)["ready_to_discuss_with_flynn"],
+        json!([format!("{pb}@DV-13")])
+    );
+    // ...and nothing else moved: Kora is still in warn mode, every row says
+    // so, and the scorecard says the decision is Flynn's
+    let after = kora.brief_block(T0 + 2)["mode"].clone();
+    assert_eq!(before, json!("warn"));
+    assert_eq!(after, before);
+    let rows_after: Vec<Value> = view_rows(&kora).iter().map(|r| r["mode"].clone()).collect();
+    assert!(
+        rows_after.iter().all(|m| *m == rows_before[0]),
+        "{rows_after:?}"
+    );
+    assert!(
+        kora.score_summary(REAL)["proof_note"]
+            .as_str()
+            .unwrap()
+            .contains("permits nothing")
+    );
+    // and no code outside score.rs reads the flag
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && p.file_name().is_some_and(|n| n != "score.rs")
+            {
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert!(!text.contains("ready_to_discuss"), "{}", p.display());
+            }
+        }
+    }
 }
 
 #[test]
@@ -658,7 +712,7 @@ fn one_burst_and_one_late_row_is_not_fourteen_days() {
     let p = proof_of(&kora, &pb, "DV-13");
     assert_eq!(p["with_flynn"]["agreed"], 10);
     assert_eq!(p["with_flynn"]["days_with_rows"], 2);
-    assert_eq!(p["enough"], false, "{p}");
+    assert_eq!(p["ready_to_discuss"], false, "{p}");
 }
 
 #[test]

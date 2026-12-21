@@ -276,7 +276,7 @@ impl Side {
 
 /// The proof for one playbook on one device. `wrong` counts every row whose
 /// counting mark is wrong, an agent's standing `wrong` too. Only rows Flynn
-/// marked right count toward `enough`; agents' right marks show as progress.
+/// marked right count toward `ready_to_discuss`; agents' right marks show as progress.
 #[derive(Default, Clone)]
 struct Proof {
     flynn: Side,
@@ -286,18 +286,20 @@ struct Proof {
 }
 
 impl Proof {
-    /// Enough to talk about turning an action on: Flynn's own marks pass
-    /// the rule. Agents alone are never enough (RL-55).
-    fn enough(&self) -> bool {
+    /// Ready to talk about with Flynn: his own marks pass the rule. This is
+    /// a reason to have the talk, never a go-ahead: nothing reads it to turn
+    /// an action on or change a mode or gate (RL-55). Agents alone never get
+    /// here.
+    fn ready_to_discuss(&self) -> bool {
         self.flynn.rule_met(self.wrong)
     }
 
     fn json(&self, pb: &str, dev: &str) -> Value {
         json!({"playbook": pb, "device": dev, "wrong": self.wrong, "noise": self.noise,
-               "enough": self.enough(),
+               "ready_to_discuss": self.ready_to_discuss(),
                "with_flynn": self.flynn.json(self.wrong),
                "agents_only": self.agents.json(self.wrong),
-               "agents_only_note": "progress by agents; never enough: turning anything on needs Flynn's own marks and his yes"})
+               "agents_only_note": "progress by agents; progress only, not ready to discuss: going live is decided together with Flynn, on the proof, and needs his yes"})
     }
 }
 
@@ -323,16 +325,16 @@ fn busiest(by_pb: &BTreeMap<String, Row>) -> Vec<(&String, &Row)> {
 fn ready(c: &Computed) -> Vec<String> {
     c.proof
         .iter()
-        .filter(|(_, p)| p.enough())
+        .filter(|(_, p)| p.ready_to_discuss())
         .map(|((pb, dev), _)| format!("{pb}@{dev}"))
         .collect()
 }
 
-/// Agents' marks alone pass the rule here: progress, never enough.
+/// Agents' marks alone pass the rule here: progress, not ready to discuss.
 fn agents_progress(c: &Computed) -> Vec<String> {
     c.proof
         .iter()
-        .filter(|(_, p)| p.agents.rule_met(p.wrong) && !p.enough())
+        .filter(|(_, p)| p.agents.rule_met(p.wrong) && !p.ready_to_discuss())
         .map(|((pb, dev), _)| format!("{pb}@{dev}"))
         .collect()
 }
@@ -438,9 +440,9 @@ pub(crate) fn brief_block(eng: &Engine, day: &DayFn) -> Value {
     json!({"scored": c.total.scored(), "right": c.total.n[0], "wrong": c.total.n[1],
            "noise": c.total.n[2], "missed": c.total.n[3],
            "scored_by_agent": c.total.ag.iter().sum::<u64>(),
-           "by_playbook": lines, "proof_ready": ready(&c),
+           "by_playbook": lines, "ready_to_discuss_with_flynn": ready(&c),
            "agents_only_progress": agents_progress(&c),
-           "proof_note": "proof_ready needs Flynn's own marks; agents alone are progress only; turning anything on needs Flynn",
+           "proof_note": "ready_to_discuss_with_flynn means: worth talking through with Flynn, on the proof. It needs Flynn's own marks, changes no mode or gate and permits nothing; going live is decided together with him. Agents alone are progress only",
            "more": "get @kora/score"})
 }
 
@@ -470,7 +472,7 @@ impl Kora {
             .collect();
         // a playbook shows evidence only when EVERY device with marks on it
         // passes: one device's proof never hides another's wrong
-        let mut enough_pb: BTreeSet<&str> = BTreeSet::new();
+        let mut discuss_pb: BTreeSet<&str> = BTreeSet::new();
         for (pb, _) in c.proof.keys() {
             let marked: Vec<&Proof> = c
                 .proof
@@ -480,8 +482,8 @@ impl Kora {
                 })
                 .map(|(_, p)| p)
                 .collect();
-            if !marked.is_empty() && marked.iter().all(|p| p.enough()) {
-                enough_pb.insert(pb.as_str());
+            if !marked.is_empty() && marked.iter().all(|p| p.ready_to_discuss()) {
+                discuss_pb.insert(pb.as_str());
             }
         }
         let playbooks: Vec<Value> = c
@@ -491,7 +493,7 @@ impl Kora {
                 let mut v = r.json();
                 v["playbook"] = json!(p);
                 // evidence only: the owner turns an action on (RL-55)
-                v["enforce_evidence"] = json!(enough_pb.contains(p.as_str()));
+                v["discuss_with_flynn"] = json!(discuss_pb.contains(p.as_str()));
                 v
             })
             .collect();
@@ -510,7 +512,7 @@ impl Kora {
             "proof": proof,
             "proof_rule": {"agreed_at_least": PROOF_AGREED, "wrong": 0, "over_days": PROOF_DAYS,
                 "on_at_least_days": PROOF_SPREAD_DAYS, "per": "playbook and device",
-                "counts": "enough counts only rows Flynn marked right; any wrong counts, an agent's too, until Flynn or the same agent in the same session corrects it; agents alone show as agents_only progress",
+                "counts": "ready_to_discuss counts only rows Flynn marked right; any wrong counts, an agent's too, until Flynn or the same agent in the same session corrects it; agents alone show as agents_only progress",
                 "note": "evidence only; turning an action on is the owner's decision (RL-55)"},
             "pairing": pairing_json(&c.pairing),
             "verdicts": Verdict::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
@@ -523,7 +525,7 @@ impl Kora {
     }
 
     /// The short summary the daily check uses: scored, right, wrong, noise,
-    /// missed, per playbook, and which playbook and device have enough proof.
+    /// missed, per playbook, and which playbook and device are ready to discuss with Flynn.
     pub fn score_summary(&self, ns: &str) -> Value {
         let g = lock(&self.inner);
         let eng = if ns == crate::model::LAB {
@@ -548,10 +550,10 @@ impl Kora {
         let mut out = line(&c.total);
         out["ns"] = json!(ns);
         out["by_playbook"] = json!(by_playbook);
-        out["proof_ready"] = json!(ready(&c));
+        out["ready_to_discuss_with_flynn"] = json!(ready(&c));
         out["agents_only_progress"] = json!(agents_progress(&c));
         out["proof_note"] = json!(
-            "proof_ready needs Flynn's own marks over the rule; agents alone are progress only; turning anything on needs Flynn"
+            "ready_to_discuss_with_flynn means: worth talking through with Flynn, on the proof. It needs Flynn's own marks, changes no mode or gate and permits nothing; going live is decided together with him. Agents alone are progress only"
         );
         out["missed_records"] = json!(c.free_misses);
         out["pairing"] = pairing_json(&c.pairing);

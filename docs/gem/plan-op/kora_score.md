@@ -31,7 +31,7 @@ No other key is allowed. The mark's writer, session and door are taken from your
 
 Every mark stays in the history. Your newer mark replaces your older one; another agent's mark does not wash out a `wrong`: it counts until Flynn marks the row or the same agent, in the same session, marks it again (the plan says `other_agents_wrongs_that_stay`). Flynn's mark wins over every agent's.
 
-Proof is evidence for Flynn, not permission. For a playbook and device it needs at least 10 rows Flynn marked right, none wrong (an agent's `wrong` counts), over at least 14 days and on at least 3 different days. Agents' right marks show apart as `agents_only` progress and are never enough. Each applied plan leaves one comment on the Kora log ticket with the agent, session, door, plan digest, counts and verdicts.
+Proof is something to talk through with Flynn, never permission: going live is decided together with him, on the proof, and nothing reads it to change a mode or gate. A playbook and device are "ready to discuss" when there are at least 10 rows Flynn marked right, none wrong (an agent's `wrong` counts), over at least 14 days and on at least 3 different days. Agents' right marks show apart as `agents_only` progress and are not ready to discuss. Each applied plan leaves one comment on the Kora log ticket with the agent, session, door, plan digest, counts and verdicts.
 
 ## When it fails
 
