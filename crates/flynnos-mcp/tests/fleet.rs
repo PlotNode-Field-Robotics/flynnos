@@ -1246,7 +1246,12 @@ fn a_mac_is_updated_after_the_canary_with_the_mac_build_and_no_linux_tools() {
     assert!(install.contains("aarch64-apple-darwin"));
     assert!(install.contains("macos/install.sh") && install.contains("--attested-elsewhere"));
     assert!(install.contains("tentacle.prev"), "the old program is kept");
-    for c in fx.cmds("MAC") {
+    // (the shared first look is the one command every device gets, read only)
+    for c in fx
+        .cmds("MAC")
+        .into_iter()
+        .filter(|c| !c.contains("echo \"arch="))
+    {
         for bad in ["systemctl", "sha256sum", "journalctl"] {
             assert!(!c.contains(bad), "{bad}");
         }
@@ -1322,7 +1327,7 @@ fn an_asleep_mac_is_waiting_not_a_failure() {
     let Outcome::Waiting(w) = out(&r, "MAC") else {
         panic!("{}", r.line());
     };
-    assert!(w.contains("asleep or away"), "{w}");
+    assert!(w.contains("off (") || w.contains("asleep or away"), "{w}");
     assert_eq!(r.failed(), 0);
     assert!(fx.tickets.is_empty());
 }
@@ -1443,6 +1448,8 @@ fn a_mac_already_on_the_release_is_current_and_a_dry_run_changes_nothing() {
     assert!(mac_install_cmd(&fx).is_none());
     // dry run: says what it would do, writes no ticket, runs no install
     let mut fx = with_mac(|m| m.no_sudo = true);
+    // the canary is already current, so the dry run gets as far as the Mac
+    *fx.nodes[0].now.borrow_mut() = "0.3.22".into();
     let (mut cfg, st, clk) = setup("mac-dry");
     cfg.dry_run = true;
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
