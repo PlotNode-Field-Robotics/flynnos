@@ -24,6 +24,17 @@ pub const NEW_WITHIN_MS: i64 = 24 * HOUR_MS;
 /// A row not seen for this long may be pushed out even if it once returned.
 pub const STALE_RETURNING_MS: i64 = 14 * DAY_MS;
 const HOUR_MS: i64 = 3_600_000;
+/// A device's own clock is believed only within this long of the time Kora
+/// received its line (a Pi that thinks it is 1970, or years ahead).
+pub const CLOCK_SLACK_MS: i64 = 24 * HOUR_MS;
+
+/// A device event time held to the receive time, give or take a day.
+pub fn clamp_time(t: i64, now_ms: i64) -> i64 {
+    t.clamp(
+        now_ms.saturating_sub(CLOCK_SLACK_MS),
+        now_ms.saturating_add(CLOCK_SLACK_MS),
+    )
+}
 const DAY_MS: i64 = 86_400_000;
 /// Longest sample line kept.
 pub const SAMPLE_CHARS: usize = 240;
@@ -83,6 +94,11 @@ impl Row {
             return Some(Flag::Rising);
         }
         (now_ms.saturating_sub(self.first_ms) < NEW_WITHIN_MS).then_some(Flag::New)
+    }
+
+    /// An Error-or-worse row first seen within 24 h of `now_ms`.
+    fn protected(&self, now_ms: i64) -> bool {
+        self.severity >= Severity::Error && now_ms.saturating_sub(self.first_ms) < NEW_WITHIN_MS
     }
 
     fn touch(&mut self, count: u64, last_ms: i64) {
@@ -150,15 +166,16 @@ fn clean(s: &str, max: usize) -> String {
 
 impl Digest {
     /// Count an event that no playbook explains.
-    pub fn note(&mut self, e: &Event) -> Notice {
+    pub fn note(&mut self, e: &Event, now_ms: i64) -> Notice {
+        let t = clamp_time(e.time_ms, now_ms);
         self.note_row(
             &e.device,
             &e.fingerprint,
             &clean(&e.message, SAMPLE_CHARS),
             e.severity,
             e.count.max(1),
-            e.time_ms,
-            e.time_ms,
+            t,
+            t,
         )
     }
 
@@ -199,18 +216,29 @@ impl Digest {
             };
         }
         if d.rows.len() >= MAX_TEMPLATES {
-            // the row to make room: least severe, then a one-off before one
-            // that keeps returning, then the oldest
+            // The row to make room: the least severe; among those one that
+            // is not protected (an Error-or-worse row under 24 h old or new
+            // is protected), then a one-off before one that keeps returning,
+            // then the oldest. A row is never pushed out for a lesser one.
             let victim = d
                 .rows
                 .iter()
-                .min_by_key(|(k, r)| (r.severity, r.days.min(2), r.last_ms, (*k).clone()))
+                .min_by_key(|(k, r)| {
+                    (
+                        r.severity,
+                        r.protected(last_ms),
+                        r.days.min(2),
+                        r.last_ms,
+                        (*k).clone(),
+                    )
+                })
                 .map(|(k, r)| (k.clone(), r.severity, r.days, r.last_ms, r.count));
             match victim {
                 Some((k, sev, days, vlast, n))
                     if sev < severity
                         || (sev == severity
-                            && (days <= 1
+                            && (severity >= Severity::Error
+                                || days <= 1
                                 || last_ms.saturating_sub(vlast) > STALE_RETURNING_MS)) =>
                 {
                     d.rows.remove(&k);
@@ -267,6 +295,16 @@ impl Digest {
         v
     }
 
+    /// (lines, templates) the tables had to drop, over all devices.
+    pub fn dropped(&self) -> (u64, u64) {
+        self.devices.values().fold((0, 0), |(l, t), d| {
+            (
+                l.saturating_add(d.dropped_lines),
+                t.saturating_add(d.dropped_templates),
+            )
+        })
+    }
+
     /// (new, rising) error-level rows across all devices.
     pub fn flagged(&self, now_ms: i64) -> (usize, usize) {
         let (mut new, mut rising) = (0, 0);
@@ -320,9 +358,18 @@ mod tests {
     #[test]
     fn one_row_per_template_with_counts_first_last_and_a_sample() {
         let mut d = Digest::default();
-        d.note(&ev("DV-1", "cache folder missing", Severity::Error, 100));
-        d.note(&ev("DV-1", "cache folder missing", Severity::Error, 300));
-        d.note(&ev("DV-1", "cache folder missing", Severity::Error, 200));
+        d.note(
+            &ev("DV-1", "cache folder missing", Severity::Error, 100),
+            300,
+        );
+        d.note(
+            &ev("DV-1", "cache folder missing", Severity::Error, 300),
+            300,
+        );
+        d.note(
+            &ev("DV-1", "cache folder missing", Severity::Error, 200),
+            300,
+        );
         let t = &d.devices["DV-1"];
         assert_eq!(t.rows.len(), 1);
         let r = t.rows.values().next().unwrap();
@@ -463,5 +510,47 @@ mod tests {
             d.note_row("DV-1", "e", "x", Severity::Critical, 1, 5, 5),
             Notice::First
         );
+    }
+
+    #[test]
+    fn a_recent_error_row_is_not_pushed_out_for_a_lesser_row_and_a_new_error_row_is_kept() {
+        let now = 50 * D;
+        let mut d = Digest::default();
+        for i in 0..MAX_TEMPLATES {
+            d.note_row(
+                "DV-1",
+                &format!("e{i}"),
+                "x",
+                Severity::Error,
+                1,
+                now - H,
+                now - H,
+            );
+        }
+        // a notice never pushes an Error row out; it is only counted
+        d.note_row("DV-1", "n", "x", Severity::Notice, 3, now, now);
+        let t = &d.devices["DV-1"];
+        assert!(!t.rows.contains_key("n"));
+        assert_eq!(t.rows.len(), MAX_TEMPLATES);
+        assert_eq!((t.dropped_templates, t.dropped_lines), (1, 3));
+        // a new Error row is stored: the lowest row makes room
+        d.note_row("DV-1", "fresh", "x", Severity::Error, 1, now, now);
+        let t = &d.devices["DV-1"];
+        assert!(t.rows.contains_key("fresh"), "the new row is kept");
+        assert_eq!(t.rows.len(), MAX_TEMPLATES);
+        assert_eq!(d.dropped(), (4, 2));
+    }
+
+    #[test]
+    fn a_device_clock_is_held_to_the_receive_time_plus_or_minus_a_day() {
+        let now = 100 * D;
+        let mut d = Digest::default();
+        d.note(&ev("DV-1", "boot", Severity::Error, 0), now); // a Pi at 1970
+        d.note(&ev("DV-1", "later", Severity::Error, now + 400 * D), now); // far ahead
+        let t = &d.devices["DV-1"];
+        assert_eq!(t.rows["boot"].first_ms, now - D);
+        assert_eq!(t.rows["later"].last_ms, now + D);
+        // a line from the future does not make a "quiet spell" for the next one
+        assert_eq!(clamp_time(now + 3, now), now + 3);
     }
 }

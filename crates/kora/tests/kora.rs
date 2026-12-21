@@ -1965,7 +1965,8 @@ fn unexplained_error_lines_are_one_digest_row_each_and_not_incidents() {
         c[0].as_str().unwrap().starts_with("DV-6 critical 1x"),
         "{b}"
     );
-    // the error row is new in the last day; its number is in the brief
+    // the error row and the Critical row are both new in the last day: two
+    // new rows in the brief
     assert_eq!(b["unexplained_new"], 2, "{b}");
     assert_eq!(b["unexplained_rising"], 0);
     // a new Critical line is noticed once: one would-have ticket, however many lines
@@ -2177,22 +2178,33 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
             message: "another made-up error".into(),
         });
         store.append_incident(&c).unwrap();
+        // an open note (only the new_template playbook) folds away too
+        let mut n = rec("inc-d", "fe", 6, Severity::Notice);
+        n.playbooks = vec!["new_template".into()];
+        store.append_incident(&n).unwrap();
     }
     let kora = open(t.path(), None);
-    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 3);
+    assert_eq!(kora.incidents_view(true, REAL, 10, T0)["total"], 4);
     kora.tick(T0 + 1000, None);
     assert_eq!(kora.incidents_view(true, REAL, 10, T0 + 1000)["total"], 0);
     let v = kora.unexplained_view(T0 + 1000);
-    assert_eq!(v["lines"], 14, "{v}");
+    assert_eq!(v["lines"], 20, "{v}");
     assert_eq!(
         v["devices"][0]["rows"][0]["severity"], "critical",
         "Critical first: {v}"
     );
+    // the second line of the Critical incident is Critical too
+    let rows = v["devices"][0]["rows"].as_array().unwrap();
+    let fd = rows
+        .iter()
+        .find(|r| r["fingerprint"] == "fd")
+        .expect("fd row");
+    assert_eq!(fd["severity"], "critical", "{v}");
     // a second tick adds nothing
     kora.tick(T0 + 2000, None);
-    assert_eq!(kora.unexplained_view(T0 + 2000)["lines"], 14);
+    assert_eq!(kora.unexplained_view(T0 + 2000)["lines"], 20);
     // the closed incidents stay as history
-    assert_eq!(kora.incidents_view(false, REAL, 10, T0)["total"], 3);
+    assert_eq!(kora.incidents_view(false, REAL, 10, T0)["total"], 4);
 }
 
 // ---- FT-1365: only the shared-cause classes are urgent across devices ----
@@ -2432,4 +2444,49 @@ fn kora_keeps_the_restart_once_she_is_told_the_devices_units() {
             .iter()
             .any(|p| !changes_unit(p) && p.blocked.iter().any(|b| b.contains("gone.service")))
     );
+}
+
+#[test]
+fn the_brief_lists_three_critical_lines_then_how_many_more_and_keeps_quotes_out_of_device_text() {
+    let t = Tmp::new("briefmore");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-6", T0);
+    let evs: Vec<Event> = (0..5)
+        .map(|i| {
+            Event::new(
+                "DV-6",
+                Source::Journal,
+                T0 + i,
+                Severity::Critical,
+                format!("made-up \"quoted\" failure number {i} of the widget"),
+            )
+        })
+        .collect();
+    post(&kora, &k, &batch_of("DV-6", "b-1", evs, vec![], T0), T0);
+    let b = kora.brief_block(T0 + 10);
+    let c = b["critical_unexplained"].as_array().unwrap();
+    assert_eq!(c.len(), 4, "{b}");
+    assert!(c[3].as_str().unwrap().starts_with("+2 more"), "{b}");
+    assert_eq!(b["critical_unexplained_total"], 5);
+    for l in &c[..3] {
+        assert!(!l.as_str().unwrap().contains("\"quoted\""), "{l}");
+    }
+}
+
+#[test]
+fn a_device_clock_far_off_does_not_move_a_digest_row_out_of_today() {
+    let t = Tmp::new("clock");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-6", T0);
+    let e = Event::new(
+        "DV-6",
+        Source::Journal,
+        0,
+        Severity::Error,
+        "made-up error from a Pi at 1970",
+    );
+    post(&kora, &k, &batch_of("DV-6", "b-1", vec![e], vec![], T0), T0);
+    let v = kora.unexplained_view(T0);
+    let row = &v["devices"][0]["rows"][0];
+    assert_eq!(row["first_ms"], T0 - 86_400_000, "{v}");
 }

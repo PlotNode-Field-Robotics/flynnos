@@ -764,3 +764,61 @@ fn a_new_template_note_is_not_sent_for_explanation() {
     incident_on(&kora, "DV-4", "disk errors on bench");
     assert_eq!(kora.explain_pending(T0), 1);
 }
+
+#[test]
+fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playbook() {
+    // FT-1366: the filter in run.rs. Notes (new_template) and closed
+    // incidents no playbook explained are not sent; the rest are.
+    use kora_core::wire::{Cause, IncidentEvent, Urgency};
+    let t = Tmp::new("candidates");
+    let kdir = t.path().join("kora");
+    kora::files::ensure_dir(&kdir).unwrap();
+    {
+        let store = kora::store::Store::open(&kdir.join("real")).unwrap();
+        let rec = |id: &str, playbooks: &[&str], closed: bool| kora::model::IncidentRecord {
+            id: id.into(),
+            fingerprint: format!("dev:DV-4:{id}"),
+            kind: kora::model::IncidentKind::Events,
+            devices: vec!["DV-4".into()],
+            title: "DV-4: a made-up error".into(),
+            urgency: Urgency::Normal,
+            severity: Severity::Error,
+            opened_ms: T0 - 60_000,
+            last_ms: T0,
+            closed_ms: closed.then_some(T0),
+            count: 1,
+            cause: Cause {
+                fingerprint: id.into(),
+                node: None,
+                message: "a made-up error".into(),
+                suspect: None,
+            },
+            events: vec![IncidentEvent {
+                fingerprint: id.into(),
+                node: None,
+                first_ms: T0 - 60_000,
+                last_ms: T0,
+                count: 1,
+                message: "a made-up error".into(),
+            }],
+            playbooks: playbooks.iter().map(|p| p.to_string()).collect(),
+            would_haves: Vec::new(),
+            cross: None,
+            ticket: None,
+            alerted_ms: None,
+            reopens: 0,
+        };
+        for r in [
+            rec("inc-note", &["new_template"], false),
+            rec("inc-old-noise", &[], true),
+            rec("inc-oom-closed", &["oom_kill"], true),
+            rec("inc-oom-open", &["oom_kill"], false),
+            rec("inc-open-none", &[], false),
+        ] {
+            store.append_incident(&r).unwrap();
+        }
+    }
+    let kora = open(t.path(), on);
+    // the note and the old closed noise are skipped; the other three go
+    assert_eq!(kora.explain_pending(T0), 3);
+}

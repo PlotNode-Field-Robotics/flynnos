@@ -458,7 +458,7 @@ impl Engine {
                 .iter()
                 .all(|m| OBSERVE_ONLY_CLASSES.contains(&m.as_str()));
         if notes_only || (matching.is_empty() && !Self::joins_open(&self.grouper, map, e)) {
-            let notice = self.digest.note(e);
+            let notice = self.digest.note(e, now_ms);
             self.digest_dirty = true;
             for plan in planned.plans {
                 out.plans.push(plan.id.clone());
@@ -722,7 +722,10 @@ impl Engine {
             .filter(|r| {
                 r.kind == IncidentKind::Events
                     && r.is_open()
-                    && r.playbooks.is_empty()
+                    // no playbook, or only notes (a playbook that just records):
+                    // neither is a problem, so the template, count and sample
+                    // go to the digest
+                    && r.playbooks.iter().all(|p| OBSERVE_ONLY_CLASSES.contains(&p.as_str()))
                     && r.cross.is_none()
                     && r.fingerprint.starts_with("dev:")
             })
@@ -745,8 +748,10 @@ impl Engine {
                     &clean(&r.cause.message, crate::digest::SAMPLE_CHARS),
                     r.severity,
                     r.count.max(1),
-                    r.opened_ms,
-                    r.last_ms,
+                    r.opened_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
+                    r.last_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
                 );
             }
             for ie in &r.events {
@@ -764,8 +769,10 @@ impl Engine {
                     &clean(&ie.message, crate::digest::SAMPLE_CHARS),
                     sev,
                     ie.count.max(1),
-                    ie.first_ms,
-                    ie.last_ms,
+                    ie.first_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
+                    ie.last_ms
+                        .min(now_ms.saturating_add(crate::digest::CLOCK_SLACK_MS)),
                 );
             }
             r.closed_ms = Some(now_ms);

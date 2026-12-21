@@ -19,6 +19,12 @@ pub const PROVENANCE: &str =
 pub const MAX_ROWS: usize = 500;
 /// Most rows one device shows in the unexplained-errors view.
 const MAX_DIGEST_ROWS: usize = 40;
+
+/// Device text goes inside double quotes in the brief: a quote inside it
+/// would end the quoting early, so it becomes a single quote.
+fn quote_safe(s: &str) -> String {
+    s.replace('"', "'")
+}
 /// A Critical unexplained line with no repeat for this long leaves the brief.
 const CRITICAL_BRIEF_DAYS: i64 = 3;
 
@@ -517,7 +523,7 @@ impl Kora {
                     "{} {}: \"{}\"",
                     r.id,
                     format!("{:?}", r.urgency).to_lowercase(),
-                    crate::enrol_safe(&r.title, 100)
+                    quote_safe(&crate::enrol_safe(&r.title, 100))
                 )
             })
             .collect();
@@ -548,27 +554,41 @@ impl Kora {
         // CRITICAL_BRIEF_DAYS leaves the brief and stays in the digest
         let digest = g.real.digest();
         let keep_from = now_ms.saturating_sub(CRITICAL_BRIEF_DAYS * crate::store::DAY_MS);
-        let critical_unexplained: Vec<String> = digest
+        let critical_all: Vec<_> = digest
             .critical()
             .into_iter()
             .filter(|(_, r)| r.last_ms >= keep_from)
+            .collect();
+        let critical_total = critical_all.len();
+        let mut critical_unexplained: Vec<String> = critical_all
+            .into_iter()
             .take(3)
             .map(|(dev, r)| {
                 format!(
                     "{dev} critical {}x \"{}\" first {} last {}",
                     r.count,
-                    crate::enrol_safe(&r.sample, 100),
+                    quote_safe(&crate::enrol_safe(&r.sample, 100)),
                     utc_time(r.first_ms),
                     utc_time(r.last_ms)
                 )
             })
             .collect();
+        if critical_total > critical_unexplained.len() {
+            critical_unexplained.push(format!(
+                "+{} more (get @kora/unexplained)",
+                critical_total - critical_unexplained.len()
+            ));
+        }
         let (new_rows, rising_rows) = digest.flagged(now_ms);
+        let (dropped_lines, dropped_templates) = digest.dropped();
         json!({
             "mode": "warn",
             "open_incidents": open.len(),
             "unexplained_lines": digest.total_lines(),
             "critical_unexplained": critical_unexplained,
+            "critical_unexplained_total": critical_total,
+            "unexplained_dropped_templates": dropped_templates,
+            "unexplained_dropped_lines": dropped_lines,
             "unexplained_new": new_rows,
             "unexplained_rising": rising_rows,
             "top": top,
