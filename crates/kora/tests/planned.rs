@@ -221,6 +221,21 @@ fn a_device_that_is_back_by_the_end_gets_no_plan() {
         back,
     );
     assert_eq!(r.status, 200);
+    // it keeps speaking until the window is over
+    let later = T0 + 12 * MIN;
+    let r = post(
+        &kora,
+        &k,
+        &batch_of(
+            "DV-13",
+            "b-3",
+            vec![],
+            vec![hb("DV-13", 3, later, None)],
+            later,
+        ),
+        later,
+    );
+    assert_eq!(r.status, 200);
     kora.tick(T0 + 13 * MIN, None);
     assert_eq!(silence_plans(&kora), 0);
 }

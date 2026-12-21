@@ -226,8 +226,8 @@ pub struct McpFlynn {
     id: u64,
     pub epic: String,
     agent: String,
-    /// Where planned work is registered for Kora (FT-1367): her
-    /// `planned/` folder. `None`: not registered.
+    /// Where planned work is registered for Kora (FT-1367): the
+    /// updater's own `planned/` folder, which she reads. `None`: not registered.
     planned_dir: Option<PathBuf>,
 }
 
