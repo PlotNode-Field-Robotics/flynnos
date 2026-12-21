@@ -217,6 +217,106 @@ impl State {
         let _ = self.write_ha_backups(dev, &all);
     }
 
+    /// The backup attempt for a device and app version: the random part of the
+    /// backup's name (kept so a backup that was made but not confirmed is found
+    /// again by name instead of made twice), how many tries were made and when
+    /// the last one began.
+    pub fn ha_attempt(&self, dev: &str, latest: &str) -> Option<HaAttempt> {
+        let f = self
+            .dev_file("ha-attempt", &format!("{dev}-{latest}"))
+            .ok()?;
+        let t = std::fs::read_to_string(f).ok()?;
+        let mut l = t.lines();
+        let nonce = l.next()?.trim().to_owned();
+        let attempts = l.next()?.trim().parse().ok()?;
+        let last_ms = l.next()?.trim().parse().ok()?;
+        Some(HaAttempt {
+            nonce,
+            attempts,
+            last_ms,
+        })
+    }
+
+    pub fn set_ha_attempt(&self, dev: &str, latest: &str, a: &HaAttempt) -> Result<(), String> {
+        let f = self.dev_file("ha-attempt", &format!("{dev}-{latest}"))?;
+        std::fs::write(f, format!("{}\n{}\n{}\n", a.nonce, a.attempts, a.last_ms))
+            .map_err(|e| format!("attempt file: {e}"))
+    }
+
+    pub fn clear_ha_attempt(&self, dev: &str, latest: &str) {
+        if let Ok(f) = self.dev_file("ha-attempt", &format!("{dev}-{latest}")) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// An app update that was started on a device and not yet settled. Written
+    /// before the update command, so a run that was cut off is picked up by the
+    /// next one. A file that is not exactly well formed is ignored.
+    pub fn ha_pending(&self, dev: &str) -> Option<HaPending> {
+        let f = self.dev_file("ha-pending", dev).ok()?;
+        let t = std::fs::read_to_string(f).ok()?;
+        let p: Vec<&str> = t.trim_end_matches('\n').splitn(9, '\t').collect();
+        if p.len() != 9 {
+            return None;
+        }
+        let stage = match p[4] {
+            "updating" => HaStage::Updating,
+            "restoring" => HaStage::Restoring,
+            _ => return None,
+        };
+        let hb_before = (p[8] != "-").then(|| p[8].to_owned());
+        let ok = script::valid_slug(p[0])
+            && script::valid_version(p[1])
+            && script::valid_version(p[2])
+            && script::valid_backup_slug(p[3])
+            && hb_before.as_deref().is_none_or(script::valid_version);
+        ok.then(|| HaPending {
+            app: p[0].to_owned(),
+            from: p[1].to_owned(),
+            to: p[2].to_owned(),
+            backup: p[3].to_owned(),
+            stage,
+            started_ms: p[5].parse().unwrap_or(0),
+            checks: p[6].parse().unwrap_or(0),
+            why: p[7].to_owned(),
+            hb_before,
+        })
+    }
+
+    pub fn set_ha_pending(&self, dev: &str, p: &HaPending) -> Result<(), String> {
+        let f = self.dev_file("ha-pending", dev)?;
+        let why: String = p
+            .why
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let text = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            p.app,
+            p.from,
+            p.to,
+            p.backup,
+            match p.stage {
+                HaStage::Updating => "updating",
+                HaStage::Restoring => "restoring",
+            },
+            p.started_ms,
+            p.checks,
+            why,
+            p.hb_before.as_deref().unwrap_or("-"),
+        );
+        let tmp = f.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("pending marker: {e}"))?;
+        std::fs::rename(&tmp, &f).map_err(|e| format!("pending marker: {e}"))
+    }
+
+    pub fn clear_ha_pending(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("ha-pending", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
     fn dev_file(&self, kind: &str, name: &str) -> Result<PathBuf, String> {
         let ok = !name.is_empty()
             && name.len() <= 64
@@ -240,6 +340,39 @@ impl State {
             let _ = writeln!(f, "{line}");
         }
     }
+}
+
+/// Tries to make the backup for one app version on one device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaAttempt {
+    pub nonce: String,
+    pub attempts: u32,
+    pub last_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaStage {
+    /// The update command is about to run, or ran; the result is not settled.
+    Updating,
+    /// The app is being put back from the backup.
+    Restoring,
+}
+
+/// An app update begun and not settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaPending {
+    pub app: String,
+    pub from: String,
+    pub to: String,
+    pub backup: String,
+    pub stage: HaStage,
+    pub started_ms: i64,
+    /// Runs in a row that could not tell whether the app is healthy.
+    pub checks: u32,
+    /// Why the update failed (stage `Restoring` only).
+    pub why: String,
+    /// The Tentacle version Kora's heartbeat showed before the update.
+    pub hb_before: Option<String>,
 }
 
 /// A backup this updater made of the Home Assistant Tentacle app: the record
@@ -297,6 +430,57 @@ mod tests {
         assert!(s.ha_asks("DV-1").is_empty());
         s.clear_ha_ask("DV-9", "0.1.8");
         assert!(s.ha_asks("DV-9").is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pending_and_attempt_files_round_trip_and_reject_forgeries() {
+        let d = std::env::temp_dir().join(format!("fleet-state-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let s = State::open(&d).unwrap();
+        let p = HaPending {
+            app: "a1b2c3d4_flynnos_tentacle".into(),
+            from: "0.1.7".into(),
+            to: "0.1.8".into(),
+            backup: "b0000001".into(),
+            stage: HaStage::Restoring,
+            started_ms: 42,
+            checks: 2,
+            why: "not healthy: stopped".into(),
+            hb_before: Some("0.3.21".into()),
+        };
+        assert!(s.ha_pending("DV-9").is_none());
+        s.set_ha_pending("DV-9", &p).unwrap();
+        assert_eq!(s.ha_pending("DV-9"), Some(p.clone()));
+        let q = HaPending {
+            hb_before: None,
+            stage: HaStage::Updating,
+            why: String::new(),
+            ..p.clone()
+        };
+        s.set_ha_pending("DV-9", &q).unwrap();
+        assert_eq!(s.ha_pending("DV-9"), Some(q));
+        // a file that is not exactly the format is ignored
+        std::fs::write(
+            d.join("ha-pending-DV-9"),
+            "x; reboot\t0.1.7\t0.1.8\tb0000001\tupdating\t1\t0\t\t-\n",
+        )
+        .unwrap();
+        assert!(s.ha_pending("DV-9").is_none());
+        std::fs::write(d.join("ha-pending-DV-9"), "garbage").unwrap();
+        assert!(s.ha_pending("DV-9").is_none());
+        s.clear_ha_pending("DV-9");
+        let a = HaAttempt {
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            attempts: 2,
+            last_ms: 9,
+        };
+        assert!(s.ha_attempt("DV-9", "0.1.8").is_none());
+        s.set_ha_attempt("DV-9", "0.1.8", &a).unwrap();
+        assert_eq!(s.ha_attempt("DV-9", "0.1.8"), Some(a));
+        assert!(s.ha_attempt("DV-9", "0.1.9").is_none());
+        s.clear_ha_attempt("DV-9", "0.1.8");
+        assert!(s.ha_attempt("DV-9", "0.1.8").is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 

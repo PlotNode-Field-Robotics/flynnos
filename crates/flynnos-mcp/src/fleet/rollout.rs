@@ -7,7 +7,7 @@
 
 use super::release::{self, Github, Verified, Version};
 use super::script::{self, Install, Kind};
-use super::state::{HaBackup, Pending, State};
+use super::state::{HaAttempt, HaBackup, HaPending, HaStage, Pending, State};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -897,16 +897,57 @@ const HA_LONG_MIN: u32 = 15;
 /// How many of its own backups the updater keeps on a device.
 pub const KEEP_BACKUPS: usize = 3;
 
+/// Tries to get a confirmed backup for one app version before the updater
+/// gives up on it (and files a ticket).
+const MAX_BACKUP_TRIES: u32 = 3;
+
+/// After a try that did not give a confirmed backup the updater waits this
+/// long times the number of tries so far.
+const BACKUP_BACKOFF_MS: i64 = 60 * 60 * 1000;
+
+/// Runs in a row that cannot tell whether the app is healthy before a ticket
+/// is filed and the updater lets go.
+const MAX_UNKNOWN_RUNS: u32 = 6;
+
 /// Why the updater retires a question of the old kind.
 const RETIRE_WHY: &str = "retired by the updater: the Home Assistant Tentacle app now updates by itself after a backup (FT-1317), so no answer is needed";
 
-/// Run a command and say why it did not work: Ok only when it exited 0.
-fn run_ok(cx: &mut Ctx, d: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, String> {
+/// What went wrong with one step. `Failed`: the device answered and the step
+/// did not work. `Unknown`: the device or Kora could not be reached, so
+/// nothing is known; such a step never restores or marks a version bad.
+enum StepErr {
+    Failed(String),
+    Unknown(String),
+}
+
+impl StepErr {
+    fn text(&self) -> &str {
+        match self {
+            StepErr::Failed(s) | StepErr::Unknown(s) => s,
+        }
+    }
+}
+
+/// Why no confirmed backup was made.
+enum BackupErr {
+    /// Too soon after the last try; nothing is done now.
+    Wait(String),
+    /// Out of tries for this app version.
+    GaveUp(String),
+    Failed(String),
+}
+
+fn run_step(cx: &mut Ctx, d: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, StepErr> {
     match run(cx, d, cmd, why, limit_min) {
         Ok(o) if o.ok() => Ok(o),
-        Ok(o) => Err(format!("exit {}", o.exit)),
-        Err(RunErr::Off(m) | RunErr::Other(m)) => Err(clean(&m, 100)),
+        Ok(o) => Err(StepErr::Failed(format!("exit {}", o.exit))),
+        Err(RunErr::Off(m) | RunErr::Other(m)) => Err(StepErr::Unknown(clean(&m, 100))),
     }
+}
+
+/// Run a command and say why it did not work: Ok only when it exited 0.
+fn run_ok(cx: &mut Ctx, d: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, String> {
+    run_step(cx, d, cmd, why, limit_min).map_err(|e| e.text().to_owned())
 }
 
 fn ha_app_info(cx: &mut Ctx, d: &Dev, slug: &str, why: &str) -> Result<Value, String> {
@@ -954,6 +995,18 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     if !cx.cfg.dry_run {
         retire_leftover_asks(cx, d);
     }
+    // An update that was begun and not settled (the run was cut off, or the
+    // device could not be asked) is settled first.
+    if let Some(p) = cx.state.ha_pending(&d.id) {
+        if cx.cfg.dry_run {
+            return Outcome::Waiting(
+                "dry run: an app update was begun and not settled; would settle it".into(),
+            );
+        }
+        if let Some(o) = ha_resume(cx, d, &slug, p, &cur) {
+            return o;
+        }
+    }
     if !update {
         // No newer app in the store. That is not "current": the app may still
         // bundle an older Tentacle than the release (FT-1287). Compare what
@@ -977,53 +1030,221 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     }
     let backup = match ha_backup(cx, d, &slug, &have, &latest) {
         Ok(b) => b,
-        Err(e) => {
-            ticket_ha_no_backup(cx, d, &latest, &e);
+        Err(BackupErr::Wait(w)) => return Outcome::Waiting(w),
+        Err(BackupErr::GaveUp(e)) => {
+            ticket_ha_no_backup(cx, d, &latest, &e, true);
+            ha_cleanup(cx, d, &slug);
+            return Outcome::Unreachable(format!(
+                "no confirmed backup, so the app was not updated from {have} to {latest}; gave up: {e}"
+            ));
+        }
+        Err(BackupErr::Failed(e)) => {
+            ticket_ha_no_backup(cx, d, &latest, &e, false);
+            ha_cleanup(cx, d, &slug);
             return Outcome::Unreachable(format!(
                 "no confirmed backup, so the app was not updated from {have} to {latest}: {e}"
             ));
         }
     };
-    match ha_update_steps(cx, d, &slug, &latest) {
-        Ok(()) => {
-            ha_cleanup(cx, d, &slug);
-            Outcome::Updated(have)
-        }
-        Err(why) => ha_failed(cx, d, &slug, &have, &latest, &backup, &why),
+    let hb_before = match cx.flynn.heartbeat(&d.id) {
+        Ok(Some(h)) if script::valid_version(&h.version) => Some(h.version),
+        _ => None,
+    };
+    let p = HaPending {
+        app: slug.clone(),
+        from: have.clone(),
+        to: latest.clone(),
+        backup,
+        stage: HaStage::Updating,
+        started_ms: cx.clock.now_ms(),
+        checks: 0,
+        why: String::new(),
+        hb_before,
+    };
+    // written before the update command: a run cut off after it is settled by
+    // the next one. No marker, no update.
+    if let Err(e) = cx.state.set_ha_pending(&d.id, &p) {
+        return Outcome::Unreachable(format!(
+            "cannot keep the pending marker, so the app was not updated: {e}"
+        ));
     }
+    match ha_update_steps(cx, d, &slug, &latest, p.started_ms) {
+        Ok(()) => ha_succeeded(cx, d, &slug, &p),
+        Err(StepErr::Failed(why)) => ha_failed(cx, d, &slug, p, &why),
+        Err(StepErr::Unknown(why)) => ha_unknown(cx, d, p, &why),
+    }
+}
+
+fn ha_succeeded(cx: &mut Ctx, d: &Dev, slug: &str, p: &HaPending) -> Outcome {
+    cx.state.clear_ha_pending(&d.id);
+    cx.state.clear_ha_attempt(&d.id, &p.to);
+    ha_cleanup(cx, d, slug);
+    Outcome::Updated(p.from.clone())
+}
+
+/// The app's state could not be learned (the device or Kora did not answer).
+/// That is not a failure: nothing is restored and nothing is marked bad. The
+/// update stays pending and is looked at again next run; after
+/// [`MAX_UNKNOWN_RUNS`] runs in a row a ticket is filed and the updater lets
+/// go.
+fn ha_unknown(cx: &mut Ctx, d: &Dev, mut p: HaPending, why: &str) -> Outcome {
+    p.checks += 1;
+    if p.checks >= MAX_UNKNOWN_RUNS {
+        let subject = clean(
+            &format!("HA Tentacle app {} on {}: health unknown", p.to, d.name),
+            80,
+        );
+        let body = format!(
+            "tentacle-fleet started the update of the Tentacle app on {name} from {from} to {to} (backup {backup} made first) and in {n} runs in a row could not tell whether the app is healthy.\n\nLast reason: {why}\n\nNothing was restored and {to} was not marked bad: the app was left exactly as it is. The updater has let go of it. Look at the app by hand; if it is broken, `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only. Parent: {epic}.",
+            name = d.name,
+            from = p.from,
+            to = p.to,
+            backup = p.backup,
+            n = p.checks,
+            app = p.app,
+            epic = cx.cfg.epic,
+        );
+        let key = format!("tentacle-update-unknown-ha-{}-{}", p.to, d.id);
+        let _ = cx.flynn.file_ticket(&key, &subject, &body);
+        cx.state.clear_ha_pending(&d.id);
+        cx.state.clear_ha_attempt(&d.id, &p.to);
+        return Outcome::Unreachable(format!(
+            "could not tell if the app is healthy in {} runs; ticket filed, app left as it is: {}",
+            p.checks,
+            clean(why, 100)
+        ));
+    }
+    let _ = cx.state.set_ha_pending(&d.id, &p);
+    Outcome::Unreachable(format!(
+        "cannot tell yet whether the app is healthy ({}); not restored, not marked bad; looked at again next run",
+        clean(why, 100)
+    ))
+}
+
+/// Settle an update that was begun in an earlier run. `None`: nothing to
+/// settle after all (the marker was not real, or the update never took), go on
+/// with the normal flow.
+fn ha_resume(cx: &mut Ctx, d: &Dev, slug: &str, p: HaPending, cur: &Value) -> Option<Outcome> {
+    // a marker is real only if it names this app and a backup the updater
+    // recorded itself
+    let recorded = cx
+        .state
+        .ha_backups(&d.id)
+        .iter()
+        .any(|b| b.slug == p.backup);
+    if p.app != slug || !recorded {
+        cx.state.clear_ha_pending(&d.id);
+        return None;
+    }
+    if p.stage == HaStage::Restoring {
+        let why = p.why.clone();
+        return Some(ha_restore_and_ticket(cx, d, slug, p, &why));
+    }
+    let ver = cur["data"]["version"].as_str().unwrap_or("");
+    let st = cur["data"]["state"].as_str().unwrap_or("");
+    let upd = cur["data"]["update_available"].as_bool().unwrap_or(false);
+    if ver == p.from && st == "started" && upd {
+        // the update command never took effect: the app is as it was
+        cx.state.clear_ha_pending(&d.id);
+        return None;
+    }
+    if ver == p.to {
+        return Some(match ha_healthy(cx, d, slug, &p.to, p.started_ms, None) {
+            Ok(()) => ha_succeeded(cx, d, slug, &p),
+            Err(StepErr::Failed(w)) => ha_failed(cx, d, slug, p, &w),
+            Err(StepErr::Unknown(w)) => ha_unknown(cx, d, p, &w),
+        });
+    }
+    let why = format!("the run was cut off and the app is on {ver}, state {st}");
+    Some(ha_failed(cx, d, slug, p, &why))
 }
 
 /// A partial backup of this one app, read back to prove it exists and holds
 /// what it should. Returns the backup's slug. Anything less is an error and
 /// the app is not updated.
-fn ha_backup(cx: &mut Ctx, d: &Dev, app: &str, have: &str, latest: &str) -> Result<String, String> {
-    let nonce = cx.clock.nonce();
-    let name = script::ha_backup_name(have, latest, &nonce)
-        .ok_or("no usable name for the backup (version or random part)")?;
-    let made = run_ok(
-        cx,
-        d,
-        &script::ha_backup_new(app, &name),
-        "tentacle update: partial backup of the app",
-        HA_LONG_MIN,
-    )
-    .map_err(|e| format!("ha backups new failed: {e}"))?;
-    let made = json_of(&made.stdout).ok_or("ha backups new gave no JSON")?;
-    let slug = made["data"]["slug"]
-        .as_str()
-        .filter(|s| script::valid_backup_slug(s))
-        .ok_or("ha backups new gave no usable backup slug")?
-        .to_owned();
+///
+/// The random part of the backup's name is kept per device and app version,
+/// and the Supervisor is asked for a backup of that name before one is made
+/// and again if making it failed: a backup that was made but not confirmed
+/// (a timeout, a check that cannot read the answer) is found again and never
+/// made twice. Tries are spaced out and limited.
+fn ha_backup(
+    cx: &mut Ctx,
+    d: &Dev,
+    app: &str,
+    have: &str,
+    latest: &str,
+) -> Result<String, BackupErr> {
+    let now = cx.clock.now_ms();
+    let mut at = cx
+        .state
+        .ha_attempt(&d.id, latest)
+        .unwrap_or_else(|| HaAttempt {
+            nonce: cx.clock.nonce(),
+            attempts: 0,
+            last_ms: 0,
+        });
+    if at.attempts >= MAX_BACKUP_TRIES {
+        return Err(BackupErr::GaveUp(format!(
+            "{} tries did not give a confirmed backup",
+            at.attempts
+        )));
+    }
+    if at.attempts > 0 && now - at.last_ms < BACKUP_BACKOFF_MS * i64::from(at.attempts) {
+        return Err(BackupErr::Wait(format!(
+            "the last backup try did not give a confirmed backup; waiting before try {}",
+            at.attempts + 1
+        )));
+    }
+    let name = script::ha_backup_name(have, latest, &at.nonce).ok_or_else(|| {
+        BackupErr::Failed("no usable name for the backup (version or random part)".into())
+    })?;
+    at.attempts += 1;
+    at.last_ms = now;
+    cx.state
+        .set_ha_attempt(&d.id, latest, &at)
+        .map_err(|e| BackupErr::Failed(format!("cannot keep the attempt record: {e}")))?;
+    let slug = match backup_by_name(cx, d, &name)? {
+        Some(s) => s,
+        None => {
+            let made = run_ok(
+                cx,
+                d,
+                &script::ha_backup_new(app, &name),
+                "tentacle update: partial backup of the app",
+                HA_LONG_MIN,
+            );
+            match made {
+                Ok(o) => {
+                    let j = json_of(&o.stdout);
+                    j.as_ref()
+                        .and_then(|j| j["data"]["slug"].as_str())
+                        .filter(|s| script::valid_backup_slug(s))
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            BackupErr::Failed("ha backups new gave no usable backup slug".into())
+                        })?
+                }
+                Err(e) => {
+                    // it may have been made even so (a timeout): look again
+                    match backup_by_name(cx, d, &name) {
+                        Ok(Some(s)) => s,
+                        _ => return Err(BackupErr::Failed(format!("ha backups new failed: {e}"))),
+                    }
+                }
+            }
+        }
+    };
     // kept before it is checked: a backup that could not be checked is still
     // ours to clean up later (the clean-up checks its name and content again)
     let rec = HaBackup {
         slug: slug.clone(),
-        at_ms: cx.clock.now_ms(),
+        at_ms: now,
         name: name.clone(),
     };
     cx.state
         .add_ha_backup(&d.id, rec)
-        .map_err(|e| format!("cannot keep the backup record: {e}"))?;
+        .map_err(|e| BackupErr::Failed(format!("cannot keep the backup record: {e}")))?;
     let info = run_ok(
         cx,
         d,
@@ -1031,10 +1252,33 @@ fn ha_backup(cx: &mut Ctx, d: &Dev, app: &str, have: &str, latest: &str) -> Resu
         "tentacle update: check the backup exists",
         3,
     )
-    .map_err(|e| format!("ha backups info failed: {e}"))?;
-    let info = json_of(&info.stdout).ok_or("ha backups info gave no JSON")?;
-    check_backup(&info["data"], &slug, &name, app, have)?;
+    .map_err(|e| BackupErr::Failed(format!("ha backups info failed: {e}")))?;
+    let info = json_of(&info.stdout)
+        .ok_or_else(|| BackupErr::Failed("ha backups info gave no JSON".into()))?;
+    check_backup(&info["data"], &slug, &name, app, have).map_err(BackupErr::Failed)?;
     Ok(slug)
+}
+
+/// The slug of the backup the Supervisor lists under exactly this name.
+fn backup_by_name(cx: &mut Ctx, d: &Dev, name: &str) -> Result<Option<String>, BackupErr> {
+    let o = run_ok(
+        cx,
+        d,
+        &script::ha_backup_list(),
+        "tentacle update: look for the backup by its name",
+        3,
+    )
+    .map_err(|e| BackupErr::Failed(format!("cannot list the backups: {e}")))?;
+    let j = json_of(&o.stdout)
+        .ok_or_else(|| BackupErr::Failed("the backup list is not JSON".into()))?;
+    Ok(j["data"]["backups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|b| b["name"].as_str() == Some(name))
+        .and_then(|b| b["slug"].as_str())
+        .filter(|s| script::valid_backup_slug(s))
+        .map(str::to_owned))
 }
 
 /// The apps a backup holds, from either shape (`addons` or `apps`; each a
@@ -1049,6 +1293,24 @@ fn app_slugs(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// `2026-12-21T18:04:05...`: a date and a time, as the Supervisor writes it.
+fn looks_like_a_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 16
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+}
+
+/// Does `ha backups info` (its `data`) show the backup we made: this slug,
+/// exactly this name, partial, exactly this one app at the version it is on,
+/// no folders, no Home Assistant, a date and a size?
 fn check_backup(
     data: &Value,
     backup: &str,
@@ -1080,21 +1342,35 @@ fn check_backup(
     if folders || !data["homeassistant"].is_null() {
         return Err("the backup holds more than the app".into());
     }
+    if !data["date"].as_str().is_some_and(looks_like_a_date) {
+        return Err("the backup has no readable date".into());
+    }
+    if data["size_bytes"].as_u64().is_none_or(|n| n == 0) {
+        return Err("the backup has no size".into());
+    }
     Ok(())
 }
 
 /// Update, set the options again, restart the app (only the app) and wait
 /// for it to be healthy.
-fn ha_update_steps(cx: &mut Ctx, d: &Dev, slug: &str, latest: &str) -> Result<(), String> {
-    let started = cx.clock.now_ms();
-    run_ok(
+fn ha_update_steps(
+    cx: &mut Ctx,
+    d: &Dev,
+    slug: &str,
+    latest: &str,
+    started: i64,
+) -> Result<(), StepErr> {
+    run_step(
         cx,
         d,
         &script::ha_update(slug),
         "tentacle update: ha addons update",
         HA_LONG_MIN,
     )
-    .map_err(|e| format!("ha addons update failed: {e}"))?;
+    .map_err(|e| match e {
+        StepErr::Failed(w) => StepErr::Failed(format!("ha addons update failed: {w}")),
+        u => u,
+    })?;
     let opts = ha_app_info(cx, d, slug, "tentacle update: app info")
         .ok()
         .and_then(|j| {
@@ -1102,75 +1378,125 @@ fn ha_update_steps(cx: &mut Ctx, d: &Dev, slug: &str, latest: &str) -> Result<()
             o.is_object().then(|| o.to_string())
         });
     if let Some(o) = opts.filter(|o| !o.contains("FLYNNOS_OPT_END") && !o.contains('\n')) {
-        run_ok(
+        run_step(
             cx,
             d,
             &script::ha_options(slug, &o),
             "tentacle update: set the app's options",
             3,
         )
-        .map_err(|e| format!("setting the options failed: {e}"))?;
+        .map_err(|e| match e {
+            StepErr::Failed(w) => StepErr::Failed(format!("setting the options failed: {w}")),
+            u => u,
+        })?;
     }
-    run_ok(
+    run_step(
         cx,
         d,
         &script::ha_restart(slug),
         "tentacle update: ha addons restart",
         5,
     )
-    .map_err(|e| format!("restart failed: {e}"))?;
-    ha_healthy(cx, d, slug, latest, started)
+    .map_err(|e| match e {
+        StepErr::Failed(w) => StepErr::Failed(format!("restart failed: {w}")),
+        u => u,
+    })?;
+    ha_healthy(cx, d, slug, latest, started, None)
 }
 
-/// The update did not work out. Mark the version bad, put this one app back
-/// from the backup made for it (unless it never changed), check it is healthy
-/// again, and ticket it. If the restore also fails, say so plainly and stop.
-fn ha_failed(
-    cx: &mut Ctx,
-    d: &Dev,
-    slug: &str,
-    have: &str,
-    latest: &str,
-    backup: &str,
-    why: &str,
-) -> Outcome {
-    let _ = cx.state.set_ha_bad(&d.id, latest, &clean(why, 300));
-    let unchanged = ha_app_info(
+/// The update did not work out. Look at the app (if it cannot be looked at,
+/// nothing is decided), record that this version is bad (if that cannot be
+/// written, stop), then put this one app back from its backup unless it never
+/// changed. See [`ha_restore_and_ticket`].
+fn ha_failed(cx: &mut Ctx, d: &Dev, slug: &str, mut p: HaPending, why: &str) -> Outcome {
+    let seen = match ha_app_info(
         cx,
         d,
         slug,
         "tentacle update: look at the app after the failure",
-    )
-    .is_ok_and(|j| {
-        j["data"]["version"].as_str() == Some(have)
-            && j["data"]["state"].as_str() == Some("started")
-    });
-    if unchanged {
+    ) {
+        Ok(j) => j,
+        Err(e) => {
+            return ha_unknown(
+                cx,
+                d,
+                p,
+                &format!("cannot look at the app after a failure: {e}"),
+            );
+        }
+    };
+    if let Err(e) = cx.state.set_ha_bad(&d.id, &p.to, &clean(why, 300)) {
+        // a bad version that is not written down would be tried again for
+        // ever: report it and stop (the rollout is halted, nothing more is
+        // done to the app, the pending marker stays)
+        p.why = clean(why, 200);
+        let _ = cx.state.set_ha_pending(&d.id, &p);
         let note = format!(
-            "the app is still on {have} and running, so nothing was restored; backup {backup} stays on the device; {latest} will not be tried again"
+            "COULD NOT WRITE DOWN that {} is bad ({e}). Stopped: nothing was restored or retried by the updater; the pending marker stays. Fix the state folder, then settle the app by hand",
+            p.to
         );
-        ticket_ha_failed(cx, d, latest, why, &note, backup, slug);
+        ticket_ha_failed(cx, d, why, &note, &p);
         return Outcome::Failed(format!("{why}; {note}"));
     }
+    let unchanged = seen["data"]["version"].as_str() == Some(p.from.as_str())
+        && seen["data"]["state"].as_str() == Some("started");
+    if unchanged {
+        let note = format!(
+            "the app is still on {} and running, so nothing was restored; backup {} stays on the device; {} will not be tried again",
+            p.from, p.backup, p.to
+        );
+        ticket_ha_failed(cx, d, why, &note, &p);
+        cx.state.clear_ha_pending(&d.id);
+        cx.state.clear_ha_attempt(&d.id, &p.to);
+        ha_cleanup(cx, d, slug);
+        return Outcome::Failed(format!("{why}; {note}"));
+    }
+    ha_restore_and_ticket(cx, d, slug, p, why)
+}
+
+/// Put this one app back from its backup, check it is healthy again (the
+/// Supervisor's version and state, and the Tentacle version Kora's heartbeat
+/// showed before the update), ticket it and settle. The marker says
+/// `Restoring` first, so a run cut off here is finished by the next one. If
+/// the app cannot be reached, nothing more is decided and it stays pending.
+fn ha_restore_and_ticket(
+    cx: &mut Ctx,
+    d: &Dev,
+    slug: &str,
+    mut p: HaPending,
+    why: &str,
+) -> Outcome {
+    p.stage = HaStage::Restoring;
+    p.why = clean(why, 200);
+    let _ = cx.state.set_ha_pending(&d.id, &p);
     let began = cx.clock.now_ms();
-    let restored = run_ok(
+    let restored = run_step(
         cx,
         d,
-        &script::ha_backup_restore(backup, slug),
+        &script::ha_backup_restore(&p.backup, slug),
         "tentacle update: restore the app from its backup",
         HA_LONG_MIN,
     )
-    .map_err(|e| format!("ha backups restore failed: {e}"))
-    .and_then(|_| ha_healthy(cx, d, slug, have, began).map_err(|e| format!("restored, but {e}")));
+    .map_err(|e| match e {
+        StepErr::Failed(w) => StepErr::Failed(format!("ha backups restore failed: {w}")),
+        u => u,
+    })
+    .and_then(|_| ha_healthy(cx, d, slug, &p.from, began, p.hb_before.as_deref()));
     let note = match restored {
         Ok(()) => format!(
-            "this app was restored from backup {backup}; it is on {have} and healthy again; {latest} will not be tried again"
+            "this app was restored from backup {}; it is on {} and healthy again; {} will not be tried again",
+            p.backup, p.from, p.to
         ),
-        Err(e) => format!(
-            "THE RESTORE ALSO FAILED ({e}). The app may be down or half updated. Nothing more was tried. Backup {backup} is still on the device"
+        Err(StepErr::Unknown(w)) => return ha_unknown(cx, d, p, &w),
+        Err(StepErr::Failed(e)) => format!(
+            "THE RESTORE ALSO FAILED ({e}). The app may be down or half updated. Nothing more was tried. Backup {} is still on the device",
+            p.backup
         ),
     };
-    ticket_ha_failed(cx, d, latest, why, &note, backup, slug);
+    ticket_ha_failed(cx, d, why, &note, &p);
+    cx.state.clear_ha_pending(&d.id);
+    cx.state.clear_ha_attempt(&d.id, &p.to);
+    ha_cleanup(cx, d, slug);
     Outcome::Failed(format!("{why}; {note}"))
 }
 
@@ -1180,6 +1506,8 @@ fn ha_failed(
 /// backup with that slug, that exact name (which must match the name pattern),
 /// type partial, holding exactly this one app and nothing else. Anything that
 /// does not match every point is left alone, and its record is dropped.
+/// Runs after a success and after every failure path, so backups cannot pile
+/// up.
 fn ha_cleanup(cx: &mut Ctx, d: &Dev, app: &str) {
     let recs = cx.state.ha_backups(&d.id);
     if recs.len() <= KEEP_BACKUPS {
@@ -1282,11 +1610,21 @@ fn ha_tentacle_check(cx: &mut Ctx, d: &Dev, app: &str) -> Outcome {
 }
 
 /// Is the app on `want`, started, and sending fresh heartbeats that began
-/// after `since`?
-fn ha_healthy(cx: &mut Ctx, d: &Dev, slug: &str, want: &str, since: i64) -> Result<(), String> {
+/// after `since` (and, when given, from this Tentacle version)? A device or
+/// Kora that cannot be reached is `Unknown`, not `Failed`.
+fn ha_healthy(
+    cx: &mut Ctx,
+    d: &Dev,
+    slug: &str,
+    want: &str,
+    since: i64,
+    want_tentacle: Option<&str>,
+) -> Result<(), StepErr> {
     let deadline = cx.clock.now_ms() + (cx.cfg.health_wait_s as i64) * 1000;
     let mut last: String;
+    let mut unknown: bool;
     loop {
+        unknown = false;
         match run(
             cx,
             d,
@@ -1308,52 +1646,69 @@ fn ha_healthy(cx: &mut Ctx, d: &Dev, slug: &str, want: &str, since: i64) -> Resu
                                 if hb.age_s <= cx.cfg.hb_max_age_s
                                     && hb.age_s * 1000 <= cx.clock.now_ms() - since =>
                             {
-                                return Ok(());
+                                match want_tentacle {
+                                    Some(t) if hb.version != t => {
+                                        last = format!(
+                                            "Kora shows Tentacle {}, not {t}, from the app",
+                                            clean(&hb.version, 20)
+                                        );
+                                    }
+                                    _ => return Ok(()),
+                                }
                             }
                             Ok(Some(hb)) => {
                                 last = format!("Kora's last heartbeat is {}s old", hb.age_s)
                             }
                             Ok(None) => last = "Kora has no heartbeat from it".into(),
-                            Err(e) => last = format!("cannot read Kora: {}", clean(&e, 80)),
+                            Err(e) => {
+                                unknown = true;
+                                last = format!("cannot read Kora: {}", clean(&e, 80));
+                            }
                         }
                     }
                 }
-                None => last = "app info is not JSON".into(),
+                None => {
+                    unknown = true;
+                    last = "app info is not JSON".into();
+                }
             },
-            Err(RunErr::Off(m) | RunErr::Other(m)) => last = format!("device: {}", clean(&m, 100)),
+            Err(RunErr::Off(m) | RunErr::Other(m)) => {
+                unknown = true;
+                last = format!("device: {}", clean(&m, 100));
+            }
         }
         if cx.clock.now_ms() >= deadline {
-            return Err(format!("not healthy: {last}"));
+            let w = format!("not healthy: {last}");
+            return Err(if unknown {
+                StepErr::Unknown(w)
+            } else {
+                StepErr::Failed(w)
+            });
         }
         cx.clock.sleep(cx.cfg.health_poll_s);
     }
 }
 
-fn ticket_ha_failed(
-    cx: &mut Ctx,
-    d: &Dev,
-    latest: &str,
-    why: &str,
-    note: &str,
-    backup: &str,
-    slug: &str,
-) {
+fn ticket_ha_failed(cx: &mut Ctx, d: &Dev, why: &str, note: &str, p: &HaPending) {
     let subject = clean(
-        &format!("HA Tentacle app {latest} on {} failed", d.name),
+        &format!("HA Tentacle app {} on {} failed", p.to, d.name),
         80,
     );
     let body = format!(
-        "tentacle-fleet updated the Tentacle app on {name} to {latest} by itself (no question; Flynn's decision of 12-21, FT-1317) after a partial backup of that app, and it did not work out.\n\nWhy: {why}\nWhat was done: {note}\n\nThe app version {latest} is marked bad and is not tried again; a newer app version is. To try it again anyway, delete ha-bad-{id}-{latest} in the updater's state folder.\nBy hand, if it is needed: `ha backups restore {backup} --app {slug} --homeassistant=false` restores this app only.\n\nHome Assistant itself was not restarted. The rollout of {v} is halted. Parent: {epic}.",
+        "tentacle-fleet updated the Tentacle app on {name} to {to} by itself (no question; Flynn's decision of 12-21, FT-1317) after a partial backup of that app, and it did not work out.\n\nWhy: {why}\nWhat was done: {note}\n\nThe app version {to} is marked bad and is not tried again; a newer app version is. To try it again anyway, delete ha-bad-{id}-{to} in the updater's state folder.\nBy hand, if it is needed: `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only.\n\nHome Assistant itself was not restarted. **The rollout of tentacle {v} stays halted even if the restore worked**: no other device is updated until the file halted-{v} is deleted in the updater's state folder (`rm /var/lib/tentacle-fleet/halted-{v}`); a newer release is tried by itself. Parent: {epic}.",
         name = d.name,
+        to = p.to,
         id = d.id,
+        backup = p.backup,
+        app = p.app,
         v = cx.v.version,
         epic = cx.cfg.epic,
     );
-    let key = format!("tentacle-update-fail-ha-{latest}-{}", d.id);
+    let key = format!("tentacle-update-fail-ha-{}-{}", p.to, d.id);
     let _ = cx.flynn.file_ticket(&key, &subject, &body);
 }
 
-fn ticket_ha_no_backup(cx: &mut Ctx, d: &Dev, latest: &str, why: &str) {
+fn ticket_ha_no_backup(cx: &mut Ctx, d: &Dev, latest: &str, why: &str, gave_up: bool) {
     let subject = clean(
         &format!(
             "HA Tentacle app {latest} on {} not updated: no backup",
@@ -1361,12 +1716,21 @@ fn ticket_ha_no_backup(cx: &mut Ctx, d: &Dev, latest: &str, why: &str) {
         ),
         80,
     );
+    let ending = if gave_up {
+        "The updater has given up on this app version after several tries; a newer app version is tried, or delete ha-attempt-<device>-<version> in its state folder to try again."
+    } else {
+        "The updater tries again after a wait (up to three tries for this app version)."
+    };
     let body = format!(
-        "tentacle-fleet did not update the Tentacle app on {name} to {latest}: no partial backup of the app could be confirmed, and the app is never updated without one.\n\nWhy: {why}\n\nNothing was changed on the device by the update. The updater tries again at its next run. Parent: {epic}.",
+        "tentacle-fleet did not update the Tentacle app on {name} to {latest}: no partial backup of the app could be confirmed, and the app is never updated without one.\n\nWhy: {why}\n\nNothing was changed on the app by the update. {ending} Parent: {epic}.",
         name = d.name,
         epic = cx.cfg.epic,
     );
-    let key = format!("tentacle-update-nobackup-ha-{latest}-{}", d.id);
+    let key = format!(
+        "tentacle-update-nobackup-ha-{latest}-{}{}",
+        d.id,
+        if gave_up { "-gaveup" } else { "" }
+    );
     let _ = cx.flynn.file_ticket(&key, &subject, &body);
 }
 
@@ -1449,6 +1813,99 @@ fn record(
         }
         if all_ok {
             let _ = state.set_commented(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const APP: &str = "a1b2c3d4_flynnos_tentacle";
+    const NAME: &str = "tentacle-fleet app update 0.1.7 to 0.1.8 0123456789abcdef0123456789abcdef";
+
+    /// `ha backups info <slug> --raw-json` as the Supervisor on the device
+    /// prints it (keys and nesting read from a real answer), with made-up
+    /// values.
+    fn real_info() -> Value {
+        json!({
+            "slug": "b0000001",
+            "type": "partial",
+            "name": NAME,
+            "date": "2026-12-21T18:04:05.123456+00:00",
+            "size": 12.5,
+            "size_bytes": 13107200,
+            "compressed": true,
+            "protected": false,
+            "location_attributes": {".local": {"protected": false, "size_bytes": 13107200}},
+            "supervisor_version": "2026.12.4",
+            "homeassistant": null,
+            "location": null,
+            "locations": [null],
+            "repositories": ["https://example.invalid/addons"],
+            "folders": [],
+            "homeassistant_exclude_database": false,
+            "extra": {},
+            "addons": [{"slug": APP, "name": "FlynnOS Tentacle", "version": "0.1.7", "size": 0.0}]
+        })
+    }
+
+    fn check(d: &Value) -> Result<(), String> {
+        check_backup(d, "b0000001", NAME, APP, "0.1.7")
+    }
+
+    #[test]
+    fn the_real_shape_with_the_one_app_passes() {
+        assert_eq!(check(&real_info()), Ok(()));
+        // the newer Supervisor writes `apps` instead of `addons`
+        let mut v = real_info();
+        let a = v["addons"].take();
+        v["apps"] = a;
+        v.as_object_mut().unwrap().remove("addons");
+        assert_eq!(check(&v), Ok(()));
+    }
+
+    #[test]
+    fn each_wrong_backup_is_refused() {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut v = real_info();
+            f(&mut v);
+            check(&v).unwrap_err()
+        };
+        assert!(with(&|v| v["addons"][0]["version"] = json!("0.1.6")).contains("at 0.1.7"));
+        assert!(with(&|v| v["type"] = json!("full")).contains("not a partial"));
+        assert!(with(&|v| v["folders"] = json!(["ssl"])).contains("more than the app"));
+        assert!(with(&|v| v["homeassistant"] = json!("2026.12.4")).contains("more than the app"));
+        assert!(
+            with(&|v| v["addons"] = json!([
+                {"slug": APP, "name": "x", "version": "0.1.7", "size": 0.0},
+                {"slug": "core_ssh", "name": "x", "version": "10.6.0", "size": 0.0}
+            ]))
+            .contains("exactly this one app")
+        );
+        assert!(with(&|v| v["addons"] = json!([])).contains("exactly this one app"));
+        assert!(with(&|v| v["addons"][0]["slug"] = json!("core_ssh")).contains("exactly"));
+        assert!(with(&|v| v["slug"] = json!("b0000002")).contains("under its slug"));
+        assert!(with(&|v| v["name"] = json!("Full backup")).contains("name it was made with"));
+        assert!(with(&|v| v["date"] = json!("yesterday")).contains("date"));
+        assert!(with(&|v| v["date"] = Value::Null).contains("date"));
+        assert!(with(&|v| v["size_bytes"] = json!(0)).contains("size"));
+        assert!(with(&|v| v["size_bytes"] = Value::Null).contains("size"));
+    }
+
+    #[test]
+    fn dates_are_checked_for_shape() {
+        assert!(looks_like_a_date("2026-12-21T18:04:05.123456+00:00"));
+        assert!(looks_like_a_date("2026-12-21T18:04"));
+        for bad in [
+            "",
+            "2026-12-21",
+            "2026/12/21T18:04:05",
+            "20261221T180405",
+            "x",
+        ] {
+            assert!(!looks_like_a_date(bad), "{bad}");
         }
     }
 }

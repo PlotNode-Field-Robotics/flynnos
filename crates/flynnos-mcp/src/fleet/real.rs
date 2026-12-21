@@ -219,6 +219,11 @@ impl Github for GhCli {
 
 // ---- the FlynnOS door ----
 
+/// The tools and the op kinds the updater's door allows. A test keeps the
+/// door narrow: no `ask`, no `release`, nothing that answers.
+pub const DOOR_TOOLS: &str = "brief,get,find,plan,apply,comment,device";
+pub const DOOR_OPS: &str = "create,close";
+
 pub struct McpFlynn {
     child: Child,
     stdin: ChildStdin,
@@ -236,20 +241,32 @@ struct ToolErr {
 
 impl McpFlynn {
     pub fn start(mcp: &str, data: &str, agent: &str, epic: &str) -> Result<McpFlynn, String> {
-        let mut child = Command::new(mcp)
-            .args([
-                "--data",
-                data,
-                "--agent",
-                agent,
-                "--read-only",
-                "false",
+        Self::start_with(mcp, data, agent, epic, true)
+    }
+
+    /// `narrow` is the real door: joins the running service with the
+    /// allowlist [`DOOR_TOOLS`] / [`DOOR_OPS`]. Without it (tests only) the
+    /// server runs on its own data file with no allowlist, so a test can talk
+    /// to the real tools without a running service.
+    pub fn start_with(
+        mcp: &str,
+        data: &str,
+        agent: &str,
+        epic: &str,
+        narrow: bool,
+    ) -> Result<McpFlynn, String> {
+        let mut args = vec!["--data", data, "--agent", agent, "--read-only", "false"];
+        if narrow {
+            args.extend([
                 "--allow-tools",
-                "brief,get,find,plan,apply,comment,device",
+                DOOR_TOOLS,
                 "--allow-ops",
-                "create,close",
+                DOOR_OPS,
                 "--join",
-            ])
+            ]);
+        }
+        let mut child = Command::new(mcp)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -282,6 +299,11 @@ impl McpFlynn {
         f.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         let _ = f.tool("brief", json!({}), 30);
         Ok(f)
+    }
+
+    /// One tool call, for tests and tools that talk to the real server.
+    pub fn call(&mut self, name: &str, args: Value) -> Result<Value, String> {
+        self.tool(name, args, 60).map_err(|e| e.message)
     }
 
     fn send(&mut self, v: &Value) -> Result<(), String> {

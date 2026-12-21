@@ -130,17 +130,22 @@ struct Node {
     build_fails: bool,
     ha_latest: &'static str,
     // HA app fakes
-    backup_fails: bool,    // `ha backups new` fails
-    backup_mismatch: bool, // the backup holds more than the one app
-    update_fails: bool,    // `ha addons update` fails and changes nothing
-    new_unhealthy: bool,   // the new app version never starts
-    restore_fails: bool,   // `ha backups restore` fails
-    restore_noop: bool,    // `ha backups restore` says ok and changes nothing
+    backup_fails: bool,           // `ha backups new` fails
+    backup_mismatch: bool,        // the backup holds more than the one app
+    update_fails: bool,           // `ha addons update` fails and changes nothing
+    new_unhealthy: bool,          // the new app version never starts
+    restore_fails: bool,          // `ha backups restore` fails
+    restore_noop: bool,           // `ha backups restore` says ok and changes nothing
+    new_then_fails: bool,         // `ha backups new` makes the backup, then reports a failure
+    drop_after_update: bool,      // the connection breaks right after `ha addons update`
+    hb_err: bool,                 // Kora cannot be read for this device
+    hb_wrong_after_restore: bool, // after a restore Kora shows another Tentacle
     // the Tentacle version Kora's heartbeat reports for an HA app ("": the app's own version)
     hb_tentacle: &'static str,
     // state the fake changes
     now: RefCell<String>,
     prev: RefCell<String>,
+    restored: RefCell<bool>,
 }
 impl Node {
     fn new(
@@ -172,6 +177,11 @@ impl Node {
             new_unhealthy: false,
             restore_fails: false,
             restore_noop: false,
+            new_then_fails: false,
+            drop_after_update: false,
+            hb_err: false,
+            hb_wrong_after_restore: false,
+            restored: RefCell::new(false),
             hb_tentacle: "",
             now: RefCell::new(version.unwrap_or("").to_owned()),
         }
@@ -199,6 +209,11 @@ struct Fx {
     backups: Vec<FBackup>,
     next_backup: u32,
     retired: Vec<(String, String)>,
+    /// Cut the run off at a command containing this text (a restarted ARCADE,
+    /// a killed process): `(text, after)`. After it, every command fails
+    /// until the test sets `dead` back to false.
+    cut: Option<(&'static str, bool)>,
+    dead: bool,
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
     q_subject: &'static str,
@@ -214,6 +229,8 @@ impl Fx {
             backups: vec![],
             next_backup: 1,
             retired: vec![],
+            cut: None,
+            dead: false,
             answer: None,
             q_ours: true,
             q_subject: "HA Tentacle app 0.1.8? [0123456789abcdef0123456789abcdef]",
@@ -242,7 +259,74 @@ impl Flynn for Fx {
             })
             .collect())
     }
-    fn run(&mut self, dev: &Dev, cmd: &str, _why: &str, _l: u32) -> Result<Out, RunErr> {
+    fn run(&mut self, dev: &Dev, cmd: &str, why: &str, l: u32) -> Result<Out, RunErr> {
+        if self.dead {
+            return Err(RunErr::Other("the run was cut off".into()));
+        }
+        let hit = self
+            .cut
+            .is_some_and(|(t, _)| dev.id == "DV-9" && cmd.contains(t));
+        if hit && !self.cut.unwrap().1 {
+            self.dead = true;
+            return Err(RunErr::Other("the run was cut off".into()));
+        }
+        let r = self.run_inner(dev, cmd, why, l);
+        if hit {
+            self.dead = true;
+            return Err(RunErr::Other("the run was cut off".into()));
+        }
+        r
+    }
+    fn heartbeat(&mut self, id: &str) -> Result<Option<Hb>, String> {
+        let n = self.nodes.iter().find(|n| n.id == id).unwrap();
+        if n.hb_err && id == "DV-9" {
+            return Err("Kora does not answer".into());
+        }
+        let v = n.now.borrow().clone();
+        // a broken release never sends a heartbeat: Kora still has the old one
+        let shown = if n.broken {
+            OLD.to_owned()
+        } else if n.hb_wrong_after_restore && *n.restored.borrow() {
+            "0.3.99".to_owned()
+        } else if n.kind == "ha" && !n.hb_tentacle.is_empty() {
+            n.hb_tentacle.to_owned()
+        } else {
+            v
+        };
+        Ok(Some(Hb {
+            version: shown,
+            age_s: 5,
+        }))
+    }
+    fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
+        self.tickets
+            .push((key.into(), format!("{subject}\n{body}")));
+        Ok(())
+    }
+    fn status_update(&mut self, key: &str, title: &str, _b: &str) -> Result<(), String> {
+        self.statuses.push(format!("{key} | {title}"));
+        Ok(())
+    }
+    fn comment(&mut self, _k: &str, t: &str, b: &str) -> Result<(), String> {
+        self.comments.push((t.into(), b.into()));
+        Ok(())
+    }
+    fn question(&mut self, id: &str) -> Result<Option<Question>, String> {
+        Ok(self.answer.clone().map(|a| Question {
+            id: id.into(),
+            answer: a,
+            ours: self.q_ours,
+            subject: self.q_subject.into(),
+        }))
+    }
+    fn retire_question(&mut self, _k: &str, id: &str, reason: &str) -> Result<(), String> {
+        self.retired.push((id.into(), reason.into()));
+        Ok(())
+    }
+}
+
+impl Fx {
+    fn run_inner(&mut self, dev: &Dev, cmd: &str, _why: &str, _l: u32) -> Result<Out, RunErr> {
         let n = self.nodes.iter().find(|n| n.id == dev.id).unwrap().clone();
         self.log.push((n.name.into(), cmd.into()));
         if n.off {
@@ -395,6 +479,10 @@ impl Flynn for Fx {
                 .unwrap()
                 .now
                 .replace(n.ha_latest.into());
+            if n.drop_after_update {
+                self.nodes.iter_mut().find(|x| x.id == dev.id).unwrap().off = true;
+                return Err(RunErr::Other("the connection broke".into()));
+            }
             return ok(String::new());
         }
         let word_after = |flag: &str| -> String {
@@ -425,6 +513,9 @@ impl Flynn for Fx {
                 folders: vec![],
                 hass: false,
             });
+            if n.new_then_fails {
+                return fail(1, "timed out waiting for the Supervisor");
+            }
             return ok(format!(r#"{{"result":"ok","data":{{"slug":"{slug}"}}}}"#));
         }
         if cmd.starts_with("ha backups info") {
@@ -438,7 +529,7 @@ impl Flynn for Fx {
                 .map(|a| format!(r#"{{"slug":"{a}","version":"{}"}}"#, b.version))
                 .collect();
             return ok(format!(
-                r#"{{"result":"ok","data":{{"slug":"{}","name":"{}","type":"{}","addons":[{}],"folders":[],"homeassistant":null}}}}"#,
+                r#"{{"result":"ok","data":{{"slug":"{}","name":"{}","type":"{}","date":"2026-12-21T18:04:05.123456+00:00","size":12.5,"size_bytes":13107200,"compressed":true,"protected":false,"supervisor_version":"2026.12.4","homeassistant":null,"location":null,"locations":[null],"folders":[],"homeassistant_exclude_database":false,"extra":{{}},"addons":[{}]}}}}"#,
                 b.slug,
                 b.name,
                 b.typ,
@@ -454,6 +545,13 @@ impl Flynn for Fx {
                 return fail(1, "backup not found");
             };
             if !n.restore_noop {
+                *self
+                    .nodes
+                    .iter()
+                    .find(|x| x.id == dev.id)
+                    .unwrap()
+                    .restored
+                    .borrow_mut() = true;
                 let v = b.version.clone();
                 self.nodes
                     .iter()
@@ -493,47 +591,6 @@ impl Flynn for Fx {
             ));
         }
         ok(String::new())
-    }
-    fn heartbeat(&mut self, id: &str) -> Result<Option<Hb>, String> {
-        let n = self.nodes.iter().find(|n| n.id == id).unwrap();
-        let v = n.now.borrow().clone();
-        // a broken release never sends a heartbeat: Kora still has the old one
-        let shown = if n.broken {
-            OLD.to_owned()
-        } else if n.kind == "ha" && !n.hb_tentacle.is_empty() {
-            n.hb_tentacle.to_owned()
-        } else {
-            v
-        };
-        Ok(Some(Hb {
-            version: shown,
-            age_s: 5,
-        }))
-    }
-    fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
-        self.tickets
-            .push((key.into(), format!("{subject}\n{body}")));
-        Ok(())
-    }
-    fn status_update(&mut self, key: &str, title: &str, _b: &str) -> Result<(), String> {
-        self.statuses.push(format!("{key} | {title}"));
-        Ok(())
-    }
-    fn comment(&mut self, _k: &str, t: &str, b: &str) -> Result<(), String> {
-        self.comments.push((t.into(), b.into()));
-        Ok(())
-    }
-    fn question(&mut self, id: &str) -> Result<Option<Question>, String> {
-        Ok(self.answer.clone().map(|a| Question {
-            id: id.into(),
-            answer: a,
-            ours: self.q_ours,
-            subject: self.q_subject.into(),
-        }))
-    }
-    fn retire_question(&mut self, _k: &str, id: &str, reason: &str) -> Result<(), String> {
-        self.retired.push((id.into(), reason.into()));
-        Ok(())
     }
 }
 
@@ -948,7 +1005,15 @@ fn when_health_fails_this_app_is_restored_from_its_backup() {
     assert_eq!(fx.tickets.len(), 1);
     assert!(fx.tickets[0].1.contains("restored"), "{}", fx.tickets[0].1);
     assert!(!fx.tickets[0].1.contains("RESTORE ALSO FAILED"));
+    // the ticket says the rollout stays halted even though the restore worked, and how to resume
+    assert!(
+        fx.tickets[0]
+            .1
+            .contains("stays halted even if the restore worked")
+    );
+    assert!(fx.tickets[0].1.contains("halted-0.3.22"));
     assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+    assert!(st.ha_pending("DV-9").is_none(), "settled: no marker left");
     assert!(r.halted);
     assert_core_untouched(&fx);
 }
@@ -1006,6 +1071,315 @@ fn a_version_marked_bad_is_not_tried_again_but_a_newer_one_is() {
     st2.set_ha_bad("DV-1", "0.1.8", "x").unwrap();
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st2);
     assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+}
+
+// ---- FT-1317 review: no pile of backups, cut-off runs resume, unknown is not failed ----
+
+fn state_dir(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!("fleet-test-{tag}-{}", std::process::id()))
+        .join("state")
+}
+
+fn later(clk: &Clk, hours: i64) {
+    clk.0.set(clk.0.get() + hours * 60 * 60 * 1000);
+}
+
+fn distinct_ticket_keys(fx: &Fx) -> usize {
+    let mut k: Vec<&str> = fx.tickets.iter().map(|(k, _)| k.as_str()).collect();
+    k.sort();
+    k.dedup();
+    k.len()
+}
+
+#[test]
+fn a_backup_that_can_never_be_confirmed_is_made_once_then_given_up_on() {
+    let mut fx = with_ha();
+    fx.nodes[1].backup_mismatch = true; // `info` never matches
+    let (cfg, st, clk) = setup("ha-pile");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+        "{}",
+        r.line()
+    );
+    // straight away again: it waits, and makes nothing
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
+    for _ in 0..2 {
+        later(&clk, 3);
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+            "{}",
+            r.line()
+        );
+    }
+    later(&clk, 3);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Unreachable(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("gave up"), "{w}");
+    for _ in 0..3 {
+        later(&clk, 3);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    // one backup in all, found again by its name each time; never an update
+    assert_eq!(fx.backups.len(), 1, "backups piled up");
+    assert_eq!(ha_count(&fx, "ha backups new"), 1);
+    assert!(!fx.touched("HA", "ha addons update"));
+    assert_eq!(
+        distinct_ticket_keys(&fx),
+        2,
+        "one ticket, and one when it gave up"
+    );
+    assert_core_untouched(&fx);
+}
+
+#[test]
+fn a_backup_that_was_made_but_reported_as_failed_is_found_by_its_name() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_then_fails = true; // made, then the call times out
+    let (cfg, st, clk) = setup("ha-new-timeout");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert_eq!(fx.backups.len(), 1, "a second backup was made");
+    assert_eq!(ha_count(&fx, "ha backups new"), 1);
+    assert!(fx.tickets.is_empty());
+}
+
+fn plant_old(fx: &mut Fx, st: &State, n: usize) {
+    for i in 0..n {
+        let slug = format!("b0000a{:02}", i + 1);
+        let b = old_fleet_backup(&slug, &format!("{}", i + 1));
+        st.add_ha_backup(
+            "DV-9",
+            flynnos_mcp::fleet::state::HaBackup {
+                slug: b.slug.clone(),
+                at_ms: 100 * (i as i64 + 1),
+                name: b.name.clone(),
+            },
+        )
+        .unwrap();
+        fx.backups.push(b);
+    }
+}
+
+#[test]
+fn old_backups_are_cleaned_up_on_the_failure_paths_too() {
+    // a failed update that is restored
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    let (cfg, st, clk) = setup("ha-clean-fail");
+    plant_old(&mut fx, &st, 4);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Failed(_)), "{}", r.line());
+    assert_eq!(
+        fx.backups.len(),
+        3,
+        "{:?}",
+        fx.backups.iter().map(|b| &b.slug).collect::<Vec<_>>()
+    );
+    // no confirmed backup
+    let mut fx = with_ha();
+    fx.nodes[1].backup_mismatch = true;
+    let (cfg, st, clk) = setup("ha-clean-nobackup");
+    plant_old(&mut fx, &st, 4);
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        fx.backups.len(),
+        3,
+        "the unconfirmed one and two older ones"
+    );
+    assert!(st.ha_backups("DV-9").len() <= 3);
+}
+
+#[test]
+fn a_run_cut_off_at_any_step_is_settled_by_the_next_run() {
+    let steps: [(&'static str, bool); 8] = [
+        ("ha backups new", true),
+        ("ha backups info", false),
+        ("ha addons update", false),
+        ("ha addons update", true),
+        ("/options", true),
+        ("ha addons restart", false),
+        ("ha addons restart", true),
+        ("ha addons info", true),
+    ];
+    for (i, (what, after)) in steps.into_iter().enumerate() {
+        let mut fx = with_ha();
+        fx.cut = Some((what, after));
+        let (cfg, st, clk) = setup(&format!("ha-cut-{i}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let o = out(&r, "HA");
+        assert!(
+            matches!(o, Outcome::Unreachable(_) | Outcome::Waiting(_)),
+            "{what} {after}: {o:?}"
+        );
+        assert!(fx.dead, "{what} {after}: the cut did not happen");
+        // the process is back
+        fx.dead = false;
+        fx.cut = None;
+        later(&clk, 3);
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "HA"), Outcome::Updated(_)),
+            "{what} {after}: {}",
+            r.line()
+        );
+        assert_eq!(
+            ha_node(&fx).now.borrow().as_str(),
+            "0.1.8",
+            "{what} {after}"
+        );
+        assert_eq!(fx.backups.len(), 1, "{what} {after}: a second backup");
+        assert!(
+            st.ha_pending("DV-9").is_none(),
+            "{what} {after}: marker left"
+        );
+        assert!(!fx.touched("HA", "ha backups restore"), "{what} {after}");
+        assert_core_untouched(&fx);
+    }
+}
+
+#[test]
+fn a_run_cut_off_while_restoring_is_finished_by_the_next_run() {
+    for (i, after) in [false, true].into_iter().enumerate() {
+        let mut fx = with_ha();
+        fx.nodes[1].new_unhealthy = true;
+        fx.cut = Some(("ha backups restore", after));
+        let (cfg, st, clk) = setup(&format!("ha-cut-restore-{i}"));
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(fx.dead, "{after}");
+        let p = st
+            .ha_pending("DV-9")
+            .expect("the marker says it was restoring");
+        assert_eq!(p.stage, flynnos_mcp::fleet::state::HaStage::Restoring);
+        assert!(st.ha_bad("DV-9", "0.1.8").is_some());
+        fx.dead = false;
+        fx.cut = None;
+        later(&clk, 3);
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Failed(w) = out(&r, "HA") else {
+            panic!("{after}: {}", r.line())
+        };
+        assert!(w.contains("restored from backup"), "{after}: {w}");
+        assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7", "{after}");
+        assert!(st.ha_pending("DV-9").is_none(), "{after}");
+        assert_eq!(fx.tickets.len(), 1, "{after}: one ticket");
+        assert_eq!(fx.backups.len(), 1, "{after}");
+        assert_core_untouched(&fx);
+    }
+}
+
+#[test]
+fn a_pending_marker_that_names_no_recorded_backup_is_ignored() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-forged-pending");
+    std::fs::write(
+        state_dir("ha-forged-pending").join("ha-pending-DV-9"),
+        format!("{APP}\t0.1.7\t0.1.8\tf0000009\tupdating\t1\t0\t\t-\n"),
+    )
+    .unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(
+        !fx.touched("HA", "f0000009"),
+        "a forged slug reached the device"
+    );
+    assert!(!fx.touched("HA", "ha backups restore"));
+}
+
+#[test]
+fn a_bad_version_that_cannot_be_written_down_stops_everything_and_says_so() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    let (cfg, st, clk) = setup("ha-bad-unwritable");
+    // a directory where the file would go: writing it fails
+    std::fs::create_dir_all(state_dir("ha-bad-unwritable").join("ha-bad-DV-9-0.1.8")).unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("COULD NOT WRITE DOWN"), "{w}");
+    assert!(!fx.touched("HA", "ha backups restore"), "it went on");
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].1.contains("COULD NOT WRITE DOWN"));
+    assert!(st.ha_pending("DV-9").is_some(), "the marker stays");
+    assert!(r.halted);
+}
+
+#[test]
+fn when_the_app_cannot_be_looked_at_nothing_is_restored_or_marked_bad() {
+    // Kora cannot be read for this device: health is unknown, not failed
+    let mut fx = with_ha();
+    fx.nodes[1].hb_err = true;
+    let (cfg, st, clk) = setup("ha-unknown-kora");
+    for run in 1..=6 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+            "run {run}: {}",
+            r.line()
+        );
+        assert!(!r.halted, "run {run}: an unknown is not a failure");
+        assert!(!fx.touched("HA", "ha backups restore"), "run {run}");
+        assert!(st.ha_bad("DV-9", "0.1.8").is_none(), "run {run}");
+        if run < 6 {
+            assert_eq!(st.ha_pending("DV-9").unwrap().checks, run, "run {run}");
+            assert!(fx.tickets.is_empty(), "run {run}");
+        }
+    }
+    // after six runs in a row: a ticket, and the updater lets go
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].1.contains("health unknown"));
+    assert!(st.ha_pending("DV-9").is_none());
+    assert_eq!(
+        ha_node(&fx).now.borrow().as_str(),
+        "0.1.8",
+        "the app was left as it is"
+    );
+    assert_eq!(ha_count(&fx, "ha addons update"), 1);
+}
+
+#[test]
+fn a_connection_that_breaks_after_the_update_is_settled_when_it_is_back() {
+    let mut fx = with_ha();
+    fx.nodes[1].drop_after_update = true;
+    let (cfg, st, clk) = setup("ha-drop");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+        "{}",
+        r.line()
+    );
+    assert!(st.ha_pending("DV-9").is_some());
+    assert!(!fx.touched("HA", "ha backups restore"));
+    assert!(st.ha_bad("DV-9", "0.1.8").is_none());
+    // back on the network
+    fx.nodes[1].off = false;
+    fx.nodes[1].drop_after_update = false;
+    later(&clk, 1);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(st.ha_pending("DV-9").is_none());
+    assert!(fx.tickets.is_empty());
+    assert!(!fx.touched("HA", "ha backups restore"));
+}
+
+#[test]
+fn a_restore_is_not_called_healthy_when_kora_shows_another_tentacle() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    fx.nodes[1].hb_wrong_after_restore = true;
+    let (cfg, st, clk) = setup("ha-restore-kora");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("RESTORE ALSO FAILED"), "{w}");
+    assert!(w.contains("Kora shows Tentacle 0.3.99"), "{w}");
 }
 
 #[test]
