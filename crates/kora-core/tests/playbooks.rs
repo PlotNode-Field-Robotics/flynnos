@@ -2012,17 +2012,17 @@ fn ft1171_each_new_playbook_matches_its_own_failure_only() {
     for (id, src, msg) in [
         (
             "alpine_repo_unreachable",
-            Source::App,
+            Source::Journal,
             "http://192.0.2.40/alpine/v3.25/main",
         ),
         (
             "alpine_pkg_missing",
-            Source::App,
+            Source::Journal,
             "unable to select packages",
         ),
-        ("apk_untrusted_key", Source::App, "UNTRUSTED signature"),
-        ("openrc_respawn_loop", Source::App, "supervise-daemon"),
-        ("openrc_service_crashed", Source::App, "status: crashed"),
+        ("apk_untrusted_key", Source::Journal, "UNTRUSTED signature"),
+        ("openrc_respawn_loop", Source::Journal, "supervise-daemon"),
+        ("openrc_service_crashed", Source::Journal, "status: crashed"),
         (
             "pacman_db_locked",
             Source::Journal,
@@ -2069,7 +2069,7 @@ fn ft1171_each_new_playbook_matches_its_own_failure_only() {
     }
     // A routine fetch line (info) is not an unreachable mirror.
     let mut routine = ev(
-        Source::App,
+        Source::Journal,
         "fetch https://dl.example.invalid/alpine/v3.25/main/x86_64/APKINDEX.tar.gz",
     );
     routine.severity = Severity::Info;
@@ -2077,11 +2077,11 @@ fn ft1171_each_new_playbook_matches_its_own_failure_only() {
     // Healthy and unrelated lines on the same sources match none of them.
     for (src, msg) in [
         (
-            Source::App,
+            Source::Journal,
             "fetch https://dl.example.invalid/alpine/APKINDEX",
         ),
-        (Source::App, "OK: 120 MiB in 85 packages"),
-        (Source::App, " * status: started"),
+        (Source::Journal, "OK: 120 MiB in 85 packages"),
+        (Source::Journal, " * status: started"),
         (Source::Journal, "pacman -Syu: nothing to do"),
         (Source::Journal, "Time synchronized to the server"),
         (Source::Journal, "Reading package lists... Done"),

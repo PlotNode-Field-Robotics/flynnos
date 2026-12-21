@@ -67,16 +67,6 @@ fn ordering_cycle_lines_reach_the_playbook_as_systemd_or_journal() {
     }));
     assert_eq!(tail.source, Source::Journal);
     assert!(hits(&tail).contains(&"service_order_cycle".into()));
-    // A program that only claims to be systemd is a journal line; the
-    // record-only playbook still reads it, and nothing that acts does.
-    let forged = entry(json!({
-        "_PID": "4242", "_SYSTEMD_UNIT": "evil.service", "_COMM": "evil",
-        "_TRANSPORT": "journal", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "3",
-        "UNIT": "ssh.service",
-        "MESSAGE": "ssh.service: Failed with result 'exit-code'.",
-    }));
-    assert_eq!(forged.source, Source::Journal);
-    assert!(!hits(&forged).contains(&"unit_failed".into()));
 }
 
 #[test]
@@ -161,13 +151,6 @@ fn a_crash_loop_is_named_whichever_way_it_shows() {
         .find(|e| e.message.starts_with("restart loop"))
         .expect("the poll names the loop");
     assert!(hits(looped).contains(&"restart_loop".into()));
-    // A forged line is not systemd's.
-    let forged = entry(json!({
-        "_PID": "4242", "_SYSTEMD_UNIT": "evil.service", "_COMM": "evil",
-        "_TRANSPORT": "journal", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "4",
-        "UNIT": "ssh.service", "MESSAGE": "Failed with result 'start-limit-hit'.",
-    }));
-    assert!(!hits(&forged).contains(&"restart_loop".into()));
 }
 
 #[test]

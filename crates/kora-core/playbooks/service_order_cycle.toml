@@ -1,6 +1,6 @@
 # Starter playbook: service_order_cycle (Services). FT-1171. Adopted from the Forge draft (run 50357638467); the draft matched the exact words only and its confirm and verify steps did not fit, so the match is wider and it records. Sources (FT-1383): systemd writes the "Found ordering cycle" lines about a unit, so Tentacle gives them as systemd; the "Transaction order is cyclic" line has no unit and arrives as journal. Both are listed. It only records, so the wider list gives a forged line nothing to do.
 [playbook.service_order_cycle]
-match     = { source = ["journal", "systemd"], words = ["ordering cycle|circular dependency involving **.service|circular dependency involving **.target|circular dependency involving **.socket|circular dependency involving **.mount|circular dependency involving **/start"] }
+match     = { source = ["journal", "systemd"], words = ["ordering cycle|circular dependency involving **.service|circular dependency involving **.target|circular dependency involving **.socket|circular dependency involving **.mount|circular dependency involving **/start|transaction order is cyclic|cyclic ordering dependency"] }
 severity  = "normal"
 explain   = "systemd found an ordering cycle between services: {message}"
 remedy    = ["record:service_order_cycle"]
