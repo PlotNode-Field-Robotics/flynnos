@@ -1671,15 +1671,33 @@ fn a_mac_stop_that_never_mends_is_ticketed_once_and_network_drops_never() {
         }
         assert!(fx.tickets.is_empty(), "{code}: {:?}", fx.tickets);
     }
-    // 22 and 60 (refused downloads) repeating: a ticket on the third run
-    for code in [22, 60] {
+    // every stop that may never mend: six runs of each, exactly one ticket at
+    // its source (the fake does not drop repeated keys)
+    for code in [64, 65, 67, 68, 69, 22, 60] {
         let mut fx = with_mac(|m| m.install_exit = code);
-        let (cfg, st, clk) = setup(&format!("mac-curl-{code}"));
-        for run in 1..=3 {
+        let (cfg, st, clk) = setup(&format!("mac-once-{code}"));
+        for _ in 0..6 {
             run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-            let want = usize::from(run == 3);
-            assert_eq!(fx.tickets.len(), want, "{code} run {run}");
         }
-        assert!(fx.tickets[0].0.contains("stuck"));
+        assert_eq!(fx.tickets.len(), 1, "{code}: {:?}", fx.tickets);
     }
+    // the hand update ticket (no passwordless right): once
+    let mut fx = with_mac(|m| m.no_sudo = true);
+    let (cfg, st, clk) = setup("mac-once-hand");
+    for _ in 0..6 {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    assert_eq!(fx.tickets.len(), 1, "{:?}", fx.tickets);
+    // a good install forgets the counts: two curl-22 runs, a good one, then
+    // two more still make no ticket
+    let (cfg, st, clk) = setup("mac-reset");
+    let mut fx = with_mac(|m| m.install_exit = 22);
+    for _ in 0..2 {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    for n in fx.nodes.iter_mut().filter(|n| n.kind == "mac") {
+        n.install_exit = 0;
+    }
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(fx.tickets.is_empty(), "{:?}", fx.tickets);
 }

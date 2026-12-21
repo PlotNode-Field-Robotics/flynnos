@@ -366,7 +366,18 @@ fn hand_or_missing(cx: &mut Ctx, d: &Dev, p: &MacProbe) -> Outcome {
     already(cx, d, &sp).unwrap_or_else(|| Outcome::Unreachable("no Mac probe result".into()))
 }
 
+/// Count one more time this failure happened on this device for this version
+/// and say whether it is the time (`at`) to ticket it. The ticket fires once at
+/// the source: the count passes `at` exactly once, whatever the ticket
+/// service does with repeats. A dry run counts nothing and files nothing.
+fn fire_at(cx: &mut Ctx, d: &Dev, code: i32, at: u32) -> bool {
+    !cx.cfg.dry_run && cx.state.repeat_bump(&d.id, cx.v.version, code) == at
+}
+
 fn file_hand_ticket(cx: &mut Ctx, d: &Dev, have: Version, why: &str) {
+    if !fire_at(cx, d, EXIT_NO_RIGHT, 1) {
+        return;
+    }
     let (subject, body) = hand_ticket(&d.name, &d.id, have, cx.v.version, why, &cx.cfg.epic);
     let key = format!("tentacle-update-hand-{}-{}", cx.v.version, d.id);
     let _ = cx.flynn.file_ticket(&key, &subject, &body);
@@ -445,8 +456,7 @@ pub(super) fn settle(
         // a download that keeps being refused (HTTP error, certificate) will
         // not mend itself: one ticket after three runs. Network drops never.
         if let Some(c @ (22 | 60)) = code
-            && cx.state.repeat_bump(&d.id, cx.v.version, c) >= 3
-            && !cx.cfg.dry_run
+            && fire_at(cx, d, c, 3)
         {
             let key = format!("tentacle-update-stuck-{}-{}-{c}", cx.v.version, d.id);
             let subject = clean(
@@ -537,9 +547,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     };
     if !p.sudo {
         let why = "the updater's login cannot use admin rights without a password here";
-        if !cx.cfg.dry_run {
-            file_hand_ticket(cx, d, have, why);
-        }
+        file_hand_ticket(cx, d, have, why);
         return Outcome::Waiting(format!(
             "needs a hand update from {have} to {}: {why}; a ticket says how",
             cx.v.version
@@ -613,7 +621,8 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             if matches!(
                 o.exit,
                 EXIT_NOT_INSTALLED | EXIT_NO_HOLD | EXIT_NOT_ROOT_OWNED
-            ) {
+            ) && fire_at(cx, d, o.exit, 1)
+            {
                 // these never mend themselves: one ticket per version and device
                 let key = format!("tentacle-update-stuck-{}-{}-{}", cx.v.version, d.id, o.exit);
                 let subject = clean(
@@ -626,7 +635,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
                 );
                 let _ = cx.flynn.file_ticket(&key, &subject, &body);
             }
-            if o.exit == EXIT_HASH {
+            if o.exit == EXIT_HASH && fire_at(cx, d, EXIT_HASH, 1) {
                 // a downloaded file that fails its own pinned hash is worth a look
                 let key = format!("tentacle-update-hash-{}-{}", cx.v.version, d.id);
                 let subject = clean(
@@ -662,6 +671,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     };
     let Some(why) = why else {
         cx.state.clear_pending(&d.id);
+        cx.state.repeat_reset(&d.id);
         return Outcome::Updated(have.to_string());
     };
     settle(cx, d, have, &why, code)

@@ -65,6 +65,18 @@ impl State {
         n
     }
 
+    /// Forget every repeat counter of a device (after a good install).
+    pub fn repeat_reset(&self, dev: &str) {
+        let prefix = format!("repeat-{dev}-");
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
     /// The key of the last status line written for this version.
     pub fn recorded(&self, v: Version) -> Option<String> {
         std::fs::read_to_string(self.file("recorded", v)).ok()
@@ -244,6 +256,10 @@ mod tests {
         assert_eq!(s.repeat_bump("DV-7", v, 22), 1);
         assert_eq!(s.repeat_bump("DV-7", v, 22), 2);
         assert_eq!(s.repeat_bump("DV-7", v, 60), 1);
+        assert_eq!(s.repeat_bump("DV-70", v, 60), 1);
+        s.repeat_reset("DV-7");
+        assert_eq!(s.repeat_bump("DV-7", v, 22), 1);
+        assert_eq!(s.repeat_bump("DV-70", v, 60), 2, "another device is kept");
         s.halt_mac(v, "a Mac failed").unwrap();
         assert_eq!(s.halted_mac(v).as_deref(), Some("a Mac failed"));
         assert_eq!(s.halted(v).as_deref(), Some("canary rolled back"));
