@@ -946,7 +946,10 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         return Outcome::Unreachable("the app's version is not readable".into());
     }
     if !update {
-        return Outcome::Current;
+        // No newer app in the store. That is not "current": the app may still
+        // bundle an older Tentacle than the release (FT-1287). Compare what
+        // Kora's heartbeat says the app really runs with the release.
+        return ha_tentacle_check(cx, d, &have);
     }
     // Restarting the app needs Flynn's yes: a question with one tap in Portal.
     // Only the question this updater created itself counts (its id is kept
@@ -1088,6 +1091,29 @@ fn ha_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             ticket_failure_ha(cx, d, &why, note);
             Outcome::Failed(format!("{why}; {note}"))
         }
+    }
+}
+
+/// The Home Assistant app has no update waiting. Current only if the Tentacle
+/// inside it (Kora's heartbeat `tentacle_version`) is the release or newer;
+/// otherwise the release has not reached the app yet.
+fn ha_tentacle_check(cx: &mut Ctx, d: &Dev, app: &str) -> Outcome {
+    match cx.flynn.heartbeat(&d.id) {
+        Err(e) => Outcome::Unreachable(format!(
+            "cannot read Kora to see which Tentacle the app runs: {}",
+            clean(&e, 100)
+        )),
+        Ok(None) => Outcome::Waiting(
+            "Kora has no heartbeat from the app, so its Tentacle version is not known".into(),
+        ),
+        Ok(Some(hb)) => match Version::parse(&hb.version) {
+            None => Outcome::Unreachable("the app's Tentacle version is not readable".into()),
+            Some(have) if have >= cx.v.version => Outcome::Current,
+            Some(have) => Outcome::Waiting(format!(
+                "waiting for an app release: the app ({app}) runs Tentacle {have}, the release is {}",
+                cx.v.version
+            )),
+        },
     }
 }
 

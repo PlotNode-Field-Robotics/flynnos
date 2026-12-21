@@ -33,7 +33,20 @@ new=$(version_of < crates/tentacle/Cargo.toml)
 [ -n "$old" ] && [ -n "$new" ] || { echo "cannot read the Tentacle version" >&2; exit 2; }
 
 if [ "$old" != "$new" ] && [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$new" ]; then
-  echo "Tentacle code changed and the version went $old -> $new: ok"
+  # FT-1287: the Home Assistant app bundles the Tentacle, built from the same
+  # commit. A Tentacle release that leaves the app's version alone publishes
+  # no new app image, so Home Assistant never gets an update to approve.
+  app_old=$(git show "$base:addons/tentacle/config.yaml" 2>/dev/null | sed -n 's/^version: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' | head -n 1) || true
+  app_new=$(sed -n 's/^version: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' addons/tentacle/config.yaml 2>/dev/null | head -n 1) || true
+  if [ -n "$app_old" ] && { [ "$app_old" = "$app_new" ] || [ "$(printf '%s\n%s\n' "$app_old" "$app_new" | sort -V | tail -n 1)" != "$app_new" ]; }; then
+    {
+      echo "::error::The Tentacle went $old -> $new but the Home Assistant app (addons/tentacle/config.yaml) is still version $app_old."
+      echo "The app bundles the Tentacle; without a new app version no app image is published and Home Assistant never gets this release (FT-1287)."
+      echo "Bump 'version:' in addons/tentacle/config.yaml in the same pull request."
+    } >&2
+    exit 1
+  fi
+  echo "Tentacle code changed and the version went $old -> $new, app $app_old -> $app_new: ok"
   exit 0
 fi
 

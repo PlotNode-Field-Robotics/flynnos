@@ -129,6 +129,8 @@ struct Node {
     dirty: &'static str,
     build_fails: bool,
     ha_latest: &'static str,
+    // the Tentacle version Kora's heartbeat reports for an HA app ("": the app's own version)
+    hb_tentacle: &'static str,
     // state the fake changes
     now: RefCell<String>,
     prev: RefCell<String>,
@@ -157,6 +159,7 @@ impl Node {
             dirty: "",
             build_fails: false,
             ha_latest: "",
+            hb_tentacle: "",
             now: RefCell::new(version.unwrap_or("").to_owned()),
         }
     }
@@ -363,7 +366,13 @@ impl Flynn for Fx {
         let n = self.nodes.iter().find(|n| n.id == id).unwrap();
         let v = n.now.borrow().clone();
         // a broken release never sends a heartbeat: Kora still has the old one
-        let shown = if n.broken { OLD.to_owned() } else { v };
+        let shown = if n.broken {
+            OLD.to_owned()
+        } else if n.kind == "ha" && !n.hb_tentacle.is_empty() {
+            n.hb_tentacle.to_owned()
+        } else {
+            v
+        };
         Ok(Some(Hb {
             version: shown,
             age_s: 5,
@@ -676,6 +685,60 @@ fn the_ha_app_waits_for_flynns_tap_and_never_restarts_ha() {
         }
         assert!(!cmd.contains("ha core") && !cmd.contains("ha host"));
     }
+}
+
+// ---- FT-1287: the HA app is only current when its Tentacle is ----
+
+fn ha_no_app_update(hb_tentacle: &'static str) -> Fx {
+    let mut ha = Node::new("DV-9", "HA", "ha", "aarch64", None);
+    ha.ha_latest = "0.1.7"; // the store has nothing newer than what is installed
+    ha.hb_tentacle = hb_tentacle;
+    *ha.now.borrow_mut() = "0.1.7".into();
+    Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        ha,
+    ])
+}
+
+#[test]
+fn an_ha_app_with_an_older_tentacle_is_waiting_not_current() {
+    // the app is at its latest version but still bundles the previous Tentacle
+    let mut fx = ha_no_app_update(OLD);
+    let (cfg, st, clk) = setup("ha-old-tentacle");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("waiting for an app release"), "{w}");
+    assert!(w.contains(OLD) && w.contains("0.3.22"), "{w}");
+    // nothing was asked and nothing was changed: there is no app update to approve
+    assert!(fx.asked.is_empty());
+    assert!(!fx.touched("HA", "ha addons update"));
+    assert!(!fx.touched("HA", "ha addons restart"));
+}
+
+#[test]
+fn an_ha_app_running_the_release_or_newer_is_current() {
+    for hb in ["0.3.22", "0.3.30"] {
+        let mut fx = ha_no_app_update(hb);
+        let (cfg, st, clk) = setup(&format!("ha-current-{hb}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(out(&r, "HA"), Outcome::Current, "{hb}: {}", r.line());
+        assert!(fx.asked.is_empty());
+    }
+}
+
+#[test]
+fn an_unreadable_ha_tentacle_version_is_not_called_current() {
+    let mut fx = ha_no_app_update("not-a-version");
+    let (cfg, st, clk) = setup("ha-unreadable");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("HA", "ha addons update"));
 }
 
 #[test]
