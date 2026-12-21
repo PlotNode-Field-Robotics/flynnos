@@ -67,7 +67,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.30
+v=0.3.31
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -117,6 +117,51 @@ pinned by its `SHA256SUMS` hash (after the same attestation check).
 
 The tag and `tentacle --version` must agree, and `tentacle-act --version` must
 too, so bump both crates' `version` together.
+
+## What the probe trusts, and its known limits (FT-1369, FT-1362, FT-1109)
+
+**Who wrote a line.** `UNIT=`, `USER_UNIT=` and `CONTAINER_NAME=` are set by
+the sender, so any local program can write them. The journal collector uses
+them only when journald's own `_` fields (which a sender cannot set) show the
+real writer: PID 1 (`_PID=1`, `_SYSTEMD_UNIT=init.scope`), a real user manager
+(`_COMM=systemd`, `_SYSTEMD_UNIT=user@<uid>.service`,
+`_SYSTEMD_USER_UNIT=init.scope`, `_UID=<uid>`), or the Docker daemon's
+journald log driver (`_COMM=dockerd`, `_SYSTEMD_UNIT=docker.service`). Every
+unit event carries `unit_scope`: `system`, or `user:<uid>` for a user's own
+systemd manager; playbooks about units (a `unit` glob or the systemd source)
+match system scope only.
+**Tracebacks.** The Docker log driver logs every stderr line as an error, so a
+container line with no level word of its own is judged by its wording, and a
+Python traceback is judged by the line right before it (within 5 s): after a
+`WARNING`, the `Traceback` header, the frames, a blank line and a chain line
+("During handling of the above exception...") are lowered to warning, and the
+exception line keeps its own level. A warning that logs a trace therefore
+gives one Error, and a crash with no such line before it is all kept as it
+was. Chained tracebacks stay together.
+
+Known limits, with no code to change them: containers run by **podman**
+(conmon), by **snap**'s docker, or by **rootless Docker** are not trusted, so
+their lines keep no container name and stay ordinary journal lines of the
+unit that wrote them; the sender-set `SYSLOG_IDENTIFIER` is still used by the
+quiet rules, which only ever hide lines below warning that name no failure.
+
+**Trends.** A disk or memory trend needs 24 hours of samples (100 or more in
+the last day, one every 10 minutes), the value at 85% or more, and a steady
+line. The history is saved in `pipeline.json`, so an update does not erase it:
+after the first release with this, a device waits 24 hours once. A hole of 3
+hours or more (a laptop that sleeps, a box that was off) starts the history
+again, and the Tentacle says so once as an info event, so **a laptop that
+sleeps rarely gets trend warnings**; that is the honest answer, not a fault.
+Memory also has a plain floor that needs no history: available memory under
+10% for five samples in a row (not on a Mac). At start the Tentacle logs a
+sampling setting that can never reach the samples a trend needs.
+
+**Limits of the service.** `dist/tentacle.service` allows 128 MB and no swap,
+25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
+works with about 80 MB resident and its CPU comes in bursts; at 64 MB and 10%
+it sat at its memory cap, in swap, and waited long enough that a `systemctl`
+it started could pass its own time limit. The PiKVM drop-in keeps its tighter
+48 MB (with swap allowed there).
 
 ## PiKVM
 
@@ -185,12 +230,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.30-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.31-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.30-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.31-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

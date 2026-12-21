@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
-use super::quiet::Quiet;
+use super::quiet::{NEVER_DROP, Quiet};
 use super::rollup::Rollup;
 use super::{Collector, Cursor, Sink, cut};
 use crate::util::now_ms;
@@ -218,6 +218,174 @@ pub fn mount_path(unit: &str) -> Option<String> {
     Some(out)
 }
 
+/// The unit a systemd entry is about, only when systemd itself wrote it
+/// (FT-1369). `UNIT=` and `USER_UNIT=` are ordinary sender-set fields, so
+/// the `SYSLOG_IDENTIFIER` ("systemd") is no proof: any program can claim
+/// it. What a sender cannot set are journald's own `_`-fields, from the
+/// kernel's credentials of the sending process. Real entries (seen with
+/// `journalctl -o json` on a server and a media box):
+/// - the system manager: `_PID=1`, `_SYSTEMD_UNIT=init.scope`, with `UNIT=`;
+/// - a user manager: `_COMM=systemd`, `_SYSTEMD_UNIT=user@<uid>.service`,
+///   `_SYSTEMD_USER_UNIT=init.scope`, `_UID=<uid>`, with `USER_UNIT=`.
+///
+/// The second part is the scope: `system`, or `user:<uid>` (FT-1369).
+///
+/// Anything else (a forged `UNIT=`) gives None, and the line stays an
+/// ordinary journal line of its real unit.
+pub fn trusted_unit(obj: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    let unit_of = field(obj, "_SYSTEMD_UNIT");
+    if field(obj, "_PID").as_deref() == Some("1") && unit_of.as_deref() == Some("init.scope") {
+        return field(obj, "UNIT").map(|u| (u, "system".to_string()));
+    }
+    let uid = unit_of
+        .as_deref()
+        .and_then(|u| u.strip_prefix("user@"))
+        .and_then(|u| u.strip_suffix(".service"))
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(uid) = uid
+        && field(obj, "_COMM").as_deref() == Some("systemd")
+        && field(obj, "_SYSTEMD_USER_UNIT").as_deref() == Some("init.scope")
+        && field(obj, "_UID").as_deref() == Some(uid)
+    {
+        return field(obj, "USER_UNIT").map(|u| (u, format!("user:{uid}")));
+    }
+    None
+}
+
+/// A container's name, only when the Docker daemon wrote the entry through
+/// its journald log driver (FT-1369): `_COMM=dockerd` and
+/// `_SYSTEMD_UNIT=docker.service`, which a sender cannot set. A
+/// `CONTAINER_NAME=` from any other program is ignored.
+pub fn trusted_container(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if field(obj, "_COMM").as_deref() == Some("dockerd")
+        && field(obj, "_SYSTEMD_UNIT").as_deref() == Some("docker.service")
+    {
+        return field(obj, "CONTAINER_NAME");
+    }
+    None
+}
+
+/// More words that mean a real failure, beside [`NEVER_DROP`] (lower case).
+const FAILURE_WORDS: &[&str] = &[
+    "exception",
+    "traceback",
+    "unable",
+    "cannot",
+    "can't",
+    "could not",
+    "couldn't",
+    "unreachable",
+    "not found",
+    "no such",
+    "crash",
+    "fatal",
+    "segfault",
+    "segmentation",
+    "out of memory",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "reset by peer",
+    "broken pipe",
+    "no space",
+    "read-only",
+    "corrupt",
+    "lost connection",
+    "unavailable",
+];
+
+/// Phrases that name a failure without any of the words above (lower case).
+const FAILURE_PHRASES: &[&str] = &[
+    "address already in use",
+    "too many open files",
+    "no route to host",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "deadline exceeded",
+    "sigkill",
+    "sigsegv",
+    "sigabrt",
+    "sigbus",
+    "stack trace",
+    "stacktrace",
+    "stack backtrace",
+    "goroutine ",
+    "oomkilled",
+    "oom-kill",
+    "oom_kill",
+];
+
+/// Does `lower` say a program ended with a non-zero number: "exit code 3",
+/// "exited with 137", "exit status 1", "status=2/INVALIDARGUMENT"?
+fn nonzero_exit(lower: &str) -> bool {
+    for key in ["exit code", "exited with", "exit status", "status="] {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(key) {
+            let rest = &lower[from + i + key.len()..];
+            let rest = rest.trim_start_matches([' ', ':', '=']);
+            let rest = rest.strip_prefix("code ").unwrap_or(rest);
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() && digits.parse::<u64>().is_ok_and(|n| n != 0) {
+                return true;
+            }
+            from += i + key.len();
+        }
+    }
+    false
+}
+
+/// A Python traceback frame: `File "...", line N`.
+pub fn python_frame(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let t = lower.trim_start();
+    let Some(rest) = t.strip_prefix("file \"") else {
+        return false;
+    };
+    rest.split_once("\", line ")
+        .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The last line of a Python traceback: `package.SomeError: text` or
+/// `SomeException: text`, one dotted name with no spaces before the colon.
+fn exception_line(lower: &str) -> bool {
+    let Some((name, _)) = lower.trim_start().split_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        && (name.ends_with("error") || name.ends_with("exception"))
+}
+
+/// Does the text name a failure? A line from the error stream that does
+/// stays an error even when it names no level. Beyond the words in
+/// [`NEVER_DROP`] and [`FAILURE_WORDS`]: whole phrases (a port in use, too
+/// many open files, no route to host, a deadline exceeded), kill signals,
+/// `ECONN...` errors, the start of a stack trace, an out-of-memory kill and
+/// a non-zero exit number.
+pub fn names_a_failure(msg: &str) -> bool {
+    let lower = strip_ansi(msg).to_ascii_lowercase();
+    if NEVER_DROP
+        .iter()
+        .chain(FAILURE_WORDS)
+        .chain(FAILURE_PHRASES)
+        .any(|w| lower.contains(w))
+        || nonzero_exit(&lower)
+        || exception_line(&lower)
+    {
+        return true;
+    }
+    // Whole tokens, so "room" and "zoom" are not "oom".
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|t| {
+            matches!(t, "oom" | "died" | "terminated")
+                || t.starts_with("econn")
+                || t.starts_with("enotfound")
+        })
+}
+
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
 pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -232,25 +400,40 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     let transport = field(obj, "_TRANSPORT").unwrap_or_default();
     let identifier = field(obj, "SYSLOG_IDENTIFIER");
     let pid = field(obj, "_PID");
-    let about_unit = field(obj, "UNIT").or_else(|| field(obj, "USER_UNIT"));
-    let from_systemd = identifier.as_deref() == Some("systemd") || pid.as_deref() == Some("1");
+    // `UNIT=`, `USER_UNIT=` and `CONTAINER_NAME=` are written by the
+    // sender, so any local program can set them (FT-1369). They count only
+    // when journald's own `_`-fields (which a sender cannot set) show the
+    // real systemd or the real Docker daemon wrote the entry.
+    let about = trusted_unit(obj);
+    let container = trusted_container(obj);
     let kernel = transport == "kernel";
-    let (source, unit) = if kernel {
-        (Source::Kmsg, None)
-    } else if from_systemd && about_unit.is_some() {
-        (Source::Systemd, about_unit)
+    // `scope` says whose systemd the unit is: `system`, or `user:<uid>` for a
+    // user's own manager, which can run a unit named like a system one.
+    let (source, unit, scope) = if kernel {
+        (Source::Kmsg, None, None)
+    } else if let Some((u, scope)) = about {
+        (Source::Systemd, Some(u), Some(scope))
     } else {
-        (Source::Journal, field(obj, "_SYSTEMD_UNIT"))
+        let u = field(obj, "_SYSTEMD_UNIT");
+        let scope = u.is_some().then(|| "system".to_string());
+        (Source::Journal, u, scope)
     };
     let mut severity = Severity::from_syslog(priority);
+    let mut guessed = false;
     // A container's or service's own stdout: the line's own level word
     // wins over the stream's level (not for the kernel or systemd itself).
     let own_stream = !kernel
         && source == Source::Journal
-        && (field(obj, "CONTAINER_NAME").is_some()
-            || matches!(transport.as_str(), "stdout" | "stderr" | "journal"));
+        && (container.is_some() || matches!(transport.as_str(), "stdout" | "stderr" | "journal"));
     if own_stream && let Some(s) = level_word(&message) {
         severity = s;
+    } else if container.is_some() && severity == Severity::Error && !names_a_failure(&message) {
+        // The Docker journal driver logs every stderr line at error whatever
+        // it says (FT-1361). A line that names no level and no failure
+        // ("pack_3917 volt=[...]") is not an error. It is still forwarded,
+        // as info, and marked so the count of such lines stays visible.
+        severity = Severity::Info;
+        guessed = true;
     }
     let mut e = Event::new(
         device,
@@ -265,11 +448,15 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
             e = e.with_field("mount", cut(&path, 200));
         }
         e = e.with_unit(u);
+        if let Some(scope) = scope {
+            e = e.with_field("unit_scope", scope);
+        }
     }
-    if let Some(c) =
-        field(obj, "CONTAINER_NAME").filter(|c| !c.is_empty() && c.len() <= kora_core::wire::MAX_ID)
-    {
+    if let Some(c) = container.filter(|c| !c.is_empty() && c.len() <= kora_core::wire::MAX_ID) {
         e = e.with_container(c);
+    }
+    if guessed {
+        e = e.with_field("level_guess", "stream_error_no_level");
     }
     if let Some(i) = identifier {
         e = e.with_field("identifier", cut(&i, 128));
@@ -285,6 +472,117 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
         cursor: field(obj, "__CURSOR"),
         kernel,
     })
+}
+
+/// What the last lines of each container said about their level, so the
+/// lines of a traceback take the level of the line that opened it. The
+/// Docker log driver logs every stderr line as an error, and Home
+/// Assistant prints a `WARNING` followed by a traceback of bare lines: one
+/// warning is not a dozen errors. Bounded: at most [`TRACE_CONTAINERS`].
+#[derive(Debug, Default)]
+pub struct TraceContext {
+    /// container -> its previous line, if that line can still open or
+    /// continue a traceback.
+    last: std::collections::BTreeMap<String, Prev>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Prev {
+    /// Level of the line that opened the traceback.
+    level: Severity,
+    /// A traceback header was seen: its body is coming.
+    inside: bool,
+    /// The traceback's exception line was seen; a chain line or a new
+    /// header may still follow.
+    closed: bool,
+    /// When the previous line was logged.
+    time_ms: i64,
+}
+
+const TRACE_CONTAINERS: usize = 64;
+/// A traceback header borrows a level only from the line right before it,
+/// and each of its lines follows the one before within this gap.
+const TRACE_GAP_MS: i64 = 5_000;
+
+impl TraceContext {
+    /// Settle the level of a container line that has no level word of its
+    /// own, from the line that opened its traceback. Only the line right
+    /// before a traceback header opens it: any other line, or a gap of more
+    /// than a few seconds, clears the container's entry, so a crash that
+    /// follows an old warning keeps its own (error) level.
+    pub fn apply(&mut self, e: &mut Event) {
+        let Some(c) = e.container.clone() else {
+            return;
+        };
+        if e.source != Source::Journal {
+            return;
+        }
+        if let Some(s) = level_word(&e.message) {
+            // Only a warning or an error opens a traceback; an info or
+            // debug line before one is unrelated to it.
+            if s < Severity::Warning {
+                self.last.remove(&c);
+                return;
+            }
+            if self.last.len() >= TRACE_CONTAINERS && !self.last.contains_key(&c) {
+                self.last.clear();
+            }
+            self.last.insert(
+                c,
+                Prev {
+                    level: s,
+                    inside: false,
+                    closed: false,
+                    time_ms: e.time_ms,
+                },
+            );
+            return;
+        }
+        let Some(mut prev) = self.last.remove(&c) else {
+            return;
+        };
+        let gap = e.time_ms - prev.time_ms;
+        if !(0..=TRACE_GAP_MS).contains(&gap) {
+            return;
+        }
+        let msg = e.message.trim_end();
+        let blank = msg.trim().is_empty();
+        let head = msg.trim() == "Traceback (most recent call last):";
+        let chain = msg.starts_with("The above exception was the direct cause")
+            || msg.starts_with("During handling of the above exception");
+        let frame_or_body = python_frame(msg) || msg.starts_with([' ', '\t']) || chain || blank;
+        if !(head || prev.inside || (prev.closed && (blank || chain))) {
+            // Not a traceback line, or a body with no header before it: the
+            // previous line did not open one.
+            return;
+        }
+        // The exception line closes a traceback: not indented, after a body.
+        // It keeps its own level, so a crash is never hidden, and the entry
+        // stays "closed" for a blank line, a chain line or a new header.
+        let closing = prev.inside && !frame_or_body && !head;
+        prev.time_ms = e.time_ms;
+        if closing {
+            prev.inside = false;
+            prev.closed = true;
+        } else if blank && prev.closed {
+            // A blank line after the exception: still the same chain.
+        } else {
+            prev.inside = true;
+            prev.closed = false;
+        }
+        self.last.insert(c, prev);
+        if prev.level >= Severity::Error {
+            // The traceback of a real error is the error's own detail.
+            if e.severity < Severity::Error {
+                e.severity = Severity::Error;
+                e.fields.remove("level_guess");
+            }
+        } else if !closing && e.severity > prev.level {
+            e.severity = prev.level;
+            e.fields
+                .insert("level_guess".into(), "traceback_context".into());
+        }
+    }
 }
 
 /// The journalctl argv: follow, JSON, the files in `directory` when one
@@ -319,6 +617,8 @@ pub struct Journal {
     quiet: Quiet,
     /// Chatty lines counted into one summary per window (FT-874).
     rollup: Rollup,
+    /// Levels of the lines that opened each container's traceback.
+    trace: TraceContext,
 }
 
 impl Journal {
@@ -337,6 +637,7 @@ impl Journal {
             kmsg_live,
             quiet: Quiet::default(),
             rollup: Rollup::default(),
+            trace: TraceContext::default(),
         }
     }
 
@@ -398,9 +699,10 @@ impl Collector for Journal {
             // A summary is due once its window is over; journalctl blocks
             // between lines, so on a quiet box it may come with the next.
             flush_rollup(&mut self.rollup, sink, false);
-            let Some(entry) = parse_line(sink.device(), &line) else {
+            let Some(mut entry) = parse_line(sink.device(), &line) else {
                 continue;
             };
+            self.trace.apply(&mut entry.event);
             if let Some(c) = &entry.cursor {
                 self.cursor = Some(c.clone());
             }
@@ -533,6 +835,7 @@ mod mount_tests {
         // not a mount unit: no mount field
         let other = serde_json::json!({
             "MESSAGE": "boom", "SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "UNIT": "ssh.service",
+            "_SYSTEMD_UNIT": "init.scope",
         });
         let e = parse_line("DV-0", other.to_string().as_bytes())
             .unwrap()
@@ -551,7 +854,10 @@ mod level_tests {
             "SYSLOG_IDENTIFIER": "addon_example", "MESSAGE": msg,
         });
         if container {
+            // As the Docker daemon's journald log driver writes it.
             v["CONTAINER_NAME"] = "addon_example".into();
+            v["_COMM"] = "dockerd".into();
+            v["_SYSTEMD_UNIT"] = "docker.service".into();
         }
         parse_line("DV-0", v.to_string().as_bytes()).unwrap()
     }
@@ -638,6 +944,7 @@ mod level_tests {
             "PRIORITY": "3", "_TRANSPORT": "journal",
             "SYSLOG_IDENTIFIER": "hassio_supervisor",
             "CONTAINER_NAME": "hassio_supervisor", "MESSAGE": bytes,
+            "_COMM": "dockerd", "_SYSTEMD_UNIT": "docker.service",
         });
         let e = parse_line("DV-0", v.to_string().as_bytes()).unwrap();
         assert_eq!(e.event.severity, Severity::Info);
@@ -667,12 +974,13 @@ mod level_tests {
                 .severity,
             Severity::Error
         );
-        // No level word: the stream's level stands.
+        // No level word and no failure in the text: not an error (FT-1361),
+        // and the event says its level was a guess, so it stays countable.
+        let e = entry("journal", "3", true, "No matching connection for device");
+        assert_eq!(e.event.severity, Severity::Info);
         assert_eq!(
-            entry("journal", "3", true, "No matching connection for device")
-                .event
-                .severity,
-            Severity::Error
+            e.event.fields.get("level_guess").map(String::as_str),
+            Some("stream_error_no_level")
         );
     }
 

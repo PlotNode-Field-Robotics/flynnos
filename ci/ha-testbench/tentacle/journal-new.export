@@ -6,6 +6,8 @@ _TRANSPORT=journal
 PRIORITY=3
 SYSLOG_IDENTIFIER=homeassistant
 CONTAINER_NAME=homeassistant
+_COMM=dockerd
+_SYSTEMD_UNIT=docker.service
 MESSAGE=tb-journal core: Setup failed for integration example_fake (synthetic)
 
 __REALTIME_TIMESTAMP=@REALTIME@
@@ -16,6 +18,8 @@ _TRANSPORT=journal
 PRIORITY=4
 SYSLOG_IDENTIFIER=hassio_supervisor
 CONTAINER_NAME=hassio_supervisor
+_COMM=dockerd
+_SYSTEMD_UNIT=docker.service
 MESSAGE=tb-journal supervisor: synthetic warning from the testbench
 
 __REALTIME_TIMESTAMP=@REALTIME@

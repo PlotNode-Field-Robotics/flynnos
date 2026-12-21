@@ -395,7 +395,10 @@ impl Quiet {
         // is forwarded keeps its text as it was.
         let msg = e.message.trim_end_matches(TRAILING);
         if self.is_quiet_ssh_source(e, msg)
-            || self.is_warn_only_app(e)
+            // A line whose level was only guessed (an error stream line that
+            // named no level) is never dropped just for being from a
+            // warn-only app: it may be a real failure (FT-1361).
+            || (self.is_warn_only_app(e) && !e.fields.contains_key("level_guess"))
             || Self::is_ha_supervisor_routine(e, msg)
             || self.is_own_app_routine(e, msg)
         {
