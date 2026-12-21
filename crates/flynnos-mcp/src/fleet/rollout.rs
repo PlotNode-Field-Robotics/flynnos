@@ -218,12 +218,14 @@ impl Report {
     }
 }
 
-struct Ctx<'a> {
-    cfg: &'a Config,
-    flynn: &'a mut dyn Flynn,
-    clock: &'a dyn Clock,
-    v: &'a Verified,
-    state: &'a State,
+pub(super) struct Ctx<'a> {
+    pub(super) cfg: &'a Config,
+    pub(super) flynn: &'a mut dyn Flynn,
+    pub(super) clock: &'a dyn Clock,
+    pub(super) v: &'a Verified,
+    pub(super) state: &'a State,
+    /// This device is a Mac: health, put-back and logs use the launchd scripts.
+    pub(super) mac: bool,
 }
 
 /// The longest subject FlynnOS accepts.
@@ -311,7 +313,7 @@ fn save_ha_ask(cx: &mut Ctx, d: &Dev, have: &str, latest: &str, id: &str) -> Out
     }
 }
 
-fn clean(s: &str, max: usize) -> String {
+pub(super) fn clean(s: &str, max: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .take(max)
@@ -353,8 +355,11 @@ pub fn run_once(
                 blocked = true;
                 continue;
             };
+            let is_mac = state.pending(&id).is_some_and(|p| p.mac);
             let outcome = recover(cfg, flynn, clock, state, d);
-            let unresolved = !matches!(outcome, Outcome::Current);
+            // a laptop that is asleep or away is waiting, and holds nobody back
+            let unresolved = !matches!(outcome, Outcome::Current)
+                && !(is_mac && matches!(outcome, Outcome::Waiting(_)));
             if matches!(outcome, Outcome::Failed(_)) {
                 rep.halted = true;
             }
@@ -424,6 +429,7 @@ pub fn run_once(
             clock,
             v: &verified,
             state,
+            mac: false,
         };
         let outcome = update_device(&mut cx, d);
         let bad = matches!(outcome, Outcome::Failed(_));
@@ -449,7 +455,13 @@ pub fn run_once(
     rep
 }
 
-fn run(cx: &mut Ctx, d: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, RunErr> {
+pub(super) fn run(
+    cx: &mut Ctx,
+    d: &Dev,
+    cmd: &str,
+    why: &str,
+    limit_min: u32,
+) -> Result<Out, RunErr> {
     cx.flynn.run(d, cmd, why, limit_min)
 }
 
@@ -472,16 +484,36 @@ fn update_device(cx: &mut Ctx, d: &Dev) -> Outcome {
     match probe.kind {
         Kind::HaApp => ha_flow(cx, d),
         Kind::NixOs => nix_flow(cx, d, &probe),
+        Kind::Mac => super::mac::mac_flow(cx, d),
         Kind::Linux | Kind::Pikvm => std_flow(cx, d, &probe),
     }
 }
 
+/// The probe found no Tentacle. "Not installed" is said only when Kora does
+/// not hear one either: a device whose heartbeat reports a version has a
+/// Tentacle the updater simply cannot see, and that is a hand update (FT-1380).
+fn not_found(cx: &mut Ctx, d: &Dev) -> Outcome {
+    match cx.flynn.heartbeat(&d.id) {
+        Ok(Some(hb)) if !hb.version.trim().is_empty() => Outcome::Waiting(format!(
+            "needs a hand update: Kora hears Tentacle {} from {} ({}s ago), but the updater cannot find the program on it, so it cannot update it safely",
+            clean(&hb.version, 20),
+            d.name,
+            hb.age_s
+        )),
+        Ok(_) => Outcome::Skipped(
+            "no Tentacle installed here (and Kora hears none); not enrolling".into(),
+        ),
+        Err(e) => Outcome::Unreachable(format!(
+            "cannot tell whether a Tentacle is installed: cannot read Kora: {}",
+            clean(&e, 100)
+        )),
+    }
+}
+
 /// Is this device already on the release? `Some(outcome)` ends the work.
-fn already(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Option<Outcome> {
+pub(super) fn already(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Option<Outcome> {
     let Some(have) = probe.installed else {
-        return Some(Outcome::Skipped(
-            "no Tentacle installed here; not enrolling".into(),
-        ));
+        return Some(not_found(cx, d));
     };
     if have > cx.v.version {
         return Some(Outcome::Skipped(format!(
@@ -530,6 +562,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
             target: cx.v.version,
             prev: have,
             pikvm,
+            mac: false,
         },
     ) {
         return Outcome::Unreachable(format!("cannot record the install start: {e}"));
@@ -592,11 +625,15 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
 
 /// Put `have` back from `tentacle.prev` (which must be `have`). The pending
 /// record is cleared once that worked, or was refused as unsafe.
-fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> String {
+pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> String {
     let rb = run(
         cx,
         d,
-        &script::rollback(pikvm, have),
+        &if cx.mac {
+            super::mac::rollback(have)
+        } else {
+            script::rollback(pikvm, have)
+        },
         "tentacle update failed: restore tentacle.prev",
         5,
     );
@@ -643,6 +680,7 @@ fn recover(
         sha: Default::default(),
         install_sh: String::new(),
         dir: PathBuf::new(),
+        mac: Err("only the target version is used here".into()),
     };
     let mut cx = Ctx {
         cfg,
@@ -650,11 +688,13 @@ fn recover(
         clock,
         v: &stub,
         state,
+        mac: p.mac,
     };
+    let hcmd = health_cmd(&cx);
     let hl = match run(
         &mut cx,
         d,
-        &script::health(),
+        &hcmd,
         "tentacle update: settle an install left half done",
         2,
     ) {
@@ -687,10 +727,23 @@ fn recover(
     }
 }
 
+fn health_cmd(cx: &Ctx) -> String {
+    if cx.mac {
+        super::mac::health()
+    } else {
+        script::health()
+    }
+}
+
 /// Poll until the Tentacle is active, runs the release and Kora has a fresh
 /// heartbeat from it. `since`: the heartbeat must also be newer than this.
 /// `once`: look once, do not wait.
-fn check_health(cx: &mut Ctx, d: &Dev, since: Option<i64>, once: bool) -> Result<(), String> {
+pub(super) fn check_health(
+    cx: &mut Ctx,
+    d: &Dev,
+    since: Option<i64>,
+    once: bool,
+) -> Result<(), String> {
     check_health_for(cx, d, cx.v.version, since, once)
 }
 
@@ -704,7 +757,7 @@ fn check_health_for(
     let deadline = cx.clock.now_ms() + (cx.cfg.health_wait_s as i64) * 1000;
     let mut last: String;
     loop {
-        match run(cx, d, &script::health(), "tentacle update: health check", 2) {
+        match run(cx, d, &health_cmd(cx), "tentacle update: health check", 2) {
             Ok(o) => {
                 let h = script::parse_health(&o.stdout);
                 if !h.active {
@@ -745,11 +798,15 @@ fn check_health_for(
     }
 }
 
-fn ticket_failure(cx: &mut Ctx, d: &Dev, why: &str, restore: &str) {
+pub(super) fn ticket_failure(cx: &mut Ctx, d: &Dev, why: &str, restore: &str) {
     let logs = run(
         cx,
         d,
-        &script::logs(),
+        &if cx.mac {
+            super::mac::logs()
+        } else {
+            script::logs()
+        },
         "tentacle update failed: collect logs",
         2,
     )

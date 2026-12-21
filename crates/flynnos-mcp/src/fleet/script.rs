@@ -19,6 +19,8 @@ pub enum Kind {
     NixOs,
     /// A Home Assistant SSH session: the Tentacle is a Supervisor app.
     HaApp,
+    /// A Mac (launchd): see `mac.rs`.
+    Mac,
 }
 
 /// What `probe` found.
@@ -40,6 +42,7 @@ pub fn q(s: &str) -> String {
 pub fn probe() -> String {
     r#"PATH="$PATH:/run/current-system/sw/bin:/usr/local/bin"
 echo "arch=$(uname -m 2>/dev/null)"
+echo "os=$(uname -s 2>/dev/null)"
 [ -e /etc/NIXOS ] && echo nixos=1
 if command -v rw >/dev/null 2>&1 && command -v ro >/dev/null 2>&1; then echo pikvm=1; fi
 if command -v ha >/dev/null 2>&1; then echo ha=1; fi
@@ -51,7 +54,7 @@ echo "active=$(systemctl is-active tentacle 2>/dev/null | head -n 1)"
 
 pub fn parse_probe(out: &str) -> Result<Probe, String> {
     let mut arch = String::new();
-    let (mut nix, mut kvm, mut ha) = (false, false, false);
+    let (mut nix, mut kvm, mut ha, mut mac) = (false, false, false, false);
     let mut installed = None;
     let mut active = false;
     for l in out.lines() {
@@ -63,6 +66,7 @@ pub fn parse_probe(out: &str) -> Result<Probe, String> {
             "nixos" => nix = v == "1",
             "pikvm" => kvm = v == "1",
             "ha" => ha = v == "1",
+            "os" => mac = v.trim() == "Darwin",
             "tentacle" => {
                 installed = v.trim().strip_prefix("tentacle ").and_then(Version::parse);
             }
@@ -73,7 +77,9 @@ pub fn parse_probe(out: &str) -> Result<Probe, String> {
     if arch.is_empty() {
         return Err("the probe did not say the architecture".into());
     }
-    let kind = if nix {
+    let kind = if mac {
+        Kind::Mac
+    } else if nix {
         Kind::NixOs
     } else if kvm {
         Kind::Pikvm
@@ -384,6 +390,10 @@ mod tests {
         assert_eq!(p.kind, Kind::NixOs);
         let p = parse_probe("arch=aarch64\nha=1\ntentacle=\nactive=\n").unwrap();
         assert_eq!(p.kind, Kind::HaApp);
+        let p = parse_probe("arch=arm64\nos=Darwin\ntentacle=\nactive=\n").unwrap();
+        assert_eq!(p.kind, Kind::Mac);
+        let p = parse_probe("arch=x86_64\nos=Linux\ntentacle=tentacle 0.3.21\n").unwrap();
+        assert_eq!(p.kind, Kind::Linux);
         assert!(parse_probe("tentacle=x").is_err());
         assert_eq!(target_for("armv7l"), None);
     }

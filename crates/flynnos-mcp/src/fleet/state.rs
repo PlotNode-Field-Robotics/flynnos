@@ -10,6 +10,8 @@ pub struct Pending {
     pub target: Version,
     pub prev: Version,
     pub pikvm: bool,
+    /// A Mac (launchd, not systemd): settled and put back with the Mac scripts.
+    pub mac: bool,
 }
 
 pub struct State {
@@ -68,7 +70,13 @@ impl State {
                 "{} {} {}",
                 p.target,
                 p.prev,
-                if p.pikvm { "pikvm" } else { "linux" }
+                if p.mac {
+                    "mac"
+                } else if p.pikvm {
+                    "pikvm"
+                } else {
+                    "linux"
+                }
             ),
         )
         .map_err(|e| format!("pending file: {e}"))
@@ -80,11 +88,12 @@ impl State {
         let mut it = text.split_whitespace();
         let target = Version::parse(it.next()?)?;
         let prev = Version::parse(it.next()?)?;
-        let pikvm = it.next()? == "pikvm";
+        let kind = it.next()?;
         Some(Pending {
             target,
             prev,
-            pikvm,
+            pikvm: kind == "pikvm",
+            mac: kind == "mac",
         })
     }
 
@@ -219,10 +228,19 @@ mod tests {
             target: Version(0, 3, 22),
             prev: Version(0, 3, 21),
             pikvm: true,
+            mac: false,
         };
         assert!(s.pending("DV-5").is_none());
         s.set_pending("DV-5", &p).unwrap();
         assert_eq!(s.pending("DV-5"), Some(p));
+        let m = Pending {
+            pikvm: false,
+            mac: true,
+            ..p
+        };
+        s.set_pending("DV-7", &m).unwrap();
+        assert_eq!(s.pending("DV-7"), Some(m));
+        s.clear_pending("DV-7");
         assert_eq!(s.pending_devices(), ["DV-5"]);
         s.clear_pending("DV-5");
         assert!(s.pending_devices().is_empty());
