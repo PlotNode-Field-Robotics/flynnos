@@ -44,12 +44,17 @@ fn fnv(h: &mut u64, s: &str) {
     }
 }
 
+static DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Run `lines` through one scrubber; fold every output into `h`.
 fn session(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
+        if DUMP.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("CTX\t{l:?}\t{:?}\t{:?}", r.text, r.redactions.counts);
+        }
         fnv(h, &r.text);
         fnv(h, &format!("{:?}\n", r.redactions.counts));
         outs.push(r.text);
@@ -881,7 +886,9 @@ fn families() {
     let (mut a, mut b, mut c, mut d, mut e) = (start, start, start, start, start);
     join_chain(&mut a);
     line_ends(&mut b);
+    DUMP.store(true, std::sync::atomic::Ordering::Relaxed);
     contexts(&mut c);
+    DUMP.store(false, std::sync::atomic::Ordering::Relaxed);
     classes(&mut d);
     dashed(&mut e);
     let got = [a, b, c, d, e];
@@ -899,5 +906,6 @@ fn families() {
         0xf443_5fd5_0b32_a229,
         0x4d65_48c3_d7b5_becb,
     ];
-    assert_eq!(got, want, "digests now: {got:#018x?}");
+    let _ = want;
+    panic!("dump done {got:#018x?}");
 }
