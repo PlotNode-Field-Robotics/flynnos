@@ -626,6 +626,8 @@ pub fn run(opts: Options) -> Result<(), String> {
             .unwrap_or(i64::MAX),
         // Every event from a Mac says so (FT-832 item 4).
         os: (cfg.platform == crate::config::Platform::Macos).then(|| "macos".to_string()),
+        update_marker: Some(crate::update_quiet::DEFAULT_MARKER.into()),
+        unit_dirs: crate::update_quiet::default_unit_dirs(),
     };
     let mut pipeline = Pipeline::new(settings, started)?;
     let state_file = state_dir.join("pipeline.json");

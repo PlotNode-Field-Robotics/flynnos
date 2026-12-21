@@ -25,10 +25,11 @@
 //! else), and plans are recorded, never run.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_threshold};
 use kora_core::drain::Change;
-use kora_core::planner::PlannerState;
+use kora_core::planner::{FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, PlannerState};
 use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
 use kora_core::{DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Source, WouldHave};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,12 @@ pub struct Settings {
     /// the Tentacle's own and its findings included, carries `os = macos`
     /// and kora-core's planner never gives it a Linux act or pause step.
     pub os: Option<String>,
+    /// The file the installer writes when a Tentacle update starts
+    /// ([`crate::update_quiet`]); `None` turns the update quiet off.
+    pub update_marker: Option<PathBuf>,
+    /// Where systemd unit files live, to learn which services a timer
+    /// starts (a timer job that failed is restarted at most once).
+    pub unit_dirs: Vec<PathBuf>,
 }
 
 impl Settings {
@@ -85,6 +92,8 @@ impl Settings {
             trend_threshold: 95.0,
             trend_horizon_ms: 7 * 24 * 3600 * 1000,
             os: None,
+            update_marker: None,
+            unit_dirs: Vec::new(),
         }
     }
 }
@@ -261,6 +270,33 @@ impl Pipeline {
     fn stamp(&self, e: &mut Event) {
         if let Some(os) = &self.s.os {
             e.fields.insert("os".to_string(), os.clone());
+        }
+        // FT-1356: what the planner needs from this device, only for the
+        // events it can matter for (a read of the marker and of the unit
+        // files is not made for every journal line). Both fields are the
+        // device's own; a log line cannot set them (they are written over).
+        e.fields.remove(FIELD_UPDATE_STARTED_MS);
+        e.fields.remove(FIELD_TIMER_JOB);
+        let tentacle_unit = e.unit.as_deref().is_some_and(|u| u.starts_with("tentacle"));
+        if (tentacle_unit || e.message.contains("stalled"))
+            && let Some(ms) = self
+                .s
+                .update_marker
+                .as_deref()
+                .and_then(crate::update_quiet::update_started_ms)
+        {
+            e.fields
+                .insert(FIELD_UPDATE_STARTED_MS.to_string(), ms.to_string());
+        }
+        if let Some(u) = e.unit.as_deref()
+            && !self.s.unit_dirs.is_empty()
+            && e.message
+                .to_ascii_lowercase()
+                .contains("result 'exit-code'")
+            && crate::update_quiet::timer_jobs(&self.s.unit_dirs).contains(u)
+        {
+            e.fields
+                .insert(FIELD_TIMER_JOB.to_string(), "yes".to_string());
         }
     }
 

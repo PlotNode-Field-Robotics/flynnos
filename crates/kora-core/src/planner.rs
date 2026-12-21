@@ -59,6 +59,99 @@ pub struct PlanContext {
     pub checks: BTreeMap<String, bool>,
     /// Services running before a maintenance run (for flows).
     pub was_running: BTreeSet<String>,
+    /// The units that exist on this device, when the caller knows them
+    /// (FT-1354). When set, a step that changes a unit not in the set is
+    /// taken out of the plan. Unset, only the shape of the name is checked.
+    pub known_units: Option<BTreeSet<String>>,
+}
+
+/// The event field the Tentacle sets, while a fleet update is going on
+/// (FT-1356): when the installer started, unix ms. The Tentacle reads the
+/// marker the installer leaves and stamps it on the events it makes, so
+/// the Tentacle's own planner and Kora's planner see the same thing.
+pub const FIELD_UPDATE_STARTED_MS: &str = "update_started_ms";
+
+/// The event field the Tentacle sets (`yes`) on an event about a service
+/// that a systemd timer starts (FT-1356).
+pub const FIELD_TIMER_JOB: &str = "timer_job";
+
+/// How long after the installer started the update quiet lasts. The
+/// window ends by itself: a fault after it is reported as usual.
+pub const UPDATE_QUIET_MS: i64 = 10 * 60 * 1000;
+
+/// Unit suffixes systemd knows. A restart target must end in one.
+const UNIT_SUFFIXES: &[&str] = &[
+    ".service",
+    ".socket",
+    ".timer",
+    ".mount",
+    ".automount",
+    ".path",
+    ".target",
+    ".slice",
+    ".scope",
+    ".swap",
+    ".device",
+];
+
+/// Could this be the name of a systemd unit at all? `memory` (a metric) is
+/// not; `jellyfin.service` is (FT-1354).
+pub fn plausible_unit(name: &str) -> bool {
+    UNIT_SUFFIXES
+        .iter()
+        .any(|s| name.len() > s.len() && name.ends_with(s))
+}
+
+/// A unit systemd made on the fly for one job (`systemd-run`): it is gone
+/// once the job ends, so restarting it can only fail (FT-1356).
+pub fn transient_unit(name: &str) -> bool {
+    name.starts_with("run-")
+}
+
+/// Is a Tentacle update, started at `update_started_ms`, still going on at
+/// `now_ms`? It is for [`UPDATE_QUIET_MS`], and a start time in the far
+/// future (a skewed clock) counts for nothing.
+pub fn update_in_progress(update_started_ms: Option<i64>, now_ms: i64) -> bool {
+    update_started_ms.is_some_and(|t| {
+        now_ms >= t.saturating_sub(60_000) && now_ms < t.saturating_add(UPDATE_QUIET_MS)
+    })
+}
+
+/// FT-1356: is this event the noise a Tentacle update makes? Only two
+/// things, and only for the update window:
+/// - a `collector_stalled` event (the new process is warming up), and
+/// - a `unit_failed` event for a `tentacle*` unit whose result is a stop
+///   timeout or a kill (`'timeout'`, `'signal'`): the old process being
+///   replaced. A Tentacle that fails with its own exit code, and any other
+///   unit, still gets its plan.
+pub fn quiet_for_update(playbook_id: &str, e: &Event) -> bool {
+    match playbook_id {
+        "collector_stalled" => true,
+        "unit_failed" => {
+            let tentacle = e.unit.as_deref().is_some_and(|u| u.starts_with("tentacle"));
+            let m = e.message.to_ascii_lowercase();
+            tentacle && (m.contains("result 'timeout'") || m.contains("result 'signal'"))
+        }
+        _ => false,
+    }
+}
+
+/// Does a playbook change a unit (so a restart plan would be wrong for a
+/// transient unit)?
+fn changes_units(pb: &Playbook) -> bool {
+    pb.pause.iter().chain(&pb.remedy).any(|t| {
+        UNIT_VERBS.contains(&t.verb.as_str())
+            || (t.verb == "pause" && t.args.first().is_some_and(|k| k == "unit"))
+    })
+}
+
+/// FT-1356: did a timer job fail on its own error? Such a job fails the
+/// same way when run again, so one restart is all it gets.
+fn own_error_timer_job(e: &Event) -> bool {
+    e.field(FIELD_TIMER_JOB) == Some("yes")
+        && e.message
+            .to_ascii_lowercase()
+            .contains("result 'exit-code'")
 }
 
 /// Unit name prefixes no plan may restart, start, stop, reset or pause.
@@ -147,6 +240,11 @@ pub enum SuppressReason {
     },
     /// Already escalated; waiting for it to be resolved.
     Escalated,
+    /// The event is about a transient `run-*` unit that is gone (FT-1356).
+    TransientUnit,
+    /// A Tentacle update is going on and this is the noise it makes
+    /// (FT-1356).
+    Updating,
     /// The planner already remembers [`MAX_TRACKS`] keys and none is idle,
     /// so this new key was refused rather than forgetting a live one.
     /// Treat it as a warning: something is flooding distinct keys.
@@ -250,10 +348,34 @@ impl Planner {
                 continue;
             }
             let key = plan_key(pb, event);
+            if event.unit.as_deref().is_some_and(transient_unit) && changes_units(pb) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::TransientUnit,
+                });
+                continue;
+            }
+            let started = event
+                .field(FIELD_UPDATE_STARTED_MS)
+                .and_then(|v| v.parse::<i64>().ok());
+            if update_in_progress(started, ctx.now_ms) && quiet_for_update(&pb.id, event) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::Updating,
+                });
+                continue;
+            }
+            let max_tries = if changes_units(pb) && own_error_timer_job(event) {
+                pb.max_tries.min(1)
+            } else {
+                pb.max_tries
+            };
             let tk = track_key(&pb.id, &key);
             let track = self.state.tracks.get(&tk).copied();
             if let Some(t) = track {
-                if t.tries > pb.max_tries {
+                if t.tries > max_tries {
                     out.suppressed.push(Suppressed {
                         playbook: pb.id.clone(),
                         key,
@@ -280,9 +402,20 @@ impl Planner {
                 continue;
             }
             let tries = track.map_or(0, |t| t.tries);
-            let escalated = tries >= pb.max_tries;
+            let escalated = tries >= max_tries;
             let next = tries.saturating_add(1);
-            let plan = build_plan(pb, &self.flows, event, ctx, &key, next, escalated);
+            let plan = build_plan(
+                pb,
+                &self.flows,
+                event,
+                ctx,
+                &Try {
+                    key: &key,
+                    attempt: next,
+                    escalated,
+                    max_tries,
+                },
+            );
             self.state.tracks.insert(
                 tk,
                 Track {
@@ -351,15 +484,27 @@ pub fn plan_key(pb: &Playbook, event: &Event) -> String {
     event.fingerprint.clone()
 }
 
+/// Which try of a key a plan is.
+struct Try<'a> {
+    key: &'a str,
+    attempt: u32,
+    escalated: bool,
+    max_tries: u32,
+}
+
 fn build_plan(
     pb: &Playbook,
     flows: &BTreeMap<String, Flow>,
     event: &Event,
     ctx: &PlanContext,
-    key: &str,
-    attempt: u32,
-    escalated: bool,
+    t: &Try<'_>,
 ) -> WouldHave {
+    let Try {
+        key,
+        attempt,
+        escalated,
+        max_tries,
+    } = *t;
     let mut blocked = Vec::new();
     let mut notes = Vec::new();
 
@@ -415,6 +560,36 @@ fn build_plan(
             }
         }
     }
+    // FT-1354: a step that changes a unit must name one. A metric such as
+    // `memory`, or a unit this device does not have, is taken out of the
+    // plan (with its `verify:unit_active` for the same name), and the plan
+    // says so; if nothing is left it only records.
+    let bad: BTreeSet<String> = actions
+        .iter()
+        .filter_map(changed_unit)
+        .filter(|u| !plausible_unit(u) || ctx.known_units.as_ref().is_some_and(|k| !k.contains(*u)))
+        .map(str::to_string)
+        .collect();
+    if !bad.is_empty() {
+        let before = actions.len();
+        actions.retain(|s| {
+            let target = changed_unit(s).or_else(|| {
+                (s.verb == "verify" && s.args.first().is_some_and(|k| k == "unit_active"))
+                    .then(|| s.args.get(1).map(String::as_str))
+                    .flatten()
+            });
+            !target.is_some_and(|t| bad.contains(t))
+        });
+        for u in &bad {
+            blocked.push(format!("{u} is not a known unit; no restart planned"));
+        }
+        let removed = before - actions.len();
+        notes.push(format!("{removed} unit steps removed: report only"));
+        if actions.iter().all(|s| s.verb == "verify") {
+            actions.retain(|s| s.verb != "verify");
+            actions.push(Step::new("record", &[pb.id.as_str()]));
+        }
+    }
     for step in &actions {
         if let Some(u) = changed_unit(step)
             && unit_never_touched(u)
@@ -423,10 +598,7 @@ fn build_plan(
         }
     }
     if escalated {
-        notes.push(format!(
-            "tried {} times without a fix; escalating",
-            pb.max_tries
-        ));
+        notes.push(format!("tried {max_tries} times without a fix; escalating"));
     }
 
     let id = hash::id(
