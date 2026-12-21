@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, Window};
 use kora_core::{Event, Severity, Source};
 use tentacle::pipeline::{Out, Pipeline, Settings};
-use tentacle::planned_marker::{Owner, read};
+use tentacle::planned_marker::{Owner, read, read_any};
 use tentacle::probe::{Facts, ProbeCfg, Prober};
 
 const T0: i64 = 1_797_000_000_000;
@@ -86,6 +86,26 @@ fn a_marker_that_not_only_root_could_have_written_is_not_believed() {
     let link = d.join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(read(&link, mine, now).is_none());
+    // a link to a perfectly good file is still refused (opened with
+    // O_NOFOLLOW), and so is one swapped in for the marker
+    let good = write_marker(&d, &w.to_text(), 0o644);
+    assert!(read(&good, mine, now).is_some());
+    let moved = d.join("moved");
+    std::fs::rename(&good, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &good).unwrap();
+    assert!(read(&good, mine, now).is_none());
+    assert!(read_any(&good, mine).is_none());
+    // a folder that is a link to a good folder is no folder
+    let real_dir = tmp("realdir");
+    write_marker(&real_dir, &w.to_text(), 0o644);
+    let dir_link = d.join("dirlink");
+    std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+    assert!(read(&dir_link.join("tentacle-planned"), mine, now).is_none());
+    // a pipe where the marker should be does not hold the reader
+    let fifo = d.join("fifo");
+    let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    assert!(read(&fifo, mine, now).is_none());
     // a folder anyone can write to
     let open = tmp("open");
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -307,4 +327,91 @@ fn a_unit_still_failed_when_the_work_ends_is_said_again() {
     );
     // and only once
     assert!(events(&p.tick(end + MIN)).is_empty());
+}
+
+/// The same pipeline after a restart: a new one, given the saved state as
+/// the Tentacle reads it back from its state file.
+fn restarted(old: &Pipeline, d: &Path, marker: &Path) -> Pipeline {
+    let json = serde_json::to_vec(&old.state().unwrap()).unwrap();
+    let mut p = pipe(d, Some(marker));
+    let problems = p.restore(serde_json::from_slice(&json).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    p
+}
+
+#[test]
+fn what_planned_work_kept_quiet_is_still_looked_at_after_a_restart() {
+    // the update restarts the Tentacle itself, so the list must survive
+    let d = tmp("restart");
+    let end = T0 + 10 * MIN;
+    let w = window("update", &["failed.service"], T0, end);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    let now = T0 + 2 * MIN;
+    let o = feed(&mut p, timeout_lines("failed.service", now), now);
+    assert!(!plan_of(&o, "unit_failed"));
+    let mut p = restarted(&p, &d, &m);
+    assert!(events(&p.tick(end - MIN)).is_empty());
+    let late = p.tick(end + 1);
+    let again = events(&late);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].unit.as_deref(), Some("failed.service"));
+    assert!(plan_of(&late, "unit_failed"));
+    // and once only, even across another restart
+    let mut p = restarted(&p, &d, &m);
+    assert!(events(&p.tick(end + MIN)).is_empty());
+}
+
+#[test]
+fn a_stall_the_work_made_is_said_again_if_it_is_still_stalled_at_the_end() {
+    let d = tmp("stall-end");
+    let end = T0 + 10 * MIN;
+    let w = window("update", &["tentacle.service"], T0, end);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    let o = p.process(stall(T0 + 2 * MIN), T0 + 2 * MIN);
+    assert!(!plan_of(&o, "collector_stalled"));
+    // across a restart too
+    let mut p = restarted(&p, &d, &m);
+    assert!(events(&p.tick(end - MIN)).is_empty());
+    let late = p.tick(end + 1);
+    let again = events(&late);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].field("collector"), Some("systemd"));
+    assert_eq!(again[0].field(FIELD_AFTER_WINDOW), Some("yes"));
+    assert!(plan_of(&late, "collector_stalled"), "and planned");
+    assert!(events(&p.tick(end + MIN)).is_empty(), "once");
+}
+
+#[test]
+fn a_stall_that_cleared_by_itself_is_not_said_again() {
+    let d = tmp("stall-gone");
+    let end = T0 + 10 * MIN;
+    let w = window("update", &["tentacle.service"], T0, end);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    p.process(stall(T0 + 2 * MIN), T0 + 2 * MIN);
+    let back = Event::new(
+        "DV-0",
+        Source::App,
+        T0 + 5 * MIN,
+        Severity::Notice,
+        "collector systemd running again",
+    )
+    .with_field("collector", "systemd");
+    p.process(back, T0 + 5 * MIN);
+    assert!(events(&p.tick(end + 1)).is_empty());
+    // a log line that only says so does not clear it
+    let mut p = pipe(&d, Some(&m));
+    p.process(stall(T0 + 2 * MIN), T0 + 2 * MIN);
+    let fake = Event::new(
+        "DV-0",
+        Source::Journal,
+        T0 + 5 * MIN,
+        Severity::Notice,
+        "collector systemd running again",
+    )
+    .with_field("collector", "systemd");
+    p.process(fake, T0 + 5 * MIN);
+    assert_eq!(events(&p.tick(end + 1)).len(), 1);
 }

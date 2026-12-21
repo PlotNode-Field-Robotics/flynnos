@@ -137,6 +137,11 @@ pub struct PipelineState {
     pub rarity: Rarity,
     /// Planner cooldowns and tries.
     pub planner: PlannerState,
+    /// What planned work kept quiet, to be looked at when it ends
+    /// (FT-1367). The work itself restarts the Tentacle, so this must
+    /// survive a restart.
+    #[serde(default)]
+    pub deferred: Vec<Deferred>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,8 +207,8 @@ pub struct Pipeline {
 }
 
 /// An event that planned work explained, and when that work ends.
-#[derive(Debug, Clone)]
-struct Deferred {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Deferred {
     event: Event,
     end_ms: i64,
 }
@@ -302,6 +307,7 @@ impl Pipeline {
         if let Err(e) = self.planner.set_state(st.planner) {
             problems.push(format!("planner state dropped: {e}"));
         }
+        self.deferred = st.deferred.into_iter().take(MAX_DEFERRED).collect();
         problems
     }
 
@@ -313,6 +319,7 @@ impl Pipeline {
             drain: self.drain.to_json().map_err(|e| e.to_string())?,
             rarity: self.rarity.clone(),
             planner: self.planner.state().clone(),
+            deferred: self.deferred.clone(),
         })
     }
 
@@ -426,6 +433,7 @@ impl Pipeline {
         if stripped.len() != e.message.len() {
             e.message = stripped.to_string();
         }
+        self.forget_recovered(&e);
         self.mark_stop_timeout(&mut e, now_ms);
         self.mark_clean_removal(&mut e, now_ms);
         let sample = e.fields.contains_key("sample");
@@ -638,12 +646,16 @@ impl Pipeline {
         // FT-1367: what planned work kept quiet is looked at again when
         // the work ends
         if planned.suppressed.iter().any(|s| {
-            s.playbook == "unit_failed" && matches!(s.reason, SuppressReason::Planned { .. })
+            (s.playbook == "unit_failed" || s.playbook == "collector_stalled")
+                && matches!(s.reason, SuppressReason::Planned { .. })
         }) && let Some(w) = e
             .field(FIELD_PLANNED)
             .and_then(|v| Window::from_field(v, &e.device))
             && self.deferred.len() < MAX_DEFERRED
-            && !self.deferred.iter().any(|d| d.event.unit == e.unit)
+            && !self
+                .deferred
+                .iter()
+                .any(|d| d.event.unit == e.unit && d.event.field("collector") == e.field("collector"))
         {
             self.deferred.push(Deferred {
                 event: e.clone(),
@@ -653,6 +665,20 @@ impl Pipeline {
         for wh in planned.plans {
             self.stats.would_haves += 1;
             outs.push(Out::WouldHave(wh));
+        }
+    }
+
+    /// A collector that says it runs again no longer needs a look at the end
+    /// of the window. Only the Tentacle's own line counts (not a log line).
+    fn forget_recovered(&mut self, e: &Event) {
+        if e.source == Source::App
+            && e.unit.is_none()
+            && e.message.contains("running again")
+            && let Some(c) = e.field("collector")
+        {
+            let c = c.to_string();
+            self.deferred
+                .retain(|d| !(d.event.unit.is_none() && d.event.field("collector") == Some(c.as_str())));
         }
     }
 
@@ -671,14 +697,19 @@ impl Pipeline {
         };
         for d in due {
             let mut e = d.event;
-            let Some(unit) = e.unit.clone() else { continue };
-            // only what is still true: asked of this device, never assumed
-            let still = self
-                .s
-                .prober
-                .as_ref()
-                .and_then(|p| p.answer(&format!("unit_failed:{unit}"), now_ms))
-                == Some(true);
+            // only what is still true. A unit is asked of this device, never
+            // assumed; a collector is still stalled when no "running again"
+            // arrived (that line drops it from the list, see `process`).
+            let still = match e.unit.clone() {
+                Some(unit) => {
+                    self.s
+                        .prober
+                        .as_ref()
+                        .and_then(|p| p.answer(&format!("unit_failed:{unit}"), now_ms))
+                        == Some(true)
+                }
+                None => e.field("collector").is_some(),
+            };
             if !still {
                 continue;
             }

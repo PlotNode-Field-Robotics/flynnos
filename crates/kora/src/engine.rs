@@ -55,6 +55,11 @@ struct Saved {
     /// The unit lists devices told her (FT-1367); they age by themselves.
     #[serde(default)]
     units: DeviceUnits,
+    /// Silence plans that planned work is holding back: device to
+    /// (incident, end of the work). The updates restart ARCADE's own
+    /// services too, so this must survive a restart (FT-1367).
+    #[serde(default)]
+    held_silence: BTreeMap<String, (String, i64)>,
 }
 
 #[derive(Debug, Default)]
@@ -161,11 +166,13 @@ impl Engine {
     pub fn open(cfg: EngineCfg, store: Store, planner: Planner) -> Engine {
         let mut planner = planner;
         let mut units = DeviceUnits::default();
+        let mut held_silence = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
             }
             units = saved.units;
+            held_silence = saved.held_silence;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -196,7 +203,7 @@ impl Engine {
             empty: DependencyMap::default(),
             units,
             windows: Vec::new(),
-            held_silence: BTreeMap::new(),
+            held_silence,
             incidents,
             cross: BTreeMap::new(),
             would_haves,
@@ -906,6 +913,7 @@ impl Engine {
         let saved = Saved {
             planner: Some(self.planner.state().clone()),
             units: self.units.clone(),
+            held_silence: self.held_silence.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

@@ -270,7 +270,10 @@ impl Window {
             }
             // the Tentacle of this device is being replaced
             "heartbeat_missing" => {
-                RESTARTS_TENTACLE.contains(&self.what.as_str())
+                // a reboot (device work that names no unit) silences the
+                // device as well
+                (RESTARTS_TENTACLE.contains(&self.what.as_str())
+                    || (self.what == "device_job" && self.units.is_empty()))
                     && (self.device.is_empty() || self.device == e.device)
             }
             _ => false,

@@ -165,3 +165,31 @@ fn a_reboot_that_drops_the_connection_is_restarting_not_an_error() {
     let (v, err) = r.call("device", run("uptime"));
     assert!(err && v["error"]["trouble"] == "connection_broke", "{v}");
 }
+
+#[test]
+fn a_reboot_is_planned_work_for_kora_and_other_commands_are_not() {
+    let r = rig();
+    let dir = std::env::temp_dir().join(format!("planned-reboot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let r = Rig {
+        core: r.core.with_planned_dir(Some(dir.clone())),
+        ..r
+    };
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    // an ordinary command registers nothing
+    r.ok("device", run("uptime"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // a reboot says so before it is sent, with an end
+    *r.fake.drops.lock().unwrap() = true;
+    r.ok("device", run("sudo reboot"));
+    let text = std::fs::read_to_string(dir.join("DV-1-device_job.window")).unwrap();
+    let w = kora_core::planned::Window::parse(&text).unwrap();
+    assert_eq!((w.what.as_str(), w.who.as_str()), ("device_job", "device-tool"));
+    assert_eq!(w.device, "DV-1");
+    assert!(w.units.is_empty());
+    assert_eq!(w.end_ms - w.start_ms, 10 * 60_000);
+    // nothing else was left in the folder
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

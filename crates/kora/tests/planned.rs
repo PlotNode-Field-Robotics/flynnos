@@ -319,3 +319,47 @@ fn a_folder_anyone_can_write_to_is_not_believed() {
     kora.tick(T0 + 4 * MIN, None);
     assert_eq!(silence_plans(&kora), 1);
 }
+
+#[test]
+fn a_held_silence_survives_a_restart_of_kora() {
+    // updates restart ARCADE's own services, Kora's too
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 12 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    assert_eq!(silence_plans(&kora), 0);
+    drop(kora);
+    let kora = open(t.path());
+    kora.tick(T0 + 8 * MIN, None);
+    assert_eq!(silence_plans(&kora), 0, "still inside the window");
+    kora.tick(T0 + 13 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "planned after the end");
+    kora.tick(T0 + 14 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "once");
+    // and not again after another restart
+    drop(kora);
+    let kora = open(t.path());
+    kora.tick(T0 + 15 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1);
+}
+
+#[test]
+fn a_reboot_from_the_device_tool_holds_the_silence_then_plans_it() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    // what the device tool writes for `sudo reboot`: device work, no unit
+    let w = Window {
+        who: "device-tool".into(),
+        what: "device_job".into(),
+        device: "DV-13".into(),
+        units: Vec::new(),
+        start_ms: T0,
+        end_ms: T0 + 10 * MIN,
+    };
+    put(t.path(), "DV-13-device_job.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    let inc = kora.incidents_view(true, "real", 10, T0 + 4 * MIN);
+    assert_eq!(inc["incidents"][0]["kind"], "silence", "{inc}");
+    assert_eq!(silence_plans(&kora), 0, "held while it reboots");
+    kora.tick(T0 + 11 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "still silent at the end: planned");
+}

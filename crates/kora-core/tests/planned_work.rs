@@ -220,3 +220,42 @@ fn only_the_listed_windows_count() {
     assert!(explained_by([&b], "collector_stalled", &e, T0).is_none());
     assert!(explained_by([&a], "unit_failed", &e, T0).is_none());
 }
+
+fn silence() -> Event {
+    Event::new(
+        DEV,
+        Source::App,
+        T0,
+        Severity::Critical,
+        "heartbeat missing: the Tentacle stopped sending heartbeats",
+    )
+    .with_field("quiet_s", "240")
+    .with_field("interval_s", "60")
+}
+
+#[test]
+fn a_reboot_from_the_device_tool_explains_the_silence_and_nothing_else_of_it() {
+    // device work that names no unit (what `plan_reboot` writes)
+    let c = ctx(T0, vec![window("device_job", &[])]);
+    assert_eq!(
+        why(&silence(), &c, "heartbeat_missing"),
+        Some(SuppressReason::Planned {
+            who: "fleet-updater".into(),
+            what: "device_job".into()
+        })
+    );
+    assert!(plan_of(&silence(), &c, "heartbeat_missing").is_none());
+    // device work on named units does not make the device silent
+    let c = ctx(T0, vec![window("device_job", &["a.service"])]);
+    assert!(plan_of(&silence(), &c, "heartbeat_missing").is_some());
+    // and a reboot is no excuse for a unit that failed on its own
+    let c = ctx(T0, vec![window("device_job", &[])]);
+    assert!(plan_of(&crash("a.service"), &c, "unit_failed").is_some());
+    // another device's reboot quiets nothing here
+    let mut other = window("device_job", &[]);
+    other.device = "DV-9".into();
+    assert!(plan_of(&silence(), &ctx(T0, vec![other]), "heartbeat_missing").is_some());
+    // after the end it is planned
+    let c = ctx(T0 + 10 * 60_000, vec![window("device_job", &[])]);
+    assert!(plan_of(&silence(), &c, "heartbeat_missing").is_some());
+}
