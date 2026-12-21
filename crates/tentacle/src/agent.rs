@@ -47,6 +47,59 @@ fn log(msg: &str) {
     eprintln!("tentacle: {msg}");
 }
 
+/// After a stop request the Tentacle takes queued events for at most this
+/// long, then saves its cursors and exits (FT-1264). What it leaves in the
+/// queue is read again on the next start: the journal and kernel cursors
+/// only move past events that were taken.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
+
+/// If the orderly shutdown has not finished this long after the stop
+/// request, a guard thread flushes the spool (if it can) and exits, so the
+/// process always ends inside the unit's `TimeoutStopSec=20`.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
+
+/// The most time one pass of the main loop spends taking events, so a flood
+/// never keeps it from looking at the stop flag.
+const LOOP_DRAIN: Duration = Duration::from_millis(500);
+
+/// Exit the process if the shutdown after `stop` outlasts [`SHUTDOWN_GRACE`].
+/// `done` is set when `run` finishes.
+fn spawn_stop_guard(
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    spool: Option<Arc<Mutex<Spool>>>,
+    grace: Duration,
+) {
+    let _ = std::thread::Builder::new()
+        .name("tentacle-stop-guard".into())
+        .spawn(move || {
+            let tick = Duration::from_millis(100);
+            while !stop.load(Ordering::Relaxed) {
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(tick);
+            }
+            let began = std::time::Instant::now();
+            while began.elapsed() < grace {
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(tick);
+            }
+            log(&format!(
+                "shutdown took more than {}s; flushing the spool and exiting now",
+                grace.as_secs()
+            ));
+            if let Some(sp) = &spool
+                && let Ok(mut s) = sp.try_lock()
+            {
+                s.sync();
+            }
+            std::process::exit(0);
+        });
+}
+
 enum Sinks {
     Live {
         spool: Arc<Mutex<Spool>>,
@@ -684,6 +737,16 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
     drop(tx);
 
+    let done = Arc::new(AtomicBool::new(false));
+    spawn_stop_guard(
+        Arc::clone(&stop),
+        Arc::clone(&done),
+        match &sinks {
+            Sinks::Live { spool, .. } => Some(Arc::clone(spool)),
+            Sinks::File(_) => None,
+        },
+        SHUTDOWN_GRACE,
+    );
     let notify = Notify::from_env();
     notify.ready(&format!(
         "{} collectors, {} mode",
@@ -778,7 +841,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
     notify.stopping();
     // Take what is already queued, then close every window.
-    lp.drain_now(&rx, &mut pipeline, &mut sinks);
+    if !lp.drain_now(&rx, &mut pipeline, &mut sinks, SHUTDOWN_DRAIN) {
+        log("stop: events still queued; they are read again on the next start");
+    }
     for o in pipeline.flush(now_ms()) {
         sinks.put(&o);
     }
@@ -790,6 +855,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         sinks.sync();
     }
     log("stopped");
+    done.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -848,21 +914,38 @@ impl Loop {
             Ok(raw) => self.take(raw, pipeline, sinks),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         }
+        let until = std::time::Instant::now() + LOOP_DRAIN;
         for _ in 0..1000 {
             match rx.try_recv() {
                 Ok(raw) => self.take(raw, pipeline, sinks),
                 Err(_) => break,
             }
+            if std::time::Instant::now() >= until {
+                break;
+            }
         }
     }
 
-    fn drain_now(&mut self, rx: &Receiver<Raw>, pipeline: &mut Pipeline, sinks: &mut Sinks) {
+    /// Take what is queued, for at most `limit` (a flood must not hold up
+    /// the stop). True when the queue was emptied.
+    fn drain_now(
+        &mut self,
+        rx: &Receiver<Raw>,
+        pipeline: &mut Pipeline,
+        sinks: &mut Sinks,
+        limit: Duration,
+    ) -> bool {
+        let until = std::time::Instant::now() + limit;
         for _ in 0..10_000 {
             match rx.try_recv() {
                 Ok(raw) => self.take(raw, pipeline, sinks),
-                Err(_) => break,
+                Err(_) => return true,
+            }
+            if std::time::Instant::now() >= until {
+                return false;
             }
         }
+        false
     }
 
     fn save_cursors(&mut self, dir: &Path) {

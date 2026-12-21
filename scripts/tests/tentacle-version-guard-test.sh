@@ -54,5 +54,23 @@ git reset -q --hard "$base"
 echo c > crates/tentacle/tests/t.rs && echo c > crates/tentacle/README.md && git add -A && git commit -qm tests
 bash "$S" "$base" > /dev/null 2>&1 || no "tests and markdown need no bump"
 
+# 7. the Home Assistant app bundles the Tentacle (FT-1287): a bump needs an app bump
+git reset -q --hard "$base"
+mkdir -p addons/tentacle
+printf 'name: App\nversion: "0.1.7"\nslug: x\n' > addons/tentacle/config.yaml
+git add -A && git commit -qm app && baseapp=$(git rev-parse HEAD)
+sed -i.bak 's/1.2.3/1.2.4/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak
+git commit -qam bump-only
+bash "$S" "$baseapp" > /dev/null 2>&1 && no "a Tentacle bump without an app bump must fail"
+sed -i.bak 's/"0.1.7"/"0.1.8"/' addons/tentacle/config.yaml && rm addons/tentacle/config.yaml.bak
+git commit -qam app-bump
+bash "$S" "$baseapp" > /dev/null 2>&1 || no "a Tentacle bump with an app bump must pass"
+sed -i.bak 's/"0.1.8"/"0.1.10"/' addons/tentacle/config.yaml && rm addons/tentacle/config.yaml.bak
+git commit -qam app-ten
+bash "$S" "$baseapp" > /dev/null 2>&1 || no "app 0.1.7 to 0.1.10 must pass (a version sort)"
+sed -i.bak 's/"0.1.10"/"0.1.6"/' addons/tentacle/config.yaml && rm addons/tentacle/config.yaml.bak
+git commit -qam app-down
+bash "$S" "$baseapp" > /dev/null 2>&1 && no "a lower app version must fail"
+
 [ "$fail" -eq 0 ] && echo "tentacle-version-guard-test: ok"
 exit "$fail"

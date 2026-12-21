@@ -981,6 +981,84 @@ fn out_mode_binary_ends_cleanly_on_sigterm() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FT-1264: a Tentacle that is busy (a journal that never stops talking)
+/// still exits soon after SIGTERM, well inside the unit's TimeoutStopSec=20,
+/// and says it stopped. The journal is a fake `journalctl` that prints
+/// synthetic lines as fast as it can.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_tentacle_exits_soon_after_sigterm() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("busy-stop");
+    let fake = dir.join("fake-journalctl");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nwhile :; do\n  echo '{\"MESSAGE\":\"synthetic flood line\",\"PRIORITY\":\"3\",\"__REALTIME_TIMESTAMP\":\"1797000000000000\",\"__CURSOR\":\"s=synthetic\",\"SYSLOG_IDENTIFIER\":\"flood\",\"_TRANSPORT\":\"journal\"}'\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut toml = format!(
+        "device = \"DV-0\"\nstate_dir = \"{}\"\nlog_dir = \"{}\"\n[collectors.journal]\njournalctl = \"{}\"\n",
+        dir.join("state").display(),
+        dir.join("log").display(),
+        fake.display()
+    );
+    for name in tentacle::config::Collectors::NAMES
+        .iter()
+        .filter(|n| **n != "journal")
+    {
+        toml.push_str(&format!("[collectors.{name}]\nenabled = false\n"));
+    }
+    let conf = dir.join("tentacle.toml");
+    std::fs::write(&conf, toml).unwrap();
+    let errlog = dir.join("stderr.txt");
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_tentacle"))
+        .arg("--config")
+        .arg(&conf)
+        .env_remove("NOTIFY_SOCKET")
+        .stderr(std::fs::File::create(&errlog).unwrap())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(20) {
+        if std::fs::read_to_string(&errlog).is_ok_and(|t| t.contains("started:")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // let the flood build up
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let stop_at = std::time::Instant::now();
+    #[allow(unsafe_code)]
+    // SAFETY: kill(2) on our own child's pid.
+    unsafe {
+        libc::kill(c.id() as i32, libc::SIGTERM);
+    }
+    let mut status = None;
+    while stop_at.elapsed() < std::time::Duration::from_secs(12) {
+        if let Some(s) = c.try_wait().unwrap() {
+            status = Some(s);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let took = stop_at.elapsed();
+    let exited = status.is_some();
+    let status = match status {
+        Some(s) => s,
+        None => {
+            let _ = c.kill();
+            c.wait().unwrap()
+        }
+    };
+    let log = std::fs::read_to_string(&errlog).unwrap_or_default();
+    assert!(exited, "still running {took:?} after SIGTERM:\n{log}");
+    assert!(status.success(), "{status:?}\n{log}");
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}\n{log}");
+    assert!(log.contains("tentacle: stopped"), "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- FT-825: key_file and `tentacle keygen` ----------
 
 fn names_in(dir: &std::path::Path) -> Vec<String> {
