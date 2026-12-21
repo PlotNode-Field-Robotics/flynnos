@@ -51,9 +51,9 @@ flynnos bridge doctor --live
 ```
 
 ### flynnos bridge keyline
-<!-- gem: cli/flynnos bridge keyline | 38954f7f39fa210b -->
+<!-- gem: cli/flynnos bridge keyline | 173f45364e661fb9 -->
 
-Use: `flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--exe PATH] [--data FILE]`
+Use: `flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--limit OP:name=value:...]... [--exe PATH] [--data FILE]`
 
 Prints the whole `authorized_keys` line for one door and one public key, with the safety options already on it.
 
@@ -70,7 +70,7 @@ restrict,from="192.0.2.0/24",expiry-time="20270131",command="/usr/local/bin/flyn
 - `restrict` turns off forwarding, terminals and the rest.
 - `from=` is all of `[ssh] allowed_from`, unless `--from` narrows it. With no list and no `--from` it refuses.
 - `expiry-time=` is there when the door has an end date (`--expires`, or `[sextant.ssh_expires]` for that door).
-- The forced command names the agent, plus `--read-only`, `--allow-tools` and `--allow-ops` when you gave them.
+- The forced command names the agent, plus `--read-only`, `--allow-tools`, `--allow-ops` and each `--limit` when you gave them. A `--limit` is checked by the same parser the door itself uses, so a limit on an op that is not in `--allow-ops` is refused.
 
 The line goes to standard output. Notes go to standard error, each starting with `#`: the key's fingerprint to list under `[sextant.ssh_keys]` (change that with `flynnos apply`), a warning if that list already pins a different key for the door, and a reminder to add the line by hand. The limits are read from the generated `flynnosd.toml` (`--flynnosd-target FILE`, else the default place). If that cannot be read it refuses, and tells you to fix it or use `--no-limits`.
 
@@ -202,6 +202,17 @@ Same safe characters as `--allow-tools`. The generator only writes it into the l
 
 ```
 flynnos bridge keyline desk-b ./desk-b.pub --allow-tools get,plan,apply --allow-ops link
+```
+
+### --limit
+<!-- gem: cli/flynnos --limit | 8c36e22699b170d7 -->
+
+Use: `--limit` OP:name=value:...: bridge keyline, with that op in --allow-ops, narrow it (repeat for more ops): create (kind, category, fields), update (fields), reopen, close, void (kind, tag, by of the one item acted on)
+
+For `keyline`: each value is passed on as `--limit` in the forced command, after the same parser as `flynnos-mcp` has checked it against `--allow-tools` and `--allow-ops`. The syntax is written down once, under `--limit` in the `flynnos-mcp` page. Letters, digits and `. _ , / : - + =` only.
+
+```
+flynnos bridge keyline periscope ./p.pub --allow-tools brief,find,plan,apply --allow-ops create,reopen --limit create:kind=bug:category=flynnos.ci:fields=subject+body+tags+priority+parent --limit reopen:tag=periscope:by=periscope
 ```
 
 ### --exe

@@ -153,6 +153,36 @@ pub fn extract(brief: &Value) -> Vec<(String, Notice)> {
             },
         ));
     }
+    // FT-1357: scheduled jobs (nightly and the like) that are bad: two bad
+    // runs in a row, or one that did not run when due. Told like a red main
+    // (a `ci:` key, so it is told once and `ci_green` follows when it clears).
+    for r in brief["github"]["scheduled_red"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let missing = r["kind"] == "missing" || r["missing"] == true;
+        let n = r["bad_in_row"].as_u64().unwrap_or(0);
+        if !missing && n < 2 {
+            continue;
+        }
+        let (repo, wf) = (show(&r["repo"]), show(&r["workflow"]));
+        let how = if missing {
+            "did not run when due".to_string()
+        } else {
+            format!("{n} bad runs in a row")
+        };
+        out.push((
+            format!("ci:{repo}{SEP}{wf} (scheduled)"),
+            Notice {
+                kind: "ci_red",
+                text: format!(
+                    "A scheduled job is bad on main: {repo}, workflow {wf} ({how}). Look before merging."
+                ),
+                meta: vec![("repo", repo), ("workflow", format!("{wf} (scheduled)"))],
+            },
+        ));
+    }
     for r in brief["retractions"].as_array().into_iter().flatten() {
         // only those that need an answer; an informational row is told once
         // by `brief` itself and closing it is not this adapter's job
@@ -307,6 +337,32 @@ mod tests {
         assert!(got[0].1.text.contains("demo"));
         assert_eq!(got[1].1.kind, "retraction");
         assert!(got[1].1.text.contains("FT-1") && got[1].1.text.contains("reconcile"));
+    }
+
+    #[test]
+    fn a_bad_scheduled_job_is_told_once_and_recovers_like_a_red_main() {
+        let with = |rows: Value| json!({"session": "s-1-test", "github": {"main_red": [], "scheduled_red": rows}});
+        let row = |n: u64, kind: &str| json!({"repo": "demo", "workflow": "nightly", "kind": kind, "bad_in_row": n});
+        // one bad night is not yet news
+        assert!(extract(&with(json!([row(1, "red")]))).is_empty());
+        let mut t = Tracker::default();
+        let n = t.update(extract(&with(json!([row(2, "red")]))), true);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].kind, "ci_red");
+        assert!(n[0].text.contains("scheduled job") && n[0].text.contains("2 bad runs"));
+        assert!(
+            t.update(extract(&with(json!([row(3, "red")]))), true)
+                .is_empty()
+        );
+        let n = t.update(extract(&with(json!([]))), true);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].kind, "ci_green");
+        // a job that did not run is news at once
+        let n = extract(&with(json!([row(0, "missing")])));
+        assert_eq!(n.len(), 1);
+        assert!(n[0].1.text.contains("did not run when due"));
+        // an older brief without the field changes nothing
+        assert!(extract(&json!({"github": {"main_red": []}})).is_empty());
     }
 
     #[test]

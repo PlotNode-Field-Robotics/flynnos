@@ -99,6 +99,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "with plan or apply in --allow-tools: the only op kinds their ops may carry (comma-separated); apply takes only this connection's own plans",
     ),
     (
+        "--limit",
+        "OP:name=value:...",
+        "with that op in --allow-ops, narrow it: create (kind, category, fields), update (fields), reopen, close, void (kind, tag, by of the one item acted on); repeatable, one per op; anything else is refused not_permitted",
+    ),
+    (
         "--shortcut",
         "card|capture",
         "an iPhone Shortcut's door: one fixed verb, a narrow door set by the verb (card prints the signed card; capture files one line of text); not MCP on the wire",
