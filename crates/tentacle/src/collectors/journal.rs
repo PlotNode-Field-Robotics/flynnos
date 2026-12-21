@@ -467,16 +467,32 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
 /// warning is not a dozen errors. Bounded: at most [`TRACE_CONTAINERS`].
 #[derive(Debug, Default)]
 pub struct TraceContext {
-    /// container -> (level of its last line with a level word, inside a
-    /// traceback).
-    last: std::collections::BTreeMap<String, (Severity, bool)>,
+    /// container -> its previous line, if that line can still open or
+    /// continue a traceback.
+    last: std::collections::BTreeMap<String, Prev>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Prev {
+    /// Level of the line that opened the traceback.
+    level: Severity,
+    /// A traceback header was seen: its body is coming.
+    inside: bool,
+    /// When the previous line was logged.
+    time_ms: i64,
 }
 
 const TRACE_CONTAINERS: usize = 64;
+/// A traceback header borrows a level only from the line right before it,
+/// and each of its lines follows the one before within this gap.
+const TRACE_GAP_MS: i64 = 5_000;
 
 impl TraceContext {
     /// Settle the level of a container line that has no level word of its
-    /// own, from the line that opened its traceback.
+    /// own, from the line that opened its traceback. Only the line right
+    /// before a traceback header opens it: any other line, or a gap of more
+    /// than a few seconds, clears the container's entry, so a crash that
+    /// follows an old warning keeps its own (error) level.
     pub fn apply(&mut self, e: &mut Event) {
         let Some(c) = e.container.clone() else {
             return;
@@ -488,29 +504,48 @@ impl TraceContext {
             if self.last.len() >= TRACE_CONTAINERS && !self.last.contains_key(&c) {
                 self.last.clear();
             }
-            self.last.insert(c, (s, false));
+            self.last.insert(
+                c,
+                Prev {
+                    level: s,
+                    inside: false,
+                    time_ms: e.time_ms,
+                },
+            );
             return;
         }
-        let Some((level, inside)) = self.last.get_mut(&c) else {
+        let Some(mut prev) = self.last.remove(&c) else {
             return;
         };
-        let msg = e.message.trim_end();
-        let head = msg.trim() == "Traceback (most recent call last):";
-        let frame_or_body = python_frame(msg) || msg.starts_with([' ', '\t']);
-        // The exception line closes a traceback: not indented, after a body.
-        let closing = *inside && !frame_or_body && !head;
-        if !(head || frame_or_body || closing) {
+        let gap = e.time_ms - prev.time_ms;
+        if !(0..=TRACE_GAP_MS).contains(&gap) {
             return;
         }
-        *inside = !closing;
-        if *level >= Severity::Error {
+        let msg = e.message.trim_end();
+        let head = msg.trim() == "Traceback (most recent call last):";
+        let chain = msg.starts_with("The above exception was the direct cause")
+            || msg.starts_with("During handling of the above exception");
+        let frame_or_body = python_frame(msg) || msg.starts_with([' ', '\t']) || chain;
+        // Not a traceback line, or a body with no header before it: the
+        // previous line did not open one.
+        if !(head || prev.inside) {
+            return;
+        }
+        // The exception line closes a traceback: not indented, after a body.
+        let closing = prev.inside && !frame_or_body && !head;
+        if !closing {
+            prev.inside = true;
+            prev.time_ms = e.time_ms;
+            self.last.insert(c, prev);
+        }
+        if prev.level >= Severity::Error {
             // The traceback of a real error is the error's own detail.
             if e.severity < Severity::Error {
                 e.severity = Severity::Error;
                 e.fields.remove("level_guess");
             }
-        } else if e.severity > *level {
-            e.severity = *level;
+        } else if e.severity > prev.level {
+            e.severity = prev.level;
             e.fields
                 .insert("level_guess".into(), "traceback_context".into());
         }

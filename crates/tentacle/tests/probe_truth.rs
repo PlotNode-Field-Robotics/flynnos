@@ -804,6 +804,20 @@ fn trace_lines(lines: &[&str]) -> Vec<Event> {
         .collect()
 }
 
+/// Lines with their own times (seconds), through one context.
+fn timed_trace(lines: &[(i64, &str)]) -> Vec<Event> {
+    let mut ctx = journal::TraceContext::default();
+    lines
+        .iter()
+        .map(|(t, m)| {
+            let mut e = parse(docker_line(m, "3"));
+            e.time_ms = t * 1000;
+            ctx.apply(&mut e);
+            e
+        })
+        .collect()
+}
+
 #[test]
 fn a_warning_with_a_traceback_makes_no_error_events() {
     let ev = trace_lines(&[
@@ -848,4 +862,48 @@ fn a_traceback_after_an_unrelated_container_line_does_not_borrow_its_level() {
     let mut e = parse(docker_line("Traceback (most recent call last):", "3"));
     ctx.apply(&mut e);
     assert_eq!(e.severity, Severity::Error);
+}
+
+#[test]
+fn a_crash_after_an_old_warning_keeps_its_error_level() {
+    let warn = "2026-01-02 03:04:05.678 WARNING (MainThread) [x] slow";
+    let crash = [
+        "Traceback (most recent call last):",
+        "  File \"/app/main.py\", line 9, in <module>",
+        "ValueError: bad",
+    ];
+    // An unrelated info line in between clears the warning.
+    let ev = timed_trace(&[
+        (100, warn),
+        (101, "2026-01-02 03:04:06 INFO (MainThread) [x] fine"),
+        (102, crash[0]),
+        (102, crash[1]),
+        (102, crash[2]),
+    ]);
+    assert!(ev[2..].iter().all(|e| e.severity == Severity::Error));
+    // So does a gap of more than 5 s.
+    let ev = timed_trace(&[
+        (100, warn),
+        (20_000, crash[0]),
+        (20_000, crash[1]),
+        (20_000, crash[2]),
+    ]);
+    assert!(ev[1..].iter().all(|e| e.severity == Severity::Error));
+    // A bare line that is not a traceback header also clears it.
+    let ev = timed_trace(&[
+        (100, warn),
+        (101, "worker started"),
+        (102, crash[0]),
+        (102, crash[2]),
+    ]);
+    assert_eq!(ev[2].severity, Severity::Error);
+    assert_eq!(ev[3].severity, Severity::Error);
+    // Right after the warning, within seconds, it is the warning's traceback.
+    let ev = timed_trace(&[
+        (100, warn),
+        (101, crash[0]),
+        (101, crash[1]),
+        (101, crash[2]),
+    ]);
+    assert!(ev[1..].iter().all(|e| e.severity <= Severity::Warning));
 }
