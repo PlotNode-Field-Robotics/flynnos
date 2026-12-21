@@ -15,14 +15,15 @@
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
 //! | `accept_device` | `[{"op":"update","id":"DV-n","expected_version":..,"set":{"state":"ready"}}]`, or with a re-set-up device the update of the older record plus a `void` of the new one (FT-747) | accept a device that is `waiting`; the two-record form is still one approved action, and it is the only batch of two a step-up takes |
+//! | `answer` | `{"op":"answer","id":"FT-n","expected_version":"v:n","answer":"<one of its choices>"}` (+ `reason`) | answer a question (FT-1262): the question is open or asked, the answer is exactly one of its own choices, and the version is the one the page showed |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
 //! The category ops take a top-level code only: a code with a dot
 //! (`home.solar`) is refused here, because a person needs no step-up for a
 //! sub-category, and `kind` and `parent` are refused like any other extra key.
 //!
-//! Every other owner-only power stays out of reach: answering or closing a
-//! question, confirming or retiring a rule, instruction or procedure (the
+//! Every other owner-only power stays out of reach: closing a question
+//! unanswered, answering one with words that are not its choices, confirming or retiring a rule, instruction or procedure (the
 //! records plugin's `confirm`), any other write to a category record (a raw
 //! `create`, `update`, `void` or restore), releasing another's claim,
 //! pinning in the Codex, undoing the owner's or a person's own write, and
@@ -51,10 +52,15 @@ pub const STEP_UP_OPS: &[&str] = &[
     "add_category",
     "archive_category",
     "unarchive_category",
+    "answer",
 ];
 
 /// The kind a step-up `confirm` may target.
 pub const CONFIRM_KIND: &str = "asset";
+
+/// The status a question has before it is asked (a step-up may answer it
+/// then, or once it is asked, the question kind's `asked` status).
+pub const QUESTION_OPEN: &str = "open";
 
 /// The role a receipt must have been stamped with for a step-up `undo`.
 pub const UNDO_ROLE: &str = "agent";
@@ -72,6 +78,8 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
         "add_category" => ("add_category", &["code", "label"]),
         "archive_category" => ("archive_category", &["code"]),
         "unarchive_category" => ("unarchive_category", &["code"]),
+        // the question, the version read and the pick: all three are approved
+        "answer" => ("answer", &["id", "expected_version", "answer"]),
         _ => return None,
     };
     let extra = o
@@ -173,7 +181,7 @@ fn named_ops(ops: &Value) -> Vec<Value> {
 
 fn not_permitted(path: String, message: impl Into<String>) -> Problem {
     Problem::new(path, "not_permitted", message)
-        .fix("a passkey step-up confirms an asset, undoes an agent's change, or adds, hides or shows a top-level category; plan anything else as yourself")
+        .fix("a passkey step-up confirms an asset, undoes an agent's change, answers a question with one of its choices, or adds, hides or shows a top-level category; plan anything else as yourself")
 }
 
 /// Refuse a step-up owner's batch unless every op is one of
@@ -231,7 +239,7 @@ pub(crate) fn check(
             ));
             continue;
         };
-        problems.extend(refuse_target(schema, view, name, &target[0], path));
+        problems.extend(refuse_target(schema, view, name, &target, path));
     }
     if problems.is_empty() {
         Ok(())
@@ -322,9 +330,10 @@ fn refuse_target(
     schema: &dyn Schema,
     view: &View,
     name: &str,
-    target: &str,
+    targets: &[String],
     path: String,
 ) -> Option<Problem> {
+    let target = targets.first().map(String::as_str).unwrap_or("");
     match name {
         "confirm" => {
             let kind = flynnos_items::plan::parse_id(schema, target)
@@ -354,6 +363,7 @@ fn refuse_target(
                 )
             })
         }
+        "answer" => refuse_answer(schema, view, targets, &path),
         // the shape said it all (an area's code)
         "add_category" | "archive_category" | "unarchive_category" => None,
         // an op added to `op_target` without a check of its own here
@@ -362,6 +372,67 @@ fn refuse_target(
             format!("a passkey step-up has no check for {name}, so it may not run it"),
         )),
     }
+}
+
+/// Why a step-up may not run this answer, if it may not (FT-1262): the id
+/// must be a live question that is still open or asked, and the answer must
+/// be exactly one of that question's own choices. `targets` is the id, the
+/// version read and the answer; the version is checked by the planner and
+/// bound into the action digest.
+fn refuse_answer(
+    schema: &dyn Schema,
+    view: &View,
+    targets: &[String],
+    path: &str,
+) -> Option<Problem> {
+    let [id, _version, answer] = targets else {
+        return Some(not_permitted(
+            path.into(),
+            "an answer names a question, its version and its choice",
+        ));
+    };
+    let Some(q) = schema.questions() else {
+        return Some(not_permitted(
+            path.into(),
+            "this model has no questions to answer",
+        ));
+    };
+    let item = flynnos_items::plan::parse_id(schema, id)
+        .ok()
+        .and_then(|n| view.items.get(&n))
+        .filter(|it| it.kind == q.kind && !it.voided && it.closed.is_none());
+    let Some(item) = item else {
+        return Some(not_permitted(
+            format!("{path}/id"),
+            format!(
+                "a passkey step-up answers only a question that is still open; {id} is not one"
+            ),
+        ));
+    };
+    let status = item
+        .fields
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status != QUESTION_OPEN && status != q.asked {
+        return Some(not_permitted(
+            format!("{path}/id"),
+            format!(
+                "{id} is already {status}; a passkey step-up answers only an open or asked question"
+            ),
+        ));
+    }
+    let is_choice = item
+        .fields
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|c| c.iter().any(|x| x.as_str() == Some(answer.as_str())));
+    (!is_choice).then(|| {
+        not_permitted(
+            format!("{path}/answer"),
+            format!("a passkey step-up answers with one of the question's own choices; that is not one of {id}'s"),
+        )
+    })
 }
 
 /// A passkey step-up owner's write says so in its journal record: the
@@ -390,6 +461,15 @@ mod tests {
             Some(("undo", vec!["rc-4".into()]))
         );
         assert_eq!(
+            op_target(
+                &json!({"op": "answer", "id": "FT-1", "expected_version": "v:2", "answer": "approve", "reason": "r"})
+            ),
+            Some((
+                "answer",
+                vec!["FT-1".into(), "v:2".into(), "approve".into()]
+            ))
+        );
+        assert_eq!(
             op_target(&json!({"op": "add_category", "label": "Home", "code": "home"})),
             Some(("add_category", vec!["home".into(), "Home".into()]))
         );
@@ -405,6 +485,8 @@ mod tests {
             json!({"op": "undo", "receipt": "rc-4", "id": "FT-1"}),
             json!({"op": "update", "id": "AS-1", "set": {"confirm": "confirmed"}}),
             json!({"op": "answer", "id": "FT-1", "answer": "yes"}),
+            json!({"op": "answer", "id": "FT-1", "expected_version": "v:1", "answer": "yes", "where": {"all": true}}),
+            json!({"op": "answer", "id": "FT-1", "expected_version": "v:1", "answer": 3}),
             json!({"op": "release", "claim": "cl-1"}),
             json!({"op": "for_each", "values": [1], "template": {"op": "confirm"}}),
             json!({"op": "confirm", "id": 3}),
@@ -490,7 +572,8 @@ mod tests {
     fn an_op_without_a_check_of_its_own_is_refused() {
         let schema = flynnos_items::TestSchema::default();
         let view = View::default();
-        let refuse = |op: &str| refuse_target(&schema, &view, op, "home", "/ops/0".into());
+        let refuse =
+            |op: &str| refuse_target(&schema, &view, op, &["home".to_owned()], "/ops/0".into());
         for op in ["add_category", "archive_category", "unarchive_category"] {
             assert!(refuse(op).is_none(), "{op}");
         }

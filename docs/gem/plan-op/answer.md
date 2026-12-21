@@ -21,7 +21,7 @@ A plan row for the question, then one row for each ticket it was asked on. A tic
 
 ## When it fails
 
-- `not_permitted`: the caller is not the owner. An agent should `comment` on the question instead. A passkey step-up cannot answer either.
+- `not_permitted`: the caller is not the owner. An agent should `comment` on the question instead. The owner on the Portal answers through a passkey step-up, which takes only a question that is still open or asked, and an answer that is exactly one of its own `choices`.
 - `invalid_argument`: the item is not a question, or the answer does not fit the field.
 - `illegal_state`: the question is already closed.
 - `conflict`, `version_required`, `not_found`: as for `update`.

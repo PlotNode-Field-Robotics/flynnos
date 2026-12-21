@@ -828,3 +828,158 @@ fn a_change_to_a_field_the_plan_does_not_write_is_still_refused_at_apply() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(state_of(&t, "DV-2"), ("waiting".to_owned(), false));
 }
+
+// ---- answering a question (FT-1262) ----
+
+/// An agent asks a question with two choices; its id.
+fn asked_question(t: &Rig, key: &str) -> String {
+    as_agent(
+        t,
+        json!([{"op":"create","kind":"task","fields":{"subject":"Synthetic task"}}]),
+        &format!("{key}-t"),
+    );
+    let task = t
+        .cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_items::ids::display(*v.items.keys().max().unwrap()));
+    as_agent(
+        t,
+        json!([{"op":"ask","on":[task],"subject":"Approve it?","choices":["approve","not now"]}]),
+        &format!("{key}-q"),
+    );
+    t.cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_items::ids::display(*v.items.keys().max().unwrap()))
+}
+
+fn answer_fields(t: &Rig, id: &str) -> (Value, Value) {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds.core.tron.reader().read(|v, _| {
+        let f = &v.items[&n].fields;
+        (
+            f.get("answer").cloned().unwrap_or(Value::Null),
+            f.get("status").cloned().unwrap_or(Value::Null),
+        )
+    })
+}
+
+fn answer_of(t: &Rig, id: &str, choice: &str) -> Value {
+    json!([{"op":"answer","id":id,"expected_version":version(t, id),"answer":choice}])
+}
+
+#[test]
+fn a_fresh_passkey_answers_a_question_as_flynn_on_the_web_and_a_plain_tap_cannot() {
+    let mut t = rig();
+    let id = asked_question(&t, "q1");
+    // the plain command route stays a person: refused, nothing written
+    let plain = t.cmds.run_as(
+        "flynn",
+        &format!("portal:{}", t.me.session_id()),
+        t.env(answer_of(&t, &id, "approve")),
+    );
+    assert_eq!(
+        plain.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        plain.body
+    );
+    assert_eq!(answer_fields(&t, &id).0, Value::Null);
+
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(answer_of(&t, &id, "approve")))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        answer_fields(&t, &id).0,
+        Value::Null,
+        "a plan writes nothing"
+    );
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-own-apply-q1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        answer_fields(&t, &id),
+        (json!("approve"), json!("answered"))
+    );
+    let blob = t.cmds.core.tron.reader().read(|v, _| {
+        v.journal
+            .values()
+            .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("k-own-apply-q1"))
+            .unwrap()
+            .blob
+            .clone()
+    });
+    assert_eq!(blob["role"], "owner");
+    assert_eq!(blob["channel"], "web");
+    assert_eq!(blob["passkey"], t.cred());
+}
+
+#[test]
+fn a_passkey_for_one_answer_does_not_apply_another_answer_or_another_question() {
+    let mut t = rig();
+    let a = asked_question(&t, "qa");
+    let b = asked_question(&t, "qb");
+    let yes = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(answer_of(&t, &a, "approve")))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let no = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(answer_of(&t, &a, "not now")))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let other = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(answer_of(&t, &b, "approve")))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    assert_ne!(yes.action, no.action, "another choice");
+    assert_ne!(yes.action, other.action, "another question");
+    // the touch for "not now" cannot apply "approve" on the same question,
+    // or "approve" on the other one
+    let proof = t.step_up(&no.action);
+    for (plan, key) in [(&yes, "k-own-apply-yes"), (&other, "k-own-apply-other")] {
+        let plan_id = plan.reply.body["plan_id"].as_str().unwrap().to_string();
+        let r = t.apply(&proof, &plan_id, key);
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    }
+    assert_eq!(answer_fields(&t, &a).0, Value::Null);
+    assert_eq!(answer_fields(&t, &b).0, Value::Null);
+}
+
+#[test]
+fn a_step_up_answers_only_a_question_with_one_of_its_own_choices() {
+    let t = rig();
+    let id = asked_question(&t, "qc");
+    // a choice the question does not have
+    let r = t.cmds.owner_plan(
+        &t.stamp(),
+        &t.cred(),
+        t.env(answer_of(&t, &id, "do something else")),
+    );
+    assert_eq!(
+        r.err().expect("refused").status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // a task is not a question
+    let task = t.cmds.core.tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .find(|i| i.kind == "task")
+            .map(|i| flynnos_items::ids::display(i.id))
+            .unwrap()
+    });
+    let r = t.cmds.owner_plan(
+        &t.stamp(),
+        &t.cred(),
+        t.env(answer_of(&t, &task, "approve")),
+    );
+    assert_eq!(
+        r.err().expect("refused").status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(answer_fields(&t, &id).0, Value::Null);
+}

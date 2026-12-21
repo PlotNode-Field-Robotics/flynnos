@@ -432,19 +432,32 @@ test('the header strip names the kind, who made it, a claim, the save state and 
   await expect(page.getByTestId('claim-chip')).toHaveCount(0);
 });
 
-test('a question shows its choices and the AI pick; answering waits for the owner passkey step', async ({ page }) => {
+test('a question shows its choices and the AI pick; a pick enables the passkey answer button', async ({ page }) => {
   const state = await openShell(page, '/i/FT-25');
   const card = page.getByTestId('question-card');
   await expect(card.getByRole('heading', { name: 'Question · your answer needed' })).toBeVisible();
   await expect(card.getByTestId('choice')).toHaveCount(2);
   await expect(card.getByTestId('choice').first()).toContainText('A. Pair the synthetic battery locally');
   await expect(card.getByTestId('recommendation')).toContainText('A: stays local when the line is down');
-  // no answer path is faked: the buttons are there and say why they wait
+  // nothing is picked yet: the answer button waits, and says why
   const answer = card.getByTestId('answer-passkey');
   await expect(answer).toHaveText('Answer with Face ID / Touch ID');
   await expect(answer).toBeDisabled();
-  await expect(answer).toHaveAttribute('title', 'Coming with owner passkey actions');
-  await expect(card.getByRole('button', { name: 'Pick →' }).first()).toBeDisabled();
+  await expect(card.getByTestId('your-pick')).toHaveText('Pick an answer first.');
+  const picks = card.getByRole('button', { name: 'Pick →' });
+  await expect(picks).toHaveCount(2);
+  await expect(picks.first()).toBeEnabled();
+  // a pick is shown clearly, and can be changed
+  await picks.first().click();
+  await expect(card.getByTestId('choice').first()).toHaveAttribute('data-picked', 'true');
+  await expect(card.getByTestId('choice').nth(1)).toHaveAttribute('data-picked', 'false');
+  await expect(card.getByTestId('your-pick')).toHaveText('Your answer: Pair the synthetic battery locally');
+  await expect(answer).toBeEnabled();
+  await card.getByRole('button', { name: 'Pick →' }).click();
+  await expect(card.getByTestId('choice').nth(1)).toHaveAttribute('data-picked', 'true');
+  await expect(card.getByTestId('your-pick')).toHaveText('Your answer: Keep synthetic cloud polling');
+  // a pick alone writes nothing: the passkey check is what answers
+  expect(state.ownerApplied).toEqual([]);
   // the card holds the choices: they are not repeated in the fields
   await expect(page.getByTestId('fields').locator('[data-field="choices"]')).toHaveCount(0);
   expect(state.commands).toHaveLength(0);

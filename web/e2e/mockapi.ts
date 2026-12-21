@@ -1980,6 +1980,18 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           state.ownerPlans.set(id, op);
           return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview, step_up: requestOptions() });
         }
+        if (op.op === 'answer') {
+          // FT-1262: a question that is open or asked, one of its own choices, the version that was shown
+          const d = detailOf(state, op.id);
+          const choices = (d?.fields.find((f) => f.name === 'choices')?.value ?? []) as string[];
+          const status = d?.fields.find((f) => f.name === 'status')?.value;
+          if (!d || d.kind !== 'question' || d.closed || (status !== 'open' && status !== 'asked')) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'not a question that waits for an answer' }] });
+          if (!choices.includes(String(op.answer))) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'not one of its own choices' }] });
+          if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict' });
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: [{ op: 'answer', id: op.id }], step_up: requestOptions() });
+        }
         if (env.mode !== 'plan' || env.ops.length !== 1 || !isCategoryOp(op) || op.op === 'update' || String(op.code).includes('.')) {
           return json(route, 422, { error: 'not_permitted', problems: [{ message: 'a passkey step-up may not run this' }] });
         }
@@ -2012,6 +2024,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           } else {
             body.devices.splice(at, 1);
           }
+        } else if (op.op === 'answer') {
+          // the answer, the status and the close, as the planner writes them
+          const d = detailOf(state, op.id)!;
+          d.fields = d.fields.filter((f) => f.name !== 'answer' && f.name !== 'status' && f.name !== 'waiting_on');
+          d.fields.push({ name: 'status', type: 'enum', value: 'answered', prov: 'flynn' }, { name: 'answer', type: 'text', value: op.answer, prov: 'flynn' });
+          d.closed = { t: T0 + 7_200_000, by: 'flynn' };
+          d.v = `v:${Number(d.v.slice(2)) + 1}`;
         } else categoryOp(state, op, false);
         state.ownerApplied.push(op);
         if (state.loseAnswer.delete(String(op.op))) return route.abort();
