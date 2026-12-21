@@ -1345,10 +1345,13 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         // a small config: the job budget counts with the shorter spacing
         let small = OK.replace("interval_s = 120", "interval_s = 60");
         let c = Config::parse(&small).unwrap();
-        let h = Config::parse(&format!("{small}{hook}min_gap_s = 10\n")).unwrap();
-        assert_eq!(h.poll_spacing_s(), 10);
+        // (11 s: two repositories at the smallest gap, 10 s, are 4320 an
+        // hour with six lists each, over the cap)
+        let h = Config::parse(&format!("{small}{hook}min_gap_s = 11\n")).unwrap();
+        assert_eq!(h.poll_spacing_s(), 11);
         assert!(h.job_budget() <= c.job_budget());
-        let per_hour = requests_per_hour(h.repos.len(), 10) + h.job_budget() as u64 * 360;
+        let per_hour =
+            requests_per_hour(h.repos.len(), 11) + h.job_budget() as u64 * 3600u64.div_ceil(11);
         assert!(per_hour <= MAX_REQUESTS_PER_HOUR, "{per_hour}");
     }
 
