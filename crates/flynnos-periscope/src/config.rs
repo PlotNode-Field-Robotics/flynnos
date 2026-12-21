@@ -15,6 +15,7 @@
 //! [ledger]                                          # optional: write into the ledger
 //! door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
 //! events_ticket = "FT-1"                            # optional: one comment per meaningful event
+//! sched_parent = "FT-2"                             # optional: the epic a bad scheduled job's ticket goes under
 //! deploy_state = "/usr/local/share/flynnos/arcade-build"  # optional: say "live on ARCADE"
 //! [webhook]                                         # optional: GitHub webhooks hurry the poll
 //! listen = "127.0.0.1:8790"                         # loopback only; Caddy proxies one path here
@@ -54,10 +55,15 @@ pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
 /// The most job lists one poll reads, whatever the headroom.
 pub const MAX_JOB_READS: usize = 10;
 
+/// The lists one poll reads per repository: open and closed pull requests,
+/// main's push runs, all recent runs, releases, and (FT-1357) main's
+/// scheduled runs.
+pub const LISTS_PER_POLL: u64 = 6;
+
 /// Requests an hour for `repos` repositories polled every `interval_s`
-/// seconds: five lists per repository per poll, rounded up.
+/// seconds: [`LISTS_PER_POLL`] lists per repository per poll, rounded up.
 pub fn requests_per_hour(repos: usize, interval_s: u64) -> u64 {
-    (repos as u64 * 5 * 3600).div_ceil(interval_s.max(1))
+    (repos as u64 * LISTS_PER_POLL * 3600).div_ceil(interval_s.max(1))
 }
 
 /// Which token a repository is read with.
@@ -97,6 +103,9 @@ pub struct LedgerCfg {
     pub door: Vec<String>,
     /// Where each meaningful event is also commented, if anywhere.
     pub events_ticket: Option<String>,
+    /// The ticket (an epic) a new scheduled-job ticket goes under, if any
+    /// (`sched_parent`, a ticket id like "FT-12").
+    pub sched_parent: Option<String>,
     /// The file `scripts/arcade-update.sh` writes (`<sha> <epoch>`) when it
     /// deploys: with it, a merged ticket whose merge the deployed build
     /// holds is commented "live on ARCADE". None: that step is off.
@@ -203,6 +212,11 @@ fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
         Some(toml::Value::String(s)) if crate::ledger::valid_ticket(&s) => Some(s),
         Some(_) => return Err("ledger: `events_ticket` must be a ticket id like \"FT-12\"".into()),
     };
+    let sched_parent = match t.remove("sched_parent") {
+        None => None,
+        Some(toml::Value::String(s)) if crate::ledger::valid_ticket(&s) => Some(s),
+        Some(_) => return Err("ledger: `sched_parent` must be a ticket id like \"FT-12\"".into()),
+    };
     let deploy_state = match t.remove("deploy_state") {
         None => None,
         Some(toml::Value::String(s)) if Path::new(&s).is_absolute() && !s.contains('\0') => {
@@ -216,6 +230,7 @@ fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
     Ok(Some(LedgerCfg {
         door,
         events_ticket,
+        sched_parent,
         deploy_state,
     }))
 }
@@ -440,24 +455,24 @@ impl Config {
     }
 
     /// The rate cap, for all tokens together (they may share one account's
-    /// pool): every repository x 5 lists x polls an hour must stay within
+    /// pool): every repository x 6 lists x polls an hour must stay within
     /// [`MAX_REQUESTS_PER_HOUR`].
     pub fn check_rate(&self) -> Result<(), String> {
         let n = self.repos.len();
         let rate = requests_per_hour(n, self.poll_spacing_s());
         if rate > MAX_REQUESTS_PER_HOUR {
-            let min_interval = (n as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
+            let min_interval = (n as u64 * LISTS_PER_POLL * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
             if let Some(w) = &self.webhook {
                 return Err(format!(
                     "{n} repositories polled as often as every {}s (`[webhook] min_gap_s`) is \
-                     {rate} requests an hour (5 lists each, all tokens together), over the \
+                     {rate} requests an hour (6 lists each, all tokens together), over the \
                      limit of {MAX_REQUESTS_PER_HOUR}; use `min_gap_s` of {min_interval} or \
                      more (and `interval_s` at least that), or fewer repositories",
                     w.min_gap_s
                 ));
             }
             return Err(format!(
-                "{n} repositories every {}s is {rate} requests an hour (5 lists each, all \
+                "{n} repositories every {}s is {rate} requests an hour (6 lists each, all \
                  tokens together), over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` \
                  of {min_interval} or more, or fewer repositories",
                 self.interval_s
@@ -506,7 +521,7 @@ impl Config {
     }
 
     /// Job lists all repositories together may read per interval: what the
-    /// rate cap leaves after the five lists per repository, at most
+    /// rate cap leaves after the six lists per repository, at most
     /// [`MAX_JOB_READS`]. So adding jobs never makes a config the cap
     /// accepted send more than the cap.
     pub fn job_budget(&self) -> usize {
@@ -780,18 +795,18 @@ token_file = "/etc/flynnos/secrets/github-readonly"
 
     #[test]
     fn too_many_requests_an_hour_is_refused_with_a_clear_message() {
-        // 20 repos x 5 lists x 60 polls an hour = 6000: over the limit
+        // 20 repos x 6 lists x 60 polls an hour = 7200: over the limit
         let many: String = (0..20).map(|i| format!("\"o/r{i}\" = \"t\"\n")).collect();
         let head = "state_dir = \"/x\"\ntoken_file = \"/y\"\n";
         let at = |interval: u64| format!("interval_s = {interval}\n{head}[repos]\n{many}");
         let e = Config::parse(&at(60)).unwrap_err();
-        assert!(e.contains("6000 requests an hour"), "{e}");
-        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
-        // exactly at the limit is fine: 20 x 5 x 3600 / 90 = 4000
-        assert!(Config::parse(&at(90)).is_ok());
-        assert!(Config::parse(&at(89)).is_err());
-        assert_eq!(requests_per_hour(1, 30), 600);
-        assert_eq!(requests_per_hour(2, 60), 600);
+        assert!(e.contains("7200 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 108 or more"), "{e}");
+        // exactly at the limit is fine: 20 x 6 x 3600 / 108 = 4000
+        assert!(Config::parse(&at(108)).is_ok());
+        assert!(Config::parse(&at(107)).is_err());
+        assert_eq!(requests_per_hour(1, 30), 720);
+        assert_eq!(requests_per_hour(2, 60), 720);
     }
 
     const TWO: &str = r#"
@@ -974,10 +989,10 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         };
         let e = Config::parse(&at(60)).unwrap_err();
         assert!(e.starts_with("20 repositories every 60s"), "{e}");
-        assert!(e.contains("6000 requests an hour"), "{e}");
-        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
-        assert!(Config::parse(&at(89)).is_err());
-        assert!(Config::parse(&at(90)).is_ok());
+        assert!(e.contains("7200 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 108 or more"), "{e}");
+        assert!(Config::parse(&at(107)).is_err());
+        assert!(Config::parse(&at(108)).is_ok());
     }
 
     #[test]
@@ -1211,12 +1226,12 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         let mut c = Config::parse(OK).unwrap();
         // 2 repositories every 120 s: 300 an hour of 4000; plenty left
         assert_eq!(c.job_budget(), MAX_JOB_READS);
-        // 20 repositories every 90 s: exactly the cap, nothing left
+        // 20 repositories every 108 s: exactly the cap, nothing left
         c.repos = (0..20)
             .map(|i| RepoCfg::new(&format!("example-org/r{i}"), "core"))
             .collect();
-        c.interval_s = 90;
-        assert_eq!(requests_per_hour(20, 90), MAX_REQUESTS_PER_HOUR);
+        c.interval_s = 108;
+        assert_eq!(requests_per_hour(20, 108), MAX_REQUESTS_PER_HOUR);
         assert_eq!(c.job_budget(), 0);
         // whatever the budget, lists plus job reads stay within the cap
         for n in 1..=MAX_REPOS {
@@ -1323,27 +1338,30 @@ token_file = "/etc/flynnos/secrets/github-example-user"
             .map(|i| format!("\"example-org/r{i}\" = \"core\"\n"))
             .collect();
         let base = format!(
-            "interval_s = 90\nstate_dir = \"/var/lib/p\"\ntoken_file = \"/etc/t\"\n[repos]\n{repos}"
+            "interval_s = 108\nstate_dir = \"/var/lib/p\"\ntoken_file = \"/etc/t\"\n[repos]\n{repos}"
         );
         let plain = Config::parse(&base).unwrap();
-        assert_eq!(plain.poll_spacing_s(), 90);
+        assert_eq!(plain.poll_spacing_s(), 108);
         // with webhooks a poll can come every min_gap_s: 20 repositories at
         // 30 s is 12000 an hour, refused, and the error says what to change
         let hook = "[webhook]\nlisten = \"127.0.0.1:8790\"\nsecret_file = \"/etc/w\"\n";
         let e = Config::parse(&format!("{base}{hook}")).unwrap_err();
         assert!(
-            e.contains("min_gap_s") && e.contains("of 90 or more"),
+            e.contains("min_gap_s") && e.contains("of 108 or more"),
             "{e}"
         );
-        let ok = Config::parse(&format!("{base}{hook}min_gap_s = 90\n")).unwrap();
-        assert_eq!(ok.poll_spacing_s(), 90);
+        let ok = Config::parse(&format!("{base}{hook}min_gap_s = 108\n")).unwrap();
+        assert_eq!(ok.poll_spacing_s(), 108);
         // a small config: the job budget counts with the shorter spacing
         let small = OK.replace("interval_s = 120", "interval_s = 60");
         let c = Config::parse(&small).unwrap();
-        let h = Config::parse(&format!("{small}{hook}min_gap_s = 10\n")).unwrap();
-        assert_eq!(h.poll_spacing_s(), 10);
+        // (11 s: two repositories at the smallest gap, 10 s, are 4320 an
+        // hour with six lists each, over the cap)
+        let h = Config::parse(&format!("{small}{hook}min_gap_s = 11\n")).unwrap();
+        assert_eq!(h.poll_spacing_s(), 11);
         assert!(h.job_budget() <= c.job_budget());
-        let per_hour = requests_per_hour(h.repos.len(), 10) + h.job_budget() as u64 * 360;
+        let per_hour =
+            requests_per_hour(h.repos.len(), 11) + h.job_budget() as u64 * 3600u64.div_ceil(11);
         assert!(per_hour <= MAX_REQUESTS_PER_HOUR, "{per_hour}");
     }
 

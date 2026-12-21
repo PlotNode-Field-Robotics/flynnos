@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
-use kora_core::planner::{PlanContext, Planner, PlannerState};
+use kora_core::planner::{PlanContext, Planner, PlannerState, Units};
 use kora_core::wire::{
     Cause, Event, Evidence, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V, WouldHave,
 };
@@ -77,6 +77,10 @@ pub struct Engine {
     grouper: IncidentGrouper,
     maps: BTreeMap<String, DependencyMap>,
     empty: DependencyMap,
+    /// The units loaded on each device, when Kora has been told (FT-1354).
+    /// A device with no entry is `Units::Unknown`: Kora makes no unit step
+    /// for it.
+    units: BTreeMap<String, BTreeSet<String>>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -177,6 +181,7 @@ impl Engine {
             planner,
             maps: BTreeMap::new(),
             empty: DependencyMap::default(),
+            units: BTreeMap::new(),
             incidents,
             cross: BTreeMap::new(),
             would_haves,
@@ -184,6 +189,21 @@ impl Engine {
             dirty: BTreeSet::new(),
             unwritten_would_haves: 0,
         }
+    }
+
+    /// Tell Kora which units are loaded on a device. Until she is told, her
+    /// own plans for that device hold no unit step (the device's Tentacle
+    /// makes its own plans from its own list and Kora keeps those as they
+    /// come).
+    pub fn set_device_units(&mut self, device: &str, units: BTreeSet<String>) {
+        self.units.insert(device.to_string(), units);
+    }
+
+    /// What Kora knows about a device's units.
+    fn units_of(&self, device: &str) -> Units {
+        self.units
+            .get(device)
+            .map_or(Units::Unknown, |u| Units::Known(u.clone()))
     }
 
     /// Set a device's dependency map.
@@ -349,6 +369,7 @@ impl Engine {
         let ctx = PlanContext {
             now_ms,
             roles: map.roles_for(e),
+            units: self.units_of(&e.device),
             ..PlanContext::default()
         };
         let matching: Vec<String> = self
@@ -551,6 +572,7 @@ impl Engine {
         .with_field("interval_s", (interval_ms / 1000).to_string());
         let ctx = PlanContext {
             now_ms,
+            units: self.units_of(device),
             ..PlanContext::default()
         };
         let plans = if sleepy {
@@ -677,7 +699,7 @@ impl Engine {
             .clone();
         let fp =
             Event::new(device, Source::App, 0, Severity::Critical, SILENCE_MESSAGE).fingerprint;
-        self.planner.resolved(SILENCE_PLAYBOOK, &fp);
+        self.planner.resolved(SILENCE_PLAYBOOK, device, &fp);
         if let Some(r) = self.incidents.get_mut(&id) {
             r.closed_ms = Some(now_ms);
             r.last_ms = now_ms;
@@ -719,14 +741,20 @@ impl Engine {
         closed.sort();
         closed.dedup();
         for id in &closed {
-            let keys: Vec<(String, String)> = self
+            let keys: Vec<(String, String, String)> = self
                 .would_haves
                 .iter()
                 .filter(|w| w.incident.as_deref() == Some(id.as_str()))
-                .map(|w| (w.plan.playbook.clone(), w.plan.key.clone()))
+                .map(|w| {
+                    (
+                        w.plan.playbook.clone(),
+                        w.plan.device.clone(),
+                        w.plan.key.clone(),
+                    )
+                })
                 .collect();
-            for (pb, key) in keys {
-                self.planner.resolved(&pb, &key);
+            for (pb, device, key) in keys {
+                self.planner.resolved(&pb, &device, &key);
             }
             self.dirty.insert(id.clone());
         }

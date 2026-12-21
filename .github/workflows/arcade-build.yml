@@ -303,7 +303,7 @@ jobs:
           if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
           if grep -qE '^(User=root|ReadWritePaths=)' "$u"; then echo "$u must not run as root or widen its writable paths" >&2; exit 1; fi
           if ! grep -q '^WantedBy=timers.target' deploy/arcade-update/flynnos-tentacle-fleet.timer; then echo "the fleet timer lost its install section" >&2; exit 1; fi
-          for d in '"brief,get,find,plan,apply,comment,device"' '"create,ask"' '"--join"'; do
+          for d in '"brief,get,find,plan,apply,comment,device"' '"create,close"' '"--join"'; do
             n=$(grep -cF -- "$d" crates/flynnos-mcp/src/fleet/real.rs || true)
             if [ "$n" -lt 1 ]; then echo "fleet/real.rs lost its narrow door flag '$d'" >&2; exit 1; fi
           done

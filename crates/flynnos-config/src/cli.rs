@@ -23,7 +23,7 @@ flynnos: the one environment file (flynnos.toml)
   flynnos bridge doctor [--live]
   flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits]
                          [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST]
-                         [--exe PATH] [--data FILE]
+                         [--limit OP:name=value:...]... [--exe PATH] [--data FILE]
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
   flynnos config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run]
                          [--unrecorded] [--ledger-data DIR]
@@ -52,6 +52,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--read-only",
     "--allow-tools",
     "--allow-ops",
+    "--limit",
     "--exe",
     "--data",
 ];
@@ -393,6 +394,12 @@ fn run(args: &[String]) -> Res {
                 },
                 allow_tools: a.val("--allow-tools").map(String::from),
                 allow_ops: a.val("--allow-ops").map(String::from),
+                limits: a
+                    .vals
+                    .iter()
+                    .filter(|(n, _)| n == "--limit")
+                    .map(|(_, v)| v.clone())
+                    .collect(),
                 exe: a.val("--exe").map(String::from),
                 data: a.val("--data").map(String::from),
                 from: a
