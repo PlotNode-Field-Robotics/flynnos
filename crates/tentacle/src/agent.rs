@@ -664,6 +664,16 @@ pub fn run(opts: Options) -> Result<(), String> {
         os: (cfg.platform == crate::config::Platform::Macos).then(|| "macos".to_string()),
         units: units.clone(),
         update_marker: Some(crate::update_quiet::DEFAULT_MARKER.into()),
+        // a Mac has no /run: its root-owned run folder is /var/run
+        planned_marker: Some(
+            if cfg.platform == crate::config::Platform::Macos {
+                crate::planned_marker::MACOS_MARKER
+            } else {
+                crate::planned_marker::DEFAULT_MARKER
+            }
+            .into(),
+        ),
+        planned_owner: crate::planned_marker::Owner::Root,
         unit_dirs: crate::update_quiet::default_unit_dirs(),
         prober,
     };

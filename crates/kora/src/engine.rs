@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
-use kora_core::planner::{PlanContext, Planner, PlannerState, Units};
+use kora_core::planned::Window;
+use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
     Cause, Event, Evidence, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V, WouldHave,
@@ -85,6 +86,13 @@ pub struct Engine {
     /// FT-1367). A device with no fresh list is `Units::Unknown`: Kora
     /// makes no unit step for it.
     units: DeviceUnits,
+    /// Planned work registered on ARCADE ([`crate::windows`], FT-1367):
+    /// only used to keep a silence plan quiet while the device's Tentacle
+    /// is being replaced. Set by the caller before it processes anything.
+    windows: Vec<Window>,
+    /// Silence incidents whose plan a window kept quiet, to the end of
+    /// that window: if the device is still silent then, the plan is made.
+    held_silence: BTreeMap<String, (String, i64)>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -187,6 +195,8 @@ impl Engine {
             maps: BTreeMap::new(),
             empty: DependencyMap::default(),
             units,
+            windows: Vec::new(),
+            held_silence: BTreeMap::new(),
             incidents,
             cross: BTreeMap::new(),
             would_haves,
@@ -215,6 +225,70 @@ impl Engine {
     /// so it is `Unknown` again at once.
     pub fn forget_device_units(&mut self, device: &str) {
         self.units.forget(device);
+    }
+
+    /// The planned work Kora knows of (FT-1367), replacing what she had.
+    pub fn set_windows(&mut self, windows: Vec<Window>) {
+        self.windows = windows;
+    }
+
+    /// A silence incident whose plan was kept quiet by planned work that
+    /// has now ended, and whose device is still silent (the incident is
+    /// still open): make the plan now. Returns the incidents that got one.
+    pub fn plan_held_silence(&mut self, now_ms: i64) -> Vec<String> {
+        let due: Vec<(String, String)> = self
+            .held_silence
+            .iter()
+            .filter(|(_, (_, end))| *end <= now_ms)
+            .map(|(dev, (id, _))| (dev.clone(), id.clone()))
+            .collect();
+        let mut made = Vec::new();
+        for (dev, id) in due {
+            self.held_silence.remove(&dev);
+            let Some(rec) = self.incidents.get(&id) else {
+                continue;
+            };
+            if !rec.is_open() {
+                continue;
+            }
+            let (opened, quiet_s) = (rec.opened_ms, ((now_ms - rec.opened_ms).max(0) / 1000));
+            let e = Event::new(
+                &dev,
+                Source::App,
+                now_ms,
+                Severity::Critical,
+                SILENCE_MESSAGE,
+            )
+            .with_field("quiet_s", quiet_s.to_string())
+            .with_field("after_planned_work", "yes");
+            let ctx = PlanContext {
+                now_ms,
+                units: self.units_of(&dev, now_ms),
+                ..PlanContext::default()
+            };
+            let plans = self.planner.plan(&e, &ctx).plans;
+            let evidence = vec![format!(
+                "still silent when the planned work ended (quiet since {}s before the window closed)",
+                ((now_ms - opened).max(0) / 1000)
+            )];
+            for plan in plans {
+                if let Some(r) = self.incidents.get_mut(&id) {
+                    r.would_haves.push(plan.id.clone());
+                }
+                let w = StoredWouldHave {
+                    ns: self.cfg.ns.to_string(),
+                    origin: Origin::Kora,
+                    received_ms: now_ms,
+                    incident: Some(id.clone()),
+                    evidence: evidence.clone(),
+                    plan,
+                };
+                self.keep_would_have(w);
+            }
+            self.dirty.insert(id.clone());
+            made.push(id);
+        }
+        made
     }
 
     /// What Kora knows about a device's units.
@@ -591,14 +665,36 @@ impl Engine {
         let ctx = PlanContext {
             now_ms,
             units: self.units_of(device, now_ms),
+            windows: self
+                .windows
+                .iter()
+                .filter(|w| w.device == device)
+                .cloned()
+                .collect(),
             ..PlanContext::default()
         };
-        let plans = if sleepy {
-            Vec::new()
+        let (plans, held_until) = if sleepy {
+            (Vec::new(), None)
         } else {
-            self.planner.plan(&e, &ctx).plans
+            let out = self.planner.plan(&e, &ctx);
+            // planned work explains this silence: the incident is still
+            // opened, the plan waits for the end of the window
+            let until = out.suppressed.iter().find_map(|s| match s.reason {
+                SuppressReason::Planned { .. } => ctx
+                    .windows
+                    .iter()
+                    .filter(|w| w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
+                    .map(|w| w.end_ms)
+                    .max(),
+                _ => None,
+            });
+            (out.plans, until)
         };
         let id = hash::id("sinc-", &[device, &now_ms.to_string()]);
+        if let Some(end) = held_until {
+            self.held_silence
+                .insert(device.to_string(), (id.clone(), end));
+        }
         let quiet_min = now_ms.saturating_sub(last_ms).max(0) / 60_000;
         let title = if sleepy {
             format!(

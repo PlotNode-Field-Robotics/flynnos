@@ -216,16 +216,23 @@ pub fn rollback(pikvm: bool, expect: Version) -> String {
     } else {
         ("", "")
     };
+    let planned = PLANNED_ROLLBACK;
     format!(
         r#"set -euo pipefail
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 [ -x /usr/local/bin/tentacle.prev ] || {{ echo 'no tentacle.prev to go back to' >&2; exit 5; }}
 [ "$(/usr/local/bin/tentacle.prev --version 2>/dev/null | head -n 1)" = 'tentacle {expect}' ] || {{ echo 'tentacle.prev is not {expect}: not restoring it' >&2; exit 6; }}
-{rw}sudo -n install -m 0755 /usr/local/bin/tentacle.prev /usr/local/bin/tentacle
+{rw}{planned}sudo -n install -m 0755 /usr/local/bin/tentacle.prev /usr/local/bin/tentacle
 sudo -n systemctl restart tentacle
 {ro}"#
     )
 }
+
+/// Planned work on the device (FT-1367): the rollback says so for ten
+/// minutes, with an end that always comes, in the root-owned file the
+/// Tentacle reads, so the stop and start it makes is not taken for a fault.
+/// Best effort: if it cannot be written the rollback goes on.
+const PLANNED_ROLLBACK: &str = "n=$(date +%s); printf 'tentacle-planned/1\\nwho=fleet-updater\\nwhat=rollback\\nunits=tentacle.service\\nstart=%s\\nend=%s\\n' \"$n\" \"$((n + 600))\" | sudo -n tee /run/tentacle-planned.new > /dev/null && sudo -n chmod 0644 /run/tentacle-planned.new && sudo -n mv -f /run/tentacle-planned.new /run/tentacle-planned || true\n";
 
 /// The newest lines of the Tentacle's journal, for the ticket.
 pub fn logs() -> String {
@@ -490,5 +497,21 @@ mod tests {
         assert_eq!(nix_host("Falcon").as_deref(), Some("falcon"));
         assert_eq!(nix_host("a b"), None);
         assert_eq!(nix_host("-x"), None);
+    }
+
+    #[test]
+    fn a_rollback_says_it_is_planned_work_with_an_end_and_goes_on_without_it() {
+        for pikvm in [false, true] {
+            let r = rollback(pikvm, Version(0, 3, 21));
+            assert!(r.contains("what=rollback") && r.contains("end=%s"));
+            // written by root, in a file the Tentacle reads, before the restart
+            let note = r.find("tentacle-planned").unwrap();
+            let restart = r.find("systemctl restart tentacle").unwrap();
+            assert!(note < restart);
+            // a note that cannot be written never stops the rollback
+            assert!(r.contains("|| true"));
+            // ten minutes, no more
+            assert!(r.contains("n + 600"));
+        }
     }
 }

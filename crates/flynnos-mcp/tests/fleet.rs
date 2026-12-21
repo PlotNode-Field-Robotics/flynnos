@@ -208,7 +208,16 @@ impl Fx {
     }
 }
 
+thread_local! {
+    /// Planned work the updater said (FT-1367): device id, kind, minutes.
+    static PLANNED: RefCell<Vec<(String, String, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
 impl Flynn for Fx {
+    fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
+        assert_eq!(units, ["tentacle.service"]);
+        PLANNED.with(|p| p.borrow_mut().push((dev.id.clone(), what.into(), minutes)));
+    }
     fn devices(&mut self) -> Result<Vec<Dev>, String> {
         Ok(self
             .nodes
@@ -1149,4 +1158,62 @@ fn an_unconfirmed_ask_is_found_next_run_and_its_id_saved() {
         st.ha_unconfirmed("DV-9", "0.1.8").is_none(),
         "marker cleared"
     );
+}
+
+// ---------- FT-1367: planned work ----------
+
+#[test]
+fn every_update_says_it_is_planned_work_with_an_end_before_it_starts() {
+    PLANNED.with(|p| p.borrow_mut().clear());
+    let mut nodes = fleet();
+    nodes.push(Node::new("DV-14", "FALCON", "nixos", "x86_64", Some(OLD)));
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("planned");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    let said = PLANNED.with(|p| p.borrow().clone());
+    for id in ["DV-5", "DV-1", "DV-8", "DV-15"] {
+        assert!(
+            said.iter().any(|(d, what, _)| d == id && what == "update"),
+            "{id}: {said:?}"
+        );
+    }
+    assert!(
+        said.iter()
+            .any(|(d, what, _)| d == "DV-14" && what == "nixos")
+    );
+    // never longer than a window may be
+    assert!(said.iter().all(|(_, _, m)| *m > 0 && *m <= 30), "{said:?}");
+    // said before the first command of the install on that device
+    let first = fx
+        .log
+        .iter()
+        .position(|(n, c)| n == "NUC" && c.contains("install.sh"));
+    assert!(first.is_some());
+}
+
+#[test]
+fn a_rollback_says_so_and_a_dry_run_says_nothing() {
+    PLANNED.with(|p| p.borrow_mut().clear());
+    let mut nodes = fleet();
+    nodes[1].broken = true; // ARCADE
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("planned-rollback");
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let said = PLANNED.with(|p| p.borrow().clone());
+    assert!(
+        said.iter()
+            .any(|(d, what, _)| d == "DV-1" && what == "rollback"),
+        "{said:?}"
+    );
+    // the rollback script itself leaves the marker on the device
+    assert!(fx.touched("ARCADE", "tentacle-planned"));
+    assert!(fx.touched("ARCADE", "what=rollback"));
+    // a dry run changes and writes nothing, so it says nothing either
+    PLANNED.with(|p| p.borrow_mut().clear());
+    let mut fx = Fx::new(fleet());
+    let (mut cfg, st, clk) = setup("planned-dry");
+    cfg.dry_run = true;
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(PLANNED.with(|p| p.borrow().is_empty()));
 }

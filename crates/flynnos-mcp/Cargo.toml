@@ -31,6 +31,10 @@ dev-tools = []
 
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
+# The planned-work window the fleet updater registers for Kora (FT-1367): the
+# one text format and its checks, shared, so the writer and the reader cannot
+# drift. A workspace crate already in the lock file; no new dependency.
+kora-core = { path = "../kora-core" }
 # The GEM pages of docs/gem, listed by that crate's build script (FT-484).
 flynnos-gem-pages = { path = "../flynnos-gem-pages" }
 # The kernel: the only writer. Every write tool is a call to it.

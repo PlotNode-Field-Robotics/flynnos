@@ -50,6 +50,7 @@ pub mod plan_text;
 pub mod score;
 pub mod store;
 pub mod views;
+pub mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -399,6 +400,8 @@ impl Kora {
         now_ms: i64,
     ) -> Result<Kora, String> {
         files::ensure_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // FT-1367: where the fleet updater registers planned work
+        windows::ensure(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = orders::KoraKey::load_or_create(dir)?;
         let enrol = Enrolments::load(dir)?;
         let grants = grants::Grants::load(dir)?;
@@ -594,6 +597,8 @@ impl Kora {
         let own = b.device.clone();
         for e in b.events.iter_mut().filter(|e| e.device != own) {
             e.fields.remove(kora_core::reality::FIELD_CHECKS);
+            e.fields.remove(kora_core::planned::FIELD_PLANNED);
+            e.fields.remove(kora_core::planned::FIELD_AFTER_WINDOW);
         }
         let mut g = lock(&self.inner);
         let seen = g.enrol.standing(&b.device, &key, now_ms);
@@ -1040,6 +1045,16 @@ impl Kora {
     pub fn tick(&self, now_ms: i64, tickets: Option<&dyn TicketSink>) {
         let jobs: Vec<(Option<String>, TicketJob)> = {
             let mut g = lock(&self.inner);
+            // FT-1367: planned work registered on ARCADE, from the folder
+            // only this user can write to; and the silence plans that a
+            // window that has now ended was holding back
+            g.real.set_windows(windows::read_all(&self.dir, now_ms));
+            for id in g.real.plan_held_silence(now_ms) {
+                self.log(
+                    Level::Warn,
+                    &format!("kora: {id} still silent after planned work"),
+                );
+            }
             // silence: enrolled devices whose heartbeat is overdue
             let enrolled = g.enrol.enrolled_devices();
             for dev in enrolled {

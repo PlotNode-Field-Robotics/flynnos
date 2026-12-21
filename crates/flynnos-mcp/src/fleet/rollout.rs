@@ -66,6 +66,13 @@ pub trait Flynn {
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String>;
     fn status_update(&mut self, key: &str, title: &str, body: &str) -> Result<(), String>;
     fn comment(&mut self, key: &str, ticket: &str, body: &str) -> Result<(), String>;
+    /// Planned work on a device (FT-1367): from now for `minutes` (at most
+    /// 30), `what` ([`kora_core::planned::WHATS`]) is being done to it on
+    /// purpose, touching `units`. Kora then keeps the device's silence plan
+    /// quiet for that long, and no longer; a device still silent when it
+    /// ends is reported. Best effort, never an error: the default says
+    /// nothing, and so does a missing place to say it.
+    fn planned(&mut self, _dev: &Dev, _what: &str, _units: &[&str], _minutes: u32) {}
     /// The question item with this id, if it exists and is a question.
     fn question(&mut self, id: &str) -> Result<Option<Question>, String>;
     /// Write the question to Flynn. Ok means it was written, not that it
@@ -453,6 +460,14 @@ fn run(cx: &mut Ctx, d: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Ou
     cx.flynn.run(d, cmd, why, limit_min)
 }
 
+/// Say, before the work starts, that it is planned (FT-1367): the kind of
+/// device says what it is. The window ends by itself.
+fn announce(cx: &mut Ctx, d: &Dev, what: &str) {
+    if !cx.cfg.dry_run {
+        cx.flynn.planned(d, what, &["tentacle.service"], 25);
+    }
+}
+
 fn update_device(cx: &mut Ctx, d: &Dev) -> Outcome {
     let out = match run(
         cx,
@@ -469,6 +484,15 @@ fn update_device(cx: &mut Ctx, d: &Dev) -> Outcome {
         Ok(p) => p,
         Err(e) => return Outcome::Unreachable(e),
     };
+    announce(
+        cx,
+        d,
+        match probe.kind {
+            Kind::HaApp => "ha_app",
+            Kind::NixOs => "nixos",
+            _ => "update",
+        },
+    );
     match probe.kind {
         Kind::HaApp => ha_flow(cx, d),
         Kind::NixOs => nix_flow(cx, d, &probe),
@@ -593,6 +617,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
 /// Put `have` back from `tentacle.prev` (which must be `have`). The pending
 /// record is cleared once that worked, or was refused as unsafe.
 fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> String {
+    announce(cx, d, "rollback");
     let rb = run(
         cx,
         d,
@@ -921,6 +946,7 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         }
         return Outcome::Updated(have.to_string());
     };
+    announce(cx, d, "rollback");
     let (rb, rb_ok) = match run(
         cx,
         d,

@@ -344,6 +344,12 @@ load_job "$OSLOG_JOB" if-changed
 # Made now (on first use, as _tentacle, in $STATE), before the Tentacle
 # starts, so only one process ever makes it.
 pub=$(sudo -u "$USER_NAME" "$LIBEXEC/tentacle" pubkey --config "$ETC/tentacle.toml")
+# FT-1367: planned work, for the Tentacle to read: who, what, which job and
+# an end that always comes (ten minutes). Root writes it into /var/run, which
+# only root can write; the Tentacle believes nothing else. Best effort.
+_now=$(date +%s)
+printf 'tentacle-planned/1\nwho=install\nwhat=macos\nunits=%s\nstart=%s\nend=%s\n' "tentacle.service" "$_now" "$((_now + 600))" > /var/run/tentacle-planned.new 2> /dev/null \
+  && chmod 0644 /var/run/tentacle-planned.new && mv -f /var/run/tentacle-planned.new /var/run/tentacle-planned || true
 load_job "$JOB" always
 
 echo

@@ -8,6 +8,7 @@
 //!   TENTACLE_FLEET_CANARY  device name updated first (default ARCADE)
 //!   TENTACLE_FLEET_AGENT   agent name on the door (default tentacle-fleet)
 //!   TENTACLE_FLEET_HEALTH_WAIT_S  default 300
+//!   TENTACLE_FLEET_PLANNED  Kora's planned-work folder (default /var/lib/flynnos/kora/planned)
 //!   FLYNNOS_MCP            default /usr/local/bin/flynnos-mcp
 //!   FLYNNOS_DATA           default /var/lib/flynnos/disc.seg
 //!   GH                     default gh
@@ -72,7 +73,14 @@ fn main() {
         &env("TENTACLE_FLEET_AGENT", "tentacle-fleet"),
         &cfg.epic,
     ) {
-        Ok(f) => f,
+        Ok(f) => f.with_planned_dir(
+            // where Kora reads planned work from; unset or empty: not told
+            std::env::var("TENTACLE_FLEET_PLANNED")
+                .ok()
+                .or_else(|| Some("/var/lib/flynnos/kora/planned".to_owned()))
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
+        ),
         Err(e) => die(&e),
     };
     let rep = run_once(&cfg, &mut flynn, &gh, &SystemClock, &state);

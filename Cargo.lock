@@ -1132,6 +1132,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iotower",
+ "kora-core",
  "libc",
  "lightcycle",
  "recognizer",

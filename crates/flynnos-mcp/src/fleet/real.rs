@@ -226,6 +226,9 @@ pub struct McpFlynn {
     id: u64,
     pub epic: String,
     agent: String,
+    /// Where planned work is registered for Kora (FT-1367): her
+    /// `planned/` folder. `None`: not registered.
+    planned_dir: Option<PathBuf>,
 }
 
 /// Why a tool call did not give data.
@@ -272,6 +275,7 @@ impl McpFlynn {
             id: 0,
             epic: epic.into(),
             agent: agent.into(),
+            planned_dir: None,
         };
         f.rpc(
             "initialize",
@@ -282,6 +286,12 @@ impl McpFlynn {
         f.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         let _ = f.tool("brief", json!({}), 30);
         Ok(f)
+    }
+
+    /// Register planned work in Kora's folder (FT-1367).
+    pub fn with_planned_dir(mut self, dir: Option<PathBuf>) -> McpFlynn {
+        self.planned_dir = dir;
+        self
     }
 
     fn send(&mut self, v: &Value) -> Result<(), String> {
@@ -391,7 +401,47 @@ fn job_out(j: &Value) -> Out {
     }
 }
 
+/// Write one planned-work file: temporary file, then rename over, owner
+/// only. The name is made from the device and the kind of work, so a later
+/// registration of the same work replaces the earlier one.
+pub fn write_planned(dir: &Path, w: &kora_core::planned::Window) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    w.check()?;
+    let name = format!("{}-{}.window", w.device, w.what);
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("planned work file: {e}"))?;
+    f.write_all(w.to_text().as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("planned work file: {e}"))?;
+    std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("planned work file: {e}"))
+}
+
 impl Flynn for McpFlynn {
+    fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
+        let Some(dir) = self.planned_dir.clone() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let w = kora_core::planned::Window {
+            who: "fleet-updater".into(),
+            what: what.into(),
+            device: dev.id.clone(),
+            units: units.iter().map(|u| (*u).to_string()).collect(),
+            start_ms: now,
+            end_ms: now + i64::from(minutes.min(30)) * 60_000,
+        };
+        // best effort: a window that cannot be written is no window
+        let _ = write_planned(&dir, &w);
+    }
+
     fn devices(&mut self) -> Result<Vec<Dev>, String> {
         let r = self
             .tool("get", json!({"ids": ["@devices"]}), 60)
@@ -611,5 +661,59 @@ mod ask_tests {
             {"id":"FT-3"}
         ]}]});
         assert_eq!(ask_ids(&r, n), vec!["FT-1".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod planned_tests {
+    use super::*;
+    use kora_core::planned::Window;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn window(device: &str, minutes: i64) -> Window {
+        Window {
+            who: "fleet-updater".into(),
+            what: "update".into(),
+            device: device.into(),
+            units: vec!["tentacle.service".into()],
+            start_ms: 1_800_000_000_000,
+            end_ms: 1_800_000_000_000 + minutes * 60_000,
+        }
+    }
+
+    #[test]
+    fn a_window_is_written_for_kora_to_read_back_owner_only() {
+        let d = std::env::temp_dir().join(format!("planned-w-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let w = window("DV-13", 25);
+        write_planned(&d, &w).unwrap();
+        let p = d.join("DV-13-update.window");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(Window::parse(&text).unwrap(), w);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // the same work again replaces the file; no half-written file stays
+        write_planned(&d, &window("DV-13", 20)).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["DV-13-update.window".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_window_that_would_not_be_believed_is_not_written() {
+        let d = std::env::temp_dir().join(format!("planned-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(write_planned(&d, &window("DV-13", 90)).is_err(), "too long");
+        assert!(write_planned(&d, &window("not a device", 10)).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

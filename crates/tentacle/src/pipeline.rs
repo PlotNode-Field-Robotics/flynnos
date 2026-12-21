@@ -29,9 +29,10 @@ use std::path::PathBuf;
 
 use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_threshold};
 use kora_core::drain::Change;
+use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, Window};
 use kora_core::planner::{
     FIELD_CLEAN_REMOVAL, FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS,
-    PlannerState, Units, confirm_checks_for,
+    PlannerState, SuppressReason, Units, confirm_checks_for,
 };
 use kora_core::reality::{FIELD_CHECKS, encode_checks};
 use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
@@ -78,6 +79,11 @@ pub struct Settings {
     /// The file the installer writes when a Tentacle update starts
     /// ([`crate::update_quiet`]); `None` turns the update quiet off.
     pub update_marker: Option<PathBuf>,
+    /// The file planned work leaves ([`crate::planned_marker`], FT-1367);
+    /// `None` turns the planned-work quiet off.
+    pub planned_marker: Option<PathBuf>,
+    /// Who must own that file: root on a device.
+    pub planned_owner: crate::planned_marker::Owner,
     /// Where systemd unit files live, to learn which services a timer
     /// starts (a timer job that failed is restarted at most once).
     pub unit_dirs: Vec<PathBuf>,
@@ -106,6 +112,8 @@ impl Settings {
             trend_horizon_ms: 7 * 24 * 3600 * 1000,
             os: None,
             update_marker: None,
+            planned_marker: None,
+            planned_owner: crate::planned_marker::Owner::Root,
             unit_dirs: Vec::new(),
             units: None,
             prober: None,
@@ -185,10 +193,23 @@ pub struct Pipeline {
     /// When clean unmounts were read in the kernel log, newest last
     /// (FT-1367).
     clean_unmounts: VecDeque<i64>,
+    /// Events a planned-work window kept quiet, to be looked at again when
+    /// the window ends: the one still true then is reported (FT-1367).
+    deferred: Vec<Deferred>,
     timers: crate::update_quiet::TimerJobs,
     /// Counters.
     pub stats: Stats,
 }
+
+/// An event that planned work explained, and when that work ends.
+#[derive(Debug, Clone)]
+struct Deferred {
+    event: Event,
+    end_ms: i64,
+}
+
+/// Most quieted events held for the end of a window.
+const MAX_DEFERRED: usize = 16;
 
 /// Remove a leading `<unit>: `, `<identifier>[<pid>]: ` or
 /// `<identifier>: ` from a message.
@@ -246,6 +267,7 @@ impl Pipeline {
             series: BTreeMap::new(),
             stop_timeouts: BTreeMap::new(),
             clean_unmounts: VecDeque::new(),
+            deferred: Vec::new(),
             timers: crate::update_quiet::TimerJobs::new(s_dirs, std::time::Duration::from_secs(60)),
             stats: Stats::default(),
         })
@@ -296,7 +318,7 @@ impl Pipeline {
 
     /// Set the `os` field, when this pipeline has one, over whatever the
     /// collector wrote.
-    fn stamp(&self, e: &mut Event) {
+    fn stamp(&self, e: &mut Event, now_ms: i64) {
         if let Some(os) = &self.s.os {
             e.fields.insert("os".to_string(), os.clone());
         }
@@ -309,6 +331,16 @@ impl Pipeline {
         // FT-1367: the check answers are this device's own, made after
         // this point; one that came in with a log line is not believed
         e.fields.remove(FIELD_CHECKS);
+        // FT-1367: planned work is read from the root-owned marker below;
+        // a log line cannot carry it, nor claim to be a second look
+        e.fields.remove(FIELD_PLANNED);
+        e.fields.remove(FIELD_AFTER_WINDOW);
+        if (e.unit.is_some() || e.message.contains("stalled"))
+            && let Some(path) = self.s.planned_marker.as_deref()
+            && let Some(w) = crate::planned_marker::read(path, self.s.planned_owner, now_ms)
+        {
+            e.fields.insert(FIELD_PLANNED.to_string(), w.to_field());
+        }
         let tentacle_unit = e.unit.as_deref().is_some_and(|u| u.starts_with("tentacle"));
         if (tentacle_unit || e.message.contains("stalled"))
             && let Some(ms) = self
@@ -331,7 +363,7 @@ impl Pipeline {
         }
     }
 
-    fn normalise(&self, mut e: Event) -> Event {
+    fn normalise(&self, mut e: Event, now_ms: i64) -> Event {
         e.v = kora_core::wire::EVENT_V;
         e.device = self.s.device.clone();
         e.count = e.count.max(1);
@@ -358,7 +390,7 @@ impl Pipeline {
                 })
                 .collect();
         }
-        self.stamp(&mut e);
+        self.stamp(&mut e, now_ms);
         e
     }
 
@@ -384,7 +416,7 @@ impl Pipeline {
     pub fn process(&mut self, raw: Event, now_ms: i64) -> Vec<Out> {
         self.stats.events_in += 1;
         let mut outs = Vec::new();
-        let e = self.normalise(raw);
+        let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
             &e.message,
@@ -487,7 +519,7 @@ impl Pipeline {
     /// Deduplicate, then emit.
     fn admit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {
         // findings made here (new template, trend) are stamped too
-        self.stamp(&mut e);
+        self.stamp(&mut e, now_ms);
         if let Some(p) = self.pending.get_mut(&e.fingerprint) {
             if now_ms - p.opened_ms < self.s.dedup_window_ms {
                 if p.repeats == 0 {
@@ -542,7 +574,7 @@ impl Pipeline {
     }
 
     fn emit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {
-        self.stamp(&mut e);
+        self.stamp(&mut e, now_ms);
         let checks = self.answer_checks(&mut e, now_ms);
         outs.push(Out::Event(e.clone()));
         self.plan(&e, now_ms, &checks, outs);
@@ -602,9 +634,62 @@ impl Pipeline {
                 .map_or(Units::Unchecked, |i| i.units_at(now_ms)),
             ..PlanContext::default()
         };
-        for wh in self.planner.plan(e, &ctx).plans {
+        let planned = self.planner.plan(e, &ctx);
+        // FT-1367: what planned work kept quiet is looked at again when
+        // the work ends
+        if planned.suppressed.iter().any(|s| {
+            s.playbook == "unit_failed" && matches!(s.reason, SuppressReason::Planned { .. })
+        }) && let Some(w) = e
+            .field(FIELD_PLANNED)
+            .and_then(|v| Window::from_field(v, &e.device))
+            && self.deferred.len() < MAX_DEFERRED
+            && !self.deferred.iter().any(|d| d.event.unit == e.unit)
+        {
+            self.deferred.push(Deferred {
+                event: e.clone(),
+                end_ms: w.end_ms,
+            });
+        }
+        for wh in planned.plans {
             self.stats.would_haves += 1;
             outs.push(Out::WouldHave(wh));
+        }
+    }
+
+    /// The window of an event the planned work ended: if the unit is still
+    /// failed, say so again, as a plain event with no window on it.
+    fn end_of_windows(&mut self, now_ms: i64, outs: &mut Vec<Out>) {
+        if self.deferred.iter().all(|d| d.end_ms > now_ms) {
+            return;
+        }
+        let due: Vec<Deferred> = {
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
+                .into_iter()
+                .partition(|d| d.end_ms <= now_ms);
+            self.deferred = keep;
+            due
+        };
+        for d in due {
+            let mut e = d.event;
+            let Some(unit) = e.unit.clone() else { continue };
+            // only what is still true: asked of this device, never assumed
+            let still = self
+                .s
+                .prober
+                .as_ref()
+                .and_then(|p| p.answer(&format!("unit_failed:{unit}"), now_ms))
+                == Some(true);
+            if !still {
+                continue;
+            }
+            e.fields.remove(FIELD_PLANNED);
+            e.fields
+                .insert(FIELD_AFTER_WINDOW.to_string(), "yes".to_string());
+            e.time_ms = now_ms;
+            e.message = format!("{} (still failed when the planned work ended)", e.message);
+            let checks = self.answer_checks(&mut e, now_ms);
+            outs.push(Out::Event(e.clone()));
+            self.plan(&e, now_ms, &checks, outs);
         }
     }
 
@@ -679,6 +764,7 @@ impl Pipeline {
                 self.close(p, now_ms, &mut outs);
             }
         }
+        self.end_of_windows(now_ms, &mut outs);
         outs
     }
 

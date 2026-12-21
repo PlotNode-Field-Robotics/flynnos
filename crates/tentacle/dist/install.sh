@@ -285,6 +285,12 @@ systemctl enable tentacle.service
 # update makes, for ten minutes only; it never hides another fault.
 # Best effort: no marker only means no quiet.
 date +%s > /run/tentacle-update 2>/dev/null && chmod 0644 /run/tentacle-update || true
+# FT-1367: the same news, with who, what, which units and an end that
+# always comes (ten minutes), for the Tentacle to read. Root writes it, in a
+# folder only root can write; the Tentacle believes nothing else. Best effort.
+_now=$(date +%s)
+printf 'tentacle-planned/1\nwho=install\nwhat=update\nunits=tentacle.service\nstart=%s\nend=%s\n' "$_now" "$((_now + 600))" > /run/tentacle-planned.new 2>/dev/null \
+  && chmod 0644 /run/tentacle-planned.new && mv -f /run/tentacle-planned.new /run/tentacle-planned || true
 systemctl try-restart tentacle.service
 
 echo

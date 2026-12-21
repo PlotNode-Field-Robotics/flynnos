@@ -215,6 +215,39 @@ id>.toml`. Two starter playbooks need that role:
   restarts kvmd, since a kvmd-otg restart drops the target's USB devices.
 - `msd_filling`: the MSD partition crossed the disk warning. Record only.
 
+### Planned work (FT-1367)
+
+When somebody is working on a device on purpose (an update, a rollback, a
+NixOS switch, the Home Assistant app, a macOS update), the stop and start it
+causes is not a fault, and Kora should not suggest a fix for it. The work says
+so in a small root-owned file, `/run/tentacle-planned` (`/var/run/` on a
+Mac):
+
+```
+tentacle-planned/1
+who=install
+what=update
+units=tentacle.service
+start=<unix seconds>
+end=<unix seconds, at most 30 minutes after the start>
+```
+
+`what` is one of `update`, `rollback`, `nixos`, `ha_app`, `macos`,
+`device_job`. Writers: `dist/install.sh`, `dist/macos/install.sh`, the
+rollback the fleet updater runs, `dist/nixos/tentacle.nix` (a start while the
+system is already up) and the Home Assistant app's `run.sh`. The Tentacle
+believes the file only if it is a plain file owned by root that group and
+others cannot write, in a folder only root can write, with an end. Anything
+else is no marker, and a log line cannot make one (the field it becomes is
+removed from every line first). While it is in force, only what the work
+explains is quiet: the stall of the `systemd` collector, the stop timeout of a
+unit the marker names (or of a `tentacle*` unit for work on the Tentacle), and
+the silence of the device. A crash, another unit, a disk, memory or a drive
+dropping in the same minutes is still planned for. A unit that is still failed
+when the window ends is said again, with `after_planned_work=yes` and its
+checks. The older `/run/tentacle-update` (plain seconds, ten minutes) is still
+read, so an old install script and a new Tentacle still agree.
+
 ### Other systemd Linux
 
 Without `--pikvm`, the same script installs on any other systemd Linux: no

@@ -150,6 +150,10 @@ pub struct Core<S: disc::Store> {
     /// Reaches devices over SSH for the `device` tool (HydraP0id, F-084).
     /// `None` where no service holds the key.
     pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
+    /// Kora's planned-work folder (FT-1367): a reboot the `device` tool is
+    /// asked to make is registered there, so the device's silence while it
+    /// is down is planned work and not a fault. `None`: no Kora here.
+    pub planned_dir: Option<Arc<std::path::Path>>,
     /// The file with Home Assistant's key, for the `home_assistant` tool
     /// (FT-67). `None` where no service holds it.
     pub ha_key: Option<Arc<std::path::Path>>,
@@ -319,6 +323,7 @@ where
             devices: None,
             up: None,
             reach: None,
+            planned_dir: None,
             ha_key: None,
             ha_ports: None,
             uploads: None,
@@ -354,6 +359,7 @@ where
             devices: self.devices.clone(),
             up: self.up.clone(),
             reach: self.reach.clone(),
+            planned_dir: self.planned_dir.clone(),
             ha_key: self.ha_key.clone(),
             ha_ports: self.ha_ports.clone(),
             uploads: self.uploads.clone(),
@@ -471,6 +477,13 @@ where
     /// Let the `device` tool reach devices.
     pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self {
         self.reach = reach;
+        self
+    }
+
+    /// Register the reboots the `device` tool makes in Kora's planned-work
+    /// folder (FT-1367).
+    pub fn with_planned_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.planned_dir = dir.map(Into::into);
         self
     }
 

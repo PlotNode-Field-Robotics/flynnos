@@ -33,6 +33,7 @@ pub mod config;
 pub mod keys;
 pub mod out;
 pub mod pipeline;
+pub mod planned_marker;
 pub mod probe;
 pub mod push;
 pub mod sdnotify;

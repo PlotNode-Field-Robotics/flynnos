@@ -34,6 +34,11 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
+# FT-1367: where Kora reads planned work from (an update or rollback in progress,
+# said before it starts; ends by itself). The folder is Kora's and only its
+# own user may write there; a different user's file is never believed. The
+# "-" means a box with no Kora folder yet still runs.
+ReadWritePaths=-/var/lib/flynnos/kora/planned
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
