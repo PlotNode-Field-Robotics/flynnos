@@ -14,7 +14,7 @@ t0=$(date +%s)
 phase() { echo "::notice::build phase: $1 (+$(( $(date +%s) - t0 )) s)"; }
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential jq lld >/dev/null
+apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential jq >/dev/null
 # rustup, pinned by version and sha256.
 curl -fsSL -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init
 echo "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282  /tmp/rustup-init" | sha256sum -c -
@@ -24,8 +24,6 @@ channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$src/rust-toolchain.toml")
 export PATH=/root/.cargo/bin:$PATH
 cd "$src"
 phase "toolchain ready"
-# lld links the 200+ test executables faster than GNU ld (the binaries still run on glibc 2.36).
-export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 export CARGO_TARGET_DIR=/tmp/target
 mkdir -p "$out/release/deps"
 cargo test --workspace --locked --release --no-run --message-format=json > /tmp/build.json

@@ -59,11 +59,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    # The release build of the whole workspace takes about 30 minutes on this
-    # runner (measured 12-21: 31 minutes with an empty cargo cache and 30 with a
-    # full one, so a cache of the dependencies does not help: the time is the
-    # workspace's own crates and the 200+ test executables). It passed the old
-    # 30 minute limit by 12-20 and every night was cancelled from 12-17 on.
+    # The release build of the whole workspace takes about 31 minutes on this
+    # runner (measured 12-21: 31 min cold, 30 min with a full cargo cache of the
+    # dependencies, 32 min with lld, so neither helps: the time is the workspace's
+    # own crates and its 200+ test executables). It passed the old 30 minute
+    # limit by 12-20 and every night was cancelled from 12-17 on.
     timeout-minutes: 60
     permissions:
       contents: read
