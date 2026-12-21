@@ -42,7 +42,7 @@
 set -euo pipefail
 
 # Pinned: equal to crates/tentacle/Cargo.toml's version (a test checks it).
-VERSION=0.3.28
+VERSION=0.3.29
 REPO=PlotNode-Field-Robotics/flynnos
 WORKFLOW=.github/workflows/tentacle-release.yml
 
@@ -280,6 +280,11 @@ fi
 "$PREFIX/tentacle" check-config --config "$ETC/tentacle.toml"
 systemctl daemon-reload
 systemctl enable tentacle.service
+# FT-1356: tell the running Tentacle an update is going on (unix seconds).
+# Kora then stays quiet about the stop timeouts and collector stalls an
+# update makes, for ten minutes only; it never hides another fault.
+# Best effort: no marker only means no quiet.
+date +%s > /run/tentacle-update 2>/dev/null && chmod 0644 /run/tentacle-update || true
 systemctl try-restart tentacle.service
 
 echo
