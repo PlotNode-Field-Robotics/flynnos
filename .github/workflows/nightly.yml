@@ -67,7 +67,8 @@ jobs:
       fail-fast: false
       matrix:
         # 8 shards: with 4, shards hit the 100 minute cap
-        k: ${{ fromJSON(inputs.shards || '[0,1,2,3,4,5,6,7]') }}
+        # a filter run is one leg (it ignores sharding)
+        k: ${{ fromJSON(inputs.filter != '' && '[0]' || inputs.shards || '[0,1,2,3,4,5,6,7]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,6 +109,9 @@ jobs:
         env:
           LIMIT_GB: ${{ inputs.mem_limit_gb || '4' }}
         run: |
+          if ! [[ "$LIMIT_GB" =~ ^[0-9]+$ ]]; then
+            echo "::error::mem_limit_gb must be a whole number of GB, got '$LIMIT_GB'"; exit 1
+          fi
           if [ "$LIMIT_GB" != 0 ]; then
             runner="$RUNNER_TEMP/capped-test-runner"
             printf '#!/bin/sh\nexec prlimit --data=%s -- "$@"\n' "$((LIMIT_GB * 1073741824))" > "$runner"
@@ -123,6 +127,9 @@ jobs:
           SHARD: ${{ matrix.k }}
           FILTER: ${{ inputs.filter }}
         run: |
+          if ! [[ "$SHARD" =~ ^[0-7]$ ]]; then
+            echo "::error::shard must be 0 to 7, got '$SHARD'"; exit 1
+          fi
           set +e
           # What the runner was doing, for the next time one is lost: a line every
           # 15 s in the job log (a lost runner uploads nothing, the log it keeps).
@@ -131,6 +138,8 @@ jobs:
               echo "$line"
               sleep 15
             done ) &
+          watcher=$!
+          trap 'kill $watcher 2>/dev/null' EXIT
           # portal-live's gem_real test spawns the real flynnos-mcp binary, but
           # cargo-mutants tests each scratch tree for the mutated packages only, so
           # a shard that does not mutate flynnos-mcp has none (baseline exit 4).
