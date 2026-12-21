@@ -249,3 +249,82 @@ fn plain_env_key_values_stay() {
         assert_eq!(one(line), line, "{line:?}");
     }
 }
+
+/// A worded cue that fails the token test must not hide a second cue inside
+/// its words (review of PR 853): the scan looks again from the end of the
+/// first cue word.
+#[test]
+fn a_second_cue_inside_the_words_still_works() {
+    assert_eq!(
+        one("password for api key: hunter2hunter2"),
+        "password for api key: <secret>"
+    );
+    assert_eq!(
+        one("secret api key: hunter2hunter2"),
+        "secret api key: <secret>"
+    );
+    // The inner cue is the third word before the colon.
+    assert_eq!(
+        one("password is api key: hunter2hunter2"),
+        "password is api key: <secret>"
+    );
+    assert_eq!(
+        one("secret was the api_key: hunter2hunter2 ok"),
+        "secret was the api_key: <secret> ok"
+    );
+}
+
+/// The whole bearer or basic value goes, whatever characters it holds.
+#[test]
+fn a_bearer_value_with_symbols_goes_whole() {
+    assert_eq!(one("bearer=abc!defghijk"), "bearer=<secret>");
+    assert_eq!(
+        one("bearer=abc!def@ghi#jk$l%m tail"),
+        "bearer=<secret> tail"
+    );
+    assert_eq!(one("Bearer ab(cd)efgh!ij, next"), "Bearer <secret>, next");
+    assert_eq!(one("basic: ab*cd^efgh~ij;next"), "basic: <secret>;next");
+    assert_eq!(one("bearer=abc!defghijk&x=1"), "bearer=<secret>&x=1");
+}
+
+/// JSON forms, a tab after the scheme and a tab after the header colon.
+#[test]
+fn bearer_and_basic_in_json_and_with_tabs_go() {
+    assert_eq!(
+        one("{\"bearer\": \"hunter2hunter2\"}"),
+        "{\"bearer\": \"<secret>\"}"
+    );
+    assert_eq!(
+        one("{\"bearer\":\"hunter2hunter2\",\"a\":1}"),
+        "{\"bearer\":\"<secret>\",\"a\":1}"
+    );
+    assert_eq!(
+        one("{\"authorization\": \"Bearer hunter2hunter2\"}"),
+        "{\"authorization\": \"Bearer <secret>\"}"
+    );
+    assert_eq!(
+        one("sent Bearer\thunter2hunter2 now"),
+        "sent Bearer\t<secret> now"
+    );
+    assert_eq!(
+        one("Authorization:\tBasic aGVsbG86d29ybGQ0"),
+        "Authorization:\tBasic <secret>"
+    );
+    assert_eq!(
+        one("Authorization:\tBearer hunter2hunter2"),
+        "Authorization:\tBearer <secret>"
+    );
+}
+
+/// White space between the word and its value never crosses a line.
+#[test]
+fn bearer_and_basic_do_not_reach_over_a_line_end() {
+    for line in [
+        "bearer:\nDocumentation",
+        "bearer\nDocumentation",
+        "basic =\nconfiguration",
+        "basic:\r\nconfiguration",
+    ] {
+        assert_eq!(one(line), line, "{line:?}");
+    }
+}

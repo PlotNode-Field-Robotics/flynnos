@@ -367,9 +367,12 @@ fn patterns() -> &'static Patterns {
                 r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]*=["'][^\s"']{1,256}["']?|[^\s"',;]+)"#,
             ),
             // `Bearer x`, `basic x`, and the key forms `bearer=x`, `basic: x`,
-            // `bearer="x"` (the separator and an opening quote stay, FT-1337).
+            // `bearer="x"`, `"bearer": "x"`: the separator and an opening quote
+            // stay, the value goes up to white space, a quote, a backslash or a
+            // delimiter, whatever characters it holds (FT-1337). White space
+            // here never crosses a line (`bearer:\nDocumentation`).
             auth_header: r(
-                r#"(?i)\b(bearer|basic)(\s+|\s*[:=]\s*["']?)[A-Za-z0-9._~+/=\-]{8,}"#,
+                r#"(?i)\b(bearer|basic)([ \t]+|(?:\\*["'])?[ \t]*[:=][ \t]*(?:\\*["'])?)[^\s"'\\<>,;&]{8,}"#,
             ),
             // Any `name = value` / `name: value`; the name is judged in code
             // (`secret_name`), so camelCase and run-together names count.
@@ -1134,7 +1137,9 @@ impl Scrubber {
         });
         // `with password VALUE` in prose.
         s = scan(&p.prose, &s, |c| {
-            let (Some(m), Some(gap), Some(val)) = (c.get(0), c.get(2), c.get(3)) else {
+            let (Some(m), Some(cue), Some(gap), Some(val)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
             // Words between the cue and the separator (`secret found in: X`)
@@ -1143,10 +1148,13 @@ impl Scrubber {
             let secret = if worded {
                 token_like(val.as_str())
             } else {
-                prose_value(&c[1], val.as_str())
+                prose_value(cue.as_str(), val.as_str())
             };
             if !secret {
-                return Scan::Resume(gap.end());
+                // Words between the cue and the colon may hold another cue
+                // (`password for api key: X`): look again from the end of
+                // this cue word, not from the end of the gap.
+                return Scan::Resume(if worded { cue.end() } else { gap.end() });
             }
             n += 1;
             // A value longer than the pattern's cap goes whole.
