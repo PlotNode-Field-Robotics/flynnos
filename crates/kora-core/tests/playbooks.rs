@@ -761,7 +761,7 @@ fn alpine_and_openrc_lines_come_as_journal_lines() {
         ),
         (
             "openrc_respawn_loop",
-            "Dec 21 18:55:21 pg-ct daemon.info supervise-daemon[441]: Supervisor command line: supervise-daemon pg-api --start",
+            "Dec 21 18:55:21 pg-ct daemon.warn supervise-daemon[441]: /usr/local/bin/pg-api, pid 442, exited with return code 3",
         ),
         (
             "openrc_service_crashed",
@@ -770,7 +770,9 @@ fn alpine_and_openrc_lines_come_as_journal_lines() {
     ] {
         // A container's log line carries no level of its own (info), so the
         // match cannot lean on the severity.
-        let e = Event::new(DEV, Source::Journal, T0, Severity::Info, msg).with_container("pg-ct");
+        let mut e =
+            Event::new(DEV, Source::Journal, T0, Severity::Info, msg).with_container("pg-ct");
+        e.count = 2; // the first line and two repeats, as Tentacle delivers a burst
         let hits = p.matching(&e, &ctx);
         assert!(hits.contains(&id), "{id}: {hits:?}");
         let app = Event::new(DEV, Source::App, T0, Severity::Info, msg);
@@ -844,8 +846,10 @@ fn restart_loop_matches_the_shapes_of_a_loop() {
     .with_unit(unit);
     assert!(!hit(&counter), "one restart is not a loop");
     let mut burst = counter.clone();
-    burst.count = 3;
-    assert!(hit(&burst));
+    burst.count = 1;
+    assert!(!hit(&burst));
+    burst.count = 2;
+    assert!(hit(&burst), "the first line and two repeats");
     for src in [Source::Journal, Source::App, Source::Docker] {
         let mut e = own.clone();
         e.source = src;
@@ -2021,7 +2025,11 @@ fn ft1171_each_new_playbook_matches_its_own_failure_only() {
             "unable to select packages",
         ),
         ("apk_untrusted_key", Source::Journal, "UNTRUSTED signature"),
-        ("openrc_respawn_loop", Source::Journal, "supervise-daemon"),
+        (
+            "openrc_respawn_loop",
+            Source::Journal,
+            "supervise-daemon pg-api respawning too fast",
+        ),
         ("openrc_service_crashed", Source::Journal, "status: crashed"),
         (
             "pacman_db_locked",
@@ -2962,4 +2970,54 @@ fn words_wildcards_and_vars() {
         .is_err(),
         "81 expanded alternatives are too many"
     );
+}
+
+/// FT-1383 (review): the tools' own words in the journal count only from the
+/// tool's own identifier and never from a container; a normal supervise-daemon
+/// start is not a respawn loop.
+#[test]
+fn journal_alternatives_of_trusted_playbooks_are_narrow() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    let says = |id: &str, e: &Event| p.matching(e, &ctx).contains(&id);
+    let line = |ident: &str, msg: &str| {
+        Event::new(DEV, Source::Journal, T0, Severity::Info, msg).with_field("identifier", ident)
+    };
+    let reboot = "Reboot is required to fully utilize these updates.";
+    assert!(says("reboot_needed", &line("dnf5", reboot)));
+    // Any other program, or a container, plans nothing.
+    assert!(!says("reboot_needed", &line("pg-app", reboot)));
+    assert!(!says(
+        "reboot_needed",
+        &line("dnf", reboot).with_container("dnf")
+    ));
+    // The generic words are no longer enough, even from the tool.
+    assert!(!says("reboot_needed", &line("dnf", "restart required")));
+    assert!(!says("reboot_needed", &line("pg-app", "restart required")));
+    assert!(!says(
+        "reboot_needed",
+        &line("pg-app", "restart required").with_container("pg-ct")
+    ));
+    let dpkg = "E: dpkg was interrupted, you must manually run 'dpkg --configure -a'";
+    assert!(says("dpkg_interrupted", &line("apt-get", dpkg)));
+    assert!(!says("dpkg_interrupted", &line("pg-app", dpkg)));
+    assert!(!says(
+        "dpkg_interrupted",
+        &line("apt-get", dpkg).with_container("pg-ct")
+    ));
+    assert!(!says("dpkg_interrupted", &line("dpkg", "half configured")));
+    // A normal supervise-daemon start is not a loop; the exit line is, after two repeats.
+    for m in [
+        "Dec 21 18:55:21 pg-ct daemon.info supervise-daemon[440]: Supervisor command line: supervise-daemon pg-api --start --respawn-delay 2 --respawn-max 0 /usr/local/bin/pg-api --",
+        "Dec 21 18:55:21 pg-ct daemon.info supervise-daemon[442]: Child command line: /usr/local/bin/pg-api",
+    ] {
+        let mut e = Event::new(DEV, Source::Journal, T0, Severity::Info, m).with_container("pg-ct");
+        e.count = 9;
+        assert!(!says("openrc_respawn_loop", &e), "{m}");
+    }
+    let exit = "Dec 21 18:55:21 pg-ct daemon.warn supervise-daemon[441]: /usr/local/bin/pg-api, pid 442, exited with return code 3";
+    let mut e = Event::new(DEV, Source::Journal, T0, Severity::Info, exit).with_container("pg-ct");
+    assert!(!says("openrc_respawn_loop", &e), "one exit is a crash");
+    e.count = 2;
+    assert!(says("openrc_respawn_loop", &e));
 }

@@ -11,6 +11,7 @@ use kora_core::planner::PlanContext;
 use kora_core::{Event, Planner, Source};
 use serde_json::json;
 use tentacle::collectors::{docker, journal, packages, systemd};
+use tentacle::pipeline::{Out, Pipeline, Settings};
 
 fn hits(e: &Event) -> Vec<String> {
     let p = Planner::starter().expect("pack loads");
@@ -73,10 +74,6 @@ fn ordering_cycle_lines_reach_the_playbook_as_systemd_or_journal() {
 fn alpine_lines_in_a_container_log_reach_their_playbooks() {
     for (msg, want) in [
         (
-            "Dec 21 18:55:21 pg-ct daemon.info supervise-daemon[440]: Supervisor command line: supervise-daemon pg-api --start --respawn-delay 2 --respawn-max 0 /usr/local/bin/pg-api --",
-            "openrc_respawn_loop",
-        ),
-        (
             "Dec 21 18:57:50 pg-ct user.notice pg-apk: WARNING: updating and opening http://192.0.2.40/alpine/v3.25/main/x86_64/APKINDEX.tar.gz: Operation timed out",
             "alpine_repo_unreachable",
         ),
@@ -120,7 +117,7 @@ fn a_crash_loop_is_named_whichever_way_it_shows() {
     ));
     assert_eq!(counter.source, Source::Systemd);
     assert!(!hits(&counter).contains(&"restart_loop".into()));
-    counter.count = 24;
+    counter.count = 2;
     assert!(hits(&counter).contains(&"restart_loop".into()));
     // The default start limit gives up.
     let limit = entry(from_pid1(
@@ -175,26 +172,148 @@ fn tentacles_own_events_reach_their_playbooks() {
 
 #[test]
 fn the_tools_own_words_in_the_journal_reach_reboot_and_dpkg() {
-    // As the exam saw dnf say it (a command's output through the journal).
+    // The tool's own sentence from the tool's own identifier, outside a container.
     let reboot = entry(json!({
         "_PID": "2201", "_SYSTEMD_UNIT": "session-14.scope", "_COMM": "dnf5",
-        "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "pg-needs-restarting", "PRIORITY": "6",
+        "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "dnf5", "PRIORITY": "6",
         "MESSAGE": "Reboot is required to fully utilize these updates.",
     }));
     assert!(hits(&reboot).contains(&"reboot_needed".into()));
     let dpkg = entry(json!({
-        "_PID": "2202", "_SYSTEMD_UNIT": "session-14.scope", "_COMM": "dpkg",
-        "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "pg-dpkg", "PRIORITY": "6",
-        "MESSAGE": "dpkg: error processing package pg-broken (--install):",
+        "_PID": "2202", "_SYSTEMD_UNIT": "session-14.scope", "_COMM": "apt-get",
+        "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "apt-get", "PRIORITY": "6",
+        "MESSAGE": "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.",
     }));
     assert!(hits(&dpkg).contains(&"dpkg_interrupted".into()));
-    // Not a line about something else.
+    // Not a line about something else, and not the same words from anyone else.
     let other = entry(json!({
         "_PID": "2203", "_TRANSPORT": "stdout", "SYSLOG_IDENTIFIER": "app", "PRIORITY": "6",
         "MESSAGE": "Reading package lists... Done",
     }));
     let h = hits(&other);
     assert!(!h.contains(&"reboot_needed".into()) && !h.contains(&"dpkg_interrupted".into()));
+    for (msg, name) in [
+        ("restart required", "pg-ct"),
+        ("Reboot is required to fully utilize these updates.", "dnf"),
+        (
+            "E: dpkg was interrupted, you must manually run 'dpkg --configure -a'",
+            "apt",
+        ),
+    ] {
+        let e = entry(from_container(msg, name));
+        let h = hits(&e);
+        assert!(
+            !h.contains(&"reboot_needed".into()) && !h.contains(&"dpkg_interrupted".into()),
+            "{msg} from container {name}: {h:?}"
+        );
+    }
+}
+
+fn pipe() -> Pipeline {
+    Pipeline::new(Settings::new("DV-0"), 0).expect("pipeline")
+}
+
+fn feed(p: &mut Pipeline, lines: &[serde_json::Value]) -> Vec<Out> {
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        out.extend(p.process(entry(l.clone()), 1_000 + i as i64));
+    }
+    out.extend(p.tick(1_000 + 31_000));
+    out
+}
+
+fn planned(o: &[Out]) -> Vec<String> {
+    o.iter()
+        .filter_map(|x| match x {
+            Out::WouldHave(w) => Some(w.playbook.clone()),
+            Out::Event(_) => None,
+        })
+        .collect()
+}
+
+/// The folded count Tentacle plans on is the one Kora gets, so a `min_count`
+/// means the same in both places (FT-1385 review): run through the real dedup.
+#[test]
+fn a_burst_means_the_same_to_tentacle_and_to_kora() {
+    let loop_line = |n: u32| {
+        from_pid1(
+            &format!("Scheduled restart job, restart counter is at {n}."),
+            "pg-crashloop.service",
+            "6",
+        )
+    };
+    // Two lines: the first and one repeat. Not yet a loop, in either place.
+    let mut p = pipe();
+    let out = feed(&mut p, &[loop_line(1), loop_line(2)]);
+    assert!(
+        !planned(&out).contains(&"restart_loop".into()),
+        "{:?}",
+        planned(&out)
+    );
+    for e in out.iter().filter_map(|o| match o {
+        Out::Event(e) => Some(e),
+        _ => None,
+    }) {
+        assert!(!hits(e).contains(&"restart_loop".into()));
+    }
+    // Three lines: a loop, and the event Kora is sent says so too.
+    let mut p = pipe();
+    let out = feed(&mut p, &[loop_line(1), loop_line(2), loop_line(3)]);
+    assert!(
+        planned(&out).contains(&"restart_loop".into()),
+        "{:?}",
+        planned(&out)
+    );
+    let delivered: Vec<&Event> = out
+        .iter()
+        .filter_map(|o| match o {
+            Out::Event(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        delivered
+            .iter()
+            .any(|e| hits(e).contains(&"restart_loop".into())),
+        "Kora's planner sees the loop on what Tentacle sends: {:?}",
+        delivered
+            .iter()
+            .map(|e| (e.count, &e.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// supervise-daemon's normal start lines are no loop; its repeated exit is.
+#[test]
+fn openrc_respawns_are_named_and_a_normal_start_is_not() {
+    let start = |n: u32| {
+        from_container(
+            &format!(
+                "Dec 21 18:55:21 pg-ct daemon.info supervise-daemon[{n}]: Child command line: /usr/local/bin/pg-api"
+            ),
+            "pg-ct",
+        )
+    };
+    let mut p = pipe();
+    let many: Vec<_> = (0..12).map(|n| start(440 + n)).collect();
+    assert!(planned(&feed(&mut p, &many)).is_empty());
+    let exit = |n: u32| {
+        from_container(
+            &format!(
+                "Dec 21 18:55:21 pg-ct daemon.warn supervise-daemon[441]: /usr/local/bin/pg-api, pid {n}, exited with return code 3"
+            ),
+            "pg-ct",
+        )
+    };
+    let mut p = pipe();
+    assert!(!planned(&feed(&mut p, &[exit(442)])).contains(&"openrc_respawn_loop".into()));
+    let mut p = pipe();
+    let out = feed(&mut p, &[exit(442), exit(443), exit(444)]);
+    assert!(
+        planned(&out).contains(&"openrc_respawn_loop".into()),
+        "{:?}",
+        planned(&out)
+    );
 }
 
 #[test]

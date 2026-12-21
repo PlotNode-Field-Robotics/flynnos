@@ -7,14 +7,16 @@
 #      the default 100 ms pause ends in);
 #   4. "Scheduled restart job, restart counter is at N", one per restart, the only line of a
 #      loop whose start limit is off (Restart=always, StartLimitIntervalSec=0). One such
-#      line is an ordinary restart, so it needs a burst (min_count 3, the same as the
-#      collector's threshold).
+#      line is an ordinary restart, so it needs a burst: min_count 2 is the first line plus two
+#      repeats, three lines (the count is the repeats after the first, see playbook.rs).
+# confirm: unit_restarts_above:{unit}:3 holds when the unit was restarted at least 3 times
+# (>= 3) within the last 10 minutes, not counting the lifetime NRestarts.
 [playbook.restart_loop]
 match     = { source = "systemd", any = [
   { words = ["start$|start request|restart$", "too quickly|too rapidly|too frequently|too soon|too often|too fast"] },
   { words = ["restart loop"] },
   { words = ["start-limit-hit"] },
-  { words = ["restart counter is at"], min_count = 3 },
+  { words = ["restart counter is at"], min_count = 2 },
 ] }
 confirm   = ["unit_restarts_above:{unit}:3"]
 severity  = "high"
