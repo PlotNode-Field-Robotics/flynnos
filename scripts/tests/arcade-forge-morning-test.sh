@@ -74,12 +74,14 @@ while IFS= read -r line; do
           fi
           [ -n "$rows" ] || rows='[]'
           # pages of $FAKE_DB/pagesize rows (real door: 25) with a next_cursor
-          # (the offset); the cursor is only honoured when it is a number
+          # (the offset). Everything goes through files: a page can be over 100 KB.
           ps=$([ -f "$FAKE_DB/pagesize" ] && cat "$FAKE_DB/pagesize" || echo 100000)
           off=$(jq -r '.queries[0].cursor // "0"' <<< "$args")
-          reply "$id" "$(jq -nc --argjson r "$rows" --argjson x "$([ -f "$FAKE_DB/extra" ] && cat "$FAKE_DB/extra" || echo 0)" --argjson ps "$ps" --argjson off "$off" '
-            {results: [({rows: $r[$off:$off + $ps], counts: {total: (($r | length) + $x)}}
-              + (if $off + $ps < ($r | length) then {next_cursor: (($off + $ps) | tostring)} else {} end))]}')" ;;
+          printf '%s' "$rows" > "$FAKE_DB/rows.tmp"
+          jq -nc --argjson id "$id" --slurpfile r "$FAKE_DB/rows.tmp" --argjson x "$([ -f "$FAKE_DB/extra" ] && cat "$FAKE_DB/extra" || echo 0)" --argjson ps "$ps" --argjson off "$off" --argjson nt "$([ -f "$FAKE_DB/nototal" ] && echo true || echo false)" '
+            $r[0] as $r | {jsonrpc: "2.0", id: $id, result: {structuredContent: {results: [({rows: $r[$off:$off + $ps]}
+              + (if $nt then {} else {counts: {total: (($r | length) + $x)}} end)
+              + (if $off + $ps < ($r | length) then {next_cursor: (($off + $ps) | tostring)} else {} end))]}}}' ;;
         plan)
           bad=$(jq -r '[.ops[].op | select(. != "create" and . != "comment")] | length' <<< "$args")
           { [ "$bad" = 0 ] && [ ! -f "$FAKE_DB/refuse" ]; } || { refuse "$id" "$([ -s "$FAKE_DB/refuse" ] && cat "$FAKE_DB/refuse" || echo 'not_permitted: only create and comment')"; continue; }
@@ -532,6 +534,40 @@ out=$(TODAY=2027-01-23 run 2>&1); rc=$?
 [ "$(tickets)" -eq "$tickets_before" ] || no "a ticket was made after an incomplete paged search"
 rm "$w/db/extra" "$w/db/pagesize"
 rm -f "$w"/db/tickets/p*.json
+
+# FT-1289 review: big bodies. 60 tickets of 5000 bytes over 3 pages (about 300 KB):
+# nothing may travel as a command-line argument
+for i in $(seq 1 60); do
+  jq -nc --arg id "FT-$((3000 + i))" --arg b "forge-key: big-key-$i
+$(head -c 5000 /dev/zero | tr '\0' x)" '{id: $id, status: "new", body: $b}' > "$w/db/tickets/b$i.json"
+done
+echo 25 > "$w/db/pagesize"
+note 2027-01-26 '["alpha-key"]' "[$(find_of big-key-55 new), $(find_of big-key-2 new)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-26 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "60 tickets of 5000 bytes over 3 pages should succeed (rc $rc): $out"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a key among big bodies made a second ticket"
+grep -q 'tickets made 0, already ticketed 2' <<< "$out" || no "the big-bodies result line is wrong"
+rm -f "$w"/db/tickets/b*.json
+
+# no counts.total: refused when paged, or when one page is not short; fine for one short page
+for i in $(seq 1 44); do
+  jq -nc --arg id "FT-$((2000 + i))" --arg b "forge-key: page-key-$i" '{id: $id, status: "new", body: $b}' > "$w/db/tickets/p$i.json"
+done
+echo 25 > "$w/db/pagesize"
+touch "$w/db/nototal"
+note 2027-01-27 '["alpha-key"]' "[$(find_of nt-key new)]"
+tickets_before=$(tickets)
+out=$(TODAY=2027-01-27 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] && grep -q 'no counts.total' <<< "$out" || no "a paged search without counts.total was not refused"
+[ "$(tickets)" -eq "$tickets_before" ] || no "a ticket was made after a search without counts.total"
+rm -f "$w/db/pagesize"   # 44 rows, one page, no cursor: still not short
+out=$(TODAY=2027-01-27 run 2>&1); rc=$?
+[ "$rc" -ne 0 ] && grep -q 'no counts.total' <<< "$out" || no "a long single page without counts.total was not refused"
+rm -f "$w"/db/tickets/p*.json   # a few tickets left: one short page
+out=$(TODAY=2027-01-27 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "one short page without counts.total should be accepted (rc $rc): $out"
+rm -f "$w/db/nototal"
 
 # the daily status update has its own key namespace
 [ -f "$w/db/keys/forge-daily-2026-12-19" ] || no "the daily status update did not use the forge-daily-DATE key"

@@ -73,6 +73,7 @@ LOG="$STATE_DIR/forge-morning.log"
 MAX_JSON=262144
 MAX_MD=131072
 BODY_CAP=6000
+FIND_PAGE=25 # the most rows one FlynnOS find page gives
 DAILY_HOUR=${FORGE_DAILY_HOUR:-6}
 LOCAL_DATE=${FORGE_LOCAL_DATE:-$(date +%Y-%m-%d)}
 LOCAL_HOUR=${FORGE_LOCAL_HOUR:-$(date +%H)}
@@ -276,23 +277,30 @@ if [ "$imported" = 0 ]; then
 find_keys() { # state-name -> OUT holds {results: [{rows: ALL the rows}]}
   # FlynnOS find returns one page (at most 25 rows) and a next_cursor, whatever
   # limit asks for: follow the cursor until there is none, then insist that the
-  # rows collected are the whole total. Anything else is a refusal.
-  local st=$1 cursor="" pages=0 rows='[]' total="" q n
+  # rows collected are the whole total. Anything else is a refusal. The rows
+  # live in a file ($work/rows-STATE), one JSON array a page, never in a command
+  # line argument (a Linux argument is capped near 128 KB; the bodies are big).
+  local st=$1 cursor="" pages=0 total="" q n first=1 f="$work/rows-$1"
+  : > "$f"
   while :; do
     q=$(jq -nc --arg p "$PARENT" --arg st "$st" --arg c "$cursor" \
       '{queries: [{filter: {tags: ["forge-find"], parent: $p}, state: $st, fields: ["id", "body"], limit: 200} + (if $c == "" then {} else {cursor: $c} end)]}')
     tool find "$q" || die "could not search the $st forge tickets"
-    rows=$(jq -c --argjson a "$rows" '$a + (.results[0].rows // [])' <<< "$OUT") || die "bad $st forge ticket search answer"
-    [ -n "$total" ] || total=$(jq -r '.results[0].counts.total // empty' <<< "$OUT")
+    jq -c '.results[0].rows // []' <<< "$OUT" >> "$f" || die "bad $st forge ticket search answer"
+    if [ "$first" = 1 ]; then total=$(jq -r '.results[0].counts.total // empty' <<< "$OUT"); first=0; fi
     cursor=$(jq -r '.results[0].next_cursor // empty' <<< "$OUT")
     [ -n "$cursor" ] || break
     pages=$((pages + 1))
     [ "$pages" -lt 100 ] || die "the $st forge ticket search did not end after 100 pages"
   done
-  n=$(jq 'length' <<< "$rows")
-  [ -n "$total" ] || total=$n
+  n=$(jq -s 'map(length) | add // 0' "$f") || die "bad $st forge ticket search answer"
+  if [ -z "$total" ]; then
+    # no counts.total: only one short page with no next_cursor can be taken as whole
+    { [ "$pages" -eq 0 ] && [ "$n" -lt "$FIND_PAGE" ]; } || die "the $st forge ticket search gave no counts.total and is not one short page ($n rows): not running"
+    total=$n
+  fi
   [ "$n" = "$total" ] || die "the $st forge ticket search is incomplete ($n rows of $total): a key could be filed twice; not running"
-  OUT=$(jq -nc --argjson r "$rows" '{results: [{rows: $r}]}')
+  OUT=$(jq -sc '{results: [{rows: (map(.[]) )}]}' "$f") || die "bad $st forge ticket search answer"
 }
 # The key is read back as plain text (-r, a tab joined by hand), never with @tsv:
 # @tsv writes a backslash as two, so a key holding one would never match itself.
