@@ -116,9 +116,27 @@ With `plan` or `apply` in `--allow-tools`, this lists the only kinds of change t
 - Inline `apply` ops with no plan are checked the same way.
 - Be careful before you list `undo`: it can reverse a change made earlier under the same agent name, not only this door's own.
 - Every name must be a known op kind. Give the flag once. It is refused without `plan` or `apply` in `--allow-tools`.
+- `create`, `update`, `reopen`, `close` and `void` can each be narrowed further with `--limit`; without it they are as wide as the kind of change itself.
 
 ```
-restrict,from="192.0.2.10",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope --read-only false --allow-tools brief,get,comment,plan,apply --allow-ops link" ssh-ed25519 AAAA... flynnos-periscope
+restrict,from="192.0.2.10",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope --read-only false --allow-tools brief,find,get,comment,plan,apply --allow-ops link,update,create,reopen --limit create:kind=bug:category=flynnos.ci:fields=subject+body+tags+priority+parent --limit reopen:tag=periscope:by=periscope --limit update:fields=status+waiting_on+prs" ssh-ed25519 AAAA... flynnos-periscope
+```
+
+### --limit
+<!-- gem: cli/flynnos-mcp --limit | 56bae6e92e8091f3 -->
+
+Use: `--limit` OP:name=value:...: with that op in --allow-ops, narrow it: create (kind, category, fields), update (fields), reopen, close, void (kind, tag, by of the one item acted on); repeatable, one per op; anything else is refused not_permitted
+
+Makes an op in `--allow-ops` narrow instead of wide. This is the one place the syntax is written down. Give the flag once for each op; an op with no `--limit` is as wide as it always was.
+
+- `create:kind=K:category=C:fields=F+G`: a `create` may make only kind `K` in category `C`, and may carry only `op`, `kind`, `category` and the listed fields. Anything else, such as `status`, `fields` or `claim`, is refused.
+- `update:fields=F+G`: an `update` must name one item by `id` and may `set` only the listed fields (besides `expected_version` and `note`).
+- `reopen`, `close` and `void` (and `update`) may also say what the one item acted on must be: `kind=K`, `tag=T`, `by=A` (it carries the tag; it was created by agent `A`). The server looks the item up itself. A `where` selection, a missing or voided item, or one that does not match is refused.
+- A refusal is `not_permitted`: nothing is written, and the refusal is logged. Values use letters, digits and `. _ -`; lists are joined with `+`. The op must be in `--allow-ops`.
+
+```
+--allow-tools brief,find,plan,apply --allow-ops create,reopen --limit create:kind=bug:category=flynnos.ci:fields=subject+body+tags+priority+parent --limit reopen:tag=periscope:by=periscope
+--allow-tools get,plan,apply --allow-ops close --limit close:kind=question:by=updater
 ```
 
 ### --shortcut

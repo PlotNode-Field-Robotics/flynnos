@@ -893,12 +893,25 @@ fn families() {
     // ends at white space, a quote or a delimiter, not at the first character
     // outside base64. Only 64 contexts moved, all `\u{e9}Authorization: Bearer
     // <token>\u{e9} end`: the glued letter used to stay behind `<secret>`
-    // and now goes with it (pinned in `scrub_forge_leaks_r5.rs`).
+    // and now goes with it (pinned in `scrub_forge_leaks_r5.rs`). The first
+    // four were re-blessed for FT-1338 to FT-1352; 53 texts changed, each
+    // compared with the old output (the old visible text is always a superset
+    // of the new, nothing became visible): (1) bare 40+ character tokens with
+    // 4.6 bits and a class change at 30% now go (FT-1340, FT-1351), which is
+    // what moves `join_chain`, `line_ends` and `classes` (about 1700 of its
+    // synthetic word-and-noise tokens flip from identifier to secret, all in
+    // that direction); (2) a 6+ character password after `--password` with a
+    // glued euro sign (`\u{20ac}--password G5EZW\u{20ac} end`) now goes
+    // (a password cue needs 6, not 8, FT-1338); (3) a long run split over
+    // two lines joins as before, the carry judge being the narrow one so the
+    // wide judge cannot keep the next line visible; (4) a few 4 to 8 character
+    // upper-case-and-digit lines (`ZQ7VK2MT rest`, `FA8K`) that follow a long
+    // token and join with it now read `<secret>`. `dashed` did not move.
     let want: [u64; 5] = [
-        0xc502_1820_9318_5d04,
-        0x3f9b_6ade_e600_1273,
-        0xbe13_581c_6ef2_0956,
-        0xf443_5fd5_0b32_a229,
+        0xfa29_d975_2264_c9b4,
+        0x5325_d8d1_9592_cb16,
+        0x8bcf_bcfa_83f7_3766,
+        0xd0ee_020c_e78d_66d0,
         0x4d65_48c3_d7b5_becb,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");

@@ -9,9 +9,10 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@devices", 1),
     ("@device", 1),
     ("@health", 1),
-    // `@kora` and `@kora/{incidents,would-haves,health,score,scorecard,inc-<id>}` (FT-1002;
-    // 2: `health`, FT-1239; 3: `score`, `scorecard`, FT-1363)
-    ("@kora", 3),
+    // `@kora` and `@kora/{incidents,would-haves,health,unexplained,score,scorecard,inc-<id>}`
+    // (FT-1002; 2: `health`, FT-1239; 3: `unexplained`, FT-1360; 4: `score`,
+    // `scorecard`, FT-1363)
+    ("@kora", 4),
     (crate::view::REGISTRY, 1),
     (crate::orientation::REGISTRY, 1),
     // `@skill` and `@skill/<name>[@sha256:<hex>]` (2: the list's load counts)
@@ -97,6 +98,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "--allow-ops",
         "LIST",
         "with plan or apply in --allow-tools: the only op kinds their ops may carry (comma-separated); apply takes only this connection's own plans",
+    ),
+    (
+        "--limit",
+        "OP:name=value:...",
+        "with that op in --allow-ops, narrow it: create (kind, category, fields), update (fields), reopen, close, void (kind, tag, by of the one item acted on); repeatable, one per op; anything else is refused not_permitted",
     ),
     (
         "--shortcut",

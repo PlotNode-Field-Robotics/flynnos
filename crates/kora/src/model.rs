@@ -62,6 +62,14 @@ pub struct IncidentRecord {
     /// When it last alerted the phone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerted_ms: Option<i64>,
+    /// How many times it came back after closing (FT-1360): the same
+    /// problem reopens its old incident instead of making a new one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reopens: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl IncidentRecord {

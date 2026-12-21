@@ -41,8 +41,9 @@ fn prose_after_a_cue_word_and_a_colon_stays() {
     for line in [
         // An identifier, not a random token.
         "secret found in: ExampleServiceConfigurationLoader2026 ok",
-        // Shorter than 20 characters.
-        "secret found in: Ab3Xk9QzPm4Rt7 ok",
+        // (`secret found in: Ab3Xk9QzPm4Rt7 ok`, a letter-and-digit value of
+        // up to 19 characters, was kept here before FT-1338: after a cue and
+        // a few words it now goes, see `scrub_forge_leaks_r6.rs`.)
         // One case only.
         "secret found in: abcdefghijklmnopqrstuvwxyz ok",
         // A path.
