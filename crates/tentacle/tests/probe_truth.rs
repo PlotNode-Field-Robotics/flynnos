@@ -576,7 +576,6 @@ fn real_failure_wording_keeps_a_level_less_error_line_an_error() {
         "java.lang.NullPointerException",
         "worker 7 terminated unexpectedly",
         "the child process died",
-        "  File \"/app/main.py\", line 42, in run",
     ] {
         let e = parse(docker_line(m, "3"));
         assert_eq!(e.severity, Severity::Error, "{m}");
@@ -586,6 +585,7 @@ fn real_failure_wording_keeps_a_level_less_error_line_an_error() {
         "process exited with code 0",
         "status=0/SUCCESS",
         "the room is ready, zoom level 3",
+        "she studied the remedied terminate_cb deathly",
         "pack_3917 volt=[3.31] soc=88",
     ] {
         let e = parse(docker_line(m, "3"));
@@ -790,4 +790,62 @@ fn a_user_failure_does_not_swallow_the_system_failure_that_follows() {
     assert!(!first.contains(&"unit_failed".to_string()), "{first:?}");
     let second = would_haves(&p.process(sys, 2));
     assert!(second.contains(&"unit_failed".to_string()), "{second:?}");
+}
+
+fn trace_lines(lines: &[&str]) -> Vec<Event> {
+    let mut ctx = journal::TraceContext::default();
+    lines
+        .iter()
+        .map(|m| {
+            let mut e = parse(docker_line(m, "3"));
+            ctx.apply(&mut e);
+            e
+        })
+        .collect()
+}
+
+#[test]
+fn a_warning_with_a_traceback_makes_no_error_events() {
+    let ev = trace_lines(&[
+        "2026-01-02 03:04:05.678 WARNING (MainThread) [homeassistant.components.x] Update failed",
+        "Traceback (most recent call last):",
+        "  File \"/usr/src/homeassistant/x.py\", line 10, in update",
+        "    await self.fetch()",
+        "File \"/usr/src/homeassistant/y.py\", line 3, in fetch",
+        "homeassistant.exceptions.HomeAssistantError: no answer",
+    ]);
+    let errors = ev.iter().filter(|e| e.severity >= Severity::Error).count();
+    assert_eq!(
+        errors,
+        0,
+        "{:?}",
+        ev.iter().map(|e| e.severity).collect::<Vec<_>>()
+    );
+    // Every line is still forwarded, none dropped.
+    assert_eq!(ev.len(), 6);
+}
+
+#[test]
+fn an_error_with_a_traceback_keeps_every_line_an_error() {
+    let ev = trace_lines(&[
+        "2026-01-02 03:04:05.678 ERROR (MainThread) [homeassistant.components.x] Boom",
+        "Traceback (most recent call last):",
+        "File \"/usr/src/homeassistant/y.py\", line 3, in fetch",
+        "ValueError: bad",
+    ]);
+    assert!(ev.iter().all(|e| e.severity == Severity::Error));
+}
+
+#[test]
+fn a_traceback_after_an_unrelated_container_line_does_not_borrow_its_level() {
+    let mut ctx = journal::TraceContext::default();
+    let mut other = parse(json!({
+        "MESSAGE": "2026-01-02 03:04:05 WARNING x", "PRIORITY": "3",
+        "_TRANSPORT": "stdout", "_COMM": "dockerd", "_SYSTEMD_UNIT": "docker.service",
+        "CONTAINER_NAME": "other",
+    }));
+    ctx.apply(&mut other);
+    let mut e = parse(docker_line("Traceback (most recent call last):", "3"));
+    ctx.apply(&mut e);
+    assert_eq!(e.severity, Severity::Error);
 }

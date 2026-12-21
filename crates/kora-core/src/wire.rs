@@ -296,7 +296,7 @@ impl Event {
         let scoped;
         let who = match self.fields.get("unit_scope").map(String::as_str) {
             Some(s) if s != "system" && !s.is_empty() => {
-                scoped = format!("{who}@{s}");
+                scoped = format!("{who}\u{1f}{s}");
                 scoped.as_str()
             }
             _ => who,

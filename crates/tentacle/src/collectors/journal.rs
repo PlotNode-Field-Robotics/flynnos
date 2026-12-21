@@ -281,8 +281,6 @@ const FAILURE_WORDS: &[&str] = &[
     "fatal",
     "segfault",
     "segmentation",
-    "terminated",
-    "died",
     "out of memory",
     "unauthorized",
     "forbidden",
@@ -336,9 +334,8 @@ fn nonzero_exit(lower: &str) -> bool {
     false
 }
 
-/// A Python traceback frame: `File "...", line N`. It is part of an error
-/// that was already named by its other lines, so it stays with it.
-fn python_frame(lower: &str) -> bool {
+/// A Python traceback frame: `File "...", line N`.
+pub fn python_frame(lower: &str) -> bool {
     let t = lower.trim_start();
     let Some(rest) = t.strip_prefix("file \"") else {
         return false;
@@ -361,14 +358,17 @@ pub fn names_a_failure(msg: &str) -> bool {
         .chain(FAILURE_PHRASES)
         .any(|w| lower.contains(w))
         || nonzero_exit(&lower)
-        || python_frame(&lower)
     {
         return true;
     }
     // Whole tokens, so "room" and "zoom" are not "oom".
     lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|t| t == "oom" || t.starts_with("econn") || t.starts_with("enotfound"))
+        .any(|t| {
+            matches!(t, "oom" | "died" | "terminated")
+                || t.starts_with("econn")
+                || t.starts_with("enotfound")
+        })
 }
 
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
@@ -459,6 +459,63 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     })
 }
 
+/// What the last lines of each container said about their level, so the
+/// lines of a traceback take the level of the line that opened it. The
+/// Docker log driver logs every stderr line as an error, and Home
+/// Assistant prints a `WARNING` followed by a traceback of bare lines: one
+/// warning is not a dozen errors. Bounded: at most [`TRACE_CONTAINERS`].
+#[derive(Debug, Default)]
+pub struct TraceContext {
+    /// container -> (level of its last line with a level word, inside a
+    /// traceback).
+    last: std::collections::BTreeMap<String, (Severity, bool)>,
+}
+
+const TRACE_CONTAINERS: usize = 64;
+
+impl TraceContext {
+    /// Settle the level of a container line that has no level word of its
+    /// own, from the line that opened its traceback.
+    pub fn apply(&mut self, e: &mut Event) {
+        let Some(c) = e.container.clone() else {
+            return;
+        };
+        if e.source != Source::Journal {
+            return;
+        }
+        if let Some(s) = level_word(&e.message) {
+            if self.last.len() >= TRACE_CONTAINERS && !self.last.contains_key(&c) {
+                self.last.clear();
+            }
+            self.last.insert(c, (s, false));
+            return;
+        }
+        let Some((level, inside)) = self.last.get_mut(&c) else {
+            return;
+        };
+        let msg = e.message.trim_end();
+        let head = msg.trim() == "Traceback (most recent call last):";
+        let frame_or_body = python_frame(msg) || msg.starts_with([' ', '\t']);
+        // The exception line closes a traceback: not indented, after a body.
+        let closing = *inside && !frame_or_body && !head;
+        if !(head || frame_or_body || closing) {
+            return;
+        }
+        *inside = !closing;
+        if *level >= Severity::Error {
+            // The traceback of a real error is the error's own detail.
+            if e.severity < Severity::Error {
+                e.severity = Severity::Error;
+                e.fields.remove("level_guess");
+            }
+        } else if e.severity > *level {
+            e.severity = *level;
+            e.fields
+                .insert("level_guess".into(), "traceback_context".into());
+        }
+    }
+}
+
 /// The journalctl argv: follow, JSON, the files in `directory` when one
 /// is given (else the system journal), and resume after `cursor` or start
 /// now.
@@ -491,6 +548,8 @@ pub struct Journal {
     quiet: Quiet,
     /// Chatty lines counted into one summary per window (FT-874).
     rollup: Rollup,
+    /// Levels of the lines that opened each container's traceback.
+    trace: TraceContext,
 }
 
 impl Journal {
@@ -509,6 +568,7 @@ impl Journal {
             kmsg_live,
             quiet: Quiet::default(),
             rollup: Rollup::default(),
+            trace: TraceContext::default(),
         }
     }
 
@@ -570,9 +630,10 @@ impl Collector for Journal {
             // A summary is due once its window is over; journalctl blocks
             // between lines, so on a quiet box it may come with the next.
             flush_rollup(&mut self.rollup, sink, false);
-            let Some(entry) = parse_line(sink.device(), &line) else {
+            let Some(mut entry) = parse_line(sink.device(), &line) else {
                 continue;
             };
+            self.trace.apply(&mut entry.event);
             if let Some(c) = &entry.cursor {
                 self.cursor = Some(c.clone());
             }
