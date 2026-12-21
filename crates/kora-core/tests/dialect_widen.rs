@@ -471,6 +471,50 @@ fn lossy_rewrites_are_not_matched_on_purpose() {
             Source::Systemd,
             "jellyfin.service: Exit status: exit-code.",
         ),
+        // Forge rounds r202612210354-9883929 and r202612210429-9883929
+        // (FT-1248, FT-1308, FT-1311, FT-1312): rewrites no software prints,
+        // or that are about something else (a time zone is not a clock jump).
+        (
+            "clock_jump",
+            Source::Journal,
+            "Clock changed. Syncing cache.",
+        ),
+        (
+            "clock_jump",
+            Source::Journal,
+            "Timezone change detected. Flushing caches.",
+        ),
+        (
+            "mce_edac",
+            Source::Kmsg,
+            "Memory read CE fault detected on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0, channel:1, slot:0, page:0x12345",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "process 'backupbot' (pid=4021, comm=backupbot) joined group 'sudo'; uuid=1a2b-3c4d-5e6f",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "fault: 'backupbot' added to 'sudo' group; pid=4021, comm=backupbot, uuid=1a2b-3c4d-5e6f",
+        ),
+        (
+            "new_sudo_user",
+            Source::Journal,
+            "'backupbot' added to 'sudo' group",
+        ),
+        ("new_sudo_user", Source::Journal, "backupbot added to sudo"),
+        (
+            "pi_undervoltage",
+            Source::Kmsg,
+            "hwmon hwmon1: Voltage regulation failure detected!",
+        ),
+        (
+            "pi_undervoltage",
+            Source::Kmsg,
+            "hwmon hwmon1: Voltage drop detected!",
+        ),
         // Not English (FT-1191).
         (
             "held_package_block",
@@ -484,6 +528,12 @@ fn lossy_rewrites_are_not_matched_on_purpose() {
     assert!(!fires(
         "login_new_network",
         &login("Publik-akzeptiert fuer admin von <ip4:3> port 50022 ssh2")
+    ));
+    // FT-1298: sshd never prints "Key accepted from"; the real lines all say
+    // "Accepted ... for USER from ADDRESS".
+    assert!(!fires(
+        "login_new_network",
+        &login("Key accepted from <ip4:3>:50022 for admin via ssh2 (ED25519 SHA256:<secret>)")
     ));
 }
 
