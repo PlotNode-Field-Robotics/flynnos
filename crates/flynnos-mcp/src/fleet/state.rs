@@ -126,6 +126,38 @@ impl State {
         std::fs::write(f, id).map_err(|e| format!("ask file: {e}"))
     }
 
+    /// A question that was written but not found again: its nonce, key and
+    /// the time it was written.
+    pub fn ha_unconfirmed(&self, dev: &str, latest: &str) -> Option<Unconfirmed> {
+        let f = self
+            .dev_file("ha-asked-unconfirmed", &format!("{dev}-{latest}"))
+            .ok()?;
+        let t = std::fs::read_to_string(f).ok()?;
+        let mut l = t.lines();
+        let nonce = l.next()?.trim().to_owned();
+        let key = l.next()?.trim().to_owned();
+        let at_ms = l.next()?.trim().parse().ok()?;
+        (!nonce.is_empty()).then_some(Unconfirmed { nonce, key, at_ms })
+    }
+
+    pub fn set_ha_unconfirmed(
+        &self,
+        dev: &str,
+        latest: &str,
+        nonce: &str,
+        key: &str,
+        at_ms: i64,
+    ) -> Result<(), String> {
+        let f = self.dev_file("ha-asked-unconfirmed", &format!("{dev}-{latest}"))?;
+        std::fs::write(f, format!("{nonce}\n{key}\n{at_ms}\n")).map_err(|e| format!("marker: {e}"))
+    }
+
+    pub fn clear_ha_unconfirmed(&self, dev: &str, latest: &str) {
+        if let Ok(f) = self.dev_file("ha-asked-unconfirmed", &format!("{dev}-{latest}")) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
     fn dev_file(&self, kind: &str, name: &str) -> Result<PathBuf, String> {
         let ok = !name.is_empty()
             && name.len() <= 64
@@ -149,6 +181,14 @@ impl State {
             let _ = writeln!(f, "{line}");
         }
     }
+}
+
+/// A question written to FlynnOS that has not been found again yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unconfirmed {
+    pub nonce: String,
+    pub key: String,
+    pub at_ms: i64,
 }
 
 #[cfg(test)]

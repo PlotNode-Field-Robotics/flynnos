@@ -533,7 +533,7 @@ impl Flynn for McpFlynn {
         }))
     }
 
-    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<String, String> {
+    fn ask(&mut self, key: &str, nonce: &str, subject: &str, body: &str) -> Result<(), String> {
         if nonce.len() < 32 {
             return Err("no random nonce available; not asking".into());
         }
@@ -541,39 +541,75 @@ impl Flynn for McpFlynn {
             key,
             json!([{"op":"ask","fields":{"subject": subject, "body": body,
                 "choices": ["approve", "not now"]}}]),
-        )?;
-        // find the item just made: its title carries the nonce, and it must
-        // have been created by this agent
+        )
+    }
+
+    fn find_ask(&mut self, nonce: &str) -> Result<Option<String>, String> {
+        if nonce.len() < 32 {
+            return Err("no random nonce to look for".into());
+        }
         let r = self
-            .tool(
-                "find",
-                json!({"queries":[{"kinds":["question"],"text": nonce,"state":"any","limit":5}]}),
-                60,
-            )
+            .tool("find", find_ask_args(nonce), 60)
             .map_err(|e| e.message)?;
-        let ids: Vec<String> = r["results"][0]["rows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                ["title", "subject"]
-                    .iter()
-                    .any(|k| row[*k].as_str().is_some_and(|s| s.contains(nonce)))
-            })
-            .filter_map(|row| row["id"].as_str().map(str::to_owned))
-            .collect();
-        for id in ids {
+        for id in ask_ids(&r, nonce) {
             if let Some(q) = self.question(&id)?
                 && q.ours
             {
-                return Ok(id);
+                return Ok(Some(id));
             }
         }
-        Err("the question was asked but not found again".into())
+        Ok(None)
     }
+}
+
+/// The find request that looks a question up again by its nonce. FlynnOS find
+/// rows carry no subject unless `fields` asks for it, and the text search
+/// needs every word to match as part of a word (the nonce is one word).
+pub fn find_ask_args(nonce: &str) -> Value {
+    json!({"queries":[{"kinds":["question"],"text": nonce,"state":"any",
+        "fields":["subject"],"limit":5}]})
+}
+
+/// The ids of find rows whose subject holds the whole nonce.
+pub fn ask_ids(r: &Value, nonce: &str) -> Vec<String> {
+    r["results"][0]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            ["subject", "title"]
+                .iter()
+                .any(|k| row[*k].as_str().is_some_and(|s| s.contains(nonce)))
+        })
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Where the work folder is made and cleaned.
 pub fn work_dir(base: &Path) -> PathBuf {
     base.join("work")
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    #[test]
+    fn find_asks_for_the_subject_field() {
+        let n = "1b21e8d0620f75d43931bd01423b0000";
+        let a = find_ask_args(n);
+        assert_eq!(a["queries"][0]["fields"], json!(["subject"]));
+        assert_eq!(a["queries"][0]["text"], n);
+    }
+
+    #[test]
+    fn rows_match_on_the_whole_nonce_only() {
+        let n = "1b21e8d0620f75d43931bd01423b0000";
+        let r = json!({"results":[{"rows":[
+            {"id":"FT-1","subject": format!("HA Tentacle app 0.1.8? [{n}]")},
+            {"id":"FT-2","subject": "HA Tentacle app 0.1.8? [1b21e8d0620f75d43931bd01423b]"},
+            {"id":"FT-3"}
+        ]}]});
+        assert_eq!(ask_ids(&r, n), vec!["FT-1".to_owned()]);
+    }
 }

@@ -172,6 +172,9 @@ struct Fx {
     statuses: Vec<String>,
     comments: Vec<(String, String)>,
     asked: Vec<String>,
+    subjects: Vec<String>,
+    bodies: Vec<String>,
+    hide_ask: bool,                 // the written question cannot be found by a lookup
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
     q_by_owner: bool,
@@ -185,6 +188,9 @@ impl Fx {
             statuses: vec![],
             comments: vec![],
             asked: vec![],
+            subjects: vec![],
+            bodies: vec![],
+            hide_ask: false,
             answer: None,
             q_ours: true,
             q_by_owner: true,
@@ -399,10 +405,16 @@ impl Flynn for Fx {
             by_owner: self.q_by_owner,
         }))
     }
-    fn ask(&mut self, _k: &str, nonce: &str, _s: &str, _b: &str) -> Result<String, String> {
+    fn ask(&mut self, _k: &str, nonce: &str, s: &str, b: &str) -> Result<(), String> {
         self.asked.push(nonce.into());
+        self.subjects.push(s.into());
+        self.bodies.push(b.into());
         self.answer = Some(None);
-        Ok("FT-9000".into())
+        Ok(())
+    }
+    fn find_ask(&mut self, nonce: &str) -> Result<Option<String>, String> {
+        let seen = self.asked.iter().any(|n| n == nonce);
+        Ok((seen && !self.hide_ask).then(|| "FT-9000".to_owned()))
     }
 }
 
@@ -1065,4 +1077,76 @@ fn a_tag_that_moves_during_the_checks_is_refused() {
     let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
     assert!(r.refused.unwrap().contains("moved"), "refused");
     assert!(fx.log.is_empty(), "a device was touched");
+}
+
+// ---- the ask must be short, findable and never repeated blindly (FT-1239) ----
+
+#[test]
+fn the_ask_subject_is_short_and_holds_the_whole_nonce() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-subject");
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.subjects.len(), 1);
+    assert!(fx.subjects[0].chars().count() <= 80, "{}", fx.subjects[0]);
+    assert!(fx.subjects[0].contains(&fx.asked[0]));
+    assert!(
+        fx.bodies[0].contains(&fx.asked[0]),
+        "the nonce is in the body too"
+    );
+    // the longest plausible version string (20 characters) with a real-length nonce
+    let long = flynnos_mcp::fleet::rollout::ha_ask_subject(
+        "10000.20000.30000-rc.99",
+        "0123456789abcdef0123456789abcdef",
+    );
+    assert!(long.chars().count() <= 80, "{long}");
+}
+
+#[test]
+fn asked_but_not_found_is_not_asked_again_next_run() {
+    let mut fx = with_ha();
+    fx.hide_ask = true;
+    let (cfg, st, clk) = setup("ha-unconfirmed-noask");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "HA"), Outcome::Unreachable(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(fx.asked.len(), 1);
+    let m = st.ha_unconfirmed("DV-9", "0.1.8").expect("marker kept");
+    assert_eq!(m.nonce, fx.asked[0]);
+    assert!(st.ha_ask("DV-9", "0.1.8").is_none());
+    // the next runs, 30 minutes apart: still nothing found, still one question
+    for _ in 0..3 {
+        clk.0.set(clk.0.get() + 30 * 60 * 1000);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    assert_eq!(fx.asked.len(), 1, "asked again blindly");
+    // a day later a lookup that clearly finds nothing may ask once more
+    clk.0.set(clk.0.get() + 24 * 60 * 60 * 1000);
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.asked.len(), 2);
+    clk.0.set(clk.0.get() + 30 * 60 * 1000);
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.asked.len(), 2, "at most once a day");
+}
+
+#[test]
+fn an_unconfirmed_ask_is_found_next_run_and_its_id_saved() {
+    let mut fx = with_ha();
+    fx.hide_ask = true;
+    let (cfg, st, clk) = setup("ha-unconfirmed-found");
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(st.ha_unconfirmed("DV-9", "0.1.8").is_some());
+    // the question becomes findable
+    fx.hide_ask = false;
+    clk.0.set(clk.0.get() + 30 * 60 * 1000);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
+    assert_eq!(fx.asked.len(), 1, "no second question");
+    assert_eq!(st.ha_ask("DV-9", "0.1.8").as_deref(), Some("FT-9000"));
+    assert!(
+        st.ha_unconfirmed("DV-9", "0.1.8").is_none(),
+        "marker cleared"
+    );
 }
