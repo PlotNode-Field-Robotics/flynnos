@@ -16,7 +16,7 @@ It has its own settings file, in TOML, whose path you pass with `--config`. Sett
 ## Commands
 
 ### flynnos-periscope run
-<!-- gem: cli/flynnos-periscope run | 94146479cc6a2349 -->
+<!-- gem: cli/flynnos-periscope run | cdc1d1272ac07f5d -->
 
 Use: `flynnos-periscope run --config FILE`
 
