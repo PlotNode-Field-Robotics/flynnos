@@ -9,6 +9,9 @@
 # OUT_DIR/release/<bin> (workspace binaries) and OUT_DIR/soak.
 set -eux
 src=$1 out=$2
+t0=$(date +%s)
+# One line per phase with the seconds so far, so a slow build says where it is.
+phase() { echo "::notice::build phase: $1 (+$(( $(date +%s) - t0 )) s)"; }
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential jq >/dev/null
@@ -20,9 +23,12 @@ channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$src/rust-toolchain.toml")
 /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$channel" >/dev/null
 export PATH=/root/.cargo/bin:$PATH
 cd "$src"
+phase "toolchain ready"
+# /tmp/target and /root/.cargo/{registry,git} may be mounted from the runner's cache.
 export CARGO_TARGET_DIR=/tmp/target
 mkdir -p "$out/release/deps"
 cargo test --workspace --locked --release --no-run --message-format=json > /tmp/build.json
+phase "test executables built"
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name) \(.executable)"' /tmp/build.json | sort -u > /tmp/tests.txt
 [ -s /tmp/tests.txt ]
 while read -r name exe; do
@@ -34,6 +40,8 @@ done < /tmp/tests.txt
 # (/tmp/target/release/NAME): keep the binaries so the twins can put them there.
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == false and (.target.kind | index("bin")) and .executable != null) | .executable' /tmp/build.json | sort -u | while read -r exe; do cp "$exe" "$out/release/"; done
 cargo build --workspace --locked --release --example soak
+phase "soak built"
+du -sh /tmp/target
 cp /tmp/target/release/examples/soak "$out/soak"
 ls -l "$out/release/deps" "$out/release" "$out/soak"
 ldd --version | head -n 1

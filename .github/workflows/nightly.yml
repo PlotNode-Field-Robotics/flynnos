@@ -24,6 +24,16 @@ on:
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
+    inputs:
+      shards:
+        description: 'Mutation shards to run, as a JSON list (to prove or reproduce one)'
+        default: "[0,1,2,3,4,5,6,7]"
+      filter:
+        description: 'Only mutants whose name matches this regex (one shard, no sharding); empty = all'
+        default: ""
+      mem_limit_gb:
+        description: 'Heap cap per test process in GB (0 = none, to reproduce a runaway mutant)'
+        default: "4"
 
 permissions: {}
 
@@ -56,7 +66,7 @@ jobs:
       fail-fast: false
       matrix:
         # 8 shards: with 4, shards hit the 100 minute cap
-        k: [0, 1, 2, 3, 4, 5, 6, 7]
+        k: ${{ fromJSON(inputs.shards || '[0,1,2,3,4,5,6,7]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,27 +79,61 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
 
+      # Why the cap on memory: some mutants turn a loop counter (`i += 1` into
+      # `i *= 1`) so a loop that pushes into a Vec or String never ends and eats
+      # memory at GB per second. Uncapped, that took the whole runner down in
+      # under a minute ("The runner has received a shutdown signal"), the same
+      # four shards every night (1, 4, 5, 7), always at the same mutant. The cap
+      # is a heap limit on each test executable only (cargo's target runner, not
+      # on rustc), so the runaway aborts that one test, cargo-mutants records the
+      # mutant as caught or timed out, and the shard goes on.
+      - name: Cap the memory of each test process
+        env:
+          LIMIT_GB: ${{ inputs.mem_limit_gb || '4' }}
+        run: |
+          if [ "$LIMIT_GB" != 0 ]; then
+            runner="$RUNNER_TEMP/capped-test-runner"
+            printf '#!/bin/sh\nexec prlimit --data=%s -- "$@"\n' "$((LIMIT_GB * 1073741824))" > "$runner"
+            chmod +x "$runner"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$runner" >> "$GITHUB_ENV"
+            echo "test processes are capped at $LIMIT_GB GB of heap"
+          else
+            echo "::warning::no memory cap on the test processes (mem_limit_gb=0)"
+          fi
+
       - name: Mutate this shard (100 minute cap)
         env:
           SHARD: ${{ matrix.k }}
+          FILTER: ${{ inputs.filter }}
         run: |
           set +e
+          # What the runner was doing, for the next time one is lost: every 20 s
+          # the memory, the disk and the biggest processes (uploaded below).
+          ( while true; do
+              { date -u +%T; free -m | sed -n 2p; df -m / /tmp | tail -n +2; ps -eo rss,comm --sort=-rss | head -n 4; } >> "$RUNNER_TEMP/runner-watch.log"
+              sleep 20
+            done ) &
           # portal-live's gem_real test spawns the real flynnos-mcp binary, but
           # cargo-mutants tests each scratch tree for the mutated packages only, so
           # a shard that does not mutate flynnos-mcp has none (baseline exit 4).
           # Build it once here and hand its path to the tests.
           cargo build --locked -p flynnos-mcp
           export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
+          shard="$SHARD/8"
+          extra=()
+          if [ -n "$FILTER" ]; then shard="0/1"; extra=(--re "$FILTER"); fi
           # portal-live's codex_real test finds flynnos-mcp next to its own test
           # binary (not through FLYNNOS_MCP_BIN), which a scratch tree does not
           # have, so it panics there: it is skipped (after the second --, an
           # argument to the test binaries). The normal test runs still run it.
-          timeout 6000 cargo mutants --workspace --shard "$SHARD/8" --jobs 2 \
+          timeout 6000 cargo mutants --workspace --shard "$shard" --jobs 2 \
             --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
-            --cargo-arg=--locked --colors never --no-shuffle \
+            --cargo-arg=--locked --colors never --no-shuffle "${extra[@]}" \
             -- -- --skip a_human_session_saves_edits_stars_and_rolls_back
           rc=$?
           set -e
+          mkdir -p mutants.out
+          echo "rc=$rc" > mutants.out/rc.txt
           # 0 all caught, 2 survivors, 3 timeouts: findings, not failures.
           # 124 is the time cap: what finished is kept and the shard says so.
           case $rc in
@@ -97,8 +141,6 @@ jobs:
             124) echo "::warning::shard $SHARD hit the time cap; its results are partial" ;;
             *) echo "::error::cargo-mutants failed with exit code $rc"; exit "$rc" ;;
           esac
-          mkdir -p mutants.out
-          echo "rc=$rc" > mutants.out/rc.txt
 
       - name: Shard summary
         if: always()
@@ -110,7 +152,10 @@ jobs:
             for f in caught missed timeout unviable; do
               printf -- '- %s: %s\n' "$f" "$(wc -l < "mutants.out/$f.txt" 2>/dev/null || echo 0)"
             done
-            echo "- rc: $(cat mutants.out/rc.txt 2>/dev/null || echo unknown)"
+            tested=$(cat mutants.out/caught.txt mutants.out/missed.txt mutants.out/timeout.txt mutants.out/unviable.txt 2>/dev/null | wc -l)
+            total=$(jq length mutants.out/mutants.json 2>/dev/null || echo '?')
+            echo "- tested: $tested of $total mutants"
+            echo "- rc: $(cat mutants.out/rc.txt 2>/dev/null || echo 'none: this shard did not finish (the runner was lost or the job was cancelled), so its results are partial and it is not a mutation finding')"
             if [ -s mutants.out/missed.txt ]; then
               echo; echo 'Survivors (tests did not notice the change):'; echo '```'; cat mutants.out/missed.txt; echo '```'
             fi
@@ -125,6 +170,16 @@ jobs:
             mutants.out/outcomes.json
           retention-days: 14
           if-no-files-found: warn
+
+      # A separate artifact: the report job reads only mutants-shard-*, and a file
+      # from outside the workspace would change that artifact's folder layout.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: runner-watch-shard-${{ matrix.k }}
+          path: ${{ runner.temp }}/runner-watch.log
+          retention-days: 14
+          if-no-files-found: ignore
 
   kani:
     runs-on: ubuntu-24.04

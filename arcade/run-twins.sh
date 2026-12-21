@@ -28,7 +28,11 @@ run_twin() { # twin letter
   s=$(date +%s.%N)
   # /tmp is exec: tests write and run fake worker scripts there (docker tmpfs is noexec by default).
   # Fair CPU split; memory identical to ARCADE; no network; read-only root.
-  docker run --rm -i --name "twin-$t" --memory 2g --memory-swap 2g --cpus "$CPUS_EACH" \
+  # Not root: the tests are written for a normal user (CI runs them as one). As
+  # root, `flynnos apply` refuses to run without the ledger and a login uid, the
+  # root-only tests skip and others take other paths. The runner's own uid also
+  # owns the mounted /out, so the twin can write its results.
+  docker run --rm -i --name "twin-$t" --user "$(id -u):$(id -g)" -e HOME=/tmp --memory 2g --memory-swap 2g --cpus "$CPUS_EACH" \
     --network none --pids-limit 256 --read-only --tmpfs /tmp:rw,exec,size=256m \
     -e SOAK_SECONDS="$SOAK_SECONDS" \
     -v "$BIN_DIR:/opt/bin:ro" -v "$here:/twin:ro" \
@@ -64,7 +68,9 @@ for t in $TWINS; do
     v=ok
     [ "$rc" = "$expect" ] || v="FAIL rc"
     case $name in *cap-control) ;; *) [ "$rss_kb" -le "$BUDGET_KB" ] || v="FAIL over budget"; [ "$rss_kb" -gt 0 ] || v="FAIL no measurement";; esac
-    if [ "$v" != ok ]; then fail=1; { echo "--- $t $name stderr:"; head -n 8 "$d/$name.err" 2>/dev/null; echo "--- $t $name stdout (tail):"; tail -n 12 "$d/$name.out" 2>/dev/null; } >&2; fi
+    # On a failure say why in the log: the panic messages (a test run prints its
+    # failures before the list of names, so the tail alone shows only the names).
+    if [ "$v" != ok ]; then fail=1; { echo "--- $t $name stderr:"; head -n 8 "$d/$name.err" 2>/dev/null; echo "--- $t $name panics:"; grep -a -A3 'panicked at' "$d/$name.out" 2>/dev/null | head -n 60; echo "--- $t $name stdout (tail):"; tail -n 12 "$d/$name.out" 2>/dev/null; } >&2; fi
     echo "| $t | $(job_of "$t") | $base | $name | $rc ($expect) | $rss_kb | $elapsed | $v |" >>"$OUT/summary.md"
   done
   if [ "$t" = d ]; then

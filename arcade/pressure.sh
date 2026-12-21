@@ -6,8 +6,10 @@
 set -u
 LIMIT_KB=$((2048 * 1024))
 FREE_KB=$((300 * 1024))
-# 1 MB strings x 1650 ~ 1.65 GB held by awk, then it sleeps.
-awk 'BEGIN{s="x"; for(k=0;k<20;k++) s=s s; for(i=0;i<1650;i++) a[i]=s i; system("sleep 120")}' &
+# 1 MB strings x 1650 ~ 1.65 GB held by awk, then it sleeps. The sleep must
+# outlast the cases (they took about 120 s on one cpu, and a hog that had simply
+# run out its sleep read as "hog was killed"); the script kills it at the end.
+awk 'BEGIN{s="x"; for(k=0;k<20;k++) s=s s; for(i=0;i<1650;i++) a[i]=s i; system("sleep 3000")}' &
 hog=$!
 want=$(( (LIMIT_KB - FREE_KB) * 1024 - 100*1024*1024 ))
 for _ in $(seq 1 100); do
