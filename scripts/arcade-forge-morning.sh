@@ -73,6 +73,8 @@ LOG="$STATE_DIR/forge-morning.log"
 MAX_JSON=262144
 MAX_MD=131072
 BODY_CAP=6000
+SUBJECT_MAX=80      # the most characters a ticket subject may have
+TICKET_BODY_MAX=3800 # a ticket body is clamped to this many characters
 FIND_PAGE=25 # the most rows one FlynnOS find page gives
 DAILY_HOUR=${FORGE_DAILY_HOUR:-6}
 LOCAL_DATE=${FORGE_LOCAL_DATE:-$(date +%Y-%m-%d)}
@@ -195,7 +197,19 @@ keyok_sh() { [ "${#1}" -ge 1 ] && [ "${#1}" -le 300 ] && [ "$(printf '%s\t' "$1"
 # Text from the door (outside data) goes into the journal only as printable
 # ASCII on one line, capped: control characters, newlines and escape sequences
 # become "?".
-safe200() { local m; m=$(head -c 200); printf '%s' "$m" | tr -c ' -~' '?'; }
+safeN() { local m; m=$(head -c "$1"); printf '%s' "$m" | tr -c ' -~' '?'; }
+safe200() { safeN 200; }
+# Clamp the text on stdin to N characters (not bytes): longer text is cut on a
+# word boundary and ends in "…" (the "…" counts). No newline is added.
+clamp_text() {
+  jq -Rjs --argjson n "$1" '
+    sub("\\s+$"; "") as $t
+    | if ($t | length) <= $n then $t
+      else ($t[0:($n - 1)]) as $c
+        | (if ($t[($n - 1):$n] | test("\\s")) then $c else ($c | if test("\\s") then sub("\\s+\\S*$"; "") else . end) end)
+        | sub("[\\s,;:.-]+$"; "") + "…"
+      end'
+}
 hash16() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 # 3. the FlynnOS door: one stdio session for the whole run
@@ -225,13 +239,35 @@ tool() { # tool-name arguments-json; the structured answer is left in OUT
   [ "$(jq -r '(.error != null) or (.result.isError == true)' <<< "$REPLY")" = false ]
 }
 LAST_ERR=""
+# The refusal's problems (path and message), on one short line, from the door's
+# last answer in REPLY: the door puts them in the error text as a JSON line
+# ({"error":{"problems":[{"path":..,"message":..}]}}), or in error.data.
+problems() {
+  jq -r '
+    def pr: (.error? // .) | (.problems? // empty) | if type == "array" then .[] else empty end
+      | "\(.path? // "?"): \(.message? // .code? // "?")";
+    ([.result.content[0].text? // empty | tostring | split("\n")[] | fromjson? | objects | pr]
+     + [.error.data? // empty | objects | pr] + [.error? // empty | objects | pr]) | unique | join("; ")' <<< "$REPLY" 2> /dev/null | safeN 300
+}
+refusal() { # what: "plan" or "apply"; leaves the text in LAST_ERR, one journal line
+  local pr
+  LAST_ERR=$(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY")
+  pr=$(problems)
+  journal "$1 refused: $(safeN 120 <<< "$LAST_ERR")${pr:+ | problems: $pr}"
+}
 write() { # idempotency-key ops-json: plan then apply; a refusal's text is left in LAST_ERR
   local pid
   LAST_ERR=""
-  tool plan "$(jq -nc --argjson o "$2" '{ops: $o}')" || { LAST_ERR=$(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY"); journal "plan refused: $(safe200 <<< "$LAST_ERR")"; return 1; }
+  # A plan of only comments is refused by the door (comments are never locked and
+  # have nothing to preview): the comments go straight to apply.
+  if jq -e 'all(.[]; .op == "comment")' <<< "$2" > /dev/null; then
+    tool apply "$(jq -nc --argjson o "$2" --arg k "$1" '{ops: $o, idempotency_key: $k}')" || { refusal apply; return 1; }
+    return 0
+  fi
+  tool plan "$(jq -nc --argjson o "$2" '{ops: $o}')" || { refusal plan; return 1; }
   pid=$(jq -r '.plan_id // empty' <<< "$OUT")
   [ -n "$pid" ] || return 1
-  tool apply "$(jq -nc --arg p "$pid" --arg k "$1" '{plan_id: $p, idempotency_key: $k}')" || { LAST_ERR=$(jq -r '.error.message // .result.content[0].text // "?"' <<< "$REPLY"); journal "apply refused: $(safe200 <<< "$LAST_ERR")"; return 1; }
+  tool apply "$(jq -nc --arg p "$pid" --arg k "$1" '{plan_id: $p, idempotency_key: $k}')" || { refusal apply; return 1; }
 }
 
 rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"flynnos-forge-morning","version":"1"}}' \
@@ -347,7 +383,8 @@ while IFS= read -r f; do
   fi
   kind=task
   jq -e '.kind | test("regress|fail|worse|leak|crash|error|miss"; "i")' <<< "$f" > /dev/null && kind=bug
-  subject=$(jq -r '.title' <<< "$f" | tr '\n\r' '  ' | clean 120)
+  # the door refuses a subject over 80 characters: clamp "Forge: TITLE" there, on a word boundary
+  subject=$(jq -r '.title' <<< "$f" | tr '\n\r' '  ' | clean 400 | clamp_text $((SUBJECT_MAX - 7)))
   detail=$(jq -r '.detail // ""' <<< "$f" | clean 3000 | sed 's/^/> /')
   fjob=$(jq -r '.job' <<< "$f" | tr '\n\r' '  ' | clean 80)
   fkind=$(jq -r '.kind' <<< "$f" | tr '\n\r' '  ' | clean 40)
@@ -362,6 +399,7 @@ while IFS= read -r f; do
     "$fjob" "$fkind" "$rid" "$date" "$k" "$fjob" "$fkind" "$rid" "$seen" "$flakyline" "$runlink" "$sha" "$detail")
   tags='["forge-find", "kora-forge"]'
   [ "$isflaky" = true ] && tags='["forge-find", "kora-forge", "flaky"]'
+  tbody=$(printf '%s' "$tbody" | clamp_text "$TICKET_BODY_MAX")
   ops=$(jq -nc --arg kind "$kind" --arg s "Forge: $subject" --arg b "$tbody" --arg p "$PARENT" --argjson t "$tags" \
     '[{op: "create", kind: $kind, subject: $s, body: $b, category: "flynnos.qa", tags: $t, priority: "normal", parent: $p}]')
   if write "forge-find-$kh" "$ops"; then
