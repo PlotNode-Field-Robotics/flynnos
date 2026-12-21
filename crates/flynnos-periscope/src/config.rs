@@ -979,10 +979,10 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         };
         let e = Config::parse(&at(60)).unwrap_err();
         assert!(e.starts_with("20 repositories every 60s"), "{e}");
-        assert!(e.contains("6000 requests an hour"), "{e}");
-        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
-        assert!(Config::parse(&at(89)).is_err());
-        assert!(Config::parse(&at(90)).is_ok());
+        assert!(e.contains("7200 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 108 or more"), "{e}");
+        assert!(Config::parse(&at(107)).is_err());
+        assert!(Config::parse(&at(108)).is_ok());
     }
 
     #[test]
@@ -1216,12 +1216,12 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         let mut c = Config::parse(OK).unwrap();
         // 2 repositories every 120 s: 300 an hour of 4000; plenty left
         assert_eq!(c.job_budget(), MAX_JOB_READS);
-        // 20 repositories every 90 s: exactly the cap, nothing left
+        // 20 repositories every 108 s: exactly the cap, nothing left
         c.repos = (0..20)
             .map(|i| RepoCfg::new(&format!("example-org/r{i}"), "core"))
             .collect();
-        c.interval_s = 90;
-        assert_eq!(requests_per_hour(20, 90), MAX_REQUESTS_PER_HOUR);
+        c.interval_s = 108;
+        assert_eq!(requests_per_hour(20, 108), MAX_REQUESTS_PER_HOUR);
         assert_eq!(c.job_budget(), 0);
         // whatever the budget, lists plus job reads stay within the cap
         for n in 1..=MAX_REPOS {
@@ -1328,20 +1328,20 @@ token_file = "/etc/flynnos/secrets/github-example-user"
             .map(|i| format!("\"example-org/r{i}\" = \"core\"\n"))
             .collect();
         let base = format!(
-            "interval_s = 90\nstate_dir = \"/var/lib/p\"\ntoken_file = \"/etc/t\"\n[repos]\n{repos}"
+            "interval_s = 108\nstate_dir = \"/var/lib/p\"\ntoken_file = \"/etc/t\"\n[repos]\n{repos}"
         );
         let plain = Config::parse(&base).unwrap();
-        assert_eq!(plain.poll_spacing_s(), 90);
+        assert_eq!(plain.poll_spacing_s(), 108);
         // with webhooks a poll can come every min_gap_s: 20 repositories at
         // 30 s is 12000 an hour, refused, and the error says what to change
         let hook = "[webhook]\nlisten = \"127.0.0.1:8790\"\nsecret_file = \"/etc/w\"\n";
         let e = Config::parse(&format!("{base}{hook}")).unwrap_err();
         assert!(
-            e.contains("min_gap_s") && e.contains("of 90 or more"),
+            e.contains("min_gap_s") && e.contains("of 108 or more"),
             "{e}"
         );
-        let ok = Config::parse(&format!("{base}{hook}min_gap_s = 90\n")).unwrap();
-        assert_eq!(ok.poll_spacing_s(), 90);
+        let ok = Config::parse(&format!("{base}{hook}min_gap_s = 108\n")).unwrap();
+        assert_eq!(ok.poll_spacing_s(), 108);
         // a small config: the job budget counts with the shorter spacing
         let small = OK.replace("interval_s = 120", "interval_s = 60");
         let c = Config::parse(&small).unwrap();

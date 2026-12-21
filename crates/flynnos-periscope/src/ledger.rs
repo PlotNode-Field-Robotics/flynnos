@@ -218,7 +218,7 @@ impl Write {
                 missing,
                 url,
             } => json!({"w": "sched_bad", "repo": repo, "workflow": workflow,
-                        "bad": bad_in_row, "since": since_ms, "missing": missing, "url": url}),
+                        "bad": bad_in_row, "run_since": since_ms, "missing": missing, "url": url}),
             Write::SchedGreen { repo, workflow } => {
                 json!({"w": "sched_green", "repo": repo, "workflow": workflow})
             }
@@ -248,7 +248,8 @@ impl Write {
                         .as_u64()
                         .and_then(|n| u32::try_from(n).ok())
                         .unwrap_or(0),
-                    since_ms: v["since"].as_i64().unwrap_or(0),
+                    // not "since": a pending write keeps its queue time there
+                    since_ms: v["run_since"].as_i64().unwrap_or(0),
                     missing: v["missing"].as_bool().unwrap_or(false),
                     url: v["url"].as_str().unwrap_or("").chars().take(300).collect(),
                 });
