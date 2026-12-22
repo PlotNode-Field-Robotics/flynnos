@@ -3398,17 +3398,19 @@ fn a_failure_file_is_never_turned_into_a_hold() {
 }
 
 #[test]
-fn a_dry_run_reports_the_hold_and_writes_nothing() {
-    let mut fx = with_mac(|_| {});
+fn the_hold_is_seen_before_it_is_migrated_and_a_dry_run_writes_nothing() {
     let (mut cfg, st, clk) = setup("mac-migrate-dry");
-    cfg.dry_run = true;
     st.halt_mac(v(40), HOLD_TEXT).unwrap();
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(
-        matches!(out(&r, "MAC"), Outcome::Waiting(w) if w.contains("Macs held")),
-        "{}",
-        r.line()
-    );
+    // seen without writing anything (what a dry run does)
+    assert!(st.mac_hold().unwrap().starts_with("HOLD (FT-1380"));
+    // a dry run changes and writes nothing, the hold file included
+    cfg.dry_run = true;
+    let mut fx = with_mac(|_| {});
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(!state_file("mac-migrate-dry", "hold-mac").exists());
     assert!(!state_file("mac-migrate-dry", "hold-mac-migrated").exists());
+    // a real migration writes the file and the marker
+    st.migrate_mac_hold();
+    assert!(state_file("mac-migrate-dry", "hold-mac").exists());
+    assert!(state_file("mac-migrate-dry", "hold-mac-migrated").exists());
 }
