@@ -2440,6 +2440,10 @@ where
 /// `where` (it reads as a find query), not with an empty query.
 fn too_many_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
     let p = problems.iter().find(|p| p.code == "too_many")?;
+    // FT-1503: too many records, not too many matches: plan it in parts
+    if p.extra.as_ref().is_some_and(|x| x["unit"] == "records") {
+        return Some(json!({"tool": "plan", "why": p.fix}));
+    }
     let at = p.path.strip_prefix("/ops/")?;
     let n: usize = at.split('/').next()?.parse().ok()?;
     let w = ops.get(n)?.get("where")?.as_object()?;
