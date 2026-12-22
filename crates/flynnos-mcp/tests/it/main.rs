@@ -3,6 +3,7 @@
 //! A new test file goes in this folder and gets its `mod` line here.
 
 mod activity;
+mod apply_release_retry;
 mod apps;
 mod assets;
 mod attachments;

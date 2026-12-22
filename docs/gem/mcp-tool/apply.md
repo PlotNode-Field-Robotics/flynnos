@@ -27,7 +27,7 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
   - read-only `device` ops, see [device](../plan-op/device.md).
 - `plan_id` of a Kora scoring plan (`pl-k3`) with `expect_rows`, the plan's `rows` (it must match): stores the marks of [kora_score](../plan-op/kora_score.md) and [kora_miss](../plan-op/kora_miss.md) as an agent's. Those ops never go inline.
 - `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold. A plan already carries it. Give it here only for an inline `update`, `close` or `reopen`.
-- `release_after`: true releases that claim after the write went through. It needs `claim`; without it nothing is written. The result says `data.released`, or `data.released.failed` with the `release` call to make, and the edit stands either way. Retrying with the same key finishes the release.
+- `release_after`: true releases that claim after the write went through. It needs `claim`, or a plan made with one; without either nothing is written. The result says `data.released`, or `data.released.failed` with the `release` call to make, and the edit stands either way. A retry with the same key replays the write and names the release that landed; if none did, `data.released.failed` says so, and a retry that sends `claim` finishes it.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `apply` is gated by the freshness gate, except for `mark_seen` and read-only device ops.
 
 ## What comes back
@@ -47,7 +47,7 @@ Nothing is written. `error.code`, `error.message`, `error.problems` and `error.l
 - `not_supported`: `ops` held something that is not merge-safe. `legal_next` holds the exact `plan` call with the same ops.
 - `locked`, `stale_generation`, `claim_expired`: a claim is in the way, see [claim](../mcp-tool/claim.md).
 - `idempotency_key_reused`: the key belongs to another request. Use a new one.
-- `invalid_argument`: both or neither of `plan_id` and `ops`, or `release_after` without `claim`.
+- `invalid_argument`: both or neither of `plan_id` and `ops`, or `release_after` without `claim` on a plan made without one.
 - `orient_required`, `read_only`, `not_permitted`: see [brief](../mcp-tool/brief.md) and your grants.
 
 ## Example
