@@ -22,7 +22,9 @@
 #      hello, the tool list and one read, as the service user);
 #      on any failure puts the previous files back, restarts, and exits 1.
 #      The MCP check is required only when it worked on the install before the
-#      update, so a machine where it cannot run never blames a build for it
+#      update, so a machine where it cannot run never blames a build for it.
+#      A build that fails ONLY the MCP or side-unit check is rolled back and
+#      listed "soft-fail:": it gets 3 tries in all, then it is refused
 #   6. prints the version now running
 #
 # The Portal web app (web/ in the tarball) is part of the same release, so the
@@ -55,9 +57,12 @@
 # binary that does not run here, a downgrade) or that was rolled back is
 # written to STATE_DIR/arcade-failed and is never tried again by itself; a
 # newer build is. FORCE=1, or deleting its line, tries it again by hand.
-# Two kinds of line do not blame the build for good: "interrupted:" (tried once
-# more) and "unhealthy-box:" (the install was unhealthy before the update, or the
-# Portal stayed down after the rollback: tried again when the install is healthy).
+# Three kinds of line do not blame the build for good: "interrupted:" (tried once
+# more), "soft-fail:" (every other check passed, but MCP or a side unit did not:
+# tried again by later runs, the third such line for a build is final) and
+# "unhealthy-box:" (the install was unhealthy before the update, or the Portal
+# stayed down after the rollback: tried again when the install is healthy). MCP
+# never makes a build "unhealthy-box:" and is not checked after a rollback.
 #
 # While files are being replaced, STATE_DIR/arcade-pending says so (what is
 # going in and how to undo it). It goes away only when the new build is proven
@@ -98,7 +103,7 @@
 #   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade, a reinstall or a failed build)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
 #   RESTART_TIMEOUT=180   (seconds a restart may take: the unit itself has no limit)
-#   FLYNNOS_DATA=/var/lib/flynnos/disc.seg   MCP_TIMEOUT=10   (the MCP check)
+#   FLYNNOS_DATA=/var/lib/flynnos/disc.seg   MCP_TIMEOUT=5   (the MCP check)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 #   AUTO=0 (1: the unattended mode above)
 #   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
@@ -121,7 +126,7 @@ WEB_KEEP=${WEB_KEEP:-4}
 AUTO=${AUTO:-0}
 PORTAL_URL=${PORTAL_URL:-}
 FLYNNOS_DATA=${FLYNNOS_DATA:-/var/lib/flynnos/disc.seg}
-MCP_TIMEOUT=${MCP_TIMEOUT:-10}
+MCP_TIMEOUT=${MCP_TIMEOUT:-5}
 FAILED="$STATE_DIR/arcade-failed"
 PENDING="$STATE_DIR/arcade-pending"
 LOCK="$STATE_DIR/arcade-update.lock"
@@ -246,8 +251,18 @@ is_failed() {
   [ -r "$FAILED" ] && awk -v s="$1" '
     $1 != s || $3 == "unhealthy-box:" {next}
     $3 == "interrupted:" {n++; next}
+    $3 == "soft-fail:" {m++; next}
     {f = 1}
-    END {exit !(f || n > 1)}' "$FAILED"
+    END {exit !(f || n > 1 || m > 2)}' "$FAILED"
+}
+soft_try() { # which try of a soft-failing build this one is: 1, 2 or 3
+  [ -r "$FAILED" ] || { echo 1; return; }
+  awk -v s="$1" '$1 == s && $3 == "soft-fail:" {n++} END {print n + 1}' "$FAILED"
+}
+# $1 = which check: the line for the failed list
+soft_why() {
+  t=$(soft_try "$p_sha")
+  printf 'soft-fail: %s failed (try %s of 3%s)' "$1" "$t" "$([ "$t" -lt 3 ] || printf ', not tried again')"
 }
 # rolled back on a box that was unhealthy before it: waits for a healthy box
 is_waiting() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {f = 1} END {exit !f}' "$FAILED"; }
@@ -423,7 +438,8 @@ mcp_ok() (
   [ "$rc" = 0 ] || head -c 500 "$d/err" >&2
   exit "$rc"
 )
-mcp_up() { mcp_ok || { sleep 5; mcp_ok; } || { sleep 10; mcp_ok; }; } # three tries
+# three attempts, 28 s at the very most (3 x (MCP_TIMEOUT + 2) + 2 + 5)
+mcp_up() { mcp_ok || { sleep 2; mcp_ok; } || { sleep 5; mcp_ok; }; }
 mcp_good() { # required only when it worked before this update
   [ "$p_mcp" != 1 ] || mcp_up || { err "MCP does not answer (hello, tool list, one read)"; return 1; }
 }
@@ -437,7 +453,7 @@ sides_ok() {
     esac
   done
 }
-sides_good() { wait_for sides_ok || { err "a side unit that ran before does not run now ($p_sides )"; return 1; }; }
+sides_good() { local STATUS_TRIES=5; wait_for sides_ok || { err "a side unit that ran before does not run now ($p_sides )"; return 1; }; }
 current_web_id() { # the build id `current` names now, or nothing
   [ "$WEB" = 1 ] && [ -L "$WEB_ROOT/current" ] || return 0
   id=$(basename "$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)")
@@ -559,7 +575,7 @@ undo_update() { # $1 = why, for the failed list
   for u in $p_sides; do
     if ! systemctl is-active --quiet "$u.service"; then
       sudo systemctl reset-failed "$u.service" 2> /dev/null
-      sudo timeout -k 5 60 systemctl restart "$u.service" || err "note: $u.service did not restart"
+      sudo timeout -k 5 20 systemctl restart "$u.service" || err "note: $u.service did not restart"
     fi
   done
   # the Portal does not answer with the previous build either: it broke during
@@ -569,8 +585,6 @@ undo_update() { # $1 = why, for the failed list
       if [ "$rollback_ok" = 1 ] && [ "$undo_bad" = 0 ] && ! wait_for portal_ok "$(current_web_id)" ""; then
         err "the Portal through Caddy ($PORTAL_URL) does not answer with the previous build either"
         sudo sed -i "s/^\($p_sha [^ ]*\) rolled back:.*/\1 unhealthy-box: the Portal through Caddy broke during the update/" "$FAILED"
-      elif [ "$rollback_ok" = 1 ] && [ "$undo_bad" = 0 ] && ! mcp_good; then
-        sudo sed -i "s/^\($p_sha [^ ]*\) rolled back:.*/\1 unhealthy-box: MCP does not answer with the previous build either/" "$FAILED"
       fi ;;
   esac
   sudo sync
@@ -582,7 +596,8 @@ undo_update() { # $1 = why, for the failed list
   sudo rm -f "$PENDING"
   if [ "$rollback_ok" = 1 ]; then
     err "Rolled back; the previous version is running"
-    journal "rolled back $p_sha: ${1#rolled back: }; the previous build is running"
+    why=${1#rolled back: }
+    journal "rolled back $p_sha: ${why#soft-fail: }; the previous build is running"
   else
     err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"
     journal "rollback FAILED for $p_sha: the previous files are back but not healthy; check sudo journalctl --namespace=flynnos -u $SERVICE"
@@ -598,13 +613,18 @@ if [ -e "$PENDING" ]; then
   [ -n "$p_sha" ] || die "$PENDING cannot be read; check the installed files, then delete it"
   err "the update to $p_sha was interrupted"
   settle
-  if [ "$p_done" = 1 ] || { [ "$p_placed" = 1 ] && [ "$p_listed" != 1 ] \
-    && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" && wait_for portal_ok "$p_web_id" "$p_ver" && mcp_good; }; then
+  why="interrupted: a run was cut off half way"
+  keep=$p_done
+  if [ "$keep" != 1 ] && [ "$p_placed" = 1 ] && [ "$p_listed" != 1 ] \
+    && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" && wait_for portal_ok "$p_web_id" "$p_ver"; then
+    if mcp_good; then keep=1; else why=$(soft_why "the MCP check"); fi
+  fi
+  if [ "$keep" = 1 ]; then
     commit_update
     say "It is complete and healthy: build $p_sha stays"
     journal "installed $p_sha (flynnosd $p_ver): finished an interrupted update"
   else
-    undo_update "interrupted: a run was cut off half way"
+    undo_update "$why"
     exit 1
   fi
 fi
@@ -888,13 +908,21 @@ say "Restarting $SERVICE"
 web_ok() { [ "$WEB" != 1 ] || [ -f "$WEB_ROOT/current/index.html" ]; }
 # then the Portal as a browser sees it, through Caddy (when PORTAL_URL is set):
 # both the daemon and Caddy must serve this build's web app
-if restart_service && wait_for check_up "$src/flynnosd" "$new_ver" && web_ok && sides_good && mcp_good \
+up=0
+soft="" # set when every other check passed and only this one did not
+if restart_service && wait_for check_up "$src/flynnosd" "$new_ver" && web_ok \
   && { wait_for portal_ok "$web_id" "$new_ver" || { err "the Portal through Caddy ($PORTAL_URL) does not serve this build"; false; }; }; then
+  up=1
+  if ! sides_good; then soft="the side unit check"; elif ! mcp_good; then soft="the MCP check"; fi
+fi
+if [ "$up" = 1 ] && [ -z "$soft" ]; then
   commit_update
   say "OK: $SERVICE is up and running the new binary"
 else
   err "the update did not come up cleanly"
-  if [ "$sick" = 1 ]; then
+  if [ -n "$soft" ]; then
+    undo_update "$(soft_why "$soft")"
+  elif [ "$sick" = 1 ]; then
     undo_update "unhealthy-box: it did not come up, but the install was not healthy before it either"
   else
     undo_update "rolled back: it did not come up (local or through Caddy)"

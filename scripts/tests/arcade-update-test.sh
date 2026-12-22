@@ -276,6 +276,7 @@ case "$*" in
   "restart flynnosd")
     if [ -n "${KILL_AT_RESTART:-}" ]; then kill "-$KILL_AT_RESTART" "$(cat "$BOX/pid")"; exit 1; fi
     cp "$BIN_DIR/flynnosd" "$BOX/running.new" && mv "$BOX/running.new" "$BOX/running"
+    [ -z "${MCP_COLD:-}" ] || touch "$BOX/cold"
     [ -z "${CADDY_DIES:-}" ] || touch "$BOX/caddy-down"
     ! grep -q HANG "$BOX/running" || exec /usr/bin/sleep 60
     "$BOX/running" health ;;
@@ -340,7 +341,9 @@ fi
 EOF
 chmod +x "$x"/stub/*
 
-# flynnos-mcp of a version: ok answers; dead says nothing; noread fails the read
+# flynnos-mcp of a version: ok answers; dead says nothing; noread fails the read;
+# flaky says nothing for as many sessions as $BOX/flaky holds. While $BOX/cold
+# is there (MCP_COLD: from a restart on) none of them says anything
 mcp() { # $1 = version, $2 = ok, dead or noread
   printf '#!/usr/bin/env bash\n# %s\n' "$1"
   # shellcheck disable=SC2016
@@ -348,6 +351,11 @@ mcp() { # $1 = version, $2 = ok, dead or noread
   [ "$2" != dead ] || { echo 'exit 1'; return; }
   echo "kind=$2"
   cat << 'EOF'
+[ ! -e "$BOX/cold" ] || exit 1
+if [ "$kind" = flaky ]; then
+  n=$(cat "$BOX/flaky" 2> /dev/null || echo 0)
+  if [ "$n" -gt 0 ]; then echo "$((n - 1))" > "$BOX/flaky"; exit 1; fi
+fi
 while IFS= read -r l; do
   case "$l" in
     *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
@@ -397,7 +405,7 @@ box() { # $1 = ok or sick: version 1 (build aaaaaaa) is installed and running
   for b in $all_bins; do [ "$b" = tentacle-fleet ] || printf '#!/usr/bin/env bash\n# 1\n' > "$x/bin/$b"; done
   daemon 1 "$1" > "$x/bin/flynnosd"
   mcp 1 ok > "$x/bin/flynnos-mcp"
-  rm -f "$x/sides" "$x"/dead-*
+  rm -f "$x/sides" "$x"/dead-* "$x/cold" "$x/flaky"
   chmod +x "$x"/bin/*
   cp "$x/bin/flynnosd" "$x/running"
   echo "old library" > "$x/lib/libpdfium.so"
@@ -591,8 +599,40 @@ for bad in dead noread; do
   box ok
   up && no "MCP $bad: exit 0"
   is_old "MCP $bad"
-  grep -q '^bbbbbbb [^ ]* rolled back:' "$x/state/arcade-failed" || no "MCP $bad: not listed"
+  grep -q '^bbbbbbb [^ ]* soft-fail: the MCP check' "$x/state/arcade-failed" || no "MCP $bad: not listed"
 done
+# a flaky MCP check gets two more tries, then the build is refused
+MCP_NEW=dead release bbbbbbb 2 ok
+box ok
+for t in 1 2 3; do
+  up && no "soft fail, try $t: exit 0"
+  is_old "soft fail, try $t"
+  says "soft fail, try $t" "rolled back bbbbbbb: the MCP check failed (try $t of 3"
+  [ "$(listed)" = "$t" ] || no "soft fail, try $t: listed $(listed) times"
+done
+up || no "soft fail, after the third: exit $? $(cat "$x/out")"
+grep -q 'restart flynnosd' "$x/log" && no "soft fail: a fourth try"
+# a build that passes on its second try is kept
+MCP_NEW=flaky release bbbbbbb 2 ok
+box ok
+echo 3 > "$x/flaky" # every attempt of the first install
+up && no "second try: the first exited 0"
+says "second try" 'try 1 of 3'
+up || no "second try: exit $? $(cat "$x/out" "$x/err")"
+is_new "second try"
+# MCP dead after rollback does not reinstall for ever: it is silent from each
+# restart on, and answers again by the next run
+release bbbbbbb 2 ok
+box ok
+for t in 1 2 3; do
+  rm -f "$x/cold"
+  up MCP_COLD=1 && no "cold MCP, try $t: exit 0"
+  is_old "cold MCP, try $t"
+done
+grep -q 'unhealthy-box:' "$x/state/arcade-failed" && no "cold MCP: listed as unhealthy-box"
+rm -f "$x/cold"
+up MCP_COLD=1 || no "cold MCP, after the third: exit $?"
+grep -q 'restart flynnosd' "$x/log" && no "cold MCP: it was installed again"
 # the good build goes through the MCP check
 release bbbbbbb 2 ok
 box ok
