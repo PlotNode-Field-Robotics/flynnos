@@ -72,6 +72,8 @@ struct Gh {
     /// the Mac build's tarball, or only its installer, is not what was attested
     tamper_mac_tarball: bool,
     tamper_mac_install: bool,
+    mac_download_fails: bool,
+    attest_mac: bool, // false: only the Mac tarball's attestation is refused
     /// the app version the release's `addons/tentacle/config.yaml` pairs ("": the file is unreadable)
     app_ver: &'static str,
 }
@@ -89,6 +91,8 @@ impl Gh {
             no_mac: false,
             tamper_mac_tarball: false,
             tamper_mac_install: false,
+            attest_mac: true,
+            mac_download_fails: false,
             app_ver: "0.1.8",
         }
     }
@@ -118,6 +122,10 @@ impl Github for Gh {
         Ok(self.on_main)
     }
     fn download(&self, tag: &str, names: &[String], dir: &Path) -> Result<(), String> {
+        let mac_only = names.iter().all(|n| n.contains("apple-darwin"));
+        if self.mac_download_fails && mac_only {
+            return Err("the connection was reset".into());
+        }
         if self.no_mac && names.iter().any(|n| n.contains("apple-darwin")) {
             return Err("release asset not found".into());
         }
@@ -147,9 +155,11 @@ impl Github for Gh {
         std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
         Ok(())
     }
-    fn attest(&self, _: &Path, _: &str, sha: &str) -> Result<(), String> {
+    fn attest(&self, file: &Path, _: &str, sha: &str) -> Result<(), String> {
         self.shas.borrow_mut().push(sha.into());
-        if self.attest_ok {
+        // the Mac tarball alone is downloaded into its own folder again
+        let mac = file.parent().is_some_and(|d| d.ends_with("mac"));
+        if self.attest_ok && (self.attest_mac || !mac) {
             Ok(())
         } else {
             Err("no valid attestation".into())
@@ -3019,6 +3029,8 @@ fn a_release_without_a_verified_mac_build_stops_only_the_macs() {
     };
     assert!(w.contains("no verified Mac build"), "{w}");
     assert!(mac_install_cmd(&fx).is_none());
+    // the Linux devices got their update, and the run still failed
+    assert_eq!(r.exit_code(), 1, "{}", r.line());
     // a Mac build that fails its checks is the same
     let gh = Gh {
         tamper_install: true,
@@ -3974,4 +3986,67 @@ fn only_files_that_do_not_check_out_end_a_run_with_their_own_status() {
         let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
         assert_eq!(r.exit_code(), want, "{label}: {}", r.line());
     }
+}
+
+// ---------- a Mac build that cannot be verified is a failed run ----------
+
+#[test]
+fn a_mac_attestation_refused_fails_the_run_but_not_the_linux_updates() {
+    let gh = Gh {
+        attest_mac: false,
+        ..Gh::good()
+    };
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-no-attestation");
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert_eq!(out(&r, "ARCADE"), Outcome::Updated(OLD.into()));
+    assert!(mac_install_cmd(&fx).is_none());
+    assert_eq!(r.exit_code(), 1, "{}", r.line());
+    assert!(r.line().contains("no verified Mac build: attestation of"));
+}
+
+#[test]
+fn a_mac_download_failed_fails_the_run_even_with_every_mac_held() {
+    let gh = Gh {
+        mac_download_fails: true,
+        ..Gh::good()
+    };
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-no-download");
+    std::fs::write(state_file("mac-no-download", "hold-mac"), "synthetic").unwrap();
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    assert_eq!(out(&r, "ARCADE"), Outcome::Updated(OLD.into()));
+    assert_eq!(r.exit_code(), 1, "{}", r.line());
+    assert!(r.line().contains("no verified Mac build: download of"));
+}
+
+#[test]
+fn a_held_mac_with_a_good_build_is_a_good_run() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-held-good");
+    std::fs::write(state_file("mac-held-good", "hold-mac"), "synthetic").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Waiting(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(r.exit_code(), 0, "{}", r.line());
+}
+
+#[test]
+fn a_hold_file_that_cannot_be_looked_for_holds_the_macs() {
+    let (_cfg, st, _clk) = setup("hold-unknown");
+    assert!(st.mac_hold().is_none());
+    // the state folder is now a file: asking for `hold-mac` under it fails
+    // with something other than "not found"
+    let dir = state_file("hold-unknown", "hold-mac")
+        .parent()
+        .unwrap()
+        .to_owned();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, "synthetic").unwrap();
+    assert_eq!(st.mac_hold().as_deref(), Some("standing hold (hold-mac)"));
+    assert!(st.mac_device_hold("DV-9").is_some());
 }

@@ -45,9 +45,13 @@ fn main() {
         Ok(f) => f,
         Err(e) => die(&format!("lock file: {e}")),
     };
-    if lock.try_lock().is_err() {
-        println!("tentacle-fleet: another run holds the lock");
-        return;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            println!("tentacle-fleet: another run holds the lock");
+            return;
+        }
+        Err(std::fs::TryLockError::Error(e)) => die(&format!("lock file: {e}")),
     }
     let mut cfg = Config {
         repo: env(

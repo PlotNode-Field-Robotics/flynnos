@@ -128,9 +128,10 @@ pub const FLEET_UNIT: &str = "flynnos-tentacle-fleet.service";
 /// files do not check out. Kora raises that on the first run.
 pub const FLEET_EXIT_BAD_FILES: i32 = 3;
 
-/// FT-1356: is this systemd saying our own updater failed? A restart cannot
-/// fix what it failed on, and it files its own tickets: every plan for it is a
-/// record, with no restart and no ticket.
+/// FT-1356: is this an event about our own updater's unit? A restart cannot
+/// fix what it failed on, so every plan for it is a record, with no restart and
+/// no escalation. The updater may be unable to reach FlynnOS to file a ticket,
+/// so Kora counts its failed runs and raises the incident herself.
 pub fn own_updater_failure(e: &Event) -> bool {
     e.source == Source::Systemd && e.unit.as_deref() == Some(FLEET_UNIT)
 }

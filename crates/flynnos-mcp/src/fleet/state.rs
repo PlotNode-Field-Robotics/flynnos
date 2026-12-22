@@ -85,9 +85,13 @@ impl State {
     /// per-version file carried counts too (so a dry run says the same).
     pub fn mac_hold(&self) -> Option<String> {
         let generic = "standing hold (hold-mac)";
-        // The file exists in any form (unreadable, not text, a folder): hold.
-        if std::fs::symlink_metadata(self.dir.join(MAC_HOLD)).is_ok() {
-            let why = file_reason(&self.dir.join(MAC_HOLD));
+        // The file exists in any form (unreadable, not text, a folder), or
+        // whether it exists cannot be told: hold. Only "not found" is no.
+        let file = self.dir.join(MAC_HOLD);
+        let missing = std::fs::symlink_metadata(&file)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !missing {
+            let why = file_reason(&file);
             return Some(if why.is_empty() { generic.into() } else { why });
         }
         // The old hold counts only before the migration has ever run; once

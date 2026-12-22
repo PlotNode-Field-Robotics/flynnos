@@ -166,6 +166,9 @@ pub struct Report {
     /// A release's files did not check out (possible tampering), for the
     /// Linux devices or the Mac.
     pub bad_files: bool,
+    /// Why there is no verified Mac build, when that is not bad files: the
+    /// Linux devices are still updated, but the run has failed.
+    pub mac_unverified: Option<String>,
 }
 
 impl Report {
@@ -175,7 +178,7 @@ impl Report {
     pub fn exit_code(&self) -> i32 {
         if self.bad_files {
             FLEET_EXIT_BAD_FILES
-        } else if self.refused.is_some() || self.failed() > 0 {
+        } else if self.refused.is_some() || self.failed() > 0 || self.mac_unverified.is_some() {
             1
         } else {
             0
@@ -246,6 +249,10 @@ impl Report {
                 Outcome::Failed(w) => format!("FAILED: {w}"),
             };
             s.push_str(&format!("; {}: {d}", r.name));
+        }
+        // said even when every Mac is held or there is none
+        if let Some(why) = &self.mac_unverified {
+            s.push_str(&format!("; no verified Mac build: {}", clean(why, 160)));
         }
         s
     }
@@ -384,6 +391,7 @@ pub fn run_once(
         }
     };
     rep.bad_files = verified.mac_bad_files;
+    rep.mac_unverified = verified.mac.as_ref().err().cloned();
     let mut devs = match flynn.devices() {
         Ok(d) => d,
         Err(e) => {
