@@ -52,6 +52,8 @@ pub const RETRACTION_ROWS: usize = 20;
 /// Field names in one retraction row's `changed`; the rest are a count, so a
 /// row that no budget cuts (FT-1661) still has a size limit.
 const RETRACTION_CHANGED: usize = 8;
+/// Characters of one such name.
+const RETRACTION_LABEL: usize = 40;
 pub const LIST_ROWS: usize = 20;
 /// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
 /// `outdated` (a well-formed older version), `unknown` (a well-formed
@@ -1186,6 +1188,17 @@ where
                 "retractions_note",
                 json!("ack:false rows are shown once and are closed now; read them here. Only ack:true rows stay on every brief and count in the footer until you pass their ids in reconcile.ack."),
             );
+        } else if open.len() > rows.len() {
+            // FT-1661: all of these wait for an ack and hide the ones behind
+            // them; acking is the reader's own act
+            o.push(
+                "retractions_note",
+                json!(format!(
+                    "{} more retractions wait behind these {}. Acknowledge the ones you have read with reconcile.ack (name their ids), then call brief again to get the rest.",
+                    open.len() - rows.len(),
+                    rows.len()
+                )),
+            );
         }
         if let Some(r) = reconcile {
             o.push("reconcile", r);
@@ -1482,12 +1495,18 @@ where
             reads = serde_json::Map::new();
             reads.insert("all".into(), all);
         }
-        // FT-1661: more retractions than one brief lists: the call that
-        // brings the next ones
+        // FT-1661: more retractions than one brief lists: the shown-once rows
+        // are closed now, so the next brief brings the next ones. When every
+        // row waits for an ack there is no call, only the note above: a
+        // ready-made call never acknowledges anything.
         if open.len() > rows.len()
+            && rows.iter().any(|r| !r.class.ack_required())
             && let Some(sid) = &sid
         {
-            reads.insert("retractions".into(), retractions_read(sid, &rows));
+            reads.insert(
+                "retractions".into(),
+                json!({"tool": "brief", "arguments": {"session": sid, "budget": BUDGET_MIN}}),
+            );
         }
         if !reads.is_empty() {
             o.push("cut_read", Value::Object(reads));
@@ -2770,25 +2789,24 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
 }
 
 /// The changed labels of one retraction row, at most [`RETRACTION_CHANGED`]
-/// and then how many more there are.
+/// of [`RETRACTION_LABEL`] characters each, and then how many more there are.
 fn changed_labels(all: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = all.iter().take(RETRACTION_CHANGED).cloned().collect();
+    let mut out: Vec<String> = all
+        .iter()
+        .take(RETRACTION_CHANGED)
+        .map(|l| {
+            if l.chars().count() <= RETRACTION_LABEL {
+                return l.clone();
+            }
+            let mut short: String = l.chars().take(RETRACTION_LABEL - 1).collect();
+            short.push('…');
+            short
+        })
+        .collect();
     if all.len() > out.len() {
         out.push(format!("+{} more", all.len() - out.len()));
     }
     out
-}
-
-/// The `brief` call that lists the retractions after `rows`. The shown-once
-/// rows are closed already, so the next brief moves on by itself; when every
-/// row waits for an ack, only acking them makes room.
-fn retractions_read(sid: &str, rows: &[Retraction]) -> Value {
-    let mut args = json!({"session": sid, "budget": BUDGET_MIN});
-    if rows.iter().all(|r| r.class.ack_required()) {
-        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        args["reconcile"] = json!({"ack": ids});
-    }
-    json!({"tool": "brief", "arguments": args})
 }
 
 /// The `history` call that reads the changes after `from`.
@@ -3019,6 +3037,11 @@ mod tests {
         let capped = changed_labels(&all);
         assert_eq!(capped[..8], all[..8]);
         assert_eq!(capped[8..], ["+3 more"]);
+        // a long name is clipped, one at the limit is not
+        let names = ["n".repeat(40), "n".repeat(41)];
+        let clipped = changed_labels(&names);
+        assert_eq!(clipped[0], names[0]);
+        assert_eq!(clipped[1], format!("{}…", "n".repeat(39)));
     }
 
     /// FT-1157: Bosun's `check_live` rows are cut like the other lists, the

@@ -840,16 +840,17 @@ fn tokens(b: &Value) -> usize {
     (b.to_string().len() as f64 / 2.19).ceil() as usize
 }
 
-// FT-1661: the whole answer, retractions included, has a ceiling too, summed
-// from the caps in the code:
-//   `rest`  what the caller allows beside the retractions (1050 or 1000)
-// + ROWS    10 rows (the fixtures' number; the code's cap is 20) of 205 at
-//           most: every field at its longest for these fixtures, `was` and
-//           `is` at their 120-character clip, one changed field
+// FT-1661: the whole answer, retractions included, has a ceiling too. This is
+// the ceiling for these two fixtures, not the largest brief the code can give
+// (that has 20 rows, each with up to 8 changed names):
+//   rest    what the caller allows beside the retractions (1050 or 1000)
+// + ROWS    the fixtures' 10 rows, of 205 at most: the fixtures' ids, names
+//           and one changed field at their longest, with `was` and `is` at
+//           the code's 120-character clip
 // + NOTE    89 for `retractions_note`, a fixed sentence of 171 characters
 // + OVER    96 for `over_budget`: a sentence of about 80 characters, four
 //           section names with their sizes, and its keys
-// = `rest` + 2235.
+// = rest + 2235
 fn assert_total_is_capped(b: &Value, rest: usize) {
     const ROWS: usize = 10;
     const NOTE: usize = 89;
@@ -1230,8 +1231,8 @@ fn a_comment_in_changes_is_labelled_by_its_writers_role() {
 }
 
 /// FT-1661: a brief lists 20 retractions. With more waiting, `cut_read` gives
-/// the call that brings the next ones: a plain brief when shown-once rows made
-/// room, one that acks the rows just read when all 20 wait for an ack.
+/// the call that brings the next ones when shown-once rows made room. When all
+/// 20 wait for an ack there is only a note: the reader acks by its own call.
 #[test]
 fn more_retractions_than_one_brief_lists_come_with_the_call_for_the_rest() {
     for safety in [false, true] {
@@ -1276,15 +1277,36 @@ fn more_retractions_than_one_brief_lists_come_with_the_call_for_the_rest() {
         assert_eq!(one["retractions_total"], 23, "{one}");
         let mut seen = items(&one);
         assert_eq!(seen.len(), 20, "{one}");
+        // no ready-made call acknowledges anything
+        for call in one["cut_read"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(_, c)| c)
+        {
+            assert!(!call.to_string().contains("reconcile"), "{call}");
+        }
         let read = &one["cut_read"]["retractions"];
-        assert_eq!(read["tool"], "brief", "{one}");
-        assert_eq!(read["arguments"]["session"], sess, "{one}");
-        assert_eq!(
-            read["arguments"].get("reconcile").is_some(),
-            safety,
-            "{read}"
-        );
-        let two = ok(c, &a(), "brief", read["arguments"].clone());
+        let args = if safety {
+            assert!(read.is_null(), "{read}");
+            let note = one["retractions_note"].as_str().unwrap();
+            assert!(note.starts_with("3 more retractions wait"), "{note}");
+            assert!(note.contains("reconcile.ack"), "{note}");
+            let acks: Vec<&Value> = one["retractions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| &r["id"])
+                .collect();
+            json!({"session": sess, "budget": 500, "reconcile": {"ack": acks}})
+        } else {
+            assert_eq!(
+                *read,
+                json!({"tool": "brief", "arguments": {"session": sess, "budget": 500}})
+            );
+            read["arguments"].clone()
+        };
+        let two = ok(c, &a(), "brief", args);
         assert_eq!(items(&two).len(), 3, "{two}");
         assert!(two["cut_read"].get("retractions").is_none(), "{two}");
         seen.extend(items(&two));
