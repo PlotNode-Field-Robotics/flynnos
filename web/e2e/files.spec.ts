@@ -215,6 +215,21 @@ test('Try again after a lost attach answer finds the file on the ticket and adds
   expect(state.uploads.size).toBe(1);
 });
 
+test('a file removed after a lost attach answer can be added again (FT-1524)', async ({ page }) => {
+  const state = await filesTab(page);
+  state.loseAnswer.add('attach');
+  page.on('dialog', (d) => void d.accept());
+  await page.getByTestId('file-input').setInputFiles(textFile('again.md', 'again'));
+  await page.getByRole('button', { name: 'Try again: again.md' }).click();
+  await expect(page.getByTestId('uploads')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Remove again.md' }).click();
+  await expect(page.getByRole('tab', { name: 'Files 0' })).toBeVisible();
+  await page.getByTestId('file-input').setInputFiles(textFile('again.md', 'again'));
+  await expect(page.getByTestId('attachments').locator('li')).toHaveCount(1);
+  const attaches = state.commands.filter((c) => c.mode === 'plan' && (c.ops as { op: string }[]).some((o) => o.op === 'attach'));
+  expect(attaches).toHaveLength(2);
+});
+
 test('leaving the form while its files upload moves nobody later; the files still arrive', async ({ page }) => {
   const state = await newTicket(page, 'Synthetic ticket left early');
   let release = () => {};

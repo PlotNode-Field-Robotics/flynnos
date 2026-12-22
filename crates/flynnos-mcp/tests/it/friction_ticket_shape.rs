@@ -1322,3 +1322,116 @@ fn more_retractions_than_one_brief_lists_come_with_the_call_for_the_rest() {
         assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), ids);
     }
 }
+
+/// Every object, at any depth, whose `id` is one of `ids`.
+fn rows_naming<'a>(x: &'a Value, ids: &[String], out: &mut Vec<&'a Value>) {
+    match x {
+        Value::Array(a) => a.iter().for_each(|x| rows_naming(x, ids, out)),
+        Value::Object(o) => {
+            if ids.iter().any(|i| o.get("id") == Some(&json!(i))) {
+                out.push(x);
+            }
+            o.values().for_each(|x| rows_naming(x, ids, out));
+        }
+        _ => {}
+    }
+}
+
+/// FT-1484: text an outside source wrote is labelled on every row that names
+/// its item, a handoff's objective included.
+#[test]
+fn every_row_of_an_outside_item_says_prov_outside() {
+    let fake = Arc::new(Fake::default());
+    let reach = Arc::new(Reach::with_carry(std::path::Path::new("/nowhere"), fake));
+    let w = world_with_reach(|_| {}, Some(reach));
+    let c = &w.core;
+    let p = flynnos_tron::Principal::connector("conn:synthetic", "c1");
+    let plan = c
+        .tron
+        .plan(
+            &p,
+            &json!([
+                {"op":"create","kind":"task","fields":{"subject":"synthetic outside task","status":"todo"}},
+                {"op":"create","kind":"handoff","fields":{"objective":"synthetic outside objective","remaining":["x"],"receiver":"any"}}
+            ]),
+            None,
+        )
+        .expect("plan");
+    c.tron.apply(&p, plan.n, "k-ft1484-mk").expect("apply");
+    let b = ok(c, &a(), "brief", json!({"since": "m:none"}));
+    let ids: Vec<String> = ["next", "you"]
+        .iter()
+        .flat_map(|k| b[*k].as_array().into_iter().flatten())
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(ids.len(), 2, "the task in next, the handoff in you: {b}");
+    let mut rows = Vec::new();
+    rows_naming(&b, &ids, &mut rows);
+    // the changes digest holds counts only, no item text
+    rows.retain(|r| r.get("n").is_none());
+    assert!(rows.len() >= 4, "{rows:?}");
+    for r in rows {
+        assert_eq!(r["prov"], "outside", "{r} in {b}");
+    }
+}
+
+/// A connector creates one task, so it is an outside item.
+fn outside_task(w: &World) -> String {
+    let p = flynnos_tron::Principal::connector("conn:synthetic", "c1");
+    let ops = json!([{"op":"create","kind":"task",
+        "fields":{"subject":"synthetic outside title","status":"todo"}}]);
+    let plan = w.core.tron.plan(&p, &ops, None).expect("plan");
+    w.core
+        .tron
+        .apply(&p, plan.n, "k-outside-mk")
+        .expect("apply");
+    "FT-1".to_owned()
+}
+
+/// FT-1484: a `handed` row's title is the `about` item's, its `prov` the
+/// note's: an outside title is labelled as such.
+#[test]
+fn a_handoff_about_an_outside_item_says_so() {
+    let w = world();
+    let c = &w.core;
+    let id = outside_task(&w);
+    let flynn = flynnos_tron::Principal::web_human("flynn", "portal:test");
+    c.tron
+        .apply_inline(
+            &flynn,
+            &json!([{"op":"capture","subject":"synthetic note","parent":id,"tags":["handoff"]}]),
+            "k-ft1484-hand",
+        )
+        .expect("the hand-off");
+    let b = ok(c, &a(), "brief", json!({}));
+    let row = &b["handed"][0];
+    assert_eq!(row["about"], json!(id), "{b}");
+    assert_eq!(row["prov"], "flynn", "{b}");
+    assert_eq!(row["about_prov"], "outside", "{b}");
+}
+
+/// FT-1484: an agent's change to an outside item keeps the writer's `prov`
+/// and says the item is outside.
+#[test]
+fn a_change_to_an_outside_item_says_the_item_is_outside() {
+    let w = world();
+    let c = &w.core;
+    let id = outside_task(&w);
+    let b_agent = who("desk-b", Door::Local);
+    apply(
+        c,
+        &b_agent,
+        json!([{"op":"update","id":id,"expected_version":v_of(c, &id),
+            "set":{"subject":"synthetic new title"}}]),
+        "k-ft1484-patch",
+    );
+    let b = ok(c, &a(), "brief", json!({"since": "m:none"}));
+    let row = b["changes"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent"] == "desk-b")
+        .unwrap_or_else(|| panic!("no desk-b row: {b}"));
+    assert_eq!(row["prov"], "agent", "{b}");
+    assert_eq!(row["item_prov"], "outside", "{b}");
+}

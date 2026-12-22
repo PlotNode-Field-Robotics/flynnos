@@ -6,7 +6,7 @@
 
 import type { Attachment } from 'svelte/attachments';
 import { ApiFailure, BUILD_HEADER, BUILD_ID, failure } from './api';
-import { newKey } from './bulk';
+import { forget, newKey } from './bulk';
 import { getItem } from './item';
 import { saveOp } from './ticketEdit';
 
@@ -109,7 +109,9 @@ async function add(id: string, p: Picked, where: string): Promise<boolean> {
     // stored by an earlier try: its attach may be in though the answer was lost
     const again = p.stored !== null;
     p.stored ??= await send(p);
-    if (!again || !(await isOn(id, p.stored))) await saveOp({ op: 'attach', id, blob: p.stored.blob, filename: p.stored.filename }, `added a file ${where}`);
+    const op = { op: 'attach', id, blob: p.stored.blob, filename: p.stored.filename };
+    if (again && (await isOn(id, p.stored))) forget([op]);
+    else await saveOp(op, `added a file ${where}`);
     p.state = 'done';
     return true;
   } catch (e) {

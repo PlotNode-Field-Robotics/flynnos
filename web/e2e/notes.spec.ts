@@ -137,8 +137,9 @@ test('a tick line becomes a ticket in one plan, and a line already made shows it
 
 const EDITED = () => row({ id: 'NT-4', first_line: 'Synthetic fence plan', preview: 'Synthetic fence plan', body: 'Synthetic fence plan' });
 
-test('a save with no connection keeps the editor and the draft, and says it was not saved', async ({ page }) => {
-  // FT-1631
+test('a save with no answer keeps the editor and the draft, and says it is not known whether it was saved', async ({ page }) => {
+  // FT-1631. A dropped request cannot say whether the server got it (FT-1524),
+  // so the words do not claim that nothing was saved.
   const state = await openShell(page, '/notes?id=NT-4', { notes: [EDITED()] });
   const pane = page.getByRole('main').getByRole('region', { name: 'The open note' });
   await pane.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -150,7 +151,8 @@ test('a save with no connection keeps the editor and the draft, and says it was 
   const reread: string[] = [];
   page.on('request', (r) => reread.push(`${r.method()} ${new URL(r.url()).pathname}`));
   await pane.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(pane.getByRole('alert')).toContainText('Nothing was saved.');
+  await expect(pane.getByRole('alert')).toContainText('it is not known whether this was saved');
+  await expect(pane.getByRole('alert')).not.toContainText('Nothing was saved');
   await expect(box).toHaveValue('Synthetic fence plan, more posts');
   await expect(pane).not.toContainText('could not be loaded');
   expect(reread).not.toContain('GET /api/v1/notes/NT-4');
