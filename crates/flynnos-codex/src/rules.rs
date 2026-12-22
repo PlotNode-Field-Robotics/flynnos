@@ -2,7 +2,7 @@
 //! batch that makes a new violation.
 
 use crate::kinds::ARTICLE;
-use crate::tags;
+use crate::{claim_ids, tags};
 use flynnos_items::model::{ATTACHMENT, ItemState};
 use flynnos_tron::clu::{
     Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
@@ -80,6 +80,43 @@ fn only_owner_pins(c: &Change<'_>) -> Option<Witness> {
 
 fn is_words(it: &ItemState) -> bool {
     it.kind == ARTICLE && it.fields.get("type").and_then(Value::as_str) == Some("words")
+}
+
+/// CDX-016: a pinned article is read as Flynn's standing instructions, so
+/// only Flynn rewrites what the brief serves (title, body), retypes it or
+/// voids it (FT-1553). Its notes, claims, tags and files stay open.
+pub const CDX_016: Rule = Rule {
+    id: "CDX-016",
+    rev: 1,
+    says: "Only Flynn changes the title, body or type of a pinned article, or voids it: pinned articles are his standing instructions",
+    fix: "leave it; tell Flynn what should change, and he edits it in PORTAL",
+    gem: "rules/CDX-016",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["title", "body", "type", "voided", "kind"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(pinned_text_is_flynns),
+};
+
+fn pinned_text_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.role == Role::Owner || c.writer_is_flynn {
+        return None;
+    }
+    let before = c.before.items.get(&c.item)?;
+    if before.fields.get("pinned").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    // voiding, unvoiding and a kind change carry no value: always a change
+    let changes = match c.field {
+        "title" | "body" | "type" => c.value != before.fields.get(c.field),
+        "voided" | "kind" => true,
+        _ => false,
+    };
+    changes.then(|| Witness::at(c.field))
 }
 
 /// CDX-010: the stored parts of a `words` article stay (Stage 3 §4). Every
@@ -232,12 +269,13 @@ fn file_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 
 /// CDX-014: a `flynn-saw` claim says Flynn saw it himself (RL-78), so only
 /// Flynn writes one (FT-938). An agent that relays what he saw marks it
-/// `source-says` with the source; claims already marked stay as they are.
+/// `source-says` with the source; claims already marked stay as they are,
+/// whole: what they apply to and when included (FT-1548).
 pub const CDX_014: Rule = Rule {
     id: "CDX-014",
-    rev: 2,
-    says: "Only Flynn marks a claim flynn-saw: it says he saw it himself",
-    fix: "mark it source-says and name the source (\"Flynn, in chat\"); Flynn marks it flynn-saw from PORTAL",
+    rev: 3,
+    says: "Only Flynn marks a claim flynn-saw, or changes or drops one: it says he saw it himself",
+    fix: "mark it source-says and name the source (\"Flynn, in chat\"), and leave his claims as they are; Flynn marks and edits them from PORTAL",
     gem: "rules/CDX-014",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
@@ -250,17 +288,30 @@ pub const CDX_014: Rule = Rule {
     check: Check::Change(flynn_saw_is_flynns),
 };
 
-/// The `flynn-saw` claims in a claims list: (text, source).
-fn saw_claims(v: Option<&Value>) -> Vec<(&str, Option<&Value>)> {
-    v.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+/// A claim value without its `null` members, which say the same as none.
+fn without_nulls(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), without_nulls(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The `flynn-saw` claims in a claims list, each whole: id, text, source,
+/// what it applies to and when.
+fn saw_claims(list: &[Value]) -> Vec<Value> {
+    list.iter()
         .filter(|c| c.get("mark").and_then(Value::as_str) == Some("flynn-saw"))
         .map(|c| {
-            (
-                c.get("text").and_then(Value::as_str).unwrap_or("").trim(),
-                c.get("source").filter(|s| !s.is_null()),
-            )
+            let mut c = without_nulls(c);
+            if let Some(t) = c.get("text").and_then(Value::as_str) {
+                c["text"] = t.trim().into();
+            }
+            c
         })
         .collect()
 }
@@ -269,16 +320,19 @@ fn flynn_saw_is_flynns(c: &Change<'_>) -> Option<Witness> {
     if c.field != "claims" || c.role == Role::Owner || c.writer_is_flynn {
         return None;
     }
+    // with the ids a read shows, so claims from before ids compare by the
+    // ids this write gives them
     let before = c
         .before
         .items
         .get(&c.item)
-        .and_then(|b| b.fields.get("claims"));
-    let had = saw_claims(before);
-    let now = saw_claims(c.value);
-    // FT-1023: each flynn-saw claim already there stays, with its text,
-    // mark and source as he left them: an agent neither drops one nor edits
-    // its source (an edit of the text or the mark shows as a drop)
+        .map(claim_ids::shown)
+        .unwrap_or_default();
+    let had = saw_claims(&before);
+    let now = saw_claims(c.value.and_then(Value::as_array).map_or(&[], Vec::as_slice));
+    // FT-1023: each flynn-saw claim already there stays whole, as he left
+    // it: an agent neither drops one nor edits anything on it (an edit of
+    // any part, or of the mark, shows as a drop)
     let mut left = now.clone();
     for h in &had {
         match left.iter().position(|n| n == h) {
@@ -340,7 +394,7 @@ pub fn pack() -> RulePack {
     RulePack {
         plugin: "codex",
         rules: vec![
-            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014, CDX_015,
+            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014, CDX_015, CDX_016,
         ],
     }
 }

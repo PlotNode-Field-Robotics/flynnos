@@ -11,7 +11,8 @@
 //! - **words articles** ([`rules`], Stage 3): CDX-010..013 keep the stored parts,
 //!   body, file name and label of an owner-words article from agents;
 //! - **tags** ([`tags`], [`rules`]): a starter list as data, a new tag needs a
-//!   reason (CDX-001), only Flynn pins or unpins (CDX-002), `similar_tag` warnings;
+//!   reason (CDX-001), only Flynn pins or unpins (CDX-002) and only he rewrites or
+//!   voids a pinned article (CDX-016), `similar_tag` warnings;
 //! - **claim ids** ([`claim_ids`]): every claim carries a stable `id`
 //!   (`c1`, `c2`, ...), assigned by the server and never reused;
 //! - **review** ([`review`]): Flynn's "I've read it" receipt bound to one

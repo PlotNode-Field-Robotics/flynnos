@@ -35,7 +35,7 @@ An article (`CDX-n`) is one thing the knowledge store (the Codex) knows: a manua
 
 A claim is `{id, text, mark, applies, source, at}`. `text` (up to 1000 characters) and `mark` are required. `id` (`c1`, `c2`, ...) is the server's: every write numbers the claims it leaves, keeping the id each one had. A claim sent back with its id keeps it; one sent without an id takes the id of the claim with the same words; anything else gets the next number. Ids follow their claims when the list is reordered, come back with a rollback, and are never used twice on one article. A claim written before ids existed has none stored until the next write; reads show the ids that write will give in `claim_ids`. The mark says how sure it is: `source-says`, `flynn-saw`, `tested` or `disputed`. `applies` says which model, hardware revision and firmware it holds for. `source` says where it comes from, such as a page or a ticket. A file is not the knowledge: what it says, what Flynn saw, what was tested and what is in dispute are claims.
 
-Only Flynn marks a claim `flynn-saw` (rule `CDX-014`): an agent that relays what he saw marks it `source-says` and names the source. Add one claim with `add_claim`; `set.claims` replaces the whole list and warns `claims_dropped` when claims go.
+Only Flynn marks a claim `flynn-saw` (rule `CDX-014`): an agent that relays what he saw marks it `source-says` and names the source. An agent also cannot drop such a claim or change anything on it, including its `id`, `applies`, `source` and `at`. Add one claim with `add_claim`; `set.claims` replaces the whole list and warns `claims_dropped` when claims go.
 
 Worked out on every read: `files` (versions of each file, up to 100 files and 20 older versions each), `links`, `touches`, `claim_ids` (only while some claim has no stored id), and the review state:
 
@@ -55,6 +55,7 @@ A `words` article keeps what the owner said, word for word. Its text is stored a
 ## Other limits
 
 - A tag that is not on the starter list or on another article is new, and a new tag needs a `reason` unless the owner adds it (rule `CDX-001`).
+- Only the owner changes the `title`, `body` or `type` of a pinned article, or voids it (rule `CDX-016`). An agent can still write its notes, claims, tags and files, but cannot roll it back to a different title, body or type.
 - Only the owner pins or unpins an article (rule `CDX-002`). The brief lists each pinned article with who last changed it, and clips the body to 1500 characters.
 - A file attached again under the same name becomes a new version. A file of 1 MiB or more keeps only its last five versions, and `prune_files` removes the older ones. Smaller files keep every version.
 - Rolling an article back restores its fields, not its files. A file detached or pruned since stays gone.

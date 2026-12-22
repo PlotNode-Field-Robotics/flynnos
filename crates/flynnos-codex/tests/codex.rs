@@ -430,8 +430,91 @@ fn only_the_owner_pins_or_unpins() {
     // the owner pins; the agent cannot unpin
     t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":true}}]));
     t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":false}}]));
-    // an agent edit that leaves it pinned is fine
-    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"edited"}}]));
+    // an agent edit that leaves it pinned, and his text alone, is fine
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"notes":"edited"}}]));
+}
+
+/// FT-1553: an agent cannot rewrite, retype or void a pinned article
+/// (CDX-016); Flynn can, and unpinned articles stay open to agents.
+#[test]
+fn an_agent_cannot_rewrite_or_void_a_pinned_article() {
+    let t = boot();
+    let c = t.run_owner(json!([{"op":"create","kind":"article",
+        "fields":{"title":"Rules","body":"Ask first.","pinned":true}}]));
+    let id = flynnos_items::ids::display(c.created[0].0);
+    for set in [
+        json!({"body":"Never ask."}),
+        json!({"title":"Other rules"}),
+        json!({"type":"how-to"}),
+    ] {
+        let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+            "set":set,"reason":"tidy"}]));
+        assert!(first_problem(&r).contains("CDX-016"), "{set}: {r:?}");
+    }
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "unset":["body"],"reason":"tidy"}]));
+    assert!(first_problem(&r).contains("CDX-016"), "{r:?}");
+    let r = t.refused(json!([{"op":"void","id":id,"expected_version":t.v(&id),"reason":"old"}]));
+    assert!(first_problem(&r).contains("CDX-016"), "{r:?}");
+    let it = t.item(&id);
+    assert_eq!(it.fields["body"], "Ask first.");
+    assert!(!it.voided);
+    // Flynn edits it on the Portal and as the owner
+    t.run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"body":"Ask first, briefly."}}]))
+        .unwrap();
+    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"title":"House rules"}}]));
+    // not pinned: an agent's to change
+    let other = t.article(json!({"title":"Plain","body":"a"}));
+    t.run(json!([{"op":"update","id":other,"expected_version":t.v(&other),"set":{"body":"b"}}]));
+    t.run(json!([{"op":"void","id":other,"expected_version":t.v(&other)}]));
+}
+
+/// FT-1548: an agent cannot move a flynn-saw claim to another model or
+/// firmware, or change when or under which id he saw it.
+#[test]
+fn an_agent_cannot_move_a_flynn_saw_claim() {
+    let t = boot();
+    let id = t.article(json!({"title":"Meter"}));
+    t.run_owner(
+        json!([{"op":"add_claim","id":id,"claim":{"text":"Fan is loud","mark":"flynn-saw",
+        "applies":{"model":"Test 6000","hw_rev":"B","firmware":"3.2"}}}]),
+    );
+    let his = t.item(&id).fields["claims"][0].clone();
+    for (key, value) in [
+        (
+            "applies",
+            json!({"model":"Test 6000","hw_rev":"B","firmware":"4.0"}),
+        ),
+        (
+            "applies",
+            json!({"model":"Test 9000","hw_rev":"B","firmware":"3.2"}),
+        ),
+        ("applies", Value::Null),
+        ("at", json!("2027-01-15")),
+    ] {
+        let mut moved = his.clone();
+        if value.is_null() {
+            moved.as_object_mut().unwrap().remove(key);
+        } else {
+            moved[key] = value;
+        }
+        let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+            "set":{"claims":[moved]},"reason":"tidy"}]));
+        assert!(first_problem(&r).contains("CDX-014"), "{key}: {r:?}");
+    }
+    // nor give his claim's id to another one
+    let mut taken = his.clone();
+    taken["id"] = json!("c9");
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"id":his["id"],"text":"mine","mark":"tested"}, taken]},
+        "reason":"tidy"}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    // as it stands, with a claim of its own beside it: fine
+    t.run(json!([{"op":"add_claim","id":id,"reason":"manual",
+        "claim":{"text":"10 A max","mark":"source-says"}}]));
+    assert_eq!(t.item(&id).fields["claims"][0], his);
 }
 
 #[test]
