@@ -17,6 +17,8 @@ fn ms(s: &str) -> i64 {
 struct Fake {
     pages: HashMap<String, (String, String)>,
     fail: Option<String>,
+    /// Paths holding this text answer 403 (a token without Contents read).
+    forbid: Option<String>,
     calls: usize,
     not_modified: usize,
     /// Reads of the pull request `/pulls/2` (its merge state).
@@ -105,6 +107,16 @@ impl Http for Fake {
                 status: 502,
                 etag: None,
                 body: String::new(),
+                retry_after_s: None,
+            });
+        }
+        if let Some(f) = &self.forbid
+            && path.contains(f.as_str())
+        {
+            return Ok(Resp {
+                status: 403,
+                etag: None,
+                body: "secret-looking-body".to_string(),
                 retry_after_s: None,
             });
         }
@@ -2884,4 +2896,70 @@ fn no_more_than_four_workflow_files_are_read_in_a_poll() {
     assert!(sched_kinds(&ev).is_empty(), "{ev:?}");
     assert_eq!(stopped(&ev).len(), 2, "{ev:?}");
     assert_eq!(p.brief_section(0, now, None)["scheduled_watched"], 0);
+}
+
+fn read_errors(p: &Periscope, now: i64) -> Vec<String> {
+    p.brief_section(0, now, None)["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["error"].as_str().map(str::to_string))
+        .filter(|e| e.contains("workflow file"))
+        .collect()
+}
+
+#[test]
+fn a_forbidden_workflow_file_read_is_said_and_a_later_good_read_clears_it() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    gh.forbid = Some("/contents/".to_string());
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    // the job is judged as before (still missing), but the brief says why
+    assert_eq!(sched_kinds(&p.poll(&mut gh, now)).len(), 1);
+    let errs = read_errors(&p, now);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    for want in [
+        WF_PATH,
+        "HTTP 403",
+        "2026-01-10T12:00:00Z",
+        "token may lack Contents read",
+        "30 minutes",
+    ] {
+        assert!(errs[0].contains(want), "{want}: {}", errs[0]);
+    }
+    // nothing of the reply body or a header reaches the brief
+    assert!(!errs[0].contains("secret-looking-body"));
+    assert!(!errs[0].to_lowercase().contains("authorization"));
+    // no flood: within the retry window nothing is read again
+    let reads = |gh: &Fake| gh.paths.iter().filter(|x| x.contains("/contents/")).count();
+    assert_eq!(reads(&gh), 1);
+    p.poll(&mut gh, now + 60_000);
+    assert_eq!(reads(&gh), 1);
+    // after the retry window it is read again and still says so
+    let t2 = now + WF_RETRY_MS + 60_000;
+    p.poll(&mut gh, t2);
+    assert_eq!(reads(&gh), 2);
+    assert!(read_errors(&p, t2)[0].contains("2026-01-10T12:31:00Z"));
+    // the token is fixed: a good read clears the error
+    gh.forbid = None;
+    let t3 = t2 + WF_RETRY_MS + 60_000;
+    p.poll(&mut gh, t3);
+    assert!(read_errors(&p, t3).is_empty());
+}
+
+#[test]
+fn an_unreadable_workflow_file_reply_says_parse() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    let cfg = RepoCfg::new("example/app", "t");
+    gh.put(cfg.contents_path(WF_PATH), "not json".to_string());
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.poll(&mut gh, now);
+    let errs = read_errors(&p, now);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("(parse)") && errs[0].contains(WF_PATH),
+        "{errs:?}"
+    );
+    assert!(!errs[0].contains("token may lack"));
 }

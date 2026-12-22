@@ -1024,6 +1024,55 @@ pub fn yaml_has_schedule(yaml: &str) -> bool {
     })
 }
 
+/// `2026-12-22T05:00:00Z` for ms since the epoch.
+fn iso_utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil date from days since 1970-01-01 (Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// The brief's line for a workflow file that could not be read (FT-1428):
+/// the HTTP status, or `parse`, the path and the time. A 403 or 404 says the
+/// token may lack Contents read for the repository. `err` is the read error;
+/// only the status number is taken from it, so nothing of a request, header
+/// or token can reach the brief. `path` has passed [`workflow_file_path`].
+fn wf_read_reason(path: &str, err: &str, now_ms: i64) -> String {
+    let status = err
+        .rsplit_once(": HTTP ")
+        .and_then(|(_, s)| s.trim().parse::<u16>().ok());
+    let what = match status {
+        Some(s) => format!("HTTP {s}"),
+        None if err.starts_with("workflow file") => "parse".to_string(),
+        None => "no reply".to_string(),
+    };
+    let hint = match status {
+        Some(403 | 404) => {
+            "; the token may lack Contents read for this repo, so jobs whose schedule was removed cannot be recognised"
+        }
+        _ => "",
+    };
+    format!(
+        "workflow file {path} could not be read ({what}) at {}{hint}; retrying every {} minutes",
+        iso_utc(now_ms),
+        WF_RETRY_MS / 60_000
+    )
+}
+
 /// Whether a `GET /repos/{r}/contents/{path}` reply is a workflow file with a
 /// `schedule:` trigger. An error when it is not a readable text file (too big,
 /// a directory, not base64, not UTF-8, empty): the caller then keeps judging
@@ -1280,6 +1329,10 @@ pub struct Periscope {
     triggers: BTreeMap<String, (i64, Option<bool>)>,
     /// Workflow files read in this repository's current poll.
     trigger_reads: usize,
+    /// `repo \u{1f} path` -> when a workflow file last failed to read, and
+    /// why (a plain line for the brief). Cleared by a later good read; not
+    /// saved (FT-1428).
+    wf_read_err: BTreeMap<String, (i64, String)>,
     /// repo -> why its scheduled jobs could not be judged this poll.
     sched_err: BTreeMap<String, String>,
     /// Writes the ledger door refuses (`not_permitted`): how many wait, and
@@ -1646,9 +1699,18 @@ impl Periscope {
                         return false;
                     }
                     self.trigger_reads += 1;
-                    let has = self
-                        .read_one(http, &cfg.contents_path(path), parse_workflow_file)
-                        .ok();
+                    let read = self.read_one(http, &cfg.contents_path(path), parse_workflow_file);
+                    // a failed read is said in the brief, never swallowed
+                    match &read {
+                        Ok(_) => {
+                            self.wf_read_err.remove(&key);
+                        }
+                        Err(e) => {
+                            self.wf_read_err
+                                .insert(key.clone(), (now_ms, wf_read_reason(path, e, now_ms)));
+                        }
+                    }
+                    let has = read.ok();
                     self.triggers.insert(key, (now_ms, has));
                     has
                 }
@@ -2204,6 +2266,16 @@ impl Periscope {
             }
             if let Some(e) = self.sched_err.get(&cfg.repo) {
                 errors.push(json!({"repo": clean(cfg.name()), "error": clean(e)}));
+            }
+            // workflow files that could not be read (FT-1428); the text is
+            // built from a checked path, a status number and fixed words
+            let wf_prefix = format!("{}\u{1f}", cfg.repo);
+            for (_, (_, why)) in self
+                .wf_read_err
+                .range(wf_prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&wf_prefix))
+            {
+                errors.push(json!({"repo": clean(cfg.name()), "error": why}));
             }
             if let Some(t) = st.polled_ms {
                 oldest_poll = Some(oldest_poll.map_or(t, |o: i64| o.min(t)));
