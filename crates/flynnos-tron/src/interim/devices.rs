@@ -32,6 +32,7 @@ use flynnos_items::model::{DeviceActionRec, View};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::Problem;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// The most device ops one plan carries.
 pub const MAX_DEVICE_OPS: usize = 20;
@@ -76,6 +77,16 @@ pub struct DevicePlanOut {
     pub flags: Vec<String>,
 }
 
+/// How one op ended, in a word. A write that timed out may still be running,
+/// or have run: that is not known, never "failed".
+fn step_outcome(ok: bool, code: Option<&str>, risk: &str) -> &'static str {
+    match code {
+        _ if ok => "applied",
+        Some("timeout") if risk != Risk::R0Read.as_str() => "unknown",
+        _ => "failed",
+    }
+}
+
 /// What became of one op.
 #[derive(Clone, Debug)]
 pub struct StepResult {
@@ -99,7 +110,7 @@ impl StepResult {
     pub fn to_json(&self) -> Value {
         let mut v = json!({
             "index": self.index, "device": self.device, "action": self.action,
-            "risk": self.risk, "outcome": if self.ok { "applied" } else { "failed" },
+            "risk": self.risk, "outcome": step_outcome(self.ok, self.code, self.risk),
         });
         let o = v.as_object_mut().expect("object");
         if let Some(c) = self.code {
@@ -153,9 +164,8 @@ pub struct DeviceOutcome {
     /// How many ops the plan had.
     pub total: usize,
     pub last_receipt: Option<u64>,
-    /// `false` when it can't be said how every op ended: only the ledger is
-    /// left (the server restarted) and later ops left no record, or the call
-    /// was cut short.
+    /// `false` when only the ledger is left (the server restarted, or the
+    /// call was cut short) and it can't say how every op ended.
     pub known: bool,
 }
 
@@ -192,30 +202,19 @@ enum RunState {
     Finished(DeviceOutcome),
 }
 
-/// Ends a run that was cut short (a plugin panicked) as "not known", so its
-/// plan is not "in progress" for ever and a retry never hears that nothing
-/// ran.
+/// Takes a run that never finished (a plugin panicked) off the list, so its
+/// plan is not "in progress" for ever. What it did is in the ledger: a retry
+/// is told from there ([`started_in`]).
 struct RunGuard<'a> {
     im: &'a std::sync::Mutex<Interim>,
     n: u64,
-    total: usize,
 }
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         let mut im = self.im.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = im
-            .device_runs
-            .iter_mut()
-            .find(|r| r.n == self.n && matches!(r.state, RunState::Running(_)))
-        {
-            r.state = RunState::Finished(DeviceOutcome {
-                steps: Vec::new(),
-                total: self.total,
-                last_receipt: None,
-                known: false,
-            });
-        }
+        im.device_runs
+            .retain(|r| r.n != self.n || !matches!(r.state, RunState::Running(_)));
     }
 }
 
@@ -237,6 +236,9 @@ pub enum DeviceApplyErr {
     },
     /// The key's first call is over and left no receipt: its outcome.
     Finished(Box<DeviceOutcome>),
+    /// An earlier call of this agent started the plan and no key is bound to
+    /// what it did (it was cut short): what the ledger says of it.
+    Started(Box<DeviceOutcome>),
     NotFound,
     Expired,
     Refused(Refused),
@@ -274,11 +276,21 @@ where
         self.im().device_plans.contains_key(&n)
     }
 
-    /// Is `n` a device plan that is live, running or recently applied (so a
-    /// retry of its `apply` takes the device path too)?
+    /// Is `n` a device plan that is live, running or was started, also before
+    /// a restart (so a retry of its `apply` takes the device path too)?
     pub fn is_device_apply(&self, n: u64) -> bool {
-        let im = self.im();
-        im.device_plans.contains_key(&n) || im.device_runs.iter().any(|r| r.n == n)
+        {
+            let im = self.im();
+            if im.device_plans.contains_key(&n) || im.device_runs.iter().any(|r| r.n == n) {
+                return true;
+            }
+        }
+        let plan = format!("pl-{n}");
+        self.reader.read(|v, _| {
+            v.device_actions
+                .values()
+                .any(|a| a.rec.phase == "intent" && a.rec.plan == plan)
+        })
     }
 
     /// What the device call that wrote receipt `rc` came to; `None` when `rc`
@@ -539,10 +551,9 @@ where
         n: u64,
         key: &str,
     ) -> Result<Done<DeviceApplyOk>, DeviceApplyErr> {
-        let hub = self.hub("/plan_id").map_err(DeviceApplyErr::Refused)?;
         let actor = who.actor();
         let now = self.reader.now_ms();
-        let (plan, hash) = {
+        let (plan, hash, hub) = {
             let mut im = self.im();
             // the plan of a running call is gone and its key is bound only at
             // the end: say it runs, or a retry plans it a second time (FT-1507)
@@ -584,8 +595,15 @@ where
                 });
             }
             let Some(p) = im.device_plans.get(&n).filter(|p| p.who == *who) else {
-                return Err(DeviceApplyErr::NotFound);
+                return Err(self
+                    .reader
+                    .read(|v, _| started_in(v, &actor.agent, n))
+                    .map_or(DeviceApplyErr::NotFound, |o| {
+                        DeviceApplyErr::Started(Box::new(o))
+                    }));
             };
+            // after the answers above: a retry needs no device
+            let hub = self.hub("/plan_id").map_err(DeviceApplyErr::Refused)?;
             // the scope is judged per op type again, for every op, before
             // any op runs: a grant can be narrower than at plan time
             for (i, st) in p.steps.iter().enumerate() {
@@ -615,14 +633,13 @@ where
             if plan.steps.iter().any(|s| s.risk != Risk::R0Read) {
                 im.start_run(n, &actor.agent, key);
             }
-            (plan, hash)
+            (plan, hash, hub)
         };
         // the lock is not held while ops run: they can take a while
         let total = plan.steps.len();
         let _guard = RunGuard {
             im: &self.interim,
             n,
-            total,
         };
         // reads leave no record, so the key is bound by the last op that
         // wrote one
@@ -764,7 +781,7 @@ where
         };
         let role = who.role().as_str();
         let intent_no = match self.writer.device_action(&actor, &stamp, base.clone(), |no| {
-            json!({"interim": 1, "op": "device", "phase": "intent", "da": no, "plan": format!("pl-{plan}"), "role": role})
+            json!({"interim": 1, "op": "device", "phase": "intent", "da": no, "plan": format!("pl-{plan}"), "role": role, "step": index, "steps": bind.total})
         }) {
             Ok((no, _)) => no,
             Err(f) => {
@@ -962,23 +979,10 @@ fn outcome_in(v: &View, rc: u64) -> Option<DeviceOutcome> {
         let Some(a) = b["da"].as_u64().and_then(|n| v.device_actions.get(&n)) else {
             continue;
         };
-        let r = &a.rec;
-        let ok = r.ok == Some(true);
-        let mut s = json!({
-            "index": b["step"].as_u64().unwrap_or(steps.len() as u64),
-            "device": r.device, "action": r.action, "risk": r.risk,
-            "outcome": if ok { "applied" } else { "failed" },
-            "receipt": format!("rc-{no}"), "hold": r.hold, "fence": r.fence,
-        });
-        if let Some(c) = &r.code {
-            s["code"] = json!(c);
-        }
-        if let Some(t) = &r.summary {
-            s[if ok { "summary" } else { "message" }] = json!(t);
-        }
-        steps.push(s);
+        let index = b["step"].as_u64().unwrap_or(steps.len() as u64);
+        steps.push(recorded_step(&a.rec, index, *no));
     }
-    let failed = steps.last().is_some_and(|s| s["outcome"] == "failed");
+    let failed = steps.last().is_some_and(|s| s["outcome"] != "applied");
     // the ops before the bound one all ran (reads among them leave no
     // record); how the ones after it ended is not in the ledger. A record of
     // before FT-1502 has no `step`: its key says every write went through
@@ -991,5 +995,74 @@ fn outcome_in(v: &View, rc: u64) -> Option<DeviceOutcome> {
         total,
         last_receipt: Some(rc),
         known,
+    })
+}
+
+/// [`StepResult::to_json`] of a write, from its outcome record.
+fn recorded_step(r: &DeviceActionRec, index: u64, rc: u64) -> Value {
+    let ok = r.ok == Some(true);
+    let mut s = json!({
+        "index": index, "device": r.device, "action": r.action, "risk": r.risk,
+        "outcome": step_outcome(ok, r.code.as_deref(), &r.risk),
+        "receipt": format!("rc-{rc}"), "hold": r.hold, "fence": r.fence,
+    });
+    if let Some(c) = &r.code {
+        s["code"] = json!(c);
+    }
+    if let Some(t) = &r.summary {
+        s[if ok { "summary" } else { "message" }] = json!(t);
+    }
+    s
+}
+
+/// What the ledger says of a call of `agent` that started device plan `n` and
+/// bound no key: the server stopped, or the op panicked, before the end.
+/// `None` when the plan wrote no intent, or a key answers for it.
+fn started_in(v: &View, agent: &str, n: u64) -> Option<DeviceOutcome> {
+    let plan = format!("pl-{n}");
+    let (mut intents, mut outcomes) = (Vec::new(), BTreeMap::new());
+    for a in v.device_actions.values() {
+        if a.rec.plan != plan || a.meta.agent != agent {
+            continue;
+        }
+        match (a.rec.phase.as_str(), a.rec.intent) {
+            ("intent", _) => intents.push(a),
+            ("outcome", Some(i)) => {
+                if v.journal.get(&a.meta.rc)?.blob["key"].is_string() {
+                    return None;
+                }
+                outcomes.insert(i, a);
+            }
+            _ => {}
+        }
+    }
+    let first = v.journal.get(&intents.first()?.meta.rc);
+    let total = first.and_then(|j| j.blob["steps"].as_u64());
+    let steps: Vec<Value> = intents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let index = v
+                .journal
+                .get(&a.meta.rc)
+                .and_then(|j| j.blob["step"].as_u64())
+                .unwrap_or(i as u64);
+            match outcomes.get(&a.no) {
+                Some(o) => recorded_step(&o.rec, index, o.meta.rc),
+                None => json!({
+                    "index": index, "device": a.rec.device, "action": a.rec.action,
+                    "risk": a.rec.risk, "outcome": "unknown",
+                    "message": "it was started, and how it ended was not recorded",
+                    "hold": a.rec.hold, "fence": a.rec.fence,
+                }),
+            }
+        })
+        .collect();
+    Some(DeviceOutcome {
+        total: total.map_or(steps.len(), |t| t as usize),
+        // a call ends at its first failure
+        known: steps.last().is_some_and(|s| s["outcome"] == "failed"),
+        steps,
+        last_receipt: None,
     })
 }

@@ -556,9 +556,10 @@ fn a_retry_of_a_run_cut_short_says_the_outcome_is_not_known() {
         .apply_devices(&me(), &Grant::all(), p.n, "once")
         .unwrap_err()
     {
-        DeviceApplyErr::Finished(o) => {
+        DeviceApplyErr::Started(o) => {
             assert!(!o.known);
-            assert_eq!((o.steps.len(), o.total), (0, 1));
+            assert_eq!((o.steps.len(), o.total), (1, 1));
+            assert_eq!(o.steps[0]["outcome"], "unknown");
         }
         other => panic!("{other:?}"),
     }

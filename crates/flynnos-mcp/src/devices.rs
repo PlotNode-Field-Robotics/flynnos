@@ -56,6 +56,7 @@ where
             Ok(Done::Reused { rc }) => self.reused(op, key, rc),
             Ok(Done::Applied(a)) => device_done(op, key, &a),
             Err(DeviceApplyErr::Finished(o)) => self.device_replayed(op, &o),
+            Err(DeviceApplyErr::Started(o)) => started(op, &o),
             Err(DeviceApplyErr::InProgress { intents }) => in_progress(op, &intents),
             Err(DeviceApplyErr::NotFound) => write_refused(
                 op,
@@ -132,15 +133,29 @@ fn in_progress(op: &str, intents: &[u64]) -> rmcp::model::CallToolResult {
     )
 }
 
+/// A plan an earlier call started and never answered for (the server
+/// restarted): what the ledger knows, never "nothing was done".
+fn started(op: &str, o: &DeviceOutcome) -> rmcp::model::CallToolResult {
+    let (mws, first, _) = outcome_of(op, &o.steps, o.total, o.known);
+    write_done(
+        mws,
+        json!({"note": "this call ran nothing; the steps are what the ledger holds of the earlier call."}),
+        &format!("An earlier call already started this plan; nothing ran now. That call: {first}"),
+        true,
+    )
+}
+
 /// The write result and the sentence for a device call, first answer and
 /// retry alike, and whether every op went through.
 fn outcome_of(op: &str, steps: &[Value], total: usize, known: bool) -> (Value, String, bool) {
     let applied = steps.iter().filter(|s| s["outcome"] == "applied").count();
     let bad = steps.iter().find(|s| s["outcome"] != "applied");
+    // a write that timed out, or whose end was not recorded
+    let unsure = steps.iter().find(|s| s["outcome"] == "unknown");
     let ok = known && bad.is_none();
     let outcome = if ok {
         "applied"
-    } else if !known {
+    } else if !known || unsure.is_some() {
         "unknown"
     } else if applied > 0 {
         "partially_applied"
@@ -151,6 +166,12 @@ fn outcome_of(op: &str, steps: &[Value], total: usize, known: bool) -> (Value, S
         "operation": op, "applied_count": applied, "total": total, "steps": steps});
     let sentence = if ok {
         format!("Applied: {total} device operation(s).")
+    } else if let Some(u) = unsure {
+        format!(
+            "Not known: device operation {} of {total}: {}. The change may still be running or may have run; check the device before trying again. {applied} of {total} are known to have gone through.",
+            u["index"].as_u64().unwrap_or(0) + 1,
+            u["message"].as_str().unwrap_or_default(),
+        )
     } else if let Some(b) = bad {
         format!(
             "Stopped at device operation {} of {total}: {}. {applied} ran; the rest did not run. Read the device, then plan again with a new key.",
@@ -159,7 +180,7 @@ fn outcome_of(op: &str, steps: &[Value], total: usize, known: bool) -> (Value, S
         )
     } else {
         format!(
-            "Not known in full: {applied} of {total} device operation(s) are known to have gone through; how the others ended is not known. Read the device before planning again."
+            "Not known in full: {applied} of {total} device operation(s) are known to have gone through; the others may have run too. Check the device before trying again."
         )
     };
     (mws, sentence, ok)
