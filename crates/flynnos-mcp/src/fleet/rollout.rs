@@ -1300,7 +1300,7 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
             let msg = format!(
                 "cannot tell whether the image for app {latest} is published ({why}); not updating, waiting"
             );
-            return ha_wait(cx, d, &format!("image-unknown-{latest}-{why}"), &msg);
+            return ha_wait(cx, d, &format!("image-unknown-{latest}"), &msg);
         }
     }
     cx.state.clear_ha_wait(&d.id);
@@ -1445,8 +1445,7 @@ fn utc_stamp(ms: i64) -> String {
 /// A wait for a cause that is not the app's fault (FT-1419): never marked
 /// bad, never halts. The line says when the cause was first seen and in how
 /// many runs; after [`MAX_WAIT_RUNS`] runs of the same cause one ticket is
-/// filed (the key is fixed per device and cause, so later runs do not make
-/// another).
+/// filed, once (at exactly that run; the key is fixed per device and cause).
 fn ha_wait(cx: &mut Ctx, d: &Dev, cause: &str, msg: &str) -> Outcome {
     if cx.cfg.dry_run {
         return Outcome::Waiting(msg.to_owned());
@@ -1457,7 +1456,7 @@ fn ha_wait(cx: &mut Ctx, d: &Dev, cause: &str, msg: &str) -> Outcome {
         Err(_) => return Outcome::Waiting(msg.to_owned()),
     };
     let since = utc_stamp(first);
-    if runs >= MAX_WAIT_RUNS {
+    if runs == MAX_WAIT_RUNS {
         let subject = clean(
             &format!("HA Tentacle app on {}: still waiting ({cause})", d.name),
             80,

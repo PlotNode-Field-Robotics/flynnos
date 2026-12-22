@@ -1831,8 +1831,8 @@ fn a_wait_that_repeats_files_one_ticket_and_shows_when_it_began() {
             .iter()
             .filter(|(k, _)| k.contains("ha-wait"))
             .count();
-        // silent for five runs, a ticket from the sixth (the same key after)
-        assert_eq!(n, run.saturating_sub(5), "run {run}");
+        // silent for five runs, exactly one ticket at the sixth, none after
+        assert_eq!(n, usize::from(run >= 6), "run {run}");
         last = w;
     }
     assert!(last.contains("run 7"));
@@ -1848,6 +1848,26 @@ fn a_wait_that_repeats_files_one_ticket_and_shows_when_it_began() {
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
     assert!(st.note_ha_wait("DV-9", "image-missing-0.1.8", 5).unwrap().1 == 1);
+}
+
+#[test]
+fn a_wait_whose_reason_keeps_changing_still_files_its_ticket() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-wait-alternating");
+    for run in 1..=7usize {
+        fx.nodes[1].image_code = ["401", "503", "000"][run % 3];
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Waiting(w) = out(&r, "HA") else {
+            panic!("{}", r.line())
+        };
+        assert!(w.contains(&format!("run {run}")), "{w}");
+        let n = fx
+            .tickets
+            .iter()
+            .filter(|(k, _)| k.contains("ha-wait"))
+            .count();
+        assert_eq!(n, usize::from(run >= 6), "run {run}");
+    }
 }
 
 #[test]
