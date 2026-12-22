@@ -1340,6 +1340,10 @@ where
             }
             ch["more"] = json!(true);
             ch["next_since"] = json!(g.changes_from);
+            // `cut_read` carries this same call: once is enough on a budget
+            if let Some(m) = ch.as_object_mut() {
+                m.remove("more_call");
+            }
             o.push("changes", ch);
         }
         let mut rules_cut = false;
