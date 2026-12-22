@@ -815,8 +815,13 @@ fn the_corpus_scrubs_the_way_it_did() {
     // `<secret>/<secret>/<secret>@host` (FT-1350); (3) the WireGuard line
     // `PublicKey = X PrivateKey = X` loses the identical copy too (a value cut
     // once goes from the rest of the line, FT-1352). `sessions` did not move.
+    // The first digest was re-blessed again for FT-1337, FT-1386, FT-1406: a random
+    // token of 32 or more characters at up to 0.5 word-like share with 4.45 bits
+    // (or up to 0.55 with 4.65) now reads `<secret>`; only random-alphabet
+    // tokens moved (a 300000-name check of the camel, snake and kebab names of
+    // the `wordy` word list moved none), the old text is a superset of the new.
     let want: [u64; 4] = [
-        0xf391_c4e1_c80f_da15,
+        0xa433_7f74_352a_9fd5,
         0xbe3e_d9b7_3084_446b,
         0x9f55_e9d1_1404_bf72,
         0xce1e_8fbc_37af_4f2d,

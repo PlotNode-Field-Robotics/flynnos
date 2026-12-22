@@ -906,12 +906,15 @@ fn families() {
     // two lines joins as before, the carry judge being the narrow one so the
     // wide judge cannot keep the next line visible; (4) a few 4 to 8 character
     // upper-case-and-digit lines (`ZQ7VK2MT rest`, `FA8K`) that follow a long
-    // token and join with it now read `<secret>`. `dashed` did not move.
+    // token and join with it now read `<secret>`. `dashed` did not move. The first, second and fourth were re-blessed again for
+    // FT-1337, FT-1386, FT-1406: random tokens of 32 or more characters a hair
+    // under the identifier line now go (see `near_random`); only random-alphabet
+    // tokens flipped, nothing became visible.
     let want: [u64; 5] = [
-        0xfa29_d975_2264_c9b4,
-        0x5325_d8d1_9592_cb16,
+        0xb8ff_1277_9ffb_4428,
+        0xc082_e93a_03c4_7dd1,
         0x8bcf_bcfa_83f7_3766,
-        0xd0ee_020c_e78d_66d0,
+        0xd321_1a15_6fbd_c967,
         0x4d65_48c3_d7b5_becb,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
