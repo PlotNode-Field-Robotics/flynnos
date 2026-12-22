@@ -106,21 +106,6 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "delete a secret; its value stays masked for 7 days",
     ),
     (
-        "ca init",
-        "ca init",
-        "make the SSH certificate authority key (once)",
-    ),
-    (
-        "ca status",
-        "ca status",
-        "the CA's fingerprint and the [ssh] settings in force",
-    ),
-    (
-        "ca trust-bundle",
-        "ca trust-bundle",
-        "the public key line a device puts in TrustedUserCAKeys",
-    ),
-    (
         "owner add-category",
         "owner add-category CODE LABEL",
         "add a top-level ticket category as the owner (local root only)",
@@ -284,26 +269,6 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 30-minute scoped token after a passkey tap; none = no extension can connect",
     ),
     (
-        "ssh.source_address",
-        "address(es) of this box as devices see it, comma separated; goes into every cert",
-    ),
-    (
-        "ssh.known_hosts",
-        "absolute path, default <data>/secrets/known_hosts",
-    ),
-    (
-        "ssh.run_dir",
-        "absolute path for connection sockets, default /run/flynnos; not inside the data dir",
-    ),
-    (
-        "ssh.ops_command",
-        "forced command of -ops certs, default /usr/local/bin/flynnos-run ops",
-    ),
-    (
-        "ssh.logs_command",
-        "forced command of -logs certs, default /usr/local/bin/flynnos-run logs",
-    ),
-    (
         "ssh.allowed_from",
         "list of addresses, CIDR blocks or host-name patterns, default empty: where an SSH key line may be pinned to with from= (flynnos bridge doctor warns on any managed line outside it)",
     ),
@@ -409,7 +374,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "device[].plugin",
-        "string, required: the plugin that drives it, e.g. linux-host",
+        "string, required: the plugin that drives it, e.g. arcade",
     ),
     ("device[].native.url", "http(s) base URL, no user info"),
     ("device[].native.mcp", "path of the device's MCP endpoint"),
@@ -425,7 +390,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("device[].ssh.port", "1..65535, default 22"),
     (
         "device[].ssh.user",
-        "login name the certs log in as, default flynnos",
+        "login name on the device, default flynnos",
     ),
     (
         "device[].arcade.units",

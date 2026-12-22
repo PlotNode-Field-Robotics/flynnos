@@ -46,7 +46,6 @@
 //! ops step.
 
 use crate::config::DeviceConfig;
-use crate::linux_host::{valid_service, valid_unit};
 use crate::mask::{MASK, Masker};
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
 use serde_json::{Value, json};
@@ -58,6 +57,21 @@ use std::time::{Duration, Instant};
 
 /// `plugin = "arcade"`.
 pub const KIND: &str = "arcade";
+
+/// A unit name: letters, digits and `@ . _ -`, starting with a letter or
+/// digit, at most 64 characters.
+fn valid_unit(s: &str) -> bool {
+    let mut c = s.chars();
+    s.len() <= 64
+        && c.next().is_some_and(|x| x.is_ascii_alphanumeric())
+        && c.all(|x| x.is_ascii_alphanumeric() || matches!(x, '@' | '.' | '_' | '-'))
+}
+
+/// A `.service` unit and nothing else (no targets, sockets, timers or
+/// mounts: starting `reboot.target` is not starting a service).
+fn valid_service(s: &str) -> bool {
+    valid_unit(s) && s.len() > ".service".len() && s.ends_with(".service")
+}
 
 const DOORS: &[DoorSpec] = &[DoorSpec {
     door: Door::Local,
@@ -1269,6 +1283,36 @@ mod tests {
         assert!(start_denied("Interactive authentication required."));
         assert!(!start_denied("Unit x.service not found."));
         assert!(polkit_fix("sea-backup.service").contains("\"sea-backup.service\""));
+    }
+
+    #[test]
+    fn unit_names_are_plain_and_a_service_is_only_a_service() {
+        for ok in ["ssh.service", "getty@tty1.service", "a", "x_y-z.1"] {
+            assert!(valid_unit(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            ".x",
+            "a b",
+            "a;b",
+            "a/b",
+            "$(id)",
+            &"x".repeat(65),
+        ] {
+            assert!(!valid_unit(bad), "{bad}");
+        }
+        assert!(valid_service("getty@tty1.service"));
+        for bad in [
+            "reboot.target",
+            "ssh.socket",
+            "ssh",
+            "x.timer",
+            ".service",
+            "a b.service",
+        ] {
+            assert!(!valid_service(bad), "{bad}");
+        }
     }
 
     #[test]

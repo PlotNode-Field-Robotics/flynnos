@@ -9,7 +9,7 @@ spec_hash: 8fef7802b2ce8da6
 
 These commands move and check FlynnOS's memory, the data folder: `export` packs it into one file, `import` unpacks that file on a new machine, and `verify` proves the history on disk is the history that was written. You use `export` and `import` to move FlynnOS to another machine or to take a backup, and `verify` any time you want to know the data is sound.
 
-Read this first: the archive does not hold everything. Never copied are the `secrets` folder (device passwords, the card signing key, the SSH CA key), the `auth` folder (remote app grants and the owner PIN hash) and the `show` folder, plus the lock file and the MCP socket. After an import you make those again on the new machine: a new card key with `flynnosd sextant keygen`, a new CA with `flynnosd ca init`, and new grants and secrets. The archive file itself holds your whole history in the clear, so keep it as private as the data folder.
+Read this first: the archive does not hold everything. Never copied are the `secrets` folder (device passwords, the card signing key, the service's own SSH key), the `auth` folder (remote app grants and the owner PIN hash) and the `show` folder, plus the lock file and the MCP socket. After an import you make those again on the new machine: a new card key with `flynnosd sextant keygen`, and new grants and secrets. The `device` tool's SSH key is made new at the first start, so each machine has to trust that new key again. The archive file itself holds your whole history in the clear, so keep it as private as the data folder.
 
 `export` and `import` need the service stopped, because they take the same lock the service holds. If it is running they refuse and print how to stop it. `verify` is the opposite: it only reads, and is safe beside the running service. The options every command takes are on the [flynnosd](../command/flynnosd.md) page.
 
@@ -115,4 +115,3 @@ flynnosd import flynnos.flynnosx --sha256 5d41402abc4b2a76b9719d911017c5925d4140
 
 - [flynnosd](../command/flynnosd.md): the options every command takes
 - [flynnosd install](../command/flynnosd_install.md): put the service on the new machine
-- [flynnosd ca](../command/flynnosd_ca.md): make the SSH CA again after an import
