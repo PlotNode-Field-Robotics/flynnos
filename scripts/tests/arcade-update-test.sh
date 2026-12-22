@@ -280,6 +280,24 @@ case "$*" in
     ! grep -q HANG "$BOX/running" || exec /usr/bin/sleep 60
     "$BOX/running" health ;;
   "reset-failed flynnosd") ;;
+  # side units: the ones named in $BOX/sides are installed and run. SIDE_DIES
+  # names one that the new build leaves dead until it is restarted
+  "is-active --quiet flynnos-"*.service | "is-active flynnos-"*.service | "cat flynnos-"*.service | \
+    "try-restart flynnos-"*.service | "restart flynnos-"*.service | "reset-failed flynnos-"*.service)
+    u="$*"
+    u=${u##* }
+    u=${u%.service}
+    grep -qx "$u" "$BOX/sides" 2> /dev/null || exit 1
+    case "$1" in
+      try-restart) [ "$u" != "${SIDE_DIES:-}" ] || ! grep -q '^# 2' "$BIN_DIR/flynnos-mcp" || touch "$BOX/dead-$u" ;;
+      restart) rm -f "$BOX/dead-$u" ;;
+      is-active)
+        if [ -e "$BOX/dead-$u" ]; then
+          [ "$2" = --quiet ] || echo failed
+          exit 3
+        fi
+        [ "$2" = --quiet ] || echo active ;;
+    esac ;;
   *) exit 1 ;;
 esac
 EOF
@@ -303,7 +321,44 @@ cat > "$x/stub/stat" << 'EOF'
 if [ "$2" = %u ]; then echo 0; else echo 755; fi
 EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$x/stub/sleep"
+# the MCP door: runs the command as given (nobody is flynnos here)
+cat > "$x/stub/systemd-run" << 'EOF'
+#!/usr/bin/env bash
+while [ "${1#-}" != "$1" ]; do if [ "$1" = -p ]; then shift; fi; shift; done
+echo "mcp-door $*" >> "$STUB_LOG"
+[ -z "${NO_DOOR:-}" ] || exit 1
+exec "$@"
+EOF
+# gh: ATTEST_ERR is what `attestation verify` says when it fails
+cat > "$x/stub/gh" << 'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >> "$STUB_LOG"
+if [ -n "${ATTEST_ERR:-}" ] && [ "$1 $2" = "attestation verify" ] && [ "$3" != --help ]; then
+  echo "Error: $ATTEST_ERR" >&2
+  exit 1
+fi
+EOF
 chmod +x "$x"/stub/*
+
+# flynnos-mcp of a version: ok answers; dead says nothing; noread fails the read
+mcp() { # $1 = version, $2 = ok, dead or noread
+  printf '#!/usr/bin/env bash\n# %s\n' "$1"
+  # shellcheck disable=SC2016
+  echo '[ "${1:-}" != --help ] || exit 0'
+  [ "$2" != dead ] || { echo 'exit 1'; return; }
+  echo "kind=$2"
+  cat << 'EOF'
+while IFS= read -r l; do
+  case "$l" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+    *tools/list*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get"}]}}' ;;
+    *tools/call*)
+      if [ "$kind" = noread ]; then echo '{"jsonrpc":"2.0","id":3,"result":{"isError":true}}'
+      else echo '{"jsonrpc":"2.0","id":3,"result":{"content":[]}}'; fi ;;
+  esac
+done
+EOF
+}
 
 daemon() { # $1 = version, $2 = ok, sick or HANG
   local rc=0
@@ -324,6 +379,8 @@ release() { # $1 = sha, $2 = version, $3 = ok, sick or HANG: the newest build
   mkdir -p "$x/rel" "$x/pkg/$t/web"
   for b in $all_bins; do printf '#!/usr/bin/env bash\n# %s\n' "$2" > "$x/pkg/$t/$b"; done
   daemon "$2" "$3" > "$x/pkg/$t/flynnosd"
+  mcp "$2" "${MCP_NEW:-ok}" > "$x/pkg/$t/flynnos-mcp"
+  chmod +x "$x/pkg/$t/flynnos-mcp"
   cp "$x/pkg/libpdfium.so" "$x/pkg/$t/"
   (cd "$x/pkg/$t" && sha256sum libpdfium.so > PDFIUM.sha256)
   echo "$1 1700000000" > "$x/pkg/$t/VERSION"
@@ -339,6 +396,8 @@ box() { # $1 = ok or sick: version 1 (build aaaaaaa) is installed and running
   # tentacle-fleet is not there yet: a rollback takes the new one away again
   for b in $all_bins; do [ "$b" = tentacle-fleet ] || printf '#!/usr/bin/env bash\n# 1\n' > "$x/bin/$b"; done
   daemon 1 "$1" > "$x/bin/flynnosd"
+  mcp 1 ok > "$x/bin/flynnos-mcp"
+  rm -f "$x/sides" "$x"/dead-*
   chmod +x "$x"/bin/*
   cp "$x/bin/flynnosd" "$x/running"
   echo "old library" > "$x/lib/libpdfium.so"
@@ -525,6 +584,88 @@ is_old "web step fails, next run"
 box ok
 up FAIL='cp -p *.prev *' && no "full disk: exit 0"
 is_old "full disk"
+
+# FT-1617: a build whose MCP does not answer, or cannot read, is rolled back
+for bad in dead noread; do
+  MCP_NEW=$bad release bbbbbbb 2 ok
+  box ok
+  up && no "MCP $bad: exit 0"
+  is_old "MCP $bad"
+  grep -q '^bbbbbbb [^ ]* rolled back:' "$x/state/arcade-failed" || no "MCP $bad: not listed"
+done
+# the good build goes through the MCP check
+release bbbbbbb 2 ok
+box ok
+up || no "MCP ok: exit $? $(cat "$x/out" "$x/err")"
+grep -q 'mcp-door .*flynnos-mcp .*--read-only true --allow-tools get --join' "$x/log" || no "MCP ok: the check was not run"
+grep -q 'MCP NOT checked' "$x/out" && no "MCP ok: said it was not checked"
+# a check that cannot run on this box blames no build, and says so
+box ok
+up NO_DOOR=1 || no "no MCP door: exit $? $(cat "$x/out" "$x/err")"
+is_new "no MCP door"
+says "no MCP door" 'MCP NOT checked'
+[ ! -e "$x/state/arcade-failed" ] || no "no MCP door: the build was listed"
+# a cut-off update is not kept when MCP does not answer
+MCP_NEW=dead release bbbbbbb 2 ok
+box ok
+up KILL_AT_RESTART=KILL
+cp "$x/bin/flynnosd" "$x/running"
+up && no "power cut, dead MCP: exit 0"
+is_old "power cut, dead MCP"
+
+# FT-1617: a side unit that ran before must still run
+release bbbbbbb 2 ok
+box ok
+echo flynnos-periscope > "$x/sides"
+up SIDE_DIES=flynnos-periscope && no "side unit dies: exit 0"
+is_old "side unit dies"
+grep -q '^systemctl restart flynnos-periscope' "$x/log" || no "side unit dies: it was not restarted after the rollback"
+box ok
+echo flynnos-periscope > "$x/sides"
+up || no "side unit lives: exit $? $(cat "$x/out" "$x/err")"
+is_new "side unit lives"
+
+# FT-1622: an attestation that could not be checked lists nothing and the next
+# run installs; one that does not match is refused for good
+release bbbbbbb 2 ok
+box ok
+for e in 'HTTP 503: unavailable' 'dial tcp: network is unreachable' 'no attestations found' \
+  'tls: failed to verify certificate' 'failed to choose verifier: public good verifier is not available'; do
+  up ATTEST_ERR="$e" && no "attestation fault ($e): exit 0"
+  is_old "attestation fault ($e)"
+  [ ! -e "$x/state/arcade-failed" ] || no "attestation fault ($e): the build was listed"
+  says "attestation fault ($e)" 'not listed'
+done
+up || no "attestation back: exit $? $(cat "$x/out")"
+is_new "attestation back"
+for e in 'verifying with issuer "sigstore.dev"' 'expected SourceRepositoryRef to be refs/heads/main, got refs/heads/x'; do
+  box ok
+  rm -f "$x/state/arcade-failed"
+  up ATTEST_ERR="$e" && no "attestation mismatch ($e): exit 0"
+  is_old "attestation mismatch ($e)"
+  grep -q '^bbbbbbb .* attestation check failed' "$x/state/arcade-failed" || no "attestation mismatch ($e): not listed"
+done
+
+# FT-1629: a plain restart that fails on a healthy box
+release bbbbbbb 2 sick
+box ok
+up && no "failed restart: exit 0"
+is_old "failed restart"
+# the disk is full while the new files are staged: nothing was replaced
+release bbbbbbb 2 ok
+box ok
+up FAIL='install -m 0755 */.flynnos-copy.new' && no "full disk at install: exit 0"
+is_old "full disk at install"
+[ ! -e "$x/bin/.flynnosd.new" ] || no "full disk at install: a staged file was left"
+[ ! -e "$x/state/arcade-failed" ] || no "full disk at install: the build was listed"
+# a tarball with a link in it is refused before anything is touched
+ln -s /nowhere "$x/pkg/flynnos-aarch64-linux-bbbbbbb/extra"
+(cd "$x/rel" && tar -czf flynnos-aarch64-linux-bbbbbbb.tar.gz -C "$x/pkg" flynnos-aarch64-linux-bbbbbbb \
+  && sha256sum flynnos-aarch64-linux-bbbbbbb.tar.gz > SHA256SUMS)
+box ok
+up && no "link in the tarball: exit 0"
+is_old "link in the tarball"
+grep -q '^bbbbbbb .* something other than files' "$x/state/arcade-failed" || no "link in the tarball: not listed"
 
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"

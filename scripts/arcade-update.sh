@@ -17,8 +17,12 @@
 #      (temp name in BIN_DIR, then mv); libpdfium goes to LIB_DIR/libpdfium.so,
 #      0644 root:root, only if its sha256 is the pinned one (F-041)
 #   5. restarts flynnosd and checks systemctl is-active, `flynnosd status`, the
-#      version the daemon reports, and that the running process is the new file;
-#      on any failure puts the previous files back, restarts, and exits 1
+#      version the daemon reports, that the running process is the new file, that
+#      the side units that ran before still run, and MCP (as agents use it: a
+#      hello, the tool list and one read, as the service user);
+#      on any failure puts the previous files back, restarts, and exits 1.
+#      The MCP check is required only when it worked on the install before the
+#      update, so a machine where it cannot run never blames a build for it
 #   6. prints the version now running
 #
 # The Portal web app (web/ in the tarball) is part of the same release, so the
@@ -45,6 +49,8 @@
 # Every run, by hand or by the timer, takes one lock (flock on
 # STATE_DIR/arcade-update.lock), so two runs never overlap.
 #
+# An attestation that could not be checked (GitHub or Sigstore down, no
+# attestation yet) installs nothing and lists nothing: the next run tries again.
 # A build that was refused (bad checksum or attestation, a bad tarball, a
 # binary that does not run here, a downgrade) or that was rolled back is
 # written to STATE_DIR/arcade-failed and is never tried again by itself; a
@@ -92,6 +98,7 @@
 #   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade, a reinstall or a failed build)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
 #   RESTART_TIMEOUT=180   (seconds a restart may take: the unit itself has no limit)
+#   FLYNNOS_DATA=/var/lib/flynnos/disc.seg   MCP_TIMEOUT=10   (the MCP check)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 #   AUTO=0 (1: the unattended mode above)
 #   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
@@ -113,6 +120,8 @@ WEB_ROOT=${WEB_ROOT:-/srv/flynnos-portal}
 WEB_KEEP=${WEB_KEEP:-4}
 AUTO=${AUTO:-0}
 PORTAL_URL=${PORTAL_URL:-}
+FLYNNOS_DATA=${FLYNNOS_DATA:-/var/lib/flynnos/disc.seg}
+MCP_TIMEOUT=${MCP_TIMEOUT:-10}
 FAILED="$STATE_DIR/arcade-failed"
 PENDING="$STATE_DIR/arcade-pending"
 LOCK="$STATE_DIR/arcade-update.lock"
@@ -377,6 +386,58 @@ check_up() { # $1 = the new flynnosd, $2 = its version. One pass: is the service
   esac
   running_is "$1"
 }
+# MCP as an agent uses it: a short session with the installed flynnos-mcp, as
+# the service user (the hub refuses any other), through a transient unit so this
+# one needs no right to change user. It can only read. A subshell: a door that
+# dies early must not stop the script with SIGPIPE.
+mcp_ok() (
+  trap '' PIPE
+  d=$(mktemp -d "$work/mcp.XXXXXX") && mkfifo "$d/in" "$d/out" || exit 1
+  # the fifos are this shell's own, so the redirects need no sudo
+  # shellcheck disable=SC2024
+  sudo timeout -k 2 "$MCP_TIMEOUT" systemd-run --quiet --pipe --wait --collect --uid=flynnos \
+    -p RuntimeMaxSec="$MCP_TIMEOUT" "$BIN_DIR/flynnos-mcp" --data "$FLYNNOS_DATA" \
+    --read-only true --allow-tools get --join < "$d/in" > "$d/out" 2> "$d/err" 3>&- 9<&- &
+  exec 4> "$d/in" 5< "$d/out"
+  send() { printf '%s\n' "$1" >&4; }
+  answer() { # $1 = request id, $2 = text its result must hold
+    while IFS= read -r -t "$MCP_TIMEOUT" line <&5; do
+      case "$line" in *"\"id\":$1,"* | *"\"id\":$1}"*) ;; *) continue ;; esac
+      case "$line" in *'"isError":true'*) return 1 ;; *'"result":'*"$2"*) return 0 ;; esac
+      return 1
+    done
+    return 1
+  }
+  rc=1
+  send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"arcade-update","version":"1"}}}'
+  if answer 1 ""; then
+    send '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    send '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    if answer 2 '"name":"get"'; then
+      send '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get","arguments":{"ids":["@system"]}}}'
+      ! answer 3 "" || rc=0
+    fi
+  fi
+  exec 4>&-
+  wait
+  [ "$rc" = 0 ] || head -c 500 "$d/err" >&2
+  exit "$rc"
+)
+mcp_up() { mcp_ok || { sleep 5; mcp_ok; } || { sleep 10; mcp_ok; }; } # three tries
+mcp_good() { # required only when it worked before this update
+  [ "$p_mcp" != 1 ] || mcp_up || { err "MCP does not answer (hello, tool list, one read)"; return 1; }
+}
+# The side units that ran before the update still run. The preview service is
+# socket-activated, so it may also rest.
+sides_ok() {
+  for u in $p_sides; do
+    case "$u $(systemctl is-active "$u.service" 2> /dev/null || true)" in
+      *" active" | "flynnos-preview inactive") ;;
+      *) return 1 ;;
+    esac
+  done
+}
+sides_good() { wait_for sides_ok || { err "a side unit that ran before does not run now ($p_sides )"; return 1; }; }
 current_web_id() { # the build id `current` names now, or nothing
   [ "$WEB" = 1 ] && [ -L "$WEB_ROOT/current" ] || return 0
   id=$(basename "$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)")
@@ -422,9 +483,12 @@ p_web=""     # what `current` named (none: there was no link; empty: the web app
 p_placed=0   # 1: every new file is in place
 p_listed=0   # 1: undoing has begun
 p_done=0     # 1: proven healthy, only the bookkeeping is left
+p_mcp=0      # 1: the MCP check worked before the update, so it must work after
+p_sides=""   # the side units that ran before the update
 write_pending() { # on disk, copies included, before the first file is replaced
   printf '%s\n' "sha=$p_sha" "epoch=$p_epoch" "ver=$p_ver" "web_id=$p_web_id" "undo=$p_undo" \
-    "saved=$p_saved" "fresh=$p_fresh" "lib=$p_lib" "web=$p_web" | sudo tee "$PENDING.new" > /dev/null
+    "saved=$p_saved" "fresh=$p_fresh" "lib=$p_lib" "web=$p_web" \
+    "mcp=$p_mcp" "sides=$p_sides" | sudo tee "$PENDING.new" > /dev/null
   sudo sync
   sudo mv -f "$PENDING.new" "$PENDING"
   sudo sync
@@ -434,6 +498,7 @@ read_pending() {
     case "$k" in
       sha) p_sha=$v ;; epoch) p_epoch=$v ;; ver) p_ver=$v ;; web_id) p_web_id=$v ;; undo) p_undo=$v ;;
       saved) p_saved=$v ;; fresh) p_fresh=$v ;; lib) p_lib=$v ;; web) p_web=$v ;;
+      mcp) p_mcp=$v ;; sides) p_sides=$v ;;
       placed) p_placed=$v ;; listed) p_listed=$v ;; done) p_done=$v ;;
     esac
   done < "$PENDING"
@@ -490,6 +555,13 @@ undo_update() { # $1 = why, for the failed list
     rollback_ok=1
   fi
   restart_helpers
+  # one that the new build left dead is not helped by try-restart
+  for u in $p_sides; do
+    if ! systemctl is-active --quiet "$u.service"; then
+      sudo systemctl reset-failed "$u.service" 2> /dev/null
+      sudo timeout -k 5 60 systemctl restart "$u.service" || err "note: $u.service did not restart"
+    fi
+  done
   # the Portal does not answer with the previous build either: it broke during
   # the update, so this build is tried again when the box is healthy
   case "$1" in
@@ -497,6 +569,8 @@ undo_update() { # $1 = why, for the failed list
       if [ "$rollback_ok" = 1 ] && [ "$undo_bad" = 0 ] && ! wait_for portal_ok "$(current_web_id)" ""; then
         err "the Portal through Caddy ($PORTAL_URL) does not answer with the previous build either"
         sudo sed -i "s/^\($p_sha [^ ]*\) rolled back:.*/\1 unhealthy-box: the Portal through Caddy broke during the update/" "$FAILED"
+      elif [ "$rollback_ok" = 1 ] && [ "$undo_bad" = 0 ] && ! mcp_good; then
+        sudo sed -i "s/^\($p_sha [^ ]*\) rolled back:.*/\1 unhealthy-box: MCP does not answer with the previous build either/" "$FAILED"
       fi ;;
   esac
   sudo sync
@@ -525,7 +599,7 @@ if [ -e "$PENDING" ]; then
   err "the update to $p_sha was interrupted"
   settle
   if [ "$p_done" = 1 ] || { [ "$p_placed" = 1 ] && [ "$p_listed" != 1 ] \
-    && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" && wait_for portal_ok "$p_web_id" "$p_ver"; }; then
+    && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" && wait_for portal_ok "$p_web_id" "$p_ver" && mcp_good; }; then
     commit_update
     say "It is complete and healthy: build $p_sha stays"
     journal "installed $p_sha (flynnosd $p_ver): finished an interrupted update"
@@ -600,20 +674,21 @@ fi
 if command -v gh > /dev/null && gh attestation verify --help > /dev/null 2>&1; then
   say "Verifying attestation"
   for f in "$tarball" SHA256SUMS; do
-    # Unattended (the token is known to be there): three tries, so a GitHub
-    # hiccup does not list a good build, then the build is listed. By hand a
-    # failure only stops the run: a missing login must not list a good build.
+    # Unattended (the token is known to be there): three tries. Then the build
+    # is listed only when gh read an attestation and it does not match. Every
+    # other failure (the API, the network, the token, Sigstore's trust root, an
+    # attestation that is not there yet) installs nothing and lists nothing. By
+    # hand a failure only stops the run: a missing login must not list a build.
     if [ "$AUTO" = 1 ]; then
       n=0
       until gh attestation verify "$work/$f" --repo "$REPO" \
-        --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null; do
+        --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null 2> "$work/attest.err"; do
+        cat "$work/attest.err" >&2
         n=$((n + 1))
         if [ "$n" -ge 3 ]; then
-          # Only a check that GitHub really answered may list the build: an
-          # expired or revoked token, or GitHub being down, fails every
-          # attestation check too, and must not list a good build.
-          gh api rate_limit > /dev/null 2>&1 \
-            || die "attestation could not be checked for $f: the gh-token is not accepted or GitHub is unreachable (build $build_sha not listed; it is tried again next run)"
+          # gh's words for a signature or signer that does not match
+          grep -qE 'verifying with issuer|expected [A-Za-z]+ to be [^ ]+, got' "$work/attest.err" \
+            || die "attestation could not be checked for $f (build $build_sha is not installed and not listed; it is tried again next run)"
           bad_build "$build_sha" "attestation check failed for $f"
         fi
         sleep 20
@@ -699,6 +774,7 @@ printf '[copy]\nmode = "verify"\n' > "$work/copy-check.toml"
   || bad_build "$build_sha" "the new flynnos-copy does not run on this machine"
 # the config CLI (flynnos apply) must run here too
 "$src/flynnos" version > /dev/null || bad_build "$build_sha" "the new flynnos does not run on this machine"
+"$src/flynnos-mcp" --help > /dev/null || bad_build "$build_sha" "the new flynnos-mcp does not run on this machine"
 new_out=$("$src/flynnosd" version) || bad_build "$build_sha" "the new flynnosd does not run on this machine"
 new_ver=${new_out#flynnosd }
 [ -n "$new_ver" ] && [ "$new_ver" != "$new_out" ] || bad_build "$build_sha" "unexpected output from the new flynnosd: $new_out"
@@ -773,6 +849,20 @@ if [ "$WEB" = 1 ]; then
   p_web=${old_web:-$(readlink "$WEB_ROOT/current" 2> /dev/null || echo none)}
 fi
 
+# What works now must work after. Nothing new is asked of an unhealthy install.
+mcp_skipped=0
+if [ "$sick" = 0 ] && [ "$have_current" = 1 ]; then
+  for u in flynnos-periscope flynnos-resolver flynnos-preview; do
+    ! systemctl is-active --quiet "$u.service" || p_sides="$p_sides $u"
+  done
+  if mcp_up; then
+    p_mcp=1
+  else
+    mcp_skipped=1
+    err "WARNING: the MCP check does not work on the installed build, so this update is not checked through MCP"
+  fi
+fi
+
 # everything that needs disk space comes before the first replaced file
 for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done
 sudo install -d -m 0755 -o root -g root "$LIB_DIR"
@@ -798,7 +888,7 @@ say "Restarting $SERVICE"
 web_ok() { [ "$WEB" != 1 ] || [ -f "$WEB_ROOT/current/index.html" ]; }
 # then the Portal as a browser sees it, through Caddy (when PORTAL_URL is set):
 # both the daemon and Caddy must serve this build's web app
-if restart_service && wait_for check_up "$src/flynnosd" "$new_ver" && web_ok \
+if restart_service && wait_for check_up "$src/flynnosd" "$new_ver" && web_ok && sides_good && mcp_good \
   && { wait_for portal_ok "$web_id" "$new_ver" || { err "the Portal through Caddy ($PORTAL_URL) does not serve this build"; false; }; }; then
   commit_update
   say "OK: $SERVICE is up and running the new binary"
@@ -836,7 +926,7 @@ fi
 
 [ "$WEB" != 1 ] || say "Portal web build now served: $web_id (previous kept for rollback)"
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
-journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}$([ "$sick" = 0 ] || echo "; the install before it was NOT healthy")"
+journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}$([ "$sick" = 0 ] || echo "; the install before it was NOT healthy")$([ "$mcp_skipped" = 0 ] || echo "; MCP NOT checked (the check did not work before the update)")"
 # The TV app (FT-773): a new build may carry a new TV app. The TV updater is its
 # own unit (it runs as the user that keeps the signing key); starting it is
 # best effort and never part of this update's result.
