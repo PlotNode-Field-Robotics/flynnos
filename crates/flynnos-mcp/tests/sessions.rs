@@ -264,7 +264,7 @@ fn a_bad_handle_is_said_on_the_answer() {
     // FT-1206: the warning says what to do
     let fix = r["session_warning"]["fix"].as_str().unwrap();
     assert!(
-        fix.contains("different connection") && fix.contains("call brief on THIS"),
+        fix.contains("different connection") && fix.contains("Call brief on THIS"),
         "{fix}"
     );
     let r = t.ok("find", json!({"queries":[{"limit":1}]}), &a);
