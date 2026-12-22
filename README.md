@@ -192,9 +192,12 @@ The list stays on his Mac. This repository only ever sees salted hashes of it.
   `PRIVACY_HASHES`. It never prints or writes the entries; warnings name line
   numbers only.
 - `privacy-scan` runs in the nightly `privacy` workflow. It reads the secret from the
-  environment, walks every ref's commit messages, file names and file contents
-  (all history, text files up to 5 MiB) and the text of pull requests, issues,
-  comments and review bodies, and prints nothing about what matched.
+  environment, walks every branch and tag name, commit and tag message, author,
+  committer and tagger name and email, file name and file content (all history,
+  text files up to 5 MiB, UTF-16 with a byte order mark too) and the text of pull
+  requests, issues, comments, review bodies and releases, and prints nothing about
+  what matched. The repository's own commit email is not a finding (nor the name
+  beside it); GitHub's, Claude's and bots' noreply addresses are not either.
 
 **How matching works.** Text and entries are split into words (letters and
 digits), lowercased, and compared as `SHA-256(salt, words joined by a space)`.
@@ -211,10 +214,11 @@ applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 ent
   each form you care about as its own line), zero-width characters and homoglyphs,
   other encodings (base64, URL-encoding, hex), and hyphenation across a line.
 - Files it cannot read as text: binaries, PDF, zip, images and their EXIF data,
-  UTF-16 files, anything over 5 MiB (all skipped and counted in the report).
-- Places it does not look: branch and tag names, tag messages, author and
-  committer names and emails, paths that contain a newline.
-- GitHub text it does not fetch: commit comments, releases, the wiki, discussions,
+  UTF-16 files without a byte order mark, anything over 5 MiB (all skipped and
+  counted in the report).
+- Places it does not look: paths that contain a newline, release file names and
+  contents.
+- GitHub text it does not fetch: commit comments, draft releases, the wiki, discussions,
   edit history of issues and comments, comments that were deleted, and commits
   that were force-pushed away (unless a pull request head still holds them).
 

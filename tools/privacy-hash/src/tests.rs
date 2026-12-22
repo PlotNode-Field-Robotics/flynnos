@@ -166,6 +166,7 @@ fn labels_are_checked_against_the_known_shapes() {
         "comment on #3",
         "review comment on PR #44",
         "review on PR #5",
+        "release #9 title+body",
     ] {
         assert!(valid_label(ok), "{ok}");
     }

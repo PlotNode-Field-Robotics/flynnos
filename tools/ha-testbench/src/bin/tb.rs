@@ -601,6 +601,15 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
 
 // ------------------------------------------------------------------ ecoflow
 
+/// True when the fake unit recorded at least one request and every one is the
+/// plain read request. An empty or missing record proves nothing.
+fn only_read_requests(rec: &str) -> bool {
+    !rec.is_empty()
+        && rec
+            .lines()
+            .all(|l| l.starts_with("control dst=5 set=32 id=72 data= "))
+}
+
 /// The EcoFlow reader (writes off) against `ecoflow-fake`, which replays
 /// synthetic frames. Values come from the fixture file, so this checks shape
 /// (entities, units, device classes, ranges), not exact numbers.
@@ -671,8 +680,7 @@ fn ecoflow(rep: &mut Report) -> Result<(), String> {
     rep.check(
         g,
         "only the one plain read request (5/32/72, no data) ever reached the unit",
-        rec.lines()
-            .all(|l| l.starts_with("control dst=5 set=32 id=72 data= ")),
+        only_read_requests(&rec),
         format!(
             "{} recorded requests: {:?}",
             rec.lines().count(),
@@ -991,4 +999,18 @@ fn read_retained(topic: &str) -> Result<String, String> {
         }
     }
     Err(format!("no retained message on {topic}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_read_requests;
+
+    #[test]
+    fn an_empty_or_written_to_record_fails() {
+        let read = "control dst=5 set=32 id=72 data= known=false\n";
+        assert!(only_read_requests(read));
+        assert!(!only_read_requests(""));
+        let write = "control dst=5 set=32 id=73 data=01 known=true\n";
+        assert!(!only_read_requests(&format!("{read}{write}")));
+    }
 }
