@@ -1322,3 +1322,55 @@ fn more_retractions_than_one_brief_lists_come_with_the_call_for_the_rest() {
         assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), ids);
     }
 }
+
+/// Every object, at any depth, whose `id` is one of `ids`.
+fn rows_naming<'a>(x: &'a Value, ids: &[String], out: &mut Vec<&'a Value>) {
+    match x {
+        Value::Array(a) => a.iter().for_each(|x| rows_naming(x, ids, out)),
+        Value::Object(o) => {
+            if ids.iter().any(|i| o.get("id") == Some(&json!(i))) {
+                out.push(x);
+            }
+            o.values().for_each(|x| rows_naming(x, ids, out));
+        }
+        _ => {}
+    }
+}
+
+/// FT-1484: text an outside source wrote is labelled on every row that names
+/// its item, a handoff's objective included.
+#[test]
+fn every_row_of_an_outside_item_says_prov_outside() {
+    let fake = Arc::new(Fake::default());
+    let reach = Arc::new(Reach::with_carry(std::path::Path::new("/nowhere"), fake));
+    let w = world_with_reach(|_| {}, Some(reach));
+    let c = &w.core;
+    let p = flynnos_tron::Principal::connector("conn:synthetic", "c1");
+    let plan = c
+        .tron
+        .plan(
+            &p,
+            &json!([
+                {"op":"create","kind":"task","fields":{"subject":"synthetic outside task","status":"todo"}},
+                {"op":"create","kind":"handoff","fields":{"objective":"synthetic outside objective","remaining":["x"],"receiver":"any"}}
+            ]),
+            None,
+        )
+        .expect("plan");
+    c.tron.apply(&p, plan.n, "k-ft1484-mk").expect("apply");
+    let b = ok(c, &a(), "brief", json!({"since": "m:none"}));
+    let ids: Vec<String> = ["next", "you"]
+        .iter()
+        .flat_map(|k| b[*k].as_array().into_iter().flatten())
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(ids.len(), 2, "the task in next, the handoff in you: {b}");
+    let mut rows = Vec::new();
+    rows_naming(&b, &ids, &mut rows);
+    // the changes digest holds counts only, no item text
+    rows.retain(|r| r.get("n").is_none());
+    assert!(rows.len() >= 4, "{rows:?}");
+    for r in rows {
+        assert_eq!(r["prov"], "outside", "{r} in {b}");
+    }
+}

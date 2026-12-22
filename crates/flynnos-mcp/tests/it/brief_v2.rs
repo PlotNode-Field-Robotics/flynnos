@@ -807,3 +807,30 @@ fn you_and_touched_are_this_sessions() {
     );
     assert_eq!(ids(&by_id), ["FT-2"], "{by_id}");
 }
+
+/// FT-1483: the caller's own writes come after what others did, so they never
+/// push a peer's change out of the rows listed.
+#[test]
+fn own_writes_do_not_crowd_out_a_peers_change() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let s = t.ok("brief", json!({}), &a)["session"].clone();
+    t.create("theirs", "key-ft1483-peer", &who("desk-b"));
+    for i in 0..11 {
+        let plan = t.ok(
+            "plan",
+            json!({"session": s, "ops":[{"op":"create","kind":"task","fields":{"title":format!("mine {i}")}}]}),
+            &a,
+        );
+        t.ok(
+            "apply",
+            json!({"session": s, "plan_id": plan["plan_id"], "idempotency_key": format!("key-ft1483-{i:02}")}),
+            &a,
+        );
+    }
+    let r = t.ok("brief", json!({"session": s}), &a);
+    let recent = r["changes"]["recent"].as_array().unwrap();
+    assert_eq!(recent[0]["agent"], "desk-b", "{r}");
+    assert_eq!(r["changes"]["total"], 12, "{r}");
+    assert_eq!(r["changes"]["own"], 11, "{r}");
+}

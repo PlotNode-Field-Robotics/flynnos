@@ -927,13 +927,26 @@ where
             .cloned()
             .collect();
         let rows: Vec<Retraction> = open.iter().take(RETRACTION_ROWS).cloned().collect();
-        let item_names: Vec<String> = self
-            .store
-            .read(|v, _| rows.iter().map(|r| id_str(self, v, r.item)).collect());
+        // each row's item, and whether its text is from an outside source:
+        // the item's creator or the writer of the change
+        let item_names: Vec<(String, bool)> = self.store.read(|v, _| {
+            rows.iter()
+                .map(|r| {
+                    let outside = v.items.get(&r.item).is_some_and(|it| {
+                        self.item_prov(v, it) == "outside"
+                            || it
+                                .history
+                                .iter()
+                                .any(|h| h.seq == r.seq && self.entry_prov(v, h) == "outside")
+                    });
+                    (id_str(self, v, r.item), outside)
+                })
+                .collect()
+        });
         let retraction_rows: Vec<Value> = rows
             .iter()
             .zip(&item_names)
-            .map(|(r, name)| {
+            .map(|(r, (name, outside))| {
                 let mut row = json!({
                     "id": r.id, "class": r.class.as_str(), "item": name,
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
@@ -942,6 +955,9 @@ where
                     "ack": r.class.ack_required(),
                     "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
                 });
+                if *outside {
+                    row["prov"] = json!("outside");
+                }
                 // FT-558: this chat's own writes never retract, but a helper it
                 // started (same agent, other session) still does: say so
                 if agent.as_deref() == Some(r.by.as_str()) {
@@ -1319,6 +1335,23 @@ where
         o.push("card", card_value);
         o.push("cut", json!([]));
 
+        // FT-1484: every row that names an outside item says so, before the
+        // budget is measured. Rules and the card are confirmed records, and
+        // `changes` rows carry their writer's label already.
+        let keys: Vec<String> = o
+            .keys()
+            .filter(|k| !matches!(*k, "rules" | "card" | "changes" | "retractions"))
+            .map(str::to_owned)
+            .collect();
+        self.store.read(|v, _| {
+            for k in keys {
+                if let Some(mut x) = o.get(&k).cloned() {
+                    self.mark_outside(v, &mut x);
+                    o.push(k, x);
+                }
+            }
+        });
+
         // ---- the budget cutter
         // FT-567: a budget the caller set caps the rules too. The lists go
         // first; only if the answer still does not fit are the rules cut to
@@ -1661,6 +1694,29 @@ where
             if let (Some(it), Some(o)) = (it, r.as_object_mut()) {
                 o.insert("prov".into(), json!(self.item_prov(v, it)));
             }
+        }
+    }
+
+    /// Add `prov: outside` to every row, at any depth, that names an item an
+    /// outside source created (FT-1484). Only that label: it changes how the
+    /// row's text is read, and the brief has a budget. A label a row already
+    /// has stays.
+    fn mark_outside(&self, v: &View, x: &mut Value) {
+        match x {
+            Value::Array(a) => a.iter_mut().for_each(|x| self.mark_outside(v, x)),
+            Value::Object(o) => {
+                o.values_mut().for_each(|x| self.mark_outside(v, x));
+                let outside = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_id(&**self.store.schema(), s).ok())
+                    .and_then(|id| v.items.get(&id))
+                    .is_some_and(|it| self.item_prov(v, it) == "outside");
+                if outside && !o.contains_key("prov") {
+                    o.insert("prov".into(), json!("outside"));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2033,13 +2089,14 @@ where
             Some(s) => m.session == s,
             None => Some(m.agent.as_str()) == agent,
         };
-        let mut ch: Vec<(u64, Value)> = Vec::new();
+        // (the caller's own write, seq, row)
+        let mut ch: Vec<(bool, u64, Value)> = Vec::new();
         let mut by_others: BTreeSet<String> = BTreeSet::new();
         let mut n_others = 0usize;
         // a quiet kind (a mark, FT-715) is never part of a change feed
         for it in v.items.values().filter(|it| !schema.quiet(&it.kind)) {
             for h in it.history.iter().filter(|h| h.seq >= lo) {
-                ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
+                ch.push((mine(&h.meta), h.seq, self.hist_json_pub(v, it.id, h)));
                 if !mine(&h.meta) {
                     n_others += 1;
                     by_others.insert(h.meta.agent.clone());
@@ -2066,30 +2123,35 @@ where
                 {
                     row["role"] = json!(r);
                 }
-                ch.push((c.seq, row));
+                ch.push((mine(&c.meta), c.seq, row));
                 if !mine(&c.meta) {
                     n_others += 1;
                     by_others.insert(c.meta.agent.clone());
                 }
             }
         }
-        ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        // FT-1483: what others did comes first, so the caller's own writes
+        // never push it out of the rows listed or cut to
+        ch.sort_by_key(|(own, s, _)| (*own, std::cmp::Reverse(*s)));
         let total = ch.len();
         // FT-800: a digest that survives the cutter: changes per item id
-        let mut per: BTreeMap<String, usize> = BTreeMap::new();
-        for (_, j) in &ch {
+        // (changes by others, all changes) per item; others rank first
+        let mut per: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for (own, _, j) in &ch {
             if let Some(id) = j.get("id").and_then(Value::as_str) {
-                *per.entry(id.to_owned()).or_default() += 1;
+                let n = per.entry(id.to_owned()).or_default();
+                n.0 += usize::from(!own);
+                n.1 += 1;
             }
         }
-        let mut per: Vec<(String, usize)> = per.into_iter().collect();
+        let mut per: Vec<(String, (usize, usize))> = per.into_iter().collect();
         per.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let digest: Vec<Value> = per
             .into_iter()
             .take(DIGEST_TOP)
-            .map(|(id, n)| json!({"id": id, "n": n}))
+            .map(|(id, (_, n))| json!({"id": id, "n": n}))
             .collect();
-        let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
+        let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, _, j)| j).collect();
         // FT-360: `next_since` is the marker the `history` call in `more` uses
         let next_since = if lo == 0 {
             "m:none".to_owned()
@@ -2101,6 +2163,10 @@ where
         // one release.
         let mut changes = json!({"since": basis.map(marker_text), "total": total,
             "shown": recent.len(), "recent": recent, "more": total > limit});
+        // both kinds there: say how many are the caller's own (listed last)
+        if n_others > 0 && total > n_others {
+            changes["own"] = json!(total - n_others);
+        }
         if total > limit {
             changes["next_since"] = json!(next_since);
             changes["more_call"] = changes_read(&next_since);
@@ -2293,7 +2359,8 @@ where
         you.extend(self.record_you_rows(v, now, agent, focus_id.as_deref()));
         let checkpoint = self.card_checkpoint(v, agent, sid, focus_id.as_deref());
 
-        // every row that carries item text gets its `prov` label
+        // these rows always carry a `prov` label; `mark_outside` adds it to
+        // the others when the item is from an outside source (FT-1484)
         for (k, x) in needs.iter_mut() {
             if k == "needs_flynn"
                 && let Some(a) = x.as_array_mut()
@@ -2726,10 +2793,7 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
             .iter()
             .any(|r| r.as_object().is_some_and(|m| m.len() > 2))
     {
-        let short: Vec<Value> = rows
-            .iter()
-            .map(|r| json!({"id": r["id"], "title": r["title"]}))
-            .collect();
+        let short: Vec<Value> = rows.iter().map(id_and_title).collect();
         o.push("needs_flynn", json!(short));
     }
     // lists that have a total beside them become the total
@@ -2781,15 +2845,21 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
         && let Some(m) = s.as_object_mut()
         && let Some(Value::Array(rows)) = m.remove("recent")
     {
-        let one: Vec<Value> = rows
-            .iter()
-            .take(1)
-            .map(|r| json!({"id": r["id"], "title": r["title"]}))
-            .collect();
+        let one: Vec<Value> = rows.iter().take(1).map(id_and_title).collect();
         m.insert("recent".into(), json!(one));
         o.push("status_updates", s);
         cut.push("status_updates".to_owned());
     }
+}
+
+/// A row cut to its id and title. The `outside` label stays with the title
+/// (FT-1484).
+fn id_and_title(r: &Value) -> Value {
+    let mut short = json!({"id": r["id"], "title": r["title"]});
+    if r["prov"] == "outside" {
+        short["prov"] = json!("outside");
+    }
+    short
 }
 
 /// The changed labels of one retraction row, at most [`RETRACTION_CHANGED`]
