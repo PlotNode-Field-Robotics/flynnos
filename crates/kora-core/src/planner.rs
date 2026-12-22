@@ -526,7 +526,11 @@ impl Planner {
                     tries: next,
                 },
             );
-            if escalated
+            let proven = pb
+                .supersede_on
+                .as_ref()
+                .is_some_and(|m| m.matches(event, &ctx.roles));
+            if (escalated || proven)
                 && !pb.supersedes.is_empty()
                 && let Some(unit) = event.unit.as_deref()
             {

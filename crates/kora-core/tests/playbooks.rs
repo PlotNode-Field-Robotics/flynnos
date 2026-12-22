@@ -987,6 +987,42 @@ fn a_unit_in_a_restart_loop_is_not_restarted_again() {
     );
 }
 
+/// FT-1384 (review): through `plan()` alone, no `confirmed` call, the first
+/// line that itself proves a restart loop covers `unit_failed` for that unit.
+#[test]
+fn the_first_line_that_proves_a_loop_covers_the_unit_at_once() {
+    let unit = "pg-crashloop.service";
+    let failed = ev(Source::Systemd, "Failed with result 'exit-code'.").with_unit(unit);
+    for (msg, proves) in [
+        ("Failed with result 'start-limit-hit'.", true),
+        ("Start request repeated too quickly.", true),
+        ("restart loop: 8 restarts in 600s", true),
+        // A counter line alone is not proof: it only covers once escalated.
+        ("Scheduled restart job, restart counter is at 5.", false),
+    ] {
+        let mut p = planner();
+        let mut line = ev(Source::Systemd, msg).with_unit(unit);
+        line.count = 5;
+        let out = p.plan(&line, &ctx_at(T0, &[]));
+        assert!(
+            out.plans.iter().any(|w| w.playbook == "restart_loop"),
+            "{msg}"
+        );
+        let next = p.plan(&failed, &ctx_at(T0 + 60_000, &[]));
+        let planned = next.plans.iter().any(|w| w.playbook == "unit_failed");
+        assert_eq!(planned, !proves, "{msg}: {:?}", next.suppressed);
+        // Another unit is not covered.
+        let other =
+            ev(Source::Systemd, "Failed with result 'exit-code'.").with_unit("other.service");
+        assert!(
+            p.plan(&other, &ctx_at(T0 + 60_000, &[]))
+                .plans
+                .iter()
+                .any(|w| w.playbook == "unit_failed")
+        );
+    }
+}
+
 /// The cover is kept in the planner's own table, so it cannot grow it past
 /// `MAX_TRACKS` (it goes through `make_room`).
 #[test]

@@ -870,6 +870,10 @@ pub struct Playbook {
     /// it (FT-1384): a unit in a restart loop is not restarted again by
     /// `unit_failed`.
     pub supersedes: Vec<String>,
+    /// When the event itself proves the problem (a line that can only be a
+    /// restart loop), the cover starts at the first plan; without a proof it
+    /// starts only once the plan escalates or its check passes.
+    pub supersede_on: Option<Match>,
 }
 
 impl Playbook {
@@ -940,6 +944,7 @@ struct RawPlaybook {
     mode: Option<Mode>,
     #[serde(default)]
     supersedes: Vec<String>,
+    supersede_on: Option<RawMatch>,
 }
 
 #[derive(Deserialize)]
@@ -1137,6 +1142,14 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
     if r.explain.trim().is_empty() {
         return Err(err("explain must not be empty".into()));
     }
+    let supersede_on = r
+        .supersede_on
+        .map(|m| build_match(m, false))
+        .transpose()
+        .map_err(&err)?;
+    if supersede_on.is_some() && r.supersedes.is_empty() {
+        return Err(err("supersede_on needs supersedes".into()));
+    }
     Ok(Playbook {
         id,
         matcher,
@@ -1152,5 +1165,6 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
         escalate,
         mode: r.mode.unwrap_or(Mode::Warn),
         supersedes: r.supersedes,
+        supersede_on,
     })
 }
