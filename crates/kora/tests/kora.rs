@@ -194,7 +194,8 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         uptime_s: 100,
         spool_depth: 0,
         spool_dropped: 0,
-        quarantined: 0,
+        parked: 0,
+        held: 0,
         collectors: BTreeMap::new(),
         units: None,
     }
@@ -2713,23 +2714,26 @@ fn a_wrong_clock_is_answered_by_tentacle_version() {
     }
 }
 
-/// FT-1570: what a device set aside shows in health, and a heartbeat without
+/// FT-1570: what a device parked and holds shows in health, and a heartbeat without
 /// the counts (an older Tentacle) is taken.
 #[test]
-fn quarantine_counts_show_in_health() {
-    let t = Tmp::new("quarantine-counts");
+fn parked_and_held_counts_show_in_health() {
+    let t = Tmp::new("parked-counts");
     let kora = open(t.path(), None);
     let k = enrol(&kora, "DV-4", T0);
     let mut beat = hb("DV-4", 1, T0);
-    beat.quarantined = 3;
+    beat.parked = 3;
+    beat.held = 1;
     let b = batch_of("DV-4", "b-q", vec![], vec![beat.clone()], T0);
     assert_eq!(post(&kora, &k, &b, T0).status, 200);
     let d = &kora.health_view(T0)["devices"][0];
-    assert_eq!(d["quarantined"], 3);
+    assert_eq!(d["parked"], 3);
+    assert_eq!(d["held"], 1);
     let mut old = serde_json::to_value(&beat).unwrap();
-    old.as_object_mut().unwrap().remove("quarantined");
+    old.as_object_mut().unwrap().remove("parked");
+    old.as_object_mut().unwrap().remove("held");
     let old: Heartbeat = serde_json::from_value(old).unwrap();
-    assert_eq!(old.quarantined, 0);
+    assert_eq!((old.parked, old.held), (0, 0));
 }
 
 /// FT-1570: the `User-Agent` of the request reaches the choice of reply.

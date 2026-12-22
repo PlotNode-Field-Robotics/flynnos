@@ -27,13 +27,12 @@
 //!   stamped, and the batch signed, at every send, so a kept batch goes
 //!   through once the clock is right;
 //! * any other 400 always backs off (FT-1570). The batch is halved until
-//!   the refused item is alone, then that item moves to the spool's
-//!   quarantine file. Refusals are counted per shape (kind and source), and
-//!   only a delivered item of that shape resets its count. After
-//!   [`QUARANTINE_LIMIT`] set aside in a row, or when the quarantine file is
-//!   full or cannot be written, the shape is held: its items stay in the
-//!   spool, the others go on in full batches, and one of its items is tried
-//!   now and then until Kora takes one;
+//!   the refused item is alone, then that item is **parked**: it stays in
+//!   the spool, out of the batches. After [`PARK_LIMIT`] of one shape (kind
+//!   and source) are parked with none of that shape delivered in between,
+//!   the shape is held and its items are left out too. Now and then, one at
+//!   a time, a held or parked item is tried again. A parked one that Kora
+//!   takes unparks its shape;
 //! * after a refusal, heartbeats travel on their own, with their own
 //!   backoff, so they keep flowing whenever Kora takes them;
 //! * heartbeats taken for a batch go back in the queue if the batch cannot
@@ -67,18 +66,16 @@ pub use kora_core::batch::{
 pub const REFUSED_MAX_WAIT_MS: i64 = 60_000;
 /// How long to wait after a 429 without `Retry-After`.
 pub const TOO_MANY_WAIT_MS: i64 = 60_000;
-/// Most items of one shape set aside with none of that shape delivered
-/// in between, before the shape is held. A few bad events in a row happen;
+/// Most items of one shape parked with none of that shape delivered in
+/// between, before the shape is held. A few bad events in a row happen;
 /// more than this looks like a Kora and a Tentacle that do not agree on the
 /// shape, where every one would be refused.
-pub const QUARANTINE_LIMIT: u32 = 5;
+pub const PARK_LIMIT: u32 = 5;
 /// How long before looking again for an item of a held shape that has none.
 const PROBE_IDLE_MS: i64 = 5_000;
-/// Most items a held shape remembers having tried.
+/// Most items of a shape remembered as tried.
 const MAX_TRIED: usize = 1024;
-/// The event field that marks the self-event about a quarantined item, so a
-/// refused one does not make another.
-const REFUSAL_FIELD: &str = "refusal";
+
 /// Kora's reply (fields it does not know yet are ignored).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Reply {
@@ -483,7 +480,7 @@ struct Sealed {
     batch: Batch,
 }
 
-/// How a held shape is tried again.
+/// How the held and parked items of a shape are tried again.
 #[derive(Debug, Clone)]
 struct Probe {
     wait: Backoff,
@@ -550,8 +547,8 @@ pub enum Step {
     Retry(String),
     /// Kora answered 413 for one item alone: it was dropped.
     Dropped(String),
-    /// Kora refused one item alone: it was moved to the quarantine file.
-    Quarantined(String),
+    /// Kora refused one item alone: it was parked.
+    Parked(String),
     /// Kora does not take this device yet (403): the spool is kept.
     Refused(String),
     /// Heartbeats sent on their own were taken, while items are not.
@@ -574,10 +571,12 @@ pub struct Pusher {
     refused_reported: bool,
     clock_reported: bool,
     heartbeats_reported: bool,
+    /// Shapes whose hold has been reported.
+    holds_reported: BTreeSet<String>,
     /// Kora has refused a batch and no item has been taken since:
     /// heartbeats travel on their own.
     trouble: bool,
-    /// The held shapes being tried.
+    /// The shapes with held or parked items being tried.
     probes: BTreeMap<String, Probe>,
     max_backoff: Duration,
     /// The wait of the heartbeats that travel on their own.
@@ -615,6 +614,7 @@ impl Pusher {
             refused_reported: false,
             clock_reported: false,
             heartbeats_reported: false,
+            holds_reported: BTreeSet::new(),
             trouble: false,
             probes: BTreeMap::new(),
             max_backoff,
@@ -661,11 +661,7 @@ impl Pusher {
         };
         let (id, seqs) = match resumed {
             Some((id, mut seqs)) => {
-                seqs.retain(|s| {
-                    spool
-                        .get(*s)
-                        .is_some_and(|i| !spool.shape(&spool.shape_of(i)).held)
-                });
+                seqs.retain(|s| spool.get(*s).is_some_and(|i| spool.open_to_send(i)));
                 (Some(id), seqs)
             }
             None => (
@@ -846,7 +842,7 @@ impl Pusher {
         Step::Retry("Kora asked to slow down".into())
     }
 
-    /// Try one item of a held shape, when one is due. It goes on its own,
+    /// Try one held or parked item, when one is due. It goes on its own,
     /// so nothing else waits for it.
     fn step_probe(
         &mut self,
@@ -854,9 +850,11 @@ impl Pusher {
         now: i64,
         events: &mut Vec<Event>,
     ) -> Option<Step> {
-        let (name, seq, batch) = {
+        let (name, seq, was_parked, batch) = {
             let mut sp = spool.lock().ok()?;
-            let (name, seq) = sp.held_shapes().into_iter().find_map(|name| {
+            let mut names: BTreeSet<String> = sp.held_shapes().into_iter().collect();
+            names.extend(sp.parked().map(|i| sp.shape_of(i)));
+            let (name, seq) = names.into_iter().find_map(|name| {
                 let probe = self
                     .probes
                     .entry(name.clone())
@@ -864,17 +862,18 @@ impl Pusher {
                 if !probe.wait.ready(now) {
                     return None;
                 }
-                let held: Vec<&Item> = sp
+                let held = sp.shape(&name).held;
+                let items: Vec<&Item> = sp
                     .peek(usize::MAX)
                     .into_iter()
-                    .filter(|i| sp.shape_of(i) == name)
+                    .filter(|i| (held || sp.is_parked(i.seq)) && sp.shape_of(i) == name)
                     .collect();
-                if held.is_empty() {
+                if items.is_empty() {
                     // Nothing to try: do not look through the spool at
                     // every step.
                     probe.wait.wait_until(now, now + PROBE_IDLE_MS);
                 }
-                probe.pick(&held).map(|seq| (name, seq))
+                probe.pick(&items).map(|seq| (name, seq))
             })?;
             let mut batch = self.batch_of(format!("p-{now}-{seq}"), now, Vec::new());
             if !matches!(add_item(&mut batch, sp.get(seq)?), Added::Yes) {
@@ -882,7 +881,7 @@ impl Pusher {
                 let _ = sp.ack(&[seq]);
                 return None;
             }
-            (name, seq, batch)
+            (name, seq, sp.is_parked(seq), batch)
         };
         let sent = self.send(&batch);
         let probe = self.probes.get_mut(&name)?;
@@ -909,6 +908,16 @@ impl Pusher {
                             format!("spool: {e}"),
                         ));
                     }
+                    if was_parked {
+                        // Kora takes what she refused: try them all again.
+                        let again: Vec<u64> = sp
+                            .parked()
+                            .filter(|i| sp.shape_of(i) == name)
+                            .map(|i| i.seq)
+                            .collect();
+                        sp.set_parked(&again, false);
+                        self.holds_reported.remove(&name);
+                    }
                     sp.set_shape(&name, Shape::default());
                 }
                 self.cur_max = self.batch_max;
@@ -919,10 +928,12 @@ impl Pusher {
                 }
             }
             429 => self.slow_down(now, resp.retry_after_s),
-            // Still refused: nothing is set aside, and nothing to tell.
-            _ => {
+            s => {
                 probe.wait.fail(now);
-                Step::Waiting
+                Step::Retry(format!(
+                    "a {name} item tried again got HTTP {s}: {}",
+                    reply_why(reply)
+                ))
             }
         })
     }
@@ -1105,8 +1116,8 @@ impl Pusher {
         Step::Retry(why.into())
     }
 
-    /// A 400 that is not about the clock. An item leaves the spool only by
-    /// moving to quarantine, once it has been refused alone.
+    /// A 400 that is not about the clock. Nothing leaves the spool; an item
+    /// refused on its own is parked.
     fn bad_batch(
         &mut self,
         spool: &Mutex<Spool>,
@@ -1129,9 +1140,8 @@ impl Pusher {
             return self.heartbeat_discarded(&why, events);
         }
         self.trouble = true;
-        // The shortest wait, not a growing one: halving ends in an item set
-        // aside or a shape held, both of them bounded, and what Kora does
-        // take must not wait behind the search.
+        // The shortest wait, not a growing one: halving ends in an item
+        // parked, and what Kora does take must not wait behind the search.
         self.backoff.ok();
         self.backoff.fail(now);
         if !p.batch.heartbeats.is_empty() {
@@ -1151,43 +1161,28 @@ impl Pusher {
             return Step::Retry(why);
         };
         let name = sp.shape_of(item);
-        // Do not report the refusal of a refusal report.
-        let own = item.body["fields"].get(REFUSAL_FIELD).is_some();
         let mut shape = sp.shape(&name);
-        let moved = sp.quarantine(&p.seqs);
-        let held_because = match &moved {
-            Ok(()) => {
-                shape.refused = shape.refused.saturating_add(1);
-                if !own {
-                    events.push(self.refusal_event(format!(
-                        "Kora refused an item; it was moved to quarantine: {why}"
-                    )));
-                }
-                (shape.refused >= QUARANTINE_LIMIT)
-                    .then(|| format!("{QUARANTINE_LIMIT} in a row were refused and set aside"))
-            }
-            // It stays in the spool; the others must not wait behind it.
-            Err(e) => Some(format!("a refused one cannot be set aside ({e})")),
-        };
-        if let Some(because) = held_because {
+        sp.set_parked(&p.seqs, true);
+        shape.refused = shape.refused.saturating_add(1);
+        if shape.refused >= PARK_LIMIT && !shape.held {
             shape.held = true;
             self.probes
                 .insert(name.clone(), Probe::new(self.max_backoff, now));
             // The other shapes go on, soon and in full batches.
             self.cur_max = self.batch_max;
-            events.push(self.refusal_event(format!(
-                "holding {name} items in the spool: {because}. One is tried now and then: {why}"
-            )));
+            if self.holds_reported.insert(name.clone()) {
+                events.push(push_event(
+                    &self.device,
+                    Severity::Error,
+                    format!(
+                        "holding {name} items in the spool: Kora refused {PARK_LIMIT} in a row. \
+                         They are tried again now and then: {why}"
+                    ),
+                ));
+            }
         }
         sp.set_shape(&name, shape);
-        match moved {
-            Ok(()) => Step::Quarantined(why),
-            Err(e) => Step::Retry(format!("cannot quarantine a refused item: {e}")),
-        }
-    }
-
-    fn refusal_event(&self, msg: String) -> Event {
-        push_event(&self.device, Severity::Error, msg).with_field(REFUSAL_FIELD, "quarantine")
+        Step::Parked(why)
     }
 }
 

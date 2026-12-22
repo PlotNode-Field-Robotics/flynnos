@@ -175,29 +175,34 @@ it started could pass its own time limit. The PiKVM drop-in keeps its tighter
 
 ## When Kora refuses a batch (FT-1570)
 
-Every refusal backs off. A 400 never deletes an item (the spool's own size
-cap, and a single item too large for Kora, still do).
+Every refusal backs off. What Kora refuses is kept and tried again later, not
+lost (only the spool's own size cap, and a single item too large for Kora,
+delete).
 
 - **Clock.** If this device's clock is more than 24 hours from Kora's, the
   whole spool is kept and tried again (at most a minute apart). The log says
   so; set the clock (NTP) and it goes through.
-- **A bad item.** The batch is halved until the item Kora refuses is alone;
-  it moves to `quarantine.jsonl` beside the spool (mode 0600, at most a
-  quarter of the spool cap).
+- **A bad item.** The batch is halved until the item Kora refuses is alone.
+  It is **parked**: it stays in the spool, out of the batches.
 - **Holding a shape.** Items of one kind from one collector are a shape.
-  When 5 of a shape have been set aside with none delivered in between, or
-  the quarantine file is full or cannot be written, that shape is held: its
-  items stay in the spool, everything else is sent as usual, and one held
-  item is tried now and then. The first one Kora takes lifts the hold. A
-  restart keeps it.
-- **Emptying the quarantine.** Nothing resends or removes what is in it. Once
-  full it stays full, and every later bad item holds its shape. To start
-  again, stop the Tentacle and move the file away.
-- **Seeing it.** The heartbeat carries `quarantined`; Kora's health view
-  shows it. A hold is reported as an event naming the shape.
+  When 5 of a shape have been parked with none delivered in between, the
+  shape is held: its items stay in the spool, everything else is sent as
+  usual, and one event says so.
+- **Trying again.** Now and then (at most `max_backoff_s` apart, plus a
+  quarter) one held or parked item per shape is sent on its own. Any one Kora
+  takes lifts the hold; a parked one also unparks its whole shape. A restart
+  keeps the marks.
+- **A full spool** drops parked items first among those of one severity.
+- **Seeing it.** The heartbeat carries `parked` (items) and `held` (shapes);
+  Kora's health view shows them. A refused retry is logged.
 
-**Older Tentacles** (before 0.3.43) get the old answer from a new Kora, a
-400, and **delete** that batch, as they always did.
+**Downgrading** to a version before 0.3.43: it reads the same spool and
+ignores the marks, so it sends the parked items again. If Kora still refuses
+them, it **deletes** the batch they are in, good items included, as older
+versions always did on a 400.
+
+**Older Tentacles** (before 0.3.43) also get the old answer from a new Kora,
+a 400 for a wrong clock, and delete that batch.
 
 ## PiKVM
 

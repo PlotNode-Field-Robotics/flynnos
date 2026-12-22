@@ -173,10 +173,13 @@ impl Sinks {
         }
     }
 
-    fn quarantined(&self) -> u64 {
+    fn parked_and_held(&self) -> (u64, u64) {
         match self {
-            Sinks::Live { spool, .. } => spool.lock().map(|s| s.quarantine_len()).unwrap_or(0),
-            Sinks::File(_) => 0,
+            Sinks::Live { spool, .. } => spool
+                .lock()
+                .map(|s| (s.parked().count() as u64, s.held_shapes().len() as u64))
+                .unwrap_or((0, 0)),
+            Sinks::File(_) => (0, 0),
         }
     }
 
@@ -507,9 +510,7 @@ fn spawn_pusher(
                             handle_order(&ctx, order, &spool);
                         }
                     }
-                    push::Step::Retry(why)
-                    | push::Step::Dropped(why)
-                    | push::Step::Quarantined(why) => {
+                    push::Step::Retry(why) | push::Step::Dropped(why) | push::Step::Parked(why) => {
                         if let Some(line) = plog.failed(now, &why) {
                             log(&line);
                         }
@@ -892,7 +893,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             lp.last_hb_ms = now;
             lp.hb_seq += 1;
             let (depth, dropped, _) = sinks.spool_stats();
-            let quarantined = sinks.quarantined();
+            let (parked, held) = sinks.parked_and_held();
             let hb = Heartbeat {
                 v: HEARTBEAT_V,
                 device: cfg.device.clone(),
@@ -903,7 +904,8 @@ pub fn run(opts: Options) -> Result<(), String> {
                 uptime_s: uptime_s(&proc_root).map_or(0, |u| u as u64),
                 spool_depth: depth,
                 spool_dropped: dropped,
-                quarantined,
+                parked,
+                held,
                 collectors: states.lock().map(|m| m.clone()).unwrap_or_default(),
                 units: unit_reporter.as_mut().and_then(|r| r.report(now)),
             };

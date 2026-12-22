@@ -146,9 +146,12 @@ pub struct HbState {
     pub uptime_s: u64,
     pub spool_depth: u64,
     pub spool_dropped: u64,
-    /// Items the device has set aside as refused.
+    /// Items it has parked because Kora refused them.
     #[serde(default)]
-    pub quarantined: u64,
+    pub parked: u64,
+    /// Shapes it is holding back.
+    #[serde(default)]
+    pub held: u64,
     /// Collectors that report not ok.
     #[serde(default)]
     pub collectors_failing: Vec<String>,
@@ -878,7 +881,8 @@ impl Kora {
                     uptime_s: h.uptime_s,
                     spool_depth: h.spool_depth,
                     spool_dropped: h.spool_dropped,
-                    quarantined: h.quarantined,
+                    parked: h.parked,
+                    held: h.held,
                     collectors_failing: failing,
                     silent: false,
                 },
@@ -1183,7 +1187,8 @@ impl Kora {
                     uptime_s: 0,
                     spool_depth: 0,
                     spool_dropped: 0,
-                    quarantined: 0,
+                    parked: 0,
+                    held: 0,
                     collectors_failing: Vec::new(),
                     silent: false,
                 });

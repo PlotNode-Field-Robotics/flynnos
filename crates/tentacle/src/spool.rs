@@ -3,7 +3,8 @@
 //!
 //! * Items are appended to `spool.jsonl`, one JSON line each:
 //!   `{"seq":N,"sev":"warning","kind":"event","body":{...}}`.
-//! * Over the cap, the **lowest-severity, oldest** item is dropped first.
+//! * Over the cap, the **lowest-severity, oldest** item is dropped first
+//!   (parked ones before others of their severity).
 //!   Critical items are not dropped for the cap; they may take the spool
 //!   over it, up to a **hard ceiling** of [`HARD_FACTOR`] times the cap.
 //!   Past that (Kora gone for a long time and a flood of critical items)
@@ -14,12 +15,10 @@
 //! * Delivered and dropped items are removed by rewriting the
 //!   file (temporary file, fsync, rename) once enough of it is dead, so
 //!   the file never grows without bound.
-//! * An item Kora refuses moves to `quarantine.jsonl` beside the spool
-//!   (same line format, same permissions, FT-1570). It is capped at a
-//!   quarter of the spool cap; a full one takes no more (the item stays in
-//!   the spool). Nothing is deleted from it.
-//! * The refusals per **shape** (kind and source) are recorded too, and a
-//!   held shape's items are left out of batches, over a restart as well.
+//! * An item Kora refuses is **parked** (FT-1570): it stays here, marked by
+//!   `seq`, and is left out of batches. The refusals per **shape** (kind and
+//!   source) are recorded too, and a held shape's items are left out as
+//!   well. Both marks survive a restart. An older Tentacle skips the lines.
 //! * On open the file is read back; a torn last line (power cut while
 //!   writing) is skipped.
 
@@ -60,6 +59,13 @@ struct BatchLine {
     seqs: Vec<u64>,
 }
 
+/// Items parked (`park` true) or taken out of parking.
+#[derive(Serialize, Deserialize)]
+struct ParkLine {
+    seqs: Vec<u64>,
+    park: bool,
+}
+
 /// What Kora has refused, per shape.
 #[derive(Serialize, Deserialize)]
 struct ShapesLine {
@@ -69,7 +75,7 @@ struct ShapesLine {
 /// Where one shape of item stands with Kora.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
-    /// Items set aside since one of this shape was last delivered.
+    /// Items parked since one of this shape was last delivered.
     pub refused: u32,
     /// Its items stay in the spool, out of the batches.
     pub held: bool,
@@ -106,8 +112,9 @@ pub struct Spool {
     path: Option<PathBuf>,
     cap: u64,
     items: BTreeMap<u64, Item>,
-    /// (severity, seq) of droppable items, in drop order.
-    order: BTreeSet<(Severity, u64)>,
+    /// (severity, not parked, seq) of droppable items, in drop order.
+    order: BTreeSet<(Severity, bool, u64)>,
+    parked: BTreeSet<u64>,
     live_bytes: u64,
     file_bytes: u64,
     next_seq: u64,
@@ -117,14 +124,8 @@ pub struct Spool {
     /// Items dropped over the hard ceiling, critical ones included.
     pub dropped_hard: u64,
     batch: Option<(String, Vec<u64>)>,
-    /// The quarantine lines of a spool kept only in memory.
-    held: Vec<u8>,
     shapes: BTreeMap<String, Shape>,
-    quarantine_len: u64,
 }
-
-/// The quarantine file is at most this fraction of the spool cap.
-pub const QUARANTINE_DIVISOR: u64 = 4;
 
 impl Spool {
     /// A spool kept only in memory (`--out` mode and tests).
@@ -141,9 +142,8 @@ impl Spool {
             dropped: 0,
             dropped_hard: 0,
             batch: None,
-            held: Vec::new(),
+            parked: BTreeSet::new(),
             shapes: BTreeMap::new(),
-            quarantine_len: 0,
         }
     }
 
@@ -172,6 +172,11 @@ impl Spool {
                                     s.remove(seq);
                                 }
                                 s.settle_batch();
+                            } else if let Ok(p) = serde_json::from_str::<ParkLine>(line.trim_end())
+                            {
+                                for seq in p.seqs {
+                                    s.mark(seq, p.park);
+                                }
                             } else if let Ok(r) =
                                 serde_json::from_str::<ShapesLine>(line.trim_end())
                             {
@@ -201,7 +206,6 @@ impl Spool {
             Err(e) => return Err(format!("spool: {}", e.kind())),
         }
         s.settle_batch();
-        s.quarantine_len = s.quarantined().len() as u64;
         // Start clean: rewrite what was read (drops torn lines and dead items).
         s.compact()?;
         s.enforce_cap();
@@ -211,7 +215,7 @@ impl Spool {
     fn insert(&mut self, it: Item) {
         self.live_bytes += it.bytes;
         if it.sev != Severity::Critical {
-            self.order.insert((it.sev, it.seq));
+            self.order.insert((it.sev, true, it.seq));
         }
         self.items.insert(it.seq, it);
     }
@@ -219,8 +223,55 @@ impl Spool {
     fn remove(&mut self, seq: u64) -> Option<Item> {
         let it = self.items.remove(&seq)?;
         self.live_bytes -= it.bytes;
-        self.order.remove(&(it.sev, it.seq));
+        let parked = self.parked.remove(&seq);
+        self.order.remove(&(it.sev, !parked, seq));
         Some(it)
+    }
+
+    /// Set or clear an item's parked mark, in memory.
+    fn mark(&mut self, seq: u64, park: bool) {
+        let Some(sev) = self.items.get(&seq).map(|i| i.sev) else {
+            return;
+        };
+        if park {
+            self.parked.insert(seq);
+        } else {
+            self.parked.remove(&seq);
+        }
+        if sev != Severity::Critical {
+            self.order.remove(&(sev, park, seq));
+            self.order.insert((sev, !park, seq));
+        }
+    }
+
+    /// Park items (Kora refused them) or take them out again. A write that
+    /// fails only costs the mark over a restart.
+    pub fn set_parked(&mut self, seqs: &[u64], park: bool) {
+        for seq in seqs {
+            self.mark(*seq, park);
+        }
+        self.record(&ParkLine {
+            seqs: seqs.to_vec(),
+            park,
+        });
+    }
+
+    fn record(&mut self, mark: &impl Serialize) {
+        if let Ok(mut text) = serde_json::to_string(mark) {
+            text.push('\n');
+            let _ = self.append(&text);
+            self.sync();
+        }
+    }
+
+    /// The parked items, oldest first.
+    pub fn parked(&self) -> impl Iterator<Item = &Item> {
+        self.parked.iter().filter_map(|s| self.items.get(s))
+    }
+
+    /// Whether this item is parked.
+    pub fn is_parked(&self, seq: u64) -> bool {
+        self.parked.contains(&seq)
     }
 
     /// Add an item. Returns its sequence number.
@@ -279,7 +330,7 @@ impl Spool {
 
     fn enforce_cap(&mut self) {
         while self.live_bytes > self.cap {
-            let Some(&(_, seq)) = self.order.iter().next() else {
+            let Some(&(_, _, seq)) = self.order.iter().next() else {
                 // Only critical items left: keep them, up to the ceiling.
                 break;
             };
@@ -288,7 +339,9 @@ impl Spool {
         }
         let hard = self.cap.saturating_mul(HARD_FACTOR);
         while self.live_bytes > hard {
-            let Some(&seq) = self.items.keys().next() else {
+            // Critical ones are all that is left: parked ones go first.
+            let oldest = self.items.keys().next();
+            let Some(&seq) = self.parked.first().or(oldest) else {
                 break;
             };
             self.remove(seq);
@@ -318,39 +371,6 @@ impl Spool {
         self.append(&text)?;
         self.settle_batch();
         self.maybe_compact()
-    }
-
-    /// Move items to quarantine: written there first, then removed from the
-    /// spool. An error (the file is full, or cannot be read or written)
-    /// removes nothing.
-    pub fn quarantine(&mut self, seqs: &[u64]) -> Result<(), String> {
-        let mut out = self.quarantined_bytes()?;
-        let mut added = 0;
-        for it in seqs.iter().filter_map(|s| self.items.get(s)) {
-            let l = Line {
-                seq: it.seq,
-                sev: it.sev,
-                kind: it.kind,
-                body: it.body.clone(),
-            };
-            serde_json::to_writer(&mut out, &l).map_err(|_| "spool: cannot encode".to_string())?;
-            out.push(b'\n');
-            added += 1;
-        }
-        if out.len() as u64 > self.cap / QUARANTINE_DIVISOR {
-            return Err("quarantine is full".into());
-        }
-        match self.quarantine_path() {
-            Some(p) => write_atomic(&p, &out, 0o600)?,
-            None => self.held = out,
-        }
-        self.quarantine_len += added;
-        self.ack(seqs)
-    }
-
-    /// Items in quarantine now.
-    pub fn quarantine_len(&self) -> u64 {
-        self.quarantine_len
     }
 
     /// The shape of a spooled item: its kind and its source.
@@ -395,49 +415,23 @@ impl Spool {
         } else {
             self.shapes.insert(name.to_string(), shape);
         }
-        if let Ok(mut text) = serde_json::to_string(&ShapesLine {
+        self.record(&ShapesLine {
             shapes: self.shapes.clone(),
-        }) {
-            text.push('\n');
-            let _ = self.append(&text);
-            self.sync();
-        }
+        });
     }
 
-    /// The oldest `n` items of the shapes that are not held.
+    /// Whether this item may go in a batch.
+    pub fn open_to_send(&self, it: &Item) -> bool {
+        !self.is_parked(it.seq)
+            && (!self.shapes.values().any(|s| s.held) || !self.shape(&self.shape_of(it)).held)
+    }
+
+    /// The oldest `n` items that may go in a batch.
     pub fn peek_open(&self, n: usize) -> Vec<&Item> {
-        if !self.shapes.values().any(|s| s.held) {
-            return self.peek(n);
-        }
         self.items
             .values()
-            .filter(|i| !self.shape(&self.shape_of(i)).held)
+            .filter(|i| self.open_to_send(i))
             .take(n)
-            .collect()
-    }
-
-    fn quarantine_path(&self) -> Option<PathBuf> {
-        Some(self.path.as_ref()?.with_file_name("quarantine.jsonl"))
-    }
-
-    fn quarantined_bytes(&self) -> Result<Vec<u8>, String> {
-        let Some(p) = self.quarantine_path() else {
-            return Ok(self.held.clone());
-        };
-        match std::fs::read(p) {
-            Ok(b) => Ok(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(format!("quarantine: {}", e.kind())),
-        }
-    }
-
-    /// The bodies in quarantine, oldest first.
-    pub fn quarantined(&self) -> Vec<serde_json::Value> {
-        self.quarantined_bytes()
-            .unwrap_or_default()
-            .split(|b| *b == b'\n')
-            .filter_map(|l| serde_json::from_slice::<Line>(l).ok())
-            .map(|l| l.body)
             .collect()
     }
 
@@ -522,6 +516,15 @@ impl Spool {
             && let Ok(t) = serde_json::to_string(&BatchLine {
                 batch: id.clone(),
                 seqs: seqs.clone(),
+            })
+        {
+            out.extend_from_slice(t.as_bytes());
+            out.push(b'\n');
+        }
+        if !self.parked.is_empty()
+            && let Ok(t) = serde_json::to_string(&ParkLine {
+                seqs: self.parked.iter().copied().collect(),
+                park: true,
             })
         {
             out.extend_from_slice(t.as_bytes());
