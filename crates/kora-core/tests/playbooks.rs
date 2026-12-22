@@ -3172,3 +3172,55 @@ fn journal_alternatives_of_trusted_playbooks_are_narrow() {
     e.count = 2;
     assert!(says("openrc_respawn_loop", &e));
 }
+
+/// FT-1440 (Flynn, 12-22): Kora never installs updates or reboots a device on
+/// her own. The two update playbooks only report: no plan from either holds an
+/// upgrade or reboot step (an apt simulate is a dry run and is fine), however
+/// the event arrives and whatever mode the playbook is in.
+#[test]
+fn update_playbooks_never_plan_an_upgrade_or_a_reboot() {
+    let banned = |verb: &str| verb.contains("reboot") || verb.contains("upgrade");
+    let ids = ["reboot_needed", "security_updates_waiting"];
+    // The playbooks themselves, in every mode.
+    let p = planner();
+    for id in ids {
+        let pb = p
+            .playbooks()
+            .iter()
+            .find(|pb| pb.id == id)
+            .expect("in the pack");
+        for s in pb.remedy.iter().chain(&pb.pause).chain(&pb.escalate) {
+            assert!(!banned(&s.verb), "{id}: {} in the playbook", s.verb);
+        }
+        assert!(
+            !pb.remedy.is_empty() && pb.remedy.iter().any(|s| s.verb == "record"),
+            "{id}: reports instead"
+        );
+    }
+    // The plans they make, in every mode, on Linux and from a Mac.
+    for (id, event, r) in all_cases() {
+        if !ids.contains(&id) {
+            continue;
+        }
+        for mode in ["observe", "warn", "ask", "enforce"] {
+            let src = pack::PLAYBOOK_FILES
+                .iter()
+                .find(|(n, _)| *n == format!("{id}.toml"))
+                .expect("file")
+                .1
+                .replace("mode      = \"warn\"", &format!("mode      = \"{mode}\""));
+            let mut pl = Planner::new(playbook::parse(&src).expect("parses"), Default::default());
+            for os in ["linux", "macos"] {
+                let ev = event.clone().with_field("os", os);
+                let out = pl.plan(&ev, &ctx_at(T0, r));
+                let mine: Vec<_> = out.plans.iter().filter(|w| w.playbook == id).collect();
+                assert!(!mine.is_empty(), "{id}/{mode}/{os}: still plans");
+                for w in mine {
+                    for a in &w.actions {
+                        assert!(!banned(&a.verb), "{id}/{mode}/{os}: {a} planned");
+                    }
+                }
+            }
+        }
+    }
+}
