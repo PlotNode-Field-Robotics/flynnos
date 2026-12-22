@@ -498,6 +498,10 @@ pub(super) fn settle(
 
 pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     cx.mac = true;
+    // the standing hold stops every version (FT-1446); a hand removes it
+    if let Some(why) = cx.state.mac_hold() {
+        return Outcome::Waiting(format!("Macs held: {}", clean(&why, 200)));
+    }
     if let Some(why) = cx.state.halted_mac(cx.v.version) {
         return Outcome::Waiting(format!(
             "the Macs are halted on {} ({}); a newer release is tried by itself",

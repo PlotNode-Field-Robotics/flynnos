@@ -15,6 +15,22 @@ pub struct Pending {
     pub mac: bool,
 }
 
+const MAC_HOLD: &str = "hold-mac";
+const MAC_HOLD_MIGRATED: &str = "hold-mac-migrated";
+/// How the FT-1380 hold text begins (the only text the migration accepts).
+const FT1380_HOLD_PREFIX: &str = "HOLD (FT-1380";
+
+/// The first paragraph of a hold file, on one line.
+fn hold_reason(t: &str) -> String {
+    t.trim()
+        .split("\n\n")
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub struct State {
     dir: PathBuf,
 }
@@ -49,6 +65,69 @@ impl State {
 
     pub fn halt_mac(&self, v: Version, why: &str) -> Result<(), String> {
         std::fs::write(self.file("halted-mac", v), why).map_err(|e| format!("halt file: {e}"))
+    }
+
+    /// The standing Mac hold (FT-1446): while the file `hold-mac` exists, no
+    /// Mac is updated to any version. Its text is the reason. It is removed
+    /// only by hand. Before the first run that migrated, the hold an older
+    /// per-version file carried counts too (so a dry run says the same).
+    pub fn mac_hold(&self) -> Option<String> {
+        let generic = "standing hold (hold-mac)";
+        // The file exists in any form (unreadable, not text, a folder): hold.
+        if std::fs::symlink_metadata(self.dir.join(MAC_HOLD)).is_ok() {
+            let why = std::fs::read(self.dir.join(MAC_HOLD))
+                .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
+                .unwrap_or_default();
+            return Some(if why.is_empty() { generic.into() } else { why });
+        }
+        // The old hold counts only before the migration has ever run; once
+        // the marker is there a removed hold-mac stays removed.
+        if self.dir.join(MAC_HOLD_MIGRATED).exists() {
+            return None;
+        }
+        self.migration_candidate().map(|t| hold_reason(&t))
+    }
+
+    /// The text of the newest `halted-mac-*` file when it is the FT-1380 hold
+    /// (and not a failure's text). Only the newest file is looked at.
+    fn migration_candidate(&self) -> Option<String> {
+        let mut newest: Option<(Version, PathBuf)> = None;
+        for e in std::fs::read_dir(&self.dir).ok()?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(v) = name.strip_prefix("halted-mac-").and_then(Version::parse) else {
+                continue;
+            };
+            if newest.as_ref().is_none_or(|(n, _)| v > *n) {
+                newest = Some((v, e.path()));
+            }
+        }
+        let text = std::fs::read_to_string(newest?.1).ok()?;
+        text.trim_start()
+            .starts_with(FT1380_HOLD_PREFIX)
+            .then_some(text)
+    }
+
+    /// Once, on the first run after FT-1446: if the newest `halted-mac-*`
+    /// file is the FT-1380 hold, `hold-mac` is created from it, so the hold
+    /// stays in force without a hand step. The hold is written first, then
+    /// the marker `hold-mac-migrated`; a run that finds `hold-mac` and no
+    /// marker (a cut-off run) writes the marker. With the marker there, a
+    /// `hold-mac` that was removed by hand is never made again.
+    pub fn migrate_mac_hold(&self) {
+        let marker = self.dir.join(MAC_HOLD_MIGRATED);
+        if marker.exists() {
+            return;
+        }
+        let hold = self.dir.join(MAC_HOLD);
+        if std::fs::symlink_metadata(&hold).is_err()
+            && let Some(t) = self.migration_candidate()
+        {
+            let tmp = self.dir.join("hold-mac.tmp");
+            if std::fs::write(&tmp, t).is_err() || std::fs::rename(&tmp, &hold).is_err() {
+                return; // try again next run: never lose the hold
+            }
+        }
+        let _ = std::fs::write(marker, "done");
     }
 
     /// Count one more time that a failure that may never fix itself happened
