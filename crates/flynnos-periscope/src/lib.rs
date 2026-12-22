@@ -81,12 +81,17 @@ pub const MAX_JOBS: usize = 30;
 pub const PORTAL_PRS: usize = 50;
 pub const PORTAL_JOBS: usize = 10;
 
-/// Bidi overrides and zero-width characters (Unicode format characters
-/// that can disguise text).
+/// Characters that can hide or disguise text: bidi controls, zero-width and
+/// other default-ignorable characters (variation selectors and tag
+/// characters can carry unseen instructions), line and paragraph separators.
 fn invisible(c: char) -> bool {
     matches!(c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{00ad}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Outside text made safe to show on one line: control characters become
@@ -109,6 +114,16 @@ pub fn clean(text: &str) -> String {
     let mut cut: String = t.chars().take(TITLE_CHARS - 1).collect();
     cut.push('…');
     cut
+}
+
+/// An open pull request's title in a `brief` row, or, for an outside
+/// author, only the fact that it is one.
+fn name_pr(row: &mut Value, p: &Pr) {
+    if p.titled {
+        row["title"] = json!(clean(&p.title));
+    } else {
+        row["author"] = json!("outside");
+    }
 }
 
 /// `owner/name` as GitHub allows it: an owner of letters, digits and inner
@@ -284,6 +299,10 @@ pub struct Pr {
     /// the owner or a collaborator: only then may an open pull
     /// request link tickets (anyone can open a fork PR naming FT-n).
     pub trusted: bool,
+    /// Whether `brief` may show its title (FT-1552): the branch lives in the
+    /// repository itself, or the author is the owner. Anyone else's title is
+    /// text a stranger chose, and is left out of what agents read.
+    pub titled: bool,
 }
 
 /// GitHub's `author_association` values that can write to the repository.
@@ -442,6 +461,11 @@ pub enum EventKind {
     },
     MainGreen {
         workflow: String,
+        /// The run that turned it green (0: not known).
+        run: u64,
+        /// The same run had been red: a re-run passed, which says less than
+        /// a new run passing (FT-1547).
+        rerun: bool,
     },
     /// A scheduled job on main is bad: its last `bad_in_row` runs failed,
     /// timed out or were cancelled (since `since_ms`), or no run came when
@@ -457,6 +481,10 @@ pub enum EventKind {
     /// A scheduled job that was told bad ran well again.
     SchedGreen {
         workflow: String,
+        /// The run that passed (0: not known).
+        run: u64,
+        /// The same run had failed before: it passed on a re-run (FT-1547).
+        rerun: bool,
     },
     /// A scheduled job that was told bad no longer has a schedule: its
     /// workflow file on the default branch has no `schedule:` trigger, so
@@ -504,8 +532,17 @@ impl Event {
             EventKind::MainRed { workflow, .. } => {
                 format!("CI red on {name}'s main ({})", clean(workflow))
             }
-            EventKind::MainGreen { workflow } => {
-                format!("CI green again on {name}'s main ({})", clean(workflow))
+            EventKind::MainGreen {
+                workflow, rerun, ..
+            } => {
+                if *rerun {
+                    format!(
+                        "CI green on a re-run on {name}'s main ({}): the same run was red before",
+                        clean(workflow)
+                    )
+                } else {
+                    format!("CI green again on {name}'s main ({})", clean(workflow))
+                }
             }
             EventKind::SchedRed {
                 workflow,
@@ -525,11 +562,20 @@ impl Event {
                     )
                 }
             }
-            EventKind::SchedGreen { workflow } => {
-                format!(
-                    "Scheduled job {} on {name}'s main is running well again",
-                    clean(workflow)
-                )
+            EventKind::SchedGreen {
+                workflow, rerun, ..
+            } => {
+                if *rerun {
+                    format!(
+                        "Scheduled job {} on {name}'s main: green on a re-run (the same run failed before)",
+                        clean(workflow)
+                    )
+                } else {
+                    format!(
+                        "Scheduled job {} on {name}'s main is running well again",
+                        clean(workflow)
+                    )
+                }
             }
             EventKind::SchedStopped { workflow, gone } => {
                 if *gone {
@@ -555,9 +601,12 @@ impl Event {
             EventKind::MainRed { workflow, .. } => {
                 format!("{}:{workflow}:red@{}", self.repo, self.at_ms)
             }
-            EventKind::MainGreen { workflow } => {
-                format!("{}:{workflow}:green@{}", self.repo, self.at_ms)
-            }
+            // by the run, so one run is told green once, however often it
+            // is re-run
+            EventKind::MainGreen { workflow, run, .. } => match run {
+                0 => format!("{}:{workflow}:green@{}", self.repo, self.at_ms),
+                id => format!("{}:{workflow}:green#{id}", self.repo),
+            },
             EventKind::SchedRed {
                 workflow, missing, ..
             } => format!(
@@ -566,9 +615,10 @@ impl Event {
                 if *missing { "missing" } else { "red" },
                 self.at_ms
             ),
-            EventKind::SchedGreen { workflow } => {
-                format!("{}:{workflow}:sched_green@{}", self.repo, self.at_ms)
-            }
+            EventKind::SchedGreen { workflow, run, .. } => match run {
+                0 => format!("{}:{workflow}:sched_green@{}", self.repo, self.at_ms),
+                id => format!("{}:{workflow}:sched_green#{id}", self.repo),
+            },
             EventKind::SchedStopped { workflow, gone } => format!(
                 "{}:{workflow}:sched_{}@{}",
                 self.repo,
@@ -604,9 +654,15 @@ impl Event {
                 v["workflow"] = json!(workflow);
                 v["url"] = json!(url);
             }
-            EventKind::MainGreen { workflow } => {
+            EventKind::MainGreen {
+                workflow,
+                run,
+                rerun,
+            } => {
                 v["kind"] = json!("main_green");
                 v["workflow"] = json!(workflow);
+                v["run"] = json!(run);
+                v["rerun"] = json!(rerun);
             }
             EventKind::SchedRed {
                 workflow,
@@ -622,9 +678,15 @@ impl Event {
                 v["since"] = json!(since_ms);
                 v["missing"] = json!(missing);
             }
-            EventKind::SchedGreen { workflow } => {
+            EventKind::SchedGreen {
+                workflow,
+                run,
+                rerun,
+            } => {
                 v["kind"] = json!("sched_green");
                 v["workflow"] = json!(workflow);
+                v["run"] = json!(run);
+                v["rerun"] = json!(rerun);
             }
             EventKind::SchedStopped { workflow, gone } => {
                 v["kind"] = json!("sched_stopped");
@@ -659,6 +721,8 @@ impl Event {
             },
             "main_green" => EventKind::MainGreen {
                 workflow: s("workflow")?,
+                run: v["run"].as_u64().unwrap_or(0),
+                rerun: v["rerun"].as_bool().unwrap_or(false),
             },
             "sched_red" => EventKind::SchedRed {
                 workflow: s("workflow")?,
@@ -672,6 +736,8 @@ impl Event {
             },
             "sched_green" => EventKind::SchedGreen {
                 workflow: s("workflow")?,
+                run: v["run"].as_u64().unwrap_or(0),
+                rerun: v["rerun"].as_bool().unwrap_or(false),
             },
             "sched_stopped" => EventKind::SchedStopped {
                 workflow: s("workflow")?,
@@ -861,7 +927,9 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
             let base = p["base"]["repo"]["full_name"].as_str().unwrap_or("");
             let head = p["head"]["repo"]["full_name"].as_str().unwrap_or("");
             let own = !base.is_empty() && head.eq_ignore_ascii_case(base);
-            let trusted = own || trusted_author(p["author_association"].as_str().unwrap_or(""));
+            let assoc = p["author_association"].as_str().unwrap_or("");
+            let trusted = own || trusted_author(assoc);
+            let titled = own || assoc == "OWNER";
             Some(Pr {
                 number: p["number"].as_u64()?,
                 title,
@@ -879,6 +947,7 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                     .filter(|s| valid_sha(s))
                     .map(str::to_string),
                 trusted,
+                titled,
             })
         })
         .collect())
@@ -1358,14 +1427,30 @@ fn verdict(r: &Run, all: &[&Run]) -> Verdict {
     }
 }
 
-/// Whether a run speaks for main's colour: a push to main of this
-/// repository's own code (never a pull request, never a fork), finished
-/// with a verdict.
-fn counts_for_main(cfg: &RepoCfg, r: &Run, all: &[&Run]) -> bool {
+/// Whether a run is a push to main of this repository's own code (never a
+/// pull request, never a fork).
+fn main_push(cfg: &RepoCfg, r: &Run) -> bool {
     r.branch == cfg.main
         && r.event == "push"
         && (r.head_repo.is_empty() || r.head_repo.eq_ignore_ascii_case(&cfg.repo))
-        && verdict(r, all) != Verdict::Neutral
+}
+
+/// Whether a run speaks for main's colour: a main push, finished with a
+/// verdict.
+fn counts_for_main(cfg: &RepoCfg, r: &Run, all: &[&Run]) -> bool {
+    main_push(cfg, r) && verdict(r, all) != Verdict::Neutral
+}
+
+/// Whether the newest verdict on offer (`offered`) is from a run older than
+/// the one that decided last (`decided`), while that run or a newer one is
+/// unfinished (FT-1547). A re-run keeps its id and creation time, so until it
+/// ends an older run must not speak for it. Both are (created, run id).
+fn awaits_rerun<'a>(
+    decided: (i64, u64),
+    offered: (i64, u64),
+    mut runs: impl Iterator<Item = &'a Run>,
+) -> bool {
+    offered < decided && runs.any(|r| r.status != "completed" && (r.created_ms, r.id) >= decided)
 }
 
 /// A scheduled job's health on main (FT-1357), kept between polls: the
@@ -1390,6 +1475,9 @@ struct Sched {
     missing: bool,
     /// Told bad (ticket-worthy) and not yet well again.
     flagged: bool,
+    /// The newest run with a verdict (0: not known), and when it was created.
+    run: u64,
+    run_ms: i64,
 }
 
 impl Sched {
@@ -1448,6 +1536,10 @@ struct Colour {
     /// When a run of this workflow was last in main's list (ms): a
     /// workflow absent for [`WORKFLOW_GONE_MS`] drops out.
     at_ms: i64,
+    /// The run that decided the colour (0: not known), and when it was
+    /// created.
+    run: u64,
+    created_ms: i64,
 }
 
 /// The watcher: projection, events and what it has already reported.
@@ -2069,11 +2161,26 @@ impl Periscope {
         for (wf, run) in latest {
             let is_red = verdict(run, &all) == Verdict::Bad;
             let k = format!("{}\u{1f}{wf}", cfg.repo);
+            if let Some(c) = self.main.get_mut(&k)
+                && awaits_rerun(
+                    (c.created_ms, c.run),
+                    (run.created_ms, run.id),
+                    all.iter()
+                        .copied()
+                        .filter(|r| r.workflow == wf && main_push(cfg, r)),
+                )
+            {
+                // keep the colour (and the workflow) until the re-run ends
+                c.at_ms = now_ms;
+                continue;
+            }
             let was = self.main.insert(
                 k,
                 Colour {
                     red: is_red,
                     at_ms: now_ms,
+                    run: run.id,
+                    created_ms: run.created_ms,
                 },
             );
             let kind = match (was.map(|c| c.red), is_red) {
@@ -2083,6 +2190,8 @@ impl Periscope {
                 },
                 (Some(true), false) => EventKind::MainGreen {
                     workflow: wf.to_string(),
+                    run: run.id,
+                    rerun: was.is_some_and(|c| c.run == run.id),
                 },
                 _ => continue,
             };
@@ -2203,6 +2312,22 @@ impl Periscope {
             let prior = self.sched.get(&key).cloned().unwrap_or_default();
             let times: Vec<i64> = rs.iter().map(|r| r.created_ms).collect();
             let period_ms = usual_gap(&times).or(prior.period_ms);
+            let (run, run_ms) = rs
+                .iter()
+                .find(|r| verdict(r, &all) != Verdict::Neutral)
+                .map_or((0, 0), |r| (r.id, r.created_ms));
+            // a re-run is under way: what was known stands until it ends
+            if awaits_rerun((prior.run_ms, prior.run), (run_ms, run), rs.iter().copied()) {
+                self.sched.insert(
+                    key,
+                    Sched {
+                        last_run_ms,
+                        period_ms,
+                        ..prior
+                    },
+                );
+                continue;
+            }
             let (mut bad_in_row, mut since_ms) = (0u32, 0i64);
             let mut newest_bad: Option<&Run> = None;
             let mut green: Option<&Run> = None;
@@ -2288,6 +2413,8 @@ impl Periscope {
                     g.updated_ms,
                     EventKind::SchedGreen {
                         workflow: wf.to_string(),
+                        run: g.id,
+                        rerun: prior.bad_in_row > 0 && prior.run == g.id,
                     },
                 );
                 push(self, e);
@@ -2308,6 +2435,8 @@ impl Periscope {
                     wf_id,
                     missing,
                     flagged,
+                    run,
+                    run_ms,
                 },
             );
         }
@@ -2404,7 +2533,9 @@ impl Periscope {
     /// The `github` block of `brief`: what PERISCOPE noticed since
     /// `since_ms` (newest first), main's red workflows, the run queue and the
     /// open pull requests (only the other teams' when `viewer_team` is
-    /// given). PR titles are outside text, cleaned and labelled.
+    /// given). PR titles are outside text, cleaned and labelled; an open
+    /// pull request from anyone but the owner or the repository's own
+    /// branches is listed without its title (FT-1552).
     pub fn brief_section(&self, since_ms: i64, now_ms: i64, viewer_team: Option<&str>) -> Value {
         let mut new: Vec<&Event> = self
             .events
@@ -2485,10 +2616,10 @@ impl Periscope {
                 continue;
             }
             for p in &st.open {
-                open.push(
-                    json!({"repo": clean(cfg.name()), "team": clean(&cfg.team), "pr": p.number,
-                                 "title": clean(&p.title), "draft": p.draft}),
-                );
+                let mut row = json!({"repo": clean(cfg.name()), "team": clean(&cfg.team),
+                                     "pr": p.number, "draft": p.draft});
+                name_pr(&mut row, p);
+                open.push(row);
                 // Bosun: older than a day and behind main or in conflict with it
                 if let Some((state, _)) =
                     self.merge_state.get(&format!("{}#{}", cfg.repo, p.number))
@@ -2497,14 +2628,12 @@ impl Periscope {
                     && p.created_ms > 0
                     && now_ms - p.created_ms >= STALE_PR_MS
                 {
-                    stale.push((
-                        p.created_ms,
-                        json!({"repo": clean(cfg.name()), "pr": p.number,
-                               "title": clean(&p.title),
+                    let mut row = json!({"repo": clean(cfg.name()), "pr": p.number,
                                "state": if state == "dirty" { "conflicting" } else { "behind" },
                                "age_h": (now_ms - p.created_ms) / 3_600_000,
-                               "ft": p.refs.iter().take(5).map(|r| clean(r)).collect::<Vec<_>>()}),
-                    ));
+                               "ft": p.refs.iter().take(5).map(|r| clean(r)).collect::<Vec<_>>()});
+                    name_pr(&mut row, p);
+                    stale.push((p.created_ms, row));
                 }
             }
         }
@@ -2704,7 +2833,7 @@ impl Periscope {
                         "open_prs": s.open.iter().map(|p| json!({
                             "pr": p.number, "title": p.title, "draft": p.draft,
                             "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
-                            "created": p.created_ms,
+                            "created": p.created_ms, "titled": p.titled,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
@@ -2725,7 +2854,11 @@ impl Periscope {
         let main: serde_json::Map<String, Value> = self
             .main
             .iter()
-            .map(|(k, c)| (k.clone(), json!({"red": c.red, "at": c.at_ms})))
+            .map(|(k, c)| {
+                let v = json!({"red": c.red, "at": c.at_ms, "run": c.run,
+                               "created": c.created_ms});
+                (k.clone(), v)
+            })
             .collect();
         json!({
             "periscope": 2,
@@ -2740,7 +2873,12 @@ impl Periscope {
                 "bad": s.bad_in_row, "since": s.since_ms, "url": s.bad_url,
                 "last": s.last_run_ms, "period": s.period_ms, "wf": s.wf_id,
                 "missing": s.missing, "flagged": s.flagged,
+                "run": s.run, "run_ms": s.run_ms,
             }))).collect::<serde_json::Map<String, Value>>(),
+            // FT-1551: `brief` reads this file, so a read error must be in it
+            "wf_read_err": self.wf_read_err.iter()
+                .map(|(k, (at, why))| (k.clone(), json!({"at": at, "why": why})))
+                .collect::<serde_json::Map<String, Value>>(),
             "sched_err": self.sched_err,
             "door_refused": self.door_refused.map(|(n, since)| json!({"n": n, "since": since})),
             "seen": self.seen.0,
@@ -2773,7 +2911,15 @@ impl Periscope {
                 (k.split_once('\u{1f}'), c["red"].as_bool(), c["at"].as_i64())
                 && known(repo)
             {
-                p.main.insert(k.clone(), Colour { red, at_ms });
+                p.main.insert(
+                    k.clone(),
+                    Colour {
+                        red,
+                        at_ms,
+                        run: c["run"].as_u64().unwrap_or(0),
+                        created_ms: c["created"].as_i64().unwrap_or(0),
+                    },
+                );
             }
         }
         for (k, x) in v["sched"].as_object().into_iter().flatten() {
@@ -2801,8 +2947,23 @@ impl Periscope {
                         wf_id: x["wf"].as_u64().unwrap_or(0),
                         missing: x["missing"].as_bool().unwrap_or(false),
                         flagged: x["flagged"].as_bool().unwrap_or(false),
+                        run: x["run"].as_u64().unwrap_or(0),
+                        run_ms: x["run_ms"].as_i64().unwrap_or(0),
                     },
                 );
+            }
+        }
+        for (k, x) in v["wf_read_err"].as_object().into_iter().flatten() {
+            if let (Some((repo, path)), Some(at), Some(why)) =
+                (k.split_once('\u{1f}'), x["at"].as_i64(), x["why"].as_str())
+                && known(repo)
+                && workflow_file_path(path) == Some(path)
+                && why.starts_with(&format!("workflow file {path} could not be read ("))
+                && p.wf_read_err.len() < MAX_SAVED_REPOS * KEEP_SCHED
+            {
+                let why = why.chars().filter(|c| !c.is_control() && !invisible(*c));
+                p.wf_read_err
+                    .insert(k.clone(), (at, why.take(400).collect()));
             }
         }
         for (repo, e) in v["sched_err"].as_object().into_iter().flatten() {
@@ -2899,6 +3060,8 @@ impl Periscope {
                         closes: Vec::new(),
                         merge_sha: None,
                         trusted: x["trusted"].as_bool().unwrap_or(false),
+                        // an older file: no titles until the next poll
+                        titled: x["titled"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect();
