@@ -436,6 +436,7 @@ fn settle_ha_pending(
         install_sh: String::new(),
         dir: PathBuf::new(),
         mac: Err("only the target version is used here".into()),
+        app: Err("only the target version is used here".into()),
     };
     for id in state.ha_pending_devices() {
         let Some(d) = devs.iter().find(|d| d.id == id) else {
@@ -710,6 +711,7 @@ fn recover(
         install_sh: String::new(),
         dir: PathBuf::new(),
         mac: Err("only the target version is used here".into()),
+        app: Err("only the target version is used here".into()),
     };
     let mut cx = Ctx {
         cfg,
@@ -1245,11 +1247,53 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
     // the canary, and after a backup of that app that is seen to exist. The
     // decision covers this app only: never Home Assistant core, the OS or any
     // other app.
+    // FT-1419: only the app version paired with this release is ever
+    // installed. `ha apps update` has no version flag (it installs the
+    // store's latest), so a store that is not on the paired version is
+    // waited on, never updated from.
+    match &cx.v.app {
+        Err(e) => {
+            return Outcome::Waiting(format!(
+                "the app version paired with the release is not known ({}); not updating",
+                clean(e, 120)
+            ));
+        }
+        Ok(paired) if *paired != latest => {
+            let side = if script::version_gt(&latest, paired) {
+                "newer than"
+            } else {
+                "not yet at"
+            };
+            return Outcome::Waiting(format!(
+                "the store's app {latest} is {side} the {paired} paired with Tentacle {}; not updating, waiting",
+                cx.v.version
+            ));
+        }
+        Ok(_) => {}
+    }
     if let Some(why) = cx.state.ha_bad(&d.id, &latest) {
         return Outcome::Waiting(format!(
             "app {latest} failed here before ({}); not tried again, waiting for a newer app version",
             clean(&why, 120)
         ));
+    }
+    // FT-1419: the store lists a version as soon as config.yaml changes on
+    // main; its image is published a few minutes later. Asking the Supervisor
+    // for an image that is not there fails the update, and that is not the
+    // app's fault. A missing image is waiting: nothing is marked bad, nothing
+    // is halted, the next run looks again.
+    match ha_image_published(cx, d, &latest) {
+        ImageSeen::Published => {}
+        ImageSeen::Missing => {
+            return Outcome::Waiting(format!(
+                "the image for app {latest} is not published yet; waiting, not marked bad"
+            ));
+        }
+        ImageSeen::Unknown(why) => {
+            return Outcome::Waiting(format!(
+                "cannot tell whether the image for app {latest} is published ({why}); not updating, waiting"
+            ));
+        }
     }
     if cx.cfg.dry_run {
         return Outcome::Waiting(format!(
@@ -1361,6 +1405,32 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
         Ok(()) => ha_succeeded(cx, d, &slug, &p),
         Err(StepErr::Failed(why)) => ha_failed(cx, d, &slug, p, &why),
         Err(StepErr::Unknown(why)) => ha_unknown(cx, d, p, &why),
+    }
+}
+
+enum ImageSeen {
+    Published,
+    Missing,
+    Unknown(String),
+}
+
+/// Is the app image for `version` on the registry? Asked from the device (it
+/// is the device that will pull it), anonymously, read-only.
+fn ha_image_published(cx: &mut Ctx, d: &Dev, version: &str) -> ImageSeen {
+    match run(
+        cx,
+        d,
+        &script::ha_image_check(version),
+        "tentacle update: is the app image published",
+        3,
+    ) {
+        Ok(o) => match script::image_status(&o.stdout) {
+            Some(200) => ImageSeen::Published,
+            Some(404) => ImageSeen::Missing,
+            Some(c) => ImageSeen::Unknown(format!("the registry answered {c}")),
+            None => ImageSeen::Unknown("the registry gave no answer".into()),
+        },
+        Err(RunErr::Off(m) | RunErr::Other(m)) => ImageSeen::Unknown(clean(&m, 80)),
     }
 }
 

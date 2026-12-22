@@ -351,6 +351,42 @@ pub fn valid_slug(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// The registry the app images are on, and who owns them.
+const HA_IMAGE_OWNER: &str = "plotnode-field-robotics";
+
+/// Ask the registry (anonymously, read-only) whether the app image for
+/// `version` exists, for this device's architecture. Prints one line,
+/// `FLYNNOS_IMAGE <http code>` (`000` when the registry or its token could
+/// not be reached). `version` must pass [`valid_version`].
+pub fn ha_image_check(version: &str) -> String {
+    if !valid_version(version) {
+        return "echo \"FLYNNOS_IMAGE 000\"\n".to_owned();
+    }
+    format!(
+        r#"case "$(uname -m)" in aarch64|arm64) a=aarch64;; x86_64|amd64) a=amd64;; *) echo "FLYNNOS_IMAGE 000"; exit 0;; esac
+r="{HA_IMAGE_OWNER}/$a-addon-tentacle"
+t=$(curl -fsS --max-time 20 "https://ghcr.io/token?scope=repository:$r:pull" 2>/dev/null | sed -n 's/.*"token":"\([^"]*\)".*//p')
+c=$(curl -sS --max-time 20 -o /dev/null -w '%{{http_code}}' -I -H "Authorization: Bearer $t" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "https://ghcr.io/v2/$r/manifests/{version}" 2>/dev/null)
+echo "FLYNNOS_IMAGE ${{c:-000}}"
+"#
+    )
+}
+
+/// The http code in the output of [`ha_image_check`].
+pub fn image_status(stdout: &str) -> Option<u16> {
+    stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("FLYNNOS_IMAGE "))
+        .and_then(|c| c.trim().parse().ok())
+}
+
+/// Is version `a` newer than `b`? Numeric by dotted part; anything that is
+/// not a number sorts as 0.
+pub fn version_gt(a: &str, b: &str) -> bool {
+    let k = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    k(a) > k(b)
+}
+
 /// Update the app to the store's version (the Supervisor restarts it).
 pub fn ha_update(slug: &str) -> String {
     format!("ha addons update {}\n", q(slug))
