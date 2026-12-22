@@ -1031,12 +1031,32 @@ fn rollback_never_undoes_flynns_words_or_marks() {
         .unwrap_err();
     assert!(first_problem(&r).contains("Flynn's own edit"), "{r:?}");
     // back to his own version: allowed, and his pin, star and receipt stay
-    t.run(json!([{"op":"rollback_article","id":id,"to":3,"expected_version":t.v(&id)}]));
+    // (he does it himself: the article is pinned, so CDX-016 keeps an agent
+    // from changing its body)
+    t.run_owner(json!([{"op":"rollback_article","id":id,"to":3,"expected_version":t.v(&id)}]));
     let it = t.item(&id);
     assert_eq!(it.fields["body"], "his words");
     assert_eq!(it.fields["pinned"], true);
     assert_eq!(it.fields["favorite"], true);
     assert!(it.fields.get("reviewed").is_some());
+}
+
+/// FT-1553: a rollback that would change a pinned article's body is an
+/// agent's write like any other (CDX-016).
+#[test]
+fn an_agent_cannot_roll_back_a_pinned_article() {
+    let t = boot();
+    let id = t.article(json!({"title":"Rules","body":"one"}));
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"two"}}]));
+    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":true}}]));
+    let version = t.item(&id).version;
+    let r =
+        t.refused(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]));
+    assert!(first_problem(&r).contains("CDX-016"), "{r:?}");
+    assert_eq!(r.problems[0].path, "/ops/0/set/body", "{r:?}");
+    let it = t.item(&id);
+    assert_eq!(it.fields["body"], "two");
+    assert_eq!(it.version, version);
 }
 
 #[test]

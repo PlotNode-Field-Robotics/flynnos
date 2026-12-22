@@ -55,7 +55,7 @@ A `words` article keeps what the owner said, word for word. Its text is stored a
 ## Other limits
 
 - A tag that is not on the starter list or on another article is new, and a new tag needs a `reason` unless the owner adds it (rule `CDX-001`).
-- Only the owner changes the `title`, `body` or `type` of a pinned article, or voids it (rule `CDX-016`). An agent can still write its notes, claims, tags and files, but cannot roll it back to a different title, body or type.
+- Only the owner changes the `title`, `body` or `type` of a pinned article, or voids it (rule `CDX-016`). An agent can still write its notes, claims, tags and files. An agent's rollback of a pinned article that would change its title, body or type is refused too.
 - Only the owner pins or unpins an article (rule `CDX-002`). The brief lists each pinned article with who last changed it, and clips the body to 1500 characters.
 - A file attached again under the same name becomes a new version. A file of 1 MiB or more keeps only its last five versions, and `prune_files` removes the older ones. Smaller files keep every version.
 - Rolling an article back restores its fields, not its files. A file detached or pruned since stays gone.

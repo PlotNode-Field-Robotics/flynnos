@@ -84,7 +84,8 @@ fn is_words(it: &ItemState) -> bool {
 
 /// CDX-016: a pinned article is read as Flynn's standing instructions, so
 /// only Flynn rewrites what the brief serves (title, body), retypes it or
-/// voids it (FT-1553). Its notes, claims, tags and files stay open.
+/// voids it (FT-1553). An agent's rollback or undo that would change one of
+/// these is refused too. Its notes, claims, tags and files stay open.
 pub const CDX_016: Rule = Rule {
     id: "CDX-016",
     rev: 1,
