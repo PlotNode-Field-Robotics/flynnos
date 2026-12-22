@@ -64,6 +64,8 @@ with sync_playwright() as p:
         expect('vitals lists export problem flags', 'flynnosdok' in rows and 'sea backup staleproblem' in rows, rows)
         head, notes = texts('overview', 'fo=dead', 'flynnos-header h1', 'flynnos-notices .n b')
         expect('dead export is not all clear', 'Everything is running.' not in head and 'FlynnOS status not reporting' in notes, (head, notes))
+        head, notes = texts('overview', 'fo=unk', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('unknown problem flag is not all clear', 'Everything is running.' not in head and 'FlynnOS status partly unknown' in notes, (head, notes))
     b.close()
 if errors:
     print('\n'.join(sorted(set(errors)))); sys.exit(1)

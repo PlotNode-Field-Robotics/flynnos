@@ -265,7 +265,7 @@ function notices(h, cfg) {
   const dead = fo.filter((k) => h.states[k].state === 'unavailable');
   if (dead.length) out.push({ lvl: 'warn', t: 'FlynnOS status not reporting', s: `Unavailable: ${dead.map((k) => flynnosName(h, k)).join(', ')}`, cat: 'system' });
   const unk = fo.filter((k) => h.states[k].state !== 'on' && h.states[k].state !== 'off' && h.states[k].state !== 'unavailable');
-  if (unk.length) out.push({ lvl: 'info', t: 'FlynnOS status partly unknown', s: `Unknown: ${unk.map((k) => flynnosName(h, k)).join(', ')}`, cat: 'system' });
+  if (unk.length) out.push({ lvl: 'warn', t: 'FlynnOS status partly unknown', s: `Unknown: ${unk.map((k) => flynnosName(h, k)).join(', ')}`, cat: 'system' });
   const w = S(h, 'binary_sensor.eero_wan_status'); if (w && w.state === 'off') out.push({ lvl: 'bad', t: 'Internet (eero WAN) is down', s: 'The house runs offline until it returns', cat: 'network' });
   if (w && gone(w)) out.push({ lvl: 'warn', t: 'Internet (eero WAN) status unknown', s: 'The eero WAN sensor is not reporting', cat: 'network' });
   const eh = eeroHealth(h); if (eh) eh.bad.forEach((n) => out.push({ lvl: 'warn', t: `eero ${n.name} is ${n.tag.toLowerCase()}`, s: `${eh.online} of ${eh.total} eeros online; its devices show as last seen`, cat: 'network' }));

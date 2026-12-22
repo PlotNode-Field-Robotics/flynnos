@@ -51,10 +51,11 @@ export function states({ topo = false, down = false, dis = false, red = false, e
   if (eg4gone) Object.keys(S).filter((k) => /\.eg4_/.test(k)).forEach((k) => { S[k].state = 'unavailable'; });
   if (wangone) S['binary_sensor.eero_wan_status'].state = 'unavailable';
   /* FlynnOS status export, ids as HA makes them from device "ARCADE FlynnOS" + entity name
-   * (crates/flynnos-ha-export/src/entities.rs). fo = 'stale': one stale backup; 'dead': exporter gone. */
+   * (crates/flynnos-ha-export/src/entities.rs). fo = 'stale': one stale backup; 'dead': exporter gone,
+   * 'unk': one problem flag is unknown, the rest are off. */
   if (fo) {
     [['flynnosd_problem', 'flynnosd problem'], ['sea_backup_stale', 'sea backup stale'], ['something_is_down', 'Something is down']].forEach(([id, name]) => {
-      add(`binary_sensor.arcade_flynnos_${id}`, fo === 'dead' ? 'unavailable' : id === 'sea_backup_stale' ? 'on' : 'off', { device_class: 'problem', friendly_name: 'ARCADE FlynnOS ' + name });
+      add(`binary_sensor.arcade_flynnos_${id}`, fo === 'dead' ? 'unavailable' : id !== 'sea_backup_stale' ? 'off' : fo === 'unk' ? 'unknown' : 'on', { device_class: 'problem', friendly_name: 'ARCADE FlynnOS ' + name });
     });
   }
   return S;
