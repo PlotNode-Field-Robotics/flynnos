@@ -150,7 +150,7 @@ fn a_silent_unit_is_detected_as_stale() {
         Duration::from_secs(1),
     );
     assert_eq!(end, LinkEnd::Stale);
-    engine.disconnected();
+    engine.disconnected(&end);
     assert!(!engine.is_online());
     assert_eq!(
         engine.sink().last("ecoflow_reader/ecoflow_delta_pro/link"),
