@@ -53,6 +53,22 @@ pub fn append_line(path: &Path, value: &impl serde::Serialize) -> std::io::Resul
     f.write_all(&line)
 }
 
+/// Append several lines with one open and one write: all of them or (on an
+/// error) possibly none; never half a line.
+pub fn append_lines<T: serde::Serialize>(path: &Path, values: &[T]) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    for v in values {
+        buf.extend(serde_json::to_vec(v).map_err(std::io::Error::other)?);
+        buf.push(b'\n');
+    }
+    let mut f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(&buf)
+}
+
 /// Read a whole small file, refusing one over `max` bytes or one that is not
 /// a regular file (a link is not followed).
 pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {

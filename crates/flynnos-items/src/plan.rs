@@ -778,12 +778,20 @@ pub use crate::gem::OPS;
 /// answered with how to comment, and the others are applied by the server
 /// (`apply` inline ops, `plan` for a device, the owner's words, undo).
 #[cfg(test)]
-const OUTSIDE_THE_PARSER: [&str; 5] = ["comment", "confirm_words", "device", "mark_seen", "undo"];
+const OUTSIDE_THE_PARSER: [&str; 7] = [
+    "comment",
+    "confirm_words",
+    "device",
+    "kora_miss",
+    "kora_score",
+    "mark_seen",
+    "undo",
+];
 /// Ops the plan parser does not take but the tools do (FT-638): named in the
 /// unknown-op hint so the list is whole.
 /// FT-759: a resolution is one of a few words; the reason goes in a comment.
 const RESOLUTION_HINT: &str = "resolution is one word: done, wont_do, duplicate or obsolete (at most 200 characters); put the reason in a comment, not here";
-const OP_NAMES_ELSEWHERE: &str = "comment (its own call), undo, confirm_words and mark_seen (apply, alone), device (plan, alone)";
+const OP_NAMES_ELSEWHERE: &str = "comment (its own call), undo, confirm_words and mark_seen (apply, alone), device, kora_score and kora_miss (plan, alone)";
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, unvoid, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [

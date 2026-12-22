@@ -1,6 +1,6 @@
-# Starter playbook: alpine_pkg_missing (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); its unrelated confirm check was dropped.
+# Starter playbook: alpine_pkg_missing (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); its unrelated confirm check was dropped. Source is journal (FT-1383): an Alpine system log line reaches Tentacle through the journal; nothing gives it as app.
 [playbook.alpine_pkg_missing]
-match     = { source = "app", template = "*unable to select packages*" }
+match     = { source = "journal", template = "*unable to select packages*" }
 severity  = "normal"
 explain   = "Alpine apk cannot find a package the system asks for: {message}"
 remedy    = ["record:alpine_pkg_missing"]

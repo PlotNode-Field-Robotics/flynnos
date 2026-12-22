@@ -115,6 +115,8 @@ pub struct Sink {
     budget: Budget,
     /// Events lost because the pipeline queue was full.
     pub queue_full: Arc<AtomicU64>,
+    /// Has this collector read anything or polled well at least once?
+    worked: AtomicBool,
 }
 
 impl Sink {
@@ -136,7 +138,14 @@ impl Sink {
             states,
             budget: Budget::new(per_min, now_ms()),
             queue_full,
+            worked: AtomicBool::new(false),
         }
+    }
+
+    /// Has the collector worked at least once since the Tentacle started?
+    /// A program that was there and is gone is not "not present" (FT-1385).
+    pub fn has_worked(&self) -> bool {
+        self.worked.load(Ordering::Relaxed)
     }
 
     /// The device id, for building events.
@@ -191,16 +200,19 @@ impl Sink {
             event,
             cursor,
         }) {
-            Ok(()) => self.update(|s| {
-                s.ok = true;
-                s.last_event_ms = Some(now);
-                if s.error
-                    .as_deref()
-                    .is_some_and(|e| !e.starts_with("over budget"))
-                {
-                    s.error = None;
-                }
-            }),
+            Ok(()) => {
+                self.worked.store(true, Ordering::Relaxed);
+                self.update(|s| {
+                    s.ok = true;
+                    s.last_event_ms = Some(now);
+                    if s.error
+                        .as_deref()
+                        .is_some_and(|e| !e.starts_with("over budget"))
+                    {
+                        s.error = None;
+                    }
+                })
+            }
             Err(TrySendError::Full(_)) => {
                 self.queue_full.fetch_add(1, Ordering::Relaxed);
             }
@@ -219,6 +231,7 @@ impl Sink {
 
     /// Mark the collector healthy.
     pub fn set_ok(&self) {
+        self.worked.store(true, Ordering::Relaxed);
         self.update(|s| {
             s.ok = true;
             s.error = None;
@@ -253,6 +266,25 @@ impl Sink {
             });
             f(s);
         }
+    }
+}
+
+/// Does this error say the program the collector reads from is not installed
+/// (`util::run_cmd`'s "cannot start: entity not found")? Such a collector has
+/// nothing to read on this machine: it is idle ("not present"), not stalled
+/// (FT-1385), and is not restarted by a plan.
+pub fn not_present(err: &str) -> bool {
+    err.contains("cannot start: entity not found")
+}
+
+/// Mark the collector from its error: idle when the program is not installed
+/// and never was (it has not worked since the start), failing otherwise: a
+/// collector that worked and then lost its program is stalled, as before.
+fn note_failure(sink: &Sink, err: &str) {
+    if not_present(err) && !sink.has_worked() {
+        sink.set_idle(&format!("not present: {err}"));
+    } else {
+        sink.set_error(err);
     }
 }
 
@@ -311,7 +343,7 @@ impl<P: Poll> Collector for Polled<P> {
                     Some(why) => sink.set_idle(&why),
                     None => sink.set_ok(),
                 },
-                Err(e) => sink.set_error(&e),
+                Err(e) => note_failure(sink, &e),
             }
             if !sink.sleep(self.0.interval()) {
                 return Ok(());
@@ -334,7 +366,7 @@ pub fn spawn(
                 match c.run(&mut sink) {
                     Ok(()) => return,
                     Err(e) => {
-                        sink.set_error(&e);
+                        note_failure(&sink, &e);
                         if !sink.sleep(pause) {
                             return;
                         }

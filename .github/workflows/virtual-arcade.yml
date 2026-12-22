@@ -59,7 +59,12 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    # The release build of the whole workspace takes about 31 minutes on this
+    # runner (measured 12-21: 31 min cold, 30 min with a full cargo cache of the
+    # dependencies, 32 min with lld, so neither helps: the time is the workspace's
+    # own crates and its 200+ test executables). It passed the old 30 minute
+    # limit by 12-20 and every night was cancelled from 12-17 on.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -77,8 +82,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/bin:/out" \
-            -v "$GITHUB_WORKSPACE/arcade:/arcade:ro" "$BASE_BOOKWORM" /arcade/build-in-bookworm.sh /src /out 2>&1 | tail -n 25
-          file "$RUNNER_TEMP/bin/soak" | tee /dev/stderr | grep -q 'ARM aarch64'
+            -v "$GITHUB_WORKSPACE/arcade:/arcade:ro" "$BASE_BOOKWORM" /arcade/build-in-bookworm.sh /src /out 2>&1
+          kind=$(file "$RUNNER_TEMP/bin/soak"); echo "$kind"
+          grep -q 'ARM aarch64' <<<"$kind"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,6 +1,6 @@
-# Starter playbook: alpine_repo_unreachable (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); the draft matched one test address, so the match is the repository path, and only warnings and worse.
+# Starter playbook: alpine_repo_unreachable (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); the draft matched one test address, so the match is the repository path, and only a warning or worse, or a line that names a problem. Source is journal (FT-1383): Tentacle reads no log files, an Alpine box or container reaches it through the journal, and a container log line carries no level of its own, so the words as well as the severity tell a failure from the success lines.
 [playbook.alpine_repo_unreachable]
-match     = { source = "app", template = "*/alpine/v*/*", min_severity = "warning" }
+match     = { source = "journal", template = "*/alpine/v*/*", any = [ { min_severity = "warning" }, { words = ["warning|error|fail|unreachable|unavailable|timed out|timeout|refused|no route|temporary"] } ] }
 severity  = "normal"
 explain   = "The Alpine package mirror did not answer, so apk cannot update: {message}"
 remedy    = ["record:alpine_repo_unreachable"]

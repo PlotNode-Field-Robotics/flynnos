@@ -329,7 +329,8 @@ fn build_collectors(
                     cfg.proc_root.clone(),
                     secs(c.packages.interval_s, 6 * 3600),
                 )
-                .with_facts(facts),
+                .with_facts(facts)
+                .with_memory(state_dir.join("packages.facts")),
             )),
             c.packages.max_events_per_min,
         ));
