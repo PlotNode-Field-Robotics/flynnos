@@ -1,40 +1,40 @@
 ---
 id: flynnos migrate
 kind: command
-summary: Make the one settings file, flynnos.toml, out of the old flynnosd.toml and Mac settings files
+summary: Make the one settings file, flynnos.toml, out of the old flynnosd.toml
 spec_hash: 3a498d07d8a4fd14
 ---
 
 # flynnos migrate
 
-FlynnOS used to keep its settings in two places: `flynnosd.toml` on ARCADE and a settings file on the Mac. The new way is one file, `flynnos.toml`, that makes both. You use these commands once, to move over. `flynnos migrate` only reads the old files and prints a new `flynnos.toml` (or writes it where you say). `flynnos config migrate` is the real move on ARCADE: it writes `flynnos.toml` next to the live `flynnosd.toml`, keeps a copy of the old file, and can undo it.
+FlynnOS used to keep its settings in a hand-edited `flynnosd.toml` on ARCADE. The new way is one file, `flynnos.toml`, that makes it. You use these commands once, to move over. `flynnos migrate` only reads the old file and prints a new `flynnos.toml` (or writes it where you say). `flynnos config migrate` is the real move on ARCADE: it writes `flynnos.toml` next to the live `flynnosd.toml`, keeps a copy of the old file, and can undo it.
 
-Nothing here edits your old files or restarts anything. Even so, treat the new file as important from the moment it exists: after the move, changes go through `flynnos apply` ([flynnos apply](../command/flynnos_apply.md)), which overwrites `flynnosd.toml` from `flynnos.toml`. Hand edits to `flynnosd.toml` after that are lost.
+Nothing here edits your old file or restarts anything. Even so, treat the new file as important from the moment it exists: after the move, changes go through `flynnos apply` ([flynnos apply](../command/flynnos_apply.md)), which overwrites `flynnosd.toml` from `flynnos.toml`. Hand edits to `flynnosd.toml` after that are lost.
 
-Comments in the old files do not carry over. Settings that name a secret file keep the file name; the secret itself is never in either file.
+Comments in the old file do not carry over. Settings that name a secret file keep the file name; the secret itself is never in either file.
 
 ## Commands
 
 ### flynnos migrate
-<!-- gem: cli/flynnos migrate | eacff04d52f03440 -->
+<!-- gem: cli/flynnos migrate | 95e4a6a6844bb127 -->
 
-Use: `flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]`
+Use: `flynnos migrate [--flynnosd FILE] [--out FILE] [--force]`
 
-Reads today's `flynnosd.toml` and the Mac's settings file and turns them into a starting `flynnos.toml`.
+Reads today's `flynnosd.toml` and turns it into a starting `flynnos.toml`.
 
-Changes: nothing, unless you give `--out`; then it writes that one new file. The old files are never touched.
+Changes: nothing, unless you give `--out`; then it writes that one new file. The old file is never touched.
 
-Each key goes to its place. `time_zone` goes under `[home]`, `[[device]]` stays, and every other `flynnosd.toml` key goes under `[service]`. `[connectors]` and `[portal]` from the Mac file are kept. With both files it adds `[machine.arcade]` and `[machine.mac]`, so each machine writes only its own file. The new text is parsed and checked before it is shown, and the start of the file says it was made by `flynnos migrate`.
+Each key goes to its place. `time_zone` goes under `[home]`, `[[device]]` stays, and every other `flynnosd.toml` key goes under `[service]`. The new text is parsed and checked before it is shown, and the start of the file says it was made by `flynnos migrate`.
 
-It reads the files named by `--flynnosd` and `--portal`. Without them, it reads the config dir's `flynnosd.toml` and the Mac settings file if they exist, and carries on quietly without one that does not. A file you name that cannot be read is an error. With neither file it stops: nothing to read. It refuses a Mac file that already looks like a `flynnos.toml` (it has `schema`, `home`, `service`, `device` or `machine`), and one with a key it has no place for.
+It reads the file named by `--flynnosd`, else the config dir's `flynnosd.toml`. A file you name that cannot be read is an error. With no file it stops: nothing to read. A key the service does not know is refused.
 
 It does not yet read the ssh keys file, the Claude desktop JSON or the service unit.
 
 With no `--out` it prints the new file. With `--out` it writes the file (readable only by you) and prints `wrote FILE; preview what it would generate with flynnos apply --dry-run`. It refuses a path under `/etc/flynnos`: use `flynnos config migrate` there. It refuses a file that exists unless you add `--force`.
 
 ```
-flynnos migrate --flynnosd /etc/flynnos/flynnosd.toml --portal ~/.config/flynnos/flynnos.toml --out flynnos.toml
-flynnos migrate --portal old.toml
+flynnos migrate --flynnosd /etc/flynnos/flynnosd.toml --out flynnos.toml
+flynnos migrate --flynnosd old.toml
 ```
 
 ### flynnos config migrate
@@ -77,19 +77,6 @@ For `flynnos migrate` the default is the one in the config dir, if there is one.
 flynnos migrate --flynnosd ./old-flynnosd.toml
 ```
 
-### --portal
-<!-- gem: cli/flynnos --portal | 03937999ed1a97c7 -->
-
-Use: `--portal` FILE: migrate, the PORTAL flynnos.toml to read
-
-For `migrate`: the Mac's settings file (the PORTAL `flynnos.toml`) to read.
-
-The default is `$FLYNNOS_CONFIG`, else `$XDG_CONFIG_HOME/flynnos/flynnos.toml`, else `~/.config/flynnos/flynnos.toml`, if that file exists. A file named here that cannot be read is an error.
-
-```
-flynnos migrate --portal ~/.config/flynnos/flynnos.toml
-```
-
 ### --out
 <!-- gem: cli/flynnos --out | 3e73206917870e07 -->
 
@@ -100,7 +87,7 @@ Where to write the new `flynnos.toml`.
 For `flynnos migrate`, without it the new file is printed and nothing is written; with it the file is written there, and a file that already exists is refused unless you add `--force`. A path under `/etc/flynnos` is refused: use `flynnos config migrate`. For `flynnos config migrate` the default is the usual `flynnos.toml` place, and an existing file is never replaced, even with `--force`.
 
 ```
-flynnos migrate --portal old.toml --out flynnos.toml
+flynnos migrate --flynnosd old.toml --out flynnos.toml
 ```
 
 ### --force
@@ -113,7 +100,7 @@ For `migrate`: lets `--out` replace a file that already exists.
 Be careful: the old file is gone afterwards, with no copy. Keep your own copy of a `flynnos.toml` you have edited by hand. It has no effect on `config migrate`, which never replaces a file.
 
 ```
-flynnos migrate --portal old.toml --out flynnos.toml --force
+flynnos migrate --flynnosd old.toml --out flynnos.toml --force
 ```
 
 ### --undo

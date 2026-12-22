@@ -1,11 +1,10 @@
-//! `flynnos migrate`: today's files become a starting `flynnos.toml`.
+//! `flynnos migrate`: today's `flynnosd.toml` becomes a starting
+//! `flynnos.toml`.
 //!
-//! Reads ARCADE's `flynnosd.toml` and the Mac's PORTAL `flynnos.toml`
-//! (either or both), moves each key to its place, and checks that the result
-//! resolves. With both given it adds `[machine.arcade]` and `[machine.mac]`
-//! so each machine generates only its own file. Comments in the old files do
-//! not carry over (the new file starts with its own). Nothing is written
-//! here: the caller decides where the text goes.
+//! Reads ARCADE's `flynnosd.toml`, moves each key to its place, and checks
+//! that the result resolves. Comments in the old file do not carry over (the
+//! new file starts with its own). Nothing is written here: the caller decides
+//! where the text goes.
 //!
 //! Not read yet (phase 2): ARCADE's `authorized_keys` forced commands, the
 //! Claude desktop app's JSON, and the systemd unit.
@@ -16,11 +15,10 @@ use crate::store;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
-/// The old files' text; either may be missing.
+/// The old file's text; missing when there is none.
 #[derive(Clone, Debug, Default)]
 pub struct Sources {
     pub flynnosd: Option<String>,
-    pub portal: Option<String>,
 }
 
 pub fn migrate(src: &Sources) -> Result<String, Problem> {
@@ -28,74 +26,45 @@ pub fn migrate(src: &Sources) -> Result<String, Problem> {
 }
 
 /// `migrate`, and with `machine` set (ARCADE, from one flynnosd.toml) the
-/// file declares `[machine.NAME] runs = ["flynnosd"]`, so that machine
-/// generates flynnosd.toml only and never a portal.toml.
+/// file declares `[machine.NAME] runs = ["flynnosd"]`.
 pub fn migrate_for(src: &Sources, machine: Option<&str>) -> Result<String, Problem> {
-    if src.flynnosd.is_none() && src.portal.is_none() {
+    let Some(text) = &src.flynnosd else {
         return Err(problem(
             "migrate",
-            "nothing to read: give a flynnosd.toml (--flynnosd) or a PORTAL flynnos.toml (--portal)",
+            "nothing to read: give a flynnosd.toml (--flynnosd)",
         ));
-    }
+    };
     let mut root = Table::new();
     root.insert(
         "schema".into(),
         Value::Integer(crate::model::SCHEMA_VERSION),
     );
-    if let Some(text) = &src.flynnosd {
-        flynnosd::config::Config::parse(text)
-            .map_err(|e| problem("flynnosd.toml", e.to_string()))?;
-        let old: Table = text
-            .parse()
-            .map_err(|e: toml::de::Error| problem("flynnosd.toml", e.to_string()))?;
-        let mut service = Table::new();
-        for (k, v) in old {
-            match k.as_str() {
-                "time_zone" => {
-                    let mut h = Table::new();
-                    h.insert("time_zone".into(), v);
-                    root.insert("home".into(), Value::Table(h));
-                }
-                "device" => {
-                    root.insert("device".into(), v);
-                }
-                // every other key flynnosd's own parser just accepted (above)
-                // moves under [service] untouched: no list here to drift
-                _ => {
-                    service.insert(k, v);
-                }
+    flynnosd::config::Config::parse(text).map_err(|e| problem("flynnosd.toml", e.to_string()))?;
+    let old: Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| problem("flynnosd.toml", e.to_string()))?;
+    let mut service = Table::new();
+    for (k, v) in old {
+        match k.as_str() {
+            "time_zone" => {
+                let mut h = Table::new();
+                h.insert("time_zone".into(), v);
+                root.insert("home".into(), Value::Table(h));
             }
-        }
-        if !service.is_empty() {
-            root.insert("service".into(), Value::Table(service));
-        }
-    }
-    if let Some(text) = &src.portal {
-        portal_live::config::parse(text, None).map_err(|e| problem("portal flynnos.toml", e))?;
-        let old: Table = text
-            .parse()
-            .map_err(|e: toml::de::Error| problem("portal flynnos.toml", e.to_string()))?;
-        for (k, v) in old {
-            match k.as_str() {
-                "connectors" | "portal" => {
-                    root.insert(k, v);
-                }
-                "schema" | "home" | "service" | "device" | "machine" => {
-                    return Err(problem(
-                        "portal flynnos.toml",
-                        format!("already has `{k}`: this looks like a flynnos.toml already"),
-                    ));
-                }
-                other => {
-                    return Err(problem(
-                        "portal flynnos.toml",
-                        format!("`{other}` has no place in the new file; move it by hand first"),
-                    ));
-                }
+            "device" => {
+                root.insert("device".into(), v);
+            }
+            // every other key flynnosd's own parser just accepted (above)
+            // moves under [service] untouched: no list here to drift
+            _ => {
+                service.insert(k, v);
             }
         }
     }
-    if let (Some(name), None) = (machine, &src.portal) {
+    if !service.is_empty() {
+        root.insert("service".into(), Value::Table(service));
+    }
+    if let Some(name) = machine {
         if !crate::model::valid_machine(name) {
             return Err(problem(
                 "machine",
@@ -109,18 +78,6 @@ pub fn migrate_for(src: &Sources, machine: Option<&str>) -> Result<String, Probl
         );
         let mut machines = Table::new();
         machines.insert(name.into(), Value::Table(m));
-        root.insert("machine".into(), Value::Table(machines));
-    }
-    if src.flynnosd.is_some() && src.portal.is_some() {
-        let mut machines = Table::new();
-        for (name, comp) in [("arcade", "flynnosd"), ("mac", "portal")] {
-            let mut m = Table::new();
-            m.insert(
-                "runs".into(),
-                Value::Array(vec![Value::String(comp.into())]),
-            );
-            machines.insert(name.into(), Value::Table(m));
-        }
         root.insert("machine".into(), Value::Table(machines));
     }
     let body = toml::to_string(&root).map_err(|e| problem("migrate", e.to_string()))?;
@@ -253,7 +210,6 @@ pub fn install(job: &MigrateJob<'_>) -> Result<String, String> {
     let text = migrate_for(
         &Sources {
             flynnosd: Some(old.clone()),
-            portal: None,
         },
         Some(job.machine),
     )

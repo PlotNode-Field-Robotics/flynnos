@@ -152,8 +152,8 @@ Who can reach what:
 **Key restriction (F-031 #3).** The Claude app's SSH key on the owner's
 account is limited in `authorized_keys` to `restrict` and a forced command
 that runs `flynnos-mcp` and nothing else, so a leaked copy of that key gives
-stdio MCP as that key's agent, never a shell. The same pattern holds for
-PORTAL's key (`docs/portal-live.md`), which also fixes the writer's identity.
+stdio MCP as that key's agent, never a shell. The forced command also
+fixes the writer's identity.
 
 **Accepted risk: Claude with root on ARCADE** (owner's decision, 2026-12-06).
 Claude's `claude` account has full sudo, so a shell-level Claude can read the

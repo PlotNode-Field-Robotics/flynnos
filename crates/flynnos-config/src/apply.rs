@@ -26,7 +26,6 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Targets {
     pub flynnosd: PathBuf,
-    pub portal: PathBuf,
 }
 
 /// Everything one run needs to know about this machine.
@@ -631,7 +630,7 @@ pub fn try_left(env: &Env, now: i64) -> Option<(u32, i64)> {
 }
 
 /// The systemd units to restart after a change, when the caller asked for a
-/// restart: flynnosd if its file was written. (Reload needs nothing here:
+/// restart: flynnosd if its file was written. (Nothing else is needed here:
 /// flynnosd notices `[remote.client]` edits by itself; the plan says which
 /// lines need a restart.)
 pub fn units_to_restart(written: &[PathBuf], targets: &Targets) -> Vec<&'static str> {
