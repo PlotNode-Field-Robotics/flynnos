@@ -906,16 +906,17 @@ fn families() {
     // two lines joins as before, the carry judge being the narrow one so the
     // wide judge cannot keep the next line visible; (4) a few 4 to 8 character
     // upper-case-and-digit lines (`ZQ7VK2MT rest`, `FA8K`) that follow a long
-    // token and join with it now read `<secret>`. `dashed` did not move. The first, second and fourth were re-blessed again for
-    // FT-1337, FT-1386, FT-1406: random tokens of 32 or more characters a hair
-    // under the identifier line now go (see `near_random`); only random-alphabet
-    // tokens flipped, nothing became visible.
+    // token and join with it now read `<secret>`. `dashed` did not move. All five were re-blessed again for FT-1337, FT-1386,
+    // FT-1406 (the new random-token rule, see `near_random`): 2182 of the checks of
+    // `looks_secret` here went from false to true and none from true to false;
+    // every changed scrub output went from visible to `<secret>` (the summary is in
+    // `kill_scrub.rs`).
     let want: [u64; 5] = [
-        0xb8ff_1277_9ffb_4428,
-        0xc082_e93a_03c4_7dd1,
-        0x8bcf_bcfa_83f7_3766,
-        0xd321_1a15_6fbd_c967,
-        0x4d65_48c3_d7b5_becb,
+        0xf3ea_9725_4d5d_9feb,
+        0x3c3b_1e3e_89cf_7344,
+        0xc861_7524_a813_2e6d,
+        0x4e43_a9e9_acae_fcab,
+        0xc7df_2d77_dca9_fd64,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
 }

@@ -51,7 +51,7 @@ fn prose_after_a_cue_word_and_a_colon_stays() {
         // No separator after the words.
         "token expired for session mZvFBZuzyCOOBTIrf5Wuhvwiq ok",
         // More than three words between the cue and the colon.
-        "secret that was found by the scanner in: mZvFBZuzyCOOBTIrf5WuhvwiqhfzagJc4gk ok",
+        "secret that was found by the scanner in: ExampleServiceConfigurationLoader2026Handler ok",
     ] {
         assert_eq!(one(line), line, "{line:?}");
     }

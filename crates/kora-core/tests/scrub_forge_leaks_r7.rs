@@ -133,6 +133,10 @@ fn random_tokens_just_under_the_identifier_line_go() {
         "HbE_i8m_uGDZthwrYSRJBZFMWEJQYU6rce",
         "rMpMeJOIXOImhonw3SYR1k97mnyyxgOhpgo",
         "OTCykhawuzzvOzjkvfzyFLSZ-RqFT2YX0o",
+        // A random token is a secret even when a cue and prose stand in front
+        // of it (it was kept here once as a judgment call, FT-1337).
+        "mZvFBZuzyCOOBTIrf5WuhvwiqhfzagJc4gk",
+        "hgwu-auGAEMRUDjahoyrk8GJanLlKuZyuyW",
     ] {
         for line in [
             format!("worker pid=7 cache key {tok} not found"),
@@ -180,11 +184,130 @@ fn near_misses_stay_visible() {
         "etag sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ok"
     );
     assert_eq!(
-        one("secret that was found by the scanner in: mZvFBZuzyCOOBTIrf5WuhvwiqhfzagJc4gk ok"),
-        "secret that was found by the scanner in: mZvFBZuzyCOOBTIrf5WuhvwiqhfzagJc4gk ok"
+        one(
+            "secret that was found by the scanner in: ExampleServiceConfigurationLoader2026Handler ok"
+        ),
+        "secret that was found by the scanner in: ExampleServiceConfigurationLoader2026Handler ok"
     );
     assert_eq!(
         one("loader ExampleServiceConfigurationLoaderHandler started"),
         "loader ExampleServiceConfigurationLoaderHandler started"
     );
+}
+
+/// FT-1386, small-alphabet random tokens: small letters (or capitals) and
+/// digits only, 32 to 48 characters, read as identifiers one time in seven
+/// and leaked. Digits spread in four or more runs mark them.
+#[test]
+fn random_letters_and_digits_go() {
+    for tok in [
+        "avsyeefnpaxx3i4iyljtopmk9my4f0dggc6q",
+        "u8jkbh6axextn8jpigu5geyqthw45h97pw3wf",
+        "88dhv1qytqanndeoldx83g87dsig0ohegeyci29bs",
+        "cydh8792athuh38dgoojvlyx1m47i3zc6igzglgm7wz",
+        "3cbkin8zzvnqoi5szuucemxhdd1m5e4eh",
+        "yexgw5wpiedkwscke96dsvpetlo5ony2ug07usjr3",
+        "GSV4SSEU8YZK4EIXJBTJZXEFYLZV8PWDL4EDXJ8ZWT1BUWF6",
+        "ICSBSE7BWOVCEGYUJDCPSZ7RJAMTC3YSGXIT43BV",
+    ] {
+        for line in [
+            format!("worker pid=7 cache key {tok} not found"),
+            format!("got {tok}"),
+            format!("id {tok}@x ok"),
+        ] {
+            gone(&line, &[tok]);
+        }
+    }
+}
+
+/// A random-looking piece of a path before an AWS id does not hide the id's
+/// start: the id still goes as an id (the prefix inside a token is only
+/// skipped when it stands in the middle of a word, FT-1351).
+#[test]
+fn aws_id_after_a_random_path_piece_still_goes() {
+    for line in [
+        "path /srv/Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5Ao/AKIAIOSFODNN7EXAMPLE end",
+        "s3://Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5Ao/AKIAIOSFODNN7EXAMPLE",
+        "see Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5Ao=AKIAIOSFODNN7EXAMPLE",
+    ] {
+        let out = gone(line, &["AKIAIOSFODNN7EXAMPLE"]);
+        assert!(!out.contains("IOSFODNN7"), "{out}");
+    }
+}
+
+/// A line of nothing but a repeated prefix is handled in one pass over the
+/// token, not one pass per prefix, and stays a line (no panic, no change of
+/// length class).
+#[test]
+fn a_hostile_line_of_prefixes_is_fast() {
+    let line = "AKIA".repeat(4000);
+    let start = std::time::Instant::now();
+    let out = one(&line);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert!(!out.is_empty());
+    let line = format!("x{}", "ANPA1".repeat(3000));
+    let start = std::time::Instant::now();
+    one(&line);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// Long realistic names must all stay visible under the random-token bands:
+/// unit, pod and package names, java classes, camel-case type names, IOKit
+/// and Apple framework names.
+#[test]
+fn long_real_names_stay_visible() {
+    let names = [
+        "org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration",
+        "com.example.service.ConfigurationPropertiesBindingPostProcessor",
+        "org.apache.catalina.core.StandardContextValve",
+        "java.util.concurrent.ThreadPoolExecutor$Worker",
+        "ExampleServiceConfigurationLoaderHandler2026",
+        "IOUSBHostInterface",
+        "IOUSBHostDevicePortDriverUserClient",
+        "AppleUSBHostPortSuperSpeedPlusController",
+        "IOPlatformExpertDeviceCoreAudioDriverV2",
+        "com.apple.driver.AppleIntelFramebufferController",
+        "systemd-udev-settle.service",
+        "systemd-tmpfiles-setup-dev-early.service",
+        "systemd-networkd-wait-online@enp3s0.service",
+        "kubernetes-dashboard-metrics-scraper-7bc864c59",
+        "coredns-565d847f94-x7k2p",
+        "ingress-nginx-controller-admission-webhook",
+        "prometheus-kube-state-metrics-6d5f9c8b7f-abcde",
+        "cert-manager-cainjector-5d8f9c7d9b-q4w8z",
+        "nvidiapersistencedcontainerruntimehook",
+        "python3-cryptography-42.0.5-1.fc39.x86_64",
+        "libreoffice-writer-7.6.4.1-2.fc39.aarch64",
+        "linux-image-6.1.0-18-cloud-arm64-unsigned",
+        "kube-system/kube-proxy-ds-amd64-lq8xh",
+        "NetworkManagerWaitOnlineServiceStartupTimeout",
+        "HomeAssistantCoreIntegrationConfigEntryLoader",
+        "ConfigurationPropertiesBindingPostProcessorV3",
+        "DefaultAuthenticationEventPublisherFactoryBean",
+        "AbstractAutowireCapableBeanFactoryInstantiator",
+        "TemperatureSensorCalibrationOffsetCelsiusValue",
+        "SessionStorageManagerBackupWorkerQueueCache2",
+        "docker-compose-service-jellyfin-media-server-1",
+        "org.eclipse.jetty.server.handler.ContextHandler",
+        "io.netty.channel.nio.NioEventLoopGroupFactory",
+        "org.hibernate.engine.jdbc.spi.SqlExceptionHelper",
+        "libgstreamer-plugins-bad1.0-0-1.22.9-1",
+        "linux-modules-extra-6.5.0-14-generic-hwe-22.04",
+        "com.google.common.util.concurrent.AbstractFuture",
+        "sonarr-radarr-prowlarr-indexer-sync-worker-3",
+        "mosquitto-zigbee2mqtt-bridge-availability-topic",
+        "home-assistant-supervisor-addon-matter-server",
+        "ReadWriteLockReentrantAccessControlListManager",
+        "EndpointSecurityClientAuthorizationHandlerImpl",
+        "UserNotificationsPersistentStoreCoordinator3",
+        "XPCServiceConnectionInterruptionHandlerBlock",
+        "AVAudioEngineConfigurationChangeNotification",
+        "CoreBluetoothPeripheralManagerStateRestoration",
+        "kubelet-serving-csr-approver-controller-manager",
+    ];
+    assert!(names.len() >= 40);
+    for name in names {
+        let out = one(&format!("loading {name} now"));
+        assert!(!out.contains("<secret>"), "{name:?} -> {out:?}");
+    }
 }

@@ -961,6 +961,9 @@ impl Scrubber {
             };
         }
         let mut n = 0u32;
+        // The run of token characters around the last prefix found, judged
+        // once: (start, end, reads as a secret).
+        let mut run: (usize, usize, bool) = (0, 0, false);
         s = scan(&p.aws_any, &s, |c| {
             let Some(m) = c.get(0) else {
                 return Scan::Resume(0);
@@ -977,8 +980,15 @@ impl Scrubber {
             // more characters with `ANPA` in it) is not an id: cutting there
             // would leave the front of the token behind (FT-1351). The token
             // goes whole by the rules below.
-            if mid_token(&s, m.start(), depth) {
-                return Scan::Resume(m.start() + 1);
+            if m.start() >= run.1 {
+                run = token_run(&s, m.start(), depth);
+            }
+            let prev = m.start().checked_sub(1).map(|i| s.as_bytes()[i]);
+            if run.2
+                && m.start() - run.0 >= 8
+                && prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+')
+            {
+                return Scan::Resume(run.1);
             }
             let exact = id.len() == 20 && id.bytes().all(|b| !b.is_ascii_lowercase());
             // A prefix doubled (`AKIAAKIA` and 16 capitals) is an id with a
@@ -1457,14 +1467,13 @@ fn port_like(v: &str) -> bool {
         && !(v[digits..].starts_with('/') && looks_secret(&v[digits + 1..]))
 }
 
-/// Does the match at `at` sit inside a long random token (letters, digits,
-/// `+`, `/`, `_`, `-`, `=` run of 32 or more that reads as a secret)?
-fn mid_token(s: &str, at: usize, depth: u8) -> bool {
+/// The run of token characters (letters, digits, `+ / _ - =`) around `at`,
+/// as its start, its end and whether it is 32 or more characters that read
+/// as a secret. Found once per run, so a line of nothing but `AKIA` is not
+/// scanned again at every match.
+fn token_run(s: &str, at: usize, depth: u8) -> (usize, usize, bool) {
     let b = s.as_bytes();
     let tok = |c: u8| c.is_ascii_alphanumeric() || b"+/_-=".contains(&c);
-    if at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b"+/".contains(&b[at - 1])) {
-        return false;
-    }
     let mut start = at;
     while start > 0 && tok(b[start - 1]) {
         start -= 1;
@@ -1474,7 +1483,8 @@ fn mid_token(s: &str, at: usize, depth: u8) -> bool {
         end += 1;
     }
     let run = &s[start..end];
-    run.len() >= 32 && at - start >= 8 && (looks_secret(run) || hides_secret(run, depth))
+    let secret = run.len() >= 32 && (looks_secret(run) || hides_secret(run, depth));
+    (start, end, secret)
 }
 
 /// Is what follows `host:` a port and a path (`8443/api`) rather than a
@@ -3402,19 +3412,61 @@ fn random_long(tok: &str, wide: bool) -> bool {
         && wordiness(tok) < 0.45
         && entropy(tok) >= 4.4
         && class_runs(tok) >= MIN_RANDOM_RUNS)
-        || (tok.len() >= 32 && near_random(tok))
+        || (wide && tok.len() >= 32 && near_random(tok))
         || (wide && very_random(tok))
 }
 
-/// Two more bands of a random token of 32 or more characters that the check
-/// above refuses by a hair (FT-1337, FT-1386, FT-1406, FT-1351, FT-1434): a
-/// word-like share of up to 0.5 with an entropy of 4.45 and 0.33 class
-/// changes, or up to 0.55 with an entropy of 4.65. Words in camel case reach
-/// neither (they hold 4.2 bits at most), and the sentence-like token the
-/// tests keep (`mZvFBZ...`, 0.51 and 4.61) is outside both.
+/// A random token of 32 or more characters that the check above refuses by
+/// a hair (FT-1337, FT-1386, FT-1406, FT-1351, FT-1434): under 60% in
+/// word-like runs, 4.3 bits per character, a class change at 33% of the
+/// characters, and not a name in camel case. Words in camel case hold 4.2 bits
+/// at most, and nearly all of their capitals start a lower-case word
+/// ([`camel_like`]); random base64 does not.
+///
+/// A token of small letters and digits only (or capitals and digits), with
+/// its digits spread in four or more runs, is the same kind of token with a
+/// smaller alphabet: 36 symbols leave 4.0 bits and few class changes, so the
+/// numbers above miss it in one of seven. A name has its digits in one run at
+/// the end (`...Loader2026`), or has separators; see [`scattered_digits`].
 fn near_random(tok: &str) -> bool {
-    let (w, e, r) = (wordiness(tok), entropy(tok), class_runs(tok));
-    (w <= 0.5 && e >= 4.45 && r >= 0.33) || (w < 0.55 && e >= 4.65 && r >= 0.33)
+    (wordiness(tok) < 0.6 && entropy(tok) >= 4.3 && class_runs(tok) >= 0.33 && !camel_like(tok))
+        || scattered_digits(tok)
+}
+
+/// Four or more capitals, 78% or more of them followed by a small letter
+/// (`ExampleServiceConfigurationLoader`): a name in camel case. Random base64
+/// has a median of 0.41 and 99% of tokens fall under 0.78.
+fn camel_like(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    let caps = b.iter().filter(|c| c.is_ascii_uppercase()).count();
+    let lowered = b
+        .windows(2)
+        .filter(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_lowercase())
+        .count();
+    caps >= 4 && lowered * 100 >= caps * 78
+}
+
+/// 32 or more small letters and digits (or capitals and digits) with a tenth
+/// of them digits in four or more separate runs, at 4.0 bits per character.
+fn scattered_digits(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    let lower = b
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let upper = b
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
+    let runs = b
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| c.is_ascii_digit() && (*i == 0 || !b[i - 1].is_ascii_digit()))
+        .count();
+    tok.len() >= 32
+        && (lower || upper)
+        && digits * 10 >= tok.len()
+        && runs >= 4
+        && entropy(tok) >= 4.0
 }
 
 /// Shortest token [`very_random`] judges (a 256-bit key is 43 characters).
@@ -3426,9 +3478,9 @@ const VERY_RANDOM_MIN: usize = 40;
 /// the characters or more and under 60% in word-like runs. A random 43 to 49
 /// character token reaches a word-like share of 0.47 by chance, which the
 /// check above refuses at 0.45 (FT-1340, FT-1351: a 43 character token with
-/// 47% and a 49 character one at 0.347 class changes leaked). Under 40
-/// characters the check above stands: such a token is also a long word by
-/// chance too often (`secret found in: mZvF...` stays).
+/// 47% and a 49 character one at 0.347 class changes leaked). From 32 to 39
+/// characters [`near_random`] judges it by a lower entropy and refuses the
+/// names in camel case by their capitals instead.
 fn very_random(tok: &str) -> bool {
     tok.len() >= VERY_RANDOM_MIN
         && entropy(tok) >= 4.6
