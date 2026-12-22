@@ -18,7 +18,7 @@ test('a server restart keeps the app and what was typed, then reconnects where i
   const state = await openShell(page, '/capture', FAST);
   // nothing seen yet: the server is asked for its place (it answers `resync`)
   expect(new URL((await first).url()).searchParams.get('after')).toBe('0');
-  const box = page.getByPlaceholder('Capture a thought');
+  const box = page.getByRole('textbox', { name: 'Capture a thought' });
   await box.fill('synthetic half-typed thought');
   state.events.push(changed(7));
   await expect.poll(() => state.events.length).toBe(0);
