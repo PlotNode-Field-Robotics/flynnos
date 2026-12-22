@@ -7,7 +7,7 @@ use crate::decode::{self, Snapshot};
 use crate::discovery::{self, DeviceInfo, Options, Topics};
 use crate::health::{Health, HealthTracker};
 use crate::log;
-use crate::modbus::{Client, Transport};
+use crate::modbus::{Client, Error, Transport};
 use crate::mqtt::Command;
 use crate::registers::{self, Policy, WriteError, WriteOutcome};
 use std::collections::BTreeMap;
@@ -46,6 +46,30 @@ pub trait Sink {
     }
 }
 
+/// How often in a row a settings block may fail before its values are dropped.
+/// The first failure is tried again on the next poll, not a slow interval later.
+const SETTINGS_FAILURES: u32 = 2;
+
+/// How often the inverter must answer that it has no serial number before the
+/// config slug becomes the unique id. A read that fails is no answer.
+const NO_SERIAL_ANSWERS: u32 = 3;
+
+fn health_body(level: Health) -> String {
+    serde_json::json!({
+        "health": level.as_str(),
+        "up": if level == Health::Up { "ON" } else { "OFF" },
+    })
+    .to_string()
+}
+
+/// Say that a device is not being read, before there is a poller for it. The
+/// availability is retained, so this also replaces an "online" that an earlier
+/// run left on the broker.
+pub fn publish_down<S: Sink>(sink: &mut S, topics: &Topics) {
+    sink.publish(&topics.availability, "offline", true);
+    sink.publish(&topics.health, &health_body(Health::Down), false);
+}
+
 pub struct Poller<T: Transport, S: Sink> {
     cfg: DeviceCfg,
     client: Client<T>,
@@ -57,10 +81,18 @@ pub struct Poller<T: Transport, S: Sink> {
     slow_interval: Duration,
     poll_interval: Duration,
     serial: Option<String>,
+    /// Answers in a row that held no serial number.
+    no_serial: u32,
+    /// Good polls that had to leave discovery waiting for the serial number.
+    id_waits: u32,
     /// Set once discovery has gone out; the id it used is fixed for this run.
     discovered_id: Option<String>,
     last_slow: Option<Instant>,
+    /// Read the settings again on the next poll.
+    slow_retry: bool,
     settings: BTreeMap<u16, u16>,
+    /// Failed reads in a row of each settings block.
+    settings_failures: [u32; 2],
     seen_generation: u64,
     last_availability: Option<bool>,
 }
@@ -87,9 +119,13 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             slow_interval,
             poll_interval,
             serial: None,
+            no_serial: 0,
+            id_waits: 0,
             discovered_id: None,
             last_slow: None,
+            slow_retry: false,
             settings: BTreeMap::new(),
+            settings_failures: [0; 2],
             seen_generation: 0,
             last_availability: None,
         }
@@ -125,9 +161,10 @@ impl<T: Transport, S: Sink> Poller<T, S> {
     /// `generation` goes up whenever discovery must be re-sent (broker
     /// reconnect, Home Assistant restart).
     pub fn cycle(&mut self, now: Instant, generation: u64) -> Duration {
-        let slow_due = self
-            .last_slow
-            .is_none_or(|t| now.saturating_duration_since(t) >= self.slow_interval);
+        let slow_due = self.slow_retry
+            || self
+                .last_slow
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.slow_interval);
         if slow_due {
             self.last_slow = Some(now);
             self.read_slow();
@@ -154,6 +191,8 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         };
         if self.health.consecutive_errors() > 0 {
             log::info(&format!("{}: reading again", self.cfg.name));
+            // Settings lost to the same outage are not left for a slow interval.
+            self.slow_retry |= self.settings_failures.iter().any(|n| *n > 0);
         }
         self.health.ok(now);
         let faults = self.read_flags(decode::FAULT_START);
@@ -165,8 +204,9 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             settings: self.settings.clone(),
         };
 
-        if self.discovered_id.is_none() || generation != self.seen_generation {
-            self.publish_discovery();
+        if (self.discovered_id.is_none() || generation != self.seen_generation)
+            && self.publish_discovery()
+        {
             self.seen_generation = generation;
         }
         self.sink
@@ -181,27 +221,52 @@ impl<T: Transport, S: Sink> Poller<T, S> {
     }
 
     fn read_serial(&mut self) {
-        if let Ok(r) = self
+        let answer = match self
             .client
             .read_holding(decode::SERIAL_START, decode::SERIAL_COUNT)
         {
-            self.serial = decode::decode_serial(&r);
+            Ok(r) => decode::decode_serial(&r),
+            // Illegal function or address: this inverter has no such registers.
+            Err(Error::Exception(1 | 2)) => None,
+            Err(_) => return,
+        };
+        if answer.is_some() {
+            self.serial = answer;
+            self.no_serial = 0;
+        } else {
+            self.no_serial = self.no_serial.saturating_add(1);
         }
     }
 
     fn read_slow(&mut self) {
         self.read_serial();
-        for (start, count) in [
+        self.slow_retry = false;
+        for (block, (start, count)) in [
             (decode::SETTINGS_START, decode::SETTINGS_COUNT),
             (decode::SETTINGS2_START, decode::SETTINGS2_COUNT),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             match self.client.read_holding(start, count) {
                 Ok(regs) => {
+                    self.settings_failures[block] = 0;
                     for (i, v) in regs.iter().enumerate() {
                         self.settings.insert(start + i as u16, *v);
                     }
                 }
-                Err(e) => log::debug(&format!("{}: settings block {start}: {e}", self.cfg.name)),
+                Err(e) => {
+                    log::debug(&format!("{}: settings block {start}: {e}", self.cfg.name));
+                    let n = self.settings_failures[block].saturating_add(1);
+                    self.settings_failures[block] = n;
+                    if n < SETTINGS_FAILURES {
+                        self.slow_retry = true;
+                    } else {
+                        // Unknown is honest; the old values may no longer be true.
+                        self.settings
+                            .retain(|r, _| !(start..start + count).contains(r));
+                    }
+                }
             }
         }
     }
@@ -211,14 +276,30 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         Some(decode::flags32(r[0], r[1]))
     }
 
-    fn publish_discovery(&mut self) {
-        // The serial number, when readable, makes the HA unique id survive a
-        // cable swap. It goes only to the local broker, never to the log.
-        let id = self
-            .discovered_id
+    /// The id for this run, once the inverter itself has settled it: its serial
+    /// number, which makes the HA unique id survive a cable swap, or the slug
+    /// when it keeps answering that it has none. It goes only to the local
+    /// broker, never to the log.
+    fn stable_id(&self) -> Option<String> {
+        self.discovered_id
             .clone()
             .or_else(|| self.serial.clone())
-            .unwrap_or_else(|| self.cfg.slug.clone());
+            .or_else(|| (self.no_serial >= NO_SERIAL_ANSWERS).then(|| self.cfg.slug.clone()))
+    }
+
+    /// False when the id is not known yet. Entities that Home Assistant already
+    /// has keep working meanwhile: their topics do not depend on the id.
+    fn publish_discovery(&mut self) -> bool {
+        let Some(id) = self.stable_id() else {
+            self.id_waits = self.id_waits.saturating_add(1);
+            if self.id_waits == 1 || self.id_waits.is_multiple_of(60) {
+                log::warn(&format!(
+                    "{}: the serial number could not be read yet; discovery waits for it, so that entity ids stay the same",
+                    self.cfg.name
+                ));
+            }
+            return false;
+        };
         let dev = DeviceInfo {
             name: &self.cfg.name,
             slug: &self.cfg.slug,
@@ -233,11 +314,14 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         }
         self.discovered_id = Some(id);
         log::info(&format!("{}: discovery published", self.cfg.name));
+        true
     }
 
     fn publish_health(&mut self, now: Instant) {
         let level = self.health.level(now);
-        let online = level != Health::Down;
+        // Only fresh values are shown as live; a state that is not renewed
+        // must not stay on screen as if it were.
+        let online = level == Health::Up;
         if self.last_availability != Some(online) {
             self.sink.publish(
                 &self.topics.availability,
@@ -249,12 +333,8 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             }
             self.last_availability = Some(online);
         }
-        let body = serde_json::json!({
-            "health": level.as_str(),
-            "up": if level == Health::Up { "ON" } else { "OFF" },
-        });
         self.sink
-            .publish(&self.topics.health, &body.to_string(), false);
+            .publish(&self.topics.health, &health_body(level), false);
     }
 
     /// Run one command from the queue, unless it is older than
@@ -428,16 +508,163 @@ mod tests {
 
     #[test]
     fn falls_back_to_slug_id_without_serial() {
+        // The inverter answers, three times, that the serial number is blank.
         let mut replies = first_cycle_replies();
-        replies.remove(0);
-        replies.insert(0, vec![]); // serial read times out
+        replies[0] = reply(1, 3, &[0; 12]);
+        for _ in 0..2 {
+            replies.push(reply(1, 3, &[0; 12]));
+            replies.extend(live_replies());
+        }
         let mut p = poller(replies, Policy::default());
-        p.cycle(Instant::now(), 0);
-        let msgs = &p.sink().0;
-        assert!(
-            msgs.iter()
-                .any(|m| m.1.contains("eg4_inverter_1_battery_voltage"))
+        let t0 = Instant::now();
+        for i in 0..3 {
+            p.cycle(t0 + Duration::from_secs(5 * i), 0);
+        }
+        assert_eq!(
+            battery_ids(&p),
+            ["eg4_inverter_1_battery_voltage".to_string()]
         );
+    }
+
+    /// The replies to the reads of a poll with no slow reads due.
+    fn live_replies() -> Vec<Vec<u8>> {
+        vec![
+            reply(1, 3, &inverter_one()),
+            reply(1, 3, &[0, 0]),
+            reply(1, 3, &[0, 0]),
+        ]
+    }
+
+    /// Every unique id announced for the battery voltage.
+    fn battery_ids(p: &Poller<Mock, Collect>) -> Vec<String> {
+        p.sink()
+            .0
+            .iter()
+            .filter(|m| m.0 == "homeassistant/sensor/eg4_inverter_1/battery_voltage/config")
+            .map(|m| {
+                let j: serde_json::Value = serde_json::from_str(&m.1).unwrap();
+                j["unique_id"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn states(p: &Poller<Mock, Collect>) -> Vec<serde_json::Value> {
+        p.sink()
+            .0
+            .iter()
+            .filter(|m| m.0 == "eg4_reader/inverter_1/state")
+            .map(|m| serde_json::from_str(&m.1).unwrap())
+            .collect()
+    }
+
+    fn availability(p: &Poller<Mock, Collect>) -> Vec<&str> {
+        p.sink()
+            .0
+            .iter()
+            .filter(|m| m.0 == "eg4_reader/inverter_1/availability" && m.2)
+            .map(|m| m.1.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn one_failed_serial_read_at_first_discovery_does_not_change_the_unique_ids() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+        // First run: only the first serial read fails.
+        let mut replies = first_cycle_replies();
+        replies[0] = vec![];
+        replies.push(reply(1, 3, &serial_regs()));
+        replies.extend(live_replies());
+        let mut first = poller(replies, Policy::default());
+        first.cycle(t0, 1);
+        assert!(battery_ids(&first).is_empty(), "no id from a failed read");
+        assert_eq!(states(&first).len(), 1, "values still go out");
+        first.cycle(t1, 1);
+        // Second run: every read works.
+        let mut second = poller(first_cycle_replies(), Policy::default());
+        second.cycle(t0, 1);
+        assert_eq!(battery_ids(&first), battery_ids(&second));
+        assert_eq!(
+            battery_ids(&second),
+            ["eg4_test0000000001_battery_voltage".to_string()]
+        );
+    }
+
+    #[test]
+    fn serial_reads_that_keep_failing_never_fall_back_to_another_id() {
+        let mut replies = first_cycle_replies();
+        replies[0] = vec![];
+        for _ in 0..20 {
+            replies.push(vec![]);
+            replies.extend(live_replies());
+        }
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        for i in 0..21 {
+            p.cycle(t0 + Duration::from_secs(5 * i), 1);
+        }
+        assert_eq!(states(&p).len(), 21);
+        assert!(battery_ids(&p).is_empty());
+    }
+
+    #[test]
+    fn values_go_unavailable_soon_after_reads_start_failing() {
+        let mut replies = first_cycle_replies();
+        replies.extend([vec![], vec![]]); // two failed polls
+        replies.extend(live_replies());
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        p.cycle(t0, 0);
+        p.cycle(t0 + Duration::from_secs(5), 0);
+        assert_eq!(availability(&p), ["online"], "one missed poll is no outage");
+        p.cycle(t0 + Duration::from_secs(16), 0);
+        assert_eq!(availability(&p), ["online", "offline"]);
+        assert_eq!(states(&p).len(), 1, "no old state is sent again");
+        p.cycle(t0 + Duration::from_secs(36), 0);
+        assert_eq!(availability(&p), ["online", "offline", "online"]);
+    }
+
+    #[test]
+    fn settings_that_can_no_longer_be_read_turn_unknown() {
+        let mut replies = first_cycle_replies();
+        // The next slow read and its retry: the first settings block fails.
+        for _ in 0..2 {
+            replies.push(reply(1, 3, &serial_regs()));
+            replies.push(vec![]);
+            replies.push(reply(1, 3, &[1; 15]));
+            replies.extend(live_replies());
+        }
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        p.cycle(t0, 0);
+        p.cycle(t0 + Duration::from_secs(600), 0);
+        p.cycle(t0 + Duration::from_secs(605), 0);
+        let s = states(&p);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0]["cfg_max_charging_voltage"], 56.4);
+        assert_eq!(s[1]["cfg_max_charging_voltage"], 56.4, "one miss is kept");
+        assert!(s[2].get("cfg_max_charging_voltage").is_none());
+        // The block that still reads is not touched.
+        assert_eq!(s[2]["cfg_remote_switch"], "Remote turn-on");
+    }
+
+    #[test]
+    fn settings_lost_in_an_outage_are_read_again_right_after_it() {
+        let mut replies = first_cycle_replies();
+        // The slow read and its retry fall in the outage: nothing answers.
+        replies.extend(vec![vec![]; 8]);
+        // The line is back: live values first, then the settings.
+        replies.extend(live_replies());
+        replies.extend(first_cycle_replies());
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        for s in [0, 600, 610, 630, 635] {
+            p.cycle(t0 + Duration::from_secs(s), 0);
+        }
+        let s = states(&p);
+        assert_eq!(s.len(), 3);
+        assert!(s[1].get("cfg_max_charging_voltage").is_none());
+        assert_eq!(s[2]["cfg_max_charging_voltage"], 56.4);
     }
 
     #[test]

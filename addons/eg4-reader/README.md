@@ -83,9 +83,11 @@ Per inverter (a Home Assistant device named after `name`):
   Fault), **Fault** and **Warning** (the names of the active flag bits), and a
   **Fault active** problem sensor.
 - **Up** (connectivity) and **Health** (`up`, `degraded`, `down`): up means a
-  good read within three polls (at least 15 s), degraded means the last good
-  read was under 5 minutes ago, down means longer or never. The other entities
-  become unavailable when it is down; Up and Health stay available.
+  good read within three polls (at least 15 s) and fewer than three failed polls
+  since, degraded means the last good read was under 5 minutes ago, down means
+  longer or never. The other entities are available only while it is up: when
+  reads fail or the port will not open, old values are not shown as live. With
+  the default options that takes about 20 seconds. Up and Health stay available.
 - **Settings**, as diagnostic sensors while writes are off, or as controls when
   they are on (below).
 
@@ -93,7 +95,9 @@ Battery percent (register 229) is not published: it reads 0 unless a BMS is
 linked to the inverter.
 
 The inverter serial number is read and used locally as the Home Assistant
-unique id, so entities survive swapping cables or ports. It is not logged and
+unique id, so entities survive swapping cables or ports. New entities appear only
+once it has been read; a failed read never changes the id. An inverter that
+answers that it has no serial number gets its `name` as the id. It is not logged and
 not shown unless you use `--show-serial` on the command line.
 
 ## Write gating
@@ -169,8 +173,12 @@ broker is read from `mqtt.host` and friends or from `EG4_MQTT_HOST`,
   Mosquitto, and add the MQTT integration.
 - **Port does not exist**: the add-on retries every 10 seconds and logs a
   warning; the by-id name only appears while the cable is plugged in.
-- Settings shown as `unknown`: the first read of the settings block failed; it
-  is retried every `slow_interval_s`.
+- **Settings shown as `unknown`**: the settings block could not be read twice in a
+  row, so the old values are no longer shown. It is retried every
+  `slow_interval_s`, and right after an outage ends.
+- **No new entities, "the serial number could not be read yet" in the log**: the
+  inverter answers other reads but not that one. Entities Home Assistant already
+  has keep working; check the cable.
 
 ## Releasing
 
