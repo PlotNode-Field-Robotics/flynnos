@@ -340,8 +340,8 @@ impl Kora {
     /// `get @kora` over MCP (FT-1002): read-only, from the same data as the
     /// Portal API. `""` the counts and the open incidents, most urgent first
     /// (at most 50) with a count per device; `incidents` the Portal's open
-    /// list; `would-haves` the Portal's would-have list; `inc-<id>` (also `xinc-` across devices, `sinc-` silent device) one
-    /// incident. `None` for anything else, or an incident not kept in memory.
+    /// list; `would-haves` the Portal's would-have list; `<id>` as listed (`inc-…`, `xinc-` across devices, `sinc-` silent device), or `inc-<id>`, one
+    /// incident (FT-1422). `None` for anything else, or an incident not kept in memory.
     pub fn mcp_view(&self, path: &str, now_ms: i64) -> Option<Value> {
         match path {
             "" => {
@@ -374,7 +374,7 @@ impl Kora {
                 m.insert(
                     "more".into(),
                     json!(
-                        "get @kora/inc-<id> opens one; @kora/incidents and @kora/would-haves list; @kora/unexplained has the error lines no playbook explains"
+                        "get @kora/<id> opens one, the id as listed (inc-<id> works too); @kora/incidents and @kora/would-haves list; @kora/unexplained has the error lines no playbook explains"
                     ),
                 );
                 Some(out)
@@ -403,7 +403,14 @@ impl Kora {
             })),
             id if ["inc-", "xinc-", "sinc-"].iter().any(|p| id.starts_with(p)) => {
                 let g = lock(&self.inner);
-                let r = g.real.incident(id)?;
+                // the id as listed, then `inc-<listed id>`, then the bare hash
+                // of a silence or cross incident (FT-1422)
+                let r = g
+                    .real
+                    .incident(id)
+                    .or_else(|| id.strip_prefix("inc-").and_then(|i| g.real.incident(i)))
+                    .or_else(|| g.real.incident(&format!("s{id}")))
+                    .or_else(|| g.real.incident(&format!("x{id}")))?;
                 let mut v = incident_json(r, now_ms, self.explain_field(&r.id));
                 v["title"] = json!(crate::enrol_safe(&r.title, 200));
                 v["provenance"] = json!(PROVENANCE);
