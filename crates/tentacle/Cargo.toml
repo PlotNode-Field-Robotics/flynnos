@@ -1,6 +1,6 @@
 [package]
 name = "tentacle"
-version = "0.3.38"
+version = "0.3.39"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
