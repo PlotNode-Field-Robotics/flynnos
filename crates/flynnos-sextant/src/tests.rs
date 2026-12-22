@@ -729,6 +729,44 @@ fn newer_retraction_supersedes_the_open_one() {
     assert!(r.mem.lines().iter().any(|l| l.contains("\"st\":\"s\"")));
 }
 
+/// FT-1477: a lower class never replaces an open row that needs an ack.
+#[test]
+fn a_lower_class_never_replaces_an_open_safety_retraction() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let old = retraction(&s.id, 12, 1250, RClass::Safety);
+    let new = Retraction {
+        seen_v: 5,
+        seen_m: 1260,
+        now_v: 6,
+        changed: vec!["closed".into()],
+        was: "state=open".into(),
+        is: "state=closed:done".into(),
+        ..retraction(&s.id, 12, 1300, RClass::Informational)
+    };
+    r.sx.deliver_retraction(&old);
+    r.sx.deliver_retraction(&new);
+    let open = r.sx.open_retractions(&s.id);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].class, RClass::Safety);
+    assert_eq!(open[0].changed, ["closed", "status"]);
+    assert_eq!(open[0].was, "state=open; status=discussing");
+    assert_eq!(open[0].is, "state=closed:done; status=decided");
+    assert_eq!(
+        (open[0].seen_v, open[0].seen_m, open[0].now_v),
+        (3, 1100, 6)
+    );
+    // the merged row is what a restart reads back
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.open_retractions(&s.id), open);
+    // once acknowledged, the next change stands alone
+    assert_eq!(r.sx.ack_retraction(&s.id, &open[0].id), AckResult::Acked);
+    r.sx.deliver_retraction(&retraction(&s.id, 12, 1400, RClass::Informational));
+    let open = r.sx.open_retractions(&s.id);
+    assert_eq!(open[0].class, RClass::Informational);
+    assert_eq!(open[0].changed, ["status"]);
+}
+
 #[test]
 fn open_retractions_sort_by_class_then_seq() {
     let r = rig();
