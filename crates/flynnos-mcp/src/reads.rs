@@ -3497,3 +3497,24 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
         .min_by_key(|(d, k)| (*d, (*k).clone()))
         .map(|(_, k)| k.clone())
 }
+
+#[cfg(test)]
+mod b8_near_field_tests {
+    use super::near_field;
+
+    fn known(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// FT-953: a short name is not guessed at two edits; a long one is.
+    #[test]
+    fn status_is_not_a_misspelt_stages_but_a_long_typo_is_suggested() {
+        let k = known(&["stages", "name", "description"]);
+        assert_eq!(near_field("status", &k), None);
+        assert_eq!(near_field("descripton", &k).as_deref(), Some("description"));
+        assert_eq!(
+            near_field("descriptoin", &k).as_deref(),
+            Some("description")
+        );
+    }
+}

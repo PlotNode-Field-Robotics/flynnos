@@ -277,6 +277,23 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     assert_eq!(s["fields"]["count"], 1, "{s}");
 }
 
+/// FT-953: a search snippet starts at a word, not inside one.
+#[test]
+fn a_snippet_starts_at_a_word() {
+    let t = boot("snip953");
+    let body = format!("{}needle here", "alphabetical ".repeat(10));
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Words","body":body}}]),
+        "key-apply-snip953",
+    );
+    let s = get(&t, "@codex/search/needle", "full");
+    let snip = s["fields"]["hits"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snip.starts_with("alphabetical") || snip.starts_with("needle"),
+        "{snip}"
+    );
+}
+
 /// FT-942: version rows say when in the home zone too, beside `at`.
 #[test]
 fn version_rows_carry_t_local() {

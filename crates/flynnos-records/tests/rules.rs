@@ -1615,3 +1615,62 @@ fn a_handoff_can_be_about_its_ticket() {
     ));
     assert_ne!(h, h2);
 }
+
+/// FT-974: a handoff is made with remaining and receiver; a stored one is
+/// still updated by a plain set.
+#[test]
+fn a_handoff_needs_remaining_and_receiver_to_be_made() {
+    let t = boot();
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"create","kind":"handoff","fields":{"objective":"o","receiver":"any"}}]),
+        ),
+        &["remaining"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"create","kind":"handoff","fields":{"objective":"o","remaining":["x"]}}]),
+        ),
+        &["receiver"],
+    );
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"handoff","fields":{"objective":"o","remaining":["x"],"receiver":"any"}}]),
+    ));
+    let h = flynnos_items::ids::display(c.created[0].0);
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &h, json!({"branch":"b"}))]),
+    ));
+    assert_eq!(field(&t, &h, "branch"), json!("b"));
+}
+
+/// FT-1211: an open loop whose own state is closed or handed_back counts as
+/// closed for a read's state; open or no state does not.
+#[test]
+fn an_open_loop_is_settled_by_its_own_state() {
+    let t = boot();
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([
+            {"op":"create","kind":"open_loop","fields":{"text":"a"}},
+            {"op":"create","kind":"open_loop","fields":{"text":"b","state":"open"}},
+            {"op":"create","kind":"open_loop","fields":{"text":"c","state":"closed"}},
+            {"op":"create","kind":"open_loop","fields":{"text":"d","state":"handed_back"}}
+        ]),
+    ));
+    let schema = t.reader().schema().clone();
+    let settled: Vec<bool> = c
+        .created
+        .iter()
+        .map(|(n, _)| t.reader().read(|v, _| schema.settled(&v.items[n])))
+        .collect();
+    assert_eq!(settled, [false, false, true, true]);
+}

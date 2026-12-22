@@ -1978,11 +1978,22 @@ where
             // the reason (one for the whole for_each) and the note (one comment
             // per value), as the plain op does
             let mut template_note: Option<Value> = None;
+            let o_has_reason = op.get("reason").is_some();
             if op.get("op").and_then(Value::as_str) == Some("for_each")
                 && let Some(o) = op.as_object_mut()
                 && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
             {
                 let reason = t.remove("reason");
+                if reason.is_some() && o_has_reason {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/template/reason"),
+                            "invalid_argument",
+                            "the for_each has a reason already, and a template reason would be dropped",
+                        )
+                        .fix("give the reason once: on the for_each, or in the template"),
+                    );
+                }
                 if matches!(
                     t.get("op").and_then(Value::as_str),
                     Some("close" | "reopen" | "update")
@@ -2095,6 +2106,22 @@ where
                 }
             }
             if let Some(note) = template_note {
+                // {prev} (the handle of the copy before) has no meaning in a
+                // comment: refuse it, never turn it into empty text
+                if note.as_str().is_some_and(|n| {
+                    n.match_indices("{prev}")
+                        .any(|(i, _)| !n[..i].ends_with('{'))
+                }) {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/template/note"),
+                            "invalid_argument",
+                            "{prev} is not available in a note: a note is a comment, and the copy before has no handle there",
+                        )
+                        .fix("use {i} or {value} in the note, or write {{prev}} for the literal text"),
+                    );
+                    continue;
+                }
                 let tmpl_id = op
                     .get("template")
                     .and_then(|t| t.get("id"))
