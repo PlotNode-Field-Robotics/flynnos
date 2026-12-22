@@ -165,6 +165,12 @@ fn post(kora: &Kora, k: &Ed25519KeyPair, b: &Batch, now: i64) -> kora::Reply {
     kora.ingest(&key_hex(k), &batch::sign(k, &body), &body, now)
 }
 
+/// A post with a `User-Agent`.
+fn post_as(kora: &Kora, k: &Ed25519KeyPair, b: &Batch, now: i64, agent: &str) -> kora::Reply {
+    let body = serde_json::to_vec(b).unwrap();
+    kora.ingest_from(&key_hex(k), &batch::sign(k, &body), &body, now, Some(agent))
+}
+
 fn batch_of(device: &str, id: &str, events: Vec<Event>, hbs: Vec<Heartbeat>, now: i64) -> Batch {
     Batch {
         v: batch::BATCH_V,
@@ -188,6 +194,8 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         uptime_s: 100,
         spool_depth: 0,
         spool_dropped: 0,
+        quarantined: 0,
+        quarantine_dropped: 0,
         collectors: BTreeMap::new(),
         units: None,
     }
@@ -332,7 +340,7 @@ fn batches_are_checked_idempotent_and_rate_limited() {
     bad.v = 9;
     assert_eq!(post(&kora, &k, &bad, t1).status, 400);
     let bad = batch_of("DV-4", "b-4", vec![], vec![], t1 - 3 * 86_400_000);
-    let r = post(&kora, &k, &bad, t1);
+    let r = post_as(&kora, &k, &bad, t1, "tentacle/0.3.43");
     assert_eq!(r.status, 409, "{r:?}");
     assert_eq!(r.body["error"], "clock_skew");
     // an event with an over-long message fails kora-core's check
@@ -2641,10 +2649,11 @@ fn refused_batches_are_rate_limited_and_old_events_are_taken() {
     let junk = b"not a batch".to_vec();
     let sig = batch::sign(&k, &junk);
     // batches per minute: 5
-    assert_eq!(post(&kora, &k, &skewed, at).status, 409);
+    let new = "tentacle/0.3.43";
+    assert_eq!(post_as(&kora, &k, &skewed, at, new).status, 409);
     assert_eq!(post(&kora, &k, &bad, at).status, 400);
     assert_eq!(kora.ingest(&key_hex(&k), &sig, &junk, at).status, 400);
-    assert_eq!(post(&kora, &k, &skewed, at).status, 409);
+    assert_eq!(post(&kora, &k, &skewed, at).status, 400);
     assert_eq!(post(&kora, &k, &bad, at).status, 400);
     for b in [&skewed, &bad] {
         let r = post(&kora, &k, b, at);
@@ -2663,4 +2672,66 @@ fn refused_batches_are_rate_limited_and_old_events_are_taken() {
     );
     let b = batch_of("DV-4", "b-old", vec![old], vec![], later);
     assert_eq!(post(&kora, &k, &b, later).status, 200);
+}
+
+/// FT-1570: only a Tentacle that understands 409 `clock_skew` hears it; the
+/// unsigned `User-Agent` chooses the reply code and nothing else.
+#[test]
+fn a_wrong_clock_is_answered_by_tentacle_version() {
+    let t = Tmp::new("skew-agent");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let mut at = T0;
+    for (agent, status) in [
+        (None, 400),
+        (Some("tentacle/0.3.40"), 400),
+        (Some("tentacle/0.3.42"), 400),
+        (Some("garbage"), 400),
+        (Some("tentacle/"), 400),
+        (Some("tentacle/0.3"), 400),
+        (Some("tentacle/0.3.43"), 409),
+        (Some("tentacle/0.3.43-dev.2"), 409),
+        (Some("tentacle/0.3.43+g1a2b"), 409),
+        (Some("tentacle/1.0.0"), 409),
+    ] {
+        at += 60_000;
+        let b = batch_of("DV-4", "b-s", vec![], vec![], at - 3 * 86_400_000);
+        let r = match agent {
+            Some(a) => post_as(&kora, &k, &b, at, a),
+            None => post(&kora, &k, &b, at),
+        };
+        assert_eq!(r.status, status, "{agent:?}: {r:?}");
+        let message = "sent_ms is too far from Kora's clock";
+        assert_eq!(r.body["message"], message, "{agent:?}");
+        // a stranger hears the same as ever, whatever it claims
+        assert!(is_forbidden(&post_as(
+            &kora,
+            &tentacle(),
+            &b,
+            at,
+            "tentacle/0.3.43"
+        )));
+    }
+}
+
+/// FT-1570: what a device set aside shows in health, and a heartbeat without
+/// the counts (an older Tentacle) is taken.
+#[test]
+fn quarantine_counts_show_in_health() {
+    let t = Tmp::new("quarantine-counts");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let mut beat = hb("DV-4", 1, T0);
+    beat.quarantined = 3;
+    beat.quarantine_dropped = 2;
+    let b = batch_of("DV-4", "b-q", vec![], vec![beat.clone()], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    let d = &kora.health_view(T0)["devices"][0];
+    assert_eq!(d["quarantined"], 3);
+    assert_eq!(d["quarantine_dropped"], 2);
+    let mut old = serde_json::to_value(&beat).unwrap();
+    old.as_object_mut().unwrap().remove("quarantined");
+    old.as_object_mut().unwrap().remove("quarantine_dropped");
+    let old: Heartbeat = serde_json::from_value(old).unwrap();
+    assert_eq!((old.quarantined, old.quarantine_dropped), (0, 0));
 }

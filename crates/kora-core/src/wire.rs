@@ -412,6 +412,13 @@ pub struct Heartbeat {
     pub spool_depth: u64,
     /// Events the spool has dropped since it started (never critical ones).
     pub spool_dropped: u64,
+    /// Items Kora refused that are set aside on the device now (FT-1570).
+    /// Absent from an older Tentacle.
+    #[serde(default)]
+    pub quarantined: u64,
+    /// Items the quarantine's size cap has dropped since start.
+    #[serde(default)]
+    pub quarantine_dropped: u64,
     /// Each collector by name (`journal`, `kmsg`, `docker`...).
     #[serde(default)]
     pub collectors: BTreeMap<String, CollectorState>,

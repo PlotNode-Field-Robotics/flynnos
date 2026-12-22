@@ -179,6 +179,8 @@ fn hb(device: &str) -> Heartbeat {
         uptime_s: 1,
         spool_depth: 0,
         spool_dropped: 0,
+        quarantined: 0,
+        quarantine_dropped: 0,
         collectors: BTreeMap::new(),
         units: None,
     }

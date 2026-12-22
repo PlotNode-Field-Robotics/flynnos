@@ -165,21 +165,26 @@ it started could pass its own time limit. The PiKVM drop-in keeps its tighter
 
 ## When Kora refuses a batch (FT-1570)
 
-A refusal never deletes what is spooled, and every one backs off.
+Every refusal backs off. A 400 removes an item from the spool only as below
+(the spool's own size cap, and a single item too large for Kora, still drop).
 
 - **Clock.** If this device's clock is more than 24 hours from Kora's, the
   whole spool is kept and tried again (at most a minute apart). The log says
   so; set the clock (NTP) and it goes through.
 - **A bad item.** The batch is halved until the item Kora refuses is alone;
-  it moves to `quarantine.jsonl` beside the spool (mode 0600, at most a
-  quarter of the spool cap, critical items dropped last).
-- **Everything refused.** After 5 items in a row with nothing delivered, the
-  Tentacle and Kora do not agree (usually versions): the spool is held and
-  tried again with the longest backoff. Update the older side.
+  it moves to `quarantine.jsonl` beside the spool (mode 0600). That file is
+  capped at a quarter of the spool cap, and a full one **deletes**: lowest
+  severity and oldest first, critical items last. Nothing resends it.
+- **Many refusals.** After 5 items in a row with nothing delivered, the
+  Tentacle asks whether Kora takes anything: a heartbeat on its own, or an
+  item further back. If so, quarantining goes on. If not, the spool is held
+  and asked again with the longest backoff. This survives a restart.
+- **Seeing it.** The heartbeat carries `quarantined` (items set aside now)
+  and `quarantine_dropped` (deleted by the cap since start); Kora's health
+  view shows both.
 
-An older Tentacle (0.3.41 and before) keeps its spool on a clock refusal from
-a new Kora, but keeps resending the old `sent_ms` of the batch it had already
-made: restart it after the clock is right.
+**Older Tentacles** (before 0.3.43) get the old answer from a new Kora, a
+400, and **delete** that batch, as they always did.
 
 ## PiKVM
 

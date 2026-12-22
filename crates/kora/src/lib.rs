@@ -146,6 +146,12 @@ pub struct HbState {
     pub uptime_s: u64,
     pub spool_depth: u64,
     pub spool_dropped: u64,
+    /// Items the device has set aside as refused.
+    #[serde(default)]
+    pub quarantined: u64,
+    /// Items its quarantine cap has dropped.
+    #[serde(default)]
+    pub quarantine_dropped: u64,
     /// Collectors that report not ok.
     #[serde(default)]
     pub collectors_failing: Vec<String>,
@@ -197,6 +203,23 @@ struct Saved {
     /// The last time a tick ran: how long Kora was down is measured from it.
     #[serde(default)]
     alive_ms: Option<i64>,
+}
+
+/// The first Tentacle that keeps its spool on a 409 `clock_skew` and stamps
+/// `sent_ms` at every send.
+const FIRST_CLOCK_SKEW_TENTACLE: (u32, u32, u32) = (0, 3, 43);
+
+/// Is `User-Agent: tentacle/x.y.z` (a dev build's suffix is ignored) at
+/// least that version?
+fn understands_clock_skew(user_agent: Option<&str>) -> bool {
+    let version = || {
+        let v = user_agent?.strip_prefix("tentacle/")?;
+        let mut parts = v.split(['-', '+']).next()?.split('.');
+        let mut n = || parts.next()?.parse::<u32>().ok();
+        let version = (n()?, n()?, n()?);
+        parts.next().is_none().then_some(version)
+    };
+    version().is_some_and(|v| v >= FIRST_CLOCK_SKEW_TENTACLE)
 }
 
 /// One device's rate window. Kept across a restart, so a device that was
@@ -604,10 +627,25 @@ impl Kora {
     /// another device, or a bad shape from a key not enrolled. A new key is
     /// recorded as waiting (within the waiting path's limits, see
     /// [`enrol::Enrolments::standing`]). Only an enrolled key hears 400 for
-    /// a bad shape, or 409 `clock_skew` when `sent_ms` is too far from
-    /// Kora's clock (not a 400: an older Tentacle deletes what gets one,
-    /// FT-1570). Both count in the device's rate window.
+    /// a bad shape, or for a `sent_ms` too far from Kora's clock. Both count
+    /// in the device's rate window.
     pub fn ingest(&self, key_hex: &str, sig_hex: &str, body: &[u8], now_ms: i64) -> Reply {
+        self.ingest_from(key_hex, sig_hex, body, now_ms, None)
+    }
+
+    /// [`Kora::ingest`] with the request's `User-Agent`. It is not signed,
+    /// so it chooses one thing only: the reply code for a wrong clock. A
+    /// Tentacle that understands it hears 409 `clock_skew`; any other (or
+    /// an unreadable one) hears the 400 it always did, or it would resend
+    /// its stale batch for ever (FT-1570).
+    pub fn ingest_from(
+        &self,
+        key_hex: &str,
+        sig_hex: &str,
+        body: &[u8],
+        now_ms: i64,
+        user_agent: Option<&str>,
+    ) -> Reply {
         if body.len() > batch::MAX_BODY {
             return Reply::new(413, json!({"error": "too_large"}));
         }
@@ -638,10 +676,15 @@ impl Kora {
             if !g.enrol.is_enrolled(&b.device, &key) {
                 return forbidden();
             }
-            let reply = Reply::new(
-                409,
-                json!({"error": "clock_skew", "message": "sent_ms is too far from Kora's clock", "kora_ms": now_ms}),
-            );
+            let message = "sent_ms is too far from Kora's clock";
+            let reply = if understands_clock_skew(user_agent) {
+                Reply::new(
+                    409,
+                    json!({"error": "clock_skew", "message": message, "kora_ms": now_ms}),
+                )
+            } else {
+                Reply::new(400, json!({"error": "bad_batch", "message": message}))
+            };
             return self.refused(&mut g, &b.device, now_ms, reply);
         }
         // the subjects come from the stored, accepted grant only
@@ -838,6 +881,8 @@ impl Kora {
                     uptime_s: h.uptime_s,
                     spool_depth: h.spool_depth,
                     spool_dropped: h.spool_dropped,
+                    quarantined: h.quarantined,
+                    quarantine_dropped: h.quarantine_dropped,
                     collectors_failing: failing,
                     silent: false,
                 },
@@ -1142,6 +1187,8 @@ impl Kora {
                     uptime_s: 0,
                     spool_depth: 0,
                     spool_dropped: 0,
+                    quarantined: 0,
+                    quarantine_dropped: 0,
                     collectors_failing: Vec::new(),
                     silent: false,
                 });

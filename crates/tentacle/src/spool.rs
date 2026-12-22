@@ -17,7 +17,9 @@
 //! * An item Kora refuses moves to `quarantine.jsonl` beside the spool
 //!   (same line format, same permissions, FT-1570). It is capped at a
 //!   quarter of the spool cap; over it the lowest-severity, oldest item is
-//!   dropped first, critical ones last.
+//!   dropped first, critical ones last: that does delete, and is counted.
+//! * How many items in a row were quarantined is recorded too, so a restart
+//!   does not start the count again.
 //! * On open the file is read back; a torn last line (power cut while
 //!   writing) is skipped.
 
@@ -56,6 +58,12 @@ struct AckLine {
 struct BatchLine {
     batch: String,
     seqs: Vec<u64>,
+}
+
+/// Items quarantined in a row with nothing delivered.
+#[derive(Serialize, Deserialize)]
+struct StreakLine {
+    refused_streak: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +106,9 @@ pub struct Spool {
     batch: Option<(String, Vec<u64>)>,
     /// The quarantine lines of a spool kept only in memory.
     held: Vec<u8>,
+    streak: u32,
+    quarantine_len: u64,
+    quarantine_dropped: u64,
 }
 
 /// The quarantine file is at most this fraction of the spool cap.
@@ -119,6 +130,9 @@ impl Spool {
             dropped_hard: 0,
             batch: None,
             held: Vec::new(),
+            streak: 0,
+            quarantine_len: 0,
+            quarantine_dropped: 0,
         }
     }
 
@@ -147,6 +161,10 @@ impl Spool {
                                     s.remove(seq);
                                 }
                                 s.settle_batch();
+                            } else if let Ok(r) =
+                                serde_json::from_str::<StreakLine>(line.trim_end())
+                            {
+                                s.streak = r.refused_streak;
                             } else if let Ok(b) = serde_json::from_str::<BatchLine>(line.trim_end())
                             {
                                 s.batch = Some((b.batch, b.seqs));
@@ -172,6 +190,7 @@ impl Spool {
             Err(e) => return Err(format!("spool: {}", e.kind())),
         }
         s.settle_batch();
+        s.quarantine_len = s.quarantined().len() as u64;
         // Start clean: rewrite what was read (drops torn lines and dead items).
         s.compact()?;
         s.enforce_cap();
@@ -332,8 +351,38 @@ impl Spool {
             Some(p) => write_atomic(&p, &out, 0o600)?,
             None => self.held = out,
         }
+        self.quarantine_len = lines.len() as u64;
+        self.quarantine_dropped += lost;
         self.ack(seqs)?;
         Ok(lost)
+    }
+
+    /// Items in quarantine now.
+    pub fn quarantine_len(&self) -> u64 {
+        self.quarantine_len
+    }
+
+    /// Items the quarantine's size cap has dropped since start.
+    pub fn quarantine_dropped(&self) -> u64 {
+        self.quarantine_dropped
+    }
+
+    /// Items quarantined in a row with nothing delivered.
+    pub fn refused_streak(&self) -> u32 {
+        self.streak
+    }
+
+    /// Record that count. A write that fails only costs it over a restart.
+    pub fn set_refused_streak(&mut self, n: u32) {
+        if n == self.streak {
+            return;
+        }
+        self.streak = n;
+        if let Ok(mut text) = serde_json::to_string(&StreakLine { refused_streak: n }) {
+            text.push('\n');
+            let _ = self.append(&text);
+            self.sync();
+        }
     }
 
     fn quarantine_path(&self) -> Option<PathBuf> {
@@ -442,6 +491,14 @@ impl Spool {
             && let Ok(t) = serde_json::to_string(&BatchLine {
                 batch: id.clone(),
                 seqs: seqs.clone(),
+            })
+        {
+            out.extend_from_slice(t.as_bytes());
+            out.push(b'\n');
+        }
+        if self.streak > 0
+            && let Ok(t) = serde_json::to_string(&StreakLine {
+                refused_streak: self.streak,
             })
         {
             out.extend_from_slice(t.as_bytes());
