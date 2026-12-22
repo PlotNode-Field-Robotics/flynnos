@@ -21,7 +21,13 @@ because the eero session token must live only on ARCADE.
 | retained topic `flynnos/network/topology` | the whole graph: `nodes`, `clients`, `edges` (client to node, node to node or gateway, gateway to `internet`) with signal, band and usage per edge. Capped at `topology_max_bytes` |
 | `flynnos/eero/topology/attributes` | the same graph, capped at 16000 bytes, as attributes of the HA "Topology" sensor (HA keeps at most 16 KiB of attributes) |
 
-Availability is `flynnos/eero/status` (`online`, last will `offline`).
+Network, node and client entities are available only while both
+`flynnos/eero/status` and `flynnos/eero/reader/availability` are `online`.
+The first goes `offline` when the login is dead or after three failed polls in
+a row, and comes back with the next good poll. The second is the process (last
+will `offline`); the reader's own two sensors depend on it alone. A WAN state
+or client presence eero does not report shows as unknown. The retained topology
+topic is not gated: check its `updated` time.
 Node edges marked `"inferred": true` mean eero did not say which node a node
 hangs off, so it is drawn to the gateway.
 

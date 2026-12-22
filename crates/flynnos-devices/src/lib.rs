@@ -20,7 +20,6 @@
 #![forbid(unsafe_code)]
 
 pub mod arcade;
-pub mod ca;
 pub mod config;
 pub mod fake;
 pub mod files;
@@ -28,14 +27,13 @@ pub mod fingerprint;
 pub mod health;
 pub mod holds;
 pub mod hub;
-pub mod linux_host;
 pub mod mask;
 pub mod plugin;
 pub mod reach;
 pub mod schema;
 pub mod screen;
 pub mod secrets;
-pub mod ssh;
+pub mod tools;
 pub mod tv;
 pub mod untrusted;
 

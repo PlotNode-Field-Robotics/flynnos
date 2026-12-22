@@ -11,7 +11,7 @@ The PDF (`names-of-the-grid.pdf`, from `build.py`) was made before the renames i
 | SENTRY | who may do what, and provenance stamps | **Not built** (K-3, #64). The role `human` (#201) and the interim owner proof are in `flynnos-tron`; `docs/design/kernel.md` §2.2. |
 | FLYNN KEY | owner proof with Touch ID | **Not built** (K-6, #70). Interim: `sudo flynnosd owner ...` (`docs/design/owner-local-root.md`). |
 | I/O TOWER, RECOGNIZER, LIGHTCYCLE | log feed, system monitor, activity feed | Built (`iotower`, `recognizer`, `lightcycle`). The System panel's real data is pending #212. |
-| PORTAL | the shells (Mac app first) | Built (`portal`, `portal-live`). |
+| PORTAL | the web app (`web/`) | Built. The native Mac app that came first was removed (F-056). |
 | DEREZ | the breaker that tests everything | **Not renamed.** Still `flynnos-junk`. |
 | OUTLANDS | radios and mesh | Not built (a later stage). |
 | ARCADE | the box | In use. |

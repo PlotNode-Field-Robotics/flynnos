@@ -456,7 +456,7 @@ where
                     target: name_of(chosen),
                 },
                 CommitErr::Failed(f) if f.unknown => JournalError::Unknown(f.message),
-                CommitErr::Failed(f) if f.code == "invalid_argument" => {
+                CommitErr::Failed(f) if ["invalid_argument", "too_many"].contains(&f.code) => {
                     JournalError::Invalid(f.message)
                 }
                 CommitErr::Failed(f) => unavailable(f.message),

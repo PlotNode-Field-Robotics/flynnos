@@ -12,7 +12,7 @@ use crate::guard::HostPolicy;
 use crate::hub::{Entry, Hub, Notice, Shown};
 use crate::{API_VERSION, EnvelopeError};
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -696,7 +696,11 @@ fn show_event(s: &Shown) -> Event {
 }
 
 /// `GET /events`: the change stream, and shows (FT-283).
-async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
+async fn events(
+    State(s): State<ApiState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let access = match admit(&s, &headers).await {
         Ok(a) => a,
         Err(r) => return r,
@@ -718,13 +722,20 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
         );
     };
     // a Last-Event-ID that is not a number (or not even ASCII) is from
-    // nowhere we know: resync
-    let last = headers.get("last-event-id").map(|v| {
-        v.to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+    // nowhere we know: resync. `?after=` is the same id from a client that
+    // made a new EventSource, which cannot set the header; the header is
+    // newer (the browser's own reconnect keeps the old address), so it wins.
+    let parse = |v: Option<&str>| {
+        v.and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(u64::MAX)
-    });
+    };
+    let last = match headers.get("last-event-id") {
+        Some(v) => Some(parse(v.to_str().ok())),
+        None => query
+            .as_deref()
+            .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("after=")))
+            .map(|v| parse(Some(v))),
+    };
     let (backlog, rx, skip) = s.hub.subscribe(last);
     let shows = s.hub.subscribe_show();
     let (tx, out) = mpsc::channel::<Result<Event, Infallible>>(16);
@@ -1020,6 +1031,38 @@ mod tests {
         hub.publish("FT", "FT-2", 13);
         let got = read_until(&mut body, "id: 13").await;
         assert!(got.contains("FT-2"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_new_stream_resumes_from_after_and_the_header_wins() {
+        let rig = Rig::new();
+        let hub = Arc::new(Hub::new(10));
+        hub.publish("FT", "FT-1", 11);
+        hub.publish("FT", "FT-2", 12);
+        hub.publish("FT", "FT-3", 13);
+        let app = router(rig.state_with_hub(Arc::clone(&hub)));
+        let c = rig.first_session(&app, &phone()).await;
+        for (header, first, gone) in [(None, "id: 12", "id: 11"), (Some("12"), "id: 13", "id: 12")]
+        {
+            let mut req = srq("GET", "/events?after=11").header("cookie", &c);
+            if let Some(h) = header {
+                req = req.header("last-event-id", h);
+            }
+            let r = app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let mut body = r.into_body();
+            let got = read_until(&mut body, "id: 13").await;
+            assert!(got.contains(first), "{got}");
+            assert!(!got.contains(gone), "{got}");
+        }
+        // a first stream has no id: 0 is older than the hub remembers
+        let req = srq("GET", "/events?after=0").header("cookie", &c);
+        let r = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let got = read_until(&mut r.into_body(), "id: 13").await;
+        assert!(got.contains("event: resync"), "{got}");
     }
 
     #[tokio::test]

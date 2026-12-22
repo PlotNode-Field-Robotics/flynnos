@@ -90,7 +90,8 @@ pub struct Client {
     pub ip: Option<String>,
     pub maker: Option<String>,
     pub device_type: Option<String>,
-    pub connected: bool,
+    /// `None` when eero does not say: not the same as away.
+    pub connected: Option<bool>,
     pub wireless: Option<bool>,
     /// `wired`, `wireless` or `unknown`.
     pub connection: String,
@@ -241,7 +242,7 @@ pub fn parse_client(v: &Value) -> Option<Client> {
         ip: text(v, &["ip"]).or_else(|| text(v, &["ipv4"])),
         maker: text(v, &["manufacturer"]),
         device_type: text(v, &["device_type"]),
-        connected: flag(v, &["connected"]).unwrap_or(false),
+        connected: flag(v, &["connected"]),
         wireless,
         connection,
         source_url: text(v, &["source", "url"]),
@@ -289,7 +290,7 @@ pub fn parse_network(link: &str, net: &Value, eeros: Option<&Value>, devices: &V
         .or_else(|| devices.get("data").and_then(Value::as_array))
         .map(|l| l.iter().filter_map(parse_client).collect())
         .unwrap_or_default();
-    let counted = clients.iter().filter(|c| c.connected).count() as u32;
+    let counted = clients.iter().filter(|c| c.connected == Some(true)).count() as u32;
     Network {
         id: id_from_link(link).unwrap_or_else(|| "net".into()),
         name: text(net, &["name"]).unwrap_or_else(|| "eero".into()),
@@ -447,7 +448,7 @@ mod tests {
     fn offline_client_has_no_ip_and_is_not_counted() {
         let n = network();
         let phone = &n.clients[3];
-        assert!(!phone.connected && phone.ip.is_none());
+        assert!(phone.connected == Some(false) && phone.ip.is_none());
     }
 
     #[test]

@@ -2,23 +2,33 @@
 # them to GitHub's container registry, so the Home Assistant Yellow pulls a
 # prebuilt image instead of compiling on its CM4.
 #
+# Which images are built (the `changes` job, FT-479, FT-1627), per app:
+#   eg4-reader, eero-reader, ecoflow-reader, tentacle: the app's addons/<app>
+#   folder, its crate and (transitively) the crates it names with `path =`, the
+#   root Cargo.toml, Cargo.lock, rust-toolchain.toml, .cargo/, .dockerignore and
+#   this workflow. flynnos-dashboards (no compile step): its addons folder,
+#   .dockerignore and this workflow. A manual run builds every app.
+#
 # - Pull request: runs only when addons/** or this workflow changes (crate and
-#   Cargo.* changes build on the push to main); builds only the apps whose inputs changed (the `changes` job:
-#   the app's addons/<app> folder, its crate and any path dependencies of that
-#   crate; a change to the root Cargo.toml, Cargo.lock, rust-toolchain.toml,
-#   .dockerignore or this workflow builds every app), for aarch64 (native arm64
-#   runner) and amd64, no push, no packages permission. The amd64 image is kept
-#   as a workflow artifact (a `docker save` tarball, 7 days) so other workflows
-#   can reuse it. Manual runs off main, and every push to main, build all apps.
+#   Cargo.* changes build on the push to main); builds the apps above that the
+#   PR's diff touches, for aarch64 (native arm64 runner) and amd64, no push, no
+#   packages permission. The amd64 image is kept as a workflow artifact (a
+#   `docker save` tarball, 7 days) so other workflows can reuse it.
 # - Push to main: builds and pushes ghcr.io/plotnode-field-robotics/<arch>-addon-<app>
-#   tagged with `version` from addons/<app>/config.yaml and with sha-<commit>.
+#   tagged with `version` from addons/<app>/config.yaml and with sha-<commit>,
+#   for the apps whose files differ from the last SUCCESSFUL run on main (not
+#   from the previous commit: a failed run, or a pending one replaced by a newer
+#   push, is caught up by the next run). If that run cannot be found, every app.
 #   An existing version tag is never overwritten (bump `version` to release).
 #   The build layer cache (GitHub's cache, per app and arch) is written here
 #   and read by both jobs, so an image whose build context (the repository
 #   minus .dockerignore) and Dockerfile did not change is not compiled again.
+# - Manual run: every app; on main it publishes, elsewhere it only builds.
+# Each image is compiled inside its own Dockerfile on its own runner, so no
+# compiled Rust is shared between them.
 #
-# Add an app: add its folder name to the `apps` list in the `changes` job and to
-# `app` in the publish matrix below (one line each); see addons/README.md. The Dockerfile is addons/<app>/Dockerfile, built with the
+# Add an app: add its folder name to the `apps` list in the `changes` job (one
+# line; both build matrices come from it); see addons/README.md. The Dockerfile is addons/<app>/Dockerfile, built with the
 # repository root as context.
 name: addon-images
 
@@ -38,6 +48,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - ".cargo/**"
       - ".dockerignore"
       - ".github/workflows/addon-images.yml"
   workflow_dispatch:
@@ -56,12 +67,14 @@ env:
   NAMESPACE: ghcr.io/plotnode-field-robotics
 
 jobs:
-  # Which apps does a pull request touch (FT-479)? Everything else (manual runs
-  # off main) builds every app. Plain git diff against the PR base, no action.
+  # Which apps need building (FT-479, FT-1627)? Plain git diff, no action:
+  # against the PR base, or on a push to main against the last successful run.
   changes:
-    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read # checkout and fetching the base commit
+      actions: read # find the last successful run of this workflow on main
     outputs:
       apps: ${{ steps.diff.outputs.apps }}
     steps:
@@ -71,7 +84,8 @@ jobs:
       - name: Which apps changed
         id: diff
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          PR_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # shellcheck disable=SC2086
           set -euo pipefail
@@ -97,19 +111,34 @@ jobs:
               todo=${todo# }
             done
           }
+          # What to compare with. Empty means "build every app": a manual run,
+          # or no earlier successful run to be found.
+          base="$PR_BASE"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/addon-images.yml/runs?branch=main&status=success&per_page=30" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0].head_sha // empty') || base=""
+          fi
+          echo "comparing with: ${base:-nothing (every app)}"
           pick="$apps"
-          if [ -n "$BASE" ]; then
-            # if the base can't be read, fall back to building every app;
-            # a change to a shared input (the grep) also builds every app
-            if git fetch --no-tags --depth=1 origin "$BASE" && changed=$(git diff --no-renames --name-only "$BASE" HEAD) && \
-              ! grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.dockerignore|\.github/workflows/addon-images\.yml)$' <<< "$changed"; then
-              pick=""
-              for app in $apps; do
-                for d in $(inputs "$app"); do
-                  if grep -q "^$d/" <<< "$changed"; then pick="$pick $app"; break; fi
-                done
-              done
-            fi
+          # if the base can't be read, fall back to building every app
+          if [ -n "$base" ] && git fetch --no-tags --depth=1 origin "$base" && \
+            changed=$(git diff --no-renames --name-only "$base" HEAD); then
+            # inputs() follows `path =` in the crates' own manifests only; with
+            # [workspace.dependencies] it could miss one, so any crate counts
+            any_crate=""
+            if grep -q '^\[workspace\.dependencies' Cargo.toml; then any_crate=yes; fi
+            pick=""
+            for app in $apps; do
+              # inputs of every image
+              re='^(\.dockerignore|\.github/workflows/addon-images\.yml)$'
+              # an app with a crate is compiled from the workspace
+              if [ -f "crates/$app/Cargo.toml" ]; then
+                re="$re"'|^(Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?)$|^\.cargo/'
+                if [ -n "$any_crate" ]; then re="$re|^crates/"; fi
+              fi
+              for d in $(inputs "$app"); do re="$re|^$d/"; done
+              if grep -qE "$re" <<< "$changed"; then pick="$pick $app"; fi
+            done
           fi
           json=$(jq -nc --arg p "$pick" '$p | split(" ") | map(select(length > 0))')
           echo "apps to build: $json"
@@ -125,7 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The apps the `changes` job picked (all of them off a pull request).
+        # The apps the `changes` job picked.
         app: ${{ fromJSON(needs.changes.outputs.apps) }}
         arch: [aarch64, amd64]
     steps:
@@ -167,7 +196,8 @@ jobs:
 
   # Push to main: build and publish. The only job with packages: write.
   publish:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.apps != '[]' }}
     name: publish ${{ matrix.app }} (${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
@@ -179,8 +209,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ADD AN APP: one entry here and one in the `changes` job.
-        app: [eg4-reader, eero-reader, ecoflow-reader, flynnos-dashboards, tentacle]
+        app: ${{ fromJSON(needs.changes.outputs.apps) }}
         arch: [aarch64, amd64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

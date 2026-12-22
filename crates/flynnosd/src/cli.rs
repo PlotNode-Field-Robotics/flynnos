@@ -39,10 +39,6 @@ commands:
     rotate <name>       replace a value and keep the old one masked for 7 days
                         (--generate makes a random one and prints it once)
     remove <name>       delete it
-  ca <what>           the SSH certificate authority for device access:
-    init                make the CA key (once)
-    status              fingerprint and the settings in force
-    trust-bundle        the line a device puts in TrustedUserCAKeys
   sextant <what>      orientation (the signed anchor card; run as the service's user):
     keygen              make the card signing key in the secrets store; prints only
                         the key id and the public key (--rotate replaces an existing
@@ -84,6 +80,8 @@ flags:
   --config-dir <dir>  config dir (env FLYNNOS_CONFIG_DIR)
 
 install flags:   --user <name> (Linux service account, default flynnos), --no-start
+export flags:    --despite-checkpoint-failure (rescue copy only: export although the signed
+                 checkpoints are missing or disagree; the archive is NOT vouched for)
 import flags:    --sha256 <hex> (refuse unless the archive digest matches)
 secrets flags:   add: --kind <kind>; rotate: --generate
 sextant flags:   keygen: --rotate
@@ -107,6 +105,8 @@ pub enum Command {
     Status,
     Export {
         file: PathBuf,
+        /// Copy although the signed checkpoints are missing or disagree.
+        despite_checkpoints: bool,
     },
     Import {
         file: PathBuf,
@@ -117,7 +117,6 @@ pub enum Command {
     Verify,
     Grants(Grants),
     Secrets(Secrets),
-    Ca(CaCmd),
     Sextant(SextantCmd),
     Owner(OwnerCmd),
     Version,
@@ -191,13 +190,6 @@ pub enum SextantCmd {
     Keygen { rotate: bool },
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum CaCmd {
-    Init,
-    Status,
-    TrustBundle,
-}
-
 #[derive(Debug)]
 pub struct Cli {
     pub command: Command,
@@ -219,6 +211,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut user = None;
     let mut no_start = false;
     let mut sha256 = None;
+    let mut despite_checkpoints = false;
     let mut scopes = None;
     let mut label = None;
     let mut all = false;
@@ -244,6 +237,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--user" => user = Some(value("--user")?),
             "--sha256" => sha256 = Some(value("--sha256")?.to_ascii_lowercase()),
             "--no-start" => no_start = true,
+            "--despite-checkpoint-failure" => despite_checkpoints = true,
             "--scopes" => scopes = Some(value("--scopes")?),
             "--label" => label = Some(value("--label")?),
             "--all" => all = true,
@@ -274,6 +268,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ("--user", user.is_some()),
             ("--no-start", no_start),
             ("--sha256", sha256.is_some()),
+            ("--despite-checkpoint-failure", despite_checkpoints),
             ("--scopes", scopes.is_some()),
             ("--label", label.is_some()),
             ("--all", all),
@@ -330,9 +325,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         "export" => {
             exactly(1, "one argument: the archive file to create")?;
-            flags_ok(&[])?;
+            flags_ok(&["--despite-checkpoint-failure"])?;
             Command::Export {
                 file: PathBuf::from(&rest[0]),
+                despite_checkpoints,
             }
         }
         "import" => {
@@ -441,21 +437,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
                 other => return Err(format!("unknown `secrets {other}` (try `flynnosd help`)")),
             }
-        }
-        "ca" => {
-            let sub = rest
-                .first()
-                .ok_or("`ca` needs one of: init, status, trust-bundle")?;
-            if rest.len() > 1 {
-                return Err(format!("`ca {sub}` takes no arguments"));
-            }
-            flags_ok(&[])?;
-            Command::Ca(match sub.as_str() {
-                "init" => CaCmd::Init,
-                "status" => CaCmd::Status,
-                "trust-bundle" => CaCmd::TrustBundle,
-                other => return Err(format!("unknown `ca {other}` (try `flynnosd help`)")),
-            })
         }
         "sextant" => {
             let sub = rest.first().ok_or("`sextant` needs: keygen")?;
@@ -712,6 +693,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn export_ignores_checkpoint_problems_only_when_told_to() {
+        for (args, want) in [
+            (&["export", "a.x"][..], false),
+            (&["export", "a.x", "--despite-checkpoint-failure"], true),
+        ] {
+            assert_eq!(
+                p(args).unwrap().command,
+                Command::Export {
+                    file: "a.x".into(),
+                    despite_checkpoints: want
+                }
+            );
+        }
+        assert!(
+            p(&["import", "a.x", "--despite-checkpoint-failure"])
+                .unwrap_err()
+                .contains("does not apply")
+        );
     }
 
     #[test]
@@ -973,14 +975,6 @@ mod tests {
             s(&["secrets", "remove", "x"]),
             Secrets::Remove { name: "x".into() }
         );
-        assert_eq!(
-            p(&["ca", "init"]).unwrap().command,
-            Command::Ca(CaCmd::Init)
-        );
-        assert_eq!(
-            p(&["ca", "trust-bundle"]).unwrap().command,
-            Command::Ca(CaCmd::TrustBundle)
-        );
         for bad in [
             &["secrets"][..],
             &["secrets", "nope"],
@@ -991,9 +985,7 @@ mod tests {
             &["secrets", "rotate", "a", "--kind", "key"],
             &["secrets", "show-meta"],
             &["ca"],
-            &["ca", "nope"],
-            &["ca", "init", "x"],
-            &["ca", "init", "--generate"],
+            &["ca", "init"],
             &["grants", "list", "--kind", "x"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");

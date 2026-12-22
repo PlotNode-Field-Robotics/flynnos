@@ -21,11 +21,12 @@ Capture is for a thought you do not want to lose. You type it, press once, and i
 
 ## Example
 
-You are on a site with no signal. You open the Capture box, type "Check the pump seal", and press Save. It says it is waiting to send. An hour later you are back online. The thought is sent by itself and now exists as an idea in the inbox. Press Send now if you do not want to wait.
+The app is open and you lose signal on a site. You open the Capture box, type "Check the pump seal", and press Save. It says it is waiting to send. An hour later you are back online. The thought is sent by itself and now exists as an idea in the inbox. Press Send now if you do not want to wait.
 
 ## When something goes wrong
 
 - **Offline or the server is down:** the thought waits in the list and is sent later. It survives a reload and closing the browser. If this device cannot keep it, the page says "Do not close this page until they are sent."
+- **Started or reloaded with no signal:** the app shows the sign-in page ("Cannot reach the server"), and Capture cannot be opened until the server answers and you press Try again. An app that was already open stays as it is.
 - **Signed out:** "You are signed out. These go when you sign in again." Signing out on purpose asks first, and says how many unsent captures will be lost.
 - **Empty or too long:** "Type something to capture first." or "Too long: 80 characters at most."
 

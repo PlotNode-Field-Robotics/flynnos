@@ -9,9 +9,13 @@ use flynnos_devices::mask::{MASK, Masker};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Machine;
 use flynnos_ha::lovelace;
-use flynnos_ha::{Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, tidy};
+use flynnos_ha::{
+    Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, keep_owner, key_owner,
+    normal_path, tidy,
+};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
+use std::path::Path;
 use std::time::Duration;
 
 /// How long one call may take, all its requests together.
@@ -124,6 +128,75 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// The one device the key is for (FT-1603), and the connection to it.
+    /// Its id is kept in a file beside the key, which no plan can write. A
+    /// device's `system` is anyone's to change, so it only counts while no id
+    /// is kept, and only when exactly one ready device says Home Assistant:
+    /// that id is then kept, before the key is sent anywhere.
+    pub(crate) fn ha_connect(
+        &self,
+        key: &Path,
+        limit: Duration,
+    ) -> Result<(Machine, Result<Ha, Failed>), CallToolResult> {
+        let shut = |e: String| {
+            error(
+                "illegal_state",
+                format!(
+                    "which device Home Assistant's key is for is not certain ({e}), so nothing was sent: only Flynn can put that right, on ARCADE"
+                ),
+                json!({}),
+                &[],
+            )
+        };
+        let kept = key_owner(key).map_err(shut)?;
+        let mut fit = self.store.read(|v, _| {
+            let mut all = ready_machines(v);
+            all.retain(|m| match &kept {
+                Some(id) => m.id == *id,
+                None => system_of(v, &m.id)
+                    .to_lowercase()
+                    .contains("home assistant"),
+            });
+            all
+        });
+        if fit.len() > 1 {
+            let ids: Vec<&str> = fit.iter().map(|m| m.id.as_str()).collect();
+            return Err(error(
+                "illegal_state",
+                "several ready devices say they run Home Assistant, so its key was sent to none of them: only the real one's system may say so",
+                json!({"devices": ids}),
+                &[],
+            ));
+        }
+        let Some(m) = fit.pop() else {
+            return Err(match kept {
+                Some(id) => error(
+                    "not_found",
+                    format!(
+                        "Home Assistant's key is for {id}, which is not a ready device on the list; for another device Flynn changes the id kept beside the key on ARCADE"
+                    ),
+                    json!({"device": id}),
+                    &[],
+                ),
+                None => error(
+                    "not_found",
+                    "no ready device on the list runs Home Assistant (its system says so)",
+                    json!({}),
+                    &[],
+                ),
+            });
+        };
+        let open = match &self.ha_ports {
+            Some(ports) => Ha::open_on(&m.addresses, ports, key, limit),
+            None => Ha::open(&m.addresses, key, limit),
+        };
+        // opening only looks whether it answers; the key is not sent yet
+        if open.is_ok() && kept.is_none() {
+            keep_owner(key, &m.id).map_err(shut)?;
+        }
+        Ok((m, open))
+    }
+
     /// The `home_assistant` tool.
     pub(crate) fn home_assistant(&self, args: &Value, who: &Ident) -> CallToolResult {
         if let Some(r) = self.device_door(who, Scope::Read) {
@@ -167,28 +240,21 @@ where
                             .any(|x| p.to_ascii_lowercase().contains(x))
                         && p.bytes().all(|b| b.is_ascii_graphic() && b != b'#') =>
                 {
+                    // FT-1537: only a path that can be read in one way
+                    if normal_path(p).is_none() {
+                        return bad(
+                            "that path can be read in more than one way: no empty or dot parts, no backslash, and only plain %XX escapes",
+                        );
+                    }
                     Some(Ask::Rest(m, p))
                 }
                 _ => return bad("rest needs a name like \"GET /api/states\" (spaces as %20)"),
             },
         };
-        let Some(m) = self.store.read(|v, _| {
-            ready_machines(v).into_iter().find(|m| {
-                system_of(v, &m.id)
-                    .to_lowercase()
-                    .contains("home assistant")
-            })
-        }) else {
-            return error(
-                "not_found",
-                "no ready device on the list runs Home Assistant (its system says so)",
-                json!({}),
-                &[],
-            );
-        };
-        let ha = match Ha::open(&m.addresses, key, LIMIT) {
-            Ok(h) => h,
-            Err(f) => return self.ha_trouble(&m, None, &f),
+        let (m, ha) = match self.ha_connect(key, LIMIT) {
+            Ok((m, Ok(h))) => (m, h),
+            Ok((m, Err(f))) => return self.ha_trouble(&m, None, &f),
+            Err(r) => return r,
         };
         let bytes = num(args, "max_bytes", BYTES_DEFAULT).clamp(1000, BYTES_MAX) as usize;
         let only = args["match"].as_str();

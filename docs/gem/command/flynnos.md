@@ -7,7 +7,7 @@ spec_hash: 843355c5a7960595
 
 # flynnos
 
-`flynnos` is the command you use to change FlynnOS settings in a safe way. You write your settings once, in one file called `flynnos.toml`. `flynnos` turns that file into the real setting files for each machine (`flynnosd.toml` for the service, `portal.toml` for the Portal), shows you what would change, writes the files, and remembers every version so you can go back.
+`flynnos` is the command you use to change FlynnOS settings in a safe way. You write your settings once, in one file called `flynnos.toml`. `flynnos` turns that file into the real setting file for each machine (`flynnosd.toml` for the service), shows you what would change, writes the file, and remembers every version so you can go back.
 
 You touch it every time you change a setting, and when a change goes wrong. The usual round is: edit `flynnos.toml`, run [flynnos check](../command/flynnos_check.md), run `flynnos apply --dry-run` to see the change, then [flynnos apply](../command/flynnos_apply.md). The other `flynnos` commands are on those two pages and, for `bridge` and `migrate`, on their own pages.
 

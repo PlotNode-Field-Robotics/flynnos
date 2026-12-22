@@ -12,11 +12,6 @@ text was copied; the design is credited:
 - MCP Write-Safety Requirements 0.9 (isokron-ai/mcp-write-safety, spec CC BY
   4.0, code Apache-2.0): the write-safety checklist the engine seam serves.
 
-crates/portal/assets/fonts holds IBM Plex Mono (Regular and Bold), Copyright
-2017 IBM Corp., with Reserved Font Name "Plex", under the SIL Open Font License
-1.1 (crates/portal/assets/fonts/OFL.txt). It is embedded unmodified in the
-portal binary.
-
 addons/flynnos-dashboards/fonts holds Latin-subset web fonts: IBM Plex Mono and
 IBM Plex Sans (Copyright 2017 IBM Corp., Reserved Font Name "Plex") and Chakra
 Petch (Copyright 2018 The Chakra Petch Project Authors), all under the SIL Open

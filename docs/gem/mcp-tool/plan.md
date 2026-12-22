@@ -42,7 +42,7 @@ Nothing is written and no `plan_id` is returned. `error.problems` lists every pr
 - `conflict`: an `expected_version` is stale. `error.conflicts` says who changed what. Read the item again and plan again.
 - `version_required`: a version is missing. The fix names the version to send.
 - `locked`, `claim_not_found`, `stale_generation`: someone holds the item or your claim is old. See [claim](../mcp-tool/claim.md).
-- `too_many`: over 50 creates or 100 links. The problem has `limit` and `got`. Split the batch.
+- `too_many`: over 50 creates or 100 links, over 200 items in one `where` or `targets`, or over 254 history records. An op can write more than one record: a close or reopen that also sets the status writes two, a `note` or a link one more, so about 127 closes fit in one plan, or 84 with notes. The problem has `limit` and `got`; for records also `ops_per_plan`, how many ops fit, and for a lone `where` a ready `split`. Split the batch.
 - `orient_required`: only in `enforce` mode, call `brief` and retry.
 - `not_found`: an id in an op does not exist.
 - `not_permitted`: the connection has no agent name, or a narrow door does not allow `plan`.

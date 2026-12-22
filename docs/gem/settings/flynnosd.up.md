@@ -215,7 +215,7 @@ down_alert_s = 120
 
 Value: asset id like AS-12 that gets last seen and the change record
 
-Pins the target to an existing asset, by its id like `AS-12`, instead of the one FlynnOS makes for it. By default the first time a target answers, an unconfirmed asset is made, and each change of state is a `health` reading on it. With a pin, no asset is made. The pinned asset gets `last-seen` and `health` text readings instead, and the meters are added to it on first use. The "last seen" reading is written at most once every 15 minutes.
+Pins the target to an existing asset, by its id like `AS-12`, instead of the one FlynnOS makes for it. By default the first time a target answers, an unconfirmed asset is made, and each change of state is a `health` reading on it. With a pin, no asset is made. The pinned asset gets `last-seen` and `health` text readings instead, and the meters are added to it on first use. The "last seen" reading is written at most once a day; the current value is in `get @health`.
 
 ```toml
 [[target]]

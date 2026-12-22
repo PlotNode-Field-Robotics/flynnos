@@ -1,3 +1,10 @@
+<script module lang="ts">
+  // The keys of tries that may have gone through (a lost answer, a server
+  // error), by item and note. They outlive the box, so the same note sent
+  // again cannot be handed over twice (FT-1524).
+  const uncertain: Record<string, string> = {};
+</script>
+
 <script lang="ts">
   // Hand to Claude (the drop box): a note about this item, for the next agent.
   // Dictation is the phone keyboard's own mic, so this is one plain textarea.
@@ -5,7 +12,7 @@
   // no more. The server files it as an idea under this item; the next brief
   // lists it as waiting.
   import { untrack } from 'svelte';
-  import { ApiFailure, postJson } from './api';
+  import { ApiFailure, confirmed, postJson } from './api';
 
   // bytes, as the server counts them (a wide script uses more per character)
   const MAX_NOTE = 3000;
@@ -18,11 +25,6 @@
   let why = $state('');
   let replayed = $state(false);
 
-  // The key of a try that may have gone through (no answer came back). The
-  // same note sent again reuses it, so the server can say "already handed
-  // over" instead of filing it twice. A changed note gets a new key.
-  let uncertain: { text: string; key: string } | null = null;
-
   const note = $derived(text.trim());
   const tooLong = $derived(new TextEncoder().encode(note).length > MAX_NOTE);
 
@@ -34,18 +36,21 @@
   async function send(e: SubmitEvent) {
     e.preventDefault();
     if (!note || tooLong || phase === 'sending') return;
-    const key = uncertain && uncertain.text === note ? uncertain.key : `portal-hand-${crypto.randomUUID()}`;
+    const sent = `${id}\n${note}`;
+    // the same note reuses its uncertain try's key; a changed note gets a new one
+    const key = uncertain[sent] ?? `portal-hand-${crypto.randomUUID()}`;
     phase = 'sending';
     try {
-      const r = await postJson<{ replayed?: boolean }>('/handoff', { about: id, note, idempotency_key: key });
-      uncertain = null;
+      const r = await confirmed(postJson<{ replayed?: boolean }>('/handoff', { about: id, note, idempotency_key: key }));
+      delete uncertain[sent];
       replayed = r.replayed === true;
       text = '';
       phase = 'done';
     } catch (err) {
-      if (err instanceof ApiFailure) {
-        // the server answered: it did not write this
-        uncertain = null;
+      // a plain refusal wrote nothing; a lost answer, a server error, 408 and 429 may have
+      if (err instanceof ApiFailure && err.status !== 408 && err.status !== 429) {
+        // signed out says nothing of an earlier try: its key is kept
+        if (err.status !== 401) delete uncertain[sent];
         why =
           err.status === 401
             ? 'You are signed out.'
@@ -53,7 +58,7 @@
               ? 'This item cannot take a hand-off (it may be closed, or not a ticket).'
               : `The server refused it (${err.code}).`;
       } else {
-        uncertain = { text: note, key };
+        uncertain[sent] = key;
         why = 'It may not have been sent. Trying again is safe: it cannot be handed over twice.';
       }
       phase = 'failed';

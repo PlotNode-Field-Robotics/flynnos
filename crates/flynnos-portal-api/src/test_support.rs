@@ -30,6 +30,8 @@ pub(crate) const EXT_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 pub(crate) struct Rig {
     pub auth: Arc<PortalAuth>,
     pub clock: Arc<AtomicI64>,
+    /// The monotonic clock, in milliseconds; stands still unless moved.
+    pub mono: Arc<AtomicI64>,
     pub audit: Arc<Mutex<Vec<String>>>,
     pub rp: RelyingParty,
     pub hub: Arc<Hub>,
@@ -163,7 +165,8 @@ impl Rig {
         f(&mut cfg);
         let clock = Arc::new(AtomicI64::new(T0));
         let audit = Arc::new(Mutex::new(Vec::new()));
-        let (c2, a2) = (Arc::clone(&clock), Arc::clone(&audit));
+        let mono = Arc::new(AtomicI64::new(0));
+        let (c2, a2, m2) = (Arc::clone(&clock), Arc::clone(&audit), Arc::clone(&mono));
         let auth = Arc::new(
             PortalAuth::new(
                 auth_dir.clone(),
@@ -172,11 +175,13 @@ impl Rig {
                 Arc::new(move || c2.load(Ordering::SeqCst)),
                 Arc::new(move |e: &str, d: &str| a2.lock().unwrap().push(format!("{e} {d}"))),
             )
+            .with_monotonic(Arc::new(move || m2.load(Ordering::SeqCst)))
             .with_extensions(vec![EXT_ID.to_string()]),
         );
         Rig {
             auth,
             clock,
+            mono,
             audit,
             rp,
             hub: Arc::new(Hub::new(0)),

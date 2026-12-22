@@ -663,7 +663,7 @@ pub const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(20)
 pub fn run(ctx: &Ctx) -> Result<(), String> {
     // who may bring in a newer import of a record (RC-009, RC-014)
     flynnos_records::rules::set_import_agents(ctx.config.records.import_agents.clone());
-    let logs = Arc::new(iotower::LogBus::system());
+    let logs = Arc::new(iotower::LogBus::system().with_persist(Arc::new(logging::AuthRecord)));
     logging::attach(Arc::clone(&logs));
     logging::init(
         ctx.config.log_level,
@@ -717,6 +717,12 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         let st = Arc::clone(&status);
         Arc::new(move || serde_json::from_str(&st.json()).unwrap_or(serde_json::Value::Null))
     };
+    if !ctx.config.retired_keys.is_empty() {
+        logging::warn(
+            "settings that no longer do anything are ignored: remove them",
+            &[("keys", &ctx.config.retired_keys.join(", "))],
+        );
+    }
     let devices = crate::devices::build_with(&ctx.config, data, &health)?;
     let local_root = crate::owner::LocalRoot::new();
     let tron = Tron::boot(

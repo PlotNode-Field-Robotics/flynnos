@@ -112,7 +112,11 @@ function store(work: (s: IDBObjectStore) => void): Promise<void> {
   return p;
 }
 
-const plain = (e: QueuedCapture): QueuedCapture => ({ n: e.n, text: e.text, key: e.key, state: e.state, why: e.why });
+// `as` is stored only for a note; an entry without it (every idea, and anything
+// stored before it was kept) is an idea ticket
+const asNote = (e: QueuedCapture): { as?: 'note' } => (e.as === 'note' ? { as: 'note' } : {});
+
+const plain = (e: QueuedCapture): QueuedCapture => ({ n: e.n, text: e.text, key: e.key, state: e.state, why: e.why, ...asNote(e) });
 
 let opening: Promise<void> | null = null;
 
@@ -132,7 +136,7 @@ export function openQueue(): Promise<void> {
         const held = all.result as QueuedCapture[];
         for (const e of held) {
           if (queue.items.some((i) => i.n === e.n) || typeof e.text !== 'string' || typeof e.key !== 'string') continue;
-          queue.items.push({ n: e.n, text: e.text, key: e.key, state: e.state === 'refused' ? 'refused' : 'waiting', why: e.why ?? null });
+          queue.items.push({ n: e.n, text: e.text, key: e.key, state: e.state === 'refused' ? 'refused' : 'waiting', why: e.why ?? null, ...asNote(e) });
         }
         queue.items.sort((a, b) => a.n - b.n);
       } else queue.durable = false;

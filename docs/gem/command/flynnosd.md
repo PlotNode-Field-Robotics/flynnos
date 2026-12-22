@@ -9,7 +9,7 @@ spec_hash: 876851539c4d574c
 
 `flynnosd` is the FlynnOS service: the one program that keeps the ledger, serves the Portal and talks to your devices. This page is for the everyday things you do with it: see whether it is running, see where it keeps its files, check its settings file before a restart, and make the key that signs the anchor card. The service itself is started for you by launchd (macOS) or systemd (Linux); you rarely type `run`.
 
-Other `flynnosd` commands have their own pages: [install and uninstall](../command/flynnosd_install.md), [export, import and verify](../command/flynnosd_export.md), [the SSH certificate authority](../command/flynnosd_ca.md), and `grants`, `secrets` and `owner`.
+Other `flynnosd` commands have their own pages: [install and uninstall](../command/flynnosd_install.md), [export, import and verify](../command/flynnosd_export.md), and `grants`, `secrets` and `owner`.
 
 Exit codes are the same for every command: 0 for ok, 1 for a failure, 2 for wrong usage (an unknown flag or command, a missing argument), and 3 when `status` finds nothing running.
 

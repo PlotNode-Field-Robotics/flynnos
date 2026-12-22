@@ -3,14 +3,15 @@
 use crate::cli::{self, Args};
 use crate::config::{Config, DeviceCfg};
 use crate::decode::{self, Snapshot};
-use crate::device::Poller;
+use crate::device::{Poller, Sink, publish_down, refuse_command};
+use crate::discovery::Topics;
 use crate::log;
-use crate::modbus::{Client, ClientOptions, Transport};
-use crate::mqtt;
+use crate::modbus::{Client, ClientOptions, Error, Transport};
+use crate::mqtt::{self, Command};
 use crate::registers::{self, Kind, Policy, WriteError, WriteOutcome};
 use crate::serial::Serial;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const DEFAULT_OPTIONS: &str = "/data/options.json";
@@ -286,6 +287,108 @@ pub(crate) fn bench_print<T: Transport>(c: &mut Client<T>, args: &Args) -> Resul
     Ok(())
 }
 
+/// How long to wait before trying again to open a serial port.
+const OPEN_RETRY: Duration = Duration::from_secs(10);
+const PORT_CLOSED: &str = "port closed";
+
+/// Refuse everything in the queue: it was sent while the port was not usable.
+fn refuse_queued(dev: &DeviceCfg, rx: &Receiver<Command>) {
+    while let Ok((key, payload, _)) = rx.try_recv() {
+        refuse_command(&dev.name, &key, &payload, PORT_CLOSED);
+    }
+}
+
+/// Open the serial port, trying until it works. Commands that arrive before it
+/// is open are refused, never kept for later.
+fn open_port<T>(
+    dev: &DeviceCfg,
+    rx: &Receiver<Command>,
+    retry: Duration,
+    mut open: impl FnMut(&str) -> Result<T, Error>,
+) -> T {
+    loop {
+        match open(&dev.port) {
+            Ok(p) => {
+                refuse_queued(dev, rx);
+                return p;
+            }
+            Err(e) => log::warn(&format!(
+                "{}: cannot open the serial port ({e}); retrying",
+                dev.name
+            )),
+        }
+        let until = Instant::now() + retry;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((key, payload, _)) => refuse_command(&dev.name, &key, &payload, PORT_CLOSED),
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(left);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// [`open_port`], saying before every try that the inverter is not being read:
+/// a port that never opens must not leave the last run's values shown as live.
+fn open_port_offline<T, S: Sink>(
+    dev: &DeviceCfg,
+    rx: &Receiver<Command>,
+    retry: Duration,
+    sink: &mut S,
+    mut open: impl FnMut(&str) -> Result<T, Error>,
+) -> T {
+    let topics = Topics::new(&dev.slug);
+    open_port(dev, rx, retry, |port| {
+        publish_down(sink, &topics);
+        open(port)
+    })
+}
+
+/// A dead cable keeps failing: try a fresh handle every ~6 failed polls.
+/// Commands that came in while the old handle was dead do not run on the new one.
+fn reopen_if_failing<T: Transport, S: Sink>(
+    poller: &mut Poller<T, S>,
+    dev: &DeviceCfg,
+    rx: &Receiver<Command>,
+    open: impl FnOnce(&str) -> Result<T, Error>,
+) {
+    let n = poller.consecutive_errors();
+    if n > 0
+        && n.is_multiple_of(6)
+        && let Ok(p) = open(&dev.port)
+    {
+        refuse_queued(dev, rx);
+        poller.replace_transport(p);
+        log::info(&format!("{}: serial port reopened", dev.name));
+    }
+}
+
+/// Run commands as they arrive until the next poll is due.
+fn run_commands<T: Transport, S: Sink>(
+    poller: &mut Poller<T, S>,
+    rx: &Receiver<Command>,
+    deadline: Instant,
+) {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(cmd) => poller.handle_queued(&cmd, Instant::now()),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(left);
+                break;
+            }
+        }
+    }
+}
+
 fn serve(cfg: Config, policy: Policy) -> Result<(), String> {
     let mqtt_cfg = cfg
         .mqtt
@@ -306,69 +409,33 @@ fn serve(cfg: Config, policy: Policy) -> Result<(), String> {
     let mut routes = Vec::new();
     for dev in &cfg.devices {
         let (tx, rx) = mpsc::channel();
-        routes.push((crate::discovery::Topics::new(&dev.slug), tx));
+        routes.push((Topics::new(&dev.slug), tx));
         channels.push(rx);
     }
     let (base_sink, generation) = mqtt::connect(&mqtt_cfg, routes, policy.allow_writes);
 
     let mut handles = Vec::new();
     for (dev, rx) in cfg.devices.iter().cloned().zip(channels) {
-        let sink = base_sink.clone();
+        let mut sink = base_sink.clone();
         let generation = generation.clone();
         let (poll, slow) = (cfg.poll_interval, cfg.slow_interval);
         let opts = client_opts(&cfg, &dev, policy);
         let prefix = mqtt_cfg.discovery_prefix.clone();
         handles.push(std::thread::spawn(move || {
-            let mut poller = loop {
-                match Serial::open(&dev.port) {
-                    Ok(p) => {
-                        break Poller::new(
-                            dev.clone(),
-                            Client::new(p, opts.clone()),
-                            sink,
-                            policy,
-                            &prefix,
-                            poll,
-                            slow,
-                        );
-                    }
-                    Err(e) => {
-                        log::warn(&format!(
-                            "{}: cannot open the serial port ({e}); retrying",
-                            dev.name
-                        ));
-                        std::thread::sleep(Duration::from_secs(10));
-                        // `sink` was moved into the loop body only on success.
-                        continue;
-                    }
-                }
-            };
+            let port = open_port_offline(&dev, &rx, OPEN_RETRY, &mut sink, Serial::open);
+            let mut poller = Poller::new(
+                dev.clone(),
+                Client::new(port, opts),
+                sink,
+                policy,
+                &prefix,
+                poll,
+                slow,
+            );
             loop {
                 let next = poller.cycle(Instant::now(), generation.load(Ordering::SeqCst));
-                // A dead cable keeps failing: try a fresh handle every ~6 failed polls.
-                let n = poller.consecutive_errors();
-                if n > 0
-                    && n.is_multiple_of(6)
-                    && let Ok(p) = Serial::open(&dev.port)
-                {
-                    poller.replace_transport(p);
-                    log::info(&format!("{}: serial port reopened", dev.name));
-                }
-                let deadline = Instant::now() + next;
-                loop {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    match rx.recv_timeout(left) {
-                        Ok((key, payload)) => poller.handle_command(&key, &payload),
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            std::thread::sleep(left);
-                            break;
-                        }
-                    }
-                }
+                reopen_if_failing(&mut poller, &dev, &rx, Serial::open);
+                run_commands(&mut poller, &rx, Instant::now() + next);
             }
         }));
     }
@@ -376,4 +443,153 @@ fn serve(cfg: Config, policy: Policy) -> Result<(), String> {
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MAX_COMMAND_AGE;
+    use crate::modbus::build_write_single;
+    use crate::modbus::mock::{Mock, reply};
+
+    struct NoSink;
+    impl Sink for NoSink {
+        fn publish(&mut self, _: &str, _: &str, _: bool) {}
+    }
+
+    fn dev() -> DeviceCfg {
+        DeviceCfg {
+            name: "Inverter 1".into(),
+            slug: "inverter_1".into(),
+            port: "/dev/null".into(),
+            slave: 1,
+        }
+    }
+
+    /// Both write gates on: only the queue rules stand between a command and
+    /// the port.
+    fn poller(port: Mock) -> Poller<Mock, NoSink> {
+        let policy = Policy {
+            allow_writes: true,
+            allow_power_control: true,
+        };
+        let opts = ClientOptions {
+            allow_writes: true,
+            attempts: 1,
+            timeout: Duration::from_millis(20),
+            ..ClientOptions::default()
+        };
+        Poller::new(
+            dev(),
+            Client::new(port, opts),
+            NoSink,
+            policy,
+            "homeassistant",
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+        )
+    }
+
+    fn cmd(key: &str, payload: &str) -> Command {
+        (key.into(), payload.into(), Instant::now())
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(1)
+    }
+
+    /// The replies to one good write of 335 = 30, and the write frame itself.
+    fn eq_time_replies() -> (Vec<Vec<u8>>, Vec<u8>) {
+        let write = build_write_single(1, 335, 30, true).unwrap().to_vec();
+        (
+            vec![reply(1, 3, &[10]), write.clone(), reply(1, 3, &[30])],
+            write,
+        )
+    }
+
+    #[test]
+    fn commands_sent_while_the_port_is_closed_never_run() {
+        let (tx, rx) = mpsc::channel();
+        let (replies, write) = eq_time_replies();
+        let mut tries = 0;
+        // One command arrives during each try, the successful one included.
+        let port = open_port(&dev(), &rx, Duration::from_millis(5), |_| {
+            tries += 1;
+            tx.send(cmd("remote_switch", "OFF")).unwrap();
+            if tries <= 2 {
+                Err(Error::Io("open: no such device".into()))
+            } else {
+                Ok(Mock::new(replies.clone()))
+            }
+        });
+        assert_eq!(tries, 3);
+        let mut p = poller(port);
+        run_commands(&mut p, &rx, soon());
+        // The port works now: a new command goes through, and only that one.
+        tx.send(cmd("eq_time", "30")).unwrap();
+        run_commands(&mut p, &rx, soon());
+        let written = p.into_transport().written;
+        assert_eq!(written.len(), 3, "read, write, read back");
+        assert_eq!(written[1], write);
+    }
+
+    #[test]
+    fn a_port_that_does_not_open_marks_the_inverter_offline() {
+        #[derive(Default)]
+        struct Collect(Vec<(String, String, bool)>);
+        impl Sink for Collect {
+            fn publish(&mut self, t: &str, p: &str, r: bool) {
+                self.0.push((t.into(), p.into(), r));
+            }
+        }
+        let (_tx, rx) = mpsc::channel();
+        let mut sink = Collect::default();
+        let mut tries = 0;
+        open_port_offline(&dev(), &rx, Duration::from_millis(5), &mut sink, |_| {
+            tries += 1;
+            if tries < 3 {
+                Err(Error::Io("open: no such device".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let on = |topic: &str| -> Vec<_> { sink.0.iter().filter(|m| m.0 == topic).collect() };
+        let avail = on("eg4_reader/inverter_1/availability");
+        assert_eq!(avail.len(), 3, "said again on every try");
+        assert!(avail.iter().all(|m| m.1 == "offline" && m.2), "retained");
+        let health = on("eg4_reader/inverter_1/health");
+        assert_eq!(health.len(), 3);
+        assert!(health.iter().all(|m| m.1.contains(r#""up":"OFF""#)));
+    }
+
+    #[test]
+    fn a_stale_command_in_the_queue_is_refused_and_a_fresh_one_runs() {
+        let (tx, rx) = mpsc::channel();
+        let (replies, write) = eq_time_replies();
+        let mut p = poller(Mock::new(replies));
+        let old = Instant::now()
+            .checked_sub(MAX_COMMAND_AGE + Duration::from_secs(1))
+            .unwrap();
+        tx.send(("remote_switch".into(), "OFF".into(), old))
+            .unwrap();
+        tx.send(cmd("eq_time", "30")).unwrap();
+        run_commands(&mut p, &rx, soon());
+        let written = p.into_transport().written;
+        assert_eq!(written.len(), 3, "read, write, read back");
+        assert_eq!(written[1], write);
+    }
+
+    #[test]
+    fn commands_queued_on_a_dead_port_do_not_run_after_it_reopens() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = poller(Mock::new(vec![]));
+        for _ in 0..6 {
+            p.cycle(Instant::now(), 0);
+        }
+        assert_eq!(p.consecutive_errors(), 6);
+        tx.send(cmd("remote_switch", "OFF")).unwrap();
+        reopen_if_failing(&mut p, &dev(), &rx, |_| Ok(Mock::new(vec![])));
+        run_commands(&mut p, &rx, soon());
+        assert!(p.into_transport().written.is_empty());
+    }
 }

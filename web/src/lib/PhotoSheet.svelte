@@ -8,7 +8,8 @@
   // meanwhile nothing is attached and the sheet says so; the photo stays
   // picked, so Save again works after the page reloads.
   import Sheet from './Sheet.svelte';
-  import { apply, plan } from './bulk';
+  import { Unconfirmed } from './api';
+  import { applyOnce, PlanGone } from './bulk';
   import { failText, isConflict } from './ticketEdit';
   import { sizeText } from './item';
   import { pick, send, uploadText, type Picked } from './upload';
@@ -33,8 +34,12 @@
   let caption = $state('');
   let section = $state('-1');
   let picked = $state<Picked | null>(null);
-  let phase = $state<'idle' | 'saving' | 'stale' | 'failed'>('idle');
+  let phase = $state<'idle' | 'saving' | 'stale' | 'failed' | 'unknown'>('idle');
   let why = $state('');
+  // What was sent with no clear answer. Save sends exactly this again, even
+  // when the page has a newer version by now: ops built anew would be a second
+  // attach and a second figure (FT-1524).
+  let held = $state.raw<Record<string, unknown>[] | null>(null);
 
   const sections = $derived(bodySections(body));
 
@@ -46,6 +51,7 @@
     // a plain local: reading the state back here would rerun this on every change to it
     const p = pick(named);
     picked = p;
+    held = null;
     caption = '';
     section = '-1';
     phase = p.error ? 'failed' : 'idle';
@@ -54,6 +60,7 @@
 
   function close() {
     if (phase === 'saving') return;
+    held = null;
     file = null;
   }
 
@@ -69,24 +76,29 @@
       why = uploadText(e);
       return;
     }
-    const cap = captionLine(caption);
-    const ops: Record<string, unknown>[] = [{ op: 'attach', id, blob: p.stored.blob, filename: p.stored.filename, ...(cap ? { caption: cap } : {}) }];
-    const at = Number(section);
-    if (at >= 0) ops.push({ op: 'update', id, expected_version: version, set: { body: withFigure(body, at, p.stored.filename, cap) } });
+    let ops = held;
+    if (!ops) {
+      const cap = captionLine(caption);
+      ops = [{ op: 'attach', id, blob: p.stored.blob, filename: p.stored.filename, ...(cap ? { caption: cap } : {}) }];
+      const at = Number(section);
+      if (at >= 0) ops.push({ op: 'update', id, expected_version: version, set: { body: withFigure(body, at, p.stored.filename, cap) } });
+    }
     const reason = 'added a photo from the phone';
     try {
-      const pl = await plan(ops, reason);
-      await apply(pl.planId, reason);
+      await applyOnce(ops, reason);
     } catch (e) {
+      // a plan the server has lost cannot be sent again
+      held = e instanceof Unconfirmed && !(e instanceof PlanGone) ? ops : null;
       if (isConflict(e)) {
         phase = 'stale';
         onadded?.();
         return;
       }
-      phase = 'failed';
+      phase = e instanceof Unconfirmed ? 'unknown' : 'failed';
       why = failText(e);
       return;
     }
+    held = null;
     phase = 'idle';
     file = null;
     onadded?.();
@@ -106,11 +118,11 @@
       <p class="hint mono" data-testid="photo-name">{picked.file.name} · {sizeText(picked.file.size)}</p>
       <label>
         <span>Caption</span>
-        <input type="text" bind:value={caption} maxlength="200" placeholder="What it shows" data-testid="photo-caption" />
+        <input type="text" bind:value={caption} disabled={held !== null} maxlength="200" placeholder="What it shows" data-testid="photo-caption" />
       </label>
       <label>
         <span>Where it goes</span>
-        <select bind:value={section} data-testid="photo-section">
+        <select bind:value={section} disabled={held !== null} data-testid="photo-section">
           <option value="-1">Files only (not in the text)</option>
           {#each sections as s (s.line)}
             <option value={String(s.line)}>End of “{s.label}”</option>
@@ -121,6 +133,8 @@
         <p class="msg warn" role="status" data-testid="photo-msg">The page changed while you added it, so the photo is not on it yet. It is reloaded: pick the place again and press Save.</p>
       {:else if phase === 'failed' && why}
         <p class="msg warn" role="status" data-testid="photo-msg">Not added: {why}</p>
+      {:else if phase === 'unknown'}
+        <p class="msg warn" role="status" data-testid="photo-msg">{why}</p>
       {/if}
       <div class="do">
         <button class="btn btn-quiet" type="button" onclick={close} disabled={phase === 'saving'}>Cancel</button>

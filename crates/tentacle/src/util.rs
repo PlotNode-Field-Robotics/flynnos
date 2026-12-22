@@ -136,6 +136,13 @@ pub fn run_cmd(argv: &[String], timeout: Duration) -> Result<CmdOutput, String> 
     }
 }
 
+/// Is something done every `every_ms`, last at `last_ms`, due again? Yes
+/// too when the wall clock was set back past `last_ms`, or nothing would be
+/// due until it caught up (FT-1570).
+pub fn due(now_ms: i64, last_ms: i64, every_ms: i64) -> bool {
+    now_ms < last_ms || now_ms - last_ms >= every_ms
+}
+
 /// Edge tracking for "is it failing?" checks: report when the state
 /// changes, and remind while it stays bad.
 #[derive(Debug, Clone, Default)]
@@ -154,7 +161,7 @@ impl Edge {
                 self.last_report_ms = now_ms;
                 true
             }
-            Some(_) if now_ms - self.last_report_ms >= remind_ms => {
+            Some(_) if due(now_ms, self.last_report_ms, remind_ms) => {
                 self.last_report_ms = now_ms;
                 true
             }

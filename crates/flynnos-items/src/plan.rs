@@ -1474,24 +1474,16 @@ impl<'a> Parser<'a> {
         }
         if picked.len() > MAX_TARGETS {
             // FT-972: a where has no limit or cursor, so hand back the split
-            // itself: the same where with ids, one per op of at most 200
+            // itself: the same where with ids, one per op of at most 200 (a
+            // close or reopen may write two records an item, FT-1503)
+            let size = if ["close", "reopen"].contains(&name) {
+                crate::size::MAX_PLAN_RECORDS / 2
+            } else {
+                MAX_TARGETS
+            };
             let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
-                picked
-                    .chunks(MAX_TARGETS)
-                    .map(|c| {
-                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
-                        // the ids are the exact selection: a filter on id
-                        // beside them is refused, so it goes
-                        if let Some(Value::Object(f)) = w.get_mut("filter") {
-                            f.remove("id");
-                        }
-                        w.insert(
-                            "ids".into(),
-                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
-                        );
-                        Value::Object(w)
-                    })
-                    .collect()
+                let ids: Vec<String> = picked.iter().map(|p| p.1.clone()).collect();
+                crate::size::split_where(&o["where"], &ids, size)
             } else {
                 Vec::new()
             };
@@ -1499,7 +1491,7 @@ impl<'a> Parser<'a> {
                 "narrow the where, or split the work into several plans".to_owned()
             } else {
                 format!(
-                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {size}",
                     split.len()
                 )
             };
@@ -3583,7 +3575,18 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The parent as this plan leaves it so far. `cur` cannot hold a new
+    /// item as a parent, so a move made earlier in the plan answers first
+    /// (FT-1583).
     fn parent_of(&self, t: Tgt) -> Option<Tgt> {
+        if let Tgt::Item(id) = t
+            && let Some(to) = self.effects.iter().rev().find_map(|e| match e {
+                Effect::Move { id: x, to } if *x == id => Some(*to),
+                _ => None,
+            })
+        {
+            return to;
+        }
         match t {
             Tgt::Item(id) => self
                 .cur
@@ -4150,15 +4153,7 @@ impl<'a> Sim<'a> {
     }
 
     fn descendants(&self, id: u64) -> usize {
-        let mut n = 0;
-        let mut stack = vec![id];
-        while let Some(x) = stack.pop() {
-            if let Some(c) = self.view.children.get(&x) {
-                n += c.len();
-                stack.extend(c.iter().copied());
-            }
-        }
-        n
+        self.view.descendants(id).len()
     }
 
     fn add_count(&mut self, k: &'static str) {
@@ -5816,37 +5811,36 @@ impl<'a> Sim<'a> {
                 self.err(format!("{path}/parent"), "invalid_argument", msg);
                 return;
             }
-            if let Tgt::Item(pid) = t {
-                if pid == id || self.reaches_parent(pid, id) {
-                    self.err(
-                        format!("{path}/parent"),
-                        "cycle",
-                        format!(
-                            "moving {} under {} would make it its own ancestor",
-                            self.id_s(id),
-                            self.id_s(pid)
-                        ),
-                    );
-                    return;
-                }
-                if self.closed(pid) {
-                    // closed by this very plan: the read shows it open (FT-1064)
-                    let (msg, fix) = if self.closed_from.contains_key(&pid) {
-                        (
-                            format!("{} is closed earlier in this plan", self.id_s(pid)),
-                            "put the move before the close, or choose another parent",
-                        )
-                    } else {
-                        (
-                            format!("{} is closed", self.id_s(pid)),
-                            "reopen it or choose another parent",
-                        )
-                    };
-                    self.errp(
-                        Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix),
-                    );
-                    return;
-                }
+            // a parent made in this plan can sit under the item too (FT-1583)
+            if self.reaches_parent(t, id) {
+                self.err(
+                    format!("{path}/parent"),
+                    "cycle",
+                    format!(
+                        "moving {} under {} would make it its own ancestor",
+                        self.id_s(id),
+                        self.name_t(t)
+                    ),
+                );
+                return;
+            }
+            if let Tgt::Item(pid) = t
+                && self.closed(pid)
+            {
+                // closed by this very plan: the read shows it open (FT-1064)
+                let (msg, fix) = if self.closed_from.contains_key(&pid) {
+                    (
+                        format!("{} is closed earlier in this plan", self.id_s(pid)),
+                        "put the move before the close, or choose another parent",
+                    )
+                } else {
+                    (
+                        format!("{} is closed", self.id_s(pid)),
+                        "reopen it or choose another parent",
+                    )
+                };
+                self.errp(Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix));
+                return;
             }
             to = Some(t);
         }
@@ -5875,8 +5869,8 @@ impl<'a> Sim<'a> {
         }));
     }
 
-    fn reaches_parent(&self, start: u64, target: u64) -> bool {
-        let mut cur = Some(Tgt::Item(start));
+    fn reaches_parent(&self, start: Tgt, target: u64) -> bool {
+        let mut cur = Some(start);
         let mut guard = 0;
         while let Some(t) = cur {
             if t == Tgt::Item(target) {

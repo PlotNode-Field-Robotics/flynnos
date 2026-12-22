@@ -7,12 +7,13 @@ spec_hash: cd0b3c92f287d63c
 
 # flynnosd.device
 
-Each `[[device]]` part of the service settings (`flynnosd.toml`) names one thing FlynnOS looks after and says how to reach it. You add one when you want FlynnOS to check on another Linux machine over SSH, or when you turn on the narrow tools for the server FlynnOS itself runs on. The list is empty by default.
+Each `[[device]]` part of the service settings (`flynnosd.toml`) names one thing FlynnOS looks after and says how to reach it. You add one when you turn on the narrow tools for the server FlynnOS itself runs on. Machines the `device` tool reaches over SSH are not named here: they are on its own device list. The list is empty by default.
 
-A device has an `id`, a `plugin` that decides what FlynnOS can do with it, and the doors it uses: `[device.ssh]`, `[device.native]`, or the plugin's own table. Today there are two plugins in this build.
+A device has an `id`, a `plugin` that decides what FlynnOS can do with it, and the doors it uses: `[device.ssh]`, `[device.native]`, or the plugin's own table. Today there is one plugin in this build.
 
-- `linux-host`: a Linux machine reached over SSH. It needs `[device.ssh]`, it refuses `[device.native]` and any other table, and it needs the `[ssh]` settings and the certificate authority from `flynnosd ca init` (see [flynnosd.ssh](../settings/flynnosd.ssh.md)).
 - `arcade`: the box this service runs on. It runs on this box only, so it refuses `[device.ssh]` and `[device.native]`. It takes its own table, `[device.arcade]`. Only one device may use it.
+
+An older plugin, `linux-host`, was removed. A `[[device]]` that still names it does not stop the service: the device is left out, with one warning line in the log. Delete that part when you next edit the file.
 
 A password or token is never written in these settings: `flynnos check` refuses a value that looks like one, and a credential is only ever named. A device with an unknown plugin, an unknown key, or a repeated `id` stops the service from starting, and the message names the place, for example `device[0].ssh.host`.
 
@@ -21,14 +22,6 @@ To change a device safely: edit the file, run `flynnos check`, run `flynnos appl
 ## Example
 
 ```toml
-[[device]]
-id = "nuc"
-plugin = "linux-host"
-[device.ssh]
-host = "nuc.lan.example"
-port = 22
-user = "flynnos"
-
 [[device]]
 id = "arcade"
 plugin = "arcade"
@@ -44,25 +37,25 @@ max_lines = 200
 
 Value: string, required: the device's id (lower-case words)
 
-The device's name. Required and unique. It is lower-case letters, digits and `-`, starts with a letter, and is at most 32 characters. You use it everywhere the device is named: in `get @device/<id>`, in plans, and in the SSH principals `<id>-ops` and `<id>-logs`. Give one physical machine one entry. Two entries for the same machine are rate-limited separately.
+The device's name. Required and unique. It is lower-case letters, digits and `-`, starts with a letter, and is at most 32 characters. You use it everywhere the device is named: in `get @device/<id>` and in plans. Give one physical machine one entry. Two entries for the same machine are rate-limited separately.
 
 ```toml
 [[device]]
-id = "nuc"
-plugin = "linux-host"
+id = "arcade"
+plugin = "arcade"
 ```
 
 ### device[].plugin
-<!-- gem: config-key/flynnosd.device[].plugin | 13651001dbdc5d24 -->
+<!-- gem: config-key/flynnosd.device[].plugin | 7e75287ed120c852 -->
 
-Value: string, required: the plugin that drives it, e.g. linux-host
+Value: string, required: the plugin that drives it, e.g. arcade
 
-Which plugin drives the device, and so which tasks it offers. Required. This build has `linux-host` and `arcade`. A name it does not have stops the service from starting. A `linux-host` device with no certificate authority or no `source_address` is switched off with a warning instead.
+Which plugin drives the device, and so which tasks it offers. Required. This build has `arcade`. A name it does not have stops the service from starting, except the removed `linux-host`, which is left out with a warning.
 
 ```toml
 [[device]]
-id = "nuc"
-plugin = "linux-host"
+id = "arcade"
+plugin = "arcade"
 ```
 
 ### device[].ssh.host
@@ -70,12 +63,9 @@ plugin = "linux-host"
 
 Value: host name or address, required for the ssh door
 
-The host name or address FlynnOS connects to over SSH. Required for the SSH door. It may hold letters, digits and `. - : _`, and may not be empty or start with `-`. Its host key must be in the `known_hosts` file, and the address must be one the service is allowed to reach: `flynnosd install` adds a device's address to the allowed list, and a name is looked up at that moment.
+The host name or address of a device with an SSH door. Required for that door. No plugin in this build logs in through it; the Up checker and `flynnosd install` read the host and port from it. It may hold letters, digits and `. - : _`, and may not be empty or start with `-`. The address must be one the service is allowed to reach: `flynnosd install` adds a device's address to the allowed list, and a name is looked up at that moment.
 
 ```toml
-[[device]]
-id = "nuc"
-plugin = "linux-host"
 [device.ssh]
 host = "nuc.lan.example"
 ```
@@ -94,11 +84,11 @@ port = 2222
 ```
 
 ### device[].ssh.user
-<!-- gem: config-key/flynnosd.device[].ssh.user | 784a954bb4f9e2ee -->
+<!-- gem: config-key/flynnosd.device[].ssh.user | e1d546e8bb915549 -->
 
-Value: login name the certs log in as, default flynnos
+Value: login name on the device, default flynnos
 
-The login on the device that the certificates are made for. The device maps the principals `<id>-ops` and `<id>-logs` to it. The default is `flynnos`. A lower-case login name: letters, digits, `_` and `-`, starting with a letter or `_`, up to 32 characters. It should be an ordinary account that has no other use: the locked command is all a certificate lets it run.
+The login name on the device, for a plugin that uses the SSH door. No plugin in this build does. The default is `flynnos`. A lower-case login name: letters, digits, `_` and `-`, starting with a letter or `_`, up to 32 characters.
 
 ```toml
 [device.ssh]
@@ -111,7 +101,7 @@ user = "flynnos"
 
 Value: http(s) base URL, no user info
 
-The web address of a device's own interface, starting with `http://` or `https://`, with no user name or password in it. The parser accepts it, and the Up checker and `flynnosd install` read the host and port from it. But in this build neither plugin accepts a `[device.native]` section, so a device that has one is refused at start. It is for plugins that talk to a device's own interface.
+The web address of a device's own interface, starting with `http://` or `https://`, with no user name or password in it. The parser accepts it, and the Up checker and `flynnosd install` read the host and port from it. But no plugin in this build accepts a `[device.native]` section, so a device that has one is refused at start. It is for plugins that talk to a device's own interface.
 
 ```toml
 [device.native]
@@ -233,5 +223,5 @@ deploy_state = "/usr/local/share/flynnos/arcade-build"
 
 ## See also
 
-- [flynnosd.ssh](../settings/flynnosd.ssh.md): the certificates, host keys and addresses a `linux-host` device uses
+- [flynnosd.ssh](../settings/flynnosd.ssh.md): the extra addresses the service may reach
 - [flynnos](../settings/flynnos.md): where `[[device]]` goes in `flynnos.toml`

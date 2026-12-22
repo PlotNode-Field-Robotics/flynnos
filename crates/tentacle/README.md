@@ -38,16 +38,26 @@ checksum. Nothing is built on the device.
 - The workflow `.github/workflows/tentacle-release.yml` builds static musl
   binaries of `tentacle` and `tentacle-act` for `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`. One file runs on Debian, Ubuntu, Arch ARM and
-  NixOS alike.
-- Each build is checked: no ELF interpreter and no shared libraries,
+  NixOS alike. The same workflow builds `tentacle` for Apple Silicon Macs
+  (`aarch64-apple-darwin`) on a Linux runner with a pinned zig
+  (cargo-zigbuild), without Apple's SDK.
+- Each Linux build is checked: no ELF interpreter and no shared libraries,
   `tentacle --version` and `tentacle-act --version` match, and `tentacle check-config` passes on every
   example config in `dist/`.
+- The Mac file cannot run on the builder. `.github/scripts/check-macho.py`
+  checks that it is an arm64 Mach-O linking only the OS's own libraries, its
+  minimum macOS version, its ad-hoc signature and its version; the Linux build
+  of the same commit checks the Mac config. `dist/macos/install.sh` runs the
+  file's `--version` and `check-config` on the Mac before installing it. No
+  CI job runs the released Mac file: run it on a real Mac before each release.
 - A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
   release with one tarball per target, `SHA256SUMS` and a build provenance
   attestation. A release that already exists is never replaced: fix a release
   by tagging a new version.
-- A manual run, or a pull request that changes the workflow, only builds and
-  keeps the files as a workflow artifact.
+- A manual run or a pull request only builds and keeps the files as a workflow
+  artifact. A pull request that changes the workflow or the Mac check script
+  builds all three targets; one that changes only the shipped crates,
+  `Cargo.lock` or the toolchain builds the Mac file alone.
 
 To cut a release: bump `version` in `Cargo.toml` through a normal PR, then push
 the tag `tentacle-v<version>` on the merged commit.
@@ -196,6 +206,37 @@ works with about 80 MB resident and its CPU comes in bursts; at 64 MB and 10%
 it sat at its memory cap, in swap, and waited long enough that a `systemctl`
 it started could pass its own time limit. The PiKVM drop-in keeps its tighter
 48 MB (with swap allowed there).
+
+## When Kora refuses a batch (FT-1570)
+
+Every refusal backs off. What Kora refuses is kept and tried again later, not
+lost (only the spool's own size cap, and a single item too large for Kora,
+delete).
+
+- **Clock.** If this device's clock is more than 24 hours from Kora's, the
+  whole spool is kept and tried again (at most a minute apart). The log says
+  so; set the clock (NTP) and it goes through.
+- **A bad item.** The batch is halved until the item Kora refuses is alone.
+  It is **parked**: it stays in the spool, out of the batches.
+- **Holding a shape.** Items of one kind from one collector are a shape.
+  When 5 of a shape have been parked with none delivered in between, the
+  shape is held: its items stay in the spool, everything else is sent as
+  usual, and one event says so.
+- **Trying again.** Now and then (at most `max_backoff_s` apart, plus a
+  quarter) one held or parked item per shape is sent on its own. Any one Kora
+  takes lifts the hold; a parked one also unparks its whole shape. A restart
+  keeps the marks.
+- **A full spool** drops parked items first among those of one severity.
+- **Seeing it.** The heartbeat carries `parked` (items) and `held` (shapes);
+  Kora's health view shows them. A refused retry is logged.
+
+**Downgrading** to a version before 0.3.43: it reads the same spool and
+ignores the marks, so it sends the parked items again. If Kora still refuses
+them, it **deletes** the batch they are in, good items included, as older
+versions always did on a 400.
+
+**Older Tentacles** (before 0.3.43) also get the old answer from a new Kora,
+a 400 for a wrong clock, and delete that batch.
 
 ## PiKVM
 

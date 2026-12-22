@@ -165,6 +165,12 @@ fn post(kora: &Kora, k: &Ed25519KeyPair, b: &Batch, now: i64) -> kora::Reply {
     kora.ingest(&key_hex(k), &batch::sign(k, &body), &body, now)
 }
 
+/// A post with a `User-Agent`.
+fn post_as(kora: &Kora, k: &Ed25519KeyPair, b: &Batch, now: i64, agent: &str) -> kora::Reply {
+    let body = serde_json::to_vec(b).unwrap();
+    kora.ingest_from(&key_hex(k), &batch::sign(k, &body), &body, now, Some(agent))
+}
+
 fn batch_of(device: &str, id: &str, events: Vec<Event>, hbs: Vec<Heartbeat>, now: i64) -> Batch {
     Batch {
         v: batch::BATCH_V,
@@ -188,6 +194,8 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         uptime_s: 100,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: BTreeMap::new(),
         units: None,
     }
@@ -321,16 +329,20 @@ fn batches_are_checked_idempotent_and_rate_limited() {
     assert_eq!(r.body["mode"], "warn");
     // the same batch again is taken once
     assert_eq!(post(&kora, &k, &b, T0).body["duplicate"], true);
-    // an item about another device, a bad version, a clock far off
-    let mut bad = batch_of("DV-4", "b-2", vec![e.clone()], vec![], T0);
+    // an item about another device, a bad version, a clock far off (in a
+    // later minute: refused batches count in the rate window too)
+    let t1 = T0 + 120_000;
+    let mut bad = batch_of("DV-4", "b-2", vec![e.clone()], vec![], t1);
     bad.events[0].device = "DV-13".into();
     bad.events[0].refresh_fingerprint();
-    assert_eq!(post(&kora, &k, &bad, T0).status, 400);
-    let mut bad = batch_of("DV-4", "b-3", vec![], vec![], T0);
+    assert_eq!(post(&kora, &k, &bad, t1).status, 400);
+    let mut bad = batch_of("DV-4", "b-3", vec![], vec![], t1);
     bad.v = 9;
-    assert_eq!(post(&kora, &k, &bad, T0).status, 400);
-    let bad = batch_of("DV-4", "b-4", vec![], vec![], T0 - 3 * 86_400_000);
-    assert_eq!(post(&kora, &k, &bad, T0).status, 400);
+    assert_eq!(post(&kora, &k, &bad, t1).status, 400);
+    let bad = batch_of("DV-4", "b-4", vec![], vec![], t1 - 3 * 86_400_000);
+    let r = post_as(&kora, &k, &bad, t1, "tentacle/0.3.43");
+    assert_eq!(r.status, 409, "{r:?}");
+    assert_eq!(r.body["error"], "clock_skew");
     // an event with an over-long message fails kora-core's check
     let mut long = e.clone();
     long.message = "x".repeat(kora_core::wire::MAX_MESSAGE + 1);
@@ -338,8 +350,8 @@ fn batches_are_checked_idempotent_and_rate_limited() {
         post(
             &kora,
             &k,
-            &batch_of("DV-4", "b-5", vec![long], vec![], T0),
-            T0
+            &batch_of("DV-4", "b-5", vec![long], vec![], t1),
+            t1
         )
         .status,
         400
@@ -359,7 +371,7 @@ fn batches_are_checked_idempotent_and_rate_limited() {
     let r = post(&kora, &k, &batch_of("DV-4", "b-6", many, vec![], T0), T0);
     assert_eq!(r.status, 429);
     assert!(r.body["retry_after_s"].as_i64().unwrap() >= 1);
-    // batches per minute: 5 (two taken so far, plus the hello)
+    // batches per minute: 5 (a fresh window: the refused ones were later)
     let mut last = 0;
     for i in 0..6 {
         last = post(
@@ -2622,4 +2634,307 @@ fn a_device_clock_far_off_does_not_move_a_digest_row_out_of_today() {
     let v = kora.unexplained_view(T0);
     let row = &v["devices"][0]["rows"][0];
     assert_eq!(row["first_ms"], T0 - 86_400_000, "{v}");
+}
+
+/// FT-1570: a refused batch counts in the rate window, and old events in a
+/// freshly stamped batch are taken.
+#[test]
+fn refused_batches_are_rate_limited_and_old_events_are_taken() {
+    let t = Tmp::new("refused-rate");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let at = T0 + 120_000;
+    let skewed = batch_of("DV-4", "b-s", vec![], vec![], at - 3 * 86_400_000);
+    let mut bad = batch_of("DV-4", "b-v", vec![], vec![], at);
+    bad.v = 9;
+    let junk = b"not a batch".to_vec();
+    let sig = batch::sign(&k, &junk);
+    // batches per minute: 5
+    let new = "tentacle/0.3.43";
+    assert_eq!(post_as(&kora, &k, &skewed, at, new).status, 409);
+    assert_eq!(post(&kora, &k, &bad, at).status, 400);
+    assert_eq!(kora.ingest(&key_hex(&k), &sig, &junk, at).status, 400);
+    assert_eq!(post(&kora, &k, &skewed, at).status, 400);
+    assert_eq!(post(&kora, &k, &bad, at).status, 400);
+    for b in [&skewed, &bad] {
+        let r = post(&kora, &k, b, at);
+        assert_eq!(r.status, 429, "{r:?}");
+    }
+    assert_eq!(kora.ingest(&key_hex(&k), &sig, &junk, at).status, 429);
+    // a stranger's skewed batch still learns nothing
+    assert!(is_forbidden(&post(&kora, &tentacle(), &skewed, at)));
+    let later = at + 60_000;
+    let old = Event::new(
+        "DV-4",
+        Source::Journal,
+        later - 30 * 86_400_000,
+        Severity::Critical,
+        "an old event",
+    );
+    let b = batch_of("DV-4", "b-old", vec![old], vec![], later);
+    assert_eq!(post(&kora, &k, &b, later).status, 200);
+}
+
+/// FT-1570: only a Tentacle that understands 409 `clock_skew` hears it; the
+/// unsigned `User-Agent` chooses the reply code and nothing else.
+#[test]
+fn a_wrong_clock_is_answered_by_tentacle_version() {
+    let t = Tmp::new("skew-agent");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let mut at = T0;
+    for (agent, status) in [
+        (None, 400),
+        (Some("tentacle/0.3.40"), 400),
+        (Some("tentacle/0.3.42"), 400),
+        (Some("garbage"), 400),
+        (Some("tentacle/"), 400),
+        (Some("tentacle/0.3"), 400),
+        (Some("tentacle/0.3.43"), 409),
+        (Some("tentacle/0.3.43-dev.2"), 409),
+        (Some("tentacle/0.3.43+g1a2b"), 409),
+        (Some("tentacle/1.0.0"), 409),
+    ] {
+        at += 60_000;
+        let b = batch_of("DV-4", "b-s", vec![], vec![], at - 3 * 86_400_000);
+        let r = match agent {
+            Some(a) => post_as(&kora, &k, &b, at, a),
+            None => post(&kora, &k, &b, at),
+        };
+        assert_eq!(r.status, status, "{agent:?}: {r:?}");
+        let message = "sent_ms is too far from Kora's clock";
+        assert_eq!(r.body["message"], message, "{agent:?}");
+        // a stranger hears the same as ever, whatever it claims
+        assert!(is_forbidden(&post_as(
+            &kora,
+            &tentacle(),
+            &b,
+            at,
+            "tentacle/0.3.43"
+        )));
+    }
+}
+
+/// FT-1570: what a device parked and holds shows in health, and a heartbeat without
+/// the counts (an older Tentacle) is taken.
+#[test]
+fn parked_and_held_counts_show_in_health() {
+    let t = Tmp::new("parked-counts");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let mut beat = hb("DV-4", 1, T0);
+    beat.parked = 3;
+    beat.held = 1;
+    let b = batch_of("DV-4", "b-q", vec![], vec![beat.clone()], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    let d = &kora.health_view(T0)["devices"][0];
+    assert_eq!(d["parked"], 3);
+    assert_eq!(d["held"], 1);
+    let mut old = serde_json::to_value(&beat).unwrap();
+    old.as_object_mut().unwrap().remove("parked");
+    old.as_object_mut().unwrap().remove("held");
+    let old: Heartbeat = serde_json::from_value(old).unwrap();
+    assert_eq!((old.parked, old.held), (0, 0));
+}
+
+/// FT-1570: the `User-Agent` of the request reaches the choice of reply.
+#[test]
+fn the_route_passes_the_user_agent_on() {
+    let t = Tmp::new("skew-route");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let at = T0 + 120_000;
+    let b = batch_of("DV-4", "b-s", vec![], vec![], at - 3 * 86_400_000);
+    let body = serde_json::to_vec(&b).unwrap();
+    for (agent, status) in [("User-Agent: tentacle/0.3.43\r\n", 409), ("", 400)] {
+        let mut raw = format!(
+            "POST /kora/v1/ingest HTTP/1.1\r\nContent-Length: {}\r\nKora-Key: {}\r\n\
+             Kora-Signature: {}\r\n{agent}\r\n",
+            body.len(),
+            key_hex(&k),
+            batch::sign(&k, &body),
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+        let req = kora::http::read_request(&mut raw.as_slice(), batch::MAX_BODY).unwrap();
+        let r = kora::http::route(&kora, &req, at);
+        assert_eq!(r.status, status, "{r:?}");
+    }
+}
+
+/// Posts what systemd writes about the fleet updater, one run every 30
+/// minutes, and ticks as the service does.
+struct Updater<'a> {
+    kora: &'a Kora,
+    k: &'a Ed25519KeyPair,
+    sink: &'a Sink,
+    runs: i64,
+}
+
+impl Updater<'_> {
+    fn run(&mut self, lines: &[(&str, Severity, Option<&str>)]) {
+        let i = self.runs;
+        self.runs += 1;
+        let at = T0 + i * 1_800_000;
+        let unit = kora_core::planner::FLEET_UNIT;
+        let events = lines
+            .iter()
+            .map(|(line, severity, seen_by)| {
+                let e = Event::new(
+                    "DV-13",
+                    Source::Systemd,
+                    at,
+                    *severity,
+                    format!("{unit}: {line}"),
+                )
+                .with_unit(unit)
+                .with_field("unit_scope", "system");
+                match seen_by {
+                    Some(s) => e.with_field("seen_by", *s),
+                    None => e,
+                }
+            })
+            .collect();
+        let batch = batch_of(
+            "DV-13",
+            &format!("b-u{i}"),
+            events,
+            vec![hb("DV-13", i as u64 + 1, at)],
+            at,
+        );
+        let r = post(self.kora, self.k, &batch, at);
+        assert_eq!(r.status, 200, "{r:?}");
+        self.kora.tick(at + 1_000, Some(self.sink));
+    }
+
+    fn fails(&mut self, times: usize) {
+        for _ in 0..times {
+            self.run(&[
+                (
+                    "Main process exited, code=exited, status=2/INVALIDARGUMENT",
+                    Severity::Notice,
+                    None,
+                ),
+                ("Failed with result 'exit-code'.", Severity::Warning, None),
+            ]);
+        }
+    }
+
+    fn succeeds(&mut self) {
+        self.run(&[("Deactivated successfully.", Severity::Info, None)]);
+    }
+
+    /// (all incidents, open ones)
+    fn incidents(&self) -> (u64, u64) {
+        let now = T0 + self.runs * 1_800_000;
+        let n = |open| {
+            self.kora.incidents_view(open, REAL, 20, now)["total"]
+                .as_u64()
+                .unwrap()
+        };
+        (n(false), n(true))
+    }
+
+    fn would_haves(&self) -> String {
+        self.kora
+            .would_haves_view(&kora::views::WouldHaveQuery::default())
+            .to_string()
+    }
+}
+
+#[test]
+fn a_fleet_updater_that_keeps_failing_is_told_once_after_six_runs() {
+    for act in [false, true] {
+        let t = Tmp::new("fleet-unit");
+        let kora = open(t.path(), None);
+        kora.set_act_mode(act);
+        let k = enrol(&kora, "DV-13", T0);
+        let sink = Sink::default();
+        let mut u = Updater {
+            kora: &kora,
+            k: &k,
+            sink: &sink,
+            runs: 0,
+        };
+        u.fails(3);
+        // the count outlasts a restart of flynnosd
+        let runs = u.runs;
+        drop(kora);
+        let kora = open(t.path(), None);
+        kora.set_act_mode(act);
+        let mut u = Updater {
+            kora: &kora,
+            k: &k,
+            sink: &sink,
+            runs,
+        };
+        u.fails(2);
+        // the unit poll repeats the journal's line: it is not a run
+        u.run(&[(
+            "Failed with result 'exit-code'.",
+            Severity::Error,
+            Some("systemctl"),
+        )]);
+        assert_eq!(u.incidents(), (0, 0), "single failures are quiet records");
+        assert!(sink.calls.lock().unwrap().is_empty());
+        assert!(!u.would_haves().contains("open_ticket"));
+        u.fails(1);
+        assert_eq!(u.incidents(), (1, 1), "the sixth failed run in a row");
+        u.fails(8);
+        assert_eq!(u.incidents(), (1, 1), "one, and open while it goes on");
+        let wh = u.would_haves();
+        assert!(wh.contains("record"), "{wh}");
+        assert!(!wh.contains("restart"), "no restart, no escalation: {wh}");
+        let tickets = |sink: &Sink| sink.calls.lock().unwrap().len();
+        if act {
+            assert_eq!(tickets(&sink), 1);
+            let calls = sink.calls.lock().unwrap();
+            assert!(calls[0].1.subject.contains("keeps failing"));
+            assert!(!calls[0].1.body.contains("restart"), "{}", calls[0].1.body);
+        } else {
+            assert_eq!(tickets(&sink), 0);
+            assert_eq!(wh.matches("would have opened a ticket").count(), 1, "{wh}");
+        }
+        // a good run closes it and starts the count again
+        u.succeeds();
+        assert_eq!(u.incidents(), (1, 0));
+        u.fails(5);
+        u.succeeds();
+        u.fails(5);
+        assert_eq!(u.incidents(), (1, 0), "not six in a row");
+        u.fails(1);
+        assert_eq!(u.incidents().1, 1);
+    }
+}
+
+#[test]
+fn a_release_whose_files_do_not_check_out_is_told_at_the_first_run() {
+    let t = Tmp::new("fleet-files");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let sink = Sink::default();
+    let mut u = Updater {
+        kora: &kora,
+        k: &k,
+        sink: &sink,
+        runs: 0,
+    };
+    let refused: &[(&str, Severity, Option<&str>)] = &[
+        (
+            "Main process exited, code=exited, status=3/NOTIMPLEMENTED",
+            Severity::Notice,
+            None,
+        ),
+        ("Failed with result 'exit-code'.", Severity::Warning, None),
+    ];
+    u.run(refused);
+    assert_eq!(u.incidents(), (1, 1));
+    // and only once, however long it goes on: not a second one for the count
+    for _ in 0..8 {
+        u.run(refused);
+    }
+    assert_eq!(u.incidents(), (1, 1));
+    let calls = sink.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.subject.contains("do not check out"));
 }

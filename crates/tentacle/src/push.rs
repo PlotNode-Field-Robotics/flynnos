@@ -18,18 +18,31 @@
 //!   takes it once;
 //! * replies: 2xx (`{accepted, plans, mode}` or `{duplicate: true}`) is
 //!   delivered; 403 (device unknown, waiting or refused) keeps the spool
-//!   and waits long; 400 is a bug on this side, so the batch is dropped and
-//!   reported; 429 waits for `Retry-After`; 413 halves the batch, and when
-//!   the batch is already down to one item that one item is dropped with a
-//!   self-event and the pusher backs off (no hot loop); anything else
-//!   retries with backoff;
+//!   and waits long; 429 waits for `Retry-After`; 413 halves the batch, and
+//!   when the batch is already down to one item that one item is dropped
+//!   with a self-event and the pusher backs off (no hot loop); anything
+//!   else retries with backoff;
+//! * a clock refusal (`error: "clock_skew"`, or an older Kora's 400 about
+//!   `sent_ms`) keeps everything and retries with backoff. `sent_ms` is
+//!   stamped, and the batch signed, at every send, so a kept batch goes
+//!   through once the clock is right;
+//! * any other 400 always backs off (FT-1570). The batch is halved until
+//!   the refused item is alone, then that item is **parked**: it stays in
+//!   the spool, out of the batches. After [`PARK_LIMIT`] of one shape (kind
+//!   and source) are parked with none of that shape delivered in between,
+//!   the shape is held and its items are left out too. Now and then, one at
+//!   a time, a held or parked item is tried again. A parked one that Kora
+//!   takes unparks its shape;
+//! * after a refusal, heartbeats travel on their own, with their own
+//!   backoff, so they keep flowing whenever Kora takes them;
 //! * heartbeats taken for a batch go back in the queue if the batch cannot
-//!   be sealed or Kora answers 413, so none are lost;
+//!   be sealed or Kora answers 413 or 400 with items; a batch of heartbeats
+//!   alone that Kora refuses with a 400 is discarded (the next heartbeat replaces them);
 //! * orders only ever reach `tentacle-act` through [`gate`], and at most
 //!   [`MAX_ACT_IN_FLIGHT`] run at once ([`ActSlots`]); the rest are refused
 //!   with a self-event. Kora's reply carries none yet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,7 +53,7 @@ use serde::Deserialize;
 
 use crate::config::Act;
 use crate::keys::DeviceKey;
-use crate::spool::{Kind, Spool};
+use crate::spool::{Item, Kind, Shape, Spool};
 use crate::util::hex;
 
 pub use kora_core::batch::{
@@ -53,6 +66,15 @@ pub use kora_core::batch::{
 pub const REFUSED_MAX_WAIT_MS: i64 = 60_000;
 /// How long to wait after a 429 without `Retry-After`.
 pub const TOO_MANY_WAIT_MS: i64 = 60_000;
+/// Most items of one shape parked with none of that shape delivered in
+/// between, before the shape is held. A few bad events in a row happen;
+/// more than this looks like a Kora and a Tentacle that do not agree on the
+/// shape, where every one would be refused.
+pub const PARK_LIMIT: u32 = 5;
+/// How long before looking again for an item of a held shape that has none.
+const PROBE_IDLE_MS: i64 = 5_000;
+/// Most items of a shape remembered as tried.
+const MAX_TRIED: usize = 1024;
 
 /// Kora's reply (fields it does not know yet are ignored).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -218,6 +240,8 @@ pub struct Backoff {
     cur_ms: i64,
     /// Not before this time, unix ms.
     pub until_ms: i64,
+    /// When that wait was set: a clock stepped back past it ends the wait.
+    since_ms: i64,
 }
 
 impl Backoff {
@@ -229,6 +253,7 @@ impl Backoff {
             max_ms,
             cur_ms: 0,
             until_ms: 0,
+            since_ms: 0,
         }
     }
 
@@ -241,7 +266,13 @@ impl Backoff {
         };
         // Up to a quarter of jitter, so devices do not retry in step.
         let jitter = (now_ms.rem_euclid(1000) * self.cur_ms / 4000).max(0);
-        self.until_ms = now_ms + self.cur_ms + jitter;
+        self.wait_until(now_ms, now_ms + self.cur_ms + jitter);
+    }
+
+    /// Wait from `now_ms` until `until_ms`.
+    fn wait_until(&mut self, now_ms: i64, until_ms: i64) {
+        self.since_ms = now_ms;
+        self.until_ms = until_ms;
     }
 
     /// A failure whose wait is never longer than `cap_ms` (jitter included).
@@ -257,9 +288,10 @@ impl Backoff {
         self.until_ms = 0;
     }
 
-    /// May it try now?
+    /// May it try now? A wall clock set back to before the wait began would
+    /// otherwise stretch it by the size of the step (FT-1570).
     pub fn ready(&self, now_ms: i64) -> bool {
-        now_ms >= self.until_ms
+        now_ms >= self.until_ms || now_ms < self.since_ms
     }
 }
 
@@ -291,7 +323,11 @@ impl PushLog {
             self.last_why = why.to_string();
             return Some(format!("push to Kora failed: {why}"));
         };
-        let gap = now_ms.saturating_sub(self.last_line_ms);
+        // A clock set back: a line is due, not one wait as long as the step.
+        let gap = match now_ms.saturating_sub(self.last_line_ms) {
+            g if g < 0 => i64::MAX,
+            g => g,
+        };
         let changed = why != self.last_why;
         if (changed && gap >= PUSH_LOG_MIN_GAP_MS) || gap >= PUSH_LOG_REPEAT_MS {
             self.last_line_ms = now_ms;
@@ -299,7 +335,7 @@ impl PushLog {
             return Some(format!(
                 "push to Kora still failing ({} tries over {}s): {why}",
                 self.failures,
-                now_ms.saturating_sub(since) / 1000
+                now_ms.saturating_sub(since).max(0) / 1000
             ));
         }
         None
@@ -311,7 +347,7 @@ impl PushLog {
         let line = format!(
             "push to Kora works again after {} failed tries over {}s",
             self.failures,
-            now_ms.saturating_sub(since) / 1000
+            now_ms.saturating_sub(since).max(0) / 1000
         );
         self.failures = 0;
         self.last_why.clear();
@@ -440,10 +476,57 @@ pub fn run_act(socket: &str, order: &Order, timeout: Duration) -> serde_json::Va
 #[derive(Debug, Clone)]
 struct Sealed {
     seqs: Vec<u64>,
-    /// The heartbeats in it, put back in the queue if Kora answers 413.
-    heartbeats: Vec<Heartbeat>,
-    body: Vec<u8>,
-    sig: String,
+    /// Not yet signed: `sent_ms` is stamped at every send.
+    batch: Batch,
+}
+
+/// How the held and parked items of a shape are tried again.
+#[derive(Debug, Clone)]
+struct Probe {
+    wait: Backoff,
+    tried: BTreeSet<u64>,
+    /// Where the walk through the older items has got to.
+    cursor: u64,
+    older_next: bool,
+}
+
+impl Probe {
+    fn new(max: Duration, now: i64) -> Probe {
+        let mut wait = Backoff::new(max);
+        wait.fail(now);
+        Probe {
+            wait,
+            tried: BTreeSet::new(),
+            cursor: 0,
+            older_next: false,
+        }
+    }
+
+    /// The item to try, of those held (oldest first): in turn the newest
+    /// not tried yet (critical first) and the next of a walk from the
+    /// oldest, so that neither a new item nor an old one waits for ever.
+    fn pick(&mut self, held: &[&Item]) -> Option<u64> {
+        let oldest = held.first()?.seq;
+        let newest = held
+            .iter()
+            .filter(|i| !self.tried.contains(&i.seq))
+            .max_by_key(|i| (i.sev == Severity::Critical, i.seq))
+            .map(|i| i.seq);
+        let seq = match newest {
+            Some(seq) if !self.older_next => seq,
+            _ => {
+                let next = held.iter().find(|i| i.seq > self.cursor);
+                self.cursor = next.map_or(oldest, |i| i.seq);
+                self.cursor
+            }
+        };
+        self.older_next = !self.older_next;
+        self.tried.insert(seq);
+        if self.tried.len() > MAX_TRIED {
+            self.tried.pop_first();
+        }
+        Some(seq)
+    }
 }
 
 /// What one [`Pusher::step`] did.
@@ -462,10 +545,20 @@ pub enum Step {
     },
     /// Not delivered; tried again later. Why.
     Retry(String),
-    /// Kora said the batch was malformed: it was dropped.
+    /// Kora answered 413 for one item alone: it was dropped.
     Dropped(String),
+    /// Kora refused one item alone: it was parked.
+    Parked(String),
+    /// Kora still refuses an item tried again: she answered, so this is no
+    /// failure of the push.
+    ProbeRefused(String),
     /// Kora does not take this device yet (403): the spool is kept.
     Refused(String),
+    /// Heartbeats sent on their own were taken, while items are not.
+    Heartbeat {
+        /// Orders in the reply (only for the gate).
+        orders: Vec<Order>,
+    },
 }
 
 /// The sending side: seals batches from the spool and sends them.
@@ -479,6 +572,20 @@ pub struct Pusher {
     pub backoff: Backoff,
     pending: Option<Sealed>,
     refused_reported: bool,
+    clock_reported: bool,
+    heartbeats_reported: bool,
+    /// Shapes whose hold has been reported.
+    holds_reported: BTreeSet<String>,
+    /// Kora has refused a batch and no item has been taken since:
+    /// heartbeats travel on their own.
+    trouble: bool,
+    /// The shapes with held or parked items being tried.
+    probes: BTreeMap<String, Probe>,
+    max_backoff: Duration,
+    /// The wait of the heartbeats that travel on their own.
+    hb_backoff: Backoff,
+    /// Kora's 429: nothing at all is sent before this.
+    slow: Backoff,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
     pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
 }
@@ -508,6 +615,14 @@ impl Pusher {
             backoff: Backoff::new(max_backoff),
             pending: None,
             refused_reported: false,
+            clock_reported: false,
+            heartbeats_reported: false,
+            holds_reported: BTreeSet::new(),
+            trouble: false,
+            probes: BTreeMap::new(),
+            max_backoff,
+            hb_backoff: Backoff::new(Duration::from_millis(REFUSED_MAX_WAIT_MS.unsigned_abs())),
+            slow: Backoff::new(max_backoff),
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -542,65 +657,69 @@ impl Pusher {
         // Resume the recorded batch (after a restart) under its own id,
         // without adding anything new to it.
         let resumed = spool.batch();
-        let hbs: Vec<Heartbeat> = if resumed.is_some() {
+        let hbs: Vec<Heartbeat> = if resumed.is_some() || self.trouble {
             Vec::new()
         } else {
-            self.heartbeats
-                .lock()
-                .map(|mut v| std::mem::take(&mut *v))
-                .unwrap_or_default()
+            self.take_heartbeats()
         };
-        let res = self.seal_with(spool, now, resumed, hbs.clone());
+        let (id, seqs) = match resumed {
+            Some((id, mut seqs)) => {
+                seqs.retain(|s| spool.get(*s).is_some_and(|i| spool.open_to_send(i)));
+                (Some(id), seqs)
+            }
+            None => (
+                None,
+                spool
+                    .peek_open(self.cur_max)
+                    .iter()
+                    .map(|i| i.seq)
+                    .collect(),
+            ),
+        };
+        let res = self.seal_with(spool, now, id, seqs, hbs.clone());
         if res.is_err() {
             self.requeue_heartbeats(hbs);
         }
         res
     }
 
+    fn take_heartbeats(&self) -> Vec<Heartbeat> {
+        self.heartbeats
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
+    /// A batch with these heartbeats and no items yet.
+    fn batch_of(&self, batch_id: String, now: i64, heartbeats: Vec<Heartbeat>) -> Batch {
+        Batch {
+            v: BATCH_V,
+            device: self.device.clone(),
+            batch_id,
+            sent_ms: now,
+            events: Vec::new(),
+            heartbeats,
+            would_haves: Vec::new(),
+        }
+    }
+
     fn seal_with(
         &mut self,
         spool: &mut Spool,
         now: i64,
-        resumed: Option<(String, Vec<u64>)>,
+        id: Option<String>,
+        seqs: Vec<u64>,
         hbs: Vec<Heartbeat>,
     ) -> Result<Option<Sealed>, String> {
-        let (id, seqs) = match resumed {
-            Some((id, seqs)) => (Some(id), seqs),
-            None => (
-                None,
-                spool.peek(self.cur_max).iter().map(|i| i.seq).collect(),
-            ),
-        };
-        let mut b = Batch {
-            v: BATCH_V,
-            device: self.device.clone(),
-            batch_id: String::new(),
-            sent_ms: now,
-            events: Vec::new(),
-            heartbeats: hbs,
-            would_haves: Vec::new(),
-        };
+        let mut b = self.batch_of(String::new(), now, hbs);
         let mut used = Vec::new();
         let mut junk = Vec::new();
         for seq in seqs {
             let Some(it) = spool.get(seq) else { continue };
-            match it.kind {
-                Kind::Event if b.events.len() < MAX_EVENTS => {
-                    match serde_json::from_value::<Event>(it.body.clone()) {
-                        Ok(e) => b.events.push(e),
-                        Err(_) => junk.push(seq),
-                    }
-                }
-                Kind::WouldHave if b.would_haves.len() < MAX_WOULD_HAVES => {
-                    match serde_json::from_value::<WouldHave>(it.body.clone()) {
-                        Ok(w) => b.would_haves.push(w),
-                        Err(_) => junk.push(seq),
-                    }
-                }
-                _ => continue,
-            }
-            if !junk.contains(&seq) {
-                used.push(seq);
+            match add_item(&mut b, it) {
+                Added::Yes => used.push(seq),
+                Added::Junk => junk.push(seq),
+                Added::Full => {}
             }
         }
         if !junk.is_empty() {
@@ -617,7 +736,7 @@ impl Pusher {
                 used.len()
             )
         });
-        let (mut body, mut sig) = seal(&b, &self.key)?;
+        let (mut body, _) = seal(&b, &self.key)?;
         // Too big for Kora: send the first half (the rest goes next time).
         while body.len() > MAX_BODY && (b.events.len() + b.would_haves.len()) > 1 {
             let keep_e = b.events.len() / 2;
@@ -639,27 +758,218 @@ impl Pusher {
                 }
                 _ => false,
             });
-            (body, sig) = seal(&b, &self.key)?;
+            (body, _) = seal(&b, &self.key)?;
         }
         if !used.is_empty() {
             spool.set_batch(&b.batch_id, &used)?;
         }
         Ok(Some(Sealed {
             seqs: used,
-            heartbeats: b.heartbeats,
-            body,
-            sig,
+            batch: b,
         }))
+    }
+
+    /// Sign a batch and post it.
+    fn send(&self, b: &Batch) -> Result<(Response, usize), String> {
+        let (body, sig) = seal(b, &self.key)?;
+        let headers = [("Kora-Key", self.key.public_hex()), ("Kora-Signature", sig)];
+        let resp = self.transport.post(BATCH_PATH, &body, &headers)?;
+        Ok((resp, body.len()))
+    }
+
+    /// After a refusal: the queued heartbeats, on their own. `None` when
+    /// there is none to send now.
+    fn step_heartbeats(&mut self, now: i64, events: &mut Vec<Event>) -> Option<Step> {
+        if !self.hb_backoff.ready(now) {
+            return None;
+        }
+        let hbs = self.take_heartbeats();
+        let last = hbs.last()?.seq;
+        let batch = self.batch_of(format!("h-{now}-{last}"), now, hbs.clone());
+        let resp = match self.send(&batch) {
+            Ok((r, _)) => r,
+            Err(e) => {
+                self.requeue_heartbeats(hbs);
+                self.hb_backoff.fail(now);
+                return Some(Step::Retry(e));
+            }
+        };
+        let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
+        if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
+            self.requeue_heartbeats(hbs);
+            self.hb_backoff.fail(now);
+            return Some(self.clock_refused(now, events));
+        }
+        Some(match resp.status {
+            200..=299 => {
+                self.hb_backoff.ok();
+                self.heartbeats_reported = false;
+                Step::Heartbeat {
+                    orders: reply.orders,
+                }
+            }
+            400 => {
+                self.hb_backoff.fail(now);
+                self.heartbeat_discarded(&reply_why(reply), events)
+            }
+            429 => {
+                self.requeue_heartbeats(hbs);
+                self.slow_down(now, resp.retry_after_s)
+            }
+            s => {
+                self.requeue_heartbeats(hbs);
+                self.hb_backoff.fail(now);
+                Step::Retry(format!("Kora answered HTTP {s} to a heartbeat"))
+            }
+        })
+    }
+
+    fn heartbeat_discarded(&mut self, why: &str, events: &mut Vec<Event>) -> Step {
+        if !self.heartbeats_reported {
+            self.heartbeats_reported = true;
+            events.push(push_event(
+                &self.device,
+                Severity::Error,
+                format!("Kora refused a heartbeat and it was discarded: {why}"),
+            ));
+        }
+        Step::Retry(format!("Kora refused a heartbeat: {why}"))
+    }
+
+    fn slow_down(&mut self, now: i64, retry_after_s: Option<u64>) -> Step {
+        let wait = retry_after_s.map_or(TOO_MANY_WAIT_MS, |s| {
+            i64::try_from(s.min(3600)).unwrap_or(3600) * 1000
+        });
+        self.slow.wait_until(now, now + wait);
+        self.backoff.wait_until(now, now + wait);
+        Step::Retry("Kora asked to slow down".into())
+    }
+
+    /// Try one held or parked item, when one is due. It goes on its own,
+    /// so nothing else waits for it.
+    fn step_probe(
+        &mut self,
+        spool: &Mutex<Spool>,
+        now: i64,
+        events: &mut Vec<Event>,
+    ) -> Option<Step> {
+        let (name, seq, was_parked, batch) = {
+            let mut sp = spool.lock().ok()?;
+            let held_shapes = sp.held_shapes();
+            let mut names: BTreeSet<&str> = held_shapes.iter().map(String::as_str).collect();
+            names.extend(sp.parked().map(|i| sp.shape_of(i)));
+            let (name, seq) = names.into_iter().find_map(|name| {
+                let probe = self
+                    .probes
+                    .entry(name.to_string())
+                    .or_insert_with(|| Probe::new(self.max_backoff, now));
+                if !probe.wait.ready(now) {
+                    return None;
+                }
+                let held = sp.shape(name).held;
+                let items: Vec<&Item> = sp
+                    .peek(usize::MAX)
+                    .into_iter()
+                    .filter(|i| (held || sp.is_parked(i.seq)) && sp.shape_of(i) == name)
+                    .collect();
+                if items.is_empty() {
+                    // Nothing to try: do not look through the spool at
+                    // every step.
+                    probe.wait.wait_until(now, now + PROBE_IDLE_MS);
+                }
+                probe.pick(&items).map(|seq| (name.to_string(), seq))
+            })?;
+            let mut batch = self.batch_of(format!("p-{now}-{seq}"), now, Vec::new());
+            if !matches!(add_item(&mut batch, sp.get(seq)?), Added::Yes) {
+                // It does not parse: the same as in a batch.
+                let _ = sp.ack(&[seq]);
+                return None;
+            }
+            (name, seq, sp.is_parked(seq), batch)
+        };
+        let sent = self.send(&batch);
+        let probe = self.probes.get_mut(&name)?;
+        let resp = match sent {
+            Ok((r, _)) => r,
+            Err(e) => {
+                probe.wait.fail(now);
+                return Some(Step::Retry(e));
+            }
+        };
+        let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
+        if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
+            probe.wait.fail(now);
+            return Some(self.clock_refused(now, events));
+        }
+        Some(match resp.status {
+            200..=299 => {
+                self.probes.remove(&name);
+                if let Ok(mut sp) = spool.lock() {
+                    if let Err(e) = sp.ack(&[seq]) {
+                        events.push(push_event(
+                            &self.device,
+                            Severity::Error,
+                            format!("spool: {e}"),
+                        ));
+                    }
+                    if was_parked {
+                        // Kora takes what she refused: try them all again.
+                        let again: Vec<u64> = sp
+                            .parked()
+                            .filter(|i| sp.shape_of(i) == name)
+                            .map(|i| i.seq)
+                            .collect();
+                        sp.set_parked(&again, false);
+                        self.holds_reported.remove(&name);
+                    }
+                    sp.set_shape(&name, Shape::default());
+                }
+                self.cur_max = self.batch_max;
+                self.backoff.ok();
+                Step::Delivered {
+                    items: 1,
+                    orders: reply.orders,
+                }
+            }
+            429 => self.slow_down(now, resp.retry_after_s),
+            400 => {
+                probe.wait.fail(now);
+                Step::ProbeRefused(format!(
+                    "Kora still refuses a {name} item: {}",
+                    reply_why(reply)
+                ))
+            }
+            s => {
+                probe.wait.fail(now);
+                Step::Retry(format!("Kora answered HTTP {s} to a {name} item"))
+            }
+        })
     }
 
     /// Send one batch (or wait). Self-events to record go to `events`.
     pub fn step(&mut self, spool: &Mutex<Spool>, now: i64, events: &mut Vec<Event>) -> Step {
+        if !self.slow.ready(now) {
+            return Step::Waiting;
+        }
+        // Nothing left to find: heartbeats travel in batches again.
+        if self.trouble && spool.lock().is_ok_and(|s| s.peek_open(1).is_empty()) {
+            self.trouble = false;
+        }
+        if self.trouble
+            && let Some(s) = self.step_heartbeats(now, events)
+        {
+            return s;
+        }
+        if let Some(s) = self.step_probe(spool, now, events) {
+            return s;
+        }
         if !self.backoff.ready(now) {
             return Step::Waiting;
         }
         if self.pending.is_none() {
             let sealed = {
                 let Ok(mut sp) = spool.lock() else {
+                    self.backoff.fail(now);
                     return Step::Retry("spool lock".into());
                 };
                 self.seal_next(&mut sp, now)
@@ -673,15 +983,15 @@ impl Pusher {
                 }
             }
         }
-        let Some(p) = self.pending.clone() else {
+        let Some(p) = self.pending.as_mut() else {
             return Step::Idle;
         };
-        let headers = [
-            ("Kora-Key", self.key.public_hex()),
-            ("Kora-Signature", p.sig.clone()),
-        ];
-        let resp = match self.transport.post(BATCH_PATH, &p.body, &headers) {
-            Ok(r) => r,
+        // Stamped now, not when the batch was first made: a batch kept over
+        // an outage or a wrong clock must not carry the old time.
+        p.batch.sent_ms = now;
+        let p = p.clone();
+        let (resp, sent_len) = match self.send(&p.batch) {
+            Ok(x) => x,
             Err(e) => {
                 self.backoff.fail(now);
                 return Step::Retry(e);
@@ -691,6 +1001,15 @@ impl Pusher {
         let mut done = |me: &mut Pusher| {
             me.pending = None;
             if let Ok(mut sp) = spool.lock() {
+                // Kora takes these shapes: their counts start again.
+                let shapes: BTreeSet<String> = p
+                    .seqs
+                    .iter()
+                    .filter_map(|s| sp.get(*s).map(|i| sp.shape_of(i).to_string()))
+                    .collect();
+                for name in shapes {
+                    sp.set_shape(&name, Shape::default());
+                }
                 if let Err(e) = sp.ack(&p.seqs) {
                     events.push(push_event(
                         &me.device,
@@ -701,34 +1020,30 @@ impl Pusher {
                 sp.clear_batch();
             }
         };
+        if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
+            return self.clock_refused(now, events);
+        }
         match resp.status {
             200..=299 => {
                 done(self);
                 self.backoff.ok();
-                self.cur_max = self.batch_max;
                 self.refused_reported = false;
+                self.clock_reported = false;
+                if !p.batch.heartbeats.is_empty() {
+                    self.heartbeats_reported = false;
+                }
+                if !p.seqs.is_empty() {
+                    // Grow again step by step: a jump to the full batch
+                    // would hit the next refused item and halve all over.
+                    self.cur_max = (self.cur_max * 2).min(self.batch_max);
+                    self.trouble = false;
+                }
                 Step::Delivered {
                     items: p.seqs.len(),
                     orders: reply.orders,
                 }
             }
-            400 => {
-                done(self);
-                let why: String = reply
-                    .message
-                    .or(reply.error)
-                    .unwrap_or_default()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(200)
-                    .collect();
-                events.push(push_event(
-                    &self.device,
-                    Severity::Error,
-                    format!("Kora refused a batch as malformed and it was dropped: {why}"),
-                ));
-                Step::Dropped(why)
-            }
+            400 => self.bad_batch(spool, p, reply_why(reply), now, events),
             403 => {
                 let state: String = reply
                     .state
@@ -756,7 +1071,7 @@ impl Pusher {
                 if let Ok(mut sp) = spool.lock() {
                     sp.clear_batch();
                 }
-                self.requeue_heartbeats(p.heartbeats.clone());
+                self.requeue_heartbeats(p.batch.heartbeats.clone());
                 if p.seqs.len() <= 1 {
                     // Already one item (or none): it can get no smaller.
                     // Drop that item so it cannot block the spool, say so,
@@ -780,12 +1095,12 @@ impl Pusher {
                         if dropped > 0 {
                             format!(
                                 "Kora refused a one-item batch as too large ({} bytes); the item was dropped",
-                                p.body.len()
+                                sent_len
                             )
                         } else {
                             format!(
                                 "Kora refused a batch with no spool items as too large ({} bytes)",
-                                p.body.len()
+                                sent_len
                             )
                         },
                     ));
@@ -795,17 +1110,138 @@ impl Pusher {
                 self.cur_max = (self.cur_max / 2).clamp(1, p.seqs.len() / 2);
                 Step::Retry("batch too large; halving".into())
             }
-            429 => {
-                let wait = resp.retry_after_s.map_or(TOO_MANY_WAIT_MS, |s| {
-                    i64::try_from(s.min(3600)).unwrap_or(3600) * 1000
-                });
-                self.backoff.until_ms = now + wait;
-                Step::Retry("Kora asked to slow down".into())
-            }
+            429 => self.slow_down(now, resp.retry_after_s),
             s => {
                 self.backoff.fail(now);
                 Step::Retry(format!("Kora answered HTTP {s}"))
             }
         }
     }
+    /// Kora says the clocks disagree: keep everything, try again (at most a
+    /// minute apart, so a corrected clock is used quickly).
+    fn clock_refused(&mut self, now: i64, events: &mut Vec<Event>) -> Step {
+        let why = "Kora refused the batch: this device's clock and Kora's are too far apart; \
+                   check the time (NTP). The spool is kept";
+        if !self.clock_reported {
+            self.clock_reported = true;
+            events.push(push_event(&self.device, Severity::Warning, why.into()));
+        }
+        self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
+        Step::Retry(why.into())
+    }
+
+    /// A 400 that is not about the clock. Nothing leaves the spool; an item
+    /// refused on its own is parked.
+    fn bad_batch(
+        &mut self,
+        spool: &Mutex<Spool>,
+        p: Sealed,
+        why: String,
+        now: i64,
+        events: &mut Vec<Event>,
+    ) -> Step {
+        // Seal again, under a new id.
+        self.pending = None;
+        let Ok(mut sp) = spool.lock() else {
+            self.backoff.fail(now);
+            return Step::Retry("spool lock".into());
+        };
+        sp.clear_batch();
+        let items = p.seqs.len();
+        if items == 0 {
+            // Heartbeats alone: nothing to keep, the next one replaces them.
+            self.backoff.fail(now);
+            return self.heartbeat_discarded(&why, events);
+        }
+        self.trouble = true;
+        // The shortest wait, not a growing one: halving ends in an item
+        // parked, and what Kora does take must not wait behind the search.
+        self.backoff.ok();
+        self.backoff.fail(now);
+        if !p.batch.heartbeats.is_empty() {
+            self.requeue_heartbeats(p.batch.heartbeats);
+            return Step::Retry(format!(
+                "Kora refused a batch; trying the heartbeats on their own: {why}"
+            ));
+        }
+        if items > 1 {
+            self.cur_max = items / 2;
+            return Step::Retry(format!(
+                "Kora refused a batch; halving to find the item: {why}"
+            ));
+        }
+        self.cur_max = 1;
+        let Some(item) = p.seqs.first().and_then(|s| sp.get(*s)) else {
+            return Step::Retry(why);
+        };
+        let name = sp.shape_of(item).to_string();
+        let mut shape = sp.shape(&name);
+        sp.set_parked(&p.seqs, true);
+        shape.refused = shape.refused.saturating_add(1);
+        if shape.refused >= PARK_LIMIT && !shape.held {
+            shape.held = true;
+            self.probes
+                .insert(name.clone(), Probe::new(self.max_backoff, now));
+            // The other shapes go on, soon and in full batches.
+            self.cur_max = self.batch_max;
+            if self.holds_reported.insert(name.clone()) {
+                events.push(push_event(
+                    &self.device,
+                    Severity::Error,
+                    format!(
+                        "holding {name} items in the spool: Kora refused {PARK_LIMIT} in a row. \
+                         They are tried again now and then: {why}"
+                    ),
+                ));
+            }
+        }
+        sp.set_shape(&name, shape);
+        Step::Parked(why)
+    }
+}
+
+/// Whether an item went into a batch.
+enum Added {
+    Yes,
+    /// It does not parse.
+    Junk,
+    /// The batch has its most of this kind.
+    Full,
+}
+
+fn add_item(b: &mut Batch, it: &Item) -> Added {
+    let ok = match it.kind {
+        Kind::Event if b.events.len() < MAX_EVENTS => {
+            serde_json::from_value::<Event>(it.body.clone())
+                .map(|e| b.events.push(e))
+                .is_ok()
+        }
+        Kind::WouldHave if b.would_haves.len() < MAX_WOULD_HAVES => {
+            serde_json::from_value::<WouldHave>(it.body.clone())
+                .map(|w| b.would_haves.push(w))
+                .is_ok()
+        }
+        _ => return Added::Full,
+    };
+    if ok { Added::Yes } else { Added::Junk }
+}
+
+/// Kora's words for a 400, safe to log.
+fn reply_why(r: Reply) -> String {
+    r.message
+        .or(r.error)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+/// Is this refusal about `sent_ms`? Kora says `clock_skew`; an older Kora
+/// only has the words of its shape check.
+fn is_clock_refusal(r: &Reply) -> bool {
+    r.error.as_deref() == Some("clock_skew")
+        || r.message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("sent_ms is too far"))
 }

@@ -19,7 +19,7 @@ Adds a meter to an asset: a name, a unit and a kind. Readings are checked agains
 
 ## What comes back
 
-An `update` that adds `{name, unit, kind}` to `meter_defs`. A counter reading lower than the last one is refused (`invalid_argument`) unless it says `reset: true` or `corrects`.
+An `update` that adds `{name, unit, kind}` to `meter_defs`. A counter reading lower than the last one is refused (`invalid_argument`) unless it says `reset: true` or `corrects`. Several in one plan build on each other: each sees the meters earlier ops of the plan added or unset.
 
 ## When it fails
 

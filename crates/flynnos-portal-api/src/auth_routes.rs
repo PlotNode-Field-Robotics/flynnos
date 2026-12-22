@@ -575,19 +575,19 @@ async fn authed(
         | Authed::ExtTokens => {
             match auth.page(who) {
                 Ok(p) => {
-                    let v = match route {
+                    let mut v = match route {
                         Authed::Passkeys => json!({"passkeys": p.passkeys}),
                         Authed::Sessions => json!({"sessions": p.sessions}),
                         Authed::Tokens => json!({"tokens": p.tokens}),
                         Authed::ExtTokens => json!({"extensions": p.extensions}),
                         _ => json!(p),
                     };
-                    // a tripwire: nothing token-shaped leaves in a list
-                    if !leak_scan::scan_json(&v).is_empty() {
-                        return reply(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({"error": "internal"}),
-                        );
+                    // a tripwire: nothing token-shaped leaves in a list. The
+                    // field is hidden, not the page: this is where passkeys,
+                    // sessions and tokens are revoked (FT-1513)
+                    let hidden = leak_scan::mask_json(&mut v);
+                    if !hidden.is_empty() {
+                        auth.note("list_field_hidden", &hidden.join(" "));
                     }
                     reply(StatusCode::OK, v)
                 }

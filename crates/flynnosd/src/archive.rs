@@ -133,7 +133,7 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
             }
             if rel == crate::store::AUTH_DIR || rel == crate::store::SECRETS_DIR {
                 // remote MCP grants, the owner PIN hash, device secrets and
-                // the SSH CA key: never leave the box
+                // the service's SSH key: never leave the box
                 continue;
             }
             if ft.is_dir() {
