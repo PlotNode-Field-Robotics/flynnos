@@ -1,3 +1,6 @@
+# FT-1416: the give-up wording and the exit line come in other words too: "respawned X too many times", "respawn rate
+# exceeds ...", "exited with exit code N". The rate and count words need a word of excess beside them, so a normal
+# "respawn_delay" or "respawn rate ok" line stays quiet. English only (FT-1191).
 # Starter playbook: openrc_respawn_loop (Services). FT-1171. Hand written. Records only; restarting would repeat the loop. Source is journal (FT-1383), see alpine_repo_unreachable.
 # FT-1383: supervise-daemon says "Supervisor command line" and "Child command line" at every normal
 # start, so those never match. A respawn is its own line, "<cmd>, pid N, exited with return code N"
@@ -5,8 +8,9 @@
 # two repeats). The give-up wording is a loop by itself.
 [playbook.openrc_respawn_loop]
 match     = { source = "journal", words = ["supervise-daemon"], any = [
-  { words = ["exited with return code"], min_count = 2 },
-  { words = ["respawning too fast|respawn limit|respawn attempts"] },
+  { words = ["exited with return code|exited with exit code|exited with status|exited with code|terminated with return code"], min_count = 2 },
+  { words = ["respawning too fast|respawn limit|respawn attempts|respawned * too many times|too many respawns|respawn_max exceeded"] },
+  { words = ["respawn rate|respawn frequency|respawn count|respawns", "exceed|excessive|too high|too fast|too many|over the limit|threshold"] },
 ] }
 severity  = "high"
 explain   = "An Alpine service keeps being respawned by supervise-daemon: {message}"

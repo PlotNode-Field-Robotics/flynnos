@@ -320,6 +320,89 @@ const ROWS: &[Row] = &[
             "Reading package lists... Done",
         ],
     ),
+    // FT-1414 to FT-1417: the Alpine and OpenRC misses of Forge round
+    // r202612220202. English only (FT-1191); the generic lines the Forge also
+    // tried ("application crashed", a kernel panic, "resumption frequency")
+    // name no OpenRC or apk wording and stay unmatched on purpose.
+    (
+        "openrc_service_crashed",
+        Source::Journal,
+        &[
+            " * status: crashed",
+            "status=crashed",
+            "Journal subsystem crash detected: status=crashed, process_id=1234",
+            " * status - crashed",
+            "Dec 21 18:55:21 pg-ct daemon.err rc-service: pg-api status: crashed",
+            "Oct 27 14:32:01 host01 openrc[200]: pg-api has crashed",
+            "OpenRC: service pg-api crashed",
+            "Service pg-api has crashed unexpectedly",
+            "supervise-daemon: pg-api crashed",
+        ],
+        &[
+            " * status: started",
+            " * status: stopped",
+            "OpenRC: service pg-api started without crash",
+            "Service pg-api crash reporter is disabled",
+            "pg-api: previous run did not crash; status ok",
+            "Critical error: application crashed",
+            "Kernel panic - not syncing: Fatal exception in journal subsystem",
+        ],
+    ),
+    (
+        "openrc_respawn_loop",
+        Source::Journal,
+        &[
+            "supervise-daemon: pg-api respawning too fast, stopping",
+            "supervise-daemon: API respawn rate exceeds threshold, halting service",
+            "supervise-daemon: pg-api respawn rate excessive, halting",
+            "Dec 21 18:55:21 pg-ct daemon.warn supervise-daemon[441]: respawned \"pg-api\" too many times, exiting",
+            "supervise-daemon: pg-api too many respawns, giving up",
+            "supervise-daemon: pg-api respawn count exceeded the limit",
+        ],
+        &[
+            "supervise-daemon: pg-api respawn rate normal",
+            "supervise-daemon: pg-api --respawn-delay 2 --respawn-max 0",
+            "supervise-daemon: Child command line: /usr/local/bin/pg-api",
+            "systemd: pg-api respawn rate exceeds threshold",
+            "pg-api: respawned too many times",
+        ],
+    ),
+    (
+        "apk_untrusted_key",
+        Source::Journal,
+        &[
+            "ERROR: http://192.0.2.40/alpine/v3.25/main: UNTRUSTED signature",
+            "FATAL: http://192.0.2.40/alpine/v3.25/main: signature not trusted",
+            "fetch http://192.0.2.40/alpine/v3.25/main/x86_64/APKINDEX.tar.gz: untrusted signature",
+            "Oct 27 14:32:01 host01 apk[300]: the index signature is not trusted",
+            "apk: repository key is untrusted",
+        ],
+        &[
+            "ERROR: http://192.0.2.40/alpine/v3.25/main: BAD signature",
+            "gpg: Good signature from a trusted key",
+            "ssh: host key is not trusted",
+            "apk: signature verified",
+        ],
+    ),
+    (
+        "alpine_pkg_missing",
+        Source::Journal,
+        &[
+            "ERROR: unable to select packages: pg-not-a-real-package (no such package)",
+            "Failed to select packages: pg-not-a-real-package (package not found)",
+            "Could not resolve package pg-not-a-real-package; no such package exists",
+            "FATAL: cannot choose packages: pg-not-a-real-package (package missing)",
+            "FATAL: unable to choose packages: pg-not-a-real-package (package missing)",
+            "Oct 27 14:32:01 host01 apk[300]: unable to select packages: pg-x",
+        ],
+        &[
+            "ERROR: unable to select a mirror",
+            "Failed to resolve host name dl-cdn.example.test",
+            "(1/2) Installing pg-package (1.0-r0)",
+            "Could not resolve the requested package: ok, found in cache",
+            "OK: 12 MiB in 20 packages",
+        ],
+    ),
 ];
 
 #[test]
@@ -611,4 +694,29 @@ fn an_app_prefix_does_not_expose_anchored_templates() {
         "ext4_errors",
         &ev(Source::Kmsg, "error: EXT4-fs error (device sdb1): x")
     ));
+}
+
+/// FT-1416: a respawn is a loop only on a repeat, in any wording of the exit line.
+#[test]
+fn respawn_exit_lines_loop_on_repeat_in_other_wording() {
+    for msg in [
+        "supervise-daemon: /usr/local/bin/pg-api, pid 442, exited with return code 3",
+        "supervise-daemon: /usr/local/bin/pg-api, pid 442, exited with exit code 3",
+        "supervise-daemon: /usr/local/bin/pg-api, pid 442, exited with status 3",
+        "Dec 21 18:55:21 pg-ct daemon.warn supervise-daemon[441]: pg-api, pid 442, terminated with return code 3",
+    ] {
+        let mut e = ev(Source::Journal, msg);
+        assert!(
+            !fires("openrc_respawn_loop", &e),
+            "one exit is a crash: {msg:?}"
+        );
+        e.count = 2;
+        assert!(fires("openrc_respawn_loop", &e), "{msg:?}");
+    }
+    let mut e = ev(Source::Journal, "pg-api, pid 442, exited with exit code 3");
+    e.count = 9;
+    assert!(
+        !fires("openrc_respawn_loop", &e),
+        "not from supervise-daemon"
+    );
 }
