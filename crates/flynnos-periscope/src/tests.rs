@@ -2651,6 +2651,51 @@ fn stopped(ev: &[Event]) -> Vec<String> {
 const GATED_IF: &str = "if: ${{ !cancelled() && needs.judge.result == 'success' && (github.event_name == 'schedule' || inputs.publish) }}";
 
 #[test]
+fn the_odd_but_real_trigger_forms_still_count() {
+    // YAML 1.1 reads `on` as the boolean key `true`
+    assert!(yaml_has_schedule("true:\n  schedule:\n    - cron: x\n"));
+    assert!(yaml_has_schedule("true: [push, schedule]\n"));
+    assert!(!yaml_has_schedule("true:\n  workflow_dispatch:\n"));
+    // a flow map on the line after `on:`
+    assert!(yaml_has_schedule("on:\n  {schedule: [{cron: x}]}\n"));
+    assert!(yaml_has_schedule(
+        "on:\n  { push: {}, schedule: [{cron: x}] }\n"
+    ));
+    assert!(yaml_has_schedule(
+        "on:\n  { push: {},\n    schedule: [] }\n"
+    ));
+    assert!(!yaml_has_schedule(
+        "on:\n  { push: {}, workflow_dispatch: {} }\njobs:\n  a:\n    name: schedule\n"
+    ));
+    // a byte order mark in front of the file
+    assert!(yaml_has_schedule(
+        "\u{feff}on:\n  schedule:\n    - cron: x\n"
+    ));
+    assert!(yaml_has_schedule("\u{feff}on: schedule\n"));
+    // an anchor or tag on the `on:` value
+    assert!(yaml_has_schedule("on: &t\n  schedule:\n    - cron: x\n"));
+    assert!(yaml_has_schedule("on: &t [push, schedule]\n"));
+    assert!(yaml_has_schedule(
+        "on: &t !!map\n  schedule:\n    - cron: x\n"
+    ));
+    assert!(!yaml_has_schedule("on: &t\n  workflow_dispatch:\n"));
+    // a lone CR is a line break (old Mac files)
+    assert!(yaml_has_schedule("on:\r  schedule:\r    - cron: x\r"));
+    assert!(yaml_has_schedule("on:\r\n  schedule:\r\n    - cron: x\r\n"));
+    assert!(!yaml_has_schedule("on: push\r# on: schedule\rjobs: {}\r"));
+    // lean to yes where the word sits in a trigger block
+    assert!(yaml_has_schedule(
+        "on:\n  workflow_dispatch:\n    inputs:\n      schedule:\n        type: string\n"
+    ));
+    assert!(yaml_has_schedule(
+        "on:\n  push:\n    branches: [schedule]\n"
+    ));
+    assert!(yaml_has_schedule(
+        "on: push\njobs:\n  a:\n    steps:\n      - run: |\n          on:\n            schedule:\n              - cron: x\n"
+    ));
+}
+
+#[test]
 fn a_schedule_word_outside_a_trigger_is_not_a_schedule() {
     // FT-1428: the real `if:` line, alone and in a full dispatch-only workflow
     assert!(!yaml_has_schedule(GATED_IF));

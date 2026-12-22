@@ -1008,7 +1008,9 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 pub fn yaml_has_schedule(yaml: &str) -> bool {
     let mut on_indent: Option<usize> = None;
     let mut depth: i32 = 0;
-    for raw in yaml.lines() {
+    // a byte order mark is not part of the first key; a lone CR ends a line
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    for raw in yaml.split(['\n', '\r']) {
         let code = trigger_text(raw);
         let trimmed = code.trim();
         if trimmed.is_empty() {
@@ -1028,8 +1030,18 @@ pub fn yaml_has_schedule(yaml: &str) -> bool {
             on_indent = None;
         }
         let body = trimmed.strip_prefix('-').map_or(trimmed, str::trim);
+        // a flow list or map that opens the line, under `on:`
+        if on_indent.is_some() && body.starts_with(['[', '{']) {
+            if flow_has_schedule(body, &mut depth) {
+                return true;
+            }
+            continue;
+        }
         match split_key(body) {
-            Some(("on", value)) if !item => {
+            // `true:` is the key YAML 1.1 reads `on:` as
+            Some(("on" | "true", value)) if !item => {
+                // an anchor or a tag in front of the value is not the value
+                let value = skip_props(value);
                 if value.is_empty() {
                     on_indent = Some(indent);
                 } else {
@@ -1054,6 +1066,16 @@ pub fn yaml_has_schedule(yaml: &str) -> bool {
         }
     }
     false
+}
+
+/// `value` without leading anchors (`&a`) and tags (`!t`).
+fn skip_props(mut value: &str) -> &str {
+    while value.starts_with(['&', '!']) {
+        value = value
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim_start());
+    }
+    value
 }
 
 /// A value that opens a flow list or map: whether it names `schedule`, and
