@@ -367,6 +367,92 @@ fn a_counter_going_down_is_refused_unless_reset_or_corrected() {
     assert!(p.planned.warnings.is_empty(), "{:?}", p.planned.warnings);
 }
 
+/// FT-1584: each asset op sees the meters earlier ops of its plan added.
+#[test]
+fn two_add_meters_on_one_asset_in_one_plan_keep_both() {
+    let t = boot();
+    let o = t.owner();
+    let a = t.create(&o, "asset", json!({"name":"Test loader","type":"vehicle"}));
+    t.run(
+        &o,
+        json!([
+            {"op":"add_meter","id":a,"name":"odometer","unit":"mi","kind":"counter"},
+            {"op":"add_meter","id":a,"name":"hours","unit":"h","kind":"counter"},
+            {"op":"record_meter","asset":a,"meter":"odometer","value":5}
+        ]),
+    );
+    let defs = &t.item(&a).fields["meter_defs"];
+    assert_eq!(defs.as_array().map(Vec::len), Some(2), "{defs}");
+    assert_eq!(t.computed(&a)["meters"]["odometer"]["value"], json!(5));
+}
+
+/// FT-1587: the counter check reads a bare date in the home zone.
+#[test]
+fn an_older_reading_before_a_bare_date_is_accepted_at_home() {
+    let t = boot_in(Arc::new(|_| -7 * 3600));
+    let a = t.kia();
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":200,"at":"2026-12-06"}]),
+    );
+    let p = t
+        .tron
+        .plan(
+            &agent(),
+            &json!([{"op":"record_meter","asset":a,"meter":"odometer","value":100,"at":"2026-12-06T03:00:00Z"}]),
+            None,
+        )
+        .unwrap();
+    assert!(p.planned.warnings.is_empty(), "{:?}", p.planned.warnings);
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":100,"at":"2026-12-06T03:00:00Z"}]),
+    );
+    assert_eq!(t.computed(&a)["meters"]["odometer"]["value"], json!(200));
+}
+
+/// FT-1588: a correction is still warned about, and one plan is checked too.
+#[test]
+fn the_counter_check_covers_corrections_and_one_plan() {
+    let t = boot();
+    let a = t.kia();
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":1000,"at":"2026-12-04"}]),
+    );
+    let c = t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":10500,"at":"2026-12-05"}]),
+    );
+    let typo = t.created(&c);
+    let warned = |value: u32| {
+        let p = t
+            .tron
+            .plan(
+                &agent(),
+                &json!([{"op":"record_meter","asset":a,"meter":"odometer","value":value,"corrects":typo}]),
+                None,
+            )
+            .unwrap();
+        p.planned
+            .warnings
+            .iter()
+            .any(|w| w.code == "meter_went_backwards")
+    };
+    assert!(warned(105));
+    assert!(!warned(1050));
+    let b = t.kia();
+    let r = t.refused(
+        &agent(),
+        json!([
+            {"op":"record_meter","asset":b,"meter":"odometer","value":100},
+            {"op":"record_meter","asset":b,"meter":"odometer","value":90}
+        ]),
+    );
+    assert_eq!(codes(&r), vec!["invalid_argument"]);
+    assert!(mentions(&r, "only goes up"), "{:?}", r.problems);
+}
+
 #[test]
 fn asset_times_show_in_the_home_zone() {
     let phx: flynnos_assets::computed::OffsetFn = Arc::new(|_| -7 * 3600);
