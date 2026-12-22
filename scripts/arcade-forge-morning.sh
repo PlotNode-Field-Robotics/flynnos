@@ -23,7 +23,7 @@
 #   6. ONE status update a day, "Forge daily LOCALDATE", made by the first run at or
 #      after FORGE_DAILY_HOUR local time (default 6) and never twice; never one per
 #      round. Its body is a short summary built here (FT-1441): counts, the finds
-#      that are new since the last import (at most SU_LIST_MAX, then "and N more
+#      that are new since the last status update (at most SU_LIST_MAX, then "and N more
 #      (see the digest link)"), the digest link, all clamped to SU_BODY_MAX
 #      characters, so it can never grow past the door's 4000-character limit as
 #      finds pile up. The full detail stays in the digest. If the status update
@@ -276,14 +276,25 @@ if [ "$need_su" = 1 ]; then
     tool find "$(jq -nc --arg t "$title" '{queries: [{kinds: ["status_update"], text: $t, state: "any", limit: 20}]}')" || die "could not search status updates"
     jq -e --arg t "$title" '[.results[0].rows[]? | select(.title == $t)] | length > 0' <<< "$OUT" > /dev/null
   }
+  su_done() { # the day's status update is there: mark it and snapshot the keys it covered
+    : > "$STATE_DIR/su-$LOCAL_DATE"
+    jq -r '(.open_keys + [.finds[].key]) | unique | .[]' "$note" > "$STATE_DIR/su_keys.new" && mv "$STATE_DIR/su_keys.new" "$STATE_DIR/su_keys"
+  }
   if su_exists; then
     su="exists"
-    : > "$STATE_DIR/su-$LOCAL_DATE"
+    su_done
   else
-    prevkeys="[]"
-    [ -f "$STATE_DIR/open_keys" ] && prevkeys=$(jq -Rn '[inputs]' < "$STATE_DIR/open_keys")
+    # "new" and "no longer open" mean since the last SUCCESSFUL status update:
+    # STATE_DIR/su_keys holds the keys (open_keys and finds) at that time. open_keys
+    # itself is rewritten by every import, so it cannot serve a retry.
+    prevkeys="[]" havesnap=false
+    if [ -f "$STATE_DIR/su_keys" ] && prevkeys=$(jq -Rn '[inputs | select(type == "string")]' < "$STATE_DIR/su_keys" 2> /dev/null) && [ -n "$prevkeys" ]; then
+      havesnap=true
+    else
+      prevkeys="[]"
+    fi
     body=$(jq -r --arg run "$run" --arg link "https://github.com/$REPO/actions/runs/$run" --argjson prev "$prevkeys" \
-      --argjson max "$SU_LIST_MAX" --argjson first "$([ -f "$STATE_DIR/open_keys" ] && echo false || echo true)" '
+      --argjson max "$SU_LIST_MAX" --argjson first "$([ "$havesnap" = true ] && echo false || echo true)" '
       def one: gsub("[\r\n]+"; " ");
       def cut($n): if length > $n then .[0:($n - 1)] + "…" else . end;
       .open_keys as $ok
@@ -307,11 +318,11 @@ if [ "$need_su" = 1 ]; then
     # su-DATE keys are taken for good.
     if write "forge-daily-$LOCAL_DATE" "$(jq -nc --arg t "$title" --arg b "$body" '[{op: "create", kind: "status_update", fields: {title: $t, body: $b}}]')"; then
       su="made"
-      : > "$STATE_DIR/su-$LOCAL_DATE"
+      su_done
     elif [[ "$LAST_ERR" == *idempotency_key_reused* ]] && su_exists; then
       # the key was used before and today's update is there: it is already made
       su="exists"
-      : > "$STATE_DIR/su-$LOCAL_DATE"
+      su_done
     else
       # FT-1441: the status update is the summary; the tickets and comments are the
       # important part. Say so loudly (journal and stderr) but do not fail the run.

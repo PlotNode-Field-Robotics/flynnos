@@ -691,4 +691,61 @@ sus_before=$(sus)
 out=$(TODAY=2027-03-03 run 2>&1); rc=$?
 [ "$rc" -eq 0 ] && [ "$(sus)" -eq $((sus_before + 1)) ] || no "the next run should make the missing status update"
 
+# FT-1441 review: "new" and "no longer open" mean since the last status update, not
+# since the last import. A retry after a refused status update still lists the finds.
+r1=$(find_of retry-key-1 regression)
+r2=$(find_of retry-key-2 new)
+note 2027-03-04 '["retry-key-1","retry-key-2"]' "[$r1,$r2]"
+: > "$w/db/refuse_su"
+out=$(TODAY=2027-03-04 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "retry night: a refused status update must not fail the run"
+[ -f "$w/state/done-$(rid_of 2027-03-04)" ] || no "retry night: the digest should be done (tickets went in)"
+rm "$w/db/refuse_su"
+sus_before=$(sus)
+out=$(TODAY=2027-03-04 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] && [ "$(sus)" -eq $((sus_before + 1)) ] || no "retry night: the retry did not make the status update"
+sb=$(jq -r 'select(.title == "Forge daily 2027-03-04") | .body' "$w/db/su/"*.json)
+grep -q 'Finds 2: new 2' <<< "$sb" && grep -q 'retry-key-1' <<< "$sb" && ! grep -q 'No new finds' <<< "$sb" || no "the retried status update lost its new finds: $sb"
+grep -q 'no longer open 2\.' <<< "$sb" || no "the retried status update lost its 'no longer open' count: $sb"
+# the snapshot moved on: the next day's update (same keys) has no new finds
+note 2027-03-05 '["retry-key-1","retry-key-2"]' "[$r1,$r2]"
+TODAY=2027-03-05 run > /dev/null 2>&1 || no "next day should succeed"
+sb=$(jq -r 'select(.title == "Forge daily 2027-03-05") | .body' "$w/db/su/"*.json)
+grep -q 'No new finds' <<< "$sb" && grep -q 'no longer open 0\.' <<< "$sb" || no "the next day's update should have nothing new: $sb"
+
+# multi-byte titles (CJK and emoji): the body stays at or under 4000 characters and is valid
+cjk=$(jq -nc '[range(0; 12) | {key: ("cjk-key-\(.)"), job: ("工" * 30), kind: "regression", title: (("故障😀" * 50)), detail: "d", run_id: 5, count: 3, of: 5, first_round: "r1", flaky: false}]')
+note 2027-03-06 '["alpha-key"]' "$cjk"
+out=$(TODAY=2027-03-06 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "multi-byte finds should import (rc $rc): $out"
+sl=$(jq -r 'select(.title == "Forge daily 2027-03-06") | .body | length' "$w/db/su/"*.json)
+[ -n "$sl" ] && [ "$sl" -le 4000 ] || no "the multi-byte status update body is over 4000 characters ($sl)"
+jq -e 'select(.title == "Forge daily 2027-03-06") | .body | contains("故障😀") and contains("and 2 more")' "$w/db/su/"*.json > /dev/null || no "the multi-byte status update is wrong"
+
+# an empty or corrupt open_keys or su_keys state file never breaks the status update
+: > "$w/state/open_keys"
+printf '\377\376{{{ not keys\n\n' > "$w/state/su_keys"
+note 2027-03-07 '["alpha-key"]' "[$(find_of corrupt-a new)]"
+out=$(TODAY=2027-03-07 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "corrupt su_keys: should succeed (rc $rc): $out"
+jq -e 'select(.title == "Forge daily 2027-03-07") | .body | contains("corrupt-a")' "$w/db/su/"*.json > /dev/null || no "corrupt su_keys: the update should list the find"
+printf '\377\376{{{ not keys\n' > "$w/state/open_keys"
+: > "$w/state/su_keys"
+note 2027-03-08 '["alpha-key"]' "[$(find_of corrupt-b new)]"
+out=$(TODAY=2027-03-08 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "corrupt open_keys, empty su_keys: should succeed (rc $rc): $out"
+jq -e 'select(.title == "Forge daily 2027-03-08") | .body | contains("corrupt-b")' "$w/db/su/"*.json > /dev/null || no "empty su_keys: the update should list the find"
+
+# a ticket failure and a status update failure together: exit 1, digest not done
+note 2027-03-09 '["alpha-key"]' "[$(find_of both-fail new)]"
+: > "$w/db/refuse"
+out=$(TODAY=2027-03-09 run 2>&1); rc=$?
+[ "$rc" -eq 1 ] || no "both failing should exit 1 (rc $rc)"
+grep -q 'status update FAILED' <<< "$out" && grep -q 'WARNING: the status update' <<< "$out" && grep -q 'failed [1-9]' <<< "$out" || no "both failing: the result line is wrong: $out"
+[ ! -f "$w/state/done-$(rid_of 2027-03-09)" ] || no "both failing: the digest was marked done"
+[ ! -f "$w/state/su-2027-03-09" ] || no "both failing: the daily mark was set"
+rm "$w/db/refuse"
+TODAY=2027-03-09 run > /dev/null 2>&1 || no "both failing: the retry should succeed"
+[ -f "$w/state/done-$(rid_of 2027-03-09)" ] || no "both failing: the retry did not finish"
+
 exit "$fail"
