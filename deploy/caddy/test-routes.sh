@@ -3,7 +3,8 @@
 # routes with curl: what a missing file does, what a client-side route does,
 # what is cached, and that every answer (error pages too) carries the security
 # headers. Only the host names, the TLS lines and the paths are changed to run
-# on loopback without certificates; the routing is the template's own.
+# on loopback without certificates; the routing is the template's own. A second
+# run puts a stub daemon behind it, to see what reaches the browser.
 #
 #   deploy/caddy/test-routes.sh /path/to/caddy [Caddyfile.template]
 #
@@ -29,10 +30,11 @@ echo 'console.log(1)' > "$root/current/_app/real.js"
 echo '{"build_id":"0123456789ab"}' > "$root/current/build.json"
 echo '{"name":"app"}' > "$root/current/manifest.webmanifest"
 
-# the template, on loopback with no certificates and no admin socket
+# the template, on loopback with no certificates; `admin off` is the template's
+# own, so it is not added here
 sed -e '/^[[:space:]]*import tls_dns$/d' \
   -e "s#/srv/flynnos-portal/#$root/#g" \
-  -e 's#auto_https disable_redirects#auto_https off\n\tadmin off#' \
+  -e 's#auto_https disable_redirects#auto_https off#' \
   "$template" > "$work/Caddyfile"
 
 export PORTAL_HOST=http://127.0.0.1:18088 FILES_HOST=http://127.0.0.1:18089
@@ -150,6 +152,57 @@ done
 for p in /hooks/github/ /hooks/github/x /hooks/githubx /hooks; do
   s=$(status "$p")
   if [ "$s" != 502 ]; then pass "$p is not proxied ($s)"; else fail "$p is proxied"; fi
+done
+
+# no admin API (FT-1625): nothing answers on Caddy's default admin address
+# while Caddy runs
+if curl -s -o /dev/null http://localhost:2019/config/; then
+  fail "the admin API answers"
+else
+  pass "the admin API is off"
+fi
+
+# the daemon's own page rules reach the browser (FT-1473). Caddy again, with a
+# stub daemon behind it that sends the two policies the real one sends
+blob_csp="default-src 'none'; sandbox"
+approvals_csp="default-src 'none'; frame-ancestors 'none'"
+app_csp=$(sed -n 's/^\theader >Content-Security-Policy "\(.*\)"$/\1/p' "$template" | head -n 1)
+[ -n "$app_csp" ] || fail "no policy found under (portal_csp)"
+
+kill "$pid"
+wait "$pid" || true
+pid=""
+cat >> "$work/Caddyfile" << STUB
+
+http://127.0.0.1:18091 {
+	header /api/v1/blob/* Content-Security-Policy "$blob_csp"
+	header /api/v1/approvals* Content-Security-Policy "$approvals_csp"
+	respond "stub-daemon"
+}
+STUB
+export PORTAL_UPSTREAM=127.0.0.1:18091
+"$caddy" run --config "$work/Caddyfile" --adapter caddyfile > "$work/caddy.log" 2>&1 &
+pid=$!
+up=0
+for _ in $(seq 1 50); do
+  if curl -sf -o /dev/null "$base/api/v1/health"; then up=1; break; fi
+  sleep 0.2
+done
+[ "$up" = 1 ] || { echo "caddy with the stub did not start"; cat "$work/caddy.log"; exit 1; }
+
+# exactly this one policy: a second header or a changed value fails
+expect_csp() { # path policy
+  got=$(head_of "$1" | tr -d '\r' | sed -n 's/^content-security-policy: //Ip')
+  if [ "$got" = "$2" ]; then pass "$1 policy is: $2"; else fail "$1 policy is '$got', wanted '$2'"; fi
+}
+expect_body /api/v1/blob/x stub-daemon yes
+expect_csp /api/v1/blob/x "$blob_csp"
+expect_csp /api/v1/approvals "$approvals_csp"
+expect_csp /api/v1/approvals/x "$approvals_csp"
+# where the daemon sends none, Caddy's own still applies
+for p in /api/v1 /api/v1/health /api/ext/v1/x /events; do
+  expect_body "$p" stub-daemon yes
+  expect_csp "$p" "$app_csp"
 done
 
 if [ "$fails" -ne 0 ]; then
