@@ -2247,76 +2247,50 @@ fn all_running() -> BTreeSet<String> {
 }
 
 #[test]
-fn nuc_media_flow_quiesces_then_brings_back_in_order() {
+fn nuc_media_flow_is_report_only() {
+    // FT-1444 (Flynn, 12-22): the flow only simulates and records. It stops,
+    // pulls, recreates, upgrades and reboots nothing.
     let ex = nuc_flow().expand(&all_running());
     assert!(ex.skipped.is_empty());
     let s: Vec<String> = ex.steps.iter().map(|s| s.to_string()).collect();
-    let pos = |x: &str| {
-        s.iter()
-            .position(|y| y == x)
-            .unwrap_or_else(|| panic!("{x} missing: {s:?}"))
-    };
-    // Quiesce order: torrents paused, arrs stopped (after imports), qBittorrent, Gluetun last.
-    assert!(pos("pause_torrents:qbittorrent") < pos("verify:torrents_paused:qbittorrent"));
-    assert!(pos("verify:torrents_paused:qbittorrent") < pos("wait_imports_idle:sonarr:10m"));
-    assert!(pos("wait_imports_idle:sonarr:10m") < pos("stop_container:sonarr"));
-    assert!(pos("stop_container:bazarr") < pos("stop_container:qbittorrent"));
-    assert!(pos("stop_container:qbittorrent") < pos("stop_container:gluetun"));
-    // Update after quiesce, reboot last in the update.
-    assert!(pos("stop_container:gluetun") < pos("apt_simulate"));
-    assert!(pos("apt_simulate") < pos("verify:simulation_clean"));
-    assert!(pos("verify:simulation_clean") < pos("apt_upgrade"));
-    assert!(pos("apt_upgrade") < pos("reboot_if_needed"));
-    // Bring back in dependency order, each verified before the next.
-    assert!(pos("reboot_if_needed") < pos("verify:mount_present:/mnt/media"));
-    assert!(pos("verify:mount_present:/mnt/media") < pos("container_recreate:gluetun"));
-    assert!(pos("verify:vpn_healthy:gluetun") < pos("verify:vpn_leak_free:gluetun"));
-    assert!(pos("verify:vpn_leak_free:gluetun") < pos("container_recreate:qbittorrent"));
-    assert!(pos("verify:container_healthy:qbittorrent") < pos("resume_torrents:qbittorrent"));
-    assert!(pos("resume_torrents:qbittorrent") < pos("container_recreate:prowlarr"));
-    assert!(pos("verify:http_ok:prowlarr") < pos("container_recreate:sonarr"));
-    assert!(pos("verify:http_ok:bazarr") < pos("start_unit:jellyfin.service"));
     assert_eq!(
-        s.last().map(String::as_str),
-        Some("verify:jellyfin_stream_ok")
+        s,
+        vec![
+            "apt_simulate".to_string(),
+            "record:updates_and_reboot_waiting_Flynn_picks_the_time".to_string(),
+        ]
     );
-    // Jellyfin is never stopped.
-    assert!(
-        !s.iter()
-            .any(|x| x.contains("stop") && x.contains("jellyfin"))
-    );
-    // Every step is on the allowlist.
     for st in &ex.steps {
         assert!(
             kora_core::playbook::ACTION_VERBS.contains(&st.verb.as_str()),
+            "{st}"
+        );
+        assert!(
+            !st.verb.contains("upgrade") && !st.verb.contains("reboot"),
             "{st}"
         );
     }
 }
 
 #[test]
-fn nuc_media_flow_respects_switches_turned_off() {
-    // Downloads are off on purpose: only Gluetun and Prowlarr were running.
+fn nuc_media_flow_is_the_same_whatever_was_running() {
+    // Nothing is stopped or brought back, so what was running changes nothing.
     let running: BTreeSet<String> = ["gluetun", "prowlarr"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let ex = nuc_flow().expand(&running);
-    let s: Vec<String> = ex.steps.iter().map(|s| s.to_string()).collect();
-    for off in ["qbittorrent", "sonarr", "radarr", "bazarr"] {
-        assert!(
-            !s.iter().any(|x| x.contains(off)),
-            "{off} must stay off: {s:?}"
-        );
-    }
-    assert!(s.contains(&"container_recreate:gluetun".to_string()));
-    assert!(s.contains(&"container_recreate:prowlarr".to_string()));
-    assert!(s.contains(&"start_unit:jellyfin.service".to_string()));
-    assert!(
-        ex.skipped
-            .iter()
-            .any(|n| n.contains("qbittorrent was not running"))
-    );
+    let a = nuc_flow().expand(&running);
+    let b = nuc_flow().expand(&all_running());
+    assert_eq!(a.steps, b.steps);
+    assert!(a.steps.iter().all(|st| {
+        ![
+            "stop_container",
+            "container_pull",
+            "container_recreate",
+            "start_unit",
+        ]
+        .contains(&st.verb.as_str())
+    }));
 }
 
 #[test]

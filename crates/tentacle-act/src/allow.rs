@@ -148,7 +148,23 @@ pub fn unit_ok(s: &str) -> bool {
 /// stopping kvmd-otg drops the USB keyboard, mouse and drive of the machine
 /// a PiKVM controls.
 pub const DENIED_UNITS: &[&str] = &[
-    "sshd", "ssh.", "ssh@", "tentacle", "systemd-", "dbus", "init.", "kvmd",
+    "sshd",
+    "ssh.",
+    "ssh@",
+    "tentacle",
+    "systemd-",
+    "dbus",
+    "init.",
+    "kvmd",
+    // FT-1443: the power targets. Starting or restarting one reboots, halts
+    // or powers off the machine. (`systemd-reboot`, `-poweroff`, `-halt`,
+    // `-kexec` and the rest are already covered by `systemd-`.)
+    "reboot.",
+    "poweroff.",
+    "halt.",
+    "kexec.",
+    "ctrl-alt-del.",
+    "soft-reboot.",
 ];
 
 /// Is this unit on the never-touch list?
