@@ -6,6 +6,8 @@
 #   (F-041, sha256-checked, ELF-checked), attests them, and publishes them to the rolling
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
+#   A push that leaves nothing new to ship (docs, CI files, tests) builds and
+#   publishes nothing, so ARCADE is not restarted for it (FT-1618, `changes`).
 # - Pull requests, and manual runs on any other branch: build and check only; the
 #   tarball is kept as a workflow artifact and nothing is published. A pull
 #   request runs this only when it changes this workflow or one of the listed
@@ -70,8 +72,95 @@ env:
   PDFIUM_SO_SHA256: 4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74
 
 jobs:
+  # ARCADE restarts flynnosd for every new build (FT-1618), so a push to main
+  # builds only when something that ships changed. The commits looked at are
+  # all those since the build arcade-latest holds, not just this push's: a
+  # build that failed or was cancelled is then made again by the next push, and
+  # a revert of a commit that is still building is built too. Every other event
+  # builds, and so does any doubt.
+  changes:
+    name: did something that ships change?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # One at a time, never cancelled once it runs, so that the build jobs queue
+    # in push order: an older push's build must not cancel a newer one.
+    concurrency:
+      group: arcade-changes-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      ship: ${{ steps.diff.outputs.ship }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Which paths changed since the published build
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          FORCED: ${{ github.event.forced }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag=arcade-latest
+          decide() { # $1 = true or false, $2 = why
+            echo "ship=$1" >> "$GITHUB_OUTPUT"
+            echo "arcade-build: $2" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          [ "$EVENT" = push ] || decide true "building: not a push ($EVENT)"
+          [ "$FORCED" != true ] || decide true "building: force push"
+
+          # What the box would download now. Anything odd (no release yet, a
+          # publish that stopped half way) means build.
+          assets=$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name') \
+            || decide true "building: could not read $tag"
+          sums=$(gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS --output -) \
+            || decide true "building: could not read SHA256SUMS of $tag"
+          tarball=$(grep -xE 'flynnos-aarch64-linux-[0-9a-f]+\.tar\.gz' <<< "$assets" || true)
+          [ -n "$tarball" ] && [ "$(awk 'NF==2 {print $2}' <<< "$sums")" = "$tarball" ] \
+            || decide true "building: $tag is not one complete build"
+          short=${tarball#flynnos-aarch64-linux-}
+          short=${short%.tar.gz}
+          held=$(git rev-parse -q --verify "$short^{commit}") \
+            || decide true "building: the published commit $short is unknown here"
+          [ "$held" != "$SHA" ] || decide true "building: a re-run of the published commit"
+          git merge-base --is-ancestor "$held" "$SHA" \
+            || decide true "building: the published commit $short is not behind this one"
+
+          # Every path of every commit since then. Listed here are the paths
+          # that do NOT ship; anything else, new folders included, does.
+          changed=$(git log --no-renames --diff-merges=first-parent --name-only --format= "$held..$SHA")
+          while IFS= read -r f; do
+            case "$f" in
+              "") continue ;;
+              # GEM pages are compiled into the binaries
+              docs/gem/* | .github/workflows/arcade-build.yml) ;;
+              docs/* | .github/* | addons/* | apps/* | arcade/* | ci/* | dashboards/*) continue ;;
+              extension/* | fuzz/* | plugins/* | skills/*) continue ;;
+              repository.yaml | deny.toml | NOTICE) continue ;;
+              */*)
+                # a release build compiles no tests/ folder, unless the
+                # crate's own src/ includes a file from it
+                if [[ "$f" =~ ^((crates|tools)/[^/]+)/tests/ ]] \
+                  && ! grep -rqF '../tests/' "${BASH_REMATCH[1]}/src"; then
+                  continue
+                fi ;;
+              *.md) continue ;;
+            esac
+            decide true "building: $f changed since $short"
+          done <<< "$changed"
+          decide false "skipped: nothing that ships changed since $short, the build on $tag"
+
   build:
     name: build (aarch64-unknown-linux-gnu)
+    needs: changes
+    # skipped here means trixie-check and publish are skipped too
+    if: ${{ needs.changes.outputs.ship == 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     concurrency:
@@ -496,7 +585,7 @@ jobs:
         run: |
           set -euo pipefail
           tag=arcade-latest
-          notes="Rolling ARCADE build of commit $SHA. Replaced on every push to main. Install with scripts/arcade-update.sh."
+          notes="Rolling ARCADE build of commit $SHA. Replaced when something that ships changes on main. Install with scripts/arcade-update.sh."
           say() { echo "publish: $*"; }
 
           # The build the release holds now (from its tarball name), if any.
