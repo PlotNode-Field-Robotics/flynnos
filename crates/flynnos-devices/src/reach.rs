@@ -266,7 +266,7 @@ impl Carry for SystemCarry {
     }
 
     fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<Raw, String> {
-        let ssh = crate::ca::tool_path("ssh").map_err(|e| e.to_string())?;
+        let ssh = crate::tools::tool_path("ssh")?;
         let mut child = Command::new(ssh)
             .args(args)
             .stdin(Stdio::piped())
@@ -339,12 +339,12 @@ impl Reach {
     /// Open `dir`, making the key on the first start. The private key is
     /// written by `ssh-keygen` and only ever read by `ssh`.
     pub fn open(dir: &Path) -> Result<Reach, String> {
-        crate::ca::check_tools().map_err(|e| e.to_string())?;
+        crate::tools::check_tools()?;
         private_dir(dir)?;
         private_dir(&dir.join("known"))?;
         let key = dir.join("id");
         if !key.exists() {
-            let keygen = crate::ca::tool_path("ssh-keygen").map_err(|e| e.to_string())?;
+            let keygen = crate::tools::tool_path("ssh-keygen")?;
             let out = Command::new(keygen)
                 .args(["-q", "-t", "ed25519", "-N", "", "-C", "flynnos", "-f"])
                 .arg(&key)

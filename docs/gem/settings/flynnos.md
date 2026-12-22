@@ -27,10 +27,8 @@ time_zone = "America/Phoenix"
 level = "info"
 
 [[device]]
-id = "nuc"
-plugin = "linux-host"
-[device.ssh]
-host = "nuc.lan.example"
+id = "arcade"
+plugin = "arcade"
 
 [connectors.arcade]
 host = "flynnos@server.example"
@@ -91,10 +89,8 @@ The devices FlynnOS looks after, as `[[device]]` tables with the same keys as in
 
 ```toml
 [[device]]
-id = "nuc"
-plugin = "linux-host"
-[device.ssh]
-host = "nuc.lan.example"
+id = "arcade"
+plugin = "arcade"
 ```
 
 ### portal

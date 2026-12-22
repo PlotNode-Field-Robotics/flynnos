@@ -29,7 +29,7 @@ Use this when ARCADE's data is lost or damaged, when moving FlynnOS to a new box
 6. **Start the service:** `sudo flynnosd install` (first time or after a re-install) or `sudo systemctl start flynnosd`. Check `flynnosd status`.
 7. **Re-create what a backup never holds:**
    - set the remote-access PIN again (`flynnosd grants set-pin`) and re-approve clients if remote MCP is on;
-   - re-add device credentials (`flynnosd secrets add ...`) and, if used, `flynnosd ca init`;
+   - re-add device credentials (`flynnosd secrets add ...`);
    - re-apply config from the last good generation (`flynnos rollback N` or `flynnos apply`; `docs/design/config.md`).
 8. **Check:** `get @system` and `brief` through MCP answer; a known ticket (for example the newest one in the export's day) exists; if you know the ledger head at backup time, it matches. PORTAL reconnects by itself.
 9. **Keep the old data dir** for a week, then remove it with Flynn's okay (it may hold writes newer than the backup; compare before discarding).

@@ -8,7 +8,7 @@ use serde_json::Value;
 pub enum Door {
     /// The device's own API, MCP server or MQTT broker.
     Native,
-    /// ssh with a short-lived certificate: repairs, updates, logs.
+    /// ssh: repairs, updates, logs.
     Ssh,
     /// This box itself (the `arcade` plugin): fixed programs run by the
     /// service, no network. Always configured.

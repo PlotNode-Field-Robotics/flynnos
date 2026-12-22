@@ -76,7 +76,6 @@ const HOSTS: &[(&str, &str, &str)] = &[
         "flynnosd export",
         "Export, import and check the data",
     ),
-    ("command", "flynnosd ca", "The Portal's own certificates"),
     ("command", "flynnosd grants", "Which apps may connect"),
     ("command", "flynnosd owner", "Things only the owner may do"),
     (
@@ -214,7 +213,6 @@ fn command(id: &str) -> &'static str {
         "flynnosd" => match word {
             "install" | "uninstall" | "--user" | "--no-start" => "flynnosd install",
             "export" | "import" | "verify" | "--sha256" => "flynnosd export",
-            "ca" => "flynnosd ca",
             "grants" | "--scopes" | "--label" | "--all" => "flynnosd grants",
             "owner" | "--recovery" | "--keep-other-passkeys" => "flynnosd owner",
             "secrets" | "--kind" | "--generate" => "flynnosd secrets",

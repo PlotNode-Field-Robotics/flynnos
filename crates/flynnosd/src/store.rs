@@ -20,7 +20,7 @@ pub const LEDGER_LOCK: &str = "disc.seg.lock";
 /// The remote MCP grant store and owner PIN hash (`flynnos-auth`). Secrets'
 /// hashes: never exported, never imported, left out of backups.
 pub const AUTH_DIR: &str = "auth";
-/// Device secrets, the SSH CA key and the connection sockets
+/// Device secrets and the service's own SSH key
 /// (docs/design/devices.md). Never exported, never imported, left out of
 /// backups: a secret that leaves ARCADE is rotated, not restored.
 pub const SECRETS_DIR: &str = "secrets";
