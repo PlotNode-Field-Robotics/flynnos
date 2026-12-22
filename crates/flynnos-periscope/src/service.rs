@@ -539,7 +539,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             &mut reload,
         );
         // the ledger writes waiting (none unless `[ledger]` is set)
-        crate::deliver::turn(cfg, &mut session, now_ms());
+        crate::deliver::turn(cfg, &mut p, &mut session, now_ms());
         wait(cfg, start, next, &rx, &mut slots);
     }
 }
@@ -892,7 +892,11 @@ mod tests {
         );
         assert_eq!(next, 60);
         let sent = &http.inner().sent;
-        assert_eq!(sent.len(), 10, "five lists for each of the two repos");
+        assert_eq!(
+            sent.len(),
+            14,
+            "six lists and the workflow list for each of the two repos"
+        );
         for (owner, tok) in sent {
             let want = if owner == ORG {
                 "tok-SYNTHETIC-ORG"
@@ -1185,9 +1189,9 @@ mod tests {
 
     #[test]
     fn drifted_tokens_stay_within_the_hourly_cap() {
-        // 15 repositories, 3 owners, every 70 s: the lists alone are near
+        // 15 repositories, 3 owners, every 85 s: the lists alone are near
         // the cap; a whole job budget per poll per token would pass it
-        let (sent, _) = drifted(15, 70, "drift-tight");
+        let (sent, _) = drifted(15, 85, "drift-tight");
         assert!(
             sent as u64 <= crate::config::MAX_REQUESTS_PER_HOUR,
             "{sent}"

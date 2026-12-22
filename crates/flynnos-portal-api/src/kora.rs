@@ -9,9 +9,14 @@
 //! * `GET /api/v1/kora/grants`: watcher grants (FT-821), waiting ones first,
 //!   each with its watcher, named subjects, scopes and whole fingerprint.
 //!   Read only: a grant is accepted at the box (`owner kora grant accept`).
+//! * `GET /api/v1/kora/unexplained` (FT-1360): per device, the error lines no
+//!   playbook explains (count, first and last seen, a sample, what a full
+//!   table dropped); Critical first. They are not incidents.
 //! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note"}`:
 //!   mark a would-have `agreed`, `wrong` or `noise`, or an incident or
-//!   would-have `missed`.
+//!   would-have `missed`. A mark made here is Flynn's (the signed-in person);
+//!   an agent scores through the MCP (`kora_score`, `kora_miss`, FT-1363),
+//!   its marks show apart (`score.who`) and Flynn's mark on a row wins.
 //!
 //! Same gate as every other `/api/v1` route (a signed-in person; an agent
 //! token is refused), `no-store`, parameters checked by shape before the
@@ -36,8 +41,8 @@ pub trait KoraSource: Send + Sync + 'static {
     /// `grants`)
     /// with its checked parameters. `None` when there is no such view.
     fn view(&self, what: &str, params: &BTreeMap<String, String>) -> Option<Value>;
-    /// Record one mark; `by` names who marked it. An error is a short
-    /// reason for a 400.
+    /// Record one mark as Flynn (this route is for a signed-in person);
+    /// `by` names the session. An error is a short reason for a 400.
     fn score(
         &self,
         ns: &str,
@@ -48,7 +53,14 @@ pub trait KoraSource: Send + Sync + 'static {
     ) -> Result<Value, String>;
 }
 
-const VIEWS: [&str; 5] = ["health", "incidents", "would-haves", "scorecard", "grants"];
+const VIEWS: [&str; 6] = [
+    "health",
+    "incidents",
+    "would-haves",
+    "scorecard",
+    "grants",
+    "unexplained",
+];
 const PARAMS: [&str; 8] = [
     "ns", "open", "limit", "device", "day", "playbook", "unscored", "days",
 ];

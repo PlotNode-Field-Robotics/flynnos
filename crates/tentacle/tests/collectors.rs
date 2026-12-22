@@ -2001,6 +2001,8 @@ fn the_example_config_documents_warn_only_apps_and_journal_lines_follow_it() {
             "MESSAGE": msg,
             "PRIORITY": "3",
             "CONTAINER_NAME": "example-app-one",
+            "_COMM": "dockerd",
+            "_SYSTEMD_UNIT": "docker.service",
             "SYSLOG_IDENTIFIER": "example-app-one",
             "_TRANSPORT": "journal",
             "__REALTIME_TIMESTAMP": "1767323045000000",
@@ -2356,7 +2358,7 @@ fn the_ha_app_config_script_and_journal_drop_the_health_checks_ssh_closes() {
     let entry = |ident: &str, message_json: &str, n: u32| {
         format!(
             "{{\"MESSAGE\":{message_json},\"PRIORITY\":\"3\",\"SYSLOG_IDENTIFIER\":\"{ident}\",\
-             \"CONTAINER_NAME\":\"{ident}\",\"_SYSTEMD_UNIT\":\"docker.service\",\"_PID\":\"646\",\
+             \"CONTAINER_NAME\":\"{ident}\",\"_COMM\":\"dockerd\",\"_SYSTEMD_UNIT\":\"docker.service\",\"_PID\":\"646\",\
              \"_TRANSPORT\":\"journal\",\"__CURSOR\":\"s=1;i={n}\",\"__REALTIME_TIMESTAMP\":\"1767323045000000\"}}"
         )
     };

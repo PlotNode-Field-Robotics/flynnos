@@ -43,6 +43,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
+use super::rollup::{Rollup, RollupLine};
 use super::{Collector, Sink, cut};
 use crate::util::now_ms;
 
@@ -87,6 +88,69 @@ pub const PREDICATE: &str = concat!(
     " OR ((process == \"sudo\" OR process == \"sshd\" OR process == \"loginwindow\")",
     " AND (eventMessage CONTAINS[c] \"fail\" OR eventMessage CONTAINS[c] \"incorrect\"))",
 );
+
+/// How long the quiet rules count before one summary line (seconds).
+pub const QUIET_WINDOW_S: u64 = 300;
+
+/// The Apple daemons whose own sandbox denials are known chatter on a
+/// Mac in daily use (seen on a real MacBook: thousands a day, never a
+/// problem). A denial from any other process stays.
+const CHATTY_SANDBOX_DAEMONS: &[&str] = &["contactsd", "imagent", "duetexpertd"];
+
+/// The quiet rules for the Mac's sleep and sandbox chatter (FT-1377), as
+/// roll-up rules: each matching line is **counted** and one summary event
+/// per window says how many came ([`Rollup`]), so nothing is dropped
+/// unseen. Only these are taken:
+/// - `powerd` assertion bookkeeping ("Process X Created/Released ...
+///   Assertion ...") and "Cancelling notification display wake";
+/// - a sandbox denial from one of [`CHATTY_SANDBOX_DAEMONS`] for a
+///   `mach-lookup` of a `com.apple.*` service, or a
+///   `user-preference-read/write` of a `com.apple.*` domain, with or
+///   without the kernel's "N duplicate report(s) for" prefix.
+///
+/// Real sleep and wake lines ("Entering Sleep", the wake reason, the
+/// shutdown cause), every other sandbox denial (another process, another
+/// operation, a `forbidden-exec-sugid`) and any line that mentions a
+/// failure ([`super::quiet::NEVER_DROP`]) are not taken.
+pub fn quiet_rules() -> Vec<RollupLine> {
+    let mut v = Vec::new();
+    for (name, msg) in [
+        ("mac power assertions", "Process * Created *Assertion *"),
+        ("mac power assertions", "Process * Released *Assertion *"),
+        (
+            "mac power assertions",
+            "Cancelling notification display wake*",
+        ),
+    ] {
+        v.push(RollupLine {
+            name: name.into(),
+            identifier: "powerd".into(),
+            message: msg.into(),
+            upto: Severity::Notice,
+            level: Severity::Info,
+        });
+    }
+    for d in CHATTY_SANDBOX_DAEMONS {
+        for op in [
+            "mach-lookup com.apple.*",
+            "user-preference-read com.apple.*",
+            "user-preference-write com.apple.*",
+        ] {
+            for pre in ["", "* duplicate report* for "] {
+                v.push(RollupLine {
+                    name: "mac sandbox denials".into(),
+                    identifier: "kernel".into(),
+                    message: format!("{pre}Sandbox: {d}(*) deny(1) {op}"),
+                    // The kernel logs these at error, which the oslog
+                    // collector reads as a warning.
+                    upto: Severity::Warning,
+                    level: Severity::Info,
+                });
+            }
+        }
+    }
+    v
+}
 
 /// The root job's command line: Apple's `log`, nothing else.
 pub fn argv(predicate: &str) -> Vec<String> {
@@ -544,6 +608,8 @@ impl Tailer {
 pub struct Oslog {
     tailer: Tailer,
     interval: Duration,
+    /// Sleep and sandbox chatter, counted into summaries (FT-1377).
+    rollup: Rollup,
 }
 
 impl Oslog {
@@ -552,7 +618,15 @@ impl Oslog {
         Oslog {
             tailer: Tailer::new(path, cursor),
             interval,
+            rollup: Rollup::new(quiet_rules(), false, QUIET_WINDOW_S),
         }
+    }
+}
+
+/// Emit the quiet rules' summaries when their window is over (or `force`).
+fn flush_quiet(rollup: &mut Rollup, sink: &mut Sink, force: bool) {
+    for e in rollup.flush(sink.device(), now_ms(), force) {
+        sink.emit(e.with_field("os", "macos"));
     }
 }
 
@@ -564,6 +638,7 @@ impl Collector for Oslog {
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
         loop {
             if sink.stopped() {
+                flush_quiet(&mut self.rollup, sink, true);
                 return Ok(());
             }
             let p = self
@@ -575,9 +650,13 @@ impl Collector for Oslog {
             }
             for line in &p.lines {
                 if let Some(e) = parse_line(sink.device(), line) {
+                    if self.rollup.add(&e, now_ms()) {
+                        continue;
+                    }
                     sink.emit(e);
                 }
             }
+            flush_quiet(&mut self.rollup, sink, false);
             if p.skipped > 0 {
                 let device = sink.device().to_string();
                 sink.emit(
@@ -598,6 +677,7 @@ impl Collector for Oslog {
             // The lines are handed on: now save the position.
             self.tailer.commit();
             if !p.more && !sink.sleep(self.interval) {
+                flush_quiet(&mut self.rollup, sink, true);
                 return Ok(());
             }
         }
