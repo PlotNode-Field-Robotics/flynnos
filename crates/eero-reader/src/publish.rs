@@ -251,9 +251,16 @@ impl<S: Sink> Publisher<S> {
         fresh: bool,
         generation: u64,
     ) {
-        self.sink.publish(READER_TOPIC, "online", true);
-        let data = if fresh { "online" } else { "offline" };
-        self.sink.publish(STATUS_TOPIC, data, true);
+        // nothing runs on a stop, crash or power cut, so the data topic can
+        // still be retained `online`: take it offline before the reader is
+        // online again, or old values would show as live for a moment
+        if fresh {
+            self.sink.publish(READER_TOPIC, "online", true);
+            self.sink.publish(STATUS_TOPIC, "online", true);
+        } else {
+            self.sink.publish(STATUS_TOPIC, "offline", true);
+            self.sink.publish(READER_TOPIC, "online", true);
+        }
         if self.reader_generation != Some(generation) {
             for (t, c) in self.reader_entities() {
                 self.sink.publish(&t, &c.to_string(), true);
@@ -813,6 +820,39 @@ pub mod tests {
         p.goodbye();
         assert_eq!(p.sink().find(STATUS_TOPIC), Some("offline"));
         assert_eq!(p.sink().find(READER_TOPIC), Some("offline"));
+    }
+
+    fn availability_order(fresh: bool) -> Vec<(String, String)> {
+        let mut p = publisher(ClientMode::All);
+        p.publish_reader(ReaderState::CloudError, None, fresh, 1);
+        p.sink()
+            .0
+            .iter()
+            .filter(|(t, _, _)| t == STATUS_TOPIC || t == READER_TOPIC)
+            .map(|(t, c, _)| (t.clone(), c.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn stale_data_goes_offline_before_the_reader_says_online() {
+        assert_eq!(
+            availability_order(false),
+            [
+                (STATUS_TOPIC.to_string(), "offline".to_string()),
+                (READER_TOPIC.to_string(), "online".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fresh_data_keeps_the_reader_online_first() {
+        assert_eq!(
+            availability_order(true),
+            [
+                (READER_TOPIC.to_string(), "online".to_string()),
+                (STATUS_TOPIC.to_string(), "online".to_string()),
+            ]
+        );
     }
 
     #[test]
