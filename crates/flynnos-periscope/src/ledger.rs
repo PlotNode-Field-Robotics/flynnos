@@ -71,6 +71,10 @@ pub enum Write {
     /// A scheduled job that was told bad ran well again: comment on its open
     /// ticket (nothing when there is none, or it is closed).
     SchedGreen { repo: String, workflow: String },
+    /// A scheduled job that was told bad has no schedule any more (FT-1428):
+    /// comment once on its open ticket (nothing when there is none, or it is
+    /// closed). Never makes or reopens a ticket.
+    SchedStopped { repo: String, workflow: String },
 }
 
 /// The tags of a scheduled job's ticket (all in use already: a new tag needs
@@ -181,6 +185,10 @@ pub fn sched_bad_comment(bad_in_row: u32, since_ms: i64, missing: bool, url: &st
     }
 }
 
+/// The comment a scheduled job's ticket gets when its workflow loses its
+/// schedule.
+pub const SCHED_STOPPED_COMMENT: &str = "This job no longer has a schedule; PERISCOPE stopped watching it. Its workflow file on the default branch has no `schedule:` trigger, so no run can be late (observed on GitHub by PERISCOPE). Close this ticket when you are sure nothing else is wrong; PERISCOPE never closes it.";
+
 /// The comment a scheduled job's ticket gets when it runs well again.
 pub const SCHED_GREEN_COMMENT: &str = "The scheduled job ran well again (observed on GitHub by PERISCOPE). Close this ticket when you are sure it is fixed; PERISCOPE never closes it.";
 
@@ -197,7 +205,7 @@ impl Write {
             Write::Link { ticket, .. } | Write::Comment { ticket, .. } | Write::Move { ticket } => {
                 Some(ticket)
             }
-            Write::SchedBad { .. } | Write::SchedGreen { .. } => None,
+            Write::SchedBad { .. } | Write::SchedGreen { .. } | Write::SchedStopped { .. } => None,
         }
     }
 
@@ -221,6 +229,9 @@ impl Write {
                         "bad": bad_in_row, "run_since": since_ms, "missing": missing, "url": url}),
             Write::SchedGreen { repo, workflow } => {
                 json!({"w": "sched_green", "repo": repo, "workflow": workflow})
+            }
+            Write::SchedStopped { repo, workflow } => {
+                json!({"w": "sched_stopped", "repo": repo, "workflow": workflow})
             }
         }
     }
@@ -257,6 +268,10 @@ impl Write {
             "sched_green" => {
                 let (repo, workflow) = sched()?;
                 return Some(Write::SchedGreen { repo, workflow });
+            }
+            "sched_stopped" => {
+                let (repo, workflow) = sched()?;
+                return Some(Write::SchedStopped { repo, workflow });
             }
             _ => {}
         }
@@ -436,6 +451,13 @@ pub fn writes_for(
             EventKind::SchedGreen { workflow } => out.push((
                 format!("sched:{}", e.key()),
                 Write::SchedGreen {
+                    repo: e.repo.clone(),
+                    workflow: workflow.clone(),
+                },
+            )),
+            EventKind::SchedStopped { workflow } => out.push((
+                format!("sched:{}", e.key()),
+                Write::SchedStopped {
                     repo: e.repo.clone(),
                     workflow: workflow.clone(),
                 },
