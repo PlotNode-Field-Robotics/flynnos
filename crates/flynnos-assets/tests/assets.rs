@@ -386,6 +386,25 @@ fn two_add_meters_on_one_asset_in_one_plan_keep_both() {
     assert_eq!(t.computed(&a)["meters"]["odometer"]["value"], json!(5));
 }
 
+/// FT-1584: an add_meter after an unset in the same plan starts a new list.
+#[test]
+fn add_meter_after_an_unset_holds_only_the_new_meter() {
+    let t = boot();
+    let o = t.owner();
+    let a = t.kia();
+    t.run(
+        &o,
+        json!([
+            {"op":"update","id":a,"expected_version":t.v(&a),"unset":["meter_defs"]},
+            {"op":"add_meter","id":a,"name":"cycles","unit":"h","kind":"counter"}
+        ]),
+    );
+    assert_eq!(
+        t.item(&a).fields["meter_defs"],
+        json!([{"name":"cycles","unit":"h","kind":"counter"}])
+    );
+}
+
 /// FT-1587: the counter check reads a bare date in the home zone.
 #[test]
 fn an_older_reading_before_a_bare_date_is_accepted_at_home() {

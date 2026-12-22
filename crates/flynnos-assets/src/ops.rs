@@ -151,7 +151,7 @@ fn is_op(o: &Value, name: &str) -> bool {
 }
 
 /// `defs` after the batch's earlier updates of the item `id`: the last one
-/// that set `meter_defs` wins.
+/// that set or unset `meter_defs` wins.
 fn after_updates(ctx: &OpCtx<'_>, id: &str, mut defs: Vec<Value>) -> Vec<Value> {
     for o in ctx.done {
         if is_op(o, "update")
@@ -159,12 +159,16 @@ fn after_updates(ctx: &OpCtx<'_>, id: &str, mut defs: Vec<Value>) -> Vec<Value> 
                 .and_then(Value::as_str)
                 // a `$handle` is matched as written; an item id in any case
                 .is_some_and(|x| x == id || (!id.starts_with('$') && x.eq_ignore_ascii_case(id)))
-            && let Some(d) = o
-                .get("set")
-                .and_then(|f| f.get("meter_defs"))
-                .and_then(Value::as_array)
         {
-            defs = d.clone();
+            if let Some(d) = o.get("set").and_then(|f| f.get("meter_defs")) {
+                defs = d.as_array().cloned().unwrap_or_default();
+            }
+            if o.get("unset")
+                .and_then(Value::as_array)
+                .is_some_and(|u| u.iter().any(|k| k == "meter_defs"))
+            {
+                defs.clear();
+            }
         }
     }
     defs
