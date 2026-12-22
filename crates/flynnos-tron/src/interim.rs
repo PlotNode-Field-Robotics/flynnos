@@ -1974,6 +1974,27 @@ where
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
+            // FT-1245: a for_each template of a close, reopen or update takes
+            // the reason (one for the whole for_each) and the note (one comment
+            // per value), as the plain op does
+            let mut template_note: Option<Value> = None;
+            if op.get("op").and_then(Value::as_str) == Some("for_each")
+                && let Some(o) = op.as_object_mut()
+                && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
+            {
+                let reason = t.remove("reason");
+                if matches!(
+                    t.get("op").and_then(Value::as_str),
+                    Some("close" | "reopen" | "update")
+                ) {
+                    template_note = t.remove("note");
+                }
+                if let Some(r) = reason
+                    && !o.contains_key("reason")
+                {
+                    o.insert("reason".into(), r);
+                }
+            }
             if let Some(o) = op.as_object_mut()
                 && let Some(r) = o.remove("reason")
             {
@@ -2068,6 +2089,59 @@ where
                                     p.message = p.message.replacen("body", "note", 1);
                                 }
                                 problems.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(note) = template_note {
+                let tmpl_id = op
+                    .get("template")
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let values = op
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let np = format!("{path}/template/note");
+                match tmpl_id {
+                    None => problems.push(
+                        Problem::new(
+                            np,
+                            "invalid_argument",
+                            "note goes on a close or update of one item by id",
+                        )
+                        .fix("send one comment op per item beside the ops instead"),
+                    ),
+                    Some(tid) if tid.starts_with('$') => problems.push(Problem::new(
+                        np,
+                        "invalid_argument",
+                        "note on a template of an item made in this plan: it has no id to comment on until the apply",
+                    )),
+                    Some(tid) => {
+                        for (k, val) in values.iter().enumerate() {
+                            let sval = match val {
+                                Value::String(s) => s.clone(),
+                                Value::Number(n) => n.to_string(),
+                                _ => continue, // the planner names a bad value
+                            };
+                            let id = flynnos_items::plan::subst_template(&Value::String(tid.clone()), k + 1, &sval);
+                            let body = flynnos_items::plan::subst_template(&note, k + 1, &sval);
+                            let c = json!({"op": "comment", "id": id, "body": body});
+                            match self.comment_op(&c, &path) {
+                                Ok(c) => {
+                                    comments.push(c);
+                                    comment_paths.push(np.clone());
+                                }
+                                Err(mut p) => {
+                                    if p.path.ends_with("/body") {
+                                        p.path = np.clone();
+                                        p.message = p.message.replacen("body", "note", 1);
+                                    }
+                                    problems.push(p);
+                                }
                             }
                         }
                     }

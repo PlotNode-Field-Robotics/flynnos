@@ -1156,7 +1156,7 @@ fn handoffs_and_loops() {
         &t,
         &agent(),
         json!([
-            {"op":"create","kind":"handoff","fields":{"objective":"carry on","receiver":"any"}},
+            {"op":"create","kind":"handoff","fields":{"objective":"carry on","remaining":["x"],"receiver":"any"}},
             {"op":"create","kind":"open_loop","fields":{"text":"owed"}}
         ]),
     ));
@@ -1594,7 +1594,7 @@ fn a_handoff_can_be_about_its_ticket() {
         &agent(),
         json!([
             {"op":"create","kind":"task","as":"$t","fields":{"subject":"the work","status":"doing"}},
-            {"op":"create","kind":"handoff","as":"$h","fields":{"objective":"carry on","receiver":"any"}},
+            {"op":"create","kind":"handoff","as":"$h","fields":{"objective":"carry on","remaining":["x"],"receiver":"any"}},
             {"op":"link","from":"$h","type":"about","to":"$t"}
         ]),
     ));
@@ -1605,7 +1605,7 @@ fn a_handoff_can_be_about_its_ticket() {
     let c2 = ok(run(
         &t,
         &agent(),
-        json!([{"op":"create","kind":"handoff","fields":{"objective":"again","receiver":"any"}}]),
+        json!([{"op":"create","kind":"handoff","fields":{"objective":"again","remaining":["x"],"receiver":"any"}}]),
     ));
     let h2 = flynnos_items::ids::display(c2.created[0].0);
     ok(run(

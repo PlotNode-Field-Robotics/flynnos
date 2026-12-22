@@ -146,7 +146,7 @@ Groups: `backlog`, `todo`, `active`, `waiting`, `done`, `canceled`. `close` move
 | Kind | Statuses (group) | Extra fields |
 |---|---|---|
 | `idea` | new(backlog), exploring(active), parked(waiting), promoted(done), dropped(canceled) | none (F-011 #1); can't have children |
-| `task` | backlog, todo, doing(active), waiting, done, canceled | none |
+| `task` | backlog, todo, doing(active), review(active), waiting, done, canceled | none |
 | `chore` | todo, doing(active), done, skipped(canceled) | none |
 | `errand` | todo, done, canceled | none |
 | `maintenance` | todo, scheduled(todo), doing(active), waiting_parts(waiting), done, skipped(canceled) | `parts` TextList, `cost` Money; requires `about` → asset |

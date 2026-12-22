@@ -3473,7 +3473,12 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
                 k,
             )
         })
-        .filter(|(d, _)| *d <= 2 && *d < low.chars().count().max(3))
+        // FT-953: two edits is a guess only for a longer word (status is not
+        // a misspelt stages)
+        .filter(|(d, _)| {
+            let n = low.chars().count();
+            *d <= if n >= 7 { 2 } else { 1 } && *d < n.max(3)
+        })
         .min_by_key(|(d, k)| (*d, (*k).clone()))
         .map(|(_, k)| k.clone())
 }

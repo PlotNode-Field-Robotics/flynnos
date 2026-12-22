@@ -1,8 +1,8 @@
 ---
 id: task
 kind: item-kind
-summary: One job to do, the everyday ticket, with the fields every ticket has and six statuses
-spec_hash: 023f045635e4351f
+summary: One job to do, the everyday ticket, with the fields every ticket has and seven statuses
+spec_hash: 6b52d5703588a2b3
 ---
 
 # task
@@ -16,7 +16,7 @@ A task has only the fields every ticket has. Only `subject` is required.
 | Field | What goes in it |
 |---|---|
 | `subject` | One line, at most 80 characters. Put the rest in `body`. |
-| `status` | One of the six below. A new task starts at `backlog`. |
+| `status` | One of the seven below. A new task starts at `backlog`. |
 | `category` | A code from `@categories`: an area, or `area.sub`. Default `unsorted`. |
 | `tags` | Up to 20 short labels. |
 | `priority` | `none` (the default), `low`, `normal`, `high` or `urgent`. |
@@ -43,7 +43,7 @@ A task has only the fields every ticket has. Only `subject` is required.
 
 ## Statuses
 
-`backlog` and `todo` are not started. `doing` is work in progress. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small task can go straight from `backlog` to `done`. Change an open status with `update`. Finish a task with `close`, and bring it back with `reopen`, which puts it back at the status it had before the close (`todo` when it was `waiting`), or the open status you name.
+`backlog` and `todo` are not started. `doing` is work in progress, and `review` is work done and waiting to be checked. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small task can go straight from `backlog` to `done`. Change an open status with `update`. Finish a task with `close`, and bring it back with `reopen`, which puts it back at the status it had before the close (`todo` when it was `waiting`), or the open status you name.
 
 ### backlog
 <!-- gem: status/task.backlog | d40ae8cffba064df -->
@@ -59,6 +59,11 @@ Planned, and nobody has started it. A task is ready to pick up while it is `todo
 <!-- gem: status/task.doing | 3354a58e657b9074 -->
 
 Someone is working on it now. It counts as work in progress.
+
+### review
+<!-- gem: status/task.review | c49b7367557b2da8 -->
+
+The work is done and someone is checking it, as on a build or a bug. It counts as work in progress, so a bulk move of mixed tickets to review needs no sorting by kind.
 
 ### waiting
 <!-- gem: status/task.waiting | 494cda467e55b005 -->
