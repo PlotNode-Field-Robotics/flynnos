@@ -4,7 +4,8 @@
 //! the Proving Ground run the same pack.
 //!
 //! Every playbook starts in `warn` (a few that only record start in
-//! `observe`, and the reboot one in `ask`). Flynn promotes a playbook to
+//! `observe`). The two update playbooks (`reboot_needed`, `security_updates_waiting`)
+//! only report (FT-1440): Kora never installs updates or reboots on her own. Flynn promotes a playbook to
 //! `enforce`, one at a time, from the warn-mode scorecard.
 
 use crate::Error;

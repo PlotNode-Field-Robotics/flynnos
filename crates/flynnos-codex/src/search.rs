@@ -442,7 +442,22 @@ fn snippet(it: &ItemState, words: &[String]) -> Option<String> {
         else {
             continue;
         };
-        let start = pos.saturating_sub(50);
+        let mut start = pos.saturating_sub(50);
+        // FT-953: begin at a word, not in the middle of one
+        if start > 0 && chars[start - 1].is_alphanumeric() {
+            let ahead = chars[start..]
+                .iter()
+                .take(20)
+                .position(|c| !c.is_alphanumeric());
+            if let Some(a) = ahead
+                && start + a < pos
+            {
+                start += a;
+                while start < pos && !chars[start].is_alphanumeric() {
+                    start += 1;
+                }
+            }
+        }
         let s: String = chars[start..]
             .iter()
             .take(160)

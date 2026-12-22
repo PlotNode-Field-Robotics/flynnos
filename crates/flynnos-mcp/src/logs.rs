@@ -341,6 +341,9 @@ where
             "retained": s.retained,
             "unacked": s.unacked,
             "lines": levels_obj(&s.lines),
+            // FT-953: lines counts every line kept since the start; retained
+            // is what is in the ring now, so retained is lines less evicted
+            "lines_note": "lines counts every line kept since the start; retained is the entries still held (lines less evicted)",
             "dropped": s.dropped,
             "evicted": s.evicted,
             "pins_lost": s.pins_lost,

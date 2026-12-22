@@ -997,31 +997,173 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether workflow YAML may have a `schedule` trigger (FT-1428). A text
-/// search, not a YAML parser: comments are cut first, then the answer is yes
-/// if the word `schedule` stands alone anywhere (a key, `on: schedule`,
-/// `on: [push, schedule]`, a `- schedule` item, a flow map). It leans to yes:
-/// a job is only ever dropped when the word is really not there.
+/// Whether workflow YAML may have a `schedule` trigger (FT-1428). A line
+/// scanner, not a YAML parser. Comments, `${{ }}` expressions and quoted text
+/// are cut first (a quoted plain word like `'schedule'` is kept as the bare
+/// word, so a quoted key still counts). Then only a real trigger place counts:
+/// a `schedule:` key under `on:`, an inline `on: schedule`, a flow list or map
+/// (`on: [push, schedule]`, also over several lines), or a `- schedule` item
+/// under `on:`. A `schedule` word in a step name, an `if:` or a description is
+/// not a trigger. Ambiguous trigger forms still lean to yes.
 pub fn yaml_has_schedule(yaml: &str) -> bool {
-    yaml.lines().any(|line| {
-        let mut code = line;
-        let mut prev_space = true;
-        for (i, c) in line.char_indices() {
-            if c == '#' && prev_space {
-                code = &line[..i];
-                break;
-            }
-            prev_space = c.is_whitespace();
+    let mut on_indent: Option<usize> = None;
+    let mut depth: i32 = 0;
+    // a byte order mark is not part of the first key; a lone CR ends a line
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    for raw in yaml.split(['\n', '\r']) {
+        let code = trigger_text(raw);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        // the word on its own, anywhere outside a comment: a key, `on: schedule`,
-        // `on: [push, schedule]`, a `- schedule` item. `on_schedule` is not it.
-        code.match_indices("schedule").any(|(i, w)| {
-            let word = |c: char| c.is_alphanumeric() || c == '_';
-            let before = code[..i].chars().next_back();
-            let after = code[i + w.len()..].chars().next();
-            !before.is_some_and(word) && !after.is_some_and(word)
-        })
+        if depth > 0 {
+            // the rest of a flow list or map opened under `on`
+            if has_word(trimmed, "schedule") {
+                return true;
+            }
+            depth = (depth + flow_delta(trimmed)).max(0);
+            continue;
+        }
+        let indent = code.len() - code.trim_start().len();
+        let item = trimmed == "-" || trimmed.starts_with("- ");
+        if on_indent.is_some_and(|n| indent < n || (indent == n && !item)) {
+            on_indent = None;
+        }
+        let body = trimmed.strip_prefix('-').map_or(trimmed, str::trim);
+        // a flow list or map that opens the line, under `on:`
+        if on_indent.is_some() && body.starts_with(['[', '{']) {
+            if flow_has_schedule(body, &mut depth) {
+                return true;
+            }
+            continue;
+        }
+        match split_key(body) {
+            // `true:` is the key YAML 1.1 reads `on:` as
+            Some(("on" | "true", value)) if !item => {
+                // an anchor or a tag in front of the value is not the value
+                let value = skip_props(value);
+                if value.is_empty() {
+                    on_indent = Some(indent);
+                } else {
+                    on_indent = None;
+                    if flow_has_schedule(value, &mut depth) || value == "schedule" {
+                        return true;
+                    }
+                }
+            }
+            Some((key, value))
+                if on_indent.is_some()
+                    && (key == "schedule" || flow_has_schedule(value, &mut depth)) =>
+            {
+                return true;
+            }
+            None if on_indent.is_some()
+                && (body == "schedule" || flow_has_schedule(body, &mut depth)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `value` without leading anchors (`&a`) and tags (`!t`).
+fn skip_props(mut value: &str) -> &str {
+    while value.starts_with(['&', '!']) {
+        value = value
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim_start());
+    }
+    value
+}
+
+/// A value that opens a flow list or map: whether it names `schedule`, and
+/// `depth` set to the brackets still open at its end.
+fn flow_has_schedule(value: &str, depth: &mut i32) -> bool {
+    if !value.starts_with(['[', '{']) {
+        return false;
+    }
+    *depth = flow_delta(value).max(0);
+    has_word(value, "schedule")
+}
+
+fn flow_delta(s: &str) -> i32 {
+    s.chars().fold(0, |d, c| match c {
+        '[' | '{' => d + 1,
+        ']' | '}' => d - 1,
+        _ => d,
     })
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+/// The word on its own: `on_schedule` and `a-schedule` are not it.
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, w)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + w.len()..].chars().next();
+        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+    })
+}
+
+/// `key: value` split at the first `:` that ends a word (followed by a space
+/// or the end); `None` for a line that is not a key.
+fn split_key(s: &str) -> Option<(&str, &str)> {
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == ':' && it.peek().is_none_or(|&(_, n)| n == ' ' || n == '\t') {
+            return Some((s[..i].trim(), s[i + 1..].trim()));
+        }
+    }
+    None
+}
+
+/// One line with the places a trigger cannot be taken out: a `#` comment, a
+/// `${{ ... }}` expression and quoted text become blanks; a quoted plain word
+/// (`'schedule'`, `"on"`) stays as the bare word. Leading space is kept.
+fn trigger_text(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let prev_open = i == 0 || " \t[{,:-".contains(chars[i - 1]);
+        if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            break;
+        }
+        if c == '$' && chars.get(i + 1) == Some(&'{') && chars.get(i + 2) == Some(&'{') {
+            // an expression: gone to its `}}`, or to the end of the line
+            let mut j = i + 3;
+            while j < chars.len() && !(chars[j] == '}' && chars.get(j + 1) == Some(&'}')) {
+                j += 1;
+            }
+            out.push(' ');
+            i = j + 2;
+            continue;
+        }
+        if (c == '\'' || c == '"') && prev_open {
+            match chars[i + 1..].iter().position(|&q| q == c) {
+                Some(len) => {
+                    let inner: String = chars[i + 1..i + 1 + len].iter().collect();
+                    if !inner.is_empty() && inner.chars().all(is_word_char) {
+                        out.push_str(&inner);
+                    } else {
+                        out.push(' ');
+                    }
+                    i += len + 2;
+                }
+                // never closed: the rest of the line is text
+                None => break,
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// `2026-12-22T05:00:00Z` for ms since the epoch.

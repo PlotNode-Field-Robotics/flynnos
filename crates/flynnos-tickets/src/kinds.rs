@@ -82,6 +82,9 @@ pub const KINDS: &[KindDef] = &[
             ("backlog", Backlog),
             ("todo", Todo),
             ("doing", Active),
+            // FT-1164: builds and bugs have review; a task takes it too, so a
+            // bulk move to "in review" needs no sorting by kind
+            ("review", Active),
             ("waiting", Waiting),
             ("done", Done),
             ("canceled", Canceled),

@@ -1016,7 +1016,11 @@ fn upload_asks_for_previews_and_get_shows_them() {
     assert_eq!(a["preview"]["state"], "ready");
     assert!(a["preview"].get("png").is_none(), "{a}");
     assert!(!g.to_string().contains("iVBOR"));
-    assert!(a["resource_link"].is_string() && a["view"].is_string());
+    assert!(a["blob"].is_string());
+    assert!(
+        a.get("resource_link").is_none() && a.get("view").is_none(),
+        "{a}"
+    );
     // without a source there is no preview field
     let t2 = t_with("nopreviews", true);
     t2.seed();
@@ -1098,11 +1102,13 @@ fn view_takes_the_blob_id_and_rows_carry_their_view_id() {
     let (blob, _) = attach_text(&t, "FT-1", "notes.md", "# Hello\n", 20);
     let hex = blob.trim_start_matches("blob:sha256:").to_owned();
     let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
-    let row_view = g["items"][0]["attachments"][0]["view"]
+    // FT-1050: the row's blob id is the viewer id too
+    let row_blob = g["items"][0]["attachments"][0]["blob"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(row_view, format!("@view/sha256:{hex}"));
+    assert_eq!(row_blob, blob);
+    let row_view = format!("@view/sha256:{hex}");
     for id in [
         row_view.clone(),
         format!("@view/{blob}"),

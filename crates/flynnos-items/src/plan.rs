@@ -2949,6 +2949,13 @@ fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
     }
 }
 
+/// A for_each template piece with `{i}` and `{value}` filled in, the way
+/// the planner does it (FT-1245: the note of a close template is turned
+/// into a comment per value before the planner sees the template).
+pub fn subst_template(v: &Value, i: usize, value: &str) -> Value {
+    subst(v, i, value, "")
+}
+
 /// Expand templates and parse. Returns every problem found. `where` needs
 /// the live state; use [`parse_ops_in`] for that.
 pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Problem>> {

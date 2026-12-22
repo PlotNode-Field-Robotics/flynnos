@@ -90,6 +90,14 @@ while IFS= read -r line; do
             refuse "$id" "$(printf 'Error invalid_argument: 1 problem(s); no plan was made, nothing was written\n%s' '{"error":{"code":"invalid_argument","problems":[{"code":"invalid_argument","message":"comments alone are not a plan op","path":"/ops/0/op"}]}}')"
             continue
           fi
+          # the real door: a status_update body over 4000 characters is refused (FT-1441)
+          if [ "$(jq -r '[.ops[] | select(.kind == "status_update") | (.fields.body // "" | length)] | max // 0' <<< "$args")" -gt 4000 ]; then
+            refuse "$id" "$(printf 'Error invalid_argument: 1 problem(s)\n%s' '{"error":{"problems":[{"message":"body must be at most 4000 characters","path":"/ops/0/fields/body"}]}}')"
+            continue
+          fi
+          if [ -f "$FAKE_DB/refuse_su" ] && [ "$(jq -r '[.ops[] | select(.kind == "status_update")] | length' <<< "$args")" -gt 0 ]; then
+            refuse "$id" "not_permitted: status updates are switched off in this test"; continue
+          fi
           # a subject over 80 characters is refused too
           if [ "$(jq -r '[.ops[] | select(.op == "create") | (.subject // "" | length)] | max // 0' <<< "$args")" -gt 80 ]; then
             refuse "$id" "$(printf 'Error invalid_argument: 1 problem(s)\n%s' '{"error":{"problems":[{"message":"subject is over 80 characters","path":"/ops/0/subject"}]}}')"
@@ -165,7 +173,7 @@ echo "$out"
 [ "$rc" -eq 0 ] || no "night 1 should succeed (rc $rc)"
 [ "$(tickets)" -eq 2 ] || no "a new find should make one ticket each (have $(tickets))"
 [ "$(sus)" -eq 1 ] || no "one status update expected (have $(sus))"
-jq -e '.title == "Forge daily 2026-12-19" and (.body | contains("synthetic daily trends"))' "$w/db"/su/*.json > /dev/null || no "the status update is wrong"
+jq -e '.title == "Forge daily 2026-12-19" and (.body | contains("Round ") and contains("New finds:") and contains("synthetic/forge-repo/actions/runs/4242") and contains("Synthetic problem alpha-key") and (length <= 4000))' "$w/db"/su/*.json > /dev/null || no "the status update is wrong"
 t1=$(grep -l 'alpha-key' "$w/db"/tickets/*.json | head -n 1)
 jq -e '.kind == "bug" and .category == "flynnos.qa" and .priority == "normal" and .parent == "FT-812"
   and (.tags | length >= 2 and index("forge-find") != null)
@@ -604,8 +612,8 @@ grep -q 'status update exists' <<< "$out" || no "the key-reused result line shou
 note 2027-01-25 '["alpha-key"]' "[]"
 printf 'forge-daily-2027-01-25\n' > "$w/db/reused"
 out=$(TODAY=2027-01-25 run 2>&1); rc=$?
-[ "$rc" -ne 0 ] || no "a key-reused refusal with no status update should fail"
-grep -q 'status update FAILED' <<< "$out" && grep -q 'was used before and no status update titled "Forge daily 2027-01-25" exists' <<< "$out" || no "the key-reused failure was not reported clearly"
+[ "$rc" -eq 0 ] || no "a status update that cannot be written must not fail a run whose tickets went in (FT-1441)"
+grep -q 'status update FAILED' <<< "$out" && grep -q 'WARNING: the status update' <<< "$out" && grep -q 'was used before and no status update titled "Forge daily 2027-01-25" exists' <<< "$out" || no "the key-reused failure was not reported clearly"
 [ ! -f "$w/state/su-2027-01-25" ] || no "the daily mark was set after a failed status update"
 rm -f "$w/db/reused"
 
@@ -646,5 +654,98 @@ TODAY=2027-02-05 run > /dev/null 2>&1 || no "the big body night should succeed"
 bl=$(jq -r '.body | length' "$(grep -l 'big-body-key' "$w/db"/tickets/*.json | head -n 1)")
 [ "$bl" -le 3800 ] && [ "$bl" -gt 3700 ] || no "the body is not clamped to 3800 ($bl)"
 grep -q "forge-key: $bigkey" "$(grep -l 'big-body-key' "$w/db"/tickets/*.json | head -n 1)" || no "the clamped body lost the key line"
+
+# FT-1441: 80 finds with long titles: the status update body stays at or under 4000
+# characters, lists the new ones up to a cap, and says "and N more"
+many=$(jq -nc '[range(0; 80) | {key: ("many-key-\(.)"), job: "explain-lab-with-a-long-name", kind: "regression", title: ("Synthetic problem with a very long title " + ("x" * 150) + " \(.)"), detail: "d", run_id: 5, count: 3, of: 5, first_round: "r1", flaky: false}]')
+note 2027-03-01 '["alpha-key"]' "$many"
+sus_before=$(sus)
+out=$(TODAY=2027-03-01 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "80 finds should import (rc $rc): $out"
+[ "$(sus)" -eq $((sus_before + 1)) ] || no "80 finds should make one status update"
+sul=$(jq -r '.body | length' "$w/db/su/"*.json | sort -n | tail -n 1)
+[ "$sul" -le 4000 ] || no "the status update body is over 4000 characters ($sul)"
+sb=$(jq -r 'select(.title == "Forge daily 2027-03-01") | .body' "$w/db/su/"*.json)
+grep -q 'Finds 80: new 80' <<< "$sb" || no "the status update does not count the 80 finds"
+grep -q 'and 70 more (see the digest link)' <<< "$sb" || no "the status update does not cap the list"
+[ "$(grep -c '^- regression' <<< "$sb")" -eq 10 ] || no "the status update should list 10 finds"
+grep -q 'status update made, finds 80, tickets made 80' <<< "$out" || no "the 80-find result line is wrong"
+# a worst case: the longest titles, kinds and jobs the validator allows, 100 finds
+worst=$(jq -nc '[range(0; 100) | {key: ("worst-key-\(.)"), job: ("j" * 80), kind: ("k" * 40), title: ("t" * 200), detail: "d", run_id: 5, count: 99999, of: 99999, first_round: "r1", flaky: true}]')
+note 2027-03-02 '["alpha-key"]' "$worst"
+TODAY=2027-03-02 run > /dev/null 2>&1 || no "100 worst-case finds should import"
+[ "$(jq -r 'select(.title == "Forge daily 2027-03-02") | .body | length' "$w/db/su/"*.json)" -le 4000 ] || no "the worst-case status update is over 4000 characters"
+
+# FT-1441: a status update that cannot be written does not fail the run when the
+# tickets went in; it is logged loudly and retried by the next run
+note 2027-03-03 '["alpha-key"]' "[$(find_of su-fail-key new)]"
+: > "$w/db/refuse_su"
+out=$(TODAY=2027-03-03 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "a refused status update must not fail the run (rc $rc)"
+grep -q 'su-fail-key' "$w/db"/tickets/*.json || no "the ticket was not made when the status update failed"
+grep -q 'status update FAILED' <<< "$out" && grep -q 'WARNING: the status update' <<< "$out" || no "the failed status update was not logged loudly"
+[ ! -f "$w/state/su-2027-03-03" ] || no "the daily mark was set after a failed status update"
+[ -f "$w/state/done-$(rid_of 2027-03-03)" ] || no "the tickets went in, so the digest should be marked done"
+rm "$w/db/refuse_su"
+sus_before=$(sus)
+out=$(TODAY=2027-03-03 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] && [ "$(sus)" -eq $((sus_before + 1)) ] || no "the next run should make the missing status update"
+
+# FT-1441 review: "new" and "no longer open" mean since the last status update, not
+# since the last import. A retry after a refused status update still lists the finds.
+r1=$(find_of retry-key-1 regression)
+r2=$(find_of retry-key-2 new)
+note 2027-03-04 '["retry-key-1","retry-key-2"]' "[$r1,$r2]"
+: > "$w/db/refuse_su"
+out=$(TODAY=2027-03-04 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "retry night: a refused status update must not fail the run"
+[ -f "$w/state/done-$(rid_of 2027-03-04)" ] || no "retry night: the digest should be done (tickets went in)"
+rm "$w/db/refuse_su"
+sus_before=$(sus)
+out=$(TODAY=2027-03-04 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] && [ "$(sus)" -eq $((sus_before + 1)) ] || no "retry night: the retry did not make the status update"
+sb=$(jq -r 'select(.title == "Forge daily 2027-03-04") | .body' "$w/db/su/"*.json)
+grep -q 'Finds 2: new 2' <<< "$sb" && grep -q 'retry-key-1' <<< "$sb" && ! grep -q 'No new finds' <<< "$sb" || no "the retried status update lost its new finds: $sb"
+grep -q 'no longer open 2\.' <<< "$sb" || no "the retried status update lost its 'no longer open' count: $sb"
+# the snapshot moved on: the next day's update (same keys) has no new finds
+note 2027-03-05 '["retry-key-1","retry-key-2"]' "[$r1,$r2]"
+TODAY=2027-03-05 run > /dev/null 2>&1 || no "next day should succeed"
+sb=$(jq -r 'select(.title == "Forge daily 2027-03-05") | .body' "$w/db/su/"*.json)
+grep -q 'No new finds' <<< "$sb" && grep -q 'no longer open 0\.' <<< "$sb" || no "the next day's update should have nothing new: $sb"
+
+# multi-byte titles (CJK and emoji): the body stays at or under 4000 characters and is valid
+cjk=$(jq -nc '[range(0; 12) | {key: ("cjk-key-\(.)"), job: ("工" * 30), kind: "regression", title: (("故障😀" * 50)), detail: "d", run_id: 5, count: 3, of: 5, first_round: "r1", flaky: false}]')
+note 2027-03-06 '["alpha-key"]' "$cjk"
+out=$(TODAY=2027-03-06 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "multi-byte finds should import (rc $rc): $out"
+sl=$(jq -r 'select(.title == "Forge daily 2027-03-06") | .body | length' "$w/db/su/"*.json)
+[ -n "$sl" ] && [ "$sl" -le 4000 ] || no "the multi-byte status update body is over 4000 characters ($sl)"
+jq -e 'select(.title == "Forge daily 2027-03-06") | .body | contains("故障😀") and contains("and 2 more")' "$w/db/su/"*.json > /dev/null || no "the multi-byte status update is wrong"
+
+# an empty or corrupt open_keys or su_keys state file never breaks the status update
+: > "$w/state/open_keys"
+printf '\377\376{{{ not keys\n\n' > "$w/state/su_keys"
+note 2027-03-07 '["alpha-key"]' "[$(find_of corrupt-a new)]"
+out=$(TODAY=2027-03-07 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "corrupt su_keys: should succeed (rc $rc): $out"
+jq -e 'select(.title == "Forge daily 2027-03-07") | .body | contains("corrupt-a")' "$w/db/su/"*.json > /dev/null || no "corrupt su_keys: the update should list the find"
+printf '\377\376{{{ not keys\n' > "$w/state/open_keys"
+: > "$w/state/su_keys"
+note 2027-03-08 '["alpha-key"]' "[$(find_of corrupt-b new)]"
+out=$(TODAY=2027-03-08 run 2>&1); rc=$?
+[ "$rc" -eq 0 ] || no "corrupt open_keys, empty su_keys: should succeed (rc $rc): $out"
+jq -e 'select(.title == "Forge daily 2027-03-08") | .body | contains("corrupt-b")' "$w/db/su/"*.json > /dev/null || no "empty su_keys: the update should list the find"
+
+# a ticket failure and a status update failure together: exit 1, digest not done
+note 2027-03-09 '["alpha-key"]' "[$(find_of both-fail new)]"
+: > "$w/db/refuse"
+out=$(TODAY=2027-03-09 run 2>&1); rc=$?
+[ "$rc" -eq 1 ] || no "both failing should exit 1 (rc $rc)"
+grep -q 'status update FAILED' <<< "$out" && grep -q 'WARNING: the status update' <<< "$out" && grep -q 'failed [1-9]' <<< "$out" || no "both failing: the result line is wrong: $out"
+[ ! -f "$w/state/done-$(rid_of 2027-03-09)" ] || no "both failing: the digest was marked done"
+[ ! -f "$w/state/su-2027-03-09" ] || no "both failing: the daily mark was set"
+rm "$w/db/refuse"
+TODAY=2027-03-09 run > /dev/null 2>&1 || no "both failing: the retry should succeed"
+[ -f "$w/state/done-$(rid_of 2027-03-09)" ] || no "both failing: the retry did not finish"
 
 exit "$fail"

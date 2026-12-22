@@ -324,8 +324,8 @@ fn a_waiting_status_asks_what_it_waits_on() {
     keys(&mut m, "esc");
     select(&mut m, "FT-81"); // a task
     edit_field(&mut m, "status");
-    // todo -> doing -> waiting
-    keys(&mut m, "j j");
+    // todo -> doing -> review -> waiting
+    keys(&mut m, "j j j");
     keys(&mut m, "enter");
     let mv = modal(&m).unwrap();
     assert!(mv.prompt[0][0].text.contains("needs a reason"));

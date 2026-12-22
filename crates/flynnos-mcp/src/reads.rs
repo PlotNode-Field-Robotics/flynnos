@@ -829,6 +829,21 @@ where
         for f in sel.iter().filter(|f| !known.contains(f)) {
             out.push(match near_field(f, &known) {
                 Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
+                // FT-953: several kinds are listed one by one, so a field is
+                // not claimed for a kind that lacks it
+                None if kinds.is_some_and(|k| k.len() > 1) => {
+                    let per: Vec<String> = kinds
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|kd| {
+                            let own = self.scoped_filter_keys(Some(std::slice::from_ref(kd)));
+                            let own: Vec<String> =
+                                own.into_iter().filter(|n| known.contains(n)).collect();
+                            format!("fields of {kd}: {}", own.join(", "))
+                        })
+                        .collect();
+                    format!("unknown field {f}: ignored; {}", per.join("; "))
+                }
                 None => {
                     let of = match kinds {
                         Some(k) if !k.is_empty() => format!("fields of {}", k.join(", ")),
@@ -3473,7 +3488,33 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
                 k,
             )
         })
-        .filter(|(d, _)| *d <= 2 && *d < low.chars().count().max(3))
+        // FT-953: two edits is a guess only for a longer word (status is not
+        // a misspelt stages)
+        .filter(|(d, _)| {
+            let n = low.chars().count();
+            *d <= if n >= 7 { 2 } else { 1 } && *d < n.max(3)
+        })
         .min_by_key(|(d, k)| (*d, (*k).clone()))
         .map(|(_, k)| k.clone())
+}
+
+#[cfg(test)]
+mod b8_near_field_tests {
+    use super::near_field;
+
+    fn known(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// FT-953: a short name is not guessed at two edits; a long one is.
+    #[test]
+    fn status_is_not_a_misspelt_stages_but_a_long_typo_is_suggested() {
+        let k = known(&["stages", "name", "description"]);
+        assert_eq!(near_field("status", &k), None);
+        assert_eq!(near_field("descripton", &k).as_deref(), Some("description"));
+        assert_eq!(
+            near_field("descriptoin", &k).as_deref(),
+            Some("description")
+        );
+    }
 }

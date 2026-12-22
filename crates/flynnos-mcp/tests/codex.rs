@@ -277,6 +277,23 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     assert_eq!(s["fields"]["count"], 1, "{s}");
 }
 
+/// FT-953: a search snippet starts at a word, not inside one.
+#[test]
+fn a_snippet_starts_at_a_word() {
+    let t = boot("snip953");
+    let body = format!("{}needle here", "alphabetical ".repeat(10));
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Words","body":body}}]),
+        "key-apply-snip953",
+    );
+    let s = get(&t, "@codex/search/needle", "full");
+    let snip = s["fields"]["hits"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snip.starts_with("alphabetical") || snip.starts_with("needle"),
+        "{snip}"
+    );
+}
+
 /// FT-942: version rows say when in the home zone too, beside `at`.
 #[test]
 fn version_rows_carry_t_local() {
@@ -342,7 +359,7 @@ fn files_are_listed_once_and_cut_before_the_body() {
     let t = boot("files1050");
     let mut ops = vec![json!({"op":"create","kind":"article","as":"$a","fields":{
         "title":"Photos","body":"word ".repeat(300)}})];
-    for i in 0..6u8 {
+    for i in 0..14u8 {
         let b64 = b64(&[i + 1; 64]);
         let up = t.ok(
             "upload",
@@ -354,13 +371,13 @@ fn files_are_listed_once_and_cut_before_the_body() {
     }
     t.apply(json!(ops), "key-apply-001050");
     let it = get(&t, "CDX-1", "work");
-    assert_eq!(it["attachments"].as_array().map(Vec::len), Some(6), "{it}");
+    assert_eq!(it["attachments"].as_array().map(Vec::len), Some(14), "{it}");
     assert!(it["computed"].get("files").is_none(), "{it}");
     // full lists them once too
     let full = get(&t, "CDX-1", "full");
     assert_eq!(
         full["attachments"].as_array().map(Vec::len),
-        Some(6),
+        Some(14),
         "{full}"
     );
     assert!(full["computed"].get("files").is_none(), "{full}");
@@ -375,7 +392,7 @@ fn files_are_listed_once_and_cut_before_the_body() {
         "{} bytes: {r}",
         r.to_string().len()
     );
-    assert_eq!(it["cut"]["attachments"]["total"], 6, "{r}");
+    assert_eq!(it["cut"]["attachments"]["total"], 14, "{r}");
     // the body is cut only once no file row is left
     if it["cut"].get("body").is_some() {
         assert_eq!(it["cut"]["attachments"]["shown"], 0, "{r}");
@@ -388,7 +405,7 @@ fn files_are_listed_once_and_cut_before_the_body() {
     let it = &r["items"][0];
     assert_eq!(it["fields"]["body"].as_str().unwrap().len(), 1500, "{r}");
     assert!(
-        it["cut"]["attachments"]["shown"].as_u64().unwrap() < 6,
+        it["cut"]["attachments"]["shown"].as_u64().unwrap() < 14,
         "{r}"
     );
 }

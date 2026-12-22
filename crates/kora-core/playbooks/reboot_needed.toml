@@ -6,7 +6,9 @@
 # the tool's own journal identifier, and never from a container (any program can write any journal
 # line, a container can name itself anything). A line that gets through only starts the plan: the
 # confirm check reads the machine's own flag, and nothing acts without it. This is a deliberate,
-# narrow widening of a playbook that can reboot; an independent review checks it (PR text).
+# narrow widening of what starts the plan; an independent review checks it (PR text).
+# FT-1440 (Flynn, 12-22): report only. Kora never reboots any device on her own, ARCADE least of all:
+# the plan records the finding and opens a ticket, and Flynn picks the time. No reboot step here.
 [playbook.reboot_needed]
 match     = { source = ["packages", "journal"], any = [
   { source = "packages", template = "*System restart required*" },
@@ -16,9 +18,9 @@ match     = { source = ["packages", "journal"], any = [
 ] }
 confirm   = ["reboot_required:yes"]
 severity  = "normal"
-explain   = "A reboot is needed to finish updates."
-remedy    = ["reboot_if_needed", "verify:heartbeat_ok"]
-expect    = "the device comes back on the new kernel"
+explain   = "A reboot is needed to finish updates. Kora only reports this; she does not reboot the device. Flynn picks the time."
+remedy    = ["record:reboot_needed"]
+expect    = "Flynn sees the report and reboots when it suits him"
 cooldown  = "1d"
 max_tries = 3
 escalate  = ["ticket:fingerprint"]

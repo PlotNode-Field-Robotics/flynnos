@@ -178,11 +178,10 @@ fn a_marked_photo_is_found_read_filled_as_a_guess_and_cleared() {
     let a = &g["items"][0]["attachments"][0];
     assert_eq!(a["blob"], blob);
     assert_eq!(a["mime"], "image/png");
+    // the row names the hash once; no second copy of it
     assert!(
-        a["resource_link"]
-            .as_str()
-            .unwrap()
-            .starts_with("flynn://blob/sha256:")
+        a.get("resource_link").is_none() && a.get("view").is_none(),
+        "{a}"
     );
 
     // it fills what it read with an ordinary update, then clears the mark

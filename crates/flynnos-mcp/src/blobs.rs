@@ -414,9 +414,10 @@ pub fn attachment_rows(
                 "filename": meta.and_then(|m| m.get("filename")).cloned().unwrap_or(Value::Null),
                 "mime": b.map(|b| b.mime.clone()),
                 "size": b.map(|b| b.size),
-                "resource_link": blob_uri(h),
-                // FT-650: the ready-made viewer id, so nobody builds it
-                "view": format!("@view/sha256:{h}"),
+                // FT-1050: the hash is named once, in `blob`. The resource
+                // link (flynn://blob/sha256:<hex>) and the viewer id
+                // (@view/<blob>) are built from it, and the result still
+                // carries one resource_link content block per file.
             });
             if let Some(c) = meta.and_then(|m| m.get("caption")) {
                 j["caption"] = c.clone();
@@ -428,7 +429,7 @@ pub fn attachment_rows(
                 });
                 // FT-649: a base64 thumbnail inside JSON text is no picture
                 // to a model and only fills its context; the row already
-                // names the file (resource_link) and its viewer (view)
+                // names the file (blob), which is also its viewer id after @view/
                 if let Some(o) = pv.as_object_mut() {
                     o.remove("png");
                 }
@@ -457,13 +458,17 @@ pub fn add_resource_links(r: &mut CallToolResult) {
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            let Some(uri) = a["resource_link"].as_str() else {
+            let Some(hex) = a["blob"]
+                .as_str()
+                .and_then(|b| b.strip_prefix("blob:sha256:"))
+            else {
                 continue;
             };
-            if !seen.insert(uri.to_owned()) {
+            let uri = blob_uri(hex);
+            if !seen.insert(uri.clone()) {
                 continue;
             }
-            let mut res = Resource::new(uri, a["filename"].as_str().unwrap_or("blob"));
+            let mut res = Resource::new(uri.as_str(), a["filename"].as_str().unwrap_or("blob"));
             res.mime_type = a["mime"].as_str().map(str::to_owned);
             res.size = a["size"].as_u64();
             res.description = a["caption"].as_str().map(str::to_owned);

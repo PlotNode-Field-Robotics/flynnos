@@ -248,6 +248,8 @@ pub(crate) fn title_of(it: &ItemState) -> Value {
         .get("title")
         .or_else(|| it.fields.get("subject"))
         .or_else(|| it.fields.get("name"))
+        // FT-953: a step is named by its text
+        .or_else(|| (it.kind == "step").then(|| it.fields.get("text")).flatten())
         .cloned()
         .unwrap_or(Value::Null)
 }

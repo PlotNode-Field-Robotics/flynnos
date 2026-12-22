@@ -162,6 +162,7 @@ pub const KINDS: &[KindInfo] = &[
             ("backlog", Backlog),
             ("todo", Todo),
             ("doing", Active),
+            ("review", Active),
             ("waiting", Waiting),
             ("done", Done),
             ("canceled", Canceled),
