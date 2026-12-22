@@ -265,8 +265,14 @@ impl<T: Transport, S: Store> Session<T, S> {
         match f(&self.api, &self.token) {
             Err(e) if e.is_session() => match self.api.refresh(&self.token) {
                 Ok(new) => {
-                    self.store.save(&new).map_err(ApiError::Net)?;
+                    // eero has already replaced the old token: keep the new
+                    // one even when it cannot be written down
                     self.token = new;
+                    if let Err(e) = self.store.save(&self.token) {
+                        crate::log::warn(&format!(
+                            "{e}; the new eero token is kept in memory only, a restart needs a new login"
+                        ));
+                    }
                     f(&self.api, &self.token).map_err(|e| {
                         if e.is_session() {
                             ApiError::NeedsLogin
@@ -362,6 +368,36 @@ mod tests {
         assert_eq!(s.api.transport.count("POST", "/2.2/login/refresh"), 1);
         assert_eq!(s.store.load().unwrap().expose(), "tok-REFRESHED-SYNTHETIC");
         // the retry used the new token
+        let seen = s.api.transport.seen.lock().unwrap();
+        assert_eq!(
+            seen.last().unwrap().session.as_ref().unwrap().expose(),
+            "tok-REFRESHED-SYNTHETIC"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_new_token_in_use() {
+        struct Full;
+        impl Store for Full {
+            fn load(&self) -> Result<Secret, String> {
+                Ok(Secret::new("tok-OLD-SYNTHETIC"))
+            }
+            fn save(&self, _: &Secret) -> Result<(), String> {
+                Err("disk full".into())
+            }
+        }
+        let f = Fake::default();
+        f.on("GET", "/2.2/account", 401, EXPIRED);
+        f.on("GET", "/2.2/account", 200, OK_ACCOUNT);
+        f.on(
+            "POST",
+            "/2.2/login/refresh",
+            200,
+            r#"{"meta":{"code":200},"data":{"user_token":"tok-REFRESHED-SYNTHETIC"}}"#,
+        );
+        let mut s = Session::open(Eero::new(f), Full).unwrap();
+        assert!(s.with_refresh(|a, t| a.account(t)).is_ok());
+        assert!(s.with_refresh(|a, t| a.account(t)).is_ok());
         let seen = s.api.transport.seen.lock().unwrap();
         assert_eq!(
             seen.last().unwrap().session.as_ref().unwrap().expose(),
