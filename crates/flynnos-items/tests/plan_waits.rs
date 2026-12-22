@@ -114,6 +114,11 @@ fn item(s: &ItemWriter<MemStore>, n: u64) -> ItemState {
     r.expect("the item exists")
 }
 
+/// FT-n's version, in the form `expected_version` takes.
+fn ver(s: &ItemWriter<MemStore>, n: u64) -> String {
+    format!("v:{}", item(s, n).version)
+}
+
 fn field(it: &ItemState, name: &str) -> Option<String> {
     it.fields.get(name)?.as_str().map(str::to_owned)
 }
@@ -136,7 +141,7 @@ fn asked(s: &ItemWriter<MemStore>) {
 fn ft1589_dropping_a_question_ends_the_wait_it_set() {
     let s = open();
     asked(&s);
-    let v = item(&s, 2).version;
+    let v = ver(&s, 2);
     let preview = run(
         &s,
         json!([{"op":"close","id":"FT-2","expected_version":v,"resolution":"wont_do"}]),
@@ -155,10 +160,10 @@ fn ft1589_voiding_the_last_open_question_ends_the_wait() {
         json!([{"op":"ask","on":"FT-1","fields":{"subject":"which size?"}}]),
     );
     // one question is still open: the task keeps waiting
-    let v = item(&s, 2).version;
+    let v = ver(&s, 2);
     run(&s, json!([{"op":"void","id":"FT-2","expected_version":v}]));
     assert_eq!(field(&item(&s, 1), "waiting_on").as_deref(), Some("owner"));
-    let v = item(&s, 3).version;
+    let v = ver(&s, 3);
     run(&s, json!([{"op":"void","id":"FT-3","expected_version":v}]));
     assert_eq!(field(&item(&s, 1), "status").as_deref(), Some("doing"));
     assert_eq!(field(&item(&s, 1), "waiting_on"), None);
@@ -171,7 +176,7 @@ fn ft1590_a_kind_change_off_a_waiting_status_drops_waiting_on() {
         &s,
         json!([{"op":"create","kind":"task","fields":{"subject":"made-up task","status":"waiting","waiting_on":"owner"}}]),
     );
-    let v = item(&s, 1).version;
+    let v = ver(&s, 1);
     let preview = run(
         &s,
         json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"kind":"errand"}}]),
@@ -192,7 +197,7 @@ fn ft1593_update_takes_checklist_strings_and_owner_name_repos() {
         &s,
         json!([{"op":"create","kind":"task","fields":{"subject":"made-up build"}}]),
     );
-    let v = item(&s, 1).version;
+    let v = ver(&s, 1);
     run(
         &s,
         json!([{"op":"update","id":"FT-1","expected_version":v,"set":set}]),
