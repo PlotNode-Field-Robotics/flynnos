@@ -63,7 +63,14 @@ async fn signed_in_the_views_are_served_with_checked_parameters() {
             .with_kora(Arc::clone(&fake) as Arc<dyn KoraSource>),
     );
     let cookie = rig.first_session(&app, &phone()).await;
-    for v in ["health", "incidents", "would-haves", "scorecard", "grants"] {
+    for v in [
+        "health",
+        "incidents",
+        "would-haves",
+        "scorecard",
+        "grants",
+        "unexplained",
+    ] {
         let r = send(&app, get(&format!("/api/v1/kora/{v}"), Some(&cookie))).await;
         assert_eq!(r.status, StatusCode::OK, "{v}");
         assert_eq!(r.json()["view"], v);

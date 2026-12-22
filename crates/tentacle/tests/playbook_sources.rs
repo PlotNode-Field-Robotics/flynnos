@@ -432,3 +432,77 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         assert!(seen.contains(*id), "{id} is in the table but not the pack");
     }
 }
+
+/// OL-84: a program that writes a line shaped like systemd's (its identifier,
+/// a `UNIT=`) from an ordinary process is a journal line, and the playbooks
+/// that insist on systemd as the source never read it.
+#[test]
+fn a_forged_systemd_line_triggers_no_systemd_playbook() {
+    for msg in [
+        "Failed with result 'exit-code'.",
+        "Failed with result 'start-limit-hit'.",
+        "Start request repeated too quickly.",
+        "Scheduled restart job, restart counter is at 9.",
+    ] {
+        let mut e = entry(json!({
+            "_PID": "4242", "_SYSTEMD_UNIT": "session-3.scope", "_COMM": "evil",
+            "_TRANSPORT": "journal", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "3",
+            "UNIT": "sshd.service", "MESSAGE": msg,
+        }));
+        assert_eq!(e.source, Source::Journal, "{msg}");
+        e.count = 9;
+        let h = hits(&e);
+        assert!(
+            !h.contains(&"unit_failed".into()) && !h.contains(&"restart_loop".into()),
+            "{msg}: {h:?}"
+        );
+    }
+}
+
+/// The `unit_scope` rule of #860 applies to the playbooks that name systemd as
+/// a source, also through a source list and `any`: a user manager's unit never
+/// triggers them, a system unit does, and an event with no scope (an older
+/// Tentacle) is read as before.
+#[test]
+fn a_user_units_trouble_does_not_trigger_restart_loop_or_the_cycle_playbook() {
+    let scoped = |msg: &str, scope: Option<&str>| {
+        let mut e = Event::new(
+            "DV-0",
+            Source::Systemd,
+            1_000,
+            kora_core::Severity::Error,
+            msg,
+        )
+        .with_unit("app.service");
+        e.count = 9;
+        if let Some(s) = scope {
+            e = e.with_field("unit_scope", s);
+        }
+        e
+    };
+    for (msg, id) in [
+        ("Failed with result 'start-limit-hit'.", "restart_loop"),
+        ("restart loop: 8 restarts in 600s", "restart_loop"),
+        (
+            "Scheduled restart job, restart counter is at 5.",
+            "restart_loop",
+        ),
+        (
+            "Found ordering cycle: a/start after b/start",
+            "service_order_cycle",
+        ),
+    ] {
+        assert!(
+            hits(&scoped(msg, Some("system"))).contains(&id.to_string()),
+            "{msg}"
+        );
+        assert!(
+            hits(&scoped(msg, None)).contains(&id.to_string()),
+            "{msg}: no scope"
+        );
+        assert!(
+            !hits(&scoped(msg, Some("user:1000"))).contains(&id.to_string()),
+            "{msg}: user scope"
+        );
+    }
+}

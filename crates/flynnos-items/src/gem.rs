@@ -31,5 +31,8 @@ pub const OPS: &[(&str, u32)] = &[
     ("confirm_words", 1),
     ("device", 1),
     ("mark_seen", 1),
+    // FT-1363: Kora scoring, routed by the MCP server (plan, then apply)
+    ("kora_score", 1),
+    ("kora_miss", 1),
     ("undo", 2),
 ];

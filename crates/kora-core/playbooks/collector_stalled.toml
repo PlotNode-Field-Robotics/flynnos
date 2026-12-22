@@ -4,8 +4,10 @@ match     = { source = "app", template = "collector * stalled*" }
 confirm   = ["collector_stalled:{collector}"]
 severity  = "normal"
 explain   = "The {collector} collector stopped producing: {message}"
-remedy    = ["collector_restart:{collector}", "verify:heartbeat_ok"]
-expect    = "the collector produces again"
+# Record only (FT-1109): nothing implements a collector restart, so the
+# plan said it would do something it could not.
+remedy    = ["record:collector_stalled"]
+expect    = "the collector produces again by itself, or a ticket names the cause"
 cooldown  = "15m"
 max_tries = 3
 escalate  = ["ticket:fingerprint"]

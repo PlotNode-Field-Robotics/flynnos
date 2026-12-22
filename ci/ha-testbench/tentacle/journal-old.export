@@ -6,5 +6,7 @@ _TRANSPORT=journal
 PRIORITY=3
 SYSLOG_IDENTIFIER=homeassistant
 CONTAINER_NAME=homeassistant
+_COMM=dockerd
+_SYSTEMD_UNIT=docker.service
 MESSAGE=tb-journal old: written before the app started
 

@@ -46,11 +46,25 @@ ConfigurationDirectory=tentacle
 AmbientCapabilities=CAP_SYSLOG
 CapabilityBoundingSet=CAP_SYSLOG
 
-MemoryMax=64M
-CPUQuota=10%
+# Limits measured on a real server and a media box (FT-1109): the Tentacle
+# works with about 80 MB resident (79 MB peak on a server with no limit
+# applied; 65 MB peak plus 36 MB in swap on a box squeezed to 64M), and its
+# CPU comes in short bursts (a 10% quota was hit in almost half of all
+# 100 ms periods). At the old limits it sat at its memory cap and in swap,
+# and a `systemctl` it started could wait longer than its own 20 s limit.
+# 128M leaves room above the peak; no swap, so it never runs from the disk.
+# MemoryHigh makes the kernel reclaim and slow it down before the hard cap
+# kills it.
+MemoryHigh=112M
+MemoryMax=128M
+MemorySwapMax=0
+CPUQuota=25%
 TasksMax=64
 Nice=10
-IOSchedulingClass=idle
+# Lowest normal priority, not idle: idle I/O waits behind every other
+# program on a box that is busy with its disks.
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 
 NoNewPrivileges=yes
 ProtectSystem=strict

@@ -119,6 +119,9 @@ pub struct Store {
     raw_cap: u64,
 }
 
+/// Damaged copies of a document kept aside.
+const KEEP_BAD: usize = 3;
+
 impl Store {
     /// Open (and make) `root`.
     pub fn open(root: &Path) -> Result<Store, String> {
@@ -329,6 +332,11 @@ impl Store {
         files::append_line(&self.root.join("marks.jsonl"), m).map_err(|e| self.err("marks", e))
     }
 
+    /// Several marks, one open of the file (FT-1363).
+    pub fn append_marks(&self, m: &[Mark]) -> Result<(), String> {
+        files::append_lines(&self.root.join("marks.jsonl"), m).map_err(|e| self.err("marks", e))
+    }
+
     /// Every incident, newest snapshot per id, in first-seen order.
     pub fn load_incidents(&self) -> Vec<IncidentRecord> {
         let all: Vec<IncidentRecord> = files::read_lines(&self.root.join("incidents.jsonl"));
@@ -355,6 +363,76 @@ impl Store {
     pub fn save_state<T: Serialize>(&self, s: &T) -> Result<(), String> {
         let bytes = serde_json::to_vec(s).map_err(|e| e.to_string())?;
         files::write_atomic(&self.root.join("state.json"), &bytes).map_err(|e| self.err("state", e))
+    }
+
+    /// Save a small JSON document next to the state document.
+    pub fn save_json<T: Serialize>(&self, name: &str, s: &T) -> Result<(), String> {
+        let bytes = serde_json::to_vec(s).map_err(|e| e.to_string())?;
+        files::write_atomic(&self.root.join(name), &bytes).map_err(|e| self.err(name, e))
+    }
+
+    /// Load a document saved by [`Store::save_json`]; `None` when missing or
+    /// unreadable.
+    pub fn load_json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        let b = files::read_capped(&self.root.join(name), 64 << 20).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// Load a document saved by [`Store::save_json`]: `Ok(None)` when it is
+    /// not there; when it is damaged it is moved aside (`<name>.bad-<time>`)
+    /// and the problem is returned to be logged.
+    pub fn load_json_checked<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, String> {
+        let path = self.root.join(name);
+        let bytes = match files::read_capped(&path, 64 << 20) {
+            Ok(b) => b,
+            Err(_) if !path.exists() => return Ok(None),
+            Err(e) => return Err(self.err(name, std::io::Error::other(e.to_string()))),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let aside = self.root.join(format!("{name}.bad-{secs}"));
+                let moved = std::fs::rename(&path, &aside).is_ok();
+                if moved {
+                    self.prune_bad(name);
+                }
+                Err(format!(
+                    "kora store: {name} is damaged ({e}); {}",
+                    if moved {
+                        "kept aside and started empty"
+                    } else {
+                        "could not be moved aside, started empty"
+                    }
+                ))
+            }
+        }
+    }
+
+    /// Keep at most [`KEEP_BAD`] damaged copies of `name`, the newest.
+    fn prune_bad(&self, name: &str) {
+        let prefix = format!("{name}.bad-");
+        let Ok(rd) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        let mut bad: Vec<(u64, std::path::PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let f = e.file_name().to_string_lossy().into_owned();
+                let n = f.strip_prefix(&prefix)?.parse::<u64>().ok()?;
+                Some((n, e.path()))
+            })
+            .collect();
+        bad.sort();
+        let extra = bad.len().saturating_sub(KEEP_BAD);
+        for (_, p) in bad.into_iter().take(extra) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// Load the state document; `None` when missing or unreadable.
@@ -391,6 +469,34 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_document_is_kept_aside_and_only_three_copies_stay() {
+        let dir = std::env::temp_dir().join(format!("kora-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        for n in 1..=4u64 {
+            std::fs::write(dir.join(format!("digest.json.bad-{n}")), b"x").unwrap();
+        }
+        std::fs::write(dir.join("digest.json"), b"{ not json").unwrap();
+        let r: Result<Option<Vec<u8>>, String> = store.load_json_checked("digest.json");
+        let msg = r.unwrap_err();
+        assert!(msg.contains("damaged"), "{msg}");
+        assert!(!dir.join("digest.json").exists(), "moved aside");
+        let mut bad: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|f| f.starts_with("digest.json.bad-"))
+            .collect();
+        assert_eq!(bad.len(), 3, "{bad:?}");
+        bad.sort();
+        assert!(
+            !bad.contains(&"digest.json.bad-1".to_string()),
+            "oldest went"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn days_round_trip() {

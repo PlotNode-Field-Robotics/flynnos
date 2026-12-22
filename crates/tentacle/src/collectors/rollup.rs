@@ -94,6 +94,32 @@ pub fn traceback_body(msg: &str) -> bool {
 struct Window {
     count: u64,
     upto_seen: Option<Severity>,
+    /// Who the lines were about (a process named in the line), with counts.
+    who: BTreeMap<String, u64>,
+}
+
+/// Most distinct names kept per window, and most named in a summary.
+const MAX_WHO_KEPT: usize = 16;
+const MAX_WHO_SHOWN: usize = 5;
+
+/// The process a line names: the kernel's `Sandbox: <name>(<pid>) deny...`
+/// (with or without "N duplicate reports for" before it), or `Process
+/// <name>.<pid> Created ...` from powerd. A summary lists them so a program
+/// that hides behind a quiet rule's name still shows (FT-1377).
+pub fn who_of(msg: &str) -> Option<String> {
+    let raw = if let Some(i) = msg.find("Sandbox: ") {
+        let rest = &msg[i + "Sandbox: ".len()..];
+        rest.split('(').next().filter(|_| rest.contains('('))?
+    } else {
+        msg.strip_prefix("Process ")?.split_whitespace().next()?
+    };
+    // `Claude.44554` is a name and a process id.
+    let name = match raw.rsplit_once('.') {
+        Some((n, pid)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => raw,
+    };
+    (!name.is_empty() && name.len() <= 64 && !name.contains(char::is_whitespace))
+        .then(|| name.to_string())
 }
 
 /// The roll-up.
@@ -139,7 +165,14 @@ impl Rollup {
                     && matches(&r.identifier, ident)
                     && matches(&r.message, &e.message)
                 {
-                    return Some((i, ident.to_string()));
+                    // Rules that share a name count together, under the
+                    // first of them (one summary per name and source).
+                    let first = self
+                        .lines
+                        .iter()
+                        .position(|o| o.name == r.name)
+                        .unwrap_or(i);
+                    return Some((first, ident.to_string()));
                 }
             }
         }
@@ -171,6 +204,14 @@ impl Rollup {
         let w = self.counts.entry(key).or_default();
         w.count += 1;
         w.upto_seen = Some(w.upto_seen.map_or(e.severity, |s| s.max(e.severity)));
+        if let Some(n) = who_of(&e.message) {
+            let n = if w.who.contains_key(&n) || w.who.len() < MAX_WHO_KEPT {
+                n
+            } else {
+                "other".to_string()
+            };
+            *w.who.entry(n).or_default() += 1;
+        }
         self.total += 1;
         true
     }
@@ -190,14 +231,21 @@ impl Rollup {
                     Some(r) => (r.name.as_str(), r.level),
                     None => (TRACEBACK, Severity::Notice),
                 };
-                let msg = format!(
+                let mut msg = format!(
                     "{name}: {} lines from {src} in {secs}s (rolled up)",
                     w.count
                 );
+                let who = who_summary(&w.who);
+                if !who.is_empty() {
+                    msg.push_str(&format!(" [names: {who}]"));
+                }
                 let mut e = Event::new(device, Source::Journal, now_ms, level, msg)
                     .with_field("rollup", name.to_string())
                     .with_field("rolled", w.count.to_string())
                     .with_field("window_s", secs.to_string());
+                if !who.is_empty() {
+                    e = e.with_field("who", who);
+                }
                 if let Some(s) = w.upto_seen {
                     e = e.with_field("rolled_max", format!("{s:?}").to_ascii_lowercase());
                 }
@@ -208,6 +256,21 @@ impl Rollup {
             })
             .collect()
     }
+}
+
+/// `a 4, b 2, +3 more`: the most frequent names, a few of them.
+fn who_summary(who: &BTreeMap<String, u64>) -> String {
+    let mut v: Vec<(&String, &u64)> = who.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let mut parts: Vec<String> = v
+        .iter()
+        .take(MAX_WHO_SHOWN)
+        .map(|(n, c)| format!("{n} {c}"))
+        .collect();
+    if v.len() > MAX_WHO_SHOWN {
+        parts.push(format!("+{} more", v.len() - MAX_WHO_SHOWN));
+    }
+    parts.join(", ")
 }
 
 #[cfg(test)]

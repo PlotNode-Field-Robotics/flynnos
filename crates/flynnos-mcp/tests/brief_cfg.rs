@@ -409,6 +409,8 @@ fn periscope_state() -> Value {
             "runs": [{"id": 1, "workflow": "ci", "status": "in_progress"}],
         }},
         "main": {"example/app\u{1f}ci": {"red": true, "at": 9_990_000}},
+        "sched": {"example/app\u{1f}nightly": {"bad": 3, "since": 9_000_000, "url": "",
+                  "last": 9_900_000, "period": 86_400_000, "missing": false, "flagged": true}},
         "seen": ["example/app#3:merged"],
         "events": [{"repo": "example/app", "team": "core", "at": 9_980_000,
                     "seen": 9_990_000, "kind": "merged", "pr": 3,
@@ -439,6 +441,13 @@ fn brief_shows_github_from_periscope_state_and_omits_it_when_unset() {
             .contains("PR #3 merged in app (core): glue lands")
     );
     assert_eq!(gh["main_red"], json!([{"repo": "app", "workflow": "ci"}]));
+    // FT-1357: scheduled jobs beside main_red, which keeps its meaning
+    assert_eq!(gh["scheduled_watched"], 1);
+    assert_eq!(
+        gh["scheduled_red"],
+        json!([{"repo": "app", "workflow": "nightly", "kind": "red",
+                "bad_in_row": 3, "since": 9_000_000, "missing": false}])
+    );
     assert_eq!(gh["runs"], json!({"running": 1, "queued": 0}));
     assert_eq!(gh["open_prs_total"], 1);
     assert_eq!(gh["open_prs"][0]["pr"], 4);

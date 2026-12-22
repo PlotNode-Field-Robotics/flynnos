@@ -661,6 +661,16 @@ pub fn run(opts: Options) -> Result<(), String> {
             Err(_) => log("pipeline state does not parse; starting fresh"),
         }
     }
+    for (what, secs) in [
+        ("memory", cfg.collectors.metrics.interval_s.unwrap_or(60)),
+        ("disk", cfg.collectors.metrics.disk_sample_s),
+    ] {
+        if cfg.collectors.metrics.enabled
+            && let Some(p) = crate::pipeline::trend_sampling_problem(what, secs)
+        {
+            log(&p);
+        }
+    }
     let modes = pipeline.playbook_modes();
 
     let states: States = Arc::new(Mutex::new(BTreeMap::new()));
@@ -799,6 +809,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         last_tick_ms: 0,
         last_cursor_save_ms: now_ms(),
         last_state_save_ms: now_ms(),
+        last_state_hash: 0,
         last_watchdog_ms: 0,
         prev_ok: BTreeMap::new(),
         spool_edge: Edge::default(),
@@ -857,7 +868,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             sinks.sync();
         }
         if !out_mode && now - lp.last_state_save_ms >= 300_000 {
-            save_state(&pipeline, &state_file);
+            save_state(&pipeline, &state_file, &mut lp.last_state_hash);
             lp.last_state_save_ms = now;
         }
     }
@@ -873,7 +884,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&state_dir);
     } else {
         lp.save_cursors(&state_dir);
-        save_state(&pipeline, &state_file);
+        save_state(&pipeline, &state_file, &mut lp.last_state_hash);
         sinks.sync();
     }
     log("stopped");
@@ -881,14 +892,26 @@ pub fn run(opts: Options) -> Result<(), String> {
     Ok(())
 }
 
-fn save_state(p: &Pipeline, path: &Path) {
+/// Save the pipeline state, unless it is the same as what was saved last
+/// (`last` is a hash of that): an SD card is spared a rewrite every five
+/// minutes when nothing changed (FT-1362).
+fn save_state(p: &Pipeline, path: &Path, last: &mut u64) {
+    use std::hash::{Hash, Hasher};
     match p
         .state()
         .and_then(|s| serde_json::to_vec(&s).map_err(|e| e.to_string()))
     {
         Ok(bytes) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            let now = h.finish();
+            if now == *last && path.exists() {
+                return;
+            }
             if let Err(e) = write_atomic(path, &bytes, 0o600) {
                 log(&e);
+            } else {
+                *last = now;
             }
         }
         Err(e) => log(&format!("cannot save the pipeline state: {e}")),
@@ -903,6 +926,8 @@ struct Loop {
     last_tick_ms: i64,
     last_cursor_save_ms: i64,
     last_state_save_ms: i64,
+    /// Hash of the pipeline state last written.
+    last_state_hash: u64,
     last_watchdog_ms: i64,
     prev_ok: BTreeMap<String, bool>,
     spool_edge: Edge,
