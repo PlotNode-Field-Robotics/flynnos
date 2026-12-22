@@ -262,7 +262,12 @@ soft_try() { # which try of a soft-failing build this one is: 1, 2 or 3
 # $1 = which check: the line for the failed list
 soft_why() {
   t=$(soft_try "$p_sha")
-  printf 'soft-fail: %s failed (try %s of 3%s)' "$1" "$t" "$([ "$t" -lt 3 ] || printf ', not tried again')"
+  printf 'soft-fail: %s failed (try %s of 3%s) [needs%s%s]' "$1" "$t" "$([ "$t" -lt 3 ] || printf ', not tried again')" \
+    "$p_sides" "$([ "$p_mcp" != 1 ] || printf ' mcp')"
+}
+soft_needs() { # what the first try of a soft-failing build required: side units, mcp
+  [ -r "$FAILED" ] || return 0
+  awk -v s="$1" '$1 == s && $3 == "soft-fail:" && match($0, /\[needs[^]]*\]/) {print substr($0, RSTART + 6, RLENGTH - 7); exit}' "$FAILED"
 }
 # rolled back on a box that was unhealthy before it: waits for a healthy box
 is_waiting() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {f = 1} END {exit !f}' "$FAILED"; }
@@ -882,6 +887,16 @@ if [ "$sick" = 0 ] && [ "$have_current" = 1 ]; then
     err "WARNING: the MCP check does not work on the installed build, so this update is not checked through MCP"
   fi
 fi
+
+# A retry of a soft-failed build asks for what its first try asked for, even if
+# the check just before it fails: else the second try would pass unchecked.
+for n in $(soft_needs "$p_sha"); do
+  if [ "$n" = mcp ]; then
+    p_mcp=1 mcp_skipped=0
+  else
+    case " $p_sides " in *" $n "*) ;; *) p_sides="$p_sides $n" ;; esac
+  fi
+done
 
 # everything that needs disk space comes before the first replaced file
 for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done

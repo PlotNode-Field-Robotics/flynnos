@@ -633,6 +633,26 @@ grep -q 'unhealthy-box:' "$x/state/arcade-failed" && no "cold MCP: listed as unh
 rm -f "$x/cold"
 up MCP_COLD=1 || no "cold MCP, after the third: exit $?"
 grep -q 'restart flynnosd' "$x/log" && no "cold MCP: it was installed again"
+# MCP still cold at the retry's pre-check: the retry requires MCP and counts another soft failure
+release bbbbbbb 2 ok
+box ok
+up MCP_COLD=1 && no "cold retry: the first try exited 0"
+for t in 2 3; do
+  up && no "cold retry, try $t: exit 0"
+  is_old "cold retry, try $t"
+  says "cold retry, try $t" "the MCP check failed (try $t of 3"
+  grep -q 'MCP NOT checked' "$x/out" && no "cold retry, try $t: said it was not checked"
+done
+# a side unit of the first try, dead at the retry's pre-check, is still required
+box ok
+echo flynnos-periscope > "$x/sides"
+up SIDE_DIES=flynnos-periscope && no "dead side unit on retry: the first try exited 0"
+touch "$x/dead-flynnos-periscope"
+up && no "dead side unit on retry: exit 0"
+is_old "dead side unit on retry"
+says "dead side unit on retry" 'the side unit check failed (try 2 of 3'
+up || no "side unit back: exit $? $(cat "$x/out" "$x/err")"
+is_new "side unit back"
 # the good build goes through the MCP check
 release bbbbbbb 2 ok
 box ok
