@@ -426,8 +426,24 @@ fn a_unit_that_cannot_be_checked_at_the_end_is_reported_not_dropped() {
     let mut p = pipe(&d, Some(&m));
     let now = T0 + 2 * MIN;
     feed(&mut p, timeout_lines("failed.service", now), now);
-    // the fake systemctl is gone by the end (missing, as on a broken box)
-    std::fs::remove_file(d.join("systemctl")).unwrap();
+    // the Tentacle restarts and systemctl is missing by the end (as on a
+    // broken box): a fresh prober with nothing cached
+    let json = serde_json::to_vec(&p.state().unwrap()).unwrap();
+    let mut st = Settings::new("DV-0");
+    st.prober = Some(Prober::new(
+        ProbeCfg {
+            systemctl: d.join("no-such-systemctl").to_string_lossy().into_owned(),
+            docker_socket: d.join("docker.sock"),
+            root: d.to_path_buf(),
+            proc_root: d.join("proc"),
+            sys_root: d.join("sys"),
+        },
+        Facts::default(),
+    ));
+    st.planned_marker = Some(m.clone());
+    st.planned_owner = Owner::Uid(me(&d));
+    let mut p = Pipeline::new(st, 0).unwrap();
+    assert!(p.restore(serde_json::from_slice(&json).unwrap()).is_empty());
     let late = p.tick(end + 1);
     let again = events(&late);
     assert_eq!(again.len(), 1, "{again:?}");
