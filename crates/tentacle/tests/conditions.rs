@@ -116,7 +116,7 @@ impl Rig {
 
     /// A heartbeat, as Kora gets it.
     fn beat(&mut self, t: i64) {
-        self.kora.device_reported("DV-0", t);
+        self.kora.device_reported("DV-0", 0, t);
     }
 
     /// The Tentacle starts again with nothing saved.
@@ -484,6 +484,12 @@ fn reminders_silence_and_planned_work_keep_it_open() {
     // a silent device sends neither beats nor reminders
     r.beat(T0 + 30 * DAY);
     assert_eq!(r.open("disk_full"), 1);
+    // holding back items Kora refused: the reminder may be among them
+    for i in 0..600 {
+        r.kora
+            .device_reported("DV-0", 1, T0 + 30 * DAY + i * 5 * MIN);
+    }
+    assert_eq!(r.open("disk_full"), 1);
     // planned work: the beats go on, the time does not count
     r.kora.set_windows(vec![Window {
         who: "install".into(),
@@ -846,7 +852,8 @@ fn timer_calls(r: &Rig) -> usize {
         .count()
 }
 
-/// Poll the collector, tick the pipeline and beat, every 5 minutes.
+/// Poll the collector, tick the pipeline and beat, every 15 minutes: the
+/// furthest apart beats that still count as the device reporting.
 fn run_collector(r: &mut Rig, p: &mut Systemd, from: i64, to: i64) {
     let mut t = from;
     while t < to {
@@ -858,7 +865,7 @@ fn run_collector(r: &mut Rig, p: &mut Systemd, from: i64, to: i64) {
         }
         let outs = r.p.tick(t);
         r.take(outs, t);
-        t += 5 * MIN;
+        t += 15 * MIN;
     }
 }
 
@@ -890,18 +897,19 @@ fn unreadable_timers_show_in_kora_and_keep_silent_jobs_open() {
     run_timer(&mut r, "a.timer", HOUR, T0, broke, stops);
     assert_eq!(r.open("timer_missed"), 1);
     let mut p = failing_systemctl(&r);
-    run_collector(&mut r, &mut p, broke, broke + 4 * DAY);
+    // two days: well over the 36 hours that would close it
+    run_collector(&mut r, &mut p, broke, broke + 2 * DAY);
     assert_eq!(r.open("timers_unread"), 1);
     assert_eq!(r.incidents("timers_unread")[0].would_haves.len(), 1);
     assert_eq!(r.open("timer_missed"), 1, "not closed while unread");
     std::fs::remove_file(r.dir.join("broken")).unwrap();
-    run_collector(&mut r, &mut p, broke + 4 * DAY, broke + 7 * DAY);
+    run_collector(&mut r, &mut p, broke + 2 * DAY, broke + 4 * DAY);
     assert_eq!(r.open("timers_unread"), 0);
     assert_eq!(r.open("timer_missed"), 1, "reminded again");
     // the same beats do close it once nothing reminds
     r.lose_state();
-    for i in 0..600 {
-        r.beat(broke + 7 * DAY + i * 5 * MIN);
+    for i in 0..200 {
+        r.beat(broke + 4 * DAY + i * 15 * MIN);
     }
     assert_eq!(r.open("timer_missed"), 0);
 }

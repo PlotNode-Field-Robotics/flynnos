@@ -21,6 +21,8 @@ use kora_core::{Event, Severity, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::collectors::systemd::TimerState;
+// a time in the future (the clock was set back) counts as passed
+use crate::util::due;
 
 /// `condition` of a nearly full disk.
 pub const DISK_FULL: &str = "disk_full";
@@ -607,13 +609,6 @@ impl Conditions {
             self.note_cleared(JOB_SILENT, &job.subject, t);
         }
     }
-}
-
-/// Has `every` passed since `at`? A time in the future means the clock was
-/// ahead and has been set back: that counts as passed, or nothing would be
-/// said again until the clock caught up.
-fn due(t: i64, at: i64, every: i64) -> bool {
-    t < at || t.saturating_sub(at) >= every
 }
 
 fn note_cleared(map: &mut BTreeMap<String, i64>, condition: &str, subject: &str, t: i64) {

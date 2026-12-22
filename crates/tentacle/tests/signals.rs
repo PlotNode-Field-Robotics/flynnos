@@ -86,8 +86,20 @@ fn signals() -> Vec<Signal> {
         s(
             App,
             Error,
-            "Kora refused a batch as malformed and it was dropped: x",
+            "Kora refused a heartbeat and it was discarded: x",
             Ignored("a bug to fix in code, not a thing to do on a device"),
+        ),
+        s(
+            App,
+            Warning,
+            "Kora refused the batch: this device's clock and Kora's are too far apart; check the time (NTP). The spool is kept",
+            Ignored("no playbook: nothing from the device arrives until the clock is right"),
+        ),
+        s(
+            App,
+            Error,
+            "holding event/journal items in the spool: Kora refused 5 in a row. They are tried again now and then: x",
+            Ignored("a bug to fix in code; Kora's health view shows what is held"),
         ),
         s(
             App,
@@ -475,8 +487,8 @@ const LEVELS: &[(&str, usize)] = &[
     ("collectors/systemd.rs", 2),
     ("collectors/udev.rs", 1),
     ("conditions.rs", 6),
-    ("push.rs", 5),
-    ("spool.rs", 1),
+    ("push.rs", 9),
+    ("spool.rs", 2),
 ];
 
 #[test]

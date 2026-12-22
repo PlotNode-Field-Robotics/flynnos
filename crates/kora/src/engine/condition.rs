@@ -195,8 +195,13 @@ impl Engine {
     /// A heartbeat from `device`: count its reporting time against its open
     /// conditions, and close those that are no longer reported. Time the
     /// device was silent, or in planned work, does not count; nor, for
-    /// silent jobs, time it said it cannot read its timers.
-    pub fn device_reported(&mut self, device: &str, now_ms: i64) {
+    /// silent jobs, time it said it cannot read its timers. Nor any time
+    /// while the device is holding back a kind of item Kora refused
+    /// (`held`, FT-1570): the reminder may be among them.
+    pub fn device_reported(&mut self, device: &str, held: u64, now_ms: i64) {
+        if held > 0 {
+            return;
+        }
         let planned = self
             .windows
             .iter()
