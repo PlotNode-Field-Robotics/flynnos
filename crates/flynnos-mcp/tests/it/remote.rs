@@ -10,8 +10,8 @@ use flynnos_auth::{AuthDir, Engine, OsRng, ScopeSet, pin, secret};
 use flynnos_items::TestSchema;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::remote::{
-    MAX_MCP_BODY, MCP_FAIL_PER_MIN, Remote, TOKEN_FAIL_PER_MIN, bucket, cookie_name, parse_form,
-    router, source_of,
+    AUDIT_SOURCE, AUTHORIZE_FAIL_PER_MIN, MAX_MCP_BODY, MCP_FAIL_PER_MIN, NOISE_PER_MIN,
+    NOISE_SOURCE, Remote, TOKEN_FAIL_PER_MIN, bucket, cookie_name, parse_form, router, source_of,
 };
 use flynnos_mcp::{Config, Core, FlynnServer};
 use flynnos_platform::HomeZone;
@@ -35,6 +35,17 @@ struct H {
     logs: Arc<iotower::LogBus>,
     clock: Arc<AtomicI64>,
     base: std::path::PathBuf,
+    kept: Arc<Kept>,
+}
+
+/// Stands in for the service's durable log: what the bus hands it to keep.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<iotower::Entry>>);
+
+impl iotower::Persist for Kept {
+    fn persist(&self, e: &iotower::Entry) {
+        self.0.lock().unwrap().push(e.clone());
+    }
 }
 
 impl Drop for H {
@@ -96,7 +107,8 @@ fn h_with(scoped: bool) -> H {
         Arc::new(CounterRng::default()),
     )
     .unwrap();
-    let logs = Arc::new(iotower::LogBus::system());
+    let kept = Arc::new(Kept::default());
+    let logs = Arc::new(iotower::LogBus::system().with_persist(kept.clone()));
     let core = Core::new(
         Arc::new(tron),
         Config {
@@ -129,6 +141,7 @@ fn h_with(scoped: bool) -> H {
         logs,
         clock,
         base,
+        kept,
     }
 }
 
@@ -375,6 +388,29 @@ impl H {
             )
             .await;
         r.rpc()["result"].clone()
+    }
+
+    /// `GET /authorize` for a client nobody configured, from `source`.
+    async fn bad_authorize(&self, n: usize, source: &str) -> Resp {
+        self.send(
+            axum::http::Request::get(
+                self.authorize_path(&format!("https://junk{n}.example/c.json"), CB),
+            )
+            .header("host", HOST)
+            .header("cf-connecting-ip", source)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+    }
+
+    /// The entries of exactly this log source.
+    fn entries(&self, source: &str) -> Vec<iotower::Entry> {
+        let t = self.logs.tail(&iotower::Filter::default(), None, 10_000);
+        t.entries
+            .into_iter()
+            .filter(|e| e.source.as_str() == source)
+            .collect()
     }
 
     fn log_text(&self) -> String {
@@ -779,6 +815,108 @@ async fn five_wrong_pins_lock_until_the_shell_unlocks() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     assert!(h.log_text().contains("pin.locked"));
+}
+
+/// FT-1511: strangers flooding `/authorize`, each from its own address,
+/// cannot push the owner's alert out of the feed or the durable log.
+#[tokio::test]
+async fn a_flood_of_refusals_cannot_hide_a_grant_or_a_wrong_pin() {
+    let h = h();
+    for i in 0..1000 {
+        let r = h
+            .bad_authorize(i, &format!("198.18.{}.{}", i / 250, i % 250))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    let (id, cookie, _) = h.open(CLAUDE, CB, "203.0.113.5").await;
+    h.confirm(
+        &id,
+        &cookie,
+        "decision=approve&scope=flynnos%3Aread&label=main&pin=nope",
+        "203.0.113.5",
+    )
+    .await;
+    h.connect("scope=flynnos%3Aread", "main").await;
+    let grant = h.remote.dir.read().unwrap().grants[0].id.clone();
+    let has = |v: &[iotower::Entry]| {
+        v.iter().any(|e| {
+            e.source.as_str() == AUDIT_SOURCE
+                && e.message == "grant.approved"
+                && e.fields.get("grant") == Some(&grant)
+        }) && v
+            .iter()
+            .any(|e| e.source.as_str() == AUDIT_SOURCE && e.message == "pin.wrong")
+    };
+    assert!(has(&h.entries(AUDIT_SOURCE)));
+    assert!(has(&h.kept.0.lock().unwrap()));
+    // the flood itself is all under the other source
+    assert!(!h.entries(NOISE_SOURCE).is_empty());
+    assert!(
+        h.entries(AUDIT_SOURCE)
+            .iter()
+            .all(|e| e.message != "authorize.rejected")
+    );
+}
+
+/// FT-1511: one address is refused after its limit, and its log lines stop.
+#[tokio::test]
+async fn refused_authorize_requests_are_limited_per_source() {
+    let h = h();
+    let n = (NOISE_PER_MIN + AUTHORIZE_FAIL_PER_MIN) as usize * 2;
+    let mut limited = 0;
+    for i in 0..n {
+        let r = h.bad_authorize(i, "198.51.100.30").await;
+        limited += usize::from(r.status == StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert!(limited >= n / 2, "{limited} of {n}");
+    // requests with no token are answered as before, but not logged forever
+    for _ in 0..n {
+        let r = h
+            .send(
+                axum::http::Request::post("/mcp")
+                    .header("host", HOST)
+                    .header("cf-connecting-ip", "198.51.100.30")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let lines: u64 = h.entries(NOISE_SOURCE).iter().map(|e| e.count).sum();
+    assert!(lines < n as u64, "{lines} lines for {} requests", n * 2);
+    // another address, and a good request from the limited one, still work
+    let r = h.bad_authorize(0, "198.51.100.31").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    h.open(CLAUDE, CB, "198.51.100.30").await;
+}
+
+/// FT-1511: the lock is on record once; tries against a locked PIN, which
+/// anyone with a consent page can repeat, are request noise.
+#[tokio::test]
+async fn tries_against_a_locked_pin_do_not_fill_the_record() {
+    let h = h();
+    let body = "decision=approve&scope=flynnos%3Aread&label=main&pin=nope";
+    for i in 0..5 {
+        let src = format!("203.0.113.{}", 20 + i);
+        let (id, cookie, _) = h.open(CLAUDE, CB, &src).await;
+        h.confirm(&id, &cookie, body, &src).await;
+        h.clock
+            .fetch_add(flynnos_auth::CONSENT_TTL_MS, Ordering::SeqCst);
+    }
+    let (id, cookie, _) = h.open(CLAUDE, CB, "203.0.113.40").await;
+    for i in 0..20 {
+        // two addresses in turn, so no line repeats the one before it
+        let src = format!("203.0.113.{}", 40 + i % 2);
+        let r = h.confirm(&id, &cookie, body, &src).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    }
+    let kept = h.kept.0.lock().unwrap();
+    let count = |m: &str| {
+        kept.iter()
+            .filter(|e| e.source.as_str() == AUDIT_SOURCE && e.message == m)
+            .count()
+    };
+    assert_eq!((count("pin.wrong"), count("pin.locked")), (5, 1));
 }
 
 #[tokio::test]

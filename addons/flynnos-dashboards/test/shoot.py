@@ -37,6 +37,35 @@ with sync_playwright() as p:
             if sw > w + 1: errors.append(f'{name}-{tag}: horizontal overflow {sw} > {w}')
             pg.screenshot(path=os.path.join(out, f'{name}-{tag}.png'), full_page=True)
             ctx.close()
+    # What the cards must say when something is wrong or unknown (FT-1535, FT-1536).
+    def texts(view, flag, *selectors):
+        pg = b.new_page()
+        pg.on('pageerror', lambda e: errors.append(f'{view}&{flag}: pageerror: {e}'))
+        pg.goto(f'http://127.0.0.1:{port}/addons/flynnos-dashboards/test/harness.html?view={view}&{flag}')
+        pg.wait_for_function('window.__ready===true', timeout=15000)
+        pg.wait_for_timeout(500)
+        got = [' | '.join(pg.locator(s).all_text_contents()) for s in selectors]
+        pg.close()
+        return got
+    def expect(name, ok, got):
+        if not ok: errors.append(f'assert {name}: got {got!r}')
+    if not sys.argv[2:]:
+        head, = texts('overview', 'ok', 'flynnos-header h1')
+        expect('healthy house is all clear', 'Everything is running.' in head, head)
+        head, notes = texts('overview', 'eg4gone', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('dead EG4 reader is not all clear', 'Everything is running.' not in head, head)
+        expect('dead EG4 reader is reported', 'EG4 1 not reporting' in notes and 'EG4 2 not reporting' in notes, notes)
+        head, chips, notes = texts('overview', 'wangone', 'flynnos-header h1', 'flynnos-header .chips', 'flynnos-notices .n b')
+        expect('unavailable WAN is unknown', 'Everything is running.' not in head and 'WAN UNKNOWN' in chips and 'WAN DOWN' not in chips and 'status unknown' in notes, (head, chips, notes))
+        head, notes = texts('overview', 'fo=stale', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('stale backup raises a notice', 'Everything is running.' not in head and 'sea backup stale' in notes, (head, notes))
+        expect('healthy problem flags raise none', 'flynnosd problem' not in notes and 'Something is down' not in notes, notes)
+        rows, = texts('systems', 'fo=stale', 'flynnos-vitals .svc div')
+        expect('vitals lists export problem flags', 'flynnosdok' in rows and 'sea backup staleproblem' in rows, rows)
+        head, notes = texts('overview', 'fo=dead', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('dead export is not all clear', 'Everything is running.' not in head and 'FlynnOS status not reporting' in notes, (head, notes))
+        head, notes = texts('overview', 'fo=unk', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('unknown problem flag is not all clear', 'Everything is running.' not in head and 'FlynnOS status partly unknown' in notes, (head, notes))
     b.close()
 if errors:
     print('\n'.join(sorted(set(errors)))); sys.exit(1)

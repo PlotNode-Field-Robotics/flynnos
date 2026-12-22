@@ -12,6 +12,15 @@ updates:
     directory: /extension
     schedule:
       interval: weekly
+  # The Portal (web/). One grouped pull request per run.
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    groups:
+      web:
+        patterns:
+          - "*"
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -4,9 +4,10 @@
 //!
 //! **Staying current:** the index is built lazily. A call compares the ledger
 //! position it reads at with the one the cached index was built at, and
-//! rebuilds (inside the same read, so index and view agree) when the ledger
-//! has moved. Every answer is therefore built from the ledger head it read;
-//! `coverage` says so. One cache is shared by every client of a service.
+//! when the ledger has moved copies the source text inside that read and
+//! builds after it, so writes never wait for a build (FT-1485). Every answer
+//! is therefore built from the ledger head it read; `coverage` says so. One
+//! cache is shared by every client of a service.
 
 pub mod index;
 pub mod text;
@@ -14,7 +15,7 @@ pub mod text;
 use crate::core::Core;
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
-use index::{Class, Index, Passage, Target};
+use index::{Class, Index, Passage, Source, Target};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -633,143 +634,203 @@ where
             .map(str::to_owned)
             .collect();
         let zone = self.cfg.time_zone.clone();
-        self.store.read(|v, _| {
-            let seq = v.last_seq;
-            let ix = self.recall_index(v);
-            let has = |id: u64| -> Option<&'static str> {
-                v.items
-                    .get(&id)
-                    .filter(|i| !i.voided)
-                    .map(|i| match i.kind.as_str() {
-                        "device" => "device",
-                        "asset" => "asset",
-                        "article" => "article",
-                        _ => "item",
-                    })
-            };
-            let asked = ask(&ix, &query, &named, &has);
-            let date_of = |ms: i64| zone.date(ms);
-            let ranked = rank(
-                &ix,
-                &asked,
-                &kinds,
-                procedure,
-                include_related,
-                since.as_deref(),
-                until.as_deref(),
-                &date_of,
+        // the ledger is not held while the index is built or ranked
+        let ix = self.recall_index(|| {});
+        let has = |id: u64| ix.live.get(&id).copied();
+        let asked = ask(&ix, &query, &named, &has);
+        let date_of = |ms: i64| zone.date(ms);
+        let ranked = rank(
+            &ix,
+            &asked,
+            &kinds,
+            procedure,
+            include_related,
+            since.as_deref(),
+            until.as_deref(),
+            &date_of,
+        );
+        let total = ranked.hits.len();
+        let page: Vec<&Scored> = ranked.hits.iter().skip(offset).take(limit).collect();
+        let mut hits = Vec::new();
+        let mut more = Vec::new();
+        let mut used = 0usize;
+        for s in &page {
+            let p = &ix.passages[s.p];
+            let info = ix.items.get(&p.item);
+            let mut h = Map::new();
+            h.insert("ref".into(), json!(flynnos_items::ids::display(p.item)));
+            h.insert("kind".into(), json!(p.kind));
+            h.insert("title".into(), json!(info.map_or("", |i| i.title.as_str())));
+            // who wrote a note: flynn for his own words (FT-867)
+            if let Some(a) = info.and_then(|i| i.author.as_ref()) {
+                h.insert("author".into(), json!(a));
+            }
+            h.insert("anchor".into(), json!(p.anchor));
+            h.insert(
+                "excerpt".into(),
+                json!(text::excerpt(&p.text, first_match(&ix, p, &asked))),
             );
-            let total = ranked.hits.len();
-            let page: Vec<&Scored> = ranked.hits.iter().skip(offset).take(limit).collect();
-            let mut hits = Vec::new();
-            let mut more = Vec::new();
-            let mut used = 0usize;
-            for s in &page {
-                let p = &ix.passages[s.p];
-                let info = ix.items.get(&p.item);
-                let mut h = Map::new();
-                h.insert("ref".into(), json!(flynnos_items::ids::display(p.item)));
-                h.insert("kind".into(), json!(p.kind));
-                h.insert("title".into(), json!(info.map_or("", |i| i.title.as_str())));
-                // who wrote a note: flynn for his own words (FT-867)
-                if let Some(a) = info.and_then(|i| i.author.as_ref()) {
-                    h.insert("author".into(), json!(a));
-                }
-                h.insert("anchor".into(), json!(p.anchor));
-                h.insert(
-                    "excerpt".into(),
-                    json!(text::excerpt(&p.text, first_match(&ix, p, &asked))),
-                );
-                h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
-                h.insert("state".into(), json!(p.state));
-                h.insert("reason".into(), json!(reason(&ix, s, &asked)));
-                if include_related {
-                    let rel: Vec<String> = info
-                        .into_iter()
-                        .flat_map(|i| i.linked.iter())
-                        .take(RELATED_MAX)
-                        .map(|i| flynnos_items::ids::display(*i))
-                        .collect();
-                    if !rel.is_empty() {
-                        h.insert("related".into(), json!(rel));
-                    }
-                }
-                h.insert("outside_data".into(), json!(p.outside));
-                let h = Value::Object(h);
-                let cost = h.to_string().chars().count().div_ceil(CHARS_PER_TOKEN);
-                // the first hit always comes whole; later ones while they fit
-                if hits.is_empty() || used + cost <= budget {
-                    used += cost;
-                    hits.push(h);
-                } else {
-                    more.push(
-                        json!({"ref": flynnos_items::ids::display(p.item), "anchor": p.anchor}),
-                    );
+            h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
+            h.insert("state".into(), json!(p.state));
+            h.insert("reason".into(), json!(reason(&ix, s, &asked)));
+            if include_related {
+                let rel: Vec<String> = info
+                    .into_iter()
+                    .flat_map(|i| i.linked.iter())
+                    .take(RELATED_MAX)
+                    .map(|i| flynnos_items::ids::display(*i))
+                    .collect();
+                if !rel.is_empty() {
+                    h.insert("related".into(), json!(rel));
                 }
             }
-            let end = offset + page.len();
-            let truncated = end < total || !more.is_empty();
-            let mut coverage = Map::new();
-            coverage.insert("kinds".into(), json!(kinds.searched()));
-            coverage.insert("passages".into(), json!(ix.passages.len()));
-            coverage.insert("matched".into(), json!(total));
-            coverage.insert(
-                "status_updates_matched".into(),
-                json!(ranked.status_updates_matched),
-            );
-            coverage.insert("index_seq".into(), json!(ix.seq));
-            coverage.insert("ledger_head".into(), json!(seq));
-            coverage.insert("index_current".into(), json!(ix.seq == seq));
-            coverage.insert("truncated".into(), json!(truncated));
-            if end < total {
-                coverage.insert("next_cursor".into(), json!(format!("rc:{end}")));
+            h.insert("outside_data".into(), json!(p.outside));
+            let h = Value::Object(h);
+            let cost = h.to_string().chars().count().div_ceil(CHARS_PER_TOKEN);
+            // the first hit always comes whole; later ones while they fit
+            if hits.is_empty() || used + cost <= budget {
+                used += cost;
+                hits.push(h);
+            } else {
+                more.push(json!({"ref": flynnos_items::ids::display(p.item), "anchor": p.anchor}));
             }
-            let mut out = Map::new();
-            out.insert("query".into(), json!(query));
-            out.insert("intent".into(), json!(intent));
-            if let Some(n) = note {
-                out.insert("note".into(), json!(n));
-            }
+        }
+        let end = offset + page.len();
+        let truncated = end < total || !more.is_empty();
+        let mut coverage = Map::new();
+        coverage.insert("kinds".into(), json!(kinds.searched()));
+        coverage.insert("passages".into(), json!(ix.passages.len()));
+        coverage.insert("matched".into(), json!(total));
+        coverage.insert(
+            "status_updates_matched".into(),
+            json!(ranked.status_updates_matched),
+        );
+        coverage.insert("index_seq".into(), json!(ix.seq));
+        coverage.insert("ledger_head".into(), json!(ix.seq));
+        coverage.insert("index_current".into(), json!(true));
+        coverage.insert("truncated".into(), json!(truncated));
+        if end < total {
+            coverage.insert("next_cursor".into(), json!(format!("rc:{end}")));
+        }
+        let mut out = Map::new();
+        out.insert("query".into(), json!(query));
+        out.insert("intent".into(), json!(intent));
+        if let Some(n) = note {
+            out.insert("note".into(), json!(n));
+        }
+        out.insert(
+            "resolved".into(),
+            Value::Array(asked.resolved.iter().map(Resolved::to_json).collect()),
+        );
+        out.insert("hits".into(), Value::Array(hits));
+        if !more.is_empty() {
+            out.insert("more".into(), Value::Array(more));
+        }
+        out.insert("coverage".into(), Value::Object(coverage));
+        if let Some(s) = page.first() {
+            let id = flynnos_items::ids::display(ix.passages[s.p].item);
             out.insert(
-                "resolved".into(),
-                Value::Array(asked.resolved.iter().map(Resolved::to_json).collect()),
+                "next".into(),
+                json!({"tool": "get", "arguments": {"ids": [id], "view": "full"}}),
             );
-            out.insert("hits".into(), Value::Array(hits));
-            if !more.is_empty() {
-                out.insert("more".into(), Value::Array(more));
-            }
-            out.insert("coverage".into(), Value::Object(coverage));
-            if let Some(s) = page.first() {
-                let id = flynnos_items::ids::display(ix.passages[s.p].item);
-                out.insert(
-                    "next".into(),
-                    json!({"tool": "get", "arguments": {"ids": [id], "view": "full"}}),
-                );
-            }
-            read_ok(Value::Object(out))
-        })
+        }
+        read_ok(Value::Object(out))
     }
 
-    /// The index as of the view `v`: the cached one when the ledger has not
+    /// The index at the ledger head: the cached one when the ledger has not
     /// moved since it was built, else a fresh build (kept for the next call).
-    fn recall_index(&self, v: &flynnos_items::model::View) -> Arc<Index> {
+    /// Only the copy of the source text is made under the ledger read; the
+    /// build runs after it (`before_build` is the test's look at that point).
+    /// The cache stays locked, so callers do not build the same index twice.
+    fn recall_index(&self, before_build: impl FnOnce()) -> Arc<Index> {
         let mut cache = self
             .recall
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ix) = cache.as_ref().filter(|ix| ix.seq == v.last_seq) {
-            return Arc::clone(ix);
+        let source = self.store.read(|v, _| {
+            if let Some(ix) = cache.as_ref().filter(|ix| ix.seq == v.last_seq) {
+                return Err(Arc::clone(ix));
+            }
+            let outside = |m: &flynnos_items::model::Meta| {
+                let role = v
+                    .journal
+                    .get(&m.rc)
+                    .and_then(|j| j.blob.get("role"))
+                    .and_then(Value::as_str);
+                self.brief_cfg.prov_of(role, &m.agent) == "outside"
+            };
+            Ok(Source::gather(v, &outside))
+        });
+        match source {
+            Err(current) => current,
+            Ok(source) => {
+                before_build();
+                let ix = Arc::new(Index::from_source(source));
+                *cache = Some(Arc::clone(&ix));
+                ix
+            }
         }
-        let outside = |m: &flynnos_items::model::Meta| {
-            let role = v
-                .journal
-                .get(&m.rc)
-                .and_then(|j| j.blob.get("role"))
-                .and_then(Value::as_str);
-            self.brief_cfg.prov_of(role, &m.agent) == "outside"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Config, Core, Ident};
+    use disc_store_file::MemStore;
+    use flynnos_items::TestSchema;
+    use flynnos_items::model::Actor;
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use flynnos_platform::HomeZone;
+    use flynnos_sextant::Door;
+    use flynnos_tron::{Plugins, Tron, TronConfig};
+    use serde_json::json;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn a_write_does_not_wait_for_recall_to_build_its_index() {
+        let tron = Tron::boot(
+            MemStore::new(),
+            Plugins::schema_only(Arc::new(TestSchema::default().with_capture())),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(10_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        );
+        let who = Ident {
+            actor: Some(Actor {
+                agent: "desk".into(),
+                session: "desk-conn".into(),
+            }),
+            door: Door::Local,
+            scopes: None,
         };
-        let ix = Arc::new(Index::build(v, v.last_seq, &outside));
-        *cache = Some(Arc::clone(&ix));
-        ix
+        let (done, wrote) = mpsc::channel();
+        std::thread::scope(|s| {
+            core.recall_index(|| {
+                s.spawn(|| {
+                    let args = json!({"ops":[{"op":"capture","title":"written mid-build"}],
+                        "idempotency_key":"k-recall-build-1"});
+                    let r = core.call("apply", args.as_object().cloned(), &who);
+                    done.send(r.is_error.unwrap_or(false)).ok();
+                });
+                assert_eq!(
+                    wrote.recv_timeout(Duration::from_secs(30)),
+                    Ok(false),
+                    "the write waited for the index build"
+                );
+            });
+        });
+        // the write moved the ledger, so the next call builds again and sees it
+        assert_eq!(core.recall_index(|| {}).live.len(), 1);
     }
 }

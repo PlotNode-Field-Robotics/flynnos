@@ -8,9 +8,35 @@ use crate::discovery::{self, DeviceInfo, Options, Topics};
 use crate::health::{Health, HealthTracker};
 use crate::log;
 use crate::modbus::{Client, Transport};
+use crate::mqtt::Command;
 use crate::registers::{self, Policy, WriteError, WriteOutcome};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+/// A command that waited longer than this since it was received is refused.
+/// Commands are read as they arrive between polls, so the poll interval adds no
+/// wait; only a poll (or another command) in progress does. A healthy poll moves
+/// under 300 bytes, about 0.3 s at 9600 baud, even when the settings are due. One
+/// read that fails all its tries adds 3.6 s at the default timeout (three times
+/// 1 s, plus waits of 0.2 and 0.4 s). 5 s covers both together; a command that
+/// waited longer was, in normal use, held up by a line that is failing.
+pub const MAX_COMMAND_AGE: Duration = Duration::from_secs(5);
+
+/// Log a command that is refused before it gets near the inverter, in the same
+/// form as `registers::perform_write`.
+pub fn refuse_command(device: &str, key: &str, payload: &str, why: &str) {
+    let Some(reg) = registers::by_key(key) else {
+        log::warn(&format!(
+            "{device}: command for unknown setting `{key}` ignored"
+        ));
+        return;
+    };
+    let text = discovery::command_text(reg, payload);
+    log::info(&format!(
+        "write refused device={device} reg={} value={text:?} source=mqtt: {why}",
+        reg.reg
+    ));
+}
 
 pub trait Sink {
     fn publish(&mut self, topic: &str, payload: &str, retain: bool);
@@ -76,6 +102,11 @@ impl<T: Transport, S: Sink> Poller<T, S> {
     /// Use a freshly opened port (after the cable was unplugged and replugged).
     pub fn replace_transport(&mut self, t: T) {
         self.client.replace_transport(t);
+    }
+
+    #[cfg(test)]
+    pub fn into_transport(self) -> T {
+        self.client.into_transport()
     }
 
     pub fn topics(&self) -> &Topics {
@@ -224,6 +255,18 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         });
         self.sink
             .publish(&self.topics.health, &body.to_string(), false);
+    }
+
+    /// Run one command from the queue, unless it is older than
+    /// [`MAX_COMMAND_AGE`].
+    pub fn handle_queued(&mut self, (key, payload, received): &Command, now: Instant) {
+        let age = now.saturating_duration_since(*received);
+        if age > MAX_COMMAND_AGE {
+            let why = format!("stale, received {} s ago", age.as_secs());
+            refuse_command(&self.cfg.name, key, payload, &why);
+            return;
+        }
+        self.handle_command(key, payload);
     }
 
     /// Run one command from `.../set/<key>`. Refusals and failures are logged
@@ -473,6 +516,37 @@ mod tests {
         let mut p = poller(replies, policy);
         p.handle_command("eq_time", "30");
         assert_eq!(p.settings.get(&335), Some(&30));
+    }
+
+    #[test]
+    fn a_command_older_than_the_bound_is_refused() {
+        let policy = Policy {
+            allow_writes: true,
+            allow_power_control: true,
+        };
+        let t0 = Instant::now();
+        let late = t0 + MAX_COMMAND_AGE + Duration::from_millis(1);
+        let mut p = poller(vec![], policy);
+        p.handle_queued(&("eq_time".into(), "30".into(), t0), late);
+        p.handle_queued(&("remote_switch".into(), "OFF".into(), t0), late);
+        assert!(p.client.into_transport().written.is_empty());
+    }
+
+    #[test]
+    fn a_command_within_the_bound_is_written_unchanged() {
+        let policy = Policy {
+            allow_writes: true,
+            allow_power_control: false,
+        };
+        let write = build_write_single(1, 335, 30, true).unwrap().to_vec();
+        let replies = vec![reply(1, 3, &[10]), write.clone(), reply(1, 3, &[30])];
+        let mut p = poller(replies, policy);
+        let t0 = Instant::now();
+        p.handle_queued(&("eq_time".into(), "30".into(), t0), t0 + MAX_COMMAND_AGE);
+        assert_eq!(p.settings.get(&335), Some(&30));
+        let written = p.client.into_transport().written;
+        assert_eq!(written.len(), 3, "read, write, read back");
+        assert_eq!(written[1], write);
     }
 
     #[test]

@@ -351,6 +351,86 @@ fn export_refuses_a_store_whose_history_does_not_verify() {
     assert!(!out.exists());
 }
 
+/// FT-1508, FT-1504: a history cut to a whole-record prefix replays cleanly,
+/// so only the signed checkpoints show it; deleting those must not help.
+#[test]
+fn export_refuses_a_history_cut_short_or_stripped_of_its_checkpoints() {
+    let b = Box_::new("cutstore");
+    b.write_config(free_port());
+    fill(&b.data(), 2);
+    let store = b.data().join("disc.seg");
+    let short = fs::read(&store).unwrap();
+    fill(&b.data(), 3);
+    assert!(b.run(&["sextant", "keygen"]).status.success());
+    // the service signs a checkpoint of the whole history
+    let mut d = b.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
+    let ckpts = b.data().join("checkpoints");
+    wait_for(|| ckpts.join("vkeys").exists(), "first checkpoint");
+    Command::new("kill")
+        .args(["-TERM", &d.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(wait_exit(&mut d).success());
+    let full = fs::read(&store).unwrap();
+    assert!(full.starts_with(&short) && full.len() > short.len());
+
+    let export_with = |name: &str, flags: &[&str]| {
+        let out = b.root.join(name);
+        let mut args = vec!["export", out.to_str().unwrap()];
+        args.extend(flags);
+        let o = b.run(&args);
+        (o.status.code(), text(&o), out.exists())
+    };
+    let export = |name: &str| export_with(name, &[]);
+    let despite = |name: &str| export_with(name, &["--despite-checkpoint-failure"]);
+    let (code, said, made) = export("good.flynnosx");
+    assert!(code == Some(0) && made, "{said}");
+    // with nothing wrong the flag changes nothing and warns of nothing
+    let (code, said, made) = despite("good-flag.flynnosx");
+    assert!(
+        code == Some(0) && made && !said.contains("WARNING"),
+        "{said}"
+    );
+
+    fs::write(&store, &short).unwrap();
+    let (code, said, made) = export("cut.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+    assert!(said.contains("history cut short?"), "{said}");
+    // the refusal says what to do
+    for hint in ["--despite-checkpoint-failure", "sextant keygen", "restore"] {
+        assert!(said.contains(hint), "{hint} missing in: {said}");
+    }
+    // told to, it copies what is there, and says what is wrong with it
+    let (code, said, made) = despite("cut-flag.flynnosx");
+    assert!(code == Some(0) && made, "{said}");
+    assert!(said.contains("history cut short?"), "{said}");
+    assert!(said.contains("NOT vouched for"), "{said}");
+
+    fs::remove_dir_all(&ckpts).unwrap();
+    let (code, said, made) = export("stripped.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+    assert!(said.contains("there is no checkpoint, but"), "{said}");
+    assert_eq!(b.run(&["verify"]).status.code(), Some(1));
+    let (code, said, made) = despite("stripped-flag.flynnosx");
+    assert!(code == Some(0) && made, "{said}");
+    assert!(said.contains("NOT vouched for"), "{said}");
+
+    // the flag never gets a history through that does not replay: cut in the
+    // middle of a record, altered, or gone with only checkpoints left
+    fs::write(&store, &full[..full.len() - 3]).unwrap();
+    let (code, said, made) = despite("torn.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+    let mut altered = full.clone();
+    altered[30] ^= 0xff;
+    fs::write(&store, altered).unwrap();
+    let (code, said, made) = despite("altered.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+    fs::remove_file(&store).unwrap();
+    fs::create_dir_all(&ckpts).unwrap();
+    let (code, said, made) = despite("gone.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+}
+
 #[test]
 fn an_unfinished_import_blocks_run_export_and_import() {
     let b = Box_::new("unfinished");

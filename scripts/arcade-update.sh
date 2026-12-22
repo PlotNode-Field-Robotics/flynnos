@@ -18,7 +18,7 @@
 #      0644 root:root, only if its sha256 is the pinned one (F-041)
 #   5. restarts flynnosd and checks systemctl is-active, `flynnosd status`, the
 #      version the daemon reports, and that the running process is the new file;
-#      on any failure puts the .prev binaries back, restarts, and exits 1
+#      on any failure puts the previous files back, restarts, and exits 1
 #   6. prints the version now running
 #
 # The Portal web app (web/ in the tarball) is part of the same release, so the
@@ -28,7 +28,7 @@
 #   - the `current` link flips to it atomically (rename of a new link), just
 #     before flynnosd restarts; `previous` keeps the build it replaced;
 #   - if the update does not come up, `current` flips back to the old build
-#     together with the .prev binaries;
+#     together with the previous binaries;
 #   - the newest WEB_KEEP builds are kept (and whatever `current` and
 #     `previous` name); older folders are removed.
 #
@@ -49,6 +49,15 @@
 # binary that does not run here, a downgrade) or that was rolled back is
 # written to STATE_DIR/arcade-failed and is never tried again by itself; a
 # newer build is. FORCE=1, or deleting its line, tries it again by hand.
+# Two kinds of line do not blame the build for good: "interrupted:" (tried once
+# more) and "unhealthy-box:" (the install was unhealthy before the update, or the
+# Portal stayed down after the rollback: tried again when the install is healthy).
+#
+# While files are being replaced, STATE_DIR/arcade-pending says so (what is
+# going in and how to undo it). It goes away only when the new build is proven
+# healthy or every previous file is back. An error or a stop signal in between
+# undoes the update at once; after a power cut or a kill -9 the next run finds
+# the file and finishes the update (all files in place and healthy) or undoes it.
 #
 # Unattended mode (AUTO=1, deploy/arcade-update/flynnos-update.service, run as
 # root by a timer every minute):
@@ -58,8 +67,12 @@
 #     are refused); the GitHub token comes from the systemd credential
 #     $CREDENTIALS_DIRECTORY/gh-token and is only given to `gh`;
 #   - checks before it starts that the running install is healthy, including
-#     through Caddy at PORTAL_URL; if it is not, it changes nothing (a problem
-#     that was already there is never blamed on the new build);
+#     through Caddy at PORTAL_URL. If it is not, it says so loudly and installs
+#     the newer build anyway (a fix can only arrive that way); if that one is
+#     not healthy either, exactly the files from before go back, and until the
+#     box is healthy or a newer build is there every run fails (exit 1).
+#     A flynnosd that is stopped (systemctl stop) is never started: nothing
+#     changes, and the run fails while a build (or a cut-off update) waits;
 #   - after the restart it checks the daemon (systemd, `flynnosd status`,
 #     which reads the local /health, and the running file) and then the
 #     Portal through Caddy: PORTAL_URL/api/v1/health, PORTAL_URL/api/v1/build
@@ -78,6 +91,7 @@
 #   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time)
 #   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade, a reinstall or a failed build)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
+#   RESTART_TIMEOUT=180   (seconds a restart may take: the unit itself has no limit)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 #   AUTO=0 (1: the unattended mode above)
 #   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
@@ -93,12 +107,14 @@ STATE_DIR=${STATE_DIR:-/usr/local/share/flynnos}
 REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-1}
 FORCE=${FORCE:-0}
 STATUS_TRIES=${STATUS_TRIES:-10}
+RESTART_TIMEOUT=${RESTART_TIMEOUT:-180}
 WEB=${WEB:-1}
 WEB_ROOT=${WEB_ROOT:-/srv/flynnos-portal}
 WEB_KEEP=${WEB_KEEP:-4}
 AUTO=${AUTO:-0}
 PORTAL_URL=${PORTAL_URL:-}
 FAILED="$STATE_DIR/arcade-failed"
+PENDING="$STATE_DIR/arcade-pending"
 LOCK="$STATE_DIR/arcade-update.lock"
 LOG="$STATE_DIR/arcade-update.log"
 BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos tentacle-fleet"
@@ -124,6 +140,13 @@ journal() {
   noted=1
   printf 'flynnos-update: %s\n' "$*" >&3
 }
+# Unattended: a state that every run meets until somebody acts. The unit fails
+# each time, but the log of the last run that did something is kept.
+fail_again() {
+  noted=2
+  printf 'flynnos-update: failed: %s\n' "$*" >&3
+  exit 1
+}
 die() {
   err "error: $*"
   # before the log is open, err already went to the journal
@@ -138,7 +161,7 @@ if [ "$(id -u)" -eq 0 ]; then
 else
   command -v sudo > /dev/null || die "sudo is required"
 fi
-for c in curl sha256sum tar systemctl flock; do command -v "$c" > /dev/null || die "$c is required"; done
+for c in curl sha256sum tar systemctl flock timeout; do command -v "$c" > /dev/null || die "$c is required"; done
 [ "$(uname -m)" = aarch64 ] || die "this build is for aarch64, this machine is $(uname -m)"
 
 if [ "$AUTO" = 1 ]; then
@@ -167,18 +190,26 @@ if ! flock -n 9; then
   die "another update is running (lock $LOCK)"
 fi
 work=$(mktemp -d)
+installing=0 # 1 while $PENDING is there because of this run
 cleanup() {
   rc=$?
+  # an error or a stop signal while the files were being replaced
+  [ "$installing" != 1 ] || undo_update "interrupted: the update stopped half way (exit $rc)"
   rm -rf "$work"
   if [ -n "$run_log" ]; then
     # a stop with no line of its own (a download that failed, say)
-    [ "$rc" = 0 ] || [ "$noted" = 1 ] || journal "failed (exit $rc); the run's output is in $LOG"
+    [ "$rc" = 0 ] || [ "$noted" != 0 ] || journal "failed (exit $rc); the run's output is in $LOG"
     [ "$noted" != 1 ] || cp "$run_log" "$LOG" 2> /dev/null || true
     rm -f "$run_log"
   fi
   for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
   sudo rm -f "$BIN_DIR/.gem.new" 2> /dev/null || true
   sudo rm -f "$LIB_DIR/.libpdfium.so.new" 2> /dev/null || true
+  # the copies of an unhealthy install, once nothing needs them any more
+  if [ ! -e "$PENDING" ]; then
+    for b in $BINS; do sudo rm -f "$BIN_DIR/$b.undo" 2> /dev/null || true; done
+    sudo rm -f "$LIB_DIR/libpdfium.so.undo" 2> /dev/null || true
+  fi
   # a half-installed web build or link from an interrupted run
   if [ "$WEB" = 1 ]; then
     sudo rm -rf "$WEB_ROOT"/.new-* 2> /dev/null || true
@@ -186,6 +217,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT HUP PIPE # through cleanup, which undoes a half update
 if [ "$AUTO" = 1 ]; then
   run_log=$(mktemp)
   exec > "$run_log" 2>&1
@@ -201,7 +233,15 @@ if [ "$AUTO" = 1 ]; then
 fi
 
 # Builds that failed or were rolled back: "<short sha> <UTC time> <why>" per line.
-is_failed() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s {f = 1} END {exit !f}' "$FAILED"; }
+is_failed() {
+  [ -r "$FAILED" ] && awk -v s="$1" '
+    $1 != s || $3 == "unhealthy-box:" {next}
+    $3 == "interrupted:" {n++; next}
+    {f = 1}
+    END {exit !(f || n > 1)}' "$FAILED"
+}
+# rolled back on a box that was unhealthy before it: waits for a healthy box
+is_waiting() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {f = 1} END {exit !f}' "$FAILED"; }
 bad_build() { # $1 = short sha, rest = why. Never try this build again by itself.
   b=$1
   shift
@@ -328,12 +368,172 @@ portal_ok() { # $1 = the web build id Caddy and the daemon must serve ("" skips)
     case "$body" in *'"build_id"'*"\"$1\""*) ;; *) return 1 ;; esac
   fi
 }
+check_up() { # $1 = the new flynnosd, $2 = its version. One pass: is the service healthy and running the new files?
+  sudo systemctl is-active --quiet "$SERVICE" || return 1
+  out=$("$BIN_DIR/flynnosd" status 2> /dev/null) || return 1
+  case "$out" in
+    *"health:   disabled"*) ;; # no version in this output; the process check below still runs
+    *) case "$out" in *"\"version\":\"$2\""*) ;; *) return 1 ;; esac ;;
+  esac
+  running_is "$1"
+}
 current_web_id() { # the build id `current` names now, or nothing
   [ "$WEB" = 1 ] && [ -L "$WEB_ROOT/current" ] || return 0
   id=$(basename "$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)")
   case "$id" in *[!0-9a-f]*) return 0 ;; esac
   [ "${#id}" -ne 12 ] || printf '%s' "$id"
 }
+
+service_state() { systemctl is-active "$SERVICE" 2> /dev/null || true; }
+settle() { # a start that is still going on (a boot, a restart that was cut off) gets its time, but not for ever
+  t=0
+  while [ "$(service_state)" = activating ] && [ "$t" -lt "$RESTART_TIMEOUT" ]; do sleep 2; t=$((t + 2)); done
+}
+# The unit has no start limit of its own, so a build that hangs before it is
+# ready would block here until systemd kills this script. A crash loop may have
+# used up systemd's start limit: reset-failed clears it.
+restart_service() {
+  sudo systemctl reset-failed "$SERVICE" 2> /dev/null || true
+  sudo timeout -k 5 "$RESTART_TIMEOUT" systemctl restart "$SERVICE"
+}
+# The units next to flynnosd run the installed binaries from now: PERISCOPE, the
+# offline resolver (off until configured) and the preview service (socket-
+# activated; picks up the worker and library on its next start). Only notes.
+restart_helpers() {
+  for u in flynnos-periscope flynnos-resolver flynnos-preview; do
+    if systemctl cat "$u.service" > /dev/null 2>&1; then
+      sudo timeout -k 5 60 systemctl try-restart "$u.service" || err "note: $u.service did not restart"
+    fi
+  done
+}
+# The web build goes live with the new binaries: the `current` link flips by
+# renaming a new link over it, so Caddy never sees a missing or half link.
+flip_web() { # $1 = the folder `current` should name
+  sudo ln -sfn "$1" "$WEB_ROOT/.current.new" && sudo mv -T "$WEB_ROOT/.current.new" "$WEB_ROOT/current"
+}
+
+# The update in progress, kept in $PENDING as key=value lines.
+p_sha="" p_epoch="" p_ver="" p_web_id="" # what goes in
+p_undo=prev  # the suffix of the copies to go back to: prev, or undo (an unhealthy install)
+p_saved=""   # binaries that have such a copy
+p_fresh=""   # binaries this machine did not have before: undoing removes them
+p_lib=0      # 1: libpdfium.so has a copy too
+p_web=""     # what `current` named (none: there was no link; empty: the web app is not part of this)
+p_placed=0   # 1: every new file is in place
+p_listed=0   # 1: undoing has begun
+p_done=0     # 1: proven healthy, only the bookkeeping is left
+write_pending() { # on disk, copies included, before the first file is replaced
+  printf '%s\n' "sha=$p_sha" "epoch=$p_epoch" "ver=$p_ver" "web_id=$p_web_id" "undo=$p_undo" \
+    "saved=$p_saved" "fresh=$p_fresh" "lib=$p_lib" "web=$p_web" | sudo tee "$PENDING.new" > /dev/null
+  sudo sync
+  sudo mv -f "$PENDING.new" "$PENDING"
+  sudo sync
+}
+read_pending() {
+  while IFS='=' read -r k v; do
+    case "$k" in
+      sha) p_sha=$v ;; epoch) p_epoch=$v ;; ver) p_ver=$v ;; web_id) p_web_id=$v ;; undo) p_undo=$v ;;
+      saved) p_saved=$v ;; fresh) p_fresh=$v ;; lib) p_lib=$v ;; web) p_web=$v ;;
+      placed) p_placed=$v ;; listed) p_listed=$v ;; done) p_done=$v ;;
+    esac
+  done < "$PENDING"
+}
+commit_update() { # the new build is proven healthy: nothing to undo from here on
+  installing=0
+  # $PENDING goes last: a cut before that is finished by the next run, so the
+  # build is never installed a second time (over the .prev copies)
+  echo "done=1" | sudo tee -a "$PENDING" > /dev/null
+  sudo sync
+  printf '%s %s\n' "$p_sha" "$p_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
+  sudo sync
+  sudo rm -f "$PENDING"
+}
+put_back() { # $1 = folder, $2 = file
+  # a full disk has no room for a copy: then the kept file itself is linked in
+  { sudo cp -p "$1/$2.$p_undo" "$1/.$2.new" || sudo ln -f "$1/$2.$p_undo" "$1/.$2.new"; } \
+    && sudo mv -f "$1/.$2.new" "$1/$2"
+}
+undo_step() { "$@" || { undo_bad=1; err "this step of the rollback failed: $*"; }; }
+# Put everything back as it was before the update. Nothing in here stops it half
+# way: no failing step, no signal. The caller exits 1 after it.
+undo_update() { # $1 = why, for the failed list
+  set +e
+  trap '' TERM INT HUP PIPE
+  installing=0
+  undo_bad=0
+  # first of all: never install this build again by itself (else the timer
+  # would install it and roll it back every minute)
+  if [ "$p_listed" != 1 ]; then
+    printf '%s %s %s\n' "$p_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" | sudo tee -a "$FAILED" > /dev/null
+    echo "listed=1" | sudo tee -a "$PENDING" > /dev/null
+  fi
+  if [ -z "$p_saved" ]; then
+    err "No previous binaries to roll back to; check: sudo journalctl --namespace=flynnos -u $SERVICE"
+    journal "update to $p_sha failed and there was nothing to roll back to: check sudo journalctl --namespace=flynnos -u $SERVICE"
+    sudo rm -f "$PENDING"
+    return 0
+  fi
+  err "Rolling back to the previous binaries and web build"
+  for b in $p_saved; do undo_step put_back "$BIN_DIR" "$b"; done
+  for b in $p_fresh; do undo_step sudo rm -f "$BIN_DIR/$b"; done
+  [ "$p_lib" != 1 ] || undo_step put_back "$LIB_DIR" libpdfium.so
+  # the web app goes back with the daemon, so the two never drift apart
+  case "$p_web" in
+    "") ;;
+    none) [ ! -L "$WEB_ROOT/current" ] || undo_step sudo rm -f "$WEB_ROOT/current" ;;
+    *) undo_step flip_web "$p_web" ;;
+  esac
+  rollback_ok=0
+  if plain_ok && running_is "$BIN_DIR/flynnosd"; then
+    rollback_ok=1 # stopped before the restart: the old one never went away
+  elif restart_service && wait_for plain_ok && running_is "$BIN_DIR/flynnosd"; then
+    rollback_ok=1
+  fi
+  restart_helpers
+  # the Portal does not answer with the previous build either: it broke during
+  # the update, so this build is tried again when the box is healthy
+  case "$1" in
+    "rolled back:"*)
+      if [ "$rollback_ok" = 1 ] && [ "$undo_bad" = 0 ] && ! wait_for portal_ok "$(current_web_id)" ""; then
+        err "the Portal through Caddy ($PORTAL_URL) does not answer with the previous build either"
+        sudo sed -i "s/^\($p_sha [^ ]*\) rolled back:.*/\1 unhealthy-box: the Portal through Caddy broke during the update/" "$FAILED"
+      fi ;;
+  esac
+  sudo sync
+  if [ "$undo_bad" = 1 ]; then
+    err "The rollback is not complete (see above); the next run tries again"
+    journal "rollback of $p_sha is NOT COMPLETE (flynnosd healthy: $rollback_ok; see $LOG); the next run tries again"
+    return 0
+  fi
+  sudo rm -f "$PENDING"
+  if [ "$rollback_ok" = 1 ]; then
+    err "Rolled back; the previous version is running"
+    journal "rolled back $p_sha: ${1#rolled back: }; the previous build is running"
+  else
+    err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"
+    journal "rollback FAILED for $p_sha: the previous files are back but not healthy; check sudo journalctl --namespace=flynnos -u $SERVICE"
+  fi
+}
+
+# An update that was cut off (a power cut, kill -9): finish it or undo it first.
+if [ -e "$PENDING" ]; then
+  if [ "$AUTO" = 1 ] && [ "$(service_state)" = inactive ]; then
+    fail_again "an interrupted update is waiting, but $SERVICE is STOPPED; nothing changed (start it, and the next run finishes or undoes the update)"
+  fi
+  read_pending
+  [ -n "$p_sha" ] || die "$PENDING cannot be read; check the installed files, then delete it"
+  err "the update to $p_sha was interrupted"
+  settle
+  if [ "$p_done" = 1 ] || { [ "$p_placed" = 1 ] && [ "$p_listed" != 1 ] \
+    && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" && wait_for portal_ok "$p_web_id" "$p_ver"; }; then
+    commit_update
+    say "It is complete and healthy: build $p_sha stays"
+    journal "installed $p_sha (flynnosd $p_ver): finished an interrupted update"
+  else
+    undo_update "interrupted: a run was cut off half way"
+    exit 1
+  fi
+fi
 
 old_epoch=0
 old_sha=none
@@ -363,13 +563,23 @@ if [ "$FORCE" != 1 ]; then
   fi
 fi
 
-# Unattended: only update an install that is healthy now, through Caddy too.
-# Otherwise a problem that was already there would roll back (and list) a good build.
+# Unattended: is the install healthy now, through Caddy too? If not, a newer build
+# still goes in (a fix can only arrive that way), but never quietly, and a
+# rollback then does not blame that build for good.
+sick=0
 if [ "$AUTO" = 1 ]; then
+  if [ "$(service_state)" = inactive ]; then
+    # somebody stopped it (restoring the data, say): not ours to start
+    fail_again "$SERVICE is STOPPED, so build $build_sha waits; nothing changed (start it to go on)"
+  fi
+  settle
   if ! { plain_ok && running_is "$BIN_DIR/flynnosd" && wait_for portal_ok "$(current_web_id)" ""; }; then
-    err "the running install is not healthy (systemd, flynnosd status, the running file, or the Portal through Caddy at $PORTAL_URL); nothing changed"
-    journal "skip $build_sha: the running install is not healthy (local or through Caddy at PORTAL_URL); nothing changed"
-    exit 0
+    sick=1
+    if is_waiting "$build_sha"; then
+      fail_again "the running install is NOT HEALTHY and build $build_sha did not fix it (rolled back); waiting for a newer build or a repair by hand"
+    fi
+    err "WARNING: the running install is not healthy (systemd, flynnosd status, the running file, or the Portal through Caddy at $PORTAL_URL)"
+    journal "WARNING: the running install is NOT HEALTHY (local or through Caddy at PORTAL_URL); trying the newer build $build_sha"
   fi
 fi
 
@@ -501,16 +711,6 @@ if [ "$FORCE" != 1 ]; then
   [ "$new_epoch" -ge "$old_epoch" ] || bad_build "$build_sha" "refusing a downgrade (installed build $old_sha is newer than $new_sha); FORCE=1 overrides"
 fi
 
-check_up() { # one pass: is the service healthy and running the new files?
-  sudo systemctl is-active --quiet "$SERVICE" || return 1
-  out=$("$BIN_DIR/flynnosd" status 2> /dev/null) || return 1
-  case "$out" in
-    *"health:   disabled"*) ;; # no version in this output; the process check below still runs
-    *) case "$out" in *"\"version\":\"$new_ver\""*) ;; *) return 1 ;; esac ;;
-  esac
-  running_is "$src/flynnosd"
-}
-
 # The web build: copy it to its own folder first (nothing uses it yet). A build
 # id is a commit, so a folder that is already there holds the same files.
 old_web=""
@@ -542,33 +742,45 @@ if [ "$WEB" = 1 ]; then
   fi
 fi
 
-# Keep .prev only from an install that works right now (flynnosd and
-# flynnos-mcp together; the preview binaries too when they are there).
+# Copies to go back to. .prev is only ever an install that works right now; an
+# unhealthy one is copied to .undo instead (removed again after this run), so
+# .prev stays the last good one.
 CORE="flynnosd flynnos-mcp"
 have_current=1
 for b in $CORE; do [ -f "$BIN_DIR/$b" ] || have_current=0; done
-if [ "$have_current" = 1 ] && plain_ok; then
-  for b in $BINS; do [ ! -f "$BIN_DIR/$b" ] || sudo cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.new"; done
-  for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b.prev"; done
-elif [ "$have_current" = 1 ]; then
+# (sick: a check at the start of this run failed, the Portal through Caddy included)
+if [ "$have_current" = 1 ] && { [ "$sick" = 1 ] || ! { plain_ok && running_is "$BIN_DIR/flynnosd"; }; }; then
   err "note: the current install is not healthy, so $BIN_DIR/*.prev is left as it was"
+  p_undo=undo
+  sick=1
+fi
+p_sha=$new_sha p_epoch=$new_epoch p_ver=$new_ver p_web_id=$web_id
+for b in $BINS; do
+  if [ ! -f "$BIN_DIR/$b" ]; then
+    p_fresh="$p_fresh $b"
+  elif [ "$have_current" = 1 ]; then
+    p_saved="$p_saved $b"
+    sudo cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.new"
+  fi
+done
+for b in $p_saved; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b.$p_undo"; done
+if [ -f "$LIB_DIR/libpdfium.so" ]; then
+  sudo cp -p "$LIB_DIR/libpdfium.so" "$LIB_DIR/.libpdfium.so.new"
+  sudo mv -f "$LIB_DIR/.libpdfium.so.new" "$LIB_DIR/libpdfium.so.$p_undo"
+  p_lib=1
+fi
+if [ "$WEB" = 1 ]; then
+  p_web=${old_web:-$(readlink "$WEB_ROOT/current" 2> /dev/null || echo none)}
 fi
 
-# binaries this machine did not have before (the preview ones on a first
-# update): a rollback removes them instead of restoring a .prev
-fresh=""
-for b in $BINS; do [ -f "$BIN_DIR/$b" ] || fresh="$fresh $b"; done
+# everything that needs disk space comes before the first replaced file
 for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done
-for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
 sudo install -d -m 0755 -o root -g root "$LIB_DIR"
 sudo install -m 0644 -o root -g root "$src/libpdfium.so" "$LIB_DIR/.libpdfium.so.new"
+write_pending
+installing=1 # from here every way out goes through commit_update or undo_update
+for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
 sudo mv -f "$LIB_DIR/.libpdfium.so.new" "$LIB_DIR/libpdfium.so"
-# The web build goes live with the new binaries: the `current` link flips by
-# renaming a new link over it, so Caddy never sees a missing or half link.
-flip_web() { # $1 = the folder `current` should name
-  sudo ln -sfn "$1" "$WEB_ROOT/.current.new"
-  sudo mv -T "$WEB_ROOT/.current.new" "$WEB_ROOT/current"
-}
 if [ "$WEB" = 1 ]; then
   flip_web "$WEB_ROOT/$web_id"
   if [ -n "$old_web" ] && [ "$old_web" != "$WEB_ROOT/$web_id" ] && [ -d "$old_web" ]; then
@@ -576,69 +788,26 @@ if [ "$WEB" = 1 ]; then
     sudo mv -T "$WEB_ROOT/.previous.new" "$WEB_ROOT/previous"
   fi
 fi
-# PERISCOPE (its own unit, installed by hand) runs the new binary from now
-if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
-  sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
-fi
-# the offline resolver (its own unit, installed by hand, off until configured)
-if systemctl cat flynnos-resolver.service > /dev/null 2>&1; then
-  sudo systemctl try-restart flynnos-resolver.service || err "note: flynnos-resolver.service did not restart"
-fi
-# the preview service (socket-activated) picks up the new worker and library
-# on its next start; restart it now if it is running
-if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
-  sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"
-else
-  err "note: the preview units are not installed yet; run: sudo $BIN_DIR/flynnosd install"
-fi
+sudo sync
+echo "placed=1" | sudo tee -a "$PENDING" > /dev/null
+restart_helpers
+systemctl cat flynnos-preview.service > /dev/null 2>&1 \
+  || err "note: the preview units are not installed yet; run: sudo $BIN_DIR/flynnosd install"
 
 say "Restarting $SERVICE"
 web_ok() { [ "$WEB" != 1 ] || [ -f "$WEB_ROOT/current/index.html" ]; }
 # then the Portal as a browser sees it, through Caddy (when PORTAL_URL is set):
 # both the daemon and Caddy must serve this build's web app
-if sudo systemctl restart "$SERVICE" && wait_for check_up && web_ok \
+if restart_service && wait_for check_up "$src/flynnosd" "$new_ver" && web_ok \
   && { wait_for portal_ok "$web_id" "$new_ver" || { err "the Portal through Caddy ($PORTAL_URL) does not serve this build"; false; }; }; then
+  commit_update
   say "OK: $SERVICE is up and running the new binary"
 else
   err "the update did not come up cleanly"
-  # never install this build again by itself (else the timer would install
-  # and roll it back every minute)
-  printf '%s %s %s\n' "$build_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "rolled back" | sudo tee -a "$FAILED" > /dev/null || true
-  rollback_ok=0
-  # the web app goes back with the daemon, so the two never drift apart
-  if [ "$WEB" = 1 ] && [ -n "$old_web" ] && [ -d "$old_web" ]; then
-    err "Putting the previous web build back"
-    flip_web "$old_web"
-  fi
-  if [ -f "$BIN_DIR/flynnosd.prev" ] && [ -f "$BIN_DIR/flynnos-mcp.prev" ]; then
-    err "Rolling back to the previous binaries"
-    for b in $BINS; do
-      case " $fresh " in *" $b "*) continue ;; esac
-      [ ! -f "$BIN_DIR/$b.prev" ] || sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new"
-    done
-    for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
-    for b in $fresh; do sudo rm -f "$BIN_DIR/$b"; done
-    if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
-    if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
-      sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
-    fi
-    if systemctl cat flynnos-resolver.service > /dev/null 2>&1; then
-      sudo systemctl try-restart flynnos-resolver.service || err "note: flynnos-resolver.service did not restart"
-    fi
-    # the preview service runs the restored worker from its next start
-    if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
-      sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"
-    fi
-    if [ "$rollback_ok" = 1 ]; then
-      err "Rolled back; the previous version is running"
-      journal "rolled back $build_sha: it did not come up (local or through Caddy); the previous build is running; not retried"
-    else
-      err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"
-      journal "rollback FAILED for $build_sha: check sudo journalctl --namespace=flynnos -u $SERVICE"
-    fi
+  if [ "$sick" = 1 ]; then
+    undo_update "unhealthy-box: it did not come up, but the install was not healthy before it either"
   else
-    err "No previous binaries to roll back to; check: sudo journalctl --namespace=flynnos -u $SERVICE"
-    journal "update to $build_sha failed and there was nothing to roll back to: check sudo journalctl --namespace=flynnos -u $SERVICE"
+    undo_update "rolled back: it did not come up (local or through Caddy)"
   fi
   exit 1
 fi
@@ -665,11 +834,9 @@ if [ "$WEB" = 1 ]; then
   done
 fi
 
-sudo mkdir -p "$STATE_DIR"
-printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
 [ "$WEB" != 1 ] || say "Portal web build now served: $web_id (previous kept for rollback)"
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
-journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}"
+journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}$([ "$sick" = 0 ] || echo "; the install before it was NOT healthy")"
 # The TV app (FT-773): a new build may carry a new TV app. The TV updater is its
 # own unit (it runs as the user that keeps the signing key); starting it is
 # best effort and never part of this update's result.

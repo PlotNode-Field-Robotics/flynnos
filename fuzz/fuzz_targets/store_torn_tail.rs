@@ -40,6 +40,17 @@ fn scratch() -> &'static PathBuf {
 
 /// Build a real segment file. Returns the bytes and, per whole batch, the file
 /// length and the record count once that batch is written.
+///
+/// Every record byte gets its high bit set, so a cut frame can never contain a
+/// whole valid one (open would then rightly say `Corrupt`, not `TornTail`, and
+/// the cut-only promise below would not hold). A frame here is at most 284
+/// bytes, so a header inside it needs a count under 0x100 and a small
+/// `body_len`: both start with zero bytes. Record bytes are never zero, which
+/// leaves only the real frame's own header and length fields to supply them.
+/// Read from any of those offsets, the count is 0 or too big for the body, or
+/// the next length comes out of record bytes and is over 2 GiB. The one shape
+/// left is count 1, `body_len` 4 and an empty record, with the CRC taken from
+/// record bytes; that CRC is 99 2e 74 ec, and 2e and 74 have no high bit.
 fn build(b: &Built) -> (Vec<u8>, Vec<(usize, u64)>) {
     let path = scratch();
     let _ = fs::remove_file(path);
@@ -49,7 +60,7 @@ fn build(b: &Built) -> (Vec<u8>, Vec<(usize, u64)>) {
         let recs: Vec<Vec<u8>> = batch
             .iter()
             .take(4)
-            .map(|r| r.iter().copied().take(64).collect())
+            .map(|r| r.iter().take(64).map(|b| b | 0x80).collect())
             .collect();
         if recs.is_empty() {
             continue;

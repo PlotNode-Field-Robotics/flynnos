@@ -16,10 +16,10 @@ GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folde
 | `registry` | `get @...` registry | `flynnos_mcp::core::REGISTRIES`, `flynnos_tickets::REGISTRIES`, `flynnos_assets::REGISTRIES`, `flynnos_projects::REGISTRIES` (name and spec version) |
 | `item-kind`, `status`, `link-type` | item kind, each of its statuses, link type | `Schema::kinds()`, `flynnos_tickets::kinds::KINDS`, `flynnos_projects::kinds::STAGE_STATUSES` (and `waiting`), `Schema::link_types()` |
 | `cli` | `flynnosd` command and flag, `flynnos-mcp` flag | `flynnosd::cli::{COMMANDS, FLAGS}`, `flynnos_mcp::cli::FLAGS` (each with its help text) |
-| `config-key` | config key | `flynnosd::config::KEYS`, `flynnos_config::gem::KEYS`, `portal_live::config::{CONNECTOR_KEYS, TERMINAL_KEYS}` (each with type and default) |
+| `config-key` | config key | `flynnosd::config::KEYS`, `flynnos_config::gem::KEYS` (each with type and default) |
 | `web-screen` | Portal web screen (an address in the app) | `gem_check::surface::WEB_SCREENS`, kept equal to the screen files in `web/src/screens` (one per screen) by a test |
 
-The old keyboard-driven terminal app (`flynnos-ui-core`, `flynnos-ui-tui`, `portal`) has no pages: the web Portal replaced it (F-056) and its UI action, screen and lens pages and the per-screen combined pages were removed (FT-700).
+The old native Mac app and its text screens have no pages: the web Portal replaced them (F-056) and their code is gone.
 
 A thing the code does not yet list anywhere (device plugins and their ops, `[ssh]`, `[[device]]`: design only in `docs/design/devices.md`) is not checked until its registry exists. When you add a registry-less thing, add it to a registry list with a unit test that keeps the list true to the parser, like the lists above.
 

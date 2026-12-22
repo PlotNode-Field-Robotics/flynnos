@@ -24,14 +24,14 @@ flynnos: the one environment file (flynnos.toml)
   flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits]
                          [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST]
                          [--limit OP:name=value:...]... [--exe PATH] [--data FILE]
-  flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
+  flynnos migrate [--flynnosd FILE] [--out FILE] [--force]
   flynnos config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run]
                          [--unrecorded] [--ledger-data DIR]
   flynnos gem [NAME [PART]] | gem find WORDS | gem list [SECTION]
   flynnos version | help
 
   --config FILE  --machine NAME  --state-dir DIR
-  --flynnosd-target FILE  --portal-target FILE
+  --flynnosd-target FILE
 ";
 
 const VALUE_FLAGS: &[&str] = &[
@@ -39,12 +39,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--machine",
     "--state-dir",
     "--flynnosd-target",
-    "--portal-target",
     "--try",
     "--expect",
     "--why",
     "--flynnosd",
-    "--portal",
     "--out",
     "--ledger-data",
     "--from",
@@ -146,6 +144,16 @@ fn root_master() -> Option<PathBuf> {
         .map(|d| d.config.join("flynnos.toml"))
 }
 
+/// Where the master lives by default: `$XDG_CONFIG_HOME/flynnos/flynnos.toml`,
+/// else `~/.config/flynnos/flynnos.toml` (the same on macOS: one file for
+/// every machine, F-017). `$FLYNNOS_CONFIG` is looked at before this.
+fn default_master() -> Option<PathBuf> {
+    if let Some(x) = env_var("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(x).join("flynnos/flynnos.toml"));
+    }
+    Some(PathBuf::from(env_var("HOME")?).join(".config/flynnos/flynnos.toml"))
+}
+
 /// Who is changing things. As root the name comes from the kernel's login
 /// uid, never from an environment variable (see `record::resolve_author`).
 fn author() -> Result<String, String> {
@@ -189,10 +197,7 @@ fn ledger_data(a: &Args, flynnosd_file: &std::path::Path) -> Option<PathBuf> {
 /// Whether this run must be recorded: as root on Linux, or when any file it
 /// touches is under /etc/flynnos (RL-47).
 fn must_record(env: &Env) -> bool {
-    crate::record::recording_required(
-        is_root_linux(),
-        &[&env.master, &env.targets.flynnosd, &env.targets.portal],
-    )
+    crate::record::recording_required(is_root_linux(), &[&env.master, &env.targets.flynnosd])
 }
 
 /// The recorder for a change, or none when recording is not required or
@@ -243,7 +248,7 @@ fn build_env_with(a: &Args, strict: bool) -> Result<Env, String> {
         .map(PathBuf::from)
         .or_else(|| env_var("FLYNNOS_CONFIG").map(PathBuf::from))
         .or_else(root_master)
-        .or_else(portal_live::config::default_path)
+        .or_else(default_master)
         .ok_or("cannot find flynnos.toml: give --config FILE")?;
     let state_dir = a
         .val("--state-dir")
@@ -258,19 +263,10 @@ fn build_env_with(a: &Args, strict: bool) -> Result<Env, String> {
                 .map(|d| flynnos_platform::paths::config_file(&d.config))
                 .unwrap_or_else(|_| PathBuf::from("/etc/flynnos/flynnosd.toml"))
         });
-    let portal = a
-        .val("--portal-target")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            master
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("portal.toml")
-        });
     Ok(Env {
         master,
         state_dir,
-        targets: Targets { flynnosd, portal },
+        targets: Targets { flynnosd },
         machine: a
             .val("--machine")
             .map_or_else(default_machine, String::from),
@@ -542,7 +538,6 @@ fn migrate_cmd(a: &Args) -> Res {
             .map(|d| flynnos_platform::paths::config_file(&d.config));
     let src = Sources {
         flynnosd: read(a.val("--flynnosd"), flynnosd_default)?,
-        portal: read(a.val("--portal"), portal_live::config::default_path())?,
     };
     let text = migrate::migrate(&src).map_err(|e| (1, e.to_string()))?;
     match a.val("--out") {
@@ -711,7 +706,6 @@ fn config_migrate_cmd(a: &Args) -> Res {
         let text = migrate::migrate_for(
             &Sources {
                 flynnosd: Some(old.clone()),
-                portal: None,
             },
             Some(&env.machine),
         )
@@ -790,8 +784,6 @@ fn spawn_watcher(env: &Env) {
         .arg(&env.machine)
         .arg("--flynnosd-target")
         .arg(&env.targets.flynnosd)
-        .arg("--portal-target")
-        .arg(&env.targets.portal)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -859,22 +851,12 @@ mod tests {
 
     #[test]
     fn gem_keys_are_the_sections_the_parser_knows() {
-        let text = "schema = 1\n[home]\ntime_zone = \"UTC\"\n[service]\n[[device]]\nid = \"a\"\nplugin = \"linux-host\"\n[device.ssh]\nhost = \"a.example\"\n[connectors.arcade]\nhost = \"a\"\n[portal.terminal]\nhost = \"a\"\n[machine.x]\nruns = [\"portal\"]\n";
+        let text = "schema = 1\n[home]\ntime_zone = \"UTC\"\n[service]\n[[device]]\nid = \"a\"\nplugin = \"linux-host\"\n[device.ssh]\nhost = \"a.example\"\n[machine.x]\nruns = [\"flynnosd\"]\n";
         Config::parse(text).unwrap().check().unwrap();
         for (k, _) in KEYS {
             let top = k.split('.').next().unwrap();
             assert!(
-                [
-                    "schema",
-                    "home",
-                    "service",
-                    "device",
-                    "connectors",
-                    "portal",
-                    "copy",
-                    "machine"
-                ]
-                .contains(&top),
+                ["schema", "home", "service", "device", "copy", "machine"].contains(&top),
                 "{k}"
             );
         }

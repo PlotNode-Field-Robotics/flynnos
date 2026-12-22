@@ -8,7 +8,7 @@ use flynnos_devices::health::{Board, Monitor, Reach, State, UpConfig, parse_targ
 use flynnos_devices::{Hub, NoCredentials, parse_devices};
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_platform::HomeZone;
-use flynnos_tron::{Tron, TronConfig};
+use flynnos_tron::{Principal, Tron, TronConfig};
 use flynnosd::up::{LedgerSink, close_reason, step};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -308,4 +308,78 @@ fn a_question_closed_by_an_update_says_updating_not_up_again() {
     // and the reason it is dropped for is not "Up again"
     assert_eq!(close_reason(State::Updating), "it is updating");
     assert_eq!(close_reason(State::Up), "it is Up again");
+}
+
+/// FT-1468: the question of an important target that is down must not be lost
+/// because one write of it failed.
+#[test]
+fn a_question_that_could_not_be_written_is_asked_again() {
+    let mut r = rig();
+    // another write holds the key the sink uses first, so its first write fails
+    let who = Principal::connector("up", "t1");
+    let p = r
+        .tron
+        .plan(
+            &who,
+            &serde_json::json!([{"op": "import_asset", "source": "up", "external_id": "other",
+                "fields": {"name": "Other box", "type": "computer"}}]),
+            None,
+        )
+        .unwrap();
+    r.tron.apply(&who, p.n, "up-t1-0").unwrap();
+
+    // down from the start: no asset yet, so the question is the first write
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    r.step(1_000_000);
+    r.step(1_000_000 + 61_000);
+    assert!(r.items("question").is_empty(), "the first write fails");
+    r.step(1_000_000 + 200_000);
+    assert_eq!(r.items("question").len(), 1);
+}
+
+/// FT-1470: a target pinned to an asset does not write a last-seen reading on
+/// every check, and a restart does not write another one.
+#[test]
+fn a_pinned_asset_gets_one_last_seen_reading_a_day() {
+    let mut r = rig();
+    let who = Principal::cli("test", "t");
+    let p = r
+        .tron
+        .plan(
+            &who,
+            &serde_json::json!([{"op": "create", "kind": "asset",
+                "fields": {"name": "Pinned box", "type": "computer"}}]),
+            None,
+        )
+        .unwrap();
+    r.tron.apply(&who, p.n, "k-pin-1").unwrap();
+    let asset = flynnos_items::ids::display(r.items("asset")[0].0);
+    let cfg = format!("{CFG}asset = \"{asset}\"\n");
+    let monitor = |now| {
+        let (up, raw) = parse_targets(&cfg).unwrap();
+        let targets = resolve(&raw, &parse_devices(&cfg).unwrap()).unwrap();
+        Monitor::new(up, targets, now)
+    };
+    let last_seen = |r: &Rig| {
+        r.items("reading")
+            .iter()
+            .filter(|x| x.1["meter"] == "last-seen")
+            .count()
+    };
+
+    let start = 1_000_000;
+    r.monitor = monitor(start);
+    // a day of healthy checks, one every 15 minutes
+    for k in 0..96 {
+        r.step(start + k * 900_000);
+    }
+    assert_eq!(last_seen(&r), 1);
+    // the service restarts within the day
+    r.monitor = monitor(start + 86_000_000);
+    r.sink = LedgerSink::new(Arc::clone(&r.tron), "t2");
+    r.step(start + 86_000_000);
+    assert_eq!(last_seen(&r), 1);
+    // a day after the first one there is a second
+    r.step(start + 87_000_000);
+    assert_eq!(last_seen(&r), 2);
 }
