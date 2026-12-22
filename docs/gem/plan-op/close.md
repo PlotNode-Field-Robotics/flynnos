@@ -17,7 +17,7 @@ Finishes an item. The kind picks the closed status that fits, and the item stops
 - `status`: optional. A done or canceled status of the item's kind, like `wont_fix`. The common words map to the kind's own: `done` or `closed` is the kind's done status (`fixed` on a bug), `canceled` its canceled one.
 - `note`: optional, 1 to 4000 characters, for a close of one item by `id`. It is added as a comment on the item in the same batch, for example the PR that finished it. `reason` is kept in the history instead. A `note` on a `$handle` made in the same plan is refused at `/ops/<n>/note` (the item has no id yet to comment on): close it, then comment. A close that moves the status too is one version, not two (for writes made from now on; older history keeps its versions).
 
-An idea closes with `done` (status `promoted`) or `dropped`; a bug closes as `fixed` or `wont_fix`. A ticket that was waiting loses its `waiting_on`. A `duplicate` close needs a `duplicates` link in the same plan.
+An idea closes with `done` (status `promoted`) or `dropped`; a bug closes as `fixed` or `wont_fix`. A ticket that was waiting loses its `waiting_on`. Closing a question, even as dropped, also ends the waits its `ask` set on other tickets, unless another open question still blocks them; the row lists them under `knock_ons`, `still_waiting` and `kept` (set to wait by hand, so left as it is). A `duplicate` close needs a `duplicates` link in the same plan.
 
 ## What comes back
 
