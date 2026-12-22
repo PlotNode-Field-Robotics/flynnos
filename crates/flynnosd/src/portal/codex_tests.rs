@@ -217,7 +217,7 @@ fn the_landing_builds_no_item_page_and_its_cards_match_the_page() {
             &c,
             json!([{"op": "create", "kind": "article", "fields": {
                 "title": format!("Synthetic note {n}"), "type": "reference", "area": "lab",
-                "body": "A synthetic note.", "tags": ["lab"],
+                "body": "A synthetic note.", "tags": ["solar"],
                 "claims": [{"text": "Reads 5 per s", "mark": "source-says", "source": "manual"}]}}]),
             &format!("k-cdx-020{n}"),
         );
