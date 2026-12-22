@@ -1,4 +1,6 @@
-# FlynnOS UI: design (v0, living document)
+# FlynnOS UI: design (v0, kept as history)
+
+**Superseded (F-056): the web Portal (`web/`) replaced the native Mac app and its text screens, and their code was removed on 2026-12-22.** The rest of this page is the design they were built from, kept for its reasons. Nothing below describes something you can build or run today.
 
 Status: **main view and tickets view built; viewer and Knowledge Store UI next** (build order in §7, F-035). The main view was designed and approved in F-018 (issues #88 to #95); the tickets view in F-020 to F-022. Items on hold are listed in §8. The rest of this document is the earlier direction (batch 1, Flynn's words in everything-app `docs/source/2026-12-05-ui-1.md`) and is not final until he agrees to each piece.
 
@@ -31,7 +33,7 @@ Research behind it:
 ```
 L4 PORTAL     shells: Mac window (first) · terminal over SSH · LAN web · iPhone (later)
 L3 lenses     tickets · assets · projects · knowledge · S.A.W. · GEM · themes   ← modules, install what you want
-L2 ui-core     flynnos-ui-core: pure Rust, no I/O
+L2 ui-core     the shared UI core: pure Rust, no I/O
               layout tree · view-model nodes (small fixed set) · ONE actions registry
               keymaps as data · data requests · focus/hints · theme roles · text size
 L1 GRID       gridd: the API + MCP; the UI is just another client of TRON, like Claude
@@ -39,7 +41,7 @@ L0 kernel     TRON · DISC (CLU rules and SENTRY rights run inside TRON)
 ```
 
 - **The core describes, the shells draw.**
-  - `flynnos-ui-core` follows the Crux / Elm pattern: event → update → view-model.
+  - The core follows the Crux / Elm pattern: event → update → view-model.
   - We test `crux_core` first and adopt it if it fits, otherwise build our own on the same pattern.
   - The view vocabulary stays small, to avoid a "god protocol": list, table, detail, form, tree, graph, chart, media, text, status, palette, overlay.
 - **One actions registry drives everything:**
@@ -176,7 +178,7 @@ Approved in F-018; Flynn's words in everything-app `docs/source/2026-12-05-ui-2.
 
 Still open: the index lens and the landing view (held, §8). One config file, `flynnos.toml`: `docs/design/config.md` (F-017, F-036).
 
-**As built:** the Logs panel follows the newest line at the bottom (#200); the panels run on live ARCADE data (`docs/portal-live.md`); the System panel shows the Up list (one line per checked target, worst first; a capital letter opens its details; F-046, docs/design/plugins.md).
+**As built:** the Logs panel follows the newest line at the bottom (#200); the panels run on live ARCADE data; the System panel shows the Up list (one line per checked target, worst first; a capital letter opens its details; F-046, docs/design/plugins.md).
 
 ## 7. Build order (UI)
 
