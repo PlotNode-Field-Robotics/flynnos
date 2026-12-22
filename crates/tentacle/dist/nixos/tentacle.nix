@@ -29,6 +29,18 @@ let
   };
   target = targets.${system} or (throw "tentacle: no release build for ${system}");
 
+  plannedScript = pkgs.writeShellScript "tentacle-planned" ''
+    case "$(${pkgs.systemd}/bin/systemctl is-system-running)" in
+      running|degraded)
+        n=$(${pkgs.coreutils}/bin/date +%s)
+        printf 'tentacle-planned/1\nwho=nixos\nwhat=nixos\nunits=tentacle.service\nstart=%s\nend=%s\n' "$n" "$((n + 600))" > /run/tentacle-planned.new &&
+          ${pkgs.coreutils}/bin/chmod 0644 /run/tentacle-planned.new &&
+          ${pkgs.coreutils}/bin/mv -f /run/tentacle-planned.new /run/tentacle-planned
+        ;;
+    esac
+    exit 0
+  '';
+
   tentacle = pkgs.stdenvNoCC.mkDerivation {
     pname = "tentacle";
     version = pin.version;
@@ -97,6 +109,12 @@ in
       # a changed config or a new pin restarts it on switch
       restartTriggers = [ cfg.configFile cfg.package ];
       serviceConfig = {
+        # FT-1367: a start while the system is already up is a switch, a
+        # restart or a rollback: say so for ten minutes, with an end that
+        # always comes. Root writes it (the "+"); at boot the system is
+        # "starting" and nothing is written. The Tentacle believes only a
+        # root-owned file.
+        ExecStartPre = "+${plannedScript}";
         Type = "notify";
         NotifyAccess = "main";
         ExecStart = "${cfg.package}/bin/tentacle --config /etc/tentacle/tentacle.toml";

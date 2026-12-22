@@ -54,6 +54,7 @@ pub mod incident;
 pub mod logprefix;
 pub mod maintenance;
 pub mod pack;
+pub mod planned;
 pub mod planner;
 pub mod playbook;
 pub mod policy;

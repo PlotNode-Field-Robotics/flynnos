@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash;
 use crate::maintenance::Flow;
+use crate::planned::{FIELD_PLANNED, Window, explained_by};
 use crate::playbook::{ESCALATE_VERBS, Playbook, render_text};
 use crate::wire::{CheckOutcome, Event, Evidence, Precondition, Step, WOULD_HAVE_V, WouldHave};
 
@@ -65,6 +66,10 @@ pub struct PlanContext {
     pub was_running: BTreeSet<String>,
     /// What the caller knows about the units on this device (FT-1354).
     pub units: Units,
+    /// Planned work the caller knows of on this device, from a source it
+    /// trusts (FT-1367): Kora's windows read from ARCADE. A device's own
+    /// marker comes on the event ([`FIELD_PLANNED`]).
+    pub windows: Vec<Window>,
 }
 
 /// What a caller knows about the units that exist on a device. A step that
@@ -315,6 +320,15 @@ pub enum SuppressReason {
     /// A Tentacle update is going on and this is the noise it makes
     /// (FT-1356).
     Updating,
+    /// Planned work explains this (FT-1367): somebody is updating, rolling
+    /// back or restarting the device on purpose, and this is the noise that
+    /// makes. The window ends by itself.
+    Planned {
+        /// Who does the work.
+        who: String,
+        /// What kind of work.
+        what: String,
+    },
     /// The drive was taken off in an orderly way: a clean unmount came
     /// right before the USB disconnect (FT-1367).
     OrderlyRemoval,
@@ -487,6 +501,25 @@ impl Planner {
                     playbook: pb.id.clone(),
                     key,
                     reason: SuppressReason::Updating,
+                });
+                continue;
+            }
+            let on_event = event
+                .field(FIELD_PLANNED)
+                .and_then(|v| Window::from_field(v, &event.device));
+            if let Some(w) = explained_by(
+                ctx.windows.iter().chain(on_event.iter()),
+                &pb.id,
+                event,
+                ctx.now_ms,
+            ) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::Planned {
+                        who: w.who.clone(),
+                        what: w.what.clone(),
+                    },
                 });
                 continue;
             }

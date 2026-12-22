@@ -461,6 +461,32 @@ where
         error(code, msg, extra, &[])
     }
 
+    /// FT-1367: a reboot asked for here is planned work. Say so in Kora's
+    /// folder before it is sent, for ten minutes (it ends by itself), so
+    /// the silence while the device is down is not planned for as a fault;
+    /// a device still silent when it ends is. Best effort, nothing else
+    /// changes: no folder, no window.
+    fn plan_reboot(&self, device: &str, command: &str) {
+        let Some(dir) = &self.planned_dir else {
+            return;
+        };
+        if !restarts(command) {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let w = kora_core::planned::Window {
+            who: "device-tool".into(),
+            what: "device_job".into(),
+            device: device.to_string(),
+            units: Vec::new(),
+            start_ms: now,
+            end_ms: now + 10 * 60_000,
+        };
+        let _ = crate::fleet::real::write_planned(dir, &w);
+    }
+
     fn device_run(&self, args: &Value, who: &Ident) -> CallToolResult {
         let actor = match self.writer("device", who, true) {
             Ok(a) => a,
@@ -495,6 +521,7 @@ where
         }
         let reach = self.reach.as_ref().expect("checked by the caller");
         let limit = num(args, "limit_min", LIMIT_DEFAULT_MIN).clamp(1, LIMIT_MAX_MIN);
+        self.plan_reboot(&m.id, command);
         let ran = self.tron.device_run(
             &self.principal(&actor),
             reach,

@@ -100,4 +100,11 @@ fp="$(printf '%s\n' "$key" | sed -n 's/^fingerprint //p')"
 bashio::log.info "Device key fingerprint: ${fp}"
 bashio::log.info "Until it is accepted, Kora keeps this key waiting. On ARCADE: sudo flynnosd owner kora accept ${device} ${fp}"
 
+# FT-1367: the app was just (re)started, by an update or by Home Assistant:
+# say so for ten minutes, with an end that always comes, so the Tentacle can
+# tell it from a fault. Written here, as root inside the app, in /run.
+_now=$(date +%s)
+printf 'tentacle-planned/1\nwho=ha-app\nwhat=ha_app\nunits=tentacle.service\nstart=%s\nend=%s\n' "$_now" "$((_now + 600))" > /run/tentacle-planned.new 2> /dev/null &&
+  chmod 0644 /run/tentacle-planned.new && mv -f /run/tentacle-planned.new /run/tentacle-planned || true
+
 exec /usr/local/bin/tentacle --config /data/tentacle.toml

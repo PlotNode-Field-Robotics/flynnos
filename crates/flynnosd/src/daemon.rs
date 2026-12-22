@@ -299,6 +299,11 @@ fn serve_mcp_socket(
             None => core.with_up(rt.up.clone()),
         }
         .with_reach(rt.reach.clone())
+        .with_planned_dir(
+            rt.kora
+                .as_ref()
+                .map(|_| rt.dirs.data.join("kora").join(kora::windows::DIR_NAME)),
+        )
         .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
     );
 
@@ -426,6 +431,11 @@ fn serve_remote(
             None => core.with_up(rt.up.clone()),
         }
         .with_reach(rt.reach.clone())
+        .with_planned_dir(
+            rt.kora
+                .as_ref()
+                .map(|_| rt.dirs.data.join("kora").join(kora::windows::DIR_NAME)),
+        )
         .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
     );
 

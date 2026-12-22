@@ -67,7 +67,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.34
+v=0.3.35
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -230,12 +230,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.34-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.35-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.34-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.35-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 
@@ -259,6 +259,42 @@ id>.toml`. Two starter playbooks need that role:
 - `kvmd_down`: a kvmd unit failed or is looping. Record only; Kora never
   restarts kvmd, since a kvmd-otg restart drops the target's USB devices.
 - `msd_filling`: the MSD partition crossed the disk warning. Record only.
+
+### Planned work (FT-1367)
+
+When somebody is working on a device on purpose (an update, a rollback, a
+NixOS switch, the Home Assistant app, a macOS update), the stop and start it
+causes is not a fault, and Kora should not suggest a fix for it. The work says
+so in a small root-owned file, `/run/tentacle-planned` (`/var/run/` on a
+Mac):
+
+```
+tentacle-planned/1
+who=install
+what=update
+units=tentacle.service
+start=<unix seconds>
+end=<unix seconds, at most 30 minutes after the start>
+```
+
+`what` is one of `update`, `rollback`, `nixos`, `ha_app`, `macos`,
+`device_job`. Writers: `dist/install.sh`, `dist/macos/install.sh`, the
+rollback the fleet updater runs, `dist/nixos/tentacle.nix` (a start while the
+system is already up) and the Home Assistant app's `run.sh`. The Tentacle
+believes the file only if it is a plain file owned by root that group and
+others cannot write, in a folder only root can write, with an end. Anything
+else is no marker, and a log line cannot make one (the field it becomes is
+removed from every line first). While it is in force, only what the work
+explains is quiet: the stall of the `systemd` collector, the stop timeout of a
+unit the marker names (or of a `tentacle*` unit for work on the Tentacle), and
+the silence of the device. A crash, another unit, a disk, memory or a drive
+dropping in the same minutes is still planned for. A unit that is still failed
+when the window ends, and a collector that is still stalled (no "running
+again" came), is said again, with `after_planned_work=yes` and its checks. The
+list of what was kept quiet is saved with the Tentacle's state, so the restart
+the work itself causes does not lose it. The marker is opened without
+following a link and the opened file is checked, not its name. The older `/run/tentacle-update` (plain seconds, ten minutes) is still
+read, so an old install script and a new Tentacle still agree.
 
 ### Other systemd Linux
 
