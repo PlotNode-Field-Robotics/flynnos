@@ -166,6 +166,41 @@ fn a_reboot_that_drops_the_connection_is_restarting_not_an_error() {
 }
 
 #[test]
+fn a_reboot_the_device_had_no_room_for_is_not_started_and_not_restarting() {
+    let r = rig();
+    *r.fake.says.lock().unwrap() = "hydrap0id nohome\n".into();
+    let (v, err) = r.call("device", run("sudo reboot"));
+    assert!(err, "{v}");
+    let said = v.to_string();
+    assert!(said.contains("nothing was started"), "{v}");
+    assert!(!said.contains("may be running"), "{v}");
+    let l = r.ok("device", json!({"do": "list"}));
+    assert_eq!(l["running_jobs"], json!([]), "{l}");
+    let b = r.ok("brief", json!({}));
+    let job = &b["devices"]["your_jobs"][0];
+    assert_eq!(
+        (&job["job"], &job["state"]),
+        (&json!("J-1"), &json!("not_started")),
+        "{job}"
+    );
+}
+
+#[test]
+fn a_job_ended_for_printing_too_much_says_so() {
+    let r = rig();
+    *r.fake.says.lock().unwrap() = "hydrap0id output_limit - 300000000 4 0 0\nend\n".into();
+    let v = r.ok("device", run("yes"));
+    assert_eq!(
+        (&v["state"], &v["ok"]),
+        (&json!("output_limit"), &json!(false)),
+        "{v}"
+    );
+    assert!(v["output"]["stdout_cut"].is_string(), "{v}");
+    let l = r.ok("device", json!({"do": "list"}));
+    assert_eq!(l["running_jobs"], json!([]), "{l}");
+}
+
+#[test]
 fn a_reboot_is_planned_work_for_kora_and_other_commands_are_not() {
     let r = rig();
     let dir = std::env::temp_dir().join(format!("planned-reboot-{}", std::process::id()));

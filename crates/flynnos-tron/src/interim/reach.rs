@@ -97,6 +97,11 @@ fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
                     format!("{ENDED_WITH}{}", e.unwrap_or(-1)),
                 ),
                 (JobState::Timeout, _) => (Some(false), code, "ran into its time limit".into()),
+                (JobState::OutputLimit, _) => (
+                    Some(false),
+                    code,
+                    "printed too much and was ended (the end of its output is kept)".into(),
+                ),
                 (JobState::Stopped, _) => (Some(false), code, "was stopped".into()),
                 (JobState::Lost, _) => (
                     Some(false),

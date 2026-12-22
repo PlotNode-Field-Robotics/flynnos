@@ -215,6 +215,12 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
     row
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread built [`Labels`] (a walk of every item).
+    pub(crate) static LABELS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The display labels of the category records, by code. Built once per read
 /// from the read model; a code or label the category kind marks sensitive is
 /// left out, and an archived record never shadows a live one. A hidden
@@ -229,6 +235,8 @@ pub struct Labels {
 
 impl Labels {
     pub fn of(v: &View, schema: &dyn flynnos_items::Schema) -> Self {
+        #[cfg(test)]
+        LABELS_BUILT.with(|n| n.set(n.get() + 1));
         let mut l = Labels::default();
         let Some(spec) = schema.kind(CATEGORY_KIND) else {
             return l;

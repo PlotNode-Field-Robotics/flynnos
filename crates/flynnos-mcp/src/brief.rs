@@ -49,6 +49,11 @@ pub const BUDGET_MAX: usize = 50_000;
 pub const MODEL_HEADROOM: usize = 300;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
+/// Field names in one retraction row's `changed`; the rest are a count, so a
+/// row that no budget cuts (FT-1661) still has a size limit.
+const RETRACTION_CHANGED: usize = 8;
+/// Characters of one such name.
+const RETRACTION_LABEL: usize = 40;
 pub const LIST_ROWS: usize = 20;
 /// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
 /// `outdated` (a well-formed older version), `unknown` (a well-formed
@@ -654,6 +659,9 @@ struct Gathered {
     changes: Value,
     /// FT-800: changes per item id since the basis, most first (top 10)
     digest: Vec<Value>,
+    /// FT-1479: the marker that reads every change of this brief again, for
+    /// when the budget cuts rows of it
+    changes_from: String,
     next: Vec<Value>,
     counts: Value,
     working_on: Option<Value>,
@@ -929,7 +937,7 @@ where
                 let mut row = json!({
                     "id": r.id, "class": r.class.as_str(), "item": name,
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
-                    "now_v": vtok(r.now_v), "changed": r.changed,
+                    "now_v": vtok(r.now_v), "changed": changed_labels(&r.changed),
                     "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
                     "ack": r.class.ack_required(),
                     "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
@@ -1180,6 +1188,17 @@ where
                 "retractions_note",
                 json!("ack:false rows are shown once and are closed now; read them here. Only ack:true rows stay on every brief and count in the footer until you pass their ids in reconcile.ack."),
             );
+        } else if open.len() > rows.len() {
+            // FT-1661: all of these wait for an ack and hide the ones behind
+            // them; acking is the reader's own act
+            o.push(
+                "retractions_note",
+                json!(format!(
+                    "{} more retractions wait behind these {}. Acknowledge the ones you have read with reconcile.ack (name their ids), then call brief again to get the rest.",
+                    open.len() - rows.len(),
+                    rows.len()
+                )),
+            );
         }
         if let Some(r) = reconcile {
             o.push("reconcile", r);
@@ -1311,11 +1330,20 @@ where
         let mut cut = cut_to_budget(&mut o, budget, &tail_keys, count_rules);
         // FT-800: when rows of changes were cut, a digest (changes per item,
         // top 10) says where they went
+        // FT-1479: the session's cursor moves past the cut rows, so the answer
+        // says there are more and from where (the call is in `cut_read`)
         if cut.iter().any(|c| c == "changes.recent")
-            && !g.digest.is_empty()
             && let Some(mut ch) = o.get("changes").cloned()
         {
-            ch["digest"] = json!(g.digest);
+            if !g.digest.is_empty() {
+                ch["digest"] = json!(g.digest);
+            }
+            ch["more"] = json!(true);
+            ch["next_since"] = json!(g.changes_from);
+            // `cut_read` carries this same call: once is enough on a budget
+            if let Some(m) = ch.as_object_mut() {
+                m.remove("more_call");
+            }
             o.push("changes", ch);
         }
         let mut rules_cut = false;
@@ -1422,6 +1450,8 @@ where
         // FT-887: at a floor budget the cut list names each part once
         // (`github`, not its three lists) and one read covers them all
         let floor = real_ledger;
+        let changes_cut = g.changes["total"].as_u64() != Some(0)
+            && cut.iter().any(|k| k == "changes.recent" || k == "changes");
         if floor {
             final_trims(&mut o, &mut cut);
             let mut seen = BTreeSet::new();
@@ -1437,6 +1467,9 @@ where
             .iter()
             .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
             .collect();
+        if changes_cut {
+            reads.insert("changes.recent".into(), changes_read(&g.changes_from));
+        }
         // FT-887: the sections turned into counts share one read
         if cut.iter().any(|k| COMPACTED.contains(&k.as_str())) {
             // the one read covers these
@@ -1458,10 +1491,25 @@ where
         // FT-887: over the budget with the parts that are never cut: one
         // generic read, not a call per part
         if floor && !reads.is_empty() {
+            let mut all = json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}});
+            // FT-1479: without it that read starts after the cut changes
+            if changes_cut {
+                all["arguments"]["since"] = json!(g.changes_from);
+            }
             reads = serde_json::Map::new();
+            reads.insert("all".into(), all);
+        }
+        // FT-1661: more retractions than one brief lists: the shown-once rows
+        // are closed now, so the next brief brings the next ones. When every
+        // row waits for an ack there is no call, only the note above: a
+        // ready-made call never acknowledges anything.
+        if open.len() > rows.len()
+            && rows.iter().any(|r| !r.class.ack_required())
+            && let Some(sid) = &sid
+        {
             reads.insert(
-                "all".into(),
-                json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}}),
+                "retractions".into(),
+                json!({"tool": "brief", "arguments": {"session": sid, "budget": BUDGET_MIN}}),
             );
         }
         if !reads.is_empty() {
@@ -1470,8 +1518,9 @@ where
         if count_rules {
             let used = tokens_of(&o.to_text());
             if used > budget {
-                // what is never cut (the header, the safety rules, the card)
-                // is bigger than the budget: say so instead of hiding it
+                // what is never cut (the header, the retractions, the safety
+                // rules, the card) is bigger than the budget: say so instead
+                // of hiding it
                 o.push(
                     "over_budget",
                     json!({"tokens_est": used, "why": over_budget_why(&o, budget)}),
@@ -1483,6 +1532,14 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(sid.clone(), rv.clone());
+        }
+        // rules that were cut are owed again: the generic read carries
+        // `since` (FT-1479), which must not read as "rules unchanged"
+        if let (Some(sid), true) = (&sid, rules_cut) {
+            cfg.rules_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sid);
         }
 
         // ---- delivery side effects
@@ -1996,12 +2053,20 @@ where
                         .get(&c.item)
                         .is_none_or(|it| !schema.quiet(&it.kind))
             }) {
-                ch.push((
-                    c.seq,
-                    json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t,
+                let mut row = json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t,
                     "t_local": self.local(c.meta.t), "id": id_str(self, v, c.item),
-                    "body": c.body.chars().take(120).collect::<String>()}),
-                ));
+                    "body": c.body.chars().take(120).collect::<String>()});
+                // FT-1478: the role TRON recorded, as history rows carry it,
+                // so an outside comment is never labelled as an agent's
+                if let Some(r) = v
+                    .journal
+                    .get(&c.meta.rc)
+                    .and_then(|j| j.blob.get("role"))
+                    .and_then(Value::as_str)
+                {
+                    row["role"] = json!(r);
+                }
+                ch.push((c.seq, row));
                 if !mine(&c.meta) {
                     n_others += 1;
                     by_others.insert(c.meta.agent.clone());
@@ -2038,11 +2103,7 @@ where
             "shown": recent.len(), "recent": recent, "more": total > limit});
         if total > limit {
             changes["next_since"] = json!(next_since);
-            changes["more_call"] = if lo == 0 {
-                json!({"tool": "history", "arguments": {"limit": 50}})
-            } else {
-                json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}})
-            };
+            changes["more_call"] = changes_read(&next_since);
         }
         let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
             json!({"changes": n_others, "since": basis.map(marker_text),
@@ -2287,6 +2348,7 @@ where
             decisions,
             changes,
             digest,
+            changes_from: next_since,
             next,
             counts: Value::Object(counts),
             in_progress,
@@ -2482,9 +2544,10 @@ fn floor_trim(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, real: &mut 
 /// above (30 open items of 9 kinds, 13 devices, a long cut list). When the
 /// answer is still a quarter over, the kind table shrinks to open totals,
 /// the device lines to their names, and what is left that is not the
-/// header, the safety rules, the card, the needs-Flynn rows or the
-/// retractions that wait for an ack goes, least useful first. Each name is
-/// in the cut list and all of it is one `brief` call away.
+/// header, the safety rules, the ids of the other rules (no rule disappears,
+/// FT-1481), the card, the needs-Flynn rows or the retractions goes, least
+/// useful first. Each name is in the cut list and all of it is one `brief`
+/// call away.
 fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, real: &mut bool) {
     let tight = |o: &Ordered| tokens_of(&o.to_text()) > budget + budget / 4;
     // only a big ledger (100 or more open items) gets this
@@ -2539,7 +2602,6 @@ fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, 
         "kora_would_tickets",
         "counts",
         "changes",
-        "rules_short",
     ] {
         if !tight(o) {
             return;
@@ -2553,8 +2615,8 @@ fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, 
 /// FT-887: the last trims at a small budget on a big ledger. Devices are two
 /// numbers; empty lists, zeros and empty strings go; so do the sentences and
 /// blocks that only repeat what the card or one read says. The card, the
-/// safety rules, the needs-Flynn rows and the retractions that wait for an
-/// ack are not touched. Each name goes in the cut list.
+/// safety rules, the needs-Flynn rows and the retractions are not touched.
+/// Each name goes in the cut list.
 fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
     if let Some(d) = o.get("devices").cloned() {
         let off = d.get("off").and_then(Value::as_array).map_or(0, Vec::len);
@@ -2601,7 +2663,7 @@ fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
     for k in empty {
         o.remove(&k);
     }
-    // an empty retraction list says nothing; one with an id stays whole
+    // an empty retraction list says nothing; one with a row stays whole
     if o.get("retractions")
         .is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
     {
@@ -2631,7 +2693,6 @@ fn over_budget_why(o: &Ordered, budget: usize) -> String {
 
 /// The parts [`compact_sections`] turns into counts; they share one read.
 const COMPACTED: &[&str] = &[
-    "retractions",
     "stalled",
     "in_progress",
     "kora_would_tickets",
@@ -2652,9 +2713,9 @@ fn worth_counting(x: &Value) -> bool {
 
 /// FT-887: under a small budget the sections that hold rows become their
 /// counts, one read away (the cut list says which, `cut_read` gives the
-/// call). The retractions keep their ids and a count of the ones that wait
-/// for an ack, so none goes unsignalled; the safety rules, header and card
-/// are not touched here.
+/// call). The retractions stay whole (FT-1661: the ones shown once close with
+/// this brief, so a count would lose them), as do the safety rules, the header
+/// and the card.
 fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut Vec<String>) {
     if !over(o) {
         return;
@@ -2670,24 +2731,6 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
             .map(|r| json!({"id": r["id"], "title": r["title"]}))
             .collect();
         o.push("needs_flynn", json!(short));
-    }
-    if let Some(Value::Array(rows)) = o.get("retractions").cloned()
-        && rows.iter().any(|r| r.is_object())
-    {
-        // the rows that wait for an ack keep their ids; the ones shown once
-        // (already closed) are a count, their text is in the history
-        let ids: Vec<Value> = rows
-            .iter()
-            .filter(|r| r["ack"] == true)
-            .map(|r| r["id"].clone())
-            .collect();
-        let info = rows.len() - ids.len();
-        o.push("retractions", json!(ids));
-        if info > 0 {
-            o.push("retractions_info", json!(info));
-        }
-        o.remove("retractions_note");
-        cut.push("retractions".to_owned());
     }
     // lists that have a total beside them become the total
     for key in ["stalled", "in_progress"] {
@@ -2746,6 +2789,36 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
         m.insert("recent".into(), json!(one));
         o.push("status_updates", s);
         cut.push("status_updates".to_owned());
+    }
+}
+
+/// The changed labels of one retraction row, at most [`RETRACTION_CHANGED`]
+/// of [`RETRACTION_LABEL`] characters each, and then how many more there are.
+fn changed_labels(all: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = all
+        .iter()
+        .take(RETRACTION_CHANGED)
+        .map(|l| {
+            if l.chars().count() <= RETRACTION_LABEL {
+                return l.clone();
+            }
+            let mut short: String = l.chars().take(RETRACTION_LABEL - 1).collect();
+            short.push('…');
+            short
+        })
+        .collect();
+    if all.len() > out.len() {
+        out.push(format!("+{} more", all.len() - out.len()));
+    }
+    out
+}
+
+/// The `history` call that reads the changes after `from`.
+fn changes_read(from: &str) -> Value {
+    if from == "m:none" {
+        json!({"tool": "history", "arguments": {"limit": 50}})
+    } else {
+        json!({"tool": "history", "arguments": {"since": from, "limit": 50}})
     }
 }
 
@@ -2957,6 +3030,22 @@ mod tests {
         // rows of another playbook are not tickets
         let other = json!({"total": 1, "would_haves": [{"id": "x", "playbook": "restart"}]});
         assert!(kora_would_tickets(&other).is_none());
+    }
+
+    /// FT-1661: a retraction row is never cut, so its list of changed fields
+    /// has a cap of its own.
+    #[test]
+    fn a_retraction_row_names_eight_changed_fields_and_counts_the_rest() {
+        let all: Vec<String> = (0..11).map(|i| format!("f{i}")).collect();
+        assert_eq!(changed_labels(&all[..8]), all[..8]);
+        let capped = changed_labels(&all);
+        assert_eq!(capped[..8], all[..8]);
+        assert_eq!(capped[8..], ["+3 more"]);
+        // a long name is clipped, one at the limit is not
+        let names = ["n".repeat(40), "n".repeat(41)];
+        let clipped = changed_labels(&names);
+        assert_eq!(clipped[0], names[0]);
+        assert_eq!(clipped[1], format!("{}…", "n".repeat(39)));
     }
 
     /// FT-1157: Bosun's `check_live` rows are cut like the other lists, the

@@ -519,7 +519,7 @@ where
         self
     }
 
-    /// Home Assistant's key, and the ports the `tv` tool tries it on.
+    /// Home Assistant's key, and the ports it is tried on.
     pub fn with_ha_on(mut self, file: std::path::PathBuf, ports: &[u16]) -> Self {
         self.ha_ports = Some(ports.into());
         self.with_ha_key(file)

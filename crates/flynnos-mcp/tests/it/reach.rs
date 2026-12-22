@@ -214,7 +214,10 @@ fn a_device_waits_for_the_yes_and_then_runs_a_command() {
     let got = r.fake.got.lock().unwrap().clone();
     assert_eq!(
         got,
-        [("start J-1 30 3600 12000".into(), "uptime".to_owned())]
+        [(
+            "start J-1 30 3600 28384 200000000".into(),
+            "uptime".to_owned()
+        )]
     );
 
     // what, where and why are in the record, and how it ended
@@ -854,14 +857,14 @@ fn a_check_waits_and_the_brief_names_your_own_jobs() {
     assert_eq!(r.ok("device", run("bench"))["state"], "running");
     r.fake.got.lock().unwrap().clear();
     for (args, want) in [
-        (json!({"do": "check", "job": "J-1"}), "check J-1 30 0 12000"),
+        (json!({"do": "check", "job": "J-1"}), "check J-1 30 0 28384"),
         (
             json!({"do": "check", "job": "J-1", "wait_s": 0}),
-            "check J-1 0 0 12000",
+            "check J-1 0 0 28384",
         ),
         (
             json!({"do": "check", "job": "J-1", "wait_s": 45}),
-            "check J-1 45 0 12000",
+            "check J-1 45 0 28384",
         ),
     ] {
         assert_eq!(r.ok("device", args)["state"], "running");

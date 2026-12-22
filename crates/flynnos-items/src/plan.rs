@@ -1474,24 +1474,16 @@ impl<'a> Parser<'a> {
         }
         if picked.len() > MAX_TARGETS {
             // FT-972: a where has no limit or cursor, so hand back the split
-            // itself: the same where with ids, one per op of at most 200
+            // itself: the same where with ids, one per op of at most 200 (a
+            // close or reopen may write two records an item, FT-1503)
+            let size = if ["close", "reopen"].contains(&name) {
+                crate::size::MAX_PLAN_RECORDS / 2
+            } else {
+                MAX_TARGETS
+            };
             let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
-                picked
-                    .chunks(MAX_TARGETS)
-                    .map(|c| {
-                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
-                        // the ids are the exact selection: a filter on id
-                        // beside them is refused, so it goes
-                        if let Some(Value::Object(f)) = w.get_mut("filter") {
-                            f.remove("id");
-                        }
-                        w.insert(
-                            "ids".into(),
-                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
-                        );
-                        Value::Object(w)
-                    })
-                    .collect()
+                let ids: Vec<String> = picked.iter().map(|p| p.1.clone()).collect();
+                crate::size::split_where(&o["where"], &ids, size)
             } else {
                 Vec::new()
             };
@@ -1499,7 +1491,7 @@ impl<'a> Parser<'a> {
                 "narrow the where, or split the work into several plans".to_owned()
             } else {
                 format!(
-                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {size}",
                     split.len()
                 )
             };

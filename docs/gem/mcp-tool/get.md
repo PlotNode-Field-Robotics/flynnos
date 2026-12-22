@@ -19,7 +19,7 @@ Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-1
 - `fields`: up to 20 field names to keep. Computed names such as `urgency` or `blocked` come back under `computed` in every view. A name the item's kind does not have is ignored and a `warnings` line says so and names the closest real field. On a lookup list it picks top-level keys.
 - `seen`: true adds your seen marker and what changed since to each item. It needs an identity on the connection.
 - `show`: true with exactly one item id also puts that item's page on Flynn's open Portal screen. The answer adds `show` with `sent` true or false. A false is not an error: it carries a `note` saying why nothing was sent.
-- `max_bytes`: 500 to 200000, default 24000. The answer is cut at this size: an item that does not fit has its longest texts and lists cut short, and its `cut` says what was shown of how much.
+- `max_bytes`: 500 to 200000, default 24000. The answer is cut at this size: an item that does not fit has its longest texts and lists cut short, and its `cut` says what was shown of how much. In `view: history` long texts in the entries are shortened first (each entry's `cut` says which), then the oldest entries are left out (counted in `history_omitted`); `history_more` is the call that reads them.
 - `cost_hint`: true adds `cost`, what this read cost and what a cheaper one would cost.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 

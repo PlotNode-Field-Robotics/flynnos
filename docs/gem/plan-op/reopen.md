@@ -23,6 +23,7 @@ A plan row with the item id and, when the kind moves it, the `status` change. Fo
 ## When it fails
 
 - `illegal_state`: the item is not closed.
+- `too_many`: a reopen that moves the status writes two history records, so about 127 fit in one plan (see [plan](../mcp-tool/plan.md)).
 - `invalid_argument`: `status` is not an open, non-waiting status of the item's kind; the fix lists the ones it takes.
 - `conflict`, `version_required`, `not_found`, `locked`: as for `update`.
 

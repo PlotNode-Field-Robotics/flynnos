@@ -1733,3 +1733,29 @@ fn a_plain_portal_person_cannot_answer_and_stays_human() {
         "not_permitted"
     );
 }
+
+/// FT-1503: the notes of a bulk close are records too, so they count when the
+/// plan is made, not only at apply.
+#[test]
+fn notes_count_against_the_size_of_a_plan() {
+    let (t, _) = mem();
+    let a = agent();
+    for n in 0..3 {
+        let ops: Vec<Value> = (0..50)
+            .map(|_| json!({"op":"create","kind":"chore","fields":{"title":"bulk"}}))
+            .collect();
+        run(&t, &a, Value::Array(ops), &format!("k-bulk-{n}"));
+    }
+    let close = |n: usize| {
+        let ids: Vec<String> = (1..=n).map(|i| format!("FT-{i}")).collect();
+        json!([{"op":"for_each","values":ids,"template":
+            {"op":"close","id":"{value}","expected_version":"v:1","note":"checked"}}])
+    };
+    let r = refused(&t, &a, close(128));
+    let p = r.problems[0].to_json();
+    assert_eq!(p["code"], "too_many", "{p}");
+    assert_eq!((&p["got"], &p["limit"]), (&json!(256), &json!(254)));
+    assert_eq!(p["ops_per_plan"], 127);
+    run(&t, &a, close(127), "k-bulk-close");
+    assert!(closed(&t, 127) && !closed(&t, 128));
+}
