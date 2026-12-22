@@ -82,6 +82,7 @@ mod friction_write_oddities;
 mod gate;
 mod gem;
 mod gem_marks;
+mod ha_door;
 mod health;
 mod hidden_chars;
 mod hub;

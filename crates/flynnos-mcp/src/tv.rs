@@ -11,7 +11,7 @@
 
 use crate::blobs::{ReadErr, base64_encode};
 use crate::core::{Core, Ident};
-use crate::reach::{is_screen, machine, ready_machines, system_of, text};
+use crate::reach::{is_screen, machine, ready_machines, text};
 use crate::result::{error, read_ok};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Machine;
@@ -156,24 +156,7 @@ where
                 &[],
             ));
         };
-        let Some(m) = self.store.read(|v, _| {
-            ready_machines(v).into_iter().find(|m| {
-                system_of(v, &m.id)
-                    .to_lowercase()
-                    .contains("home assistant")
-            })
-        }) else {
-            return Err(error(
-                "not_found",
-                "no ready device on the list runs Home Assistant (its system says so)",
-                json!({}),
-                &[],
-            ));
-        };
-        let open = match &self.ha_ports {
-            Some(ports) => Ha::open_on(&m.addresses, ports, key, limit),
-            None => Ha::open(&m.addresses, key, limit),
-        };
+        let (m, open) = self.ha_connect(key, limit)?;
         match open {
             Ok(h) => Ok((m, h)),
             Err(f) => Err(error(
