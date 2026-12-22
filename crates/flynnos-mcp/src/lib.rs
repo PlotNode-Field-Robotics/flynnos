@@ -31,6 +31,7 @@ pub mod gem_search;
 mod ha;
 pub mod hub;
 pub mod keyid;
+mod kora_score;
 pub mod loads;
 pub mod logs;
 pub mod orientation;

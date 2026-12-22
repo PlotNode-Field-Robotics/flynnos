@@ -14,6 +14,10 @@
 //! Warn mode only: nothing here acts on a device.
 
 use crate::daemon::Runtime;
+
+/// Where each applied Kora scoring plan leaves its one ledger comment: the
+/// Kora epic, so the agent, session, door and counts are on the record.
+const SCORE_LOG_TICKET: &str = "FT-1359";
 use crate::logging;
 use disc_store_file::FileStore;
 use flynnos_items::ids::display;
@@ -458,6 +462,21 @@ fn grant_said(done: &str, r: &kora::grants::GrantRecord, k: &kora::Kora, now: i6
     )
 }
 
+fn score_caller(c: &flynnos_mcp::brief::KoraCaller) -> kora::score::Caller {
+    kora::score::Caller {
+        agent: c.agent.clone(),
+        session: c.session.clone(),
+        door: c.door.clone(),
+    }
+}
+
+fn score_refusal(r: kora::score::Refusal) -> flynnos_mcp::brief::KoraRefusal {
+    flynnos_mcp::brief::KoraRefusal {
+        code: r.code,
+        message: r.message,
+    }
+}
+
 /// `brief`'s settings with Kora's short block added, when Kora runs.
 pub fn brief_cfg(
     mut cfg: flynnos_mcp::brief::BriefCfg,
@@ -468,6 +487,19 @@ pub fn brief_cfg(
         cfg.kora = Some(Arc::new(move |now| b.brief_block(now)));
         let r = Arc::clone(k);
         cfg.kora_read = Some(Arc::new(move |path, now| r.mcp_view(path, now)));
+        // FT-1363: an agent scores her through plan and apply; the caller's
+        // name, session and door come from the MCP connection
+        let p = Arc::clone(k);
+        cfg.kora_score_plan = Some(Arc::new(move |ops, who, now| {
+            p.score_plan(ops, &score_caller(who), now)
+                .map_err(score_refusal)
+        }));
+        let a = Arc::clone(k);
+        cfg.kora_score_log = SCORE_LOG_TICKET.to_string();
+        cfg.kora_score_apply = Some(Arc::new(move |plan, key, rows, who, now| {
+            a.score_apply(plan, key, rows, &score_caller(who), now)
+                .map_err(score_refusal)
+        }));
     }
     cfg
 }
