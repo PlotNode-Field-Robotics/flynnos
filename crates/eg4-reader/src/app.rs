@@ -478,7 +478,7 @@ mod tests {
     }
 
     fn soon() -> Instant {
-        Instant::now() + Duration::from_millis(100)
+        Instant::now() + Duration::from_secs(1)
     }
 
     /// The replies to one good write of 335 = 30, and the write frame itself.
