@@ -166,6 +166,21 @@ fn a_where_refuses_a_date_bound_that_find_refuses() {
     let sc = r.structured_content.clone().unwrap_or(Value::Null);
     assert_eq!(r.is_error, Some(true), "{sc}");
     assert!(sc.to_string().contains("/ops/0/where/filter/due"), "{sc}");
+    // nor inside a for_each template
+    let r = c.call(
+        "plan",
+        json!({"ops":[{"op":"for_each","values":["next week"],
+            "template":{"op":"tag","where":{"filter":{"due":{"lt":"{value}"}}},"tags":["x-fd"]}}]})
+        .as_object()
+        .cloned(),
+        &who(),
+    );
+    let sc = r.structured_content.clone().unwrap_or(Value::Null);
+    assert_eq!(r.is_error, Some(true), "{sc}");
+    assert!(
+        sc.to_string().contains("/ops/0/template/where/filter/due"),
+        "{sc}"
+    );
     // a real date still selects
     ok(
         &c,

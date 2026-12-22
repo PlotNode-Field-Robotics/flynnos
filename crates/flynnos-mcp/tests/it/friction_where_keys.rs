@@ -67,7 +67,7 @@ fn an_empty_operator_object_is_refused_by_where_and_find() {
         json!({"title":"alpha","status":"todo"}),
         "k-wk-0004",
     );
-    for key in ["status", "link"] {
+    for key in ["status", "title"] {
         let mut filter = serde_json::Map::new();
         filter.insert(key.into(), json!({}));
         let (sc, err) = a.call(
@@ -103,4 +103,64 @@ fn an_unknown_find_operator_lists_the_length_operators_too() {
     ] {
         assert!(e.contains(op), "{op} is not named: {e}");
     }
+}
+
+/// FT-1585: every text contains and follows `""`, so it picked every item
+/// that has the field.
+#[test]
+fn an_empty_string_operator_is_refused_by_where() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo"}),
+        "k-wk-0005",
+    );
+    for op in ["contains", "gt", "gte", "ne"] {
+        let mut cond = serde_json::Map::new();
+        cond.insert(op.into(), json!(""));
+        let (sc, err) = a.call(
+            "plan",
+            json!({"ops":[{"op":"void","where":{"filter":{"title": cond}}}]}),
+        );
+        assert!(err, "{sc}");
+        assert!(
+            sc.to_string()
+                .contains(&format!("/ops/0/where/filter/title/{op}")),
+            "{sc}"
+        );
+    }
+}
+
+/// `{}` on a link key means "has such a link", in find and in where.
+#[test]
+fn find_link_empty_object_still_means_has_a_link() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let from = a.make_item("task", json!({"title":"alpha"}), "k-wk-0006");
+    let to = a.make_item("task", json!({"title":"beta"}), "k-wk-0007");
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":from,"type":"blocks","to":to}]}),
+    );
+    a.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-wk-0008"}),
+    );
+    for (key, want) in [("link", &from), ("linked_from", &to)] {
+        let mut filter = serde_json::Map::new();
+        filter.insert(key.into(), json!({}));
+        let r = a.ok("find", json!({"queries":[{"filter": filter.clone()}]}));
+        let rows = r["results"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{r}");
+        assert_eq!(rows[0]["id"], json!(want), "{r}");
+        let p = a.ok(
+            "plan",
+            json!({"ops":[{"op":"tag","where":{"filter": filter},"tags":["x-wk"]}]}),
+        );
+        assert_eq!(p["counts"]["tag"], 1, "{p}");
+    }
+    // no pull request is linked: `{}` is accepted and finds none
+    let r = a.ok("find", json!({"queries":[{"filter":{"pr":{}}}]}));
+    assert_eq!(r["results"][0]["counts"]["total"], 0, "{r}");
 }

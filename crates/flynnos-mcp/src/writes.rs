@@ -1488,10 +1488,50 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
+    /// What a plan's `where` may not hold: the reader's own operators, and a
+    /// bound on a date field that find would refuse (FT-1586). The values are
+    /// left as sent, so the selection does not change.
+    fn where_refusals(&self, w: &Value, at: &str) -> Vec<crate::validate::ArgError> {
+        let Some(f) = w["filter"].as_object() else {
+            return Vec::new();
+        };
+        let kinds: Option<Vec<String>> = w["kinds"].as_array().map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+        let dates = self.when_keys(kinds.as_deref(), f);
+        let mut errs = Vec::new();
+        for (k, w) in f {
+            let message = if w
+                .as_object()
+                .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
+            {
+                Some(
+                    "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"
+                        .into(),
+                )
+            } else if dates.contains(k) {
+                crate::reads::norm_when(k, w, &self.cfg.time_zone).err()
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                errs.push(crate::validate::ArgError {
+                    argument: format!("{at}/{k}"),
+                    code: "invalid_argument",
+                    message,
+                });
+            }
+        }
+        errs
+    }
+
     /// A plan's `where` filters on `created` or `updated` as find does: a
     /// date or time becomes ms and a whole day the reader's own `_within`
-    /// (FT-890). `None` when no op filters on either. A bound on a date field
-    /// that find would refuse is refused here too (FT-1586).
+    /// (FT-890). `None` when no op filters on either. [`Self::where_refusals`]
+    /// are answered here too, for `for_each` templates as well.
     fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
         let Some(ops) = args["ops"].as_array() else {
             return Ok(None);
@@ -1500,6 +1540,31 @@ where
         let mut changed = false;
         let mut errs = Vec::new();
         for (i, o) in ops.iter().enumerate() {
+            // a template's copies are checked as they will be expanded; only
+            // refused, never rewritten
+            if o["op"] == "for_each" {
+                let values = o["values"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                for (n, value) in values.iter().take(flynnos_items::plan::MAX_OPS).enumerate() {
+                    let value = value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned);
+                    let copy = flynnos_items::plan::subst_template(&o["template"], n + 1, &value);
+                    let at = format!("/ops/{i}/template/where/filter");
+                    for e in self.where_refusals(&copy["where"], &at) {
+                        if !errs
+                            .iter()
+                            .any(|x: &crate::validate::ArgError| x.argument == e.argument)
+                        {
+                            errs.push(e);
+                        }
+                    }
+                }
+                continue;
+            }
+            errs.extend(self.where_refusals(&o["where"], &format!("/ops/{i}/where/filter")));
             let Some(f) = o
                 .get("where")
                 .and_then(|w| w.get("filter"))
@@ -1507,39 +1572,8 @@ where
             else {
                 continue;
             };
-            // a date field takes only what find takes as a date (FT-1586);
-            // the value stays as sent, so the selection does not change
-            let kinds: Option<Vec<String>> = o["where"]["kinds"].as_array().map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            });
-            let dates = self.when_keys(kinds.as_deref(), f);
             for (k, w) in f {
                 let at = format!("/ops/{i}/where/filter/{k}");
-                if w.as_object()
-                    .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
-                {
-                    errs.push(crate::validate::ArgError {
-                        argument: at,
-                        code: "invalid_argument",
-                        message:
-                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"
-                                .into(),
-                    });
-                    continue;
-                }
-                if dates.contains(k)
-                    && let Err(m) = crate::reads::norm_when(k, w, &self.cfg.time_zone)
-                {
-                    errs.push(crate::validate::ArgError {
-                        argument: at,
-                        code: "invalid_argument",
-                        message: m,
-                    });
-                    continue;
-                }
                 if !matches!(k.as_str(), "created" | "updated") {
                     continue;
                 }

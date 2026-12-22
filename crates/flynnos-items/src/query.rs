@@ -156,8 +156,9 @@ impl Where {
         let mut links = Vec::new();
         for (k, w) in &filter {
             let p = format!("{path}/filter/{k}");
-            // no operator would hold for every item (FT-1585)
-            if w.as_object().is_some_and(Map::is_empty) {
+            // no operator would hold for every item (FT-1585). An empty object
+            // on a link key is different: it asks for such a link
+            if !LINK_KEYS.contains(&k.as_str()) && w.as_object().is_some_and(Map::is_empty) {
                 errs.push(
                     bad(
                         &p,
@@ -204,6 +205,14 @@ impl Where {
             if let Some(ops) = w.as_object() {
                 for (op, arg) in ops {
                     match op.as_str() {
+                        // every text holds, contains and follows the empty
+                        // one: the same hole as {} (FT-1585)
+                        "ne" | "contains" | "gt" | "gte" if arg.as_str() == Some("") => errs.push(
+                            bad(&format!("{p}/{op}"), format!("{k} {op} \"\" narrows nothing"))
+                                .fix(format!(
+                                    "give {op} a value; if every item is meant, leave {k} out and use \"all\":true"
+                                )),
+                        ),
                         "eq" | "ne" | "contains" | "lt" | "lte" | "gt" | "gte" | "exists" | "len_gt"
                         | "len_lt" => {}
                         "in" if arg.is_array() => {}

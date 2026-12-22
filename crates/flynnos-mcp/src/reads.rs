@@ -1377,9 +1377,10 @@ where
                 }
             }
         }
-        // no operator would hold for every item (FT-1585)
+        // no operator would hold for every item (FT-1585). An empty object on
+        // a link key is different: it asks for such a link
         for (k, w) in &filter {
-            if w.as_object().is_some_and(Map::is_empty) {
+            if !LINK_KEYS.contains(&k.as_str()) && w.as_object().is_some_and(Map::is_empty) {
                 errs.push(aerr(
                     &format!("/filter/{k}"),
                     format!("{k} has an empty object, which would match every item: name an operator or a value, or leave {k} out"),
