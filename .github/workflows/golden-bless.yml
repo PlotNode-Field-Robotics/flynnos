@@ -53,7 +53,7 @@ jobs:
           SEXTANT_GOLDEN_BLESS: "1"
           UPDATE_GOLDEN: "1"
         run: |
-          cargo test --locked --no-fail-fast -p flynnos-mcp --test sextant_golden
+          cargo test --locked --no-fail-fast -p flynnos-mcp --test it sextant_golden::
           cargo test --locked --no-fail-fast -p flynnos-platform --lib golden
 
       - name: Collect the changed golden files and a patch

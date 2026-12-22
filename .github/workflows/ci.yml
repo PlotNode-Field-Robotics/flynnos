@@ -40,6 +40,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # FT-1679: line tables only. Tests link about 340 programs; full debug info
+  # made that the slowest part of every run. Backtraces keep file and line.
+  # (Changing this changes the Rust cache key: the first run on main rebuilds.)
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   # Not on a push to main: the merge queue ran it on that commit.

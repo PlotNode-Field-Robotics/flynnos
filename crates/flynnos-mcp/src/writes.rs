@@ -92,7 +92,7 @@ where
     }
 
     /// The same block for a replayed write, rebuilt from the ledger.
-    fn receipt_of(&self, rc: u64) -> Value {
+    pub(crate) fn receipt_of(&self, rc: u64) -> Value {
         self.store
             .receipt_for(rc)
             .map_or(Value::Null, |r| lean_receipt(r.to_json()))
@@ -1283,6 +1283,10 @@ where
                 false,
             );
         }
+        // a device call can have failed: say what it came to (FT-1502)
+        if let Some(o) = self.tron.device_outcome(rc) {
+            return self.device_replayed(op, &o);
+        }
         // built before the read below: `receipt_of` takes the store lock
         // itself, and the lock is not re-entrant
         let receipt = self.receipt_of(rc);
@@ -1783,7 +1787,8 @@ where
     /// that guarded the plan, once the apply has gone through (FT-357): a
     /// claimed edit is plan (with claim) plus this one call. The release is
     /// its own ledger write under a key derived from the apply's, so a retry
-    /// of the apply with the same key finishes a release that did not land.
+    /// of the apply with the same key answers the release that landed
+    /// (FT-1462), and finishes one that did not when it names the claim.
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
         // "is this what you said?": a form to Flynn (FT-207), in its own call
         if crate::forms::is_confirm_call(args) {
@@ -1807,14 +1812,17 @@ where
             .pointer("/claim/id")
             .and_then(Value::as_str)
             .and_then(|c| parse_prefixed(c, "cl-"));
-        let (n, token) = match (named, from_plan) {
-            (Some(n), _) => (
+        let claim = match (named, from_plan) {
+            (Some(n), _) => Some((
                 n,
                 args.pointer("/claim/token")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-            ),
-            (None, Some((n, t))) => (n, Some(t)),
+            )),
+            (None, Some((n, t))) => Some((n, Some(t))),
+            // FT-1462: the plan is gone, so this may be a retry of an apply
+            // that landed: it can only replay or refuse, never write
+            (None, None) if self.plan_is_gone(args, who) => None,
             (None, None) => {
                 return arg_refused(
                     self.def("apply"),
@@ -1827,7 +1835,6 @@ where
                 );
             }
         };
-        let token = token.as_deref();
         let mut r = self.apply_inner(args, who);
         if r.is_error == Some(true) {
             return r;
@@ -1837,24 +1844,27 @@ where
         };
         let key = Self::key_of(args);
         let rel_key: String = format!("{}-rl", key.chars().take(124).collect::<String>());
-        let released = match self.tron.release(
-            &self.principal(&actor),
-            n,
-            token,
-            Some("released after apply"),
-            &rel_key,
-        ) {
-            Ok(Done::Applied(c)) => {
-                json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{}", c.no)})
-            }
-            Ok(Done::Replay { rc, .. }) => {
-                json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")})
-            }
-            Ok(Done::Reused { .. }) => {
-                json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
-            }
-            Err(f) => json!({"failed": {"code": code_of(f.code), "message": f.message,
+        let released = match claim {
+            Some((n, token)) => match self.tron.release(
+                &self.principal(&actor),
+                n,
+                token.as_deref(),
+                Some("released after apply"),
+                &rel_key,
+            ) {
+                Ok(Done::Applied(c)) => {
+                    json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{}", c.no)})
+                }
+                Ok(Done::Replay { rc, .. }) => {
+                    json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")})
+                }
+                Ok(Done::Reused { .. }) => {
+                    json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
+                }
+                Err(f) => json!({"failed": {"code": code_of(f.code), "message": f.message,
                 "next": {"tool": "release", "args": {"claim": format!("cl-{n}"), "token": "<your claim token>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
+            },
+            None => self.released_before(&actor.agent, &rel_key),
         };
         let Some(sc) = r.structured_content.clone() else {
             return r;
@@ -1871,6 +1881,42 @@ where
         }
         r.structured_content = Some(new);
         r
+    }
+
+    /// True for a `plan_id` call whose plan this session no longer holds
+    /// (applied, expired or never made): applying it cannot write.
+    fn plan_is_gone(&self, args: &Value, who: &Ident) -> bool {
+        let plan = args
+            .get("plan_id")
+            .and_then(Value::as_str)
+            .and_then(|p| parse_prefixed(p, "pl-"));
+        match (who.actor.as_ref(), plan) {
+            (Some(a), Some(n)) if args.get("ops").is_none() => {
+                !self.tron.is_device_plan(n)
+                    && self.tron.step_up_ops(&self.principal(a), n).is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// `data.released` for a retry that no longer knows the claim: the
+    /// release the first call wrote under `rel_key`, read from the ledger.
+    fn released_before(&self, agent: &str, rel_key: &str) -> Value {
+        let found = self.store.read(|v, _| {
+            v.journal
+                .values()
+                .rev()
+                .filter(|j| j.meta.agent == agent)
+                .filter(|j| j.blob.get("op") == Some(&json!("release")))
+                .filter(|j| j.blob.get("key") == Some(&json!(rel_key)))
+                .find_map(|j| Some((j.blob.get("claim")?.as_u64()?, j.no)))
+        });
+        match found {
+            Some((n, rc)) => json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")}),
+            None => json!({"failed": {"code": "claim_not_found",
+                "message": "the apply stands, but no release is recorded for it and the claim of its plan is no longer known; if you still hold that claim, release it",
+                "next": {"tool": "release", "args": {"claim": "<the claim the plan was made with>", "token": "<your claim token>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
+        }
     }
 
     pub(crate) fn apply_inner(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -1940,7 +1986,7 @@ where
                 }],
             );
         };
-        if inline.is_none() && self.tron.is_device_plan(n) {
+        if inline.is_none() && self.tron.is_device_apply(n) {
             return self.apply_device_ops(Ok(n), &key, who, &self.principal(&actor));
         }
         // one guarded update may carry the claim the caller holds (the same

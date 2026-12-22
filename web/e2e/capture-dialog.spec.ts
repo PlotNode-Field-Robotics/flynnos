@@ -88,6 +88,31 @@ test('offline, a note waits on this device and goes as a note when the server is
   expect(state.captureLog[0]).toEqual(expect.objectContaining({ subject: 'an offline synthetic note', as: 'note' }));
 });
 
+test('a note queued offline is still a note after a reload; an idea beside it stays an idea', async ({ page }) => {
+  const state = await openShell(page, '/');
+  await page.route('**/api/v1/capture', (r) => r.abort('internetdisconnected'));
+  const dlg = await openCapture(page);
+  await box(page).fill('a reloaded synthetic idea');
+  await dlg.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(dlg.getByRole('link', { name: '1 kept on this device' })).toBeVisible();
+  await dlg.getByRole('radio', { name: /Note/ }).click();
+  await box(page).fill('a reloaded synthetic note');
+  await dlg.getByRole('button', { name: 'Save', exact: true }).click();
+  // the count shows once the entry is read into the queue; the status once it is stored
+  await expect(dlg.getByRole('link', { name: '2 kept on this device' })).toBeVisible();
+  await expect(dlg.getByRole('status')).toContainText('Saved on this device. It is waiting to send');
+  await page.reload();
+  // read back from the device
+  await openCapture(page);
+  await expect(dialog(page).getByRole('link', { name: '2 kept on this device' })).toBeVisible();
+  expect(state.captureLog).toHaveLength(0);
+  await page.unroute('**/api/v1/capture');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => state.captureLog.length).toBe(2);
+  expect(state.captureLog[0]).not.toHaveProperty('as');
+  expect(state.captureLog[1]).toEqual(expect.objectContaining({ subject: 'a reloaded synthetic note', as: 'note' }));
+});
+
 test('Ticket files an idea through the capture path; the box empties for the next one', async ({ page }) => {
   const state = await openShell(page, '/notes');
   const dlg = await openCapture(page);

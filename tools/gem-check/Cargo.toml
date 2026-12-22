@@ -19,7 +19,6 @@ flynnos-mcp = { path = "../../crates/flynnos-mcp" }
 flynnos-gem-pages = { path = "../../crates/flynnos-gem-pages" }
 flynnosd = { path = "../../crates/flynnosd" }
 flynnos-config = { path = "../../crates/flynnos-config" }
-portal-live = { path = "../../crates/portal-live" }
 flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 # the flynnos-periscope commands (core only, no `service` feature)
 flynnos-periscope = { path = "../../crates/flynnos-periscope" }

@@ -364,3 +364,32 @@ fn a_reboot_from_the_device_tool_holds_the_silence_then_plans_it() {
     kora.tick(T0 + 11 * MIN, None);
     assert_eq!(silence_plans(&kora), 1, "still silent at the end: planned");
 }
+
+// ---------- FT-1435: the updater ends its window when the work is over ----------
+
+#[test]
+fn a_window_ended_early_stops_holding_the_silence() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 25 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    assert_eq!(silence_plans(&kora), 0, "held while the work goes on");
+    // the work is over: the same file, ending sooner
+    let w = window_for("DV-13", "update", T0, T0 + 7 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 6 * MIN, None);
+    assert_eq!(silence_plans(&kora), 0, "still settling");
+    kora.tick(T0 + 8 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "not 25 minutes after the start");
+    kora.tick(T0 + 26 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "once");
+}
+
+#[test]
+fn a_stale_window_from_an_old_run_changes_nothing() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0 - 40 * MIN, T0 - 15 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "planned on the normal schedule");
+}

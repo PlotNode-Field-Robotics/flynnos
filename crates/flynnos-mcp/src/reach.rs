@@ -10,6 +10,7 @@ use flynnos_devices::reach::{
     OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use flynnos_items::model::{ItemState, View};
+use flynnos_tron::device_accept::same_name;
 use flynnos_tron::interim::reach::{Command, JobOf, RESTARTING, job_id, jobs_by, parse_job};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
@@ -54,7 +55,7 @@ pub(crate) fn accept_next(message: &str, want: &str, replaces: Option<&str>) -> 
     if let Some((new, old)) = named {
         return json!([
             {"tool": "device", "args": {"do": "accept", "device": new, "replaces": old},
-             "why": "the same device set up again: accept it with replaces (accept takes no idempotency_key)"},
+             "why": "the same device set up again (device list shows both fingerprints: Flynn compares them first): accept it with replaces (accept takes no idempotency_key)"},
             {"tool": "device", "args": {"do": "list"},
              "why": "another device with the same name: it needs a new name first; the list shows both"},
         ]);
@@ -68,6 +69,22 @@ pub(crate) fn accept_next(message: &str, want: &str, replaces: Option<&str>) -> 
         {"tool": "device", "args": again,
          "why": "fix what the message says, then send accept again (it takes no idempotency_key)"},
     ])
+}
+
+/// The fingerprints of a record's host keys, in the form the Portal shows
+/// (FT-1598): what Flynn compares before he says yes.
+fn prints(it: &ItemState) -> Vec<String> {
+    texts(it, "host_keys")
+        .iter()
+        .filter_map(|k| flynnos_devices::fingerprint::of(k))
+        .collect()
+}
+
+/// An SSH record's identity, to set beside another one's.
+fn identity(it: &ItemState) -> Value {
+    let m = machine(it);
+    json!({"id": m.id, "host_key_fingerprints": prints(it), "login": m.login,
+        "addresses": m.addresses})
 }
 
 /// A device item as something to reach.
@@ -260,6 +277,18 @@ where
                             "v": crate::core::vtok(it.version)});
                         if is_screen(it) {
                             w["untrusted_device_data"]["ha_entity"] = json!(text(it, "ha_entity"));
+                        } else {
+                            w["untrusted_device_data"]["host_key_fingerprints"] = json!(prints(it));
+                            w["untrusted_device_data"]["login"] = json!(m.login);
+                            // the record a yes with `replaces` would hand over
+                            if let Some(old) = v.items.values().find(|o| {
+                                listed(o)
+                                    && !is_screen(o)
+                                    && text(o, "state") != "waiting"
+                                    && same_name(text(o, "name"), &m.name)
+                            }) {
+                                w["same_name_as"] = identity(old);
+                            }
                         }
                         return w;
                     }
@@ -287,7 +316,7 @@ where
             .collect();
         let mut o = json!({
             "count": rows.len(), "devices": rows, "running_jobs": jobs,
-            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job or notes with plan and apply; a new address, login, host key or port is a new join (setup line, then Flynn's yes; RC-042). State retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
+            "note": "waiting: a new device says this about itself and nobody checked it. Show Flynn its host_key_fingerprints (and those of same_name_as, the record replaces would hand to it) to compare with the device's own. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job or notes with plan and apply; a new address, login, host key or port is a new join (setup line, then Flynn's yes; RC-042). State retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
         });
         if let Some(p) = self.portal.as_ref().and_then(Option::as_ref) {
             o["add_a_device"] = json!({
@@ -415,6 +444,16 @@ where
                 &[],
             );
         }
+        // what was approved and what it took over, read before the write
+        let (new_identity, replaced) = self.store.read(|v, _| {
+            let of = |want: &str| {
+                v.items
+                    .values()
+                    .find(|it| listed(it) && id_str(self, v, it.id) == want)
+                    .map(identity)
+            };
+            (of(&waiting), (id != waiting).then(|| of(&id)).flatten())
+        });
         // the accept's own principal: the only non-owner write RC-042 lets
         // make an SSH device ready (a plan of the same ops is refused)
         let p = flynnos_tron::principal::Principal::mcp_accept(
@@ -435,9 +474,18 @@ where
                     .map_err(|_| "it changed at the same moment; try again".to_owned())
             });
         match done {
-            Ok(_) => read_ok(json!({"device": id, "state": "ready",
-                "next_call": {"tool": "device", "arguments": {"do": "run", "device": id,
-                    "command": "uptime", "why": "first contact"}}})),
+            Ok(_) => {
+                let mut o = json!({"device": id, "state": "ready",
+                    "next_call": {"tool": "device", "arguments": {"do": "run", "device": id,
+                        "command": "uptime", "why": "first contact"}}});
+                if let Some(n) = new_identity {
+                    o["host_key_fingerprints"] = n["host_key_fingerprints"].clone();
+                }
+                if let Some(r) = replaced {
+                    o["replaced"] = r;
+                }
+                read_ok(o)
+            }
             Err(m) => bad("conflict", m),
         }
     }

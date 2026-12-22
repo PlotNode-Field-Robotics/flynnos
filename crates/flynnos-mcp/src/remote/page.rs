@@ -53,6 +53,7 @@ fn html(status: StatusCode, body: String) -> Response {
 
 const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:2em auto;padding:0 1em}\
 .warn{border:2px solid #b00;padding:.6em;font-weight:bold}\
+.danger{border:2px solid #b00;padding:.4em}\
 .msg{background:#fee;padding:.4em}code{font-size:1.1em}label{display:block;margin:.3em 0}";
 
 fn shell(title: &str, inner: &str) -> String {
@@ -72,6 +73,24 @@ pub fn error(status: StatusCode, msg: &str) -> Response {
     )
 }
 
+/// What a scope allows, in plain words. `None`: no words for it, so the page
+/// must not offer it.
+fn describe(scope: &str) -> Option<&'static str> {
+    use flynnos_auth::scope as s;
+    Some(match scope {
+        s::READ => "read everything (find, get, history, plan)",
+        s::WRITE => "write as an agent (apply, claim, release, comment, upload files); never owner",
+        s::DEVICES_READ => "see your home machines and devices, and read their state",
+        s::DEVICES_WRITE => {
+            "change things at home: Home Assistant (lights, automations and the rest), the TV, device settings"
+        }
+        s::DEVICES_SHELL => {
+            "run any command, as administrator, on every one of your home machines; copy files to and from them"
+        }
+        _ => return None,
+    })
+}
+
 /// The consent page: the warning, who is asking, the access levels, the
 /// label, the PIN.
 pub fn consent(
@@ -86,15 +105,21 @@ pub fn consent(
         } else {
             ""
         };
-        let what = match s {
-            flynnos_auth::scope::READ => "read everything (find, get, history, plan)",
-            flynnos_auth::scope::WRITE => {
-                "write as an agent (apply, claim, release, comment); never owner"
-            }
-            _ => "",
+        let Some(what) = describe(s) else {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "this app may ask for {s}, which this page cannot explain, so it cannot be approved here"
+                ),
+            );
+        };
+        let (class, danger) = if s == flynnos_auth::scope::DEVICES_SHELL {
+            (" class=\"danger\"", "<strong>Dangerous:</strong> ")
+        } else {
+            ("", "")
         };
         boxes.push_str(&format!(
-            "<label><input type=\"checkbox\" name=\"scope\" value=\"{0}\"{checked}> <code>{0}</code> {1}</label>",
+            "<label{class}><input type=\"checkbox\" name=\"scope\" value=\"{0}\"{checked}> <code>{0}</code> {danger}{1}</label>",
             esc(s),
             esc(what)
         ));
@@ -159,5 +184,53 @@ mod tests {
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
         );
         assert_eq!(esc("a\u{1b}b"), "a\u{FFFD}b");
+    }
+
+    async fn consent_with(choices: &str) -> (StatusCode, String) {
+        let choices = flynnos_auth::ScopeSet::parse(choices).unwrap();
+        let v = ConsentView {
+            id: "id-1".into(),
+            display: "K7Q-4MD".into(),
+            created: 1_000_000,
+            client_id: "https://app.example/client.json".into(),
+            client_name: "App".into(),
+            redirect_host: "app.example".into(),
+            requested: choices.clone(),
+            preselect: choices.clone(),
+            choices,
+            tries_left: 5,
+            locally_approved: false,
+            pin_locked: false,
+        };
+        let r = consent(&v, None, &flynnos_platform::HomeZone::default());
+        let status = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8(b.to_vec()).unwrap())
+    }
+
+    /// FT-1512: no bare checkbox, and the shell one stands out.
+    #[tokio::test]
+    async fn every_scope_on_the_page_says_what_it_allows() {
+        let all = "flynnos:read flynnos:write devices:read devices:write devices:shell";
+        let (status, body) = consent_with(all).await;
+        assert_eq!(status, StatusCode::OK);
+        for s in all.split(' ') {
+            let (_, rest) = body.split_once(&format!("<code>{s}</code> ")).unwrap();
+            let (what, _) = rest.split_once("</label>").unwrap();
+            assert!(what.trim().len() > 10, "{s}: {what:?}");
+            assert_eq!(what.contains("Dangerous"), s == "devices:shell", "{s}");
+        }
+        assert_eq!(body.matches("<label class=\"danger\">").count(), 1);
+    }
+
+    /// FT-1512: a scope with no words is an error page, never an empty label.
+    #[tokio::test]
+    async fn a_scope_with_no_words_is_not_offered() {
+        let (status, body) = consent_with("flynnos:read tickets:read").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            body.contains("tickets:read") && !body.contains("checkbox"),
+            "{body}"
+        );
     }
 }

@@ -16,7 +16,10 @@ use crate::topology;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+/// `online` only while the network values come from a recent good read.
 pub const STATUS_TOPIC: &str = "flynnos/eero/status";
+/// The reader process itself: the broker's last will sets it `offline`.
+pub const READER_TOPIC: &str = "flynnos/eero/reader/availability";
 const READER_STATE: &str = "flynnos/eero/reader/state";
 const TOPOLOGY_STATE: &str = "flynnos/eero/topology/state";
 const TOPOLOGY_ATTRS: &str = "flynnos/eero/topology/attributes";
@@ -95,7 +98,7 @@ pub struct Publisher<S: Sink> {
     /// Latency has never been seen in eero's reply; once it is, keep its entity.
     latency_seen: bool,
     generation: u64,
-    reader_announced: bool,
+    reader_generation: Option<u64>,
 }
 
 fn device_for(identifier: &str, name: &str, model: &str) -> Value {
@@ -119,7 +122,7 @@ impl<S: Sink> Publisher<S> {
             announced: BTreeMap::new(),
             latency_seen: false,
             generation: 0,
-            reader_announced: false,
+            reader_generation: None,
         }
     }
 
@@ -151,7 +154,11 @@ impl<S: Sink> Publisher<S> {
         if !template.is_empty() {
             m.insert("value_template".into(), json!(template));
         }
-        m.insert("availability_topic".into(), json!(STATUS_TOPIC));
+        m.insert(
+            "availability".into(),
+            json!([{"topic": STATUS_TOPIC}, {"topic": READER_TOPIC}]),
+        );
+        m.insert("availability_mode".into(), json!("all"));
         m.insert("device".into(), device.clone());
         m.insert("origin".into(), json!({"name": "flynnos-eero-reader"}));
         if let Value::Object(x) = extra {
@@ -202,7 +209,7 @@ impl<S: Sink> Publisher<S> {
 
     fn reader_entities(&self) -> Vec<(String, Value)> {
         let dev = device_for("flynnos_eero_reader", "FlynnOS eero reader", "eero-reader");
-        vec![
+        let mut entities = vec![
             self.entity(
                 "sensor",
                 "reader_status",
@@ -221,19 +228,45 @@ impl<S: Sink> Publisher<S> {
                 &dev,
                 json!({"device_class": "timestamp", "entity_category": "diagnostic"}),
             ),
-        ]
+        ];
+        // the reader's own entities stay available while the data is stale
+        for (_, c) in &mut entities {
+            if let Some(m) = c.as_object_mut() {
+                m.remove("availability");
+                m.remove("availability_mode");
+                m.insert("availability_topic".into(), json!(READER_TOPIC));
+            }
+        }
+        entities
     }
 
-    /// Online marker, reader entities and the reader state. Call on connect
-    /// and whenever the state changes. `last_poll` is the last good poll time.
-    pub fn publish_reader(&mut self, state: ReaderState, last_poll: Option<&str>, generation: u64) {
-        self.sink.publish(STATUS_TOPIC, "online", true);
-        if !self.reader_announced || generation != self.generation {
+    /// Availability, reader entities and the reader state. Call on connect
+    /// and after every poll, after `publish_network` so new values arrive
+    /// before they are marked available. `fresh` says whether the network
+    /// values may be shown; `last_poll` is the last good poll time.
+    pub fn publish_reader(
+        &mut self,
+        state: ReaderState,
+        last_poll: Option<&str>,
+        fresh: bool,
+        generation: u64,
+    ) {
+        // nothing runs on a stop, crash or power cut, so the data topic can
+        // still be retained `online`: take it offline before the reader is
+        // online again, or old values would show as live for a moment
+        if fresh {
+            self.sink.publish(READER_TOPIC, "online", true);
+            self.sink.publish(STATUS_TOPIC, "online", true);
+        } else {
+            self.sink.publish(STATUS_TOPIC, "offline", true);
+            self.sink.publish(READER_TOPIC, "online", true);
+        }
+        if self.reader_generation != Some(generation) {
             for (t, c) in self.reader_entities() {
                 self.sink.publish(&t, &c.to_string(), true);
                 self.announced.insert(t, c.to_string());
             }
-            self.reader_announced = true;
+            self.reader_generation = Some(generation);
         }
         let mut m = json!({"status": state.as_str()});
         if let Some(p) = last_poll {
@@ -265,7 +298,8 @@ impl<S: Sink> Publisher<S> {
                 "binary_sensor",
                 "wan_up",
                 "WAN up",
-                "{{ 'ON' if value_json.wan_up else 'OFF' }}",
+                // "None" is how Home Assistant is told "unknown"
+                "{{ 'None' if value_json.wan_up is none else ('ON' if value_json.wan_up else 'OFF') }}",
                 json!({"device_class": "connectivity"}),
             ),
             e(
@@ -472,7 +506,12 @@ impl<S: Sink> Publisher<S> {
         }
         for c in &tracked {
             let id = c.mac_id();
-            let home = if c.connected { "home" } else { "not_home" };
+            // "None" resets the tracker to unknown
+            let home = match c.connected {
+                Some(true) => "home",
+                Some(false) => "not_home",
+                None => "None",
+            };
             self.sink
                 .publish(&format!("flynnos/eero/client/{id}/state"), home, true);
             self.sink.publish(
@@ -495,6 +534,7 @@ impl<S: Sink> Publisher<S> {
     /// Clean shutdown: say offline (the broker's last will covers a crash).
     pub fn goodbye(&mut self) {
         self.sink.publish(STATUS_TOPIC, "offline", true);
+        self.sink.publish(READER_TOPIC, "offline", true);
     }
 }
 
@@ -610,7 +650,9 @@ pub mod tests {
             .unwrap();
         assert_eq!(n["device"]["via_device"], "flynnos_eero_net1001");
         assert_eq!(n["device"]["name"], "eero Shed Test");
-        assert_eq!(n["availability_topic"], STATUS_TOPIC);
+        assert_eq!(n["availability"][0]["topic"], STATUS_TOPIC);
+        assert_eq!(n["availability"][1]["topic"], READER_TOPIC);
+        assert_eq!(n["availability_mode"], "all");
     }
 
     #[test]
@@ -770,18 +812,75 @@ pub mod tests {
     #[test]
     fn reader_state_and_availability() {
         let mut p = publisher(ClientMode::All);
-        p.publish_reader(ReaderState::LoginRequired, None, 1);
-        assert_eq!(p.sink().find(STATUS_TOPIC), Some("online"));
+        p.publish_reader(ReaderState::LoginRequired, None, false, 1);
+        assert_eq!(p.sink().find(READER_TOPIC), Some("online"));
+        assert_eq!(p.sink().find(STATUS_TOPIC), Some("offline"));
         let s: Value = serde_json::from_str(p.sink().find(READER_STATE).unwrap()).unwrap();
         assert_eq!(s["status"], "login_required");
         p.goodbye();
         assert_eq!(p.sink().find(STATUS_TOPIC), Some("offline"));
+        assert_eq!(p.sink().find(READER_TOPIC), Some("offline"));
+    }
+
+    fn availability_order(fresh: bool) -> Vec<(String, String)> {
+        let mut p = publisher(ClientMode::All);
+        p.publish_reader(ReaderState::CloudError, None, fresh, 1);
+        p.sink()
+            .0
+            .iter()
+            .filter(|(t, _, _)| t == STATUS_TOPIC || t == READER_TOPIC)
+            .map(|(t, c, _)| (t.clone(), c.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn stale_data_goes_offline_before_the_reader_says_online() {
+        assert_eq!(
+            availability_order(false),
+            [
+                (STATUS_TOPIC.to_string(), "offline".to_string()),
+                (READER_TOPIC.to_string(), "online".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fresh_data_keeps_the_reader_online_first() {
+        assert_eq!(
+            availability_order(true),
+            [
+                (READER_TOPIC.to_string(), "online".to_string()),
+                (STATUS_TOPIC.to_string(), "online".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_wan_and_connected_fields_are_unknown_not_down_or_away() {
+        let net = serde_json::json!({"name": "N", "health": {"internet": {}}});
+        let devices = serde_json::json!([{"mac": "00:00:5e:00:53:09"}]);
+        let net = crate::model::parse_network("/2.2/networks/1001", &net, None, &devices);
+        let mut p = publisher(ClientMode::All);
+        p.publish_network(&net, "t", 1);
+        let s: Value =
+            serde_json::from_str(p.sink().find("flynnos/eero/network/1001/state").unwrap())
+                .unwrap();
+        assert!(s["wan_up"].is_null());
+        let cfg = p
+            .sink()
+            .find("homeassistant/binary_sensor/flynnos_eero/net1001_wan_up/config")
+            .unwrap();
+        assert!(cfg.contains("'None' if value_json.wan_up is none"), "{cfg}");
+        assert_eq!(
+            p.sink().find("flynnos/eero/client/00005e005309/state"),
+            Some("None")
+        );
     }
 
     #[test]
     fn nothing_published_carries_a_token_or_serial() {
         let mut p = publisher(ClientMode::All);
-        p.publish_reader(ReaderState::Ok, Some("t"), 1);
+        p.publish_reader(ReaderState::Ok, Some("t"), true, 1);
         p.publish_network(&sample(), "t", 1);
         for (t, body, _) in &p.sink().0 {
             assert!(!body.contains("SYNTH05"), "serial in {t}");

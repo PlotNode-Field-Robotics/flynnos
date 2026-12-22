@@ -3583,7 +3583,18 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The parent as this plan leaves it so far. `cur` cannot hold a new
+    /// item as a parent, so a move made earlier in the plan answers first
+    /// (FT-1583).
     fn parent_of(&self, t: Tgt) -> Option<Tgt> {
+        if let Tgt::Item(id) = t
+            && let Some(to) = self.effects.iter().rev().find_map(|e| match e {
+                Effect::Move { id: x, to } if *x == id => Some(*to),
+                _ => None,
+            })
+        {
+            return to;
+        }
         match t {
             Tgt::Item(id) => self
                 .cur
@@ -4150,15 +4161,7 @@ impl<'a> Sim<'a> {
     }
 
     fn descendants(&self, id: u64) -> usize {
-        let mut n = 0;
-        let mut stack = vec![id];
-        while let Some(x) = stack.pop() {
-            if let Some(c) = self.view.children.get(&x) {
-                n += c.len();
-                stack.extend(c.iter().copied());
-            }
-        }
-        n
+        self.view.descendants(id).len()
     }
 
     fn add_count(&mut self, k: &'static str) {
@@ -5816,37 +5819,36 @@ impl<'a> Sim<'a> {
                 self.err(format!("{path}/parent"), "invalid_argument", msg);
                 return;
             }
-            if let Tgt::Item(pid) = t {
-                if pid == id || self.reaches_parent(pid, id) {
-                    self.err(
-                        format!("{path}/parent"),
-                        "cycle",
-                        format!(
-                            "moving {} under {} would make it its own ancestor",
-                            self.id_s(id),
-                            self.id_s(pid)
-                        ),
-                    );
-                    return;
-                }
-                if self.closed(pid) {
-                    // closed by this very plan: the read shows it open (FT-1064)
-                    let (msg, fix) = if self.closed_from.contains_key(&pid) {
-                        (
-                            format!("{} is closed earlier in this plan", self.id_s(pid)),
-                            "put the move before the close, or choose another parent",
-                        )
-                    } else {
-                        (
-                            format!("{} is closed", self.id_s(pid)),
-                            "reopen it or choose another parent",
-                        )
-                    };
-                    self.errp(
-                        Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix),
-                    );
-                    return;
-                }
+            // a parent made in this plan can sit under the item too (FT-1583)
+            if self.reaches_parent(t, id) {
+                self.err(
+                    format!("{path}/parent"),
+                    "cycle",
+                    format!(
+                        "moving {} under {} would make it its own ancestor",
+                        self.id_s(id),
+                        self.name_t(t)
+                    ),
+                );
+                return;
+            }
+            if let Tgt::Item(pid) = t
+                && self.closed(pid)
+            {
+                // closed by this very plan: the read shows it open (FT-1064)
+                let (msg, fix) = if self.closed_from.contains_key(&pid) {
+                    (
+                        format!("{} is closed earlier in this plan", self.id_s(pid)),
+                        "put the move before the close, or choose another parent",
+                    )
+                } else {
+                    (
+                        format!("{} is closed", self.id_s(pid)),
+                        "reopen it or choose another parent",
+                    )
+                };
+                self.errp(Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix));
+                return;
             }
             to = Some(t);
         }
@@ -5875,8 +5877,8 @@ impl<'a> Sim<'a> {
         }));
     }
 
-    fn reaches_parent(&self, start: u64, target: u64) -> bool {
-        let mut cur = Some(Tgt::Item(start));
+    fn reaches_parent(&self, start: Tgt, target: u64) -> bool {
+        let mut cur = Some(start);
         let mut guard = 0;
         while let Some(t) = cur {
             if t == Tgt::Item(target) {
