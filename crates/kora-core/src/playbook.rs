@@ -420,6 +420,15 @@ impl Match {
                     || crate::logprefix::strip(&e.message).is_some_and(|s| glob::matches(p, s))
             }
         };
+        // A playbook about units (a `unit` glob, or a systemd source) means
+        // system units: an event the Tentacle marked as from a user's own
+        // systemd manager (`unit_scope` = `user:<uid>`) never matches it,
+        // whatever the unit is called (FT-1369).
+        if (self.unit.is_some() || self.source == Some(Source::Systemd))
+            && e.field("unit_scope").is_some_and(|s| s != "system")
+        {
+            return false;
+        }
         if !template_ok
             || !glob_on(&self.unit, e.unit.as_deref())
             || !glob_on(&self.container, e.container.as_deref())
