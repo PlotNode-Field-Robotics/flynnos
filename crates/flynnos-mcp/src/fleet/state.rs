@@ -72,14 +72,16 @@ impl State {
     /// only by hand. Before the first run that migrated, the hold an older
     /// per-version file carried counts too (so a dry run says the same).
     pub fn mac_hold(&self) -> Option<String> {
-        if let Ok(t) = std::fs::read_to_string(self.dir.join(MAC_HOLD)) {
-            let why = hold_reason(&t);
-            return Some(if why.is_empty() {
-                "standing hold (hold-mac)".into()
-            } else {
-                why
-            });
+        let generic = "standing hold (hold-mac)";
+        // The file exists in any form (unreadable, not text, a folder): hold.
+        if std::fs::symlink_metadata(self.dir.join(MAC_HOLD)).is_ok() {
+            let why = std::fs::read(self.dir.join(MAC_HOLD))
+                .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
+                .unwrap_or_default();
+            return Some(if why.is_empty() { generic.into() } else { why });
         }
+        // The old hold counts only before the migration has ever run; once
+        // the marker is there a removed hold-mac stays removed.
         if self.dir.join(MAC_HOLD_MIGRATED).exists() {
             return None;
         }
@@ -107,18 +109,25 @@ impl State {
 
     /// Once, on the first run after FT-1446: if the newest `halted-mac-*`
     /// file is the FT-1380 hold, `hold-mac` is created from it, so the hold
-    /// stays in force without a hand step. A marker is written either way, so
-    /// this never happens twice: a hold that was removed by hand stays gone.
+    /// stays in force without a hand step. The hold is written first, then
+    /// the marker `hold-mac-migrated`; a run that finds `hold-mac` and no
+    /// marker (a cut-off run) writes the marker. With the marker there, a
+    /// `hold-mac` that was removed by hand is never made again.
     pub fn migrate_mac_hold(&self) {
-        if self.dir.join(MAC_HOLD_MIGRATED).exists() || self.dir.join(MAC_HOLD).exists() {
+        let marker = self.dir.join(MAC_HOLD_MIGRATED);
+        if marker.exists() {
             return;
         }
-        if let Some(t) = self.migration_candidate()
-            && std::fs::write(self.dir.join(MAC_HOLD), t).is_err()
+        let hold = self.dir.join(MAC_HOLD);
+        if std::fs::symlink_metadata(&hold).is_err()
+            && let Some(t) = self.migration_candidate()
         {
-            return; // try again next run: never lose the hold
+            let tmp = self.dir.join("hold-mac.tmp");
+            if std::fs::write(&tmp, t).is_err() || std::fs::rename(&tmp, &hold).is_err() {
+                return; // try again next run: never lose the hold
+            }
         }
-        let _ = std::fs::write(self.dir.join(MAC_HOLD_MIGRATED), "done");
+        let _ = std::fs::write(marker, "done");
     }
 
     /// Count one more time that a failure that may never fix itself happened

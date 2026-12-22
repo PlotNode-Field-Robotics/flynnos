@@ -3414,3 +3414,69 @@ fn the_hold_is_seen_before_it_is_migrated_and_a_dry_run_writes_nothing() {
     assert!(state_file("mac-migrate-dry", "hold-mac").exists());
     assert!(state_file("mac-migrate-dry", "hold-mac-migrated").exists());
 }
+
+#[test]
+fn a_hold_removed_by_hand_is_not_recreated_even_when_the_marker_was_never_written() {
+    // a cut-off first run: hold-mac written, marker not (the old file stays)
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-crash");
+    st.halt_mac(v(40), HOLD_TEXT).unwrap();
+    std::fs::write(state_file("mac-crash", "hold-mac"), HOLD_TEXT).unwrap();
+    assert!(!state_file("mac-crash", "hold-mac-migrated").exists());
+    // the next run finishes the job: the marker is written, the hold stays
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Waiting(w) if w.contains("Macs held")),
+        "{}",
+        r.line()
+    );
+    assert!(state_file("mac-crash", "hold-mac-migrated").exists());
+    // removed by hand: gone for good
+    std::fs::remove_file(state_file("mac-crash", "hold-mac")).unwrap();
+    assert!(st.mac_hold().is_none());
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(!state_file("mac-crash", "hold-mac").exists());
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+}
+
+#[test]
+fn a_hold_removed_before_any_run_finished_the_marker_is_not_recreated() {
+    // hold-mac exists, no marker; migrating writes the marker even so
+    let (_cfg, st, _clk) = setup("mac-crash2");
+    st.halt_mac(v(40), HOLD_TEXT).unwrap();
+    std::fs::write(state_file("mac-crash2", "hold-mac"), HOLD_TEXT).unwrap();
+    st.migrate_mac_hold();
+    assert!(state_file("mac-crash2", "hold-mac-migrated").exists());
+    std::fs::remove_file(state_file("mac-crash2", "hold-mac")).unwrap();
+    st.migrate_mac_hold();
+    assert!(!state_file("mac-crash2", "hold-mac").exists());
+    assert!(st.mac_hold().is_none());
+}
+
+#[test]
+fn an_unreadable_hold_file_still_holds() {
+    for case in ["not-utf8", "folder", "empty"] {
+        let tag = format!("mac-hold-odd-{case}");
+        let mut fx = with_mac(|_| {});
+        let (cfg, st, clk) = setup(&tag);
+        let f = state_file(&tag, "hold-mac");
+        match case {
+            "not-utf8" => std::fs::write(&f, [0xff, 0xfe, 0x80]).unwrap(),
+            "folder" => std::fs::create_dir(&f).unwrap(),
+            _ => std::fs::write(&f, "").unwrap(),
+        }
+        assert!(st.mac_hold().is_some(), "{case}");
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "MAC"), Outcome::Waiting(w) if w.contains("Macs held")),
+            "{case}: {}",
+            r.line()
+        );
+        assert!(mac_install_cmd(&fx).is_none(), "{case}");
+    }
+}
