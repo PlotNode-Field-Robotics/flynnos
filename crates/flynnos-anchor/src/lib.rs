@@ -120,10 +120,11 @@ pub fn brief_seen(transcript_tail: &str) -> bool {
 
 fn is_brief_call(block: &Value) -> bool {
     block.get("type").and_then(Value::as_str) == Some("tool_use")
-        && block
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n.contains("flynnos") && n.ends_with("__brief"))
+        && block.get("name").and_then(Value::as_str).is_some_and(|n| {
+            // a connector may be named `FlynnOS`
+            let n = n.to_ascii_lowercase();
+            n.contains("flynnos") && n.ends_with("__brief")
+        })
 }
 
 /// How much of the transcript's end the status line looks at.
@@ -272,6 +273,7 @@ mod tests {
         assert!(!brief_seen(""));
         assert!(brief_seen(&call("mcp__flynnos__brief")));
         assert!(brief_seen(&call("mcp__plugin_flynnos_flynnos__brief")));
+        assert!(brief_seen(&call("mcp__FlynnOS__brief")));
         // another server's brief, or another flynnos tool, is not it
         assert!(!brief_seen(&call("mcp__other__brief")));
         assert!(!brief_seen(&call("mcp__flynnos__find")));
