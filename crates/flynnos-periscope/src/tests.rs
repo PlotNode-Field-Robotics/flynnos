@@ -2648,6 +2648,33 @@ fn stopped(ev: &[Event]) -> Vec<String> {
         .collect()
 }
 
+const GATED_IF: &str = "if: ${{ !cancelled() && needs.judge.result == 'success' && (github.event_name == 'schedule' || inputs.publish) }}";
+
+#[test]
+fn a_schedule_word_outside_a_trigger_is_not_a_schedule() {
+    // FT-1428: the real `if:` line, alone and in a full dispatch-only workflow
+    assert!(!yaml_has_schedule(GATED_IF));
+    let file = format!(
+        "name: forge\non: workflow_dispatch\njobs:\n  publish:\n    runs-on: ubuntu-latest\n    needs: judge\n    {GATED_IF}\n    steps:\n      - name: check schedule\n        run: echo ok\n"
+    );
+    assert!(!yaml_has_schedule(&file));
+    // the same with the trigger in block form
+    let block = "on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        description: Publish on schedule\n";
+    assert!(!yaml_has_schedule(block));
+    assert!(!yaml_has_schedule(
+        "on: push\njobs:\n  a:\n    if: github.event_name == 'schedule'\n"
+    ));
+    assert!(!yaml_has_schedule(
+        "on: push\nenv:\n  NOTE: \"schedule: nightly\"\n"
+    ));
+    assert!(!yaml_has_schedule(
+        "on: workflow_dispatch\n# on: schedule\n"
+    ));
+    // a real trigger in a file that also has the `if:` still counts
+    let both = format!("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs:\n  a:\n    {GATED_IF}\n");
+    assert!(yaml_has_schedule(&both));
+}
+
 #[test]
 fn the_yaml_search_finds_a_schedule_key_and_nothing_else() {
     assert!(yaml_has_schedule(WITH_SCHEDULE));
@@ -2660,12 +2687,16 @@ fn the_yaml_search_finds_a_schedule_key_and_nothing_else() {
         "on:\n  schedule: # nightly\n    - cron: x\n"
     ));
     // a word in a name or a comment is not the trigger
-    // it leans to yes: the bare word anywhere outside a comment counts
     assert!(yaml_has_schedule("on: schedule\n"));
     assert!(yaml_has_schedule("on: [schedule]\n"));
     assert!(yaml_has_schedule("on: [push, schedule]\n"));
     assert!(yaml_has_schedule("on:\n  - push\n  - schedule\n"));
-    assert!(yaml_has_schedule("name: schedule helper\non: push\n"));
+    assert!(yaml_has_schedule("on:\n  - 'schedule'\n"));
+    assert!(yaml_has_schedule("on: [push,\n  schedule]\n"));
+    assert!(yaml_has_schedule("on:\n  [push,\n   schedule]\n"));
+    assert!(yaml_has_schedule("on:\n- push\n- schedule\n"));
+    assert!(yaml_has_schedule("\"on\":\n  schedule:\n    - cron: x\n"));
+    assert!(!yaml_has_schedule("name: schedule helper\non: push\n"));
     assert!(!yaml_has_schedule(
         "on: push\njobs:\n  on_schedule:\n    steps: []\n"
     ));
