@@ -312,7 +312,8 @@ refuses every request (the local path in §5.3 still works).
    expiry 5 min, tries 0), sets the cookie, and shows the page: the warning
    (threat 2), display id and creation time, the client's name and redirect
    host, a checkbox per scope the client may get (preselected as configured;
-   the client's requested scopes are shown, not obeyed), a **label** field
+   the client's requested scopes are shown, not obeyed), each with plain words
+   for what it allows and `devices:shell` marked dangerous, a **label** field
    (default `main`; a second Claude account gets its own label), the PIN
    field, Approve and Deny.
 4. `POST /authorize/confirm`: cookie, `Origin`, request live, source not
