@@ -258,7 +258,7 @@ fn a_web_address_after_a_password_cue_stays() {
 /// leaves one of the 65th.
 #[test]
 fn a_line_remembers_64_removed_values_and_no_more() {
-    let value = |i: usize| format!("Xv{i:03}-Qw9Zk2Lm");
+    let value = |i: usize| format!("Sunrise-Harbor-Meadow{i:03}");
     let line = |n: usize| {
         let pairs: Vec<String> = (1..=n).map(|i| format!("password={}", value(i))).collect();
         format!("{} again {}", pairs.join(" "), value(n))
