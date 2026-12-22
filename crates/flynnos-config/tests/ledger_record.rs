@@ -81,6 +81,7 @@ runs = ["flynnosd"]
 
 fn env(t: &Tmp) -> Env {
     Env {
+        restart: |_| Ok(()),
         master: t.path("flynnos.toml"),
         state_dir: t.path("state"),
         targets: Targets {
@@ -503,6 +504,7 @@ fn migrate_round_trips_and_keeps_the_old_file() {
     drop(seen);
     // and the first apply over it changes nothing
     let e = Env {
+        restart: |_| Ok(()),
         master: master_path.clone(),
         state_dir: t.path("state"),
         targets: Targets {
@@ -530,6 +532,7 @@ fn migrate_undo_puts_everything_back() {
     migrate::install(&job(&flynnosd, &master_path, None, "")).unwrap();
     // apply a change so the live file is no longer the old bytes
     let e = Env {
+        restart: |_| Ok(()),
         master: master_path.clone(),
         state_dir: t.path("state"),
         targets: Targets {

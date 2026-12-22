@@ -268,6 +268,7 @@ fn build_env_with(a: &Args, strict: bool) -> Result<Env, String> {
                 .join("portal.toml")
         });
     Ok(Env {
+        restart: apply::restart_after_revert,
         master,
         state_dir,
         targets: Targets { flynnosd, portal },
@@ -611,12 +612,6 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
             return Ok(1);
         }
     }
-    if a.flag("--restart") && try_secs.is_some() {
-        return Err((
-            2,
-            "--restart cannot be combined with --try: a --try that reverts would leave the service on the wrong setup".into(),
-        ));
-    }
     let mut why = a.val("--why").unwrap_or_default().to_string();
     let recorder = recorder(a, &env, &mut why)?;
     let opts = Opts {
@@ -648,6 +643,10 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
             }
         }
     }
+    // before any restart: a trial setup that will not start must still go back
+    if out.try_deadline.is_some() {
+        spawn_watcher(&env);
+    }
     if a.flag("--restart") {
         for unit in apply::units_to_restart(&out.written, &env.targets) {
             match std::process::Command::new("systemctl")
@@ -667,7 +666,6 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
         }
     }
     if let Some(d) = out.try_deadline {
-        spawn_watcher(&env);
         println!(
             "--try: this goes back by itself at {} unless you run `flynnos keep`",
             store::iso(d)
