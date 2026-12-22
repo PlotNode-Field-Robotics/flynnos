@@ -1061,7 +1061,10 @@ fn wf_read_reason(path: &str, err: &str, now_ms: i64) -> String {
         None => "no reply".to_string(),
     };
     let hint = match status {
-        Some(403 | 404) => {
+        Some(404) => {
+            "; the file is gone or the token may lack Contents read for this repo, so jobs whose schedule was removed cannot be recognised"
+        }
+        Some(403) => {
             "; the token may lack Contents read for this repo, so jobs whose schedule was removed cannot be recognised"
         }
         _ => "",
@@ -1629,6 +1632,7 @@ impl Periscope {
         now_ms: i64,
     ) -> Vec<Event> {
         self.read_workflows(http, cfg, now_ms);
+        self.prune_wf_read_err(cfg, now_ms);
         self.trigger_reads = 0;
         let mut runs = match self.read_sched(http, cfg) {
             Ok(r) => r,
@@ -1651,6 +1655,28 @@ impl Periscope {
             self.fill_sched(http, cfg, &mut runs, now_ms);
         }
         self.derive_sched(http, cfg, st, &runs, full, now_ms)
+    }
+
+    /// Drop the read errors that nothing will refresh: older than
+    /// [`WF_REREAD_MS`] (a bad job's file is retried every [`WF_RETRY_MS`], so
+    /// a recovered job's entry ages out), or whose path is no longer an
+    /// active workflow in a list that was read (deleted, renamed, switched off).
+    fn prune_wf_read_err(&mut self, cfg: &RepoCfg, now_ms: i64) {
+        let prefix = format!("{}\u{1f}", cfg.repo);
+        let active: Option<Vec<String>> = self.wfs.get(&cfg.repo).map(|l| {
+            l.items
+                .iter()
+                .filter(|w| w.state == "active")
+                .map(|w| w.path.clone())
+                .collect()
+        });
+        self.wf_read_err.retain(|k, (at, _)| {
+            let Some(path) = k.strip_prefix(&prefix) else {
+                return true;
+            };
+            now_ms - *at < WF_REREAD_MS
+                && active.as_ref().is_none_or(|a| a.iter().any(|p| p == path))
+        });
     }
 
     /// Whether the workflow `wf` is known to have no `schedule:` trigger on
@@ -2274,6 +2300,7 @@ impl Periscope {
                 .wf_read_err
                 .range(wf_prefix.clone()..)
                 .take_while(|(k, _)| k.starts_with(&wf_prefix))
+                .filter(|(_, (at, _))| now_ms - at < WF_REREAD_MS)
             {
                 errors.push(json!({"repo": clean(cfg.name()), "error": why}));
             }

@@ -2963,3 +2963,43 @@ fn an_unreadable_workflow_file_reply_says_parse() {
     );
     assert!(!errs[0].contains("token may lack"));
 }
+
+#[test]
+fn a_read_error_goes_when_the_job_recovers_or_the_workflow_goes() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let cfg = || vec![RepoCfg::new("example/app", "core")];
+    // recovered: the job is no longer bad, so nothing refreshes the entry
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    gh.forbid = Some("/contents/".to_string());
+    let mut p = Periscope::new(cfg());
+    p.poll(&mut gh, now);
+    assert_eq!(read_errors(&p, now).len(), 1);
+    gh.set(
+        "example/app",
+        json!([]),
+        Value::Array({
+            let mut r = old_nightly("nightly", 1);
+            r.push(nightly(9, 10, "success"));
+            r
+        }),
+        json!([]),
+    );
+    let t = now + WF_REREAD_MS + 60_000;
+    p.poll(&mut gh, t);
+    assert!(read_errors(&p, t).is_empty());
+    // even before a poll runs, the brief hides an entry nothing refreshed
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    gh.forbid = Some("/contents/".to_string());
+    let mut p = Periscope::new(cfg());
+    p.poll(&mut gh, now);
+    assert!(read_errors(&p, now + WF_REREAD_MS + 1).is_empty());
+    // deleted workflow: gone at the next poll, well inside the hour
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    gh.forbid = Some("/contents/".to_string());
+    let mut p = Periscope::new(cfg());
+    p.poll(&mut gh, now);
+    set_nightly_listing(&mut gh, "deleted");
+    let t = now + 60_000;
+    p.poll(&mut gh, t);
+    assert!(read_errors(&p, t).is_empty());
+}
