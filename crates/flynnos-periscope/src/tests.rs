@@ -2993,13 +2993,16 @@ fn a_read_error_goes_when_the_job_recovers_or_the_workflow_goes() {
     let mut p = Periscope::new(cfg());
     p.poll(&mut gh, now);
     assert!(read_errors(&p, now + WF_REREAD_MS + 1).is_empty());
-    // deleted workflow: gone at the next poll, well inside the hour
+    // deleted workflow: the list is reread hourly; the file was retried at
+    // 31 minutes, so only the path check (not age) drops the entry then
     let mut gh = nightly_repo("active", NO_SCHEDULE);
     gh.forbid = Some("/contents/".to_string());
     let mut p = Periscope::new(cfg());
     p.poll(&mut gh, now);
     set_nightly_listing(&mut gh, "deleted");
-    let t = now + 60_000;
+    p.poll(&mut gh, now + WF_RETRY_MS + 60_000);
+    assert_eq!(read_errors(&p, now + WF_RETRY_MS + 60_000).len(), 1);
+    let t = now + WF_REREAD_MS + 60_000;
     p.poll(&mut gh, t);
     assert!(read_errors(&p, t).is_empty());
 }
