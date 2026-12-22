@@ -54,6 +54,44 @@ for (const s of SCREENS.filter((d) => !d.path.includes('<') && d.id !== 'signin'
   });
 }
 
+const offered = (page: Page) => page.getByRole('button', { name: 'Claude offers a page' });
+const SHOW = `event: show\ndata: ${JSON.stringify({ path: '/i/FT-1', label: 'Pump A history', seq: 1 })}\n\n`;
+
+test('Open on an offer asks before typed text is lost: No keeps both, Yes moves', async ({ page }) => {
+  const state = await openShell(page, '/notes', { eventsRetryMs: 100 });
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'New note' }).click();
+  const box = main.getByRole('textbox', { name: 'Note', exact: true });
+  await box.fill('Synthetic half note');
+  state.events.push(SHOW);
+  const open = async () => {
+    await offered(page).click();
+    await page.getByRole('region', { name: 'Following Claude' }).getByRole('button', { name: 'Open', exact: true }).click();
+  };
+  const asked: string[] = [];
+  page.once('dialog', (d) => {
+    asked.push(d.message());
+    void d.dismiss();
+  });
+  await open();
+  await expect.poll(() => asked).toEqual(['Leave this page? What you typed here is lost.']);
+  await expect(page).toHaveURL(/\/notes$/);
+  await expect(box).toHaveValue('Synthetic half note');
+  await expect(offered(page)).toBeVisible();
+  page.once('dialog', (d) => void d.accept());
+  await open();
+  await expect(page).toHaveURL(/\/i\/FT-1$/);
+});
+
+test('an offer is dropped on the way into Security', async ({ page }) => {
+  const state = await openShell(page, '/profile', { eventsRetryMs: 100 });
+  state.events.push(SHOW);
+  await expect(offered(page)).toBeVisible();
+  await page.getByRole('link', { name: 'Open Security' }).click();
+  await expect(page).toHaveURL(/\/security$/);
+  await expect(offered(page)).toHaveCount(0);
+});
+
 for (const [id, kind, screen, name] of [
   ['NT-1', 'note', 'notes', 'Notes'],
   ['F-1', 'decision', 'decisions', 'Decisions'],

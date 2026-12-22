@@ -146,6 +146,11 @@ function markSeen(seq: number) {
 
 // ---- deciding ----
 
+/** Is this tab on a screen where a show is dropped? */
+function neverHere(): boolean {
+  return !screenOf(route.view) || NEVER_ON.includes(route.view as ViewId);
+}
+
 function midEdit(): boolean {
   if (route.sheet || document.querySelector('dialog[open]')) return true;
   const a = document.activeElement;
@@ -184,7 +189,7 @@ export function onShow(n: ShowNotice) {
   }
   // a page Flynn must not be moved from (Security, anything unknown): no move and
   // no offer either, so nothing appears there at a moment Claude picks
-  if (!screenOf(route.view) || NEVER_ON.includes(route.view as ViewId)) return;
+  if (neverHere()) return;
   if (!MOVABLE_FROM.includes(route.view as ViewId) || midEdit()) {
     follow.pending = to;
     return;
@@ -196,6 +201,9 @@ export function onShow(n: ShowNotice) {
 export function openPending() {
   const p = follow.pending;
   if (!p || !followAllowed(p.path) || status.auth !== 'signed_in') return;
+  // a form with something typed objects to a page being left; ask it, as the top bar's "?" does
+  const free = dispatchEvent(new Event('beforeunload', { cancelable: true }));
+  if (!free && !confirm('Leave this page? What you typed here is lost.')) return;
   move(p);
 }
 
@@ -232,6 +240,12 @@ export function startFollow(): () => void {
   const onPop = () => {
     follow.moves += 1;
   };
+  // an offer made elsewhere is dropped on the way into a screen that takes none
+  const stopWatch = $effect.root(() => {
+    $effect(() => {
+      if (neverHere()) follow.pending = null;
+    });
+  });
   if (document.visibilityState === 'visible') claim();
   else follow.active = false;
   addEventListener('pointerdown', claim, { capture: true, passive: true });
@@ -243,6 +257,7 @@ export function startFollow(): () => void {
   document.addEventListener('visibilitychange', onVisible);
   return () => {
     onHide();
+    stopWatch();
     removeEventListener('pointerdown', claim, { capture: true });
     removeEventListener('keydown', claim, { capture: true });
     removeEventListener('focus', claim);
