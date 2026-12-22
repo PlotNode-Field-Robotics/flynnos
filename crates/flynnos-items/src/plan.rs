@@ -7366,16 +7366,46 @@ impl<'a> Sim<'a> {
     /// created a question (`qkind`) with a `blocks` record to it (live or
     /// removed since). Then what the ask changed and what was there before
     /// (the ask patch's `before`); `None` when the wait was set by hand.
+    /// An undo that put the wait back stands for the write it restored.
     fn ask_wait(&self, t: u64, qkind: &str) -> Option<AskWait> {
         use crate::model::Event;
         let it = self.view.items.get(&t)?;
         let owner =
             |m: &FieldMap| m.get("waiting_on").and_then(Value::as_str) == Some(WAITING_OWNER);
-        let h = it.history.iter().rev().find(|h| match &h.ev {
-            Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
-            Event::Created { fields, .. } => owner(fields),
-            _ => false,
-        })?;
+        let name = crate::ids::display(t);
+        let mut until = u64::MAX;
+        let h = loop {
+            let h = it.history.iter().rev().find(|h| {
+                h.seq < until
+                    && match &h.ev {
+                        Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
+                        Event::Created { fields, .. } => owner(fields),
+                        _ => false,
+                    }
+            })?;
+            // the undo's engine record lists what it put back under
+            // `restored` as [item, pointer, receipt undone]: whoever set the
+            // wait did so before that receipt
+            let undone = self
+                .view
+                .journal
+                .get(&h.meta.rc)
+                .and_then(|j| j.blob.get("restored"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|r| {
+                    r.get(0).and_then(Value::as_str) == Some(name.as_str())
+                        && r.get(1).and_then(Value::as_str) == Some("/fields/waiting_on")
+                })
+                .and_then(|r| r.get(2))
+                .and_then(Value::as_u64)
+                .and_then(|rc| self.view.journal.get(&rc));
+            match undone {
+                Some(u) if u.first_seq < until => until = u.first_seq,
+                _ => break h,
+            }
+        };
         let Event::Patched { set, before, .. } = &h.ev else {
             return None;
         };

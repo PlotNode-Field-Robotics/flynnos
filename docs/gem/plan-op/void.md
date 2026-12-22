@@ -17,7 +17,7 @@ Voids an item that should never have been made. It is hidden, not erased, and th
 
 ## What comes back
 
-A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. With `unlink`, the row lists the removed links under `unlinked` and an `unlink` row follows for each. Voiding a question ends the waits its `ask` set, as `close` does: the row lists them under `knock_ons`, `still_waiting` and `kept`. A warning `open_children` appears when there are open items under it, and a warning `void_is_final` once per plan says the item is hidden and how it comes back.
+A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. With `unlink`, the row lists the removed links under `unlinked` and an `unlink` row follows for each. Voiding a question ends the waits its `ask` set, as `close` does: the row lists them under `knock_ons`, `still_waiting` and `kept`. An agent's void of a question is refused (`locked`) when it would change a ticket another session has claimed; the owner is never refused. A warning `open_children` appears when there are open items under it, and a warning `void_is_final` once per plan says the item is hidden and how it comes back.
 
 ## When it fails
 
