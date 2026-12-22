@@ -19,7 +19,7 @@
 mod devices;
 pub mod reach;
 pub mod sent;
-pub use devices::{DeviceApplyErr, DeviceApplyOk, DevicePlanOut, StepResult};
+pub use devices::{DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, StepResult};
 
 use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
@@ -208,6 +208,9 @@ pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
     /// device plans (docs/design/devices.md), same numbering as `plans`
     device_plans: BTreeMap<u64, devices::DevicePlan>,
+    /// writing device plans that run now or ran, newest last, about
+    /// [`SPENT_KEPT`] of them: what a retry is told (FT-1502, FT-1507)
+    device_runs: std::collections::VecDeque<devices::DeviceRun>,
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,

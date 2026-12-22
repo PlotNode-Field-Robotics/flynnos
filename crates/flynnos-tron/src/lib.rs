@@ -46,8 +46,8 @@ pub mod undo;
 /// CLU, the rules layer, for plugins and tests that build rule packs.
 pub use clu;
 pub use interim::{
-    ApplyErr, ApplyOk, DeviceApplyErr, DeviceApplyOk, DevicePlanOut, Done, MAX_INLINE_OPS,
-    NOTHING_RC, PLAN_TTL_MS, PlanOut, StepResult,
+    ApplyErr, ApplyOk, DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, Done,
+    MAX_INLINE_OPS, NOTHING_RC, PLAN_TTL_MS, PlanOut, StepResult,
 };
 pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,

@@ -20,7 +20,7 @@ No other key is allowed. A plan holds 1 to 20 device ops and nothing else: devic
 
 ## What comes back
 
-`plan` returns a `plan_id` and one step per op: `risk`, `scope`, `summary`, `details`, `undoable`, `why`, and a `flag` on a service step (R2: may interrupt the device or be hard to reverse). Plans last 10 minutes. `apply` runs the steps in order and stops at the first failure: it is not all or nothing, and the result says how many ran. Each write leaves an intent record before it runs and an outcome record after. Read ops (R0) may go straight to `apply` with `ops`.
+`plan` returns a `plan_id` and one step per op: `risk`, `scope`, `summary`, `details`, `undoable`, `why`, and a `flag` on a service step (R2: may interrupt the device or be hard to reverse). Plans last 10 minutes. `apply` runs the steps in order and stops at the first failure: it is not all or nothing, and the result says how many ran. Each write leaves an intent record before it runs and an outcome record after. Send the same `apply` again with the same key and nothing runs: you get the first outcome, a failure included, with `replayed: true`. While the first call still runs, the answer is `in_progress: true` with the numbers of the `intents` written so far: do not plan again, ask again a little later. Read ops (R0) may go straight to `apply` with `ops`.
 
 ## When it fails
 

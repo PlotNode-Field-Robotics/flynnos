@@ -63,6 +63,30 @@ fn core(with_devices: bool) -> Core<MemStore> {
     c.with_devices(hub)
 }
 
+fn core_with(hub: Arc<Hub>) -> Core<MemStore> {
+    let tron = Tron::boot(
+        MemStore::new(),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig {
+            devices: Some(hub.clone()),
+            ..TronConfig::default()
+        },
+        Arc::new(ManualClock::new(10_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: HomeZone::default(),
+        },
+    )
+    .with_devices(hub)
+}
+
 fn get(c: &Core<MemStore>, ids: Value, who: &Ident) -> (Value, bool) {
     let r = c.call("get", json!({"ids": ids}).as_object().cloned(), who);
     (
@@ -203,6 +227,127 @@ fn a_failed_device_op_is_an_error_result_that_says_where_it_stopped() {
     assert!(err, "{a}");
     assert_eq!(a["mws"]["outcome"], "partially_applied");
     assert_eq!(a["mws"]["steps"][1]["code"], "too_many");
+}
+
+/// A device whose writes end with the code named in `args.fail`.
+struct FailingDevice(Vec<flynnos_devices::OpSpec>);
+
+impl flynnos_devices::DevicePlugin for FailingDevice {
+    fn kind(&self) -> &'static str {
+        "failing"
+    }
+    fn doors(&self) -> &[flynnos_devices::DoorSpec] {
+        &[flynnos_devices::DoorSpec {
+            door: flynnos_devices::Door::Native,
+            via: "http",
+        }]
+    }
+    fn ops(&self) -> &[flynnos_devices::OpSpec] {
+        &self.0
+    }
+    fn preview(
+        &self,
+        _: &flynnos_devices::Ctx<'_>,
+        _: &flynnos_devices::OpSpec,
+        _: &Value,
+    ) -> Result<flynnos_devices::Preview, flynnos_devices::Problem> {
+        Ok(flynnos_devices::Preview {
+            summary: "set".into(),
+            details: json!({}),
+        })
+    }
+    fn run(
+        &self,
+        _: &flynnos_devices::Ctx<'_>,
+        _: &flynnos_devices::OpSpec,
+        args: &Value,
+    ) -> Result<flynnos_devices::Outcome, flynnos_devices::Problem> {
+        match args["fail"].as_str() {
+            Some("timeout") => Err(flynnos_devices::Problem::new(
+                "timeout",
+                "no answer in time",
+            )),
+            Some(_) => Err(flynnos_devices::Problem::new("unavailable", "it said no")),
+            None => Ok(flynnos_devices::Outcome {
+                summary: "set".into(),
+                data: Value::Null,
+                snapshot: None,
+            }),
+        }
+    }
+}
+
+/// FT-1502: a retry with the same key gives the first outcome, so a change
+/// that failed or timed out is never called applied.
+#[test]
+fn a_retry_of_a_failed_change_says_it_failed_again() {
+    let who = local();
+    let op = |fail: Value| {
+        json!({"op": "device", "device": "lab", "action": "failing.config.set",
+            "args": {"fail": fail}, "why": "test"})
+    };
+    for (ops, outcome, code) in [
+        (json!([op(json!("error"))]), "not_applied", "unavailable"),
+        (json!([op(json!("timeout"))]), "not_applied", "timeout"),
+        (
+            json!([op(json!(null)), op(json!("error"))]),
+            "partially_applied",
+            "unavailable",
+        ),
+    ] {
+        let spec = flynnos_devices::OpSpec::new(
+            "failing.config.set",
+            flynnos_devices::Door::Native,
+            flynnos_devices::Risk::R1Config,
+            "Set, or fail",
+        )
+        .args(json!({"type": "object", "properties": {"fail": {}}}));
+        let cfg = "[[device]]\nid = \"lab\"\nplugin = \"failing\"\n[device.native]\n";
+        let hub = Hub::new(
+            vec![Arc::new(FailingDevice(vec![spec]))],
+            parse_devices(cfg).unwrap(),
+            Arc::new(NoCredentials),
+        )
+        .unwrap();
+        let c = core_with(Arc::new(hub));
+        let (p, err) = call(&c, "plan", json!({"ops": ops}), &who);
+        assert!(!err, "{p}");
+        let next = p["next_call"]["arguments"].clone();
+        let (first, err) = call(&c, "apply", next.clone(), &who);
+        assert!(err, "{first}");
+        assert_eq!(first["mws"]["outcome"], outcome, "{first}");
+        let (again, err) = call(&c, "apply", next, &who);
+        assert!(err, "{again}");
+        assert_eq!(again["mws"]["replayed"], true, "{again}");
+        for k in ["outcome", "applied_count", "total", "steps", "repeat"] {
+            assert_eq!(again["mws"][k], first["mws"][k], "{k}: {again}");
+        }
+        let last = again["mws"]["steps"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["outcome"], "failed", "{again}");
+        assert_eq!(last["code"], code, "{again}");
+    }
+}
+
+/// FT-1502: a call refused before any record was written has no receipt; its
+/// retry still hears why.
+#[test]
+fn a_retry_of_a_change_on_a_held_device_says_locked_again() {
+    let hub = hub_of(FakeDevice::new());
+    let c = core_with(hub.clone());
+    let who = local();
+    let (p, _) = call(&c, "plan", json!({"ops": [set_op("eco")]}), &who);
+    let next = p["next_call"]["arguments"].clone();
+    let held = hub
+        .holds()
+        .acquire("lab", "someone-else", 10_000_000, 600_000)
+        .unwrap();
+    let (first, _) = call(&c, "apply", next.clone(), &who);
+    assert_eq!(first["mws"]["steps"][0]["code"], "locked", "{first}");
+    drop(held);
+    let (again, err) = call(&c, "apply", next, &who);
+    assert!(err, "{again}");
+    assert_eq!(again["mws"]["outcome"], "not_applied", "{again}");
+    assert_eq!(again["mws"]["steps"], first["mws"]["steps"], "{again}");
 }
 
 #[test]
