@@ -653,6 +653,14 @@ is_old "dead side unit on retry"
 says "dead side unit on retry" 'the side unit check failed (try 2 of 3'
 up || no "side unit back: exit $? $(cat "$x/out" "$x/err")"
 is_new "side unit back"
+# needs from every earlier try are required on the last try
+box ok
+echo flynnos-periscope > "$x/sides"
+up NO_DOOR=1 SIDE_DIES=flynnos-periscope && no "needs of every try: try 1 exited 0"
+up MCP_COLD=1 && no "needs of every try: try 2 exited 0"
+up && no "needs of every try: try 3 exited 0, MCP was not required"
+is_old "needs of every try"
+says "needs of every try" 'the MCP check failed (try 3 of 3'
 # the good build goes through the MCP check
 release bbbbbbb 2 ok
 box ok

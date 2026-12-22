@@ -265,9 +265,9 @@ soft_why() {
   printf 'soft-fail: %s failed (try %s of 3%s) [needs%s%s]' "$1" "$t" "$([ "$t" -lt 3 ] || printf ', not tried again')" \
     "$p_sides" "$([ "$p_mcp" != 1 ] || printf ' mcp')"
 }
-soft_needs() { # what the first try of a soft-failing build required: side units, mcp
+soft_needs() { # what any try of a soft-failing build required: side units, mcp
   [ -r "$FAILED" ] || return 0
-  awk -v s="$1" '$1 == s && $3 == "soft-fail:" && match($0, /\[needs[^]]*\]/) {print substr($0, RSTART + 6, RLENGTH - 7); exit}' "$FAILED"
+  awk -v s="$1" '$1 == s && $3 == "soft-fail:" && match($0, /\[needs[^]]*\]/) {print substr($0, RSTART + 6, RLENGTH - 7)}' "$FAILED"
 }
 # rolled back on a box that was unhealthy before it: waits for a healthy box
 is_waiting() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {f = 1} END {exit !f}' "$FAILED"; }
@@ -888,7 +888,7 @@ if [ "$sick" = 0 ] && [ "$have_current" = 1 ]; then
   fi
 fi
 
-# A retry of a soft-failed build asks for what its first try asked for, even if
+# A retry of a soft-failed build asks for what its earlier tries asked for, even if
 # the check just before it fails: else the second try would pass unchecked.
 for n in $(soft_needs "$p_sha"); do
   if [ "$n" = mcp ]; then
