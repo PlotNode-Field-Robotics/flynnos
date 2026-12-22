@@ -11,11 +11,12 @@
 //!
 //! Things a reviewer should check:
 //!
-//! 1. **Time.** `now` handed to the library never goes backwards: it is the
-//!    highest clock reading seen so far, so a wall-clock step back cannot make
-//!    a session or challenge older than it was, or revive an expired one
-//!    (FT-454; the stateless sign-in challenges keep their own high-water mark
-//!    as well).
+//! 1. **Time.** `now` handed to the library never goes backwards and never
+//!    stands still: it is the monotonic clock plus the largest lead the wall
+//!    clock has had over it. A wall-clock step back cannot revive an expired
+//!    session or challenge (FT-454; the stateless sign-in challenges keep
+//!    their own high-water mark as well), and after a forward jump that is
+//!    corrected everything still ages at the normal rate (FT-1516).
 //! 2. **Proofs.** A re-check ([`VerifiedAssertion`]) is not `Clone`. It is kept
 //!    here, one per session, and taken (removed) when a revoke or an add
 //!    passkey uses it, whether or not that step then succeeds. It is bound to
@@ -44,9 +45,13 @@ use http::{HeaderMap, header};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 /// Milliseconds since the Unix epoch.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// Milliseconds since some fixed start; never goes back, whatever happens to
+/// the wall clock.
+type MonoClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// Where sign-in events are recorded: `(event, detail)`. Never given a secret.
 pub type Audit = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
@@ -58,6 +63,11 @@ pub fn system_clock() -> Clock {
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0)
     })
+}
+
+fn monotonic_clock() -> MonoClock {
+    let start = Instant::now();
+    Arc::new(move || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The age past which no session lives, whatever its use (days). A suggestion
@@ -101,7 +111,9 @@ pub struct PortalAuth {
     rp: RelyingParty,
     pub(crate) rng: Arc<dyn Rng>,
     clock: Clock,
-    high: AtomicI64,
+    mono: MonoClock,
+    /// The largest lead of the wall clock over `mono` seen so far.
+    lead: AtomicI64,
     proofs: Mutex<HashMap<String, VerifiedAssertion>>,
     audit: Audit,
 }
@@ -129,7 +141,8 @@ impl PortalAuth {
             rp,
             rng,
             clock,
-            high: AtomicI64::new(i64::MIN),
+            mono: monotonic_clock(),
+            lead: AtomicI64::new(i64::MIN),
             proofs: Mutex::new(HashMap::new()),
             audit,
         }
@@ -154,6 +167,13 @@ impl PortalAuth {
         ))
     }
 
+    /// Tests drive the monotonic clock too.
+    #[cfg(test)]
+    pub(crate) fn with_monotonic(mut self, mono: MonoClock) -> PortalAuth {
+        self.mono = mono;
+        self
+    }
+
     /// The browser extension ids that may ask for a token (F-064.5). None
     /// registered: every authorize request is refused.
     pub fn with_extensions(mut self, ids: Vec<String>) -> PortalAuth {
@@ -176,10 +196,14 @@ impl PortalAuth {
         &self.rp
     }
 
-    /// The time to hand the library: the highest reading so far.
+    /// The time to hand the library: at least the wall clock, never less than
+    /// an earlier answer, and always moving on with the monotonic clock.
     pub(crate) fn now(&self) -> i64 {
-        let t = (self.clock)();
-        self.high.fetch_max(t, Ordering::SeqCst).max(t)
+        let wall = (self.clock)();
+        let mono = (self.mono)();
+        let lead = wall.saturating_sub(mono);
+        let lead = self.lead.fetch_max(lead, Ordering::SeqCst).max(lead);
+        mono.saturating_add(lead)
     }
 
     pub(crate) fn note(&self, event: &str, detail: &str) {
@@ -415,7 +439,7 @@ impl PortalAuth {
         r
     }
 
-    /// The time the step-up checks use (the highest clock reading so far).
+    /// The time the step-up checks use (see [`PortalAuth::now`]).
     pub fn now_ms(&self) -> i64 {
         self.now()
     }

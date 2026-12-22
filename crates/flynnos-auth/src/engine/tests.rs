@@ -353,6 +353,23 @@ fn open_consents_are_capped_and_sources_limited() {
         e.open_consent(&mut st, &c, &format!("s{i}"), 0, &r)
             .unwrap();
     }
+    // full: asking again replaces only the asker's own request (FT-1515)
+    let others = |st: &State| -> Vec<String> {
+        let o = st.consents.iter().filter(|c| c.source != "s9");
+        o.map(|c| c.id.clone()).collect()
+    };
+    let before = others(&st);
+    let again = e.open_consent(&mut st, &c, "s9", 0, &r).unwrap();
+    assert_eq!(st.consents.len(), MAX_OPEN_CONSENTS);
+    assert_eq!(others(&st), before);
+    let own: Vec<_> = st.consents.iter().filter(|c| c.source == "s9").collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].id, again.id);
+    // full of requests the owner approved from the shell: refused, none lost
+    for x in &mut st.consents {
+        x.local_approval = Some((ScopeSet::read_only(), "main".into()));
+    }
+    let approved = st.consents.clone();
     assert!(matches!(
         e.open_consent(&mut st, &c, "s9", 0, &r),
         Err(AuthorizeError::Redirect {
@@ -360,6 +377,7 @@ fn open_consents_are_capped_and_sources_limited() {
             ..
         })
     ));
+    assert_eq!(st.consents, approved);
     // after they expire, one source may open 10 an hour, then it is blocked
     let mut st = State::default();
     let mut now = 0;
@@ -380,6 +398,112 @@ fn open_consents_are_capped_and_sources_limited() {
     );
     e.unlock(&mut st);
     assert!(e.open_consent(&mut st, &c, SRC, now, &r).is_ok());
+}
+
+#[test]
+fn strangers_with_three_open_requests_do_not_stop_a_fourth_source() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    for s in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+        e.open_consent(&mut st, &c, s, 0, &r).unwrap();
+    }
+    let o = e.open_consent(&mut st, &c, "203.0.113.9", 0, &r).unwrap();
+    assert!(e.consent_view(&st, &o.id, &o.cookie, 0).is_some());
+    assert_eq!(st.consents.len(), 4);
+}
+
+#[test]
+fn one_source_keeps_two_open_requests_and_a_third_replaces_its_oldest() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    let other = e.open_consent(&mut st, &c, "other", 0, &r).unwrap();
+    let a = e.open_consent(&mut st, &c, SRC, 1, &r).unwrap();
+    let b = e.open_consent(&mut st, &c, SRC, 2, &r).unwrap();
+    let d = e.open_consent(&mut st, &c, SRC, 3, &r).unwrap();
+    assert!(e.consent_view(&st, &a.id, &a.cookie, 3).is_none());
+    for o in [&other, &b, &d] {
+        assert!(e.consent_view(&st, &o.id, &o.cookie, 3).is_some());
+    }
+}
+
+#[test]
+fn a_stranger_with_many_ipv6_networks_cannot_push_the_owner_out() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    // one /48, a new /64 for each request: every slot is taken
+    let flood = |st: &mut State, from: usize| {
+        for i in from..from + 2 * MAX_OPEN_CONSENTS {
+            e.open_consent(st, &c, &format!("2001:db8:1:{i:x}::/64"), 0, &r)
+                .unwrap();
+            assert!(st.consents.len() <= MAX_OPEN_CONSENTS);
+        }
+    };
+    flood(&mut st, 0);
+    let owner = e.open_consent(&mut st, &c, "203.0.113.9", 0, &r).unwrap();
+    flood(&mut st, 0x1000);
+    assert_eq!(st.consents.len(), MAX_OPEN_CONSENTS);
+    // the owner's page is still there and still works
+    let got = e.confirm(
+        &mut st,
+        Some(PIN_HASH),
+        &owner.id,
+        &owner.cookie,
+        approve(ScopeSet::full_agent(), "main"),
+        "203.0.113.9",
+        0,
+        &r,
+        &verify,
+    );
+    assert!(matches!(got, Confirmed::Redirect { approved: true, .. }));
+}
+
+#[test]
+fn a_request_approved_from_the_shell_is_never_dropped_for_a_new_one() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    let o = e.open_consent(&mut st, &c, SRC, 0, &r).unwrap();
+    e.approve_local(&mut st, &o.display, None, None, 0).unwrap();
+    // from its own source, then from more networks than there are slots
+    for _ in 0..3 {
+        e.open_consent(&mut st, &c, SRC, 0, &r).unwrap();
+    }
+    for i in 0..2 * MAX_OPEN_CONSENTS {
+        e.open_consent(&mut st, &c, &format!("s{i}"), 0, &r)
+            .unwrap();
+    }
+    assert_eq!(st.consents.len(), MAX_OPEN_CONSENTS);
+    assert!(e.consent_view(&st, &o.id, &o.cookie, 0).is_some());
+}
+
+#[test]
+fn a_blocked_source_drops_nobody_when_all_slots_are_taken() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    for i in 0..MAX_OPEN_CONSENTS {
+        e.open_consent(&mut st, &c, &format!("s{i}"), 0, &r)
+            .unwrap();
+    }
+    st.sources.push(crate::state::Source {
+        addr: "bad".into(),
+        blocked: true,
+        ..Default::default()
+    });
+    let before = st.consents.clone();
+    assert_eq!(
+        e.open_consent(&mut st, &c, "bad", 0, &r).unwrap_err(),
+        AuthorizeError::SourceBlocked
+    );
+    assert_eq!(st.consents, before);
 }
 
 #[test]

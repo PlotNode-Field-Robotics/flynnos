@@ -496,8 +496,11 @@ Token buckets in memory, on the monotonic clock:
 - `/mcp`: per grant 120 requests/min, burst 30.
 - `/token` and `/revoke`: **failures only**, per source address, 20/min; a
   valid request is never throttled.
-- `/authorize`: at most 3 open consent requests; per source address 10 new an
-  hour (then blocked until `grants unlock`, threat 3).
+- `/authorize`: at most 64 open consent requests, 2 per source address (a third
+  replaces that address's oldest). When all 64 are open, a new one replaces the
+  oldest of the busiest network (an IPv6 /48 counts as one), never one approved
+  with `grants approve`, so strangers cannot use up the slots. Per source
+  address 10 new an hour (then blocked until `grants unlock`, threat 3).
 - PIN: the global count and lock and the per-request tries (threat 3); one
   Argon2 check at a time.
 - Over a limit → `429` with `Retry-After`, audited.

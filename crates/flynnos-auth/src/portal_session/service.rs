@@ -176,12 +176,17 @@ pub struct Authenticated {
     pub touch: bool,
 }
 
+/// A token-shaped label is refused: the security page would have to hide it
+/// ([`crate::leak_scan`]), and its passkey could not be told from another.
 fn clean_label(label: &str, n: usize) -> Result<String, PortalError> {
     let t = label.trim();
     if t.is_empty() {
         return Ok(format!("passkey {n}"));
     }
-    if t.chars().count() > 40 || t.chars().any(char::is_control) {
+    if t.chars().count() > 40
+        || t.chars().any(char::is_control)
+        || crate::leak_scan::token_shaped(t)
+    {
         return Err(PortalError::BadLabel);
     }
     Ok(t.to_string())
