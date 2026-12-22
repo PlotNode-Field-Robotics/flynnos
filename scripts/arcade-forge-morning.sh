@@ -77,7 +77,6 @@ PARENT=FT-812
 RPC_TIMEOUT=${RPC_TIMEOUT:-60}
 LOG="$STATE_DIR/forge-morning.log"
 MAX_JSON=262144
-MAX_MD=131072
 SU_BODY_MAX=3900     # the status update body is built to at most this many characters (the door refuses over 4000)
 SU_LIST_MAX=10       # the most new finds the status update lists; the rest become "and N more"
 SUBJECT_MAX=80      # the most characters a ticket subject may have
