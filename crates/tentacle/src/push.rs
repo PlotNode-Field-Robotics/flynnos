@@ -1129,7 +1129,11 @@ impl Pusher {
             return self.heartbeat_discarded(&why, events);
         }
         self.trouble = true;
-        self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
+        // The shortest wait, not a growing one: halving ends in an item set
+        // aside or a shape held, both of them bounded, and what Kora does
+        // take must not wait behind the search.
+        self.backoff.ok();
+        self.backoff.fail(now);
         if !p.batch.heartbeats.is_empty() {
             self.requeue_heartbeats(p.batch.heartbeats);
             return Step::Retry(format!(
@@ -1171,8 +1175,6 @@ impl Pusher {
                 .insert(name.clone(), Probe::new(self.max_backoff, now));
             // The other shapes go on, soon and in full batches.
             self.cur_max = self.batch_max;
-            self.backoff.ok();
-            self.backoff.fail(now);
             events.push(self.refusal_event(format!(
                 "holding {name} items in the spool: {because}. One is tried now and then: {why}"
             )));

@@ -2694,8 +2694,8 @@ fn an_unwritable_quarantine_holds_the_shape_and_the_others_flow() {
 fn a_full_quarantine_deletes_nothing_and_holds_the_shape() {
     let dir = tmp("qfull");
     // room in quarantine for three items or so, in the spool for all
-    let sp = std::sync::Mutex::new(Spool::open(&dir, 4096).unwrap());
-    let bad = numbered("bad", 6);
+    let sp = std::sync::Mutex::new(Spool::open(&dir, 8192).unwrap());
+    let bad = numbered(&format!("bad {}", "x".repeat(250)), 6);
     for m in &bad {
         put(&sp, Source::Docker, Severity::Info, m);
     }
@@ -2712,7 +2712,7 @@ fn a_full_quarantine_deletes_nothing_and_holds_the_shape() {
     assert!(taken.lock().unwrap().messages.contains(&"good".to_string()));
     accounted(&sp, &taken, &bad);
     let meta = std::fs::metadata(dir.join("quarantine.jsonl")).unwrap();
-    assert!(meta.len() <= 4096 / tentacle::spool::QUARANTINE_DIVISOR);
+    assert!(meta.len() <= 8192 / tentacle::spool::QUARANTINE_DIVISOR);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
