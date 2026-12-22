@@ -258,7 +258,7 @@ f={f}
 e=$(($(date +%s) + {settle_s}))
 old=$(sed -n 's/^end=\([0-9][0-9]*\)$/\1/p' "$f" | head -n 1)
 [ -n "$old" ] && [ "$old" -gt "$e" ] || exit 0
-sed "s/^end=.*/end=$e/" "$f" | sudo -n tee "$f.new" > /dev/null && sudo -n chmod 0644 "$f.new" && sudo -n mv -f "$f.new" "$f" || true
+sed "s/^end=.*/end=$e/" "$f" | sudo -n tee "$f.end" > /dev/null && sudo -n chmod 0644 "$f.end" && sudo -n mv -f "$f.end" "$f" || true
 "#,
         f = q(marker),
     )
@@ -773,6 +773,8 @@ mod tests {
                     .success()
             );
         };
+        // its temp file is not the installer's `$f.new`
+        assert!(!end_marker("/x", 1).contains("$f.new"));
         // no marker: none is made
         run(&f);
         assert!(!f.exists());

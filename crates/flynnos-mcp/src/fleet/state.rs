@@ -35,6 +35,18 @@ pub struct State {
     dir: PathBuf,
 }
 
+/// The reason a hold file gives. Only a plain file is read: a FIFO or a
+/// device there would hang the run. Anything else gives no text (the caller
+/// still holds).
+fn file_reason(file: &std::path::Path) -> String {
+    std::fs::metadata(file)
+        .is_ok_and(|m| m.is_file())
+        .then(|| std::fs::read(file).ok())
+        .flatten()
+        .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+}
+
 impl State {
     pub fn open(dir: &Path) -> Result<State, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("state dir {}: {e}", dir.display()))?;
@@ -75,9 +87,7 @@ impl State {
         let generic = "standing hold (hold-mac)";
         // The file exists in any form (unreadable, not text, a folder): hold.
         if std::fs::symlink_metadata(self.dir.join(MAC_HOLD)).is_ok() {
-            let why = std::fs::read(self.dir.join(MAC_HOLD))
-                .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
-                .unwrap_or_default();
+            let why = file_reason(&self.dir.join(MAC_HOLD));
             return Some(if why.is_empty() { generic.into() } else { why });
         }
         // The old hold counts only before the migration has ever run; once
@@ -104,12 +114,7 @@ impl State {
             _ => {}
         }
         // only a plain file is read: a pipe there must not stop the run
-        let why = std::fs::metadata(&file)
-            .is_ok_and(|m| m.is_file())
-            .then(|| std::fs::read(&file).ok())
-            .flatten()
-            .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
-            .unwrap_or_default();
+        let why = file_reason(&file);
         Some(if why.is_empty() {
             "standing hold".into()
         } else {

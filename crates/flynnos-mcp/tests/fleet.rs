@@ -3760,3 +3760,218 @@ fn a_window_the_updater_opened_ends_soon_after_the_work() {
     assert_eq!(read("DV-7-macos.window").end_ms, t0 + 25 * 60_000);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------- FT-1435: an unknown result leaves the window to expire ----------
+
+#[test]
+fn a_device_that_goes_off_mid_install_keeps_its_window_and_the_recovery_ends_its_own() {
+    let mut nodes = fleet();
+    nodes[1].drop_on_install = true; // ARCADE
+    nodes[1].broken = true;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("windows-off");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "ARCADE"), Outcome::Waiting(_)));
+    // the install may still be running: no end, neither file nor marker
+    assert_eq!(said(&fx, "DV-1"), ["update"]);
+    assert!(!marker_ended(&fx, "ARCADE"));
+    // back at the next contact: the recovery puts the old one back, with a
+    // window of its own that it does end
+    fx.nodes[1].off = false;
+    fx.nodes[1].drop_on_install = false;
+    fx.windows.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(said(&fx, "DV-1"), ["rollback", "over"]);
+    assert!(marker_ended(&fx, "ARCADE"));
+}
+
+#[test]
+fn an_app_update_with_an_unknown_result_keeps_its_window() {
+    let mut fx = with_ha();
+    fx.nodes[1].drop_after_update = true;
+    let (cfg, st, clk) = setup("windows-ha-drop");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Unreachable(_)));
+    assert_eq!(said(&fx, "DV-9"), ["ha_app"]);
+}
+
+#[test]
+fn settling_an_app_update_during_a_halt_ends_the_window_of_its_restore() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    let (cfg, st, clk) = cut_after_update(&mut fx, "windows-ha-settle");
+    st.halt(v(22), "NUC failed; the rollout is halted").unwrap();
+    later(&clk, 3);
+    fx.windows.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Failed(_)), "{}", r.line());
+    assert_eq!(said(&fx, "DV-9"), ["rollback", "over"]);
+}
+
+#[test]
+fn a_nixos_rollback_ends_the_window_only_when_its_result_is_known() {
+    for lost in [false, true] {
+        let mut falcon = Node::new("DV-9", "Falcon", "nixos", "x86_64", Some(OLD));
+        falcon.broken = true;
+        let mut fx = Fx::new(vec![
+            Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+            falcon,
+        ]);
+        if lost {
+            // the connection goes away as the rollback starts
+            fx.cut = Some(("switch --rollback", false));
+        }
+        let (cfg, st, clk) = setup(&format!("windows-nix-rollback-{lost}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "Falcon"), Outcome::Failed(_)),
+            "{}",
+            r.line()
+        );
+        let want: &[&str] = if lost {
+            &["nixos", "rollback"]
+        } else {
+            &["nixos", "rollback", "over"]
+        };
+        assert_eq!(said(&fx, "DV-9"), want, "{lost}");
+    }
+}
+
+// ---------- FT-1380: the two holds together ----------
+
+#[test]
+fn a_hold_on_one_mac_still_lets_a_begun_install_be_settled() {
+    let mut fx = two_macs();
+    fx.nodes[2].drop_on_install = true; // MAC2, DV-9
+    let (cfg, st, clk) = setup("hold-pending");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC2"), Outcome::Waiting(_)),
+        "{}",
+        r.line()
+    );
+    assert!(st.pending("DV-9").is_some());
+    // held before it is back: the half-done install is still looked at, and
+    // no new one is started
+    std::fs::write(state_file("hold-pending", "hold-mac-DV-9"), "synthetic").unwrap();
+    fx.nodes[2].off = false;
+    fx.nodes[2].drop_on_install = false;
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(out(&r, "MAC2"), Outcome::Current, "{}", r.line());
+    assert!(st.pending("DV-9").is_none());
+    assert!(!fx.touched("MAC2", "shasum -a 256 -c --strict"));
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC2"), Outcome::Waiting(w) if w.starts_with("held (hold-mac-DV-9)")),
+        "{}",
+        r.line()
+    );
+}
+
+#[test]
+fn the_hold_on_all_macs_is_read_first_and_a_pipe_there_does_not_hang() {
+    let mut fx = two_macs();
+    let (cfg, st, clk) = setup("hold-both");
+    let all = state_file("hold-both", "hold-mac");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&all)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(state_file("hold-both", "hold-mac-DV-9"), "synthetic").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    for name in ["MAC", "MAC2"] {
+        assert!(
+            matches!(out(&r, name), Outcome::Waiting(w) if w.starts_with("Macs held")),
+            "{}",
+            r.line()
+        );
+    }
+}
+
+// ---------- FT-1356: the exit status Kora reads ----------
+
+#[test]
+fn only_files_that_do_not_check_out_end_a_run_with_their_own_status() {
+    let good = Gh::good;
+    for (label, gh, want) in [
+        ("fine", good(), 0),
+        (
+            "not on main",
+            Gh {
+                on_main: false,
+                ..good()
+            },
+            3,
+        ),
+        (
+            "checksum",
+            Gh {
+                tamper_tarball: true,
+                ..good()
+            },
+            3,
+        ),
+        (
+            "install.sh",
+            Gh {
+                tamper_install: true,
+                ..good()
+            },
+            3,
+        ),
+        (
+            "tag moved",
+            Gh {
+                moves: true,
+                ..good()
+            },
+            3,
+        ),
+        (
+            "mac checksum",
+            Gh {
+                tamper_mac_tarball: true,
+                ..good()
+            },
+            3,
+        ),
+        (
+            "mac install.sh",
+            Gh {
+                tamper_mac_install: true,
+                ..good()
+            },
+            3,
+        ),
+        (
+            "no attestation",
+            Gh {
+                attest_ok: false,
+                ..good()
+            },
+            1,
+        ),
+        (
+            "GitHub down",
+            Gh {
+                down: true,
+                ..good()
+            },
+            1,
+        ),
+    ] {
+        let mut fx = Fx::new(fleet());
+        let (cfg, st, clk) = setup(&format!("exit-{}", label.replace(' ', "-")));
+        let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+        assert_eq!(r.exit_code(), want, "{label}: {}", r.line());
+    }
+}

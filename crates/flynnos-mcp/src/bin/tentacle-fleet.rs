@@ -86,9 +86,11 @@ fn main() {
             .map_or(0, |d| d.as_secs());
         state.log(&format!("{now} {line}"));
     }
-    // a refusal or a failure is a failed run: the unit shows red and Kora hears of it
-    if rep.refused.is_some() || rep.failed() > 0 {
-        std::process::exit(1);
+    // A refusal or a failure is a failed run: the unit shows red. Kora counts
+    // failed runs from systemd's lines about the unit and speaks up after
+    // several in a row, or at once for a release whose files do not check out.
+    if rep.exit_code() != 0 {
+        std::process::exit(rep.exit_code());
     }
 }
 

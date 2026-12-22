@@ -8,6 +8,7 @@
 use super::release::{self, Github, Verified, Version};
 use super::script::{self, Install, Kind};
 use super::state::{HaAttempt, HaBackup, HaPending, HaStage, Pending, State};
+use kora_core::planner::FLEET_EXIT_BAD_FILES;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -162,9 +163,25 @@ pub struct Report {
     /// The release was refused, or the run could not start; the plain reason.
     pub refused: Option<String>,
     pub halted: bool,
+    /// A release's files did not check out (possible tampering), for the
+    /// Linux devices or the Mac.
+    pub bad_files: bool,
 }
 
 impl Report {
+    /// The process exit status of a run. Kora reads it from systemd's line
+    /// about the unit: [`FLEET_EXIT_BAD_FILES`] makes her speak up at once,
+    /// any other failure only after several runs in a row.
+    pub fn exit_code(&self) -> i32 {
+        if self.bad_files {
+            FLEET_EXIT_BAD_FILES
+        } else if self.refused.is_some() || self.failed() > 0 {
+            1
+        } else {
+            0
+        }
+    }
+
     fn count(&self, f: impl Fn(&Outcome) -> bool) -> usize {
         self.rows.iter().filter(|r| f(&r.outcome)).count()
     }
@@ -247,6 +264,9 @@ pub(super) struct Ctx<'a> {
     pub(super) ha: bool,
     /// A planned-work window was opened for this device and must be ended.
     pub(super) window: bool,
+    /// A changing step ended with an unknown result and nothing since showed
+    /// how it ended: it may still be running.
+    pub(super) unsure: bool,
 }
 
 pub(super) fn clean(s: &str, max: usize) -> String {
@@ -358,10 +378,12 @@ pub fn run_once(
     let verified = match release::verify(gh, v, &cfg.work_dir.join(v.to_string())) {
         Ok(x) => x,
         Err(e) => {
+            rep.bad_files = e.bad_files;
             rep.refused = Some(format!("{} refused: {e}", v.tag()));
             return rep;
         }
     };
+    rep.bad_files = verified.mac_bad_files;
     let mut devs = match flynn.devices() {
         Ok(d) => d,
         Err(e) => {
@@ -405,9 +427,10 @@ pub fn run_once(
             mac: false,
             ha: false,
             window: false,
+            unsure: false,
         };
         let outcome = update_device(&mut cx, d);
-        work_over(&mut cx, d);
+        work_over(&mut cx, d, &outcome);
         // a Mac that failed halts the Macs only (it wrote halted-mac itself)
         let is_mac = cx.mac;
         let bad = matches!(outcome, Outcome::Failed(_)) && !is_mac;
@@ -459,6 +482,7 @@ fn settle_ha_pending(
         install_sh: String::new(),
         dir: PathBuf::new(),
         mac: Err("only the target version is used here".into()),
+        mac_bad_files: false,
         app: Err("only the target version is used here".into()),
     };
     for id in state.ha_pending_devices() {
@@ -474,9 +498,10 @@ fn settle_ha_pending(
             mac: false,
             ha: true,
             window: false,
+            unsure: false,
         };
         let outcome = ha_flow_with(&mut cx, d, true);
-        work_over(&mut cx, d);
+        work_over(&mut cx, d, &outcome);
         if matches!(outcome, Outcome::Current) {
             continue;
         }
@@ -515,8 +540,14 @@ pub(super) fn announce(cx: &mut Ctx, d: &Dev, what: &str) {
 /// The work on this device is over, good or failed: end its window on ARCADE
 /// and, where the updater can reach it, the marker on the device itself,
 /// [`SETTLE_S`] from now. Nothing for a device nothing was announced on.
-fn work_over(cx: &mut Ctx, d: &Dev) {
-    if !std::mem::take(&mut cx.window) {
+///
+/// Not when a changing step ended with an unknown result (the device went off
+/// or the connection broke) and nothing since showed how it ended: the step
+/// may still be running, so the window is left to expire by itself.
+fn work_over(cx: &mut Ctx, d: &Dev, outcome: &Outcome) {
+    let unsure = std::mem::take(&mut cx.unsure)
+        && !matches!(outcome, Outcome::Updated(_) | Outcome::Current);
+    if !std::mem::take(&mut cx.window) || unsure {
         return;
     }
     cx.flynn.planned_over(d, SETTLE_S);
@@ -658,6 +689,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
     // (why it failed, whether tentacle.prev now holds `have`)
     let (why, prev_saved) = match res {
         Err(RunErr::Off(m)) => {
+            cx.unsure = true;
             // the pending record stays: the next contact settles it
             return Outcome::Waiting(format!(
                 "went off during the install ({}); checked and put back if needed at the next contact",
@@ -665,13 +697,11 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
             ));
         }
         // the connection broke: it may still be running; look at the device
-        Err(RunErr::Other(m)) => (
-            Some(format!(
-                "the install command did not finish: {}",
-                clean(&m, 120)
-            )),
-            true,
-        ),
+        Err(RunErr::Other(m)) => {
+            cx.unsure = true;
+            let why = format!("the install command did not finish: {}", clean(&m, 120));
+            (Some(why), true)
+        }
         Ok(o) if !o.ok() => (
             Some(format!(
                 "install exit {}: {}",
@@ -717,6 +747,7 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
     match rb {
         Ok(o) if o.ok() => {
             cx.state.clear_pending(&d.id);
+            cx.unsure = false;
             "tentacle.prev was restored".to_owned()
         }
         Ok(o) => {
@@ -732,6 +763,7 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
             )
         }
         Err(RunErr::Off(m) | RunErr::Other(m)) => {
+            cx.unsure = true;
             format!("RESTORE FAILED: {}", clean(&m, 120))
         }
     }
@@ -758,6 +790,7 @@ fn recover(
         install_sh: String::new(),
         dir: PathBuf::new(),
         mac: Err("only the target version is used here".into()),
+        mac_bad_files: false,
         app: Err("only the target version is used here".into()),
     };
     let mut cx = Ctx {
@@ -769,9 +802,10 @@ fn recover(
         mac: p.mac,
         ha: false,
         window: false,
+        unsure: false,
     };
     let outcome = settle_pending(&mut cx, d, &p);
-    work_over(&mut cx, d);
+    work_over(&mut cx, d, &outcome);
     outcome
 }
 
@@ -1053,7 +1087,10 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
             o.exit,
             clean(o.stderr.lines().last().unwrap_or(""), 160)
         )),
-        Err(RunErr::Off(m) | RunErr::Other(m)) => Some(format!("switch: {}", clean(&m, 100))),
+        Err(RunErr::Off(m) | RunErr::Other(m)) => {
+            cx.unsure = true;
+            Some(format!("switch: {}", clean(&m, 100)))
+        }
     };
     let Some(why) = why else {
         // 6. healthy: commit the pin
@@ -1094,10 +1131,13 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         "tentacle update failed: switch --rollback",
         40,
     ) {
-        Ok(o) if o.ok() => (
-            "rolled back with nixos-rebuild switch --rollback; the pin was restored with git checkout".to_owned(),
-            true,
-        ),
+        Ok(o) if o.ok() => {
+            cx.unsure = false;
+            (
+                "rolled back with nixos-rebuild switch --rollback; the pin was restored with git checkout".to_owned(),
+                true,
+            )
+        }
         Ok(o) => (
             format!(
                 "ROLLBACK FAILED (exit {}): {}",
@@ -1109,6 +1149,7 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         Err(RunErr::Off(m) | RunErr::Other(m)) => {
             // the pin file may still be changed; the next run ignores that
             // one file when it checks for Flynn's own edits, and rewrites it
+            cx.unsure = true;
             (format!("ROLLBACK FAILED: {}", clean(&m, 100)), false)
         }
     };
@@ -1579,6 +1620,7 @@ fn ha_succeeded(cx: &mut Ctx, d: &Dev, slug: &str, p: &HaPending) -> Outcome {
 /// [`MAX_UNKNOWN_RUNS`] runs in a row a ticket is filed and the updater lets
 /// go.
 fn ha_unknown(cx: &mut Ctx, d: &Dev, mut p: HaPending, why: &str) -> Outcome {
+    cx.unsure = true;
     p.checks += 1;
     if p.checks >= MAX_UNKNOWN_RUNS {
         let marked = cx.state.set_ha_bad(

@@ -656,7 +656,11 @@ fn the_fleet_updater_failing_is_recorded_never_restarted_or_ticketed() {
                     "{message}: {:?}",
                     w.actions
                 );
-                assert!(w.notes.iter().any(|n| n.contains("report only")));
+                assert!(w.notes.iter().any(|n| n.contains("recorded only")));
+                for text in [&w.explain, &w.expected] {
+                    assert!(!text.contains("active again"), "{text}");
+                }
+                assert!(w.preconditions.is_empty());
             }
         }
     }

@@ -397,7 +397,7 @@ pub(super) fn restore(cx: &mut Ctx, d: &Dev, have: Version) -> String {
         5,
     );
     match rb {
-        Ok(o) if o.ok() => {}
+        Ok(o) if o.ok() => cx.unsure = false,
         Ok(o) => {
             let line = clean(o.stderr.lines().last().unwrap_or(""), 120);
             let why = match o.exit {
@@ -407,6 +407,7 @@ pub(super) fn restore(cx: &mut Ctx, d: &Dev, have: Version) -> String {
             return format!("RESTORE FAILED (exit {}): {line}; {why}", o.exit);
         }
         Err(RunErr::Off(m) | RunErr::Other(m)) => {
+            cx.unsure = true;
             return format!("RESTORE FAILED: {}", clean(&m, 120));
         }
     }
@@ -452,6 +453,8 @@ pub(super) fn settle(
         Err(RunErr::Other(m)) => return Outcome::Unreachable(clean(&m, 120)),
     };
     if hl.active && hl.version == Some(have) {
+        // the installer is idle and the Mac answers: nothing is still running
+        cx.unsure = false;
         // still the old program, running: the switch never happened
         cx.state.clear_pending(&d.id);
         // a download that keeps being refused (HTTP error, certificate) will
@@ -499,13 +502,15 @@ pub(super) fn settle(
 
 pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     cx.mac = true;
-    // a hold on this Mac alone (FT-1380), then the one on all Macs: each
-    // stops every version (FT-1446) and only a hand removes it
-    if let Some(why) = cx.state.mac_device_hold(&d.id) {
-        return Outcome::Waiting(format!("held (hold-mac-{}): {}", d.id, clean(&why, 200)));
-    }
+    // the hold on all Macs, then the one on this Mac (FT-1380): each stops
+    // every version (FT-1446) and only a hand removes it. All-Macs is read
+    // first: a hand-over creates the per-Mac file before it removes
+    // `hold-mac`, so it cannot fall between these two reads.
     if let Some(why) = cx.state.mac_hold() {
         return Outcome::Waiting(format!("Macs held: {}", clean(&why, 200)));
+    }
+    if let Some(why) = cx.state.mac_device_hold(&d.id) {
+        return Outcome::Waiting(format!("held (hold-mac-{}): {}", d.id, clean(&why, 200)));
     }
     if let Some(why) = cx.state.halted_mac(cx.v.version) {
         return Outcome::Waiting(format!(
@@ -609,6 +614,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     let mut code = None;
     let why = match res {
         Err(RunErr::Off(m)) => {
+            cx.unsure = true;
             // went to sleep or away mid-install: the pending record stays and
             // the next contact looks at the Mac and puts the old one back if needed
             return Outcome::Waiting(format!(
@@ -616,10 +622,13 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
                 clean(&m, 80)
             ));
         }
-        Err(RunErr::Other(m)) => Some(format!(
-            "the install command did not finish: {}",
-            clean(&m, 120)
-        )),
+        Err(RunErr::Other(m)) => {
+            cx.unsure = true;
+            Some(format!(
+                "the install command did not finish: {}",
+                clean(&m, 120)
+            ))
+        }
         Ok(o) if o.ok() => None,
         Ok(o) if (EXIT_NOT_INSTALLED..=EXIT_HASH).contains(&o.exit) => {
             // the script's own refusal, before anything was changed

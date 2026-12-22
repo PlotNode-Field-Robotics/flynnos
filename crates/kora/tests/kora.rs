@@ -2623,51 +2623,179 @@ fn a_device_clock_far_off_does_not_move_a_digest_row_out_of_today() {
     assert_eq!(row["first_ms"], T0 - 86_400_000, "{v}");
 }
 
-/// FT-1356: our own updater failing is a would-have record, never an
-/// incident, a ticket, or a would-be ticket.
+/// Posts what systemd writes about the fleet updater, one run every 30
+/// minutes, and ticks as the service does.
+struct Updater<'a> {
+    kora: &'a Kora,
+    k: &'a Ed25519KeyPair,
+    sink: &'a Sink,
+    runs: i64,
+}
+
+impl Updater<'_> {
+    fn run(&mut self, lines: &[(&str, Severity, Option<&str>)]) {
+        let i = self.runs;
+        self.runs += 1;
+        let at = T0 + i * 1_800_000;
+        let unit = kora_core::planner::FLEET_UNIT;
+        let events = lines
+            .iter()
+            .map(|(line, severity, seen_by)| {
+                let e = Event::new(
+                    "DV-13",
+                    Source::Systemd,
+                    at,
+                    *severity,
+                    format!("{unit}: {line}"),
+                )
+                .with_unit(unit)
+                .with_field("unit_scope", "system");
+                match seen_by {
+                    Some(s) => e.with_field("seen_by", *s),
+                    None => e,
+                }
+            })
+            .collect();
+        let batch = batch_of(
+            "DV-13",
+            &format!("b-u{i}"),
+            events,
+            vec![hb("DV-13", i as u64 + 1, at)],
+            at,
+        );
+        let r = post(self.kora, self.k, &batch, at);
+        assert_eq!(r.status, 200, "{r:?}");
+        self.kora.tick(at + 1_000, Some(self.sink));
+    }
+
+    fn fails(&mut self, times: usize) {
+        for _ in 0..times {
+            self.run(&[
+                (
+                    "Main process exited, code=exited, status=2/INVALIDARGUMENT",
+                    Severity::Notice,
+                    None,
+                ),
+                ("Failed with result 'exit-code'.", Severity::Warning, None),
+            ]);
+        }
+    }
+
+    fn succeeds(&mut self) {
+        self.run(&[("Deactivated successfully.", Severity::Info, None)]);
+    }
+
+    /// (all incidents, open ones)
+    fn incidents(&self) -> (u64, u64) {
+        let now = T0 + self.runs * 1_800_000;
+        let n = |open| {
+            self.kora.incidents_view(open, REAL, 20, now)["total"]
+                .as_u64()
+                .unwrap()
+        };
+        (n(false), n(true))
+    }
+
+    fn would_haves(&self) -> String {
+        self.kora
+            .would_haves_view(&kora::views::WouldHaveQuery::default())
+            .to_string()
+    }
+}
+
 #[test]
-fn the_fleet_updater_failing_makes_no_incident_and_no_ticket() {
+fn a_fleet_updater_that_keeps_failing_is_told_once_after_six_runs() {
     for act in [false, true] {
         let t = Tmp::new("fleet-unit");
         let kora = open(t.path(), None);
         kora.set_act_mode(act);
         let k = enrol(&kora, "DV-13", T0);
-        let unit = kora_core::planner::FLEET_UNIT;
-        let failed = |at: i64| {
-            Event::new(
-                "DV-13",
-                Source::Systemd,
-                at,
-                Severity::Error,
-                format!("{unit}: Failed with result 'exit-code'."),
-            )
-            .with_unit(unit)
-        };
         let sink = Sink::default();
-        for i in 0..6_i64 {
-            let at = T0 + i * 1_800_000;
-            let r = post(
-                &kora,
-                &k,
-                &batch_of(
-                    "DV-13",
-                    &format!("b-f{i}"),
-                    vec![failed(at)],
-                    vec![hb("DV-13", i as u64 + 1, at)],
-                    at,
-                ),
-                at,
-            );
-            assert_eq!(r.status, 200, "{r:?}");
-            kora.tick(at + 1000, Some(&sink));
+        let mut u = Updater {
+            kora: &kora,
+            k: &k,
+            sink: &sink,
+            runs: 0,
+        };
+        u.fails(3);
+        // the count outlasts a restart of flynnosd
+        let runs = u.runs;
+        drop(kora);
+        let kora = open(t.path(), None);
+        kora.set_act_mode(act);
+        let mut u = Updater {
+            kora: &kora,
+            k: &k,
+            sink: &sink,
+            runs,
+        };
+        u.fails(2);
+        // the unit poll repeats the journal's line: it is not a run
+        u.run(&[(
+            "Failed with result 'exit-code'.",
+            Severity::Error,
+            Some("systemctl"),
+        )]);
+        assert_eq!(u.incidents(), (0, 0), "single failures are quiet records");
+        assert!(sink.calls.lock().unwrap().is_empty());
+        assert!(!u.would_haves().contains("open_ticket"));
+        u.fails(1);
+        assert_eq!(u.incidents(), (1, 1), "the sixth failed run in a row");
+        u.fails(8);
+        assert_eq!(u.incidents(), (1, 1), "one, and open while it goes on");
+        let wh = u.would_haves();
+        assert!(wh.contains("record"), "{wh}");
+        assert!(!wh.contains("restart"), "no restart, no escalation: {wh}");
+        let tickets = |sink: &Sink| sink.calls.lock().unwrap().len();
+        if act {
+            assert_eq!(tickets(&sink), 1);
+            let calls = sink.calls.lock().unwrap();
+            assert!(calls[0].1.subject.contains("keeps failing"));
+            assert!(!calls[0].1.body.contains("restart"), "{}", calls[0].1.body);
+        } else {
+            assert_eq!(tickets(&sink), 0);
+            assert_eq!(wh.matches("would have opened a ticket").count(), 1, "{wh}");
         }
-        let now = T0 + 6 * 1_800_000;
-        assert_eq!(kora.incidents_view(true, REAL, 10, now)["total"], 0);
-        assert!(sink.calls.lock().unwrap().is_empty(), "no ticket");
-        let wh = kora.would_haves_view(&kora::views::WouldHaveQuery::default());
-        let text = wh.to_string();
-        assert!(text.contains("record"), "still visible: {text}");
-        assert!(!text.contains("open_ticket"), "{text}");
-        assert!(!text.contains("restart_unit"), "{text}");
+        // a good run closes it and starts the count again
+        u.succeeds();
+        assert_eq!(u.incidents(), (1, 0));
+        u.fails(5);
+        u.succeeds();
+        u.fails(5);
+        assert_eq!(u.incidents(), (1, 0), "not six in a row");
+        u.fails(1);
+        assert_eq!(u.incidents().1, 1);
     }
+}
+
+#[test]
+fn a_release_whose_files_do_not_check_out_is_told_at_the_first_run() {
+    let t = Tmp::new("fleet-files");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let sink = Sink::default();
+    let mut u = Updater {
+        kora: &kora,
+        k: &k,
+        sink: &sink,
+        runs: 0,
+    };
+    let refused: &[(&str, Severity, Option<&str>)] = &[
+        (
+            "Main process exited, code=exited, status=3/NOTIMPLEMENTED",
+            Severity::Notice,
+            None,
+        ),
+        ("Failed with result 'exit-code'.", Severity::Warning, None),
+    ];
+    u.run(refused);
+    assert_eq!(u.incidents(), (1, 1));
+    // and only once, however long it goes on: not a second one for the count
+    for _ in 0..8 {
+        u.run(refused);
+    }
+    assert_eq!(u.incidents(), (1, 1));
+    let calls = sink.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.subject.contains("do not check out"));
 }

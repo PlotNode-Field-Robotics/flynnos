@@ -124,6 +124,10 @@ pub const UPDATE_QUIET_MS: i64 = 10 * 60 * 1000;
 /// The fleet updater's own service on ARCADE.
 pub const FLEET_UNIT: &str = "flynnos-tentacle-fleet.service";
 
+/// The exit status of a fleet updater run that refused a release because its
+/// files do not check out. Kora raises that on the first run.
+pub const FLEET_EXIT_BAD_FILES: i32 = 3;
+
 /// FT-1356: is this systemd saying our own updater failed? A restart cannot
 /// fix what it failed on, and it files its own tickets: every plan for it is a
 /// record, with no restart and no ticket.
@@ -777,7 +781,7 @@ fn build_plan(
     let mut blocked = Vec::new();
     let mut notes = Vec::new();
 
-    let preconditions = pb
+    let preconditions: Vec<Precondition> = pb
         .confirm
         .iter()
         .map(|c| {
@@ -899,12 +903,21 @@ fn build_plan(
         ));
     }
 
+    let mut explain = render_text(&pb.explain, event);
+    let mut expected = pb.expect.clone();
+    let mut preconditions = preconditions;
+    // FT-1356: a record only. Kora counts the failed runs herself and raises
+    // one incident when they go on; nothing is restarted.
     if own_updater_failure(event) {
         actions = vec![Step::new("record", &[pb.id.as_str()])];
+        preconditions.clear();
         blocked.clear();
-        notes = vec![format!(
-            "{FLEET_UNIT} is FlynnOS's own updater, which files its own tickets: report only"
-        )];
+        explain = format!(
+            "{FLEET_UNIT}, FlynnOS's own updater: {}",
+            render_text("{message}", event)
+        );
+        expected = "nothing is done; the next run is in 30 minutes".into();
+        notes = vec!["a failed run of the fleet updater is recorded only".into()];
     }
 
     let id = hash::id(
@@ -926,11 +939,11 @@ fn build_plan(
         at_ms: ctx.now_ms,
         key: key.to_string(),
         urgency: pb.urgency,
-        explain: render_text(&pb.explain, event),
+        explain,
         trigger: Evidence::of(event),
         preconditions,
         actions,
-        expected: pb.expect.clone(),
+        expected,
         attempt,
         escalated,
         blocked,
