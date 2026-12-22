@@ -89,7 +89,7 @@ jobs:
       # Text from GitHub as `label NUL text NUL` pairs. The labels are made here
       # and hold only a kind and a number (the scanner drops any other shape).
       # Stray NULs are stripped from the text so a record cannot be split.
-      - name: Gather pull request, issue, comment and review text
+      - name: Gather pull request, issue, comment, review and release text
         if: steps.key.outputs.have == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -106,8 +106,13 @@ jobs:
           # Review comments on pull request diffs.
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/comments?per_page=100" \
             | jq -j '.[] | "review comment on PR #\(.pull_request_url | split("/") | last)\u0000\((.body // "") | gsub("\u0000";""))\u0000"' >> "$out"
-          # Top-level review bodies, one request per pull request.
-          for n in $(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" --jq '.[].number'); do
+          # Release titles and bodies.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -j '.[] | "release #\(.id) title+body\u0000\((.name // "") | gsub("\u0000";""))\n\((.body // "") | gsub("\u0000";""))\u0000"' >> "$out"
+          # Top-level review bodies, one request per pull request. The list is
+          # taken first, so a failed list call fails the step.
+          pulls=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" --jq '.[].number')
+          for n in $pulls; do
             gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$n/reviews?per_page=100" \
               | jq -j --arg n "$n" '.[] | select((.body // "") != "") | "review on PR #\($n)\u0000\(.body | gsub("\u0000";""))\u0000"' >> "$out"
           done
