@@ -274,7 +274,12 @@ fn sched_green(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -
 /// A scheduled job with no schedule: one comment on its open ticket, if it
 /// has one.
 fn sched_stopped(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -> Outcome {
-    let Write::SchedStopped { repo, workflow } = &p.write else {
+    let Write::SchedStopped {
+        repo,
+        workflow,
+        gone,
+    } = &p.write
+    else {
         return Outcome::Done;
     };
     let key = crate::ledger::sched_key(repo, workflow);
@@ -283,7 +288,11 @@ fn sched_stopped(door: &mut dyn Door, session: &mut Option<String>, p: &Pending)
             door,
             session,
             &f.id,
-            crate::ledger::SCHED_STOPPED_COMMENT,
+            if *gone {
+                crate::ledger::SCHED_GONE_COMMENT
+            } else {
+                crate::ledger::SCHED_STOPPED_COMMENT
+            },
             &p.key,
         )
         .map_or_else(|o| o, |()| Outcome::Done),
@@ -1084,6 +1093,7 @@ mod tests {
             write: Write::SchedStopped {
                 repo: "example/app".into(),
                 workflow: "nightly".into(),
+                gone: false,
             },
             tries: 0,
             since_ms: 0,
@@ -1102,6 +1112,32 @@ mod tests {
             said.contains("no longer has a schedule; PERISCOPE stopped watching it"),
             "{said}"
         );
+        // deleted, disabled or renamed: its own words, never "no schedule"
+        let gone = Pending {
+            write: Write::SchedStopped {
+                repo: "example/app".into(),
+                workflow: "nightly".into(),
+                gone: true,
+            },
+            ..stop.clone()
+        };
+        let mut d = SchedDoor {
+            open: vec![row("FT-9", "sched:example/app/nightly", 4)],
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &gone, None), Outcome::Done);
+        let said = d.calls[1].1["body"].as_str().unwrap().to_string();
+        assert!(
+            said.contains("No active workflow with this name any more"),
+            "{said}"
+        );
+        assert!(said.contains("renamed"), "{said}");
+        assert!(
+            said.contains("still scheduled under the new name"),
+            "{said}"
+        );
+        assert!(!said.contains("no longer has a schedule"), "{said}");
+        assert!(!said.contains("schedule:"), "{said}");
         // no ticket, or only a closed one: nothing is written, nothing is made
         for closed in [vec![], vec![row("FT-9", "sched:example/app/nightly", 4)]] {
             let mut d = SchedDoor {
@@ -1122,6 +1158,7 @@ mod tests {
             seen_ms: 6,
             kind: crate::EventKind::SchedStopped {
                 workflow: "nightly".into(),
+                gone: false,
             },
         };
         let w = writes_for(&p, std::slice::from_ref(&e), None);

@@ -462,8 +462,14 @@ pub enum EventKind {
     /// workflow file on the default branch has no `schedule:` trigger, so
     /// there is no run to be late for (FT-1428). Told once; PERISCOPE stops
     /// watching the job.
+    ///
+    /// `gone`: there is no active workflow of that name any more (deleted,
+    /// switched off, or renamed), which is not the same as a workflow whose
+    /// schedule was removed: a renamed one is still scheduled under its new
+    /// name.
     SchedStopped {
         workflow: String,
+        gone: bool,
     },
     Release {
         tag: String,
@@ -525,11 +531,18 @@ impl Event {
                     clean(workflow)
                 )
             }
-            EventKind::SchedStopped { workflow } => {
-                format!(
-                    "Scheduled job {} on {name}'s main no longer has a schedule; PERISCOPE stopped watching it",
-                    clean(workflow)
-                )
+            EventKind::SchedStopped { workflow, gone } => {
+                if *gone {
+                    format!(
+                        "Scheduled job {} on {name}'s main: no active workflow with this name any more; PERISCOPE stopped watching it",
+                        clean(workflow)
+                    )
+                } else {
+                    format!(
+                        "Scheduled job {} on {name}'s main no longer has a schedule; PERISCOPE stopped watching it",
+                        clean(workflow)
+                    )
+                }
             }
             EventKind::Release { tag } => format!("{name} released {}", clean(tag)),
         }
@@ -556,9 +569,12 @@ impl Event {
             EventKind::SchedGreen { workflow } => {
                 format!("{}:{workflow}:sched_green@{}", self.repo, self.at_ms)
             }
-            EventKind::SchedStopped { workflow } => {
-                format!("{}:{workflow}:sched_stopped@{}", self.repo, self.at_ms)
-            }
+            EventKind::SchedStopped { workflow, gone } => format!(
+                "{}:{workflow}:sched_{}@{}",
+                self.repo,
+                if *gone { "gone" } else { "stopped" },
+                self.at_ms
+            ),
             EventKind::Release { tag } => format!("{}@{tag}", self.repo),
         }
     }
@@ -610,9 +626,10 @@ impl Event {
                 v["kind"] = json!("sched_green");
                 v["workflow"] = json!(workflow);
             }
-            EventKind::SchedStopped { workflow } => {
+            EventKind::SchedStopped { workflow, gone } => {
                 v["kind"] = json!("sched_stopped");
                 v["workflow"] = json!(workflow);
+                v["gone"] = json!(gone);
             }
             EventKind::Release { tag } => {
                 v["kind"] = json!("release");
@@ -658,6 +675,7 @@ impl Event {
             },
             "sched_stopped" => EventKind::SchedStopped {
                 workflow: s("workflow")?,
+                gone: v["gone"].as_bool().unwrap_or(false),
             },
             "release" => EventKind::Release { tag: s("tag")? },
             _ => return None,
@@ -979,10 +997,11 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether workflow YAML has a `schedule:` key (FT-1428). A text search, not
-/// a YAML parser: comments are cut first, and the key may sit on a line of its
-/// own or inside `on: { schedule: [...] }`. When in doubt the answer is yes,
-/// so a job is only ever dropped when the word is really not there.
+/// Whether workflow YAML may have a `schedule` trigger (FT-1428). A text
+/// search, not a YAML parser: comments are cut first, then the answer is yes
+/// if the word `schedule` stands alone anywhere (a key, `on: schedule`,
+/// `on: [push, schedule]`, a `- schedule` item, a flow map). It leans to yes:
+/// a job is only ever dropped when the word is really not there.
 pub fn yaml_has_schedule(yaml: &str) -> bool {
     yaml.lines().any(|line| {
         let mut code = line;
@@ -994,15 +1013,13 @@ pub fn yaml_has_schedule(yaml: &str) -> bool {
             }
             prev_space = c.is_whitespace();
         }
+        // the word on its own, anywhere outside a comment: a key, `on: schedule`,
+        // `on: [push, schedule]`, a `- schedule` item. `on_schedule` is not it.
         code.match_indices("schedule").any(|(i, w)| {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
             let before = code[..i].chars().next_back();
-            let after = code[i + w.len()..]
-                .trim_start_matches(['"', '\''])
-                .trim_start();
-            matches!(
-                before,
-                None | Some(' ' | '\t' | '{' | ',' | '"' | '\'' | '-')
-            ) && after.starts_with(':')
+            let after = code[i + w.len()..].chars().next();
+            !before.is_some_and(word) && !after.is_some_and(word)
         })
     })
 }
@@ -1598,34 +1615,53 @@ impl Periscope {
         wf: &str,
         now_ms: i64,
     ) -> bool {
-        let key = format!("{}\u{1f}{wf}", cfg.repo);
-        if let Some((at, has)) = self.triggers.get(&key).copied() {
-            let keep = if has.is_some() {
-                WF_REREAD_MS
-            } else {
-                WF_RETRY_MS
-            };
-            if now_ms - at < keep {
-                return has == Some(false);
-            }
-        }
-        let Some(path) = wfs
+        // every active workflow of this name (GitHub allows several): the job
+        // is dropped only when each of them is known to have no schedule
+        let active: Vec<&Wf> = wfs
             .items
             .iter()
-            .find(|w| w.name == wf && w.state == "active")
-            .and_then(|w| workflow_file_path(&w.path))
-        else {
-            return false;
-        };
-        if self.trigger_reads >= WF_READS_PER_POLL {
+            .filter(|w| w.name == wf && w.state == "active")
+            .collect();
+        if active.is_empty() {
             return false;
         }
-        self.trigger_reads += 1;
-        let has = self
-            .read_one(http, &cfg.contents_path(path), parse_workflow_file)
-            .ok();
-        self.triggers.insert(key, (now_ms, has));
-        has == Some(false)
+        let mut all_off = true;
+        for w in active {
+            let Some(path) = workflow_file_path(&w.path) else {
+                return false;
+            };
+            let key = format!("{}\u{1f}{path}", cfg.repo);
+            let cached = self.triggers.get(&key).copied().filter(|(at, has)| {
+                let keep = if has.is_some() {
+                    WF_REREAD_MS
+                } else {
+                    WF_RETRY_MS
+                };
+                now_ms - at < keep
+            });
+            let has = match cached {
+                Some((_, has)) => has,
+                None => {
+                    if self.trigger_reads >= WF_READS_PER_POLL {
+                        return false;
+                    }
+                    self.trigger_reads += 1;
+                    let has = self
+                        .read_one(http, &cfg.contents_path(path), parse_workflow_file)
+                        .ok();
+                    self.triggers.insert(key, (now_ms, has));
+                    has
+                }
+            };
+            // unreadable: keep judging the job as before
+            if has != Some(false) {
+                all_off = false;
+                if has.is_none() {
+                    return false;
+                }
+            }
+        }
+        all_off
     }
 
     /// Read the merge state of the open pull requests older than a day, the
@@ -1925,6 +1961,7 @@ impl Periscope {
                         last_run_ms,
                         EventKind::SchedStopped {
                             workflow: wf.to_string(),
+                            gone: true,
                         },
                     );
                     push(self, e);
@@ -1972,6 +2009,7 @@ impl Periscope {
                         last_run_ms,
                         EventKind::SchedStopped {
                             workflow: wf.to_string(),
+                            gone: false,
                         },
                     );
                     push(self, e);
@@ -2065,7 +2103,13 @@ impl Periscope {
                 || (!inactive && now_ms - s.last_run_ms >= WORKFLOW_GONE_MS)
             {
                 if standing == Standing::Silent && s.flagged {
-                    let e = ev(s.last_run_ms, EventKind::SchedStopped { workflow: wf });
+                    let e = ev(
+                        s.last_run_ms,
+                        EventKind::SchedStopped {
+                            workflow: wf,
+                            gone: true,
+                        },
+                    );
                     push(self, e);
                 }
                 self.sched.remove(&key);
@@ -2085,7 +2129,13 @@ impl Periscope {
                 && self.schedule_removed(http, cfg, &wfs, &wf, now_ms)
             {
                 if s.flagged {
-                    let e = ev(s.last_run_ms, EventKind::SchedStopped { workflow: wf });
+                    let e = ev(
+                        s.last_run_ms,
+                        EventKind::SchedStopped {
+                            workflow: wf,
+                            gone: false,
+                        },
+                    );
                     push(self, e);
                 }
                 self.sched.remove(&key);

@@ -74,7 +74,13 @@ pub enum Write {
     /// A scheduled job that was told bad has no schedule any more (FT-1428):
     /// comment once on its open ticket (nothing when there is none, or it is
     /// closed). Never makes or reopens a ticket.
-    SchedStopped { repo: String, workflow: String },
+    SchedStopped {
+        repo: String,
+        workflow: String,
+        /// No active workflow of that name (deleted, off, renamed) rather than
+        /// a workflow whose schedule was removed.
+        gone: bool,
+    },
 }
 
 /// The tags of a scheduled job's ticket (all in use already: a new tag needs
@@ -189,6 +195,10 @@ pub fn sched_bad_comment(bad_in_row: u32, since_ms: i64, missing: bool, url: &st
 /// schedule.
 pub const SCHED_STOPPED_COMMENT: &str = "This job no longer has a schedule; PERISCOPE stopped watching it. Its workflow file on the default branch has no `schedule:` trigger, so no run can be late (observed on GitHub by PERISCOPE). Close this ticket when you are sure nothing else is wrong; PERISCOPE never closes it.";
 
+/// The comment a scheduled job's ticket gets when no active workflow has its
+/// name any more. Not "no schedule": a renamed workflow is still scheduled.
+pub const SCHED_GONE_COMMENT: &str = "No active workflow with this name any more (deleted, disabled or renamed). PERISCOPE stopped watching it. If it was renamed, the job is still scheduled under the new name (observed on GitHub by PERISCOPE). Close this ticket when you are sure nothing else is wrong; PERISCOPE never closes it.";
+
 /// The comment a scheduled job's ticket gets when it runs well again.
 pub const SCHED_GREEN_COMMENT: &str = "The scheduled job ran well again (observed on GitHub by PERISCOPE). Close this ticket when you are sure it is fixed; PERISCOPE never closes it.";
 
@@ -230,8 +240,12 @@ impl Write {
             Write::SchedGreen { repo, workflow } => {
                 json!({"w": "sched_green", "repo": repo, "workflow": workflow})
             }
-            Write::SchedStopped { repo, workflow } => {
-                json!({"w": "sched_stopped", "repo": repo, "workflow": workflow})
+            Write::SchedStopped {
+                repo,
+                workflow,
+                gone,
+            } => {
+                json!({"w": "sched_stopped", "repo": repo, "workflow": workflow, "gone": gone})
             }
         }
     }
@@ -271,7 +285,11 @@ impl Write {
             }
             "sched_stopped" => {
                 let (repo, workflow) = sched()?;
-                return Some(Write::SchedStopped { repo, workflow });
+                return Some(Write::SchedStopped {
+                    repo,
+                    workflow,
+                    gone: v["gone"].as_bool().unwrap_or(false),
+                });
             }
             _ => {}
         }
@@ -455,11 +473,12 @@ pub fn writes_for(
                     workflow: workflow.clone(),
                 },
             )),
-            EventKind::SchedStopped { workflow } => out.push((
+            EventKind::SchedStopped { workflow, gone } => out.push((
                 format!("sched:{}", e.key()),
                 Write::SchedStopped {
                     repo: e.repo.clone(),
                     workflow: workflow.clone(),
+                    gone: *gone,
                 },
             )),
             _ => {}
