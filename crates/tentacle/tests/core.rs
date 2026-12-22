@@ -2587,11 +2587,12 @@ fn picky(bad: impl Fn(&push::Batch) -> bool + Send + 'static) -> (push::Pusher, 
     (p, taken)
 }
 
-/// Like [`run_pusher`], with a heartbeat queued at every step.
-fn run_beating(p: &mut push::Pusher, sp: &std::sync::Mutex<Spool>, from: i64, steps: u64) {
-    for i in 0..steps {
+/// Like [`run_pusher`], with a heartbeat queued every second step: in the
+/// agent they are far rarer than steps, so items get their turns too.
+fn run_beating(p: &mut push::Pusher, sp: &std::sync::Mutex<Spool>, from: i64, beats: u64) {
+    for i in 0..beats {
         p.heartbeat(hb(i));
-        run_pusher(p, sp, from + i64::try_from(i).unwrap() * 600_000, 1);
+        run_pusher(p, sp, from + i64::try_from(i).unwrap() * 600_000, 2);
     }
 }
 
