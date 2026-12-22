@@ -15,6 +15,7 @@ use flynnos_sextant::rules::{OwnerToken, Provenance, RuleRow, RuleSource, RuleSt
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
 use flynnos_tron::{Tron, TronConfig};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -723,9 +724,9 @@ fn a_budget_of_800_gives_a_brief_of_about_800_with_the_safety_rules_whole() {
 }
 
 /// FT-887 (live check): the small budget holds with a busy fixture too: ten
-/// retractions, stalled work, Kora tickets, items waiting on Flynn. Those
-/// become counts (retractions keep their ids and ack flag) and the answer
-/// has no over_budget, with the safety rule whole.
+/// retractions, stalled work, Kora tickets, items waiting on Flynn. All but
+/// the retractions and what waits on Flynn become counts, and what is left
+/// beside the retractions (never cut, FT-1661) is about the budget.
 #[test]
 fn a_budget_of_800_holds_with_a_busy_fixture() {
     let w = world_with(|b| {
@@ -798,17 +799,10 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     }
     w.clock.advance(3600 * 1000);
     let small = ok(c, &a, "brief", json!({"budget": 800, "session": sess}));
-    // no overrun, or measured 1008 tokens on CI with 10 retractions (2 safety), 5 stalled, 17 kora, 4 needs_flynn; bound 1050 (the safety rules and the card
-    // are never cut)
-    let text = small.to_string();
-    assert!(
-        small
-            .get("over_budget")
-            .is_some_and(|o| o["tokens_est"].as_u64().unwrap() <= 1050)
-            || small.get("over_budget").is_none(),
-        "{small}"
-    );
-    assert!(text.len() / 4 <= 1100, "{} tokens: {text}", text.len() / 4);
+    // measured 1008 tokens on CI beside the retraction rows, with 5 stalled,
+    // 17 kora, 4 needs_flynn; bound 1050 (the safety rules and the card are
+    // never cut)
+    assert!(rest_tokens(&small) <= 1050, "{small}");
     // the safety rule is whole
     let rules = small["rules"].as_array().unwrap();
     assert!(
@@ -817,36 +811,56 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
             .any(|r| r["id"] == "RL-1" && r["text"].as_str().unwrap().len() > 10),
         "{small}"
     );
-    // every retraction is still signalled by its id, with its ack flag
-    assert_eq!(small["retractions_total"], 10, "{small}");
-    // ack:true rows keep their ids; the ones shown once are a count
-    let rows = small["retractions"].as_array().unwrap();
-    let info = small["retractions_info"].as_u64().unwrap_or(0) as usize;
-    assert_eq!(rows.len() + info, 10, "{small}");
-    // exactly the two safety items' retractions survive, by id; the other
-    // eight are the count
-    assert_eq!(rows.len(), 2, "{small}");
-    assert_eq!(info, 8, "{small}");
-    let kept: Vec<&str> = rows.iter().filter_map(Value::as_str).collect();
-    assert!(
-        kept.iter().any(|r| r.ends_with(":FT-1")) && kept.iter().any(|r| r.ends_with(":FT-2")),
-        "{kept:?}"
-    );
+    // FT-1661: every retraction comes whole, whatever the budget
+    assert_whole_retractions(&small);
     // what waits on Flynn is never cut: its rows stay
     assert_eq!(small["needs_flynn_total"], 4, "{small}");
     assert_eq!(small["needs_flynn"].as_array().unwrap().len(), 4, "{small}");
-    assert!(rows.iter().all(Value::is_string), "{small}");
     // the cut parts are counts, and each says what reads it
     assert_eq!(small["stalled_total"], 5, "{small}");
     assert_eq!(small["kora_would_tickets"]["count"], 17, "{small}");
     assert!(small["kora_would_tickets"].get("top").is_none(), "{small}");
     assert!(small["cut_read"]["sections"].is_object(), "{small}");
+}
+
+/// The size of a brief without its retractions (never cut, FT-1661) and the
+/// line that reports the overrun, by the service's own estimate.
+fn rest_tokens(b: &Value) -> usize {
+    let mut b = b.clone();
+    let m = b.as_object_mut().unwrap();
+    for k in ["retractions", "retractions_note", "over_budget"] {
+        m.remove(k);
+    }
+    (b.to_string().len() as f64 / 2.19).ceil() as usize
+}
+
+/// FT-1661: the ten retractions of the busy fixtures are all there as full
+/// rows (the two safety ones wait for an ack, the other eight are shown this
+/// once), none is named in `cut`, and the overrun they cause is reported.
+fn assert_whole_retractions(b: &Value) {
+    assert_eq!(b["retractions_total"], 10, "{b}");
+    let rows = b["retractions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no retractions: {b}"));
+    assert_eq!(rows.len(), 10, "{b}");
+    for r in rows {
+        for k in ["id", "item", "seen_v", "now_v", "changed", "ack", "state"] {
+            assert!(r.get(k).is_some(), "{k} is missing: {r}");
+        }
+    }
+    let ack: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| r["ack"] == true)
+        .filter_map(|r| r["item"].as_str())
+        .collect();
+    assert_eq!(ack, BTreeSet::from(["FT-1", "FT-2"]), "{b}");
+    let cut = b["cut"].as_array().unwrap();
+    assert!(!cut.contains(&json!("retractions")), "{cut:?}");
+    let over = &b["over_budget"];
+    assert!(over["tokens_est"].as_u64().unwrap() > 800, "{b}");
     assert!(
-        small["cut"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("retractions")),
-        "{small}"
+        over["why"].as_str().unwrap().contains("retractions"),
+        "{over}"
     );
 }
 
@@ -990,9 +1004,10 @@ fn big_world(items_per_kind: usize) -> (World, String) {
 /// FT-887 (live check on a real ledger): 30 items of each of 8 kinds
 /// (about 260 open), 13 devices (4 off, long descriptions), Kora tickets,
 /// 10 retractions (2 safety ones wait for an ack), items waiting on Flynn
-/// and stalled work. A budget of 800 comes in at 1000 tokens or less by the
-/// service's own estimate, with the safety rule whole, the needs-Flynn rows
-/// and ack ids kept, the kind table as open totals and ONE generic read.
+/// and stalled work. A budget of 800 comes in at 1000 tokens or less beside
+/// the retractions, by the service's own estimate, with the safety rule, the
+/// needs-Flynn rows and the retractions whole, the kind table as open totals
+/// and ONE generic read.
 #[test]
 fn a_budget_of_800_fits_a_ledger_of_270_items() {
     let (w, sess) = big_world(30);
@@ -1002,14 +1017,7 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
         "brief",
         json!({"budget": 800, "session": sess}),
     );
-    // the service's own estimate: absent (it fits) or at most 1000
-    assert!(
-        small
-            .get("over_budget")
-            .is_none_or(|o| o["tokens_est"].as_u64().unwrap() <= 1000),
-        "{small}"
-    );
-    assert!(small.to_string().len() as f64 / 2.19 <= 1000.0, "{small}");
+    assert!(rest_tokens(&small) <= 1000, "{small}");
     // the safety rule is whole, what waits on Flynn stays
     assert!(
         small["rules"]
@@ -1020,16 +1028,8 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
         "{small}"
     );
     assert_eq!(small["needs_flynn"].as_array().unwrap().len(), 4, "{small}");
-    // both ack:true retractions survive by id; the other eight are a count
-    assert_eq!(small["retractions_total"], 10, "{small}");
-    let rows = small["retractions"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{small}");
-    assert_eq!(small["retractions_info"], 8, "{small}");
-    let kept: Vec<&str> = rows.iter().filter_map(Value::as_str).collect();
-    assert!(
-        kept.iter().any(|r| r.ends_with(":FT-1")) && kept.iter().any(|r| r.ends_with(":FT-2")),
-        "{kept:?}"
-    );
+    // FT-1661: every retraction comes whole
+    assert_whole_retractions(&small);
     // the kind table was shrunk (said in the cut list), and what is left of
     // it is open totals
     assert!(
@@ -1066,4 +1066,133 @@ fn a_small_ledger_at_800_keeps_its_kind_table_and_per_part_reads() {
         "{small}"
     );
     assert!(!small["cut"].to_string().contains("\"counts\""), "{small}");
+}
+
+/// FT-1481: on a big ledger the smallest budget still names every rule: the
+/// safety one in full, the others by id.
+/// FT-1479: the changes section is gone there, so the one generic read
+/// starts before the changes this brief left out.
+#[test]
+fn the_smallest_budget_on_a_big_ledger_keeps_every_rule_id_and_the_way_to_the_changes() {
+    let (w, sess) = big_world(30);
+    let small = ok(
+        &w.core,
+        &a(),
+        "brief",
+        json!({"budget": 500, "session": sess}),
+    );
+    assert_eq!(small["rules"][0]["id"], "RL-1", "{small}");
+    assert_eq!(small["rules_short"], json!(["RL-3", "RL-2"]), "{small}");
+    assert!(small["over_budget"].is_object(), "{small}");
+    assert!(small.get("changes").is_none(), "{small}");
+    let mut args = small["cut_read"]["all"]["arguments"].clone();
+    assert!(args["since"].is_string(), "{small}");
+    args["session"] = json!(sess);
+    let full = ok(&w.core, &a(), "brief", args);
+    assert!(
+        full["changes"]["total"].as_u64().unwrap() > 200,
+        "{}",
+        full["changes"]
+    );
+    // and the rules that were cut come in full with it
+    assert_eq!(full["rules"].as_array().unwrap().len(), 3, "{full}");
+}
+
+/// FT-1479: eight changes, under the ten a brief lists, cut by the budget.
+/// The session's cursor moves on, so the answer says there are more and the
+/// marker and the call it gives bring every one of them.
+#[test]
+fn changes_cut_by_the_budget_say_where_to_read_them() {
+    let w = world();
+    let c = &w.core;
+    let first = ok(c, &a(), "brief", json!({}));
+    let sess = first["session"].clone();
+    let b = who("desk-b", Door::Local);
+    let ids: Vec<String> = (0..8)
+        .map(|i| {
+            created(&apply(
+                c,
+                &b,
+                json!([{"op":"create","kind":"task","fields":{"subject":format!("unseen {i}")}}]),
+                &format!("k-ft1479-{i}"),
+            ))
+        })
+        .collect();
+    let small = ok(c, &a(), "brief", json!({"budget": 500, "session": sess}));
+    let ch = &small["changes"];
+    assert!(
+        small["cut"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("changes.recent")),
+        "{small}"
+    );
+    assert_eq!(ch["total"], 8, "{ch}");
+    assert!(ch["shown"].as_u64().unwrap() < 8, "{ch}");
+    assert_eq!(ch["more"], true, "{ch}");
+    let read = &small["cut_read"]["changes.recent"];
+    assert_eq!(read["tool"], "history", "{small}");
+    assert_eq!(read["arguments"]["since"], ch["next_since"], "{small}");
+    let h = ok(c, &a(), "history", read["arguments"].clone());
+    let got: BTreeSet<&str> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(got, ids.iter().map(String::as_str).collect(), "{h}");
+    // with room for them all nothing is said to be missing
+    let big = ok(
+        c,
+        &a(),
+        "brief",
+        json!({"budget": 50000, "since": ch["next_since"]}),
+    );
+    assert_eq!(big["changes"]["more"], false, "{}", big["changes"]);
+    assert!(big["changes"].get("next_since").is_none());
+}
+
+/// FT-1478: a comment in `changes` carries the label of who wrote it, by the
+/// role TRON recorded: outside text never reads as an agent's.
+#[test]
+fn a_comment_in_changes_is_labelled_by_its_writers_role() {
+    use flynnos_tron::Principal;
+    let w = world();
+    let c = &w.core;
+    let made = apply(
+        c,
+        &a(),
+        json!([{"op":"create","kind":"task","fields":{"subject":"commented item"}}]),
+        "k-ft1478-mk",
+    );
+    let id = created(&made);
+    let item = c
+        .tron
+        .reader()
+        .read(|v, _| v.items.values().next().expect("the item").id);
+    for (n, p) in [
+        Principal::connector("conn:synthetic", "c1"),
+        Principal::human("flynn", "h1"),
+        Principal::cli("desk-b", "b1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        c.tron
+            .comment(p, item, &format!("note {n}"), &format!("k-ft1478-c{n}"))
+            .expect("the comment");
+    }
+    let b = ok(c, &a(), "brief", json!({"since": "m:none"}));
+    let label = |body: &str| {
+        b["changes"]["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["body"] == body)
+            .unwrap_or_else(|| panic!("no {body} on {id}: {b}"))["prov"]
+            .clone()
+    };
+    assert_eq!(label("note 0"), "outside");
+    assert_eq!(label("note 1"), "flynn");
+    assert_eq!(label("note 2"), "agent");
 }
