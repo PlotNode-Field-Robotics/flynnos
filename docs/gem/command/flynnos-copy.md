@@ -7,7 +7,7 @@ spec_hash: 0e9117cd43911266
 
 # flynnos-copy
 
-`flynnos-copy` keeps the private design repo in step with FlynnOS. The nightly `copy` writes the records out as files, `import` reads the files in once, `pin` and `plugin-render` hand procedures to workers and to Claude Code, and `check-config` looks at the settings first.
+`flynnos-copy` keeps the private design repo in step with FlynnOS. The nightly `copy` writes the records out as files, `import` reads the files in once, `pin` and `plugin-render` hand procedures to workers and to Claude Code, `check-config` looks at the settings first, and `check` says whether a recent good copy exists.
 
 It never opens the store. It talks to FlynnOS through a door: the words after `--` on the command line are a program that speaks to the server (for example `ssh arcade-runner`), so what it may do is what that door's account may do. What it prints is counts and short words, never record text. The settings are the `[copy]` table in `flynnos.toml` (see [flynnos](../settings/flynnos.md)). Run it with no command, or with one it does not know, and it prints its usage and exits 2.
 
@@ -22,7 +22,7 @@ Writes the files FlynnOS owns in the design repo from the records, then commits 
 
 `--mode` is `verify` or `write`; the default is the `[copy]` `mode`, which is `verify`. Verify compares and writes nothing. Write commits what changed and pushes it, and accepts only a remote like `git@github.com:<owner>/everything-app.git`. A file someone edited by hand since the last copy is left alone (or the whole run stops, by `on_hand_edit`). `--against REV` verifies against that revision of the clone instead of the remote head, and is refused in write mode. `--report-dir DIR` writes a private report file there, named by `--date`. `--zone-offset` and `--zone-name` set the home time zone for dates, `--timeout-s` how long a door call may take (default 300). `--git-program` and `--allow-local-remote` are for tests. If a run fails and `sea_ticket` is set, `--notify-door-json '["prog","arg"]'` names a door that comments on that ticket.
 
-It prints one line of JSON, format `copy/1`: `mode`, `status` (`ok`, `content_diff`, `hand_edit` or `not_live`), `marker`, `pushed` and `counts`. The same goes into `last.json` in `state_dir`.
+It prints one line of JSON, format `copy/1`: `mode`, `status` (`ok`, `content_diff`, `hand_edit` or `not_live`), `marker`, `pushed` and `counts`. The same goes into `last.json` in `state_dir`, and a write run that exits 0 is also kept in `last-good.json` there.
 
 | Exit | Meaning |
 |---|---|
@@ -36,7 +36,7 @@ It prints one line of JSON, format `copy/1`: `mode`, `status` (`ok`, `content_di
 | 7 | A record read came back short, masked, refused or out of step. |
 | 75 | Another copy is running. |
 
-Changes: write mode changes the private repo and `last.json`; verify mode changes only `last.json`.
+Changes: write mode changes the private repo, `last.json` and `last-good.json`; verify mode changes only `last.json`.
 
 ```
 flynnos-copy copy --config ~/flynnos.toml --mode verify -- ssh arcade-runner
@@ -70,6 +70,21 @@ Changes: a real import writes records into FlynnOS and the state file; `--dry-ru
 
 ```
 flynnos-copy import --design ~/design --dry-run -- ssh arcade-runner
+```
+
+### flynnos-copy check
+<!-- gem: cli/flynnos-copy check | 0000000000000000 -->
+
+Use: `flynnos-copy check [--config FILE] [--machine NAME] [--max-age-h N]`
+
+Says whether the copy is still working, from the records in `state_dir`: `last.json` (the latest run) and `last-good.json` (the latest write run that exited 0). It prints `{"schema":"copy-check/1","ok":...,"age_hours":...,"problems":[...]}`. The problems are `no_good_copy`, `good_copy_stale` (older than `--max-age-h`, default 36), `last_run_failed` (the latest run was a write run that did not end `ok`) and `last_run_unreadable`. It opens no door and makes no network call. Nothing runs it on its own.
+
+Exit 0 when there is no problem, 1 when there is one, 2 for usage or settings that do not parse.
+
+Changes: nothing.
+
+```
+flynnos-copy check --config ~/flynnos.toml
 ```
 
 ### flynnos-copy check-config

@@ -31,10 +31,9 @@ Description=FlynnOS: nightly copy of the records to the private design repo
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
 After=network-online.target flynnosd.service ssh.service
 Wants=network-online.target
-# do not even start without the settings, the key and the pinned host key
-ConditionPathExists=/etc/flynnos/flynnos.toml
-ConditionPathExists=/var/lib/flynnos-copy/keys/everything-app
-ConditionPathExists=/var/lib/flynnos-copy/.ssh/known_hosts_github
+# No Condition*= lines here: systemd skips a unit whose condition fails without
+# marking it failed, so a lost key or settings file would stop the copy in
+# silence. The copy fails by itself without them, and a failed unit is seen.
 
 [Service]
 Type=oneshot

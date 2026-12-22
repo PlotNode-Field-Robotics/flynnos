@@ -5,6 +5,7 @@
 
 use crate::config::{CopyConfig, Mode};
 use crate::copy::remote_ok;
+use crate::state::{LAST_GOOD_FILE, LastRun};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -118,6 +119,65 @@ pub fn check_with(cfg: &CopyConfig, git_program: &str, expected_fp: &str) -> Rep
     Report {
         mode: cfg.mode,
         problems: p,
+    }
+}
+
+pub const AGE_SCHEMA: &str = "copy-check/1";
+
+/// How old the last good copy may be: one missed night plus slack.
+pub const MAX_AGE_HOURS: u64 = 36;
+
+/// What the run records in `state_dir` say about the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Age {
+    /// Codes of what is wrong. Empty means a recent good copy exists.
+    pub problems: Vec<&'static str>,
+    /// Whole hours since the last good copy, when one is on record.
+    pub age_hours: Option<u64>,
+}
+
+impl Age {
+    pub fn ok(&self) -> bool {
+        self.problems.is_empty()
+    }
+
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "schema": AGE_SCHEMA,
+            "ok": self.ok(),
+            "age_hours": self.age_hours,
+            "problems": self.problems,
+        })
+    }
+}
+
+/// Is the last good copy (a write run that exited 0) recent enough, and did
+/// the latest write run succeed? Only reads.
+pub fn age(state_dir: &Path, now: u64, max_age_hours: u64) -> Age {
+    let mut problems = Vec::new();
+    let last = LastRun::load(&state_dir.join("last.json"));
+    let good = |r: &LastRun| r.mode == Mode::Write.as_str() && r.status == "ok";
+    match &last {
+        Err(_) => problems.push("last_run_unreadable"),
+        Ok(Some(r)) if r.mode == Mode::Write.as_str() && r.status != "ok" => {
+            problems.push("last_run_failed");
+        }
+        Ok(_) => {}
+    }
+    // a copy from before the last-good file has only `last.json`
+    let at = match LastRun::load(&state_dir.join(LAST_GOOD_FILE)) {
+        Ok(Some(r)) => Some(r.at),
+        _ => last.ok().flatten().filter(good).map(|r| r.at),
+    };
+    let age_secs = at.map(|at| now.saturating_sub(at));
+    match age_secs {
+        None => problems.push("no_good_copy"),
+        Some(a) if a > max_age_hours.saturating_mul(3600) => problems.push("good_copy_stale"),
+        Some(_) => {}
+    }
+    Age {
+        problems,
+        age_hours: age_secs.map(|a| a / 3600),
     }
 }
 
