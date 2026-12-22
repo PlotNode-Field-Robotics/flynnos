@@ -242,6 +242,28 @@ sudo -n systemctl restart tentacle
 /// Best effort: if it cannot be written the rollback goes on.
 const PLANNED_ROLLBACK: &str = "n=$(date +%s); printf 'tentacle-planned/1\\nwho=fleet-updater\\nwhat=rollback\\nunits=tentacle.service\\nstart=%s\\nend=%s\\n' \"$n\" \"$((n + 600))\" | sudo -n tee /run/tentacle-planned.new > /dev/null && sudo -n chmod 0644 /run/tentacle-planned.new && sudo -n mv -f /run/tentacle-planned.new /run/tentacle-planned || true\n";
 
+/// Where the Tentacle reads the planned-work marker on the device.
+pub const LINUX_MARKER: &str = "/run/tentacle-planned";
+/// The same on a Mac, which has no `/run`.
+pub const MACOS_MARKER: &str = "/var/run/tentacle-planned";
+
+/// The work is over (FT-1435): bring the end of the device's marker forward to
+/// `settle_s` seconds from now. A marker is never made and never made longer;
+/// none there is nothing to do.
+pub fn end_marker(marker: &str, settle_s: u32) -> String {
+    format!(
+        r#"PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin"
+f={f}
+[ -f "$f" ] || exit 0
+e=$(($(date +%s) + {settle_s}))
+old=$(sed -n 's/^end=\([0-9][0-9]*\)$/\1/p' "$f" | head -n 1)
+[ -n "$old" ] && [ "$old" -gt "$e" ] || exit 0
+sed "s/^end=.*/end=$e/" "$f" | sudo -n tee "$f.new" > /dev/null && sudo -n chmod 0644 "$f.new" && sudo -n mv -f "$f.new" "$f" || true
+"#,
+        f = q(marker),
+    )
+}
+
 /// The newest lines of the Tentacle's journal, for the ticket.
 pub fn logs() -> String {
     "sudo -n journalctl -u tentacle -n 60 --no-pager 2>&1 | tail -n 60 || true\n".to_owned()
@@ -730,6 +752,51 @@ mod tests {
             // ten minutes, no more
             assert!(r.contains("n + 600"));
         }
+    }
+
+    #[test]
+    fn ending_a_marker_only_brings_its_end_forward() {
+        use std::process::Command;
+        let d = std::env::temp_dir().join(format!("end-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("tentacle-planned");
+        let run = |path: &std::path::Path| {
+            let s = end_marker(&path.to_string_lossy(), 180);
+            let s = format!("sudo() {{ shift; \"$@\"; }}\n{s}");
+            assert!(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&s)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        // no marker: none is made
+        run(&f);
+        assert!(!f.exists());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let text = |end: i64| {
+            format!(
+                "tentacle-planned/1\nwho=install\nwhat=update\nunits=tentacle.service\nstart={}\nend={end}\n",
+                now - 60
+            )
+        };
+        std::fs::write(&f, text(now + 600)).unwrap();
+        run(&f);
+        let w = kora_core::planned::Window::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let end = w.end_ms / 1000;
+        assert!((now + 180..now + 300).contains(&end), "{end} {now}");
+        assert_eq!(w.what, "update");
+        // one that ends sooner is left as it is
+        std::fs::write(&f, text(now + 30)).unwrap();
+        run(&f);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text(now + 30));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

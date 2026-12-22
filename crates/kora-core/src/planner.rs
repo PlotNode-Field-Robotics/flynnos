@@ -49,7 +49,9 @@ use crate::hash;
 use crate::maintenance::Flow;
 use crate::planned::{FIELD_PLANNED, Window, explained_by};
 use crate::playbook::{ESCALATE_VERBS, Playbook, render_text};
-use crate::wire::{CheckOutcome, Event, Evidence, Precondition, Step, WOULD_HAVE_V, WouldHave};
+use crate::wire::{
+    CheckOutcome, Event, Evidence, Precondition, Source, Step, WOULD_HAVE_V, WouldHave,
+};
 
 /// What the caller knows besides the event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -118,6 +120,16 @@ pub fn orderly_removal(playbook_id: &str, e: &Event) -> bool {
 /// How long after the installer started the update quiet lasts. The
 /// window ends by itself: a fault after it is reported as usual.
 pub const UPDATE_QUIET_MS: i64 = 10 * 60 * 1000;
+
+/// The fleet updater's own service on ARCADE.
+pub const FLEET_UNIT: &str = "flynnos-tentacle-fleet.service";
+
+/// FT-1356: is this systemd saying our own updater failed? A restart cannot
+/// fix what it failed on, and it files its own tickets: every plan for it is a
+/// record, with no restart and no ticket.
+pub fn own_updater_failure(e: &Event) -> bool {
+    e.source == Source::Systemd && e.unit.as_deref() == Some(FLEET_UNIT)
+}
 
 /// Unit suffixes systemd knows. A restart target must end in one.
 const UNIT_SUFFIXES: &[&str] = &[
@@ -567,7 +579,9 @@ impl Planner {
             }
             let tries = track.map_or(0, |t| t.tries);
             let gone = gone_checks(pb, event, ctx);
-            let escalated = tries >= max_tries;
+            // a record of our own updater never escalates and uses no try
+            let own = own_updater_failure(event);
+            let escalated = !own && tries >= max_tries;
             let next = tries.saturating_add(1);
             let plan = build_plan(
                 pb,
@@ -588,7 +602,7 @@ impl Planner {
                 tk,
                 Track {
                     last_ms: ctx.now_ms,
-                    tries: if gone.is_empty() { next } else { tries },
+                    tries: if gone.is_empty() && !own { next } else { tries },
                 },
             );
             let proven = pb
@@ -883,6 +897,14 @@ fn build_plan(
             "already gone: {} no longer holds; nothing to fix, recorded only",
             gone.join(", ")
         ));
+    }
+
+    if own_updater_failure(event) {
+        actions = vec![Step::new("record", &[pb.id.as_str()])];
+        blocked.clear();
+        notes = vec![format!(
+            "{FLEET_UNIT} is FlynnOS's own updater, which files its own tickets: report only"
+        )];
     }
 
     let id = hash::id(

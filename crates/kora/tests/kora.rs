@@ -2622,3 +2622,52 @@ fn a_device_clock_far_off_does_not_move_a_digest_row_out_of_today() {
     let row = &v["devices"][0]["rows"][0];
     assert_eq!(row["first_ms"], T0 - 86_400_000, "{v}");
 }
+
+/// FT-1356: our own updater failing is a would-have record, never an
+/// incident, a ticket, or a would-be ticket.
+#[test]
+fn the_fleet_updater_failing_makes_no_incident_and_no_ticket() {
+    for act in [false, true] {
+        let t = Tmp::new("fleet-unit");
+        let kora = open(t.path(), None);
+        kora.set_act_mode(act);
+        let k = enrol(&kora, "DV-13", T0);
+        let unit = kora_core::planner::FLEET_UNIT;
+        let failed = |at: i64| {
+            Event::new(
+                "DV-13",
+                Source::Systemd,
+                at,
+                Severity::Error,
+                format!("{unit}: Failed with result 'exit-code'."),
+            )
+            .with_unit(unit)
+        };
+        let sink = Sink::default();
+        for i in 0..6_i64 {
+            let at = T0 + i * 1_800_000;
+            let r = post(
+                &kora,
+                &k,
+                &batch_of(
+                    "DV-13",
+                    &format!("b-f{i}"),
+                    vec![failed(at)],
+                    vec![hb("DV-13", i as u64 + 1, at)],
+                    at,
+                ),
+                at,
+            );
+            assert_eq!(r.status, 200, "{r:?}");
+            kora.tick(at + 1000, Some(&sink));
+        }
+        let now = T0 + 6 * 1_800_000;
+        assert_eq!(kora.incidents_view(true, REAL, 10, now)["total"], 0);
+        assert!(sink.calls.lock().unwrap().is_empty(), "no ticket");
+        let wh = kora.would_haves_view(&kora::views::WouldHaveQuery::default());
+        let text = wh.to_string();
+        assert!(text.contains("record"), "still visible: {text}");
+        assert!(!text.contains("open_ticket"), "{text}");
+        assert!(!text.contains("restart_unit"), "{text}");
+    }
+}

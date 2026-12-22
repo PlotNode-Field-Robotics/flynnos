@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planned::Window;
+use kora_core::planner::own_updater_failure;
 use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
@@ -319,7 +320,9 @@ impl Engine {
         let due: Vec<(String, String)> = self
             .held_silence
             .iter()
-            .filter(|(_, (_, end))| *end <= now_ms)
+            // FT-1435: the updater ends its window when the work is over, so
+            // a hold also ends when nothing explains the silence any more
+            .filter(|(dev, (_, end))| *end <= now_ms || !self.silence_explained(dev, now_ms))
             .map(|(dev, (id, _))| (dev.clone(), id.clone()))
             .collect();
         let mut made = Vec::new();
@@ -369,6 +372,20 @@ impl Engine {
             made.push(id);
         }
         made
+    }
+
+    /// Does planned work in force at `now_ms` still explain this silence?
+    fn silence_explained(&self, device: &str, now_ms: i64) -> bool {
+        let e = Event::new(
+            device,
+            Source::App,
+            now_ms,
+            Severity::Critical,
+            SILENCE_MESSAGE,
+        );
+        self.windows
+            .iter()
+            .any(|w| w.device == device && w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
     }
 
     /// What Kora knows about a device's units.
@@ -599,6 +616,23 @@ impl Engine {
             .map(str::to_string)
             .collect();
         let planned = self.planner.plan(e, &ctx);
+        // FT-1356: our own updater failing is a record and nothing more: no
+        // incident, so no ticket
+        if own_updater_failure(e) {
+            for plan in planned.plans {
+                out.plans.push(plan.id.clone());
+                let w = StoredWouldHave {
+                    ns: self.cfg.ns.to_string(),
+                    origin: Origin::Kora,
+                    received_ms: now_ms,
+                    incident: None,
+                    evidence: Vec::new(),
+                    plan,
+                };
+                self.keep_would_have(w);
+            }
+            return out;
+        }
         // chatter is stored raw and goes no further
         if matching.is_empty() && e.severity < Severity::Error {
             return out;

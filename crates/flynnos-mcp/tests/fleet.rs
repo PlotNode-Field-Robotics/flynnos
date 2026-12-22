@@ -308,6 +308,9 @@ struct Fx {
     /// until the test sets `dead` back to false.
     cut: Option<(&'static str, bool)>,
     dead: bool,
+    /// Planned-work windows as they were said (FT-1435): device id, the kind
+    /// of work (or "over"), and how many commands had run by then.
+    windows: Vec<(String, String, usize)>,
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
     q_subject: &'static str,
@@ -325,6 +328,7 @@ impl Fx {
             retired: vec![],
             cut: None,
             dead: false,
+            windows: vec![],
             answer: None,
             q_ours: true,
             q_subject: "HA Tentacle app 0.1.8? [0123456789abcdef0123456789abcdef]",
@@ -351,6 +355,13 @@ impl Flynn for Fx {
     fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
         assert_eq!(units, ["tentacle.service"]);
         PLANNED.with(|p| p.borrow_mut().push((dev.id.clone(), what.into(), minutes)));
+        self.windows
+            .push((dev.id.clone(), what.into(), self.log.len()));
+    }
+    fn planned_over(&mut self, dev: &Dev, settle_s: u32) {
+        assert_eq!(settle_s, flynnos_mcp::fleet::rollout::SETTLE_S);
+        self.windows
+            .push((dev.id.clone(), "over".into(), self.log.len()));
     }
     fn devices(&mut self) -> Result<Vec<Dev>, String> {
         Ok(self
@@ -3479,4 +3490,273 @@ fn an_unreadable_hold_file_still_holds() {
         );
         assert!(mac_install_cmd(&fx).is_none(), "{case}");
     }
+}
+
+// ---------- FT-1435: a window only around work that changes a device ----------
+
+/// The kinds of work said for a device, in order; "over" ends them.
+fn said(fx: &Fx, id: &str) -> Vec<String> {
+    fx.windows
+        .iter()
+        .filter(|w| w.0 == id)
+        .map(|w| w.1.clone())
+        .collect()
+}
+
+/// Where in the command log the n-th thing said for a device came.
+fn said_at(fx: &Fx, id: &str, n: usize) -> usize {
+    fx.windows.iter().filter(|w| w.0 == id).nth(n).unwrap().2
+}
+
+fn marker_ended(fx: &Fx, name: &str) -> bool {
+    fx.touched(name, "f='/run/tentacle-planned'")
+        || fx.touched(name, "f='/var/run/tentacle-planned'")
+}
+
+#[test]
+fn a_run_where_everything_is_current_or_off_writes_no_window() {
+    let mut nodes = fleet();
+    nodes[2].off = true; // the PiKVM
+    nodes.push(Node::new("DV-14", "FALCON", "nixos", "x86_64", Some(OLD)));
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("windows-current");
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    fx.windows.clear();
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.updated(), 0, "{}", r.line());
+    assert!(fx.windows.is_empty(), "{:?}", fx.windows);
+    assert!(
+        fx.log.iter().all(|(_, c)| !c.contains("tentacle-planned")),
+        "no marker is touched either"
+    );
+}
+
+#[test]
+fn an_ha_app_with_nothing_to_update_writes_no_window() {
+    let mut fx = ha_no_app_update("0.3.22");
+    let (cfg, st, clk) = setup("windows-ha-current");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(out(&r, "HA"), Outcome::Current, "{}", r.line());
+    assert!(said(&fx, "DV-9").is_empty(), "{:?}", fx.windows);
+}
+
+#[test]
+fn a_real_update_opens_its_window_just_before_the_change_and_ends_it_after() {
+    let mut nodes = fleet();
+    nodes.push(Node::new("DV-14", "FALCON", "nixos", "x86_64", Some(OLD)));
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("windows-update");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.updated(), 5, "{}", r.line());
+    for (id, what, change) in [
+        ("DV-1", "update", "sha256sum -c --strict"),
+        ("DV-5", "update", "sha256sum -c --strict"),
+        ("DV-14", "nixos", "nixos-rebuild switch --flake"),
+    ] {
+        assert_eq!(said(&fx, id), [what, "over"], "{id}");
+        let at = said_at(&fx, id, 0);
+        assert!(fx.log[at].1.contains(change), "{id}: {}", fx.log[at].1);
+        assert!(said_at(&fx, id, 1) > at);
+    }
+    for name in ["ARCADE", "NUC", "FALCON"] {
+        assert!(marker_ended(&fx, name), "{name}");
+    }
+}
+
+#[test]
+fn a_failed_update_and_its_rollback_still_end_the_window() {
+    let mut nodes = fleet();
+    nodes[1].broken = true; // ARCADE
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("windows-failed");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert_eq!(said(&fx, "DV-1"), ["update", "rollback", "over"]);
+    assert!(marker_ended(&fx, "ARCADE"));
+    // the devices that were not tried have none
+    for id in ["DV-5", "DV-8", "DV-15"] {
+        assert!(said(&fx, id).is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn an_ha_app_update_has_a_window_and_ends_it() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("windows-ha");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "HA"),
+        Outcome::Updated("0.1.7".into()),
+        "{}",
+        r.line()
+    );
+    assert_eq!(said(&fx, "DV-9"), ["ha_app", "over"]);
+    let at = said_at(&fx, "DV-9", 0);
+    let ha: Vec<_> = fx.log.iter().skip(at).filter(|(n, _)| n == "HA").collect();
+    assert!(ha[0].1.starts_with("ha addons update"), "{}", ha[0].1);
+}
+
+#[test]
+fn a_mac_update_has_a_window_and_a_held_mac_has_none() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("windows-mac");
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(said(&fx, "DV-7"), ["macos", "over"]);
+    assert!(fx.touched("MAC", "f='/var/run/tentacle-planned'"));
+
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("windows-mac-held");
+    std::fs::write(state_file("windows-mac-held", "hold-mac"), "synthetic").unwrap();
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(said(&fx, "DV-7").is_empty(), "{:?}", fx.windows);
+    assert!(!fx.touched("MAC", "tentacle-planned"));
+}
+
+// ---------- FT-1380: a hold on one Mac ----------
+
+fn two_macs() -> Fx {
+    Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        Node::new("DV-7", "MAC", "mac", "arm64", Some(MAC_OLD)),
+        Node::new("DV-9", "MAC2", "mac", "arm64", Some(MAC_OLD)),
+    ])
+}
+
+#[test]
+fn a_hold_on_one_mac_holds_that_mac_only() {
+    let mut fx = two_macs();
+    let (cfg, st, clk) = setup("hold-one");
+    std::fs::write(
+        state_file("hold-one", "hold-mac-DV-9"),
+        "synthetic reason, for a test",
+    )
+    .unwrap();
+    // a failure halt of an older release is a different thing
+    st.halt_mac(v(21), "an old failure").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert_eq!(
+        out(&r, "MAC2"),
+        Outcome::Waiting("held (hold-mac-DV-9): synthetic reason, for a test".into())
+    );
+    assert!(
+        r.line()
+            .contains("MAC2: held (hold-mac-DV-9): synthetic reason"),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("MAC2", "shasum -a 256 -c --strict"));
+    assert!(said(&fx, "DV-9").is_empty());
+    // the updater never removes it
+    assert!(state_file("hold-one", "hold-mac-DV-9").exists());
+    // and it is not the hold on all Macs
+    assert!(st.mac_hold().is_none());
+}
+
+#[test]
+fn an_unreadable_hold_on_one_mac_still_holds_it() {
+    for case in ["not-utf8", "folder", "empty", "dangling link"] {
+        let tag = format!("hold-one-odd-{}", case.replace(' ', "-"));
+        let mut fx = two_macs();
+        let (cfg, st, clk) = setup(&tag);
+        let f = state_file(&tag, "hold-mac-DV-9");
+        match case {
+            "not-utf8" => std::fs::write(&f, [0xff, 0xfe, 0x80]).unwrap(),
+            "folder" => std::fs::create_dir(&f).unwrap(),
+            "empty" => std::fs::write(&f, "").unwrap(),
+            _ => std::os::unix::fs::symlink("/nonexistent/synthetic", &f).unwrap(),
+        }
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "MAC2"), Outcome::Waiting(w) if w.starts_with("held (hold-mac-DV-9)")),
+            "{case}: {}",
+            r.line()
+        );
+        assert!(!fx.touched("MAC2", "shasum -a 256 -c --strict"), "{case}");
+        assert_eq!(out(&r, "MAC"), Outcome::Updated(MAC_OLD.into()), "{case}");
+    }
+}
+
+#[test]
+fn the_hold_on_all_macs_still_holds_all_and_narrows_to_one() {
+    let mut fx = two_macs();
+    let (cfg, st, clk) = setup("hold-narrow");
+    std::fs::write(state_file("hold-narrow", "hold-mac"), "synthetic, all").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    for name in ["MAC", "MAC2"] {
+        assert!(
+            matches!(out(&r, name), Outcome::Waiting(w) if w.starts_with("Macs held")),
+            "{}",
+            r.line()
+        );
+    }
+    // the safe order: the one hold first, then the hold on all goes
+    std::fs::write(state_file("hold-narrow", "hold-mac-DV-9"), "synthetic, one").unwrap();
+    std::fs::remove_file(state_file("hold-narrow", "hold-mac")).unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(
+        matches!(out(&r, "MAC2"), Outcome::Waiting(w) if w.contains("synthetic, one")),
+        "{}",
+        r.line()
+    );
+    assert!(!state_file("hold-narrow", "hold-mac").exists());
+}
+
+#[test]
+fn only_a_device_id_names_a_hold_file() {
+    let (_cfg, st, _clk) = setup("hold-names");
+    std::fs::write(state_file("hold-names", "hold-mac-migrated"), "done").unwrap();
+    assert!(st.mac_device_hold("DV-9").is_none());
+    for bad in ["migrated", "../x", "", "DV-09"] {
+        assert!(
+            st.mac_device_hold(bad).is_some(),
+            "{bad}: held, not guessed"
+        );
+    }
+}
+
+// ---------- FT-1435: the windows the updater leaves for Kora ----------
+
+#[test]
+fn a_window_the_updater_opened_ends_soon_after_the_work() {
+    use flynnos_mcp::fleet::real::PlannedFiles;
+    use kora_core::planned::Window;
+    let d = std::env::temp_dir().join(format!("fleet-test-planned-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let read = |name: &str| Window::parse(&std::fs::read_to_string(d.join(name)).unwrap()).unwrap();
+    let t0 = 1_800_000_000_000;
+    let mut p = PlannedFiles::new(d.clone());
+    p.open("DV-5", "update", &["tentacle.service"], t0, 25);
+    p.open("DV-5", "rollback", &["tentacle.service"], t0 + 60_000, 25);
+    p.open("DV-7", "macos", &["tentacle.service"], t0, 25);
+    p.over("DV-5", t0 + 120_000, 180);
+    for name in ["DV-5-update.window", "DV-5-rollback.window"] {
+        assert_eq!(read(name).end_ms, t0 + 300_000, "{name}");
+        assert!(read(name).check().is_ok());
+    }
+    assert_eq!(read("DV-7-macos.window").end_ms, t0 + 25 * 60_000, "other");
+    // a device nothing was opened on: nothing is made
+    p.over("DV-13", t0, 180);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+    // a window is never made longer by ending it
+    p.over("DV-7", t0 + 24 * 60_000, 180);
+    assert_eq!(read("DV-7-macos.window").end_ms, t0 + 25 * 60_000);
+    let _ = std::fs::remove_dir_all(&d);
 }

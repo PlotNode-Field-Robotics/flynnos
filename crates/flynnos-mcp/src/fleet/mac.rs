@@ -36,7 +36,7 @@
 
 use super::release::Version;
 use super::rollout::{
-    Ctx, Dev, Outcome, RunErr, already, check_health_for, clean, run, ticket_failure,
+    Ctx, Dev, Outcome, RunErr, already, announce, check_health_for, clean, run, ticket_failure,
 };
 use super::script::{self, Kind};
 use super::state::Pending;
@@ -388,6 +388,7 @@ fn file_hand_ticket(cx: &mut Ctx, d: &Dev, have: Version, why: &str) {
 /// is said plainly; the caller halts the Macs only and clears the pending
 /// record so nothing else waits for it.
 pub(super) fn restore(cx: &mut Ctx, d: &Dev, have: Version) -> String {
+    announce(cx, d, "rollback");
     let rb = run(
         cx,
         d,
@@ -498,7 +499,11 @@ pub(super) fn settle(
 
 pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     cx.mac = true;
-    // the standing hold stops every version (FT-1446); a hand removes it
+    // a hold on this Mac alone (FT-1380), then the one on all Macs: each
+    // stops every version (FT-1446) and only a hand removes it
+    if let Some(why) = cx.state.mac_device_hold(&d.id) {
+        return Outcome::Waiting(format!("held (hold-mac-{}): {}", d.id, clean(&why, 200)));
+    }
     if let Some(why) = cx.state.mac_hold() {
         return Outcome::Waiting(format!("Macs held: {}", clean(&why, 200)));
     }
@@ -592,6 +597,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     ) {
         return Outcome::Unreachable(format!("cannot record the install start: {e}"));
     }
+    announce(cx, d, "macos");
     let started = cx.clock.now_ms();
     let res = run(
         cx,

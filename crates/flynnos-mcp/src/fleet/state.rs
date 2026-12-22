@@ -88,6 +88,35 @@ impl State {
         self.migration_candidate().map(|t| hold_reason(&t))
     }
 
+    /// A standing hold on one Mac (FT-1380): while `hold-mac-<device id>`
+    /// exists, in any form, that Mac is updated to no version. Its text is the
+    /// reason. It is removed only by hand. `hold-mac` (all Macs) is separate.
+    pub fn mac_device_hold(&self, dev: &str) -> Option<String> {
+        // only `DV-<n>` names a hold file, so it can never be `hold-mac-migrated`
+        let file = kora_core::batch::valid_device(dev)
+            .then(|| self.dev_file(MAC_HOLD, dev).ok())
+            .flatten();
+        let Some(file) = file else {
+            return Some("its device id cannot name a hold file".into());
+        };
+        match std::fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        // only a plain file is read: a pipe there must not stop the run
+        let why = std::fs::metadata(&file)
+            .is_ok_and(|m| m.is_file())
+            .then(|| std::fs::read(&file).ok())
+            .flatten()
+            .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
+        Some(if why.is_empty() {
+            "standing hold".into()
+        } else {
+            why
+        })
+    }
+
     /// The text of the newest `halted-mac-*` file when it is the FT-1380 hold
     /// (and not a failure's text). Only the newest file is looked at.
     fn migration_candidate(&self) -> Option<String> {
