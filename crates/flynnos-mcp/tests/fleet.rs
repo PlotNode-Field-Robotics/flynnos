@@ -1819,7 +1819,7 @@ fn a_wait_that_repeats_files_one_ticket_and_shows_when_it_began() {
     fx.nodes[1].image_code = "404";
     let (cfg, st, clk) = setup("ha-wait-stuck");
     let mut last = String::new();
-    for run in 1..=7 {
+    for run in 1..=7usize {
         let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
         let Outcome::Waiting(w) = out(&r, "HA") else {
             panic!("{}", r.line())
@@ -1832,7 +1832,7 @@ fn a_wait_that_repeats_files_one_ticket_and_shows_when_it_began() {
             .filter(|(k, _)| k.contains("ha-wait"))
             .count();
         // silent for five runs, a ticket from the sixth (the same key after)
-        assert_eq!(n, usize::from(run >= 6) * (run - 5), "run {run}");
+        assert_eq!(n, run.saturating_sub(5), "run {run}");
         last = w;
     }
     assert!(last.contains("run 7"));
