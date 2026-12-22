@@ -1007,8 +1007,13 @@ fn wire_connect_with_will_retained_publishes_and_clean_goodbye() {
 
 #[test]
 fn a_repository_dropped_across_a_reconnect_or_a_restart_is_removed() {
-    let cleared =
-        |log: &[(String, String, bool)]| log.iter().filter(|(_, p, r)| p.is_empty() && *r).count();
+    // the topics of the repository itself: configs, state and availability
+    let topics = |log: &[(String, String, bool)], empty: bool| {
+        log.iter()
+            .filter(|(t, p, r)| t.contains("example_org_alpha") && *r && p.is_empty() == empty)
+            .map(|(t, _, _)| t.clone())
+            .collect::<BTreeSet<_>>()
+    };
     let file = std::env::temp_dir().join(format!("ci-announced-{}", std::process::id()));
     let _ = std::fs::remove_file(&file);
     let (p, rec) = publisher();
@@ -1016,14 +1021,16 @@ fn a_repository_dropped_across_a_reconnect_or_a_restart_is_removed() {
     p.on_connect(Ok(snap()), NOW);
     let (restarted, again) = publisher();
     let mut restarted = restarted.with_state_file(file.clone());
-    rec.take();
+    let announced = topics(&rec.take(), false);
+    // five counters and two workflows, the state and the availability
+    assert_eq!(announced.len(), 7 + 1 + 1, "{announced:?}");
     p.on_connect(Ok(CiSnapshot::default()), NOW);
     let log = rec.take();
-    assert_eq!(cleared(&log), 6 + 1 + 1, "{log:?}");
+    assert_eq!(topics(&log, true), announced, "{log:?}");
     // the second publisher read the file before the first one emptied it
     restarted.on_connect(Ok(CiSnapshot::default()), NOW);
     let log = again.take();
-    assert_eq!(cleared(&log), 6 + 1 + 1, "{log:?}");
+    assert_eq!(topics(&log, true), announced, "{log:?}");
     let _ = std::fs::remove_file(&file);
 }
 

@@ -1025,14 +1025,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Refuses the first publish to a topic containing `0`, takes the rest.
+    /// Refuses every publish to a topic containing `0` while it is set.
     #[derive(Clone)]
-    struct RefuseOnce(Arc<Mutex<Option<&'static str>>>, Rec);
-    impl Sink for RefuseOnce {
+    struct Refuse(Arc<Mutex<Option<&'static str>>>, Rec);
+    impl Sink for Refuse {
         fn publish(&mut self, t: &str, p: &str, r: bool) -> bool {
-            let mut refuse = self.0.lock().unwrap();
-            if refuse.is_some_and(|s| t.contains(s)) {
-                *refuse = None;
+            if self.0.lock().unwrap().is_some_and(|s| t.contains(s)) {
                 return false;
             }
             self.1.publish(t, p, r)
@@ -1042,7 +1040,8 @@ mod tests {
     #[test]
     fn a_refused_config_is_not_counted_as_announced() {
         let rec = Rec::default();
-        let sink = RefuseOnce(Arc::new(Mutex::new(Some("/up_eg4/"))), rec.clone());
+        let refuse = Arc::new(Mutex::new(Some("/up_eg4/")));
+        let sink = Refuse(refuse.clone(), rec.clone());
         let c = Collector::with(
             Box::new(NoRunner),
             Paths {
@@ -1068,6 +1067,7 @@ mod tests {
         };
         ex.on_connect(0);
         assert_eq!(sent(&rec), 0, "refused");
+        *refuse.lock().unwrap() = None;
         ex.tick_status(60);
         assert_eq!(sent(&rec), 1, "sent again on the next tick");
     }
