@@ -70,6 +70,18 @@ fn host_name(name: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
+/// What makes two host key lines the same key: what the owner is shown, the
+/// fingerprint, which a comment after the key does not change. A line that is
+/// no key counts by its first two words.
+fn key_id(line: &str) -> String {
+    flynnos_devices::fingerprint::of(line).unwrap_or_else(|| {
+        line.split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 fn field<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
 }
@@ -185,6 +197,7 @@ where
                 })
                 .collect();
             let id = |it: &ItemState| flynnos_items::ids::display(it.id);
+            let wanted = key_id(host_key);
             let same: Vec<&ItemState> = list
                 .iter()
                 .copied()
@@ -192,7 +205,10 @@ where
                     it.fields
                         .get("host_keys")
                         .and_then(Value::as_array)
-                        .is_some_and(|k| k.iter().any(|k| k.as_str() == Some(host_key)))
+                        .is_some_and(|k| {
+                            k.iter()
+                                .any(|k| k.as_str().is_some_and(|k| key_id(k) == wanted))
+                        })
                 })
                 .collect();
             let is_ready = |it: &&&ItemState| field(it, "state") == "ready";
@@ -513,6 +529,37 @@ mod tests {
             .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "bench", None))
             .unwrap_err();
         assert!(e.0 == "conflict" && e.1.contains("give the id"), "{e:?}");
+    }
+
+    /// A join under `name` with the bench's key and a comment after it.
+    fn commented(name: &str, a: &str) -> Vec<(String, String)> {
+        let mut f = form(name, &format!("{REAL_KEY} synthetic-comment"));
+        f.push(("address".into(), a.into()));
+        f
+    }
+
+    #[test]
+    fn a_key_with_a_comment_appended_under_another_name_still_gets_the_clash_note() {
+        let d = desk("comment-waiting");
+        d.join(&at("192.0.2.1")).unwrap();
+        d.join(&commented("other", "192.0.2.66")).unwrap();
+        let n = notes(&d);
+        assert!(
+            n[1].contains("DV-1 also waits with the same host key"),
+            "{n:?}"
+        );
+        assert_eq!(devices(&d)[0].2, json!(["bench.local", "192.0.2.1"]));
+    }
+
+    #[test]
+    fn a_key_with_a_comment_appended_still_matches_the_ready_device() {
+        let d = desk("comment-ready");
+        d.join(&at("192.0.2.1")).unwrap();
+        accept(&d, "DV-1", None);
+        let says = d.join(&commented("other", "192.0.2.66")).unwrap();
+        assert!(says.contains("DV-1 set up again"), "{says}");
+        let n = notes(&d);
+        assert!(n[1].contains("DV-1 has this identity"), "{n:?}");
     }
 
     #[test]
