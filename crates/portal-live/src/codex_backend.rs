@@ -7,13 +7,14 @@
 
 use crate::client::{LinkError, McpClient};
 use crate::config::CommandSpec;
-use crate::text::clean;
+use crate::text::{clean, clean_multiline};
 use flynnos_ui_core::codex::{
     Article, Brief, Claim, CodexBackend, CodexError, Draft, FileRef, HistoryRow, Hit, Landing,
     LinkRef, Mark, Related, backend::Result,
 };
 use flynnos_ui_core::viewer::{Picture, ViewDoc, ViewSource};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const CONNECT: Duration = Duration::from_secs(20);
@@ -26,6 +27,17 @@ pub struct McpCodex {
     /// The shared viewer's reads and saves (`get @view`, `revise`) are the
     /// ones tickets use, on a link of their own.
     view: Option<crate::tickets_backend::McpTickets>,
+    /// The long texts of each article as last read, so a save does not send
+    /// back one the editor left alone.
+    read: HashMap<String, LongText>,
+}
+
+/// `why`, `body` and `notes` of one version of an article, as read.
+struct LongText {
+    version: u32,
+    why: String,
+    body: String,
+    notes: String,
 }
 
 impl McpCodex {
@@ -35,6 +47,7 @@ impl McpCodex {
             spec,
             client: None,
             seq: 0,
+            read: HashMap::new(),
         }
     }
 
@@ -148,6 +161,11 @@ fn link(e: LinkError) -> CodexError {
 
 fn s(v: &Value) -> String {
     v.as_str().map(clean).unwrap_or_default()
+}
+
+/// [`s`] for a text of many lines.
+fn long(v: &Value) -> String {
+    v.as_str().map(clean_multiline).unwrap_or_default()
 }
 
 /// A history row's reasons: the `reasons` list, or an older singular `reason`.
@@ -369,19 +387,30 @@ impl CodexBackend for McpCodex {
                     .collect()
             })
             .unwrap_or_default();
+        let v = version(if it["v"].is_null() {
+            &it["version"]
+        } else {
+            &it["v"]
+        });
+        let (body, notes) = (long(&f["body"]), long(&f["notes"]));
+        self.read.insert(
+            me.clone(),
+            LongText {
+                version: v,
+                why: s(&f["why"]),
+                body: body.clone(),
+                notes: notes.clone(),
+            },
+        );
         Ok(Article {
             id: me,
-            version: version(if it["v"].is_null() {
-                &it["version"]
-            } else {
-                &it["v"]
-            }),
+            version: v,
             title: s(&f["title"]),
             kind: s(&f["type"]),
             area: s(&f["area"]),
             why: s(&f["why"]),
-            body: s(&f["body"]),
-            notes: s(&f["notes"]),
+            body,
+            notes,
             tags: strings(&f["tags"]),
             need: strings(&f["need"]),
             applies: applies_text(&f["applies"]),
@@ -485,6 +514,19 @@ impl CodexBackend for McpCodex {
                 "$a".to_owned()
             }
             Some(id) => {
+                // An untouched text stays as stored. The read is a cleaned
+                // copy, and the editor also trims what it sends.
+                if let Some(r) = self.read.get(id).filter(|r| Some(r.version) == d.version) {
+                    for (k, sent, was, edited) in [
+                        ("why", &d.why, &r.why, r.why.trim()),
+                        ("body", &d.body, &r.body, r.body.trim_end()),
+                        ("notes", &d.notes, &r.notes, r.notes.trim_end()),
+                    ] {
+                        if sent == was || sent == edited {
+                            fields.remove(k);
+                        }
+                    }
+                }
                 ops.push(json!({"op": "update", "id": id,
                     "expected_version": format!("v:{}", d.version.unwrap_or(0)), "set": fields}));
                 id.clone()

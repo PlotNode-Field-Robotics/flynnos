@@ -14,15 +14,36 @@ pub fn clean(s: &str) -> String {
     s.chars()
         .filter_map(|c| match c {
             '\t' | '\n' | '\r' => Some(' '),
-            c if c.is_control() => None,
-            // LRM, RLM, ALM, the embedding/override block, and the isolates
-            '\u{200E}' | '\u{200F}' | '\u{061C}' => None,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => None,
-            // zero-width space, joiners, word joiner, BOM
-            '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' => None,
-            c => Some(c),
+            c => visible(c),
         })
         .collect()
+}
+
+/// [`clean`] for a text of many lines (a Markdown body, notes): line breaks
+/// and tabs stay, so what is read can be saved back. CRLF and a lone CR
+/// become a newline.
+pub fn clean_multiline(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' => Some(c),
+            '\r' => Some('\n'),
+            c => visible(c),
+        })
+        .collect()
+}
+
+/// `c`, unless it could move the cursor, reorder a line or hide in it.
+fn visible(c: char) -> Option<char> {
+    match c {
+        c if c.is_control() => None,
+        // LRM, RLM, ALM, the embedding/override block, and the isolates
+        '\u{200E}' | '\u{200F}' | '\u{061C}' => None,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => None,
+        // zero-width space, joiners, word joiner, BOM
+        '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' => None,
+        c => Some(c),
+    }
 }
 
 /// What [`read_line_capped`] found.
@@ -75,6 +96,17 @@ mod tests {
         assert_eq!(clean("a\u{202E}gnp.exe\u{202C}"), "agnp.exe");
         assert_eq!(clean("x\u{2066}y\u{2069}\u{200B}z\u{FEFF}"), "xyz");
         assert_eq!(clean("two\nlines\tand\rmore"), "two lines and more");
+    }
+
+    #[test]
+    fn clean_multiline_keeps_the_lines_and_drops_the_tricks() {
+        let md = "# Pump\n\n\tPrime it.\n- a\n\n";
+        assert_eq!(clean_multiline(md), md);
+        assert_eq!(clean_multiline("a\r\n\r\nb\rc\r\n"), "a\n\nb\nc\n");
+        assert_eq!(
+            clean_multiline("a\u{202E}b\x1b[2J\u{200B}\n\u{2066}c\x00"),
+            "ab[2J\nc"
+        );
     }
 
     #[test]

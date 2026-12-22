@@ -5,7 +5,7 @@
 
 use crate::client::McpClient;
 use crate::config::CommandSpec;
-use crate::text::clean;
+use crate::text::{clean, clean_multiline};
 use flynnos_ui_core::roadmap::{
     ProjectData, RoadmapBackend, RoadmapData, StageData, StageKind, StageStatus, StepData,
     TrackData,
@@ -148,9 +148,9 @@ fn stage(v: &Value) -> StageData {
         kind: StageKind::parse(v["type"].as_str().unwrap_or("")),
         stored,
         status: StageStatus::parse(shown),
-        goal: s(v, "goal"),
+        goal: clean_multiline(v["goal"].as_str().unwrap_or("")),
         exit: strings(v, "exit", 50),
-        blocked_note: s(v, "blocked_note"),
+        blocked_note: clean_multiline(v["blocked_note"].as_str().unwrap_or("")),
         effort: n(v, "effort"),
         progress: f(v, "progress"),
         steps_done: n(v, "steps_done"),
