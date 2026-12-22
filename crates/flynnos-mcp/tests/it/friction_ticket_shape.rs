@@ -1374,3 +1374,64 @@ fn every_row_of_an_outside_item_says_prov_outside() {
         assert_eq!(r["prov"], "outside", "{r} in {b}");
     }
 }
+
+/// A connector creates one task, so it is an outside item.
+fn outside_task(w: &World) -> String {
+    let p = flynnos_tron::Principal::connector("conn:synthetic", "c1");
+    let ops = json!([{"op":"create","kind":"task",
+        "fields":{"subject":"synthetic outside title","status":"todo"}}]);
+    let plan = w.core.tron.plan(&p, &ops, None).expect("plan");
+    w.core
+        .tron
+        .apply(&p, plan.n, "k-outside-mk")
+        .expect("apply");
+    "FT-1".to_owned()
+}
+
+/// FT-1484: a `handed` row's title is the `about` item's, its `prov` the
+/// note's: an outside title is labelled as such.
+#[test]
+fn a_handoff_about_an_outside_item_says_so() {
+    let w = world();
+    let c = &w.core;
+    let id = outside_task(&w);
+    let flynn = flynnos_tron::Principal::web_human("flynn", "portal:test");
+    c.tron
+        .apply_inline(
+            &flynn,
+            &json!([{"op":"capture","subject":"synthetic note","parent":id,"tags":["handoff"]}]),
+            "k-ft1484-hand",
+        )
+        .expect("the hand-off");
+    let b = ok(c, &a(), "brief", json!({}));
+    let row = &b["handed"][0];
+    assert_eq!(row["about"], json!(id), "{b}");
+    assert_eq!(row["prov"], "flynn", "{b}");
+    assert_eq!(row["about_prov"], "outside", "{b}");
+}
+
+/// FT-1484: an agent's change to an outside item keeps the writer's `prov`
+/// and says the item is outside.
+#[test]
+fn a_change_to_an_outside_item_says_the_item_is_outside() {
+    let w = world();
+    let c = &w.core;
+    let id = outside_task(&w);
+    let b_agent = who("desk-b", Door::Local);
+    apply(
+        c,
+        &b_agent,
+        json!([{"op":"update","id":id,"expected_version":v_of(c, &id),
+            "set":{"subject":"synthetic new title"}}]),
+        "k-ft1484-patch",
+    );
+    let b = ok(c, &a(), "brief", json!({"since": "m:none"}));
+    let row = b["changes"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent"] == "desk-b")
+        .unwrap_or_else(|| panic!("no desk-b row: {b}"));
+    assert_eq!(row["prov"], "agent", "{b}");
+    assert_eq!(row["item_prov"], "outside", "{b}");
+}

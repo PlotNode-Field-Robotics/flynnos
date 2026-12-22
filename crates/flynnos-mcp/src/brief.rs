@@ -1697,23 +1697,32 @@ where
         }
     }
 
+    /// Whether `id` names an item an outside source created.
+    fn outside_item(&self, v: &View, id: &str) -> bool {
+        parse_id(&**self.store.schema(), id)
+            .ok()
+            .and_then(|id| v.items.get(&id))
+            .is_some_and(|it| self.item_prov(v, it) == "outside")
+    }
+
     /// Add `prov: outside` to every row, at any depth, that names an item an
-    /// outside source created (FT-1484). Only that label: it changes how the
-    /// row's text is read, and the brief has a budget. A label a row already
-    /// has stays.
+    /// outside source created (FT-1484), and `about_prov: outside` to a row
+    /// that carries the title of such an item beside its own id (`handed`).
+    /// Only that value: it changes how the row's text is read, and the brief
+    /// has a budget. A label a row already has stays.
     fn mark_outside(&self, v: &View, x: &mut Value) {
         match x {
             Value::Array(a) => a.iter_mut().for_each(|x| self.mark_outside(v, x)),
             Value::Object(o) => {
                 o.values_mut().for_each(|x| self.mark_outside(v, x));
-                let outside = o
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| parse_id(&**self.store.schema(), s).ok())
-                    .and_then(|id| v.items.get(&id))
-                    .is_some_and(|it| self.item_prov(v, it) == "outside");
-                if outside && !o.contains_key("prov") {
-                    o.insert("prov".into(), json!("outside"));
+                for (field, label) in [("id", "prov"), ("about", "about_prov")] {
+                    let outside = o
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| self.outside_item(v, id));
+                    if outside && !o.contains_key(label) {
+                        o.insert(label.into(), json!("outside"));
+                    }
                 }
             }
             _ => {}
@@ -2379,6 +2388,15 @@ where
                     r.get("agent").and_then(Value::as_str).unwrap_or(""),
                 );
                 r["prov"] = json!(p);
+                // FT-1484: `prov` is the writer's; a change to an outside
+                // item may still carry outside text, so say that too
+                let outside = r
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| self.outside_item(v, id));
+                if outside && p != "outside" {
+                    r["item_prov"] = json!("outside");
+                }
             }
         }
 
