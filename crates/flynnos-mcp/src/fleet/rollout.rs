@@ -1241,6 +1241,7 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
         // No newer app in the store. That is not "current": the app may still
         // bundle an older Tentacle than the release (FT-1287). Compare what
         // Kora's heartbeat says the app really runs with the release.
+        cx.state.clear_ha_wait(&d.id);
         return ha_tentacle_check(cx, d, &have);
     }
     // Flynn decided (12-21, FT-1317): this one app updates by itself, after
@@ -1253,10 +1254,15 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
     // waited on, never updated from.
     match &cx.v.app {
         Err(e) => {
-            return Outcome::Waiting(format!(
-                "the app version paired with the release is not known ({}); not updating",
-                clean(e, 120)
-            ));
+            let e = clean(e, 120);
+            return ha_wait(
+                cx,
+                d,
+                "pairing-unknown",
+                &format!(
+                    "the app version paired with the release is not known ({e}); not updating"
+                ),
+            );
         }
         Ok(paired) if *paired != latest => {
             let side = if script::version_gt(&latest, paired) {
@@ -1264,10 +1270,11 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
             } else {
                 "not yet at"
             };
-            return Outcome::Waiting(format!(
+            let msg = format!(
                 "the store's app {latest} is {side} the {paired} paired with Tentacle {}; not updating, waiting",
                 cx.v.version
-            ));
+            );
+            return ha_wait(cx, d, &format!("store-{latest}-paired-{paired}"), &msg);
         }
         Ok(_) => {}
     }
@@ -1285,16 +1292,18 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
     match ha_image_published(cx, d, &latest) {
         ImageSeen::Published => {}
         ImageSeen::Missing => {
-            return Outcome::Waiting(format!(
-                "the image for app {latest} is not published yet; waiting, not marked bad"
-            ));
+            let msg =
+                format!("the image for app {latest} is not published yet; waiting, not marked bad");
+            return ha_wait(cx, d, &format!("image-missing-{latest}"), &msg);
         }
         ImageSeen::Unknown(why) => {
-            return Outcome::Waiting(format!(
+            let msg = format!(
                 "cannot tell whether the image for app {latest} is published ({why}); not updating, waiting"
-            ));
+            );
+            return ha_wait(cx, d, &format!("image-unknown-{latest}-{why}"), &msg);
         }
     }
+    cx.state.clear_ha_wait(&d.id);
     if cx.cfg.dry_run {
         return Outcome::Waiting(format!(
             "dry run: would back up the app, then update {have} to {latest}"
@@ -1406,6 +1415,72 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
         Err(StepErr::Failed(why)) => ha_failed(cx, d, &slug, p, &why),
         Err(StepErr::Unknown(why)) => ha_unknown(cx, d, p, &why),
     }
+}
+
+/// The same wait this many runs in a row is not left silent: one ticket
+/// (the same count as the unknown-health rule, [`MAX_UNKNOWN_RUNS`]).
+const MAX_WAIT_RUNS: u32 = MAX_UNKNOWN_RUNS;
+
+/// `2026-12-21 14:05Z` from epoch milliseconds.
+fn utc_stamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// A wait for a cause that is not the app's fault (FT-1419): never marked
+/// bad, never halts. The line says when the cause was first seen and in how
+/// many runs; after [`MAX_WAIT_RUNS`] runs of the same cause one ticket is
+/// filed (the key is fixed per device and cause, so later runs do not make
+/// another).
+fn ha_wait(cx: &mut Ctx, d: &Dev, cause: &str, msg: &str) -> Outcome {
+    if cx.cfg.dry_run {
+        return Outcome::Waiting(msg.to_owned());
+    }
+    let now = cx.clock.now_ms();
+    let (first, runs) = match cx.state.note_ha_wait(&d.id, cause, now) {
+        Ok(x) => x,
+        Err(_) => return Outcome::Waiting(msg.to_owned()),
+    };
+    let since = utc_stamp(first);
+    if runs >= MAX_WAIT_RUNS {
+        let subject = clean(
+            &format!("HA Tentacle app on {}: still waiting ({cause})", d.name),
+            80,
+        );
+        let body = format!(
+            "tentacle-fleet has been waiting to update the Tentacle app on {name} since {since} ({runs} runs in a row, same cause): {msg}\n\nNothing was changed and nothing is marked bad; it asks again every run. If the image is not coming, look at the addon-images workflow and the registry. Parent: {epic}.",
+            name = d.name,
+            epic = cx.cfg.epic,
+        );
+        let cause_key: String = cause
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let key = format!("tentacle-update-ha-wait-{cause_key}-{}", d.id);
+        let _ = cx.flynn.file_ticket(&key, &subject, &body);
+    }
+    Outcome::Waiting(format!("{msg} (since {since}, run {runs})"))
 }
 
 enum ImageSeen {
