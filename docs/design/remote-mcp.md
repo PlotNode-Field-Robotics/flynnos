@@ -312,7 +312,8 @@ refuses every request (the local path in §5.3 still works).
    expiry 5 min, tries 0), sets the cookie, and shows the page: the warning
    (threat 2), display id and creation time, the client's name and redirect
    host, a checkbox per scope the client may get (preselected as configured;
-   the client's requested scopes are shown, not obeyed), a **label** field
+   the client's requested scopes are shown, not obeyed), each with plain words
+   for what it allows and `devices:shell` marked dangerous, a **label** field
    (default `main`; a second Claude account gets its own label), the PIN
    field, Approve and Deny.
 4. `POST /authorize/confirm`: cookie, `Origin`, request live, source not
@@ -479,11 +480,17 @@ out; an imported data dir starts with no grants and no PIN.
   `authorization_response_iss_parameter_supported: true`. No
   `registration_endpoint`.
 
-Audit: every event goes to GRID's I/O TOWER under source `flynnos.auth` with
+Audit: every event goes to GRID's I/O TOWER with
 grant id, client, label, agent, token-hash prefix, source address and outcome;
-never secrets. Events: `authorize.start`, `authorize.rejected`,
+never secrets. Grants, wrong PINs, locks and reuse are source `flynnos.auth`;
+its warnings and errors are also written to the service's own log (the
+`flynnos` journal namespace), so they outlive a restart (FT-1511). What anyone
+can cause (refusals, limits, consent pages) is source `flynnos.auth.requests`,
+at most 60 lines a minute per source address, so a flood cannot crowd out the
+first. Events: `authorize.start`, `authorize.rejected`,
 `consent.created`, `consent.expired`, `consent.denied`, `pin.wrong` (warn),
-`pin.locked` (error, pinned), `source.blocked` (warn), `grant.approved`
+`pin.locked` (error, pinned, once per lock), `pin.still_locked` (warn),
+`source.blocked` (warn), `grant.approved`
 (error-level alert, pinned until acked, with the revoke command),
 `grant.replaced`, `token.issued`, `token.refreshed`, `refresh.grace`,
 `refresh.reuse` (error, pinned), `grant.revoked` (warn), `rs.unauthorized`,
@@ -497,7 +504,8 @@ Token buckets in memory, on the monotonic clock:
 - `/token` and `/revoke`: **failures only**, per source address, 20/min; a
   valid request is never throttled.
 - `/authorize`: at most 3 open consent requests; per source address 10 new an
-  hour (then blocked until `grants unlock`, threat 3).
+  hour (then blocked until `grants unlock`, threat 3); refused requests
+  30/min per source address, then `429`.
 - PIN: the global count and lock and the per-request tries (threat 3); one
   Argon2 check at a time.
 - Over a limit → `429` with `Retry-After`, audited.
