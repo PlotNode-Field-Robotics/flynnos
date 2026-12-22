@@ -18,7 +18,9 @@
 //!
 //! * a **unit** matches [`UNIT_PATTERN`]; one that a verb changes must also
 //!   be on the config's `units` list and must not start with one of
-//!   [`DENIED_UNITS`] (`sshd`, `ssh.`, `tentacle`, `systemd-`, `kvmd`...);
+//!   [`DENIED_UNITS`] (`sshd`, `ssh.`, `tentacle`, `systemd-`, `kvmd`, and
+//!   the power, rescue and sleep units such as `reboot.`, `runlevel6.`,
+//!   `shutdown.` and `suspend.`);
 //! * a **container** matches [`CONTAINER_PATTERN`] and is on the config's
 //!   `containers` list;
 //! * a **mount point** is a plain absolute path (no `..`, no `//`, no
@@ -165,6 +167,18 @@ pub const DENIED_UNITS: &[&str] = &[
     "kexec.",
     "ctrl-alt-del.",
     "soft-reboot.",
+    // Their old runlevel aliases, and everything else that takes the box
+    // down or off the network: shutdown, rescue, emergency and sleep.
+    "runlevel0.",
+    "runlevel6.",
+    "shutdown.",
+    "rescue.",
+    "emergency.",
+    "suspend.",
+    "hibernate.",
+    "hybrid-sleep.",
+    "suspend-then-hibernate.",
+    "sleep.",
 ];
 
 /// Is this unit on the never-touch list?

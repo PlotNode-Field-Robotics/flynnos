@@ -2257,7 +2257,7 @@ fn nuc_media_flow_is_report_only() {
         s,
         vec![
             "apt_simulate".to_string(),
-            "record:updates_and_reboot_waiting_Flynn_picks_the_time".to_string(),
+            "record:check_updates_and_reboot_Flynn_picks_the_time".to_string(),
         ]
     );
     for st in &ex.steps {

@@ -1,13 +1,14 @@
 # Starter playbook: media_maintenance (Media). Design v2 section 4.
 # FT-1444 (Flynn, 12-22): report only. Kora never installs updates or reboots a device on her own; the flow
-# does a dry run and records what is waiting. Flynn picks the time.
+# records a fixed reminder (the flow's apt_simulate is a dry run and does not run in warn mode). Nothing
+# carries a package list or a reboot flag. Flynn picks the time.
 [playbook.media_maintenance]
 match     = { source = "app", template = "maintenance window open*", fields = { flow = "nuc_media" } }
 confirm   = ["jellyfin_idle:30m", "imports_idle:sonarr"]
 severity  = "normal"
-explain   = "The quiet window opened and the media box is idle: Kora reports the updates and reboot that are waiting. She installs and reboots nothing; Flynn picks the time."
+explain   = "The quiet window opened and the media box is idle. This is only a reminder to check it for updates or a reboot: the report does not list packages or say whether a reboot is needed. Kora installs and reboots nothing; Flynn picks the time."
 remedy    = ["run_maintenance:nuc_media"]
-expect    = "Flynn sees what is waiting and picks the time; nothing was changed"
+expect    = "Flynn sees the reminder and checks the box when it suits him; nothing was changed"
 cooldown  = "20h"
 max_tries = 1
 escalate  = ["alert:phone", "ticket:fingerprint"]

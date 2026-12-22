@@ -208,7 +208,11 @@ restart_window_s = 1800
 mounts = ["/mnt"]
 containers = []
 # The only units start/stop/restart_unit may touch. sshd*, ssh.*,
-# tentacle*, systemd-*, dbus* and init.* are refused whatever this says.
+# tentacle*, systemd-*, dbus*, init.*, kvmd*, and the power, rescue and
+# sleep units (reboot.*, poweroff.*, halt.*, kexec.*, ctrl-alt-del.*,
+# soft-reboot.*, runlevel0.*, runlevel6.*, shutdown.*, rescue.*,
+# emergency.*, suspend.*, hibernate.*, hybrid-sleep.*,
+# suspend-then-hibernate.*, sleep.*) are refused whatever this says.
 units = []
 # Must be under /var/lib/tentacle-act (root-owned, 0700).
 nonce_file = "/var/lib/tentacle-act/nonces.json"

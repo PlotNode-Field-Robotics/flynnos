@@ -3,7 +3,8 @@
 # box is idle. Kora never installs updates or reboots a device on her own, so
 # this flow changes nothing: it does not stop, pull or recreate any container,
 # it does not upgrade packages and it does not reboot. It does a dry-run package
-# simulation and records what is waiting, and that Flynn picks the time.
+# simulation and records a fixed reminder that Flynn picks the time. The record
+# carries no package list and no reboot flag.
 # (The earlier graceful quiesce / update / reboot / bring-back flow was removed
 # in FT-1444; a test keeps any upgrade or reboot verb out of the whole pack.)
 
@@ -14,5 +15,5 @@ name  = "simulate the package upgrade (a dry run; installs nothing)"
 steps = ["apt_simulate"]
 
 [[maintenance.nuc_media.update]]
-name  = "record the updates and reboot that are waiting; Flynn picks the time"
-steps = ["record:updates_and_reboot_waiting_Flynn_picks_the_time"]
+name  = "record a reminder to check for updates and a reboot; Flynn picks the time"
+steps = ["record:check_updates_and_reboot_Flynn_picks_the_time"]

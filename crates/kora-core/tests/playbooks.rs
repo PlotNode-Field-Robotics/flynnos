@@ -1415,7 +1415,7 @@ fn media_maintenance_plan_is_report_only() {
         acts,
         vec![
             "apt_simulate".to_string(),
-            "record:updates_and_reboot_waiting_Flynn_picks_the_time".to_string(),
+            "record:check_updates_and_reboot_Flynn_picks_the_time".to_string(),
         ]
     );
     assert!(w.blocked.is_empty());
@@ -3230,16 +3230,66 @@ fn update_playbooks_never_plan_an_upgrade_or_a_reboot() {
 }
 
 /// FT-1444 (Flynn, 12-22): nothing in the whole starter pack, no playbook and
-/// no maintenance flow, can plan a verb that upgrades or reboots, in any mode.
+/// no maintenance flow, can plan a step that upgrades, installs, changes a
+/// container image, reboots or takes the box offline, in any mode.
 /// A future playbook that brings one back fails here.
 #[test]
 fn no_starter_playbook_or_flow_can_plan_an_upgrade_or_a_reboot() {
-    let banned = |verb: &str| verb.contains("reboot") || verb.contains("upgrade");
+    // Upgrades, reboots, container image changes, finishing a half-done
+    // install, and any unit verb aimed at a power or offline target.
+    let banned = |verb: &str, args: &[String]| {
+        let offline = [
+            "reboot.",
+            "poweroff.",
+            "halt.",
+            "kexec.",
+            "ctrl-alt-del.",
+            "soft-reboot.",
+            "runlevel0.",
+            "runlevel6.",
+            "shutdown.",
+            "rescue.",
+            "emergency.",
+            "suspend.",
+            "hibernate.",
+            "hybrid-sleep.",
+            "suspend-then-hibernate.",
+            "sleep.",
+            "systemd-reboot",
+            "systemd-poweroff",
+            "systemd-halt",
+            "systemd-kexec",
+            "systemd-soft-reboot",
+            "systemd-suspend",
+            "systemd-hibernate",
+            "systemd-hybrid-sleep",
+        ];
+        verb.contains("reboot")
+            || verb.contains("upgrade")
+            || [
+                "container_pull",
+                "container_recreate",
+                "container_rollback",
+                "dpkg_configure",
+            ]
+            .contains(&verb)
+            || (verb.ends_with("_unit")
+                && args
+                    .iter()
+                    .any(|a| offline.iter().any(|p| a.starts_with(p))))
+    };
+    assert!(banned("start_unit", &["reboot.target".to_string()]));
+    assert!(!banned("restart_unit", &["jellyfin.service".to_string()]));
     // Every verb in every playbook, whatever mode it runs in.
     let p = planner();
     for pb in p.playbooks() {
         for s in pb.remedy.iter().chain(&pb.pause).chain(&pb.escalate) {
-            assert!(!banned(&s.verb), "{}: {} in the playbook", pb.id, s.verb);
+            assert!(
+                !banned(&s.verb, &s.args),
+                "{}: {} in the playbook",
+                pb.id,
+                s.verb
+            );
         }
     }
     // Every step of every maintenance flow, whatever was running before.
@@ -3259,7 +3309,7 @@ fn no_starter_playbook_or_flow_can_plan_an_upgrade_or_a_reboot() {
         .collect();
         for running in [all, BTreeSet::new()] {
             for st in f.expand(&running).steps {
-                assert!(!banned(&st.verb), "flow {}: {st}", f.name);
+                assert!(!banned(&st.verb, &st.args), "flow {}: {st}", f.name);
             }
         }
         for st in f
@@ -3269,7 +3319,7 @@ fn no_starter_playbook_or_flow_can_plan_an_upgrade_or_a_reboot() {
             .chain(&f.bring_back)
             .flat_map(|s| &s.steps)
         {
-            assert!(!banned(&st.verb), "flow {}: {st}", f.name);
+            assert!(!banned(&st.verb, &st.args), "flow {}: {st}", f.name);
         }
     }
     // The plans every starter playbook makes in every mode, on Linux and from a Mac.
@@ -3286,7 +3336,7 @@ fn no_starter_playbook_or_flow_can_plan_an_upgrade_or_a_reboot() {
                 let ev = event.clone().with_field("os", os);
                 for w in pl.plan(&ev, &ctx_at(T0, r)).plans {
                     for a in &w.actions {
-                        assert!(!banned(&a.verb), "{id}/{mode}/{os}: {a} planned");
+                        assert!(!banned(&a.verb, &a.args), "{id}/{mode}/{os}: {a} planned");
                     }
                 }
             }
