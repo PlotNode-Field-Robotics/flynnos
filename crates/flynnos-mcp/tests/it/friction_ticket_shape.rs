@@ -1138,6 +1138,14 @@ fn the_smallest_budget_on_a_big_ledger_keeps_every_rule_id_and_the_way_to_the_ch
 fn changes_cut_by_the_budget_say_where_to_read_them() {
     let w = world();
     let c = &w.core;
+    // one earlier write: a read of the changes then starts at a marker (on an
+    // empty ledger it starts at the beginning and has no `since`)
+    apply(
+        c,
+        &a(),
+        json!([{"op":"create","kind":"task","fields":{"subject":"seen before"}}]),
+        "k-ft1479-seed",
+    );
     let first = ok(c, &a(), "brief", json!({}));
     let sess = first["session"].clone();
     let b = who("desk-b", Door::Local);
@@ -1165,6 +1173,7 @@ fn changes_cut_by_the_budget_say_where_to_read_them() {
     assert_eq!(ch["more"], true, "{ch}");
     let read = &small["cut_read"]["changes.recent"];
     assert_eq!(read["tool"], "history", "{small}");
+    assert!(read["arguments"]["since"].is_string(), "{small}");
     assert_eq!(read["arguments"]["since"], ch["next_since"], "{small}");
     let h = ok(c, &a(), "history", read["arguments"].clone());
     let got: BTreeSet<&str> = h["entries"]
