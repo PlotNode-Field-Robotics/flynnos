@@ -24,6 +24,19 @@ on:
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
+    inputs:
+      shards:
+        description: 'Mutation shards to run, as a JSON list (to prove or reproduce one)'
+        default: "[0,1,2,3,4,5,6,7]"
+      filter:
+        description: 'Only mutants whose name matches this regex, e.g. " in cells$" (one shard, no sharding); empty = all'
+        default: ""
+      slice:
+        description: 'Which tenth of every shard to test, 0 to 9 (empty = by the day number: each night the next one, all covered in 10 nights)'
+        default: ""
+      mem_limit_gb:
+        description: 'Heap cap per test process in GB (0 = none, to reproduce a runaway mutant)'
+        default: "4"
 
 permissions: {}
 
@@ -32,7 +45,8 @@ defaults:
     shell: bash # -eo pipefail: a failed command piped into tee still fails the step
 
 concurrency:
-  group: nightly-${{ github.ref }}-${{ github.event_name }}
+  # a dispatched run gets its own group, so two proofs can run side by side
+  group: nightly-${{ github.ref }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'scheduled' }}
   cancel-in-progress: true
 
 env:
@@ -56,7 +70,8 @@ jobs:
       fail-fast: false
       matrix:
         # 8 shards: with 4, shards hit the 100 minute cap
-        k: [0, 1, 2, 3, 4, 5, 6, 7]
+        # a filter run is one leg (it ignores sharding)
+        k: ${{ fromJSON(inputs.filter != '' && '[0]' || inputs.shards || '[0,1,2,3,4,5,6,7]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,27 +84,101 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
 
+      # Why this step: cargo-mutants builds the whole workspace in a scratch copy
+      # per job plus one for the baseline, each with its own target/. With full
+      # debug info that filled the 150 GB disk in 35 minutes (measured 12-21 on a
+      # dispatch run: 86 GB free at the start, 7 GB at 35 minutes, then "No space
+      # left on device" and cargo-mutants lost a worker). The nightly shards 1, 4,
+      # 5 and 7 lost their runner at 42 to 107 minutes, the same shards on 12-20
+      # and 12-21, each time right after the same mutants; a runner whose disk is
+      # full is the evidence we have (memory never passed 4 GB in that run).
+      # No debug info makes each target/ several times smaller, and the unused
+      # preinstalled toolchains are 20 GB or more.
+      - name: Make room on the disk
+        run: |
+          df -h / | tail -n 1
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h / | tail -n 1
+          echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+
+      # Why the cap on memory: five runs in a row (12-20, 12-21 and three proof
+      # runs) lost the runner of shards 1, 4 and 7 right after the same mutant
+      # (the next ones in order turn a loop counter, `i += 1` into `i *= 1`, so a
+      # loop that pushes into a Vec or String never ends and eats memory at GB
+      # per second). The cap is a heap limit on each test executable only (cargo's
+      # target runner, not rustc): the runaway aborts that one test, cargo-mutants
+      # records the mutant as caught or timed out, and the shard goes on.
+      - name: Cap the memory of each test process
+        env:
+          LIMIT_GB: ${{ inputs.mem_limit_gb || '4' }}
+        run: |
+          if ! [[ "$LIMIT_GB" =~ ^[0-9]+$ ]]; then
+            echo "::error::mem_limit_gb must be a whole number of GB, got '$LIMIT_GB'"; exit 1
+          fi
+          if [ "$LIMIT_GB" != 0 ]; then
+            runner="$RUNNER_TEMP/capped-test-runner"
+            printf '#!/bin/sh\nexec prlimit --data=%s -- "$@"\n' "$((LIMIT_GB * 1073741824))" > "$runner"
+            chmod +x "$runner"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$runner" >> "$GITHUB_ENV"
+            echo "test processes are capped at $LIMIT_GB GB of heap"
+          else
+            echo "::warning::no memory cap on the test processes (mem_limit_gb=0)"
+          fi
+
       - name: Mutate this shard (100 minute cap)
         env:
           SHARD: ${{ matrix.k }}
+          FILTER: ${{ inputs.filter }}
+          SLICE_IN: ${{ inputs.slice }}
         run: |
+          if ! [[ "$SHARD" =~ ^[0-7]$ ]]; then
+            echo "::error::shard must be 0 to 7, got '$SHARD'"; exit 1
+          fi
+          # Rotation, no saved state: the 8 shards are really 80 (8 x 10). Shard k
+          # of the night's slice j is cargo-mutants shard 8*j+k of 80, which is every
+          # 80th mutant from number 8*j+k. The slice comes from the day number, so
+          # each night is the next tenth and all of it is covered in 10 nights.
+          night=$(( $(date -u +%s) / 86400 % 10 ))
+          slice=${SLICE_IN:-$night}
+          if ! [[ "$slice" =~ ^[0-9]$ ]]; then
+            echo "::error::slice must be 0 to 9, got '$slice'"; exit 1
+          fi
+          shard="$((slice * 8 + SHARD))/80"
+          slice_text="slice $slice of 10 (night $((slice + 1)) of 10): every 80th mutant from number $((slice * 8 + SHARD)), cargo-mutants shard $shard"
+          if [ -n "$FILTER" ]; then shard="0/1"; slice_text="filter run: mutants matching the filter, no slice"; fi
+          echo "$slice_text"
+          echo "$slice_text" > "$RUNNER_TEMP/slice.txt"
+          echo "slice mutants in this shard: $(cargo mutants --list --workspace --shard "$shard" --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' ${FILTER:+--re "$FILTER"} | wc -l)"
           set +e
+          # What the runner was doing, for the next time one is lost: a line every
+          # 15 s in the job log (a lost runner uploads nothing, the log it keeps).
+          ( while true; do
+              line="watch $(date -u +%T) mem_used_MB=$(free -m | awk 'NR==2{print $3}') mem_avail_MB=$(free -m | awk 'NR==2{print $7}') disk_free_MB=$(df -m --output=avail / | tail -n 1) top=$(ps -eo rss,comm --sort=-rss | sed -n 2p | tr -s ' ')"
+              echo "$line"
+              sleep 15
+            done ) &
+          watcher=$!
+          trap 'kill $watcher 2>/dev/null' EXIT
           # portal-live's gem_real test spawns the real flynnos-mcp binary, but
           # cargo-mutants tests each scratch tree for the mutated packages only, so
           # a shard that does not mutate flynnos-mcp has none (baseline exit 4).
           # Build it once here and hand its path to the tests.
           cargo build --locked -p flynnos-mcp
           export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
+          extra=()
+          if [ -n "$FILTER" ]; then extra=(--re "$FILTER"); fi
           # portal-live's codex_real test finds flynnos-mcp next to its own test
           # binary (not through FLYNNOS_MCP_BIN), which a scratch tree does not
           # have, so it panics there: it is skipped (after the second --, an
           # argument to the test binaries). The normal test runs still run it.
-          timeout 6000 cargo mutants --workspace --shard "$SHARD/8" --jobs 2 \
+          timeout 6000 cargo mutants --workspace --shard "$shard" --jobs 2 \
             --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
-            --cargo-arg=--locked --colors never --no-shuffle \
+            --cargo-arg=--locked --colors never --no-shuffle "${extra[@]}" \
             -- -- --skip a_human_session_saves_edits_stars_and_rolls_back
           rc=$?
           set -e
+          mkdir -p mutants.out
+          echo "rc=$rc" > mutants.out/rc.txt
           # 0 all caught, 2 survivors, 3 timeouts: findings, not failures.
           # 124 is the time cap: what finished is kept and the shard says so.
           case $rc in
@@ -97,8 +186,6 @@ jobs:
             124) echo "::warning::shard $SHARD hit the time cap; its results are partial" ;;
             *) echo "::error::cargo-mutants failed with exit code $rc"; exit "$rc" ;;
           esac
-          mkdir -p mutants.out
-          echo "rc=$rc" > mutants.out/rc.txt
 
       - name: Shard summary
         if: always()
@@ -107,10 +194,14 @@ jobs:
         run: |
           {
             echo "### mutants shard $SHARD/8"
+            echo "- $(cat "$RUNNER_TEMP/slice.txt" 2>/dev/null || echo 'slice: unknown')"
             for f in caught missed timeout unviable; do
               printf -- '- %s: %s\n' "$f" "$(wc -l < "mutants.out/$f.txt" 2>/dev/null || echo 0)"
             done
-            echo "- rc: $(cat mutants.out/rc.txt 2>/dev/null || echo unknown)"
+            tested=$(cat mutants.out/caught.txt mutants.out/missed.txt mutants.out/timeout.txt mutants.out/unviable.txt 2>/dev/null | wc -l)
+            total=$(jq length mutants.out/mutants.json 2>/dev/null || echo '?')
+            echo "- tested: $tested of $total mutants"
+            echo "- rc: $(cat mutants.out/rc.txt 2>/dev/null || echo 'none: this shard did not finish (the runner was lost or the job was cancelled), so its results are partial and it is not a mutation finding')"
             if [ -s mutants.out/missed.txt ]; then
               echo; echo 'Survivors (tests did not notice the change):'; echo '```'; cat mutants.out/missed.txt; echo '```'
             fi
@@ -246,6 +337,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          FILTER: ${{ inputs.filter }}
         run: |
           set -uo pipefail
           export LC_ALL=C
@@ -260,49 +354,101 @@ jobs:
           }
 
           # 1. New mutation survivors and timeouts, listed separately. The key drops line and column, so moving code does not make one new.
+          # A key can stand for several mutants (the same change at two places in one
+          # function), so the lists keep one line per mutant and the counts are compared.
           shopt -s nullglob
-          key() { sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort -u; }
-          cat "$RUNNER_TEMP"/shards/*/missed.txt 2>/dev/null | key > "$RUNNER_TEMP/now.txt"
-          cat "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null | key > "$RUNNER_TEMP/tnow.txt"
+          key() { sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort; }
+          cat "$RUNNER_TEMP"/shards/*/missed.txt 2>/dev/null | key > "$RUNNER_TEMP/fresh.txt"
+          cat "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null | key > "$RUNNER_TEMP/tfresh.txt"
+          # Each night tests one tenth of the mutants (rotation), so the lists in the issue
+          # keep what earlier nights found. A key leaves a list only when tonight tested at
+          # least as many mutants with that key as the list holds. Findings in code that has
+          # since been deleted are NOT pruned (the shards do not upload their mutant lists);
+          # they stay until the size cap below drops them.
+          cat "$RUNNER_TEMP"/shards/*/{caught,missed,timeout,unviable}.txt 2>/dev/null | key > "$RUNNER_TEMP/tested.txt"
           title="nightly: mutation survivors"
-          num=$(find_issue "$title" all)
+          fail=0
+          # Only the scheduled run, or a dispatch on main without a filter, writes the shared
+          # issues. A run on another branch, or one filtered to a few mutants, only prints.
+          write_ok=false
+          if [ "$EVENT_NAME" = schedule ] || { [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" = refs/heads/main ] && [ -z "$FILTER" ]; }; then write_ok=true; fi
+          # If the old issue cannot be read, or its lists cannot be found, the survivors
+          # issue is left alone: writing then would reset the list to tonight's slice.
+          state_ok=true
+          num=$(find_issue "$title" all) || { echo "::error::could not look up the survivors issue; it is left alone"; fail=1; state_ok=false; num=; }
           : > "$RUNNER_TEMP/before.txt"; : > "$RUNNER_TEMP/tbefore.txt"
           if [ -n "$num" ]; then
-            gh issue view "$num" --repo "$repo" --json body --jq .body > "$RUNNER_TEMP/oldbody.md"
-            sed -n '/<!-- survivors:start -->/,/<!-- survivors:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/before.txt" || true
-            sed -n '/<!-- timeouts:start -->/,/<!-- timeouts:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/tbefore.txt" || true
+            if gh issue view "$num" --repo "$repo" --json body --jq .body > "$RUNNER_TEMP/oldbody.raw"; then
+              tr -d '\r' < "$RUNNER_TEMP/oldbody.raw" > "$RUNNER_TEMP/oldbody.md"
+              if [ -s "$RUNNER_TEMP/oldbody.md" ] && ! grep -qxF '<!-- survivors:start -->' "$RUNNER_TEMP/oldbody.md"; then
+                echo "::error::the survivors issue #$num has a body with no list markers; it is left alone"; fail=1; state_ok=false
+              fi
+            else
+              echo "::error::could not read the survivors issue #$num; it is left alone"; fail=1; state_ok=false; : > "$RUNNER_TEMP/oldbody.md"
+            fi
+            # only the lines between a start marker and the FIRST end marker after it, and
+            # never a line that holds a marker (the body can be edited by hand)
+            list_of() { awk -v t="$1" '$0 == "<!-- " t ":start -->" { if (!on && !done) on = 1; next }
+                                       $0 == "<!-- " t ":end -->" { if (on) { on = 0; done = 1 } next }
+                                       on && /^- / && !/<!--/ { sub(/^- /, ""); print }' "$RUNNER_TEMP/oldbody.md" | key; }
+            list_of survivors > "$RUNNER_TEMP/before.txt"
+            list_of timeouts > "$RUNNER_TEMP/tbefore.txt"
           fi
-          comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" > "$RUNNER_TEMP/new.txt"
-          comm -13 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt" > "$RUNNER_TEMP/tnew.txt"
+          # merge OLD TESTED FRESH -> the list to write; new OLD FRESH -> what is new
+          merge() { awk -v a="$1" -v b="$2" 'FILENAME == a { old[$0]++; next } FILENAME == b { tested[$0]++; next } { fresh[$0]++ }
+            END { for (k in old) all[k]; for (k in fresh) all[k];
+                  for (k in all) { n = fresh[k] + 0; if (tested[k] < old[k]) n = (old[k] > n ? old[k] : n); for (i = 0; i < n; i++) print k } }' "$1" "$2" "$3" | sort; }
+          added() { awk -v a="$1" 'FILENAME == a { old[$0]++; next } { fresh[$0]++ }
+            END { for (k in fresh) for (i = old[k] + 0; i < fresh[k]; i++) print k }' "$1" "$2" | sort; }
+          added "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/new.txt"
+          added "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnew.txt"
+          merge "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/tested.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/now.txt"
+          merge "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tested.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnow.txt"
           echo "survivors now: $(wc -l < "$RUNNER_TEMP/now.txt"), new: $(wc -l < "$RUNNER_TEMP/new.txt"); timeouts now: $(wc -l < "$RUNNER_TEMP/tnow.txt"), new: $(wc -l < "$RUNNER_TEMP/tnew.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
+          if [ "$state_ok" = true ] && { [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ] || ! cmp -s "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" || ! cmp -s "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt"; }; then
+            # a GitHub issue body holds 65536 characters: each list is cut on a line to its budget
+            cut_list() { awk -v budget="$1" '{ n += length($0) + 3; if (n > budget) { cut++ ; next } print "- " $0 } END { if (cut) print "CUT " cut > "/dev/stderr" }' "$2"; }
+            cut_list 38000 "$RUNNER_TEMP/now.txt" > "$RUNNER_TEMP/now.list" 2> "$RUNNER_TEMP/now.cut"
+            cut_list 14000 "$RUNNER_TEMP/tnow.txt" > "$RUNNER_TEMP/tnow.list" 2> "$RUNNER_TEMP/tnow.cut"
             {
               echo "Mutation testing found changes the tests did not notice, or that made the tests time out. Run: $run_url"
               echo
-              echo "Each line is written as file, then the mutation (line numbers left out). The lists are rewritten each time new ones appear."
+              echo "Each line is written as file, then the mutation (line numbers left out). Each night tests one tenth of the mutants; the lists keep earlier nights' findings until a later night tests the same mutants again."
               echo
               echo "Survivors (tests ran and did not notice):"
               echo '<!-- survivors:start -->'
-              sed 's/^/- /' "$RUNNER_TEMP/now.txt"
+              cat "$RUNNER_TEMP/now.list"
               echo '<!-- survivors:end -->'
               echo
               echo "Timeouts (the tests did not finish; the mutation may be a loop that never ends):"
               echo '<!-- timeouts:start -->'
-              sed 's/^/- /' "$RUNNER_TEMP/tnow.txt"
+              cat "$RUNNER_TEMP/tnow.list"
               echo '<!-- timeouts:end -->'
+              for f in now tnow; do
+                [ -s "$RUNNER_TEMP/$f.cut" ] && { echo; echo "Size cap: $(sed 's/CUT //' "$RUNNER_TEMP/$f.cut") lines of the $([ $f = now ] && echo survivors || echo timeouts) list are not shown (a GitHub issue body is limited); they come back when their slice is tested again."; }
+              done
             } > "$RUNNER_TEMP/body.md"
-            if [ -n "$num" ]; then
-              gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
+            if [ -s "$RUNNER_TEMP/now.cut" ] || [ -s "$RUNNER_TEMP/tnow.cut" ]; then
+              echo "::warning::the survivors issue body was cut to fit GitHub's size limit"
+            fi
+            if [ "$write_ok" != true ]; then
+              { echo; echo "Not written to the issue (event $EVENT_NAME, ref $REF, filter '${FILTER:-}'). The body it would have:"; echo '```'; head -c 20000 "$RUNNER_TEMP/body.md"; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$num" ]; then
+              gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md" || { echo "::error::could not update the survivors issue #$num"; fail=1; }
               gh issue reopen "$num" --repo "$repo" 2>/dev/null || true
-              { echo "New in $run_url :"; echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"; } | gh issue comment "$num" --repo "$repo" --body-file -
+              if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
+                { echo "New in $run_url :"; echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"; } | head -c 60000 | gh issue comment "$num" --repo "$repo" --body-file - || { echo "::error::could not comment on the survivors issue #$num"; fail=1; }
+              fi
             else
-              gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
+              gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md" || { echo "::error::could not create the survivors issue"; fail=1; }
             fi
           fi
 
           # 1b. GEM audit: missing, stale or orphan pages open or update one issue; stubs alone are debt and only counted.
           gem_ok=$(echo "$NEEDS" | jq -r '.gem.result')
-          if [ "$gem_ok" != success ]; then
+          if [ "$write_ok" != true ]; then
+            echo "not the scheduled run or an unfiltered dispatch on main: the GEM issue is left alone"
+          elif [ "$gem_ok" != success ]; then
             echo "the gem job did not succeed ($gem_ok): the GEM issue is left alone"
           elif [ -f "$RUNNER_TEMP/gem/failed" ] && [ -s "$RUNNER_TEMP/gem/audit.md" ]; then
             title="nightly: GEM audit"
@@ -323,7 +469,7 @@ jobs:
 
           # 2. A red job is a finding too.
           # A timeout can show as cancelled, so a cancelled job counts on scheduled runs.
-          if echo "$NEEDS" | jq -e --arg ev "$GITHUB_EVENT_NAME" 'any(.[]; .result == "failure" or (.result == "cancelled" and $ev == "schedule"))' > /dev/null; then
+          if [ "$write_ok" = true ] && echo "$NEEDS" | jq -e --arg ev "$GITHUB_EVENT_NAME" 'any(.[]; .result == "failure" or (.result == "cancelled" and $ev == "schedule"))' > /dev/null; then
             title="nightly: job failing"
             results=$(echo "$NEEDS" | jq -r 'to_entries[] | "- \(.key): \(.value.result)"')
             body=$(printf 'A nightly job failed.\n\n- run: %s\n- ref: %s\n- commit: %s\n- event: %s\n\nJob results:\n%s\n\nThe job summaries hold the details (survivors, the Kani table). This workflow never blocks a pull request; this issue is how a red run gets noticed.\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$results")
@@ -334,3 +480,5 @@ jobs:
               gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
             fi
           fi
+
+          [ "$fail" = 0 ]

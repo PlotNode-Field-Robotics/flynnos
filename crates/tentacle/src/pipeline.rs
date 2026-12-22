@@ -723,9 +723,10 @@ impl Pipeline {
         self.emit(e, now_ms, outs);
     }
 
-    /// Close a dedup window: one summary event for the repeats. The
-    /// planner sees the whole count (first plus repeats), so burst
-    /// playbooks (`min_count`) fire.
+    /// Close a dedup window: one summary event for the repeats. The local
+    /// planner sees the same event, with the same count, that Kora gets (the
+    /// repeats after the first line, which was delivered alone), so a
+    /// `min_count` means the same thing in both places.
     fn close(&mut self, p: Pending, now_ms: i64, outs: &mut Vec<Out>) {
         if p.repeats == 0 {
             return;
@@ -735,9 +736,7 @@ impl Pipeline {
         summary.time_ms = p.first_repeat_ms;
         let checks = self.answer_checks(&mut summary, now_ms);
         outs.push(Out::Event(summary.clone()));
-        let mut whole = summary;
-        whole.count = p.repeats + 1;
-        self.plan(&whole, now_ms, &checks, outs);
+        self.plan(&summary, now_ms, &checks, outs);
     }
 
     fn emit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {

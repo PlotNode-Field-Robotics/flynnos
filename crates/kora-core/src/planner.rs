@@ -332,6 +332,12 @@ pub enum SuppressReason {
     /// The drive was taken off in an orderly way: a clean unmount came
     /// right before the USB disconnect (FT-1367).
     OrderlyRemoval,
+    /// Another playbook already has a plan for this unit that covers it: a
+    /// unit in a restart loop is not restarted again (FT-1384).
+    Superseded {
+        /// The playbook that has the plan.
+        by: String,
+    },
     /// The planner already remembers [`MAX_TRACKS`] keys and none is idle,
     /// so this new key was refused rather than forgetting a live one.
     /// Treat it as a warning: something is flooding distinct keys.
@@ -415,6 +421,46 @@ impl Planner {
     /// and cooldown.
     pub fn resolved(&mut self, playbook: &str, device: &str, key: &str) {
         self.state.tracks.remove(&track_key(playbook, device, key));
+        // What this plan covered is covered no longer: the same unit failing
+        // later is a new problem (FT-1384 review).
+        let prefix = format!("~supersede|{device}|");
+        let suffix = format!("|{playbook}|{key}");
+        self.state
+            .tracks
+            .retain(|k, _| !(k.starts_with(&prefix) && k.ends_with(&suffix)));
+    }
+
+    /// The check behind `playbook`'s plan for `key` passed (the problem is
+    /// real): the playbooks it supersedes stay quiet for this unit until the
+    /// plan is resolved or an hour has passed. A plan that is only suggested
+    /// covers nothing, so a failed unit is still reported until then. A
+    /// plan that escalates counts as confirmed.
+    pub fn confirmed(&mut self, playbook: &str, device: &str, key: &str, unit: &str, now_ms: i64) {
+        self.cover(playbook, device, key, unit, now_ms);
+    }
+
+    fn cover(&mut self, playbook: &str, device: &str, key: &str, unit: &str, now_ms: i64) {
+        let targets: Vec<String> = self
+            .playbooks
+            .iter()
+            .find(|p| p.id == playbook)
+            .map(|p| p.supersedes.clone())
+            .unwrap_or_default();
+        for target in targets {
+            let k = supersede_key(&target, device, unit, playbook, key);
+            if !self.state.tracks.contains_key(&k)
+                && !make_room(&mut self.state.tracks, &self.playbooks, now_ms)
+            {
+                continue; // no room: the target keeps planning, which is safe
+            }
+            self.state.tracks.insert(
+                k,
+                Track {
+                    last_ms: now_ms,
+                    tries: 1,
+                },
+            );
+        }
     }
 
     /// The ids of the playbooks an event matches (no state change).
@@ -429,12 +475,24 @@ impl Planner {
     /// Plan for one event.
     pub fn plan(&mut self, event: &Event, ctx: &PlanContext) -> PlanOutcome {
         let mut out = PlanOutcome::default();
-        for i in 0..self.playbooks.len() {
+        // Playbooks that cover others go first, so one event that matches
+        // both is settled the same whichever comes first in the pack.
+        let mut order: Vec<usize> = (0..self.playbooks.len()).collect();
+        order.sort_by_key(|&i| self.playbooks[i].supersedes.is_empty());
+        for i in order {
             let pb = &self.playbooks[i];
             if !pb.matcher.matches(event, &ctx.roles) {
                 continue;
             }
             let key = plan_key(pb, event);
+            if let Some(by) = self.superseded_by(pb, event, ctx.now_ms) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::Superseded { by },
+                });
+                continue;
+            }
             let started = event
                 .field(FIELD_UPDATE_STARTED_MS)
                 .and_then(|v| v.parse::<i64>().ok());
@@ -533,10 +591,51 @@ impl Planner {
                     tries: if gone.is_empty() { next } else { tries },
                 },
             );
+            let proven = pb
+                .supersede_on
+                .as_ref()
+                .is_some_and(|m| m.matches(event, &ctx.roles));
+            if (escalated || proven)
+                && !pb.supersedes.is_empty()
+                && let Some(unit) = event.unit.as_deref()
+            {
+                let (id, device, unit) = (pb.id.clone(), event.device.clone(), unit.to_string());
+                self.cover(&id, &device, &key, &unit, ctx.now_ms);
+            }
             out.plans.push(plan);
         }
         out
     }
+
+    /// The playbook that has a recent plan for this event's unit and covers
+    /// `pb`, if any.
+    fn superseded_by(&self, pb: &Playbook, event: &Event, now_ms: i64) -> Option<String> {
+        let unit = event.unit.as_deref()?;
+        let prefix = format!("~supersede|{}|{}|{unit}|", event.device, pb.id);
+        self.state
+            .tracks
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .find(|(_, t)| now_ms >= t.last_ms && now_ms - t.last_ms < SUPERSEDE_MS)
+            .map(|(k, _)| {
+                k[prefix.len()..]
+                    .split('|')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+    }
+}
+
+/// How long a plan keeps covering the playbooks it supersedes: its own
+/// cooldown at most, an hour.
+const SUPERSEDE_MS: i64 = 3_600_000;
+
+/// The track that says `target` has no plan to make for `unit` on `device`.
+/// The `~` prefix is no playbook id, so the entry is always idle (it may be
+/// forgotten when the state is full) and no playbook can own it.
+fn supersede_key(target: &str, device: &str, unit: &str, by: &str, key: &str) -> String {
+    format!("~supersede|{device}|{target}|{unit}|{by}|{key}")
 }
 
 /// Make room for one more track by forgetting idle ones, oldest first.
