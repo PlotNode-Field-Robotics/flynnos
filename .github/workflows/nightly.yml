@@ -367,10 +367,25 @@ jobs:
           # they stay until the size cap below drops them.
           cat "$RUNNER_TEMP"/shards/*/{caught,missed,timeout,unviable}.txt 2>/dev/null | key > "$RUNNER_TEMP/tested.txt"
           title="nightly: mutation survivors"
-          num=$(find_issue "$title" all)
+          fail=0
+          # Only the scheduled run, or a dispatch on main without a filter, writes the shared
+          # issues. A run on another branch, or one filtered to a few mutants, only prints.
+          write_ok=false
+          if [ "$EVENT_NAME" = schedule ] || { [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" = refs/heads/main ] && [ -z "$FILTER" ]; }; then write_ok=true; fi
+          # If the old issue cannot be read, or its lists cannot be found, the survivors
+          # issue is left alone: writing then would reset the list to tonight's slice.
+          state_ok=true
+          num=$(find_issue "$title" all) || { echo "::error::could not look up the survivors issue; it is left alone"; fail=1; state_ok=false; num=; }
           : > "$RUNNER_TEMP/before.txt"; : > "$RUNNER_TEMP/tbefore.txt"
           if [ -n "$num" ]; then
-            gh issue view "$num" --repo "$repo" --json body --jq .body > "$RUNNER_TEMP/oldbody.md"
+            if gh issue view "$num" --repo "$repo" --json body --jq .body > "$RUNNER_TEMP/oldbody.raw"; then
+              tr -d '\r' < "$RUNNER_TEMP/oldbody.raw" > "$RUNNER_TEMP/oldbody.md"
+              if [ -s "$RUNNER_TEMP/oldbody.md" ] && ! grep -qxF '<!-- survivors:start -->' "$RUNNER_TEMP/oldbody.md"; then
+                echo "::error::the survivors issue #$num has a body with no list markers; it is left alone"; fail=1; state_ok=false
+              fi
+            else
+              echo "::error::could not read the survivors issue #$num; it is left alone"; fail=1; state_ok=false; : > "$RUNNER_TEMP/oldbody.md"
+            fi
             # only the lines between a start marker and the FIRST end marker after it, and
             # never a line that holds a marker (the body can be edited by hand)
             list_of() { awk -v t="$1" '$0 == "<!-- " t ":start -->" { if (!on && !done) on = 1; next }
@@ -390,12 +405,7 @@ jobs:
           merge "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/tested.txt" "$RUNNER_TEMP/fresh.txt" > "$RUNNER_TEMP/now.txt"
           merge "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tested.txt" "$RUNNER_TEMP/tfresh.txt" > "$RUNNER_TEMP/tnow.txt"
           echo "survivors now: $(wc -l < "$RUNNER_TEMP/now.txt"), new: $(wc -l < "$RUNNER_TEMP/new.txt"); timeouts now: $(wc -l < "$RUNNER_TEMP/tnow.txt"), new: $(wc -l < "$RUNNER_TEMP/tnew.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
-          fail=0
-          # Only the scheduled run, or a dispatch on main without a filter, writes the shared
-          # issue. A run on another branch, or one filtered to a few mutants, only prints.
-          write_ok=false
-          if [ "$EVENT_NAME" = schedule ] || { [ "$EVENT_NAME" = workflow_dispatch ] && [ "$REF" = refs/heads/main ] && [ -z "$FILTER" ]; }; then write_ok=true; fi
-          if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ] || ! cmp -s "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" || ! cmp -s "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt"; then
+          if [ "$state_ok" = true ] && { [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ] || ! cmp -s "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" || ! cmp -s "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt"; }; then
             # a GitHub issue body holds 65536 characters: each list is cut on a line to its budget
             cut_list() { awk -v budget="$1" '{ n += length($0) + 3; if (n > budget) { cut++ ; next } print "- " $0 } END { if (cut) print "CUT " cut > "/dev/stderr" }' "$2"; }
             cut_list 38000 "$RUNNER_TEMP/now.txt" > "$RUNNER_TEMP/now.list" 2> "$RUNNER_TEMP/now.cut"
@@ -436,7 +446,9 @@ jobs:
 
           # 1b. GEM audit: missing, stale or orphan pages open or update one issue; stubs alone are debt and only counted.
           gem_ok=$(echo "$NEEDS" | jq -r '.gem.result')
-          if [ "$gem_ok" != success ]; then
+          if [ "$write_ok" != true ]; then
+            echo "not the scheduled run or an unfiltered dispatch on main: the GEM issue is left alone"
+          elif [ "$gem_ok" != success ]; then
             echo "the gem job did not succeed ($gem_ok): the GEM issue is left alone"
           elif [ -f "$RUNNER_TEMP/gem/failed" ] && [ -s "$RUNNER_TEMP/gem/audit.md" ]; then
             title="nightly: GEM audit"
@@ -457,7 +469,7 @@ jobs:
 
           # 2. A red job is a finding too.
           # A timeout can show as cancelled, so a cancelled job counts on scheduled runs.
-          if echo "$NEEDS" | jq -e --arg ev "$GITHUB_EVENT_NAME" 'any(.[]; .result == "failure" or (.result == "cancelled" and $ev == "schedule"))' > /dev/null; then
+          if [ "$write_ok" = true ] && echo "$NEEDS" | jq -e --arg ev "$GITHUB_EVENT_NAME" 'any(.[]; .result == "failure" or (.result == "cancelled" and $ev == "schedule"))' > /dev/null; then
             title="nightly: job failing"
             results=$(echo "$NEEDS" | jq -r 'to_entries[] | "- \(.key): \(.value.result)"')
             body=$(printf 'A nightly job failed.\n\n- run: %s\n- ref: %s\n- commit: %s\n- event: %s\n\nJob results:\n%s\n\nThe job summaries hold the details (survivors, the Kani table). This workflow never blocks a pull request; this issue is how a red run gets noticed.\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$results")
