@@ -818,16 +818,16 @@ fn the_corpus_scrubs_the_way_it_did() {
     // The first two were re-blessed again for FT-1337, FT-1386, FT-1406: a random
     // token of 32 or more characters under 60% word-like with 4.3 bits and a
     // class change at 33% (and not in camel case), and a small-letters-and-digits
-    // token with its digits in four runs, now read `<secret>`. 175 of the 72578
+    // token with its digits in four runs, now read `<secret>`. 170 of the 72578
     // lines and checks of this file and `kill_scrub_edges.rs` changed, each
-    // compared with the old output: 174 went from visible to `<secret>`, one
-    // moved the cut inside a token, and in 5 URLs `<tok>@host.example` read
-    // `<email>` and now reads `<secret>@host.example` (the token is hidden either
-    // way; the host name shows as it does after `<cred>@`). Nothing that was
-    // hidden is shown.
+    // compared with the old output: 169 went from visible to `<secret>`, one
+    // moved the cut inside a token (an AWS prefix in the middle of a token no
+    // longer ends the cut; two padding `=` of a four-`=` tail stay). Nothing
+    // else that was hidden is shown: a token in front of `@host.example` still
+    // reads `<email>` with its host.
     let want: [u64; 4] = [
-        0xf252_c3d1_7dd1_e040,
-        0xcf88_de98_b79f_bbbf,
+        0x5ee8_3e02_ccb3_e208,
+        0xa0aa_d6a3_5509_d4ed,
         0x9f55_e9d1_1404_bf72,
         0xce1e_8fbc_37af_4f2d,
     ];

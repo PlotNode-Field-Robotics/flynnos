@@ -311,3 +311,45 @@ fn long_real_names_stay_visible() {
         assert!(!out.contains("<secret>"), "{name:?} -> {out:?}");
     }
 }
+
+/// A random token in front of `@host.example` goes whole as `<email>`, the
+/// host name with it, as it did before the random-token rule (FT-1406 and
+/// the corpus URLs): the host is not shown newly. Without a host that has a
+/// dot nothing else hides the token, so it goes as a secret and the host
+/// stays.
+#[test]
+fn random_token_in_front_of_a_host_goes_as_one_email() {
+    for tok in [
+        "bjykcvowi7nsf9ck5l42abyhxralejj2p3q",
+        "ubuynqjfa60mmu6kk5ofakz636bc4at6zj3x174k465",
+        "rwad1ionqdvajesz45gz1trrl5gjazkjbe9kwo2vlk29mwttkul2z",
+    ] {
+        let out = gone(&format!("fetch https://{tok}@host.example/ ok"), &[tok]);
+        assert_eq!(out, "fetch https://<email>/ ok");
+        let out = gone(&format!("fetch https://{tok}@cache:6379 ok"), &[tok]);
+        assert_eq!(out, "fetch https://<secret>@cache:6379 ok");
+    }
+}
+
+/// FT-1351, edge (a): a whole id (20 capitals and digits) glued to a word
+/// that follows a random piece still goes as an id; the random front goes
+/// with the token rules.
+#[test]
+fn whole_aws_id_glued_after_a_random_piece_goes() {
+    let out = gone(
+        "key Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5Ao/abAKIAIOSFODNN7EXAMPLE end",
+        &["Zq7vK2mT4", "AKIAIOSFODNN7EXAMPLE", "IOSFODNN7"],
+    );
+    assert!(out.contains("<aws-key>"), "{out}");
+}
+
+/// FT-1351, edge (b): one prefix in the middle of a random token is skipped,
+/// but a whole id after a `/` later in the same run is still cut as an id.
+#[test]
+fn id_after_a_skipped_prefix_in_the_same_run_goes() {
+    let out = gone(
+        "got Zq7vK2mT4xPw9RbN3cYdLs8HfJgUe5AoXANPAi55VQtkF8iWdcC0x/AKIAIOSFODNN7EXAMPLE end",
+        &["Zq7vK2mT4", "ANPAi55VQ", "IOSFODNN7"],
+    );
+    assert!(out.contains("<aws-key>"), "{out}");
+}

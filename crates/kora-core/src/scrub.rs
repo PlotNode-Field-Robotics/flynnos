@@ -976,26 +976,32 @@ impl Scrubber {
             // letters needs a digit, so a long word that starts with `AIDA`
             // or `ASIA` stays.
             let id = &s[m.start()..m.end() + rest];
-            // A prefix in the middle of a long random token (base64 of 32 or
-            // more characters with `ANPA` in it) is not an id: cutting there
-            // would leave the front of the token behind (FT-1351). The token
-            // goes whole by the rules below.
-            if m.start() >= run.1 {
-                run = token_run(&s, m.start(), depth);
-            }
-            let prev = m.start().checked_sub(1).map(|i| s.as_bytes()[i]);
-            if run.2
-                && m.start() - run.0 >= 8
-                && prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+')
-            {
-                return Scan::Resume(run.1);
-            }
             let exact = id.len() == 20 && id.bytes().all(|b| !b.is_ascii_lowercase());
             // A prefix doubled (`AKIAAKIA` and 16 capitals) is an id with a
             // prefix typed twice, as an echoed error shows it (FT-1236).
             let doubled = id.len() >= 24
                 && id.bytes().all(|b| !b.is_ascii_lowercase())
                 && AWS_PREFIXES.split('|').any(|q| id[4..].starts_with(q));
+            // A prefix in the middle of a long random token (base64 of 32 or
+            // more characters with `ANPA` in it) is not an id: cutting there
+            // would leave the front of the token behind (FT-1351). The token
+            // goes whole by the rules below. A whole id (20 capitals and
+            // digits) is always cut as an id, also after a glued word, and so
+            // is any prefix that starts after a `/` or `=`; only this one
+            // match is skipped, a later id in the same run is judged on its
+            // own.
+            if m.start() >= run.1 {
+                run = token_run(&s, m.start(), depth);
+            }
+            let prev = m.start().checked_sub(1).map(|i| s.as_bytes()[i]);
+            if run.2
+                && !exact
+                && !doubled
+                && m.start() - run.0 >= 8
+                && prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+')
+            {
+                return Scan::Resume(m.start() + 1);
+            }
             if !exact && !doubled && !id.bytes().any(|b| b.is_ascii_digit()) {
                 return Scan::Resume(m.end());
             }
@@ -2537,7 +2543,13 @@ fn scrub_url_run(
     // goes too (`dotless`, `redis://<base64>/mypass@cache:6379`).
     let before_at = userinfo;
     let userinfo = userinfo && rest.is_empty();
-    if credential_like(first, userinfo, depth) {
+    // In front of an `@` and a host name with a dot the e-mail rule takes
+    // a token the old judge did not read as a secret whole, host name
+    // included (`<email>`); the newer random-token rule (`near_random`) does
+    // not pull it out of that rule, or the host name would show. Elsewhere
+    // (no `@`, or a host with no dot) nothing else would hide it.
+    let near = !before_at || dotless;
+    if credential_like(first, userinfo, near, depth) {
         *n += 1;
         let segs: Vec<&str> = rest.split('/').collect();
         let tail: Vec<&str> = segs
@@ -2558,7 +2570,7 @@ fn scrub_url_run(
     if !first.is_empty()
         && !rest.is_empty()
         && !path_like(run)
-        && (looks_secret(run) || hides_secret(run, depth))
+        && (judge(run, true, near) || hides_secret(run, depth))
     {
         *n += 1;
         return Some("<secret>".to_string());
@@ -2567,11 +2579,11 @@ fn scrub_url_run(
 }
 
 /// Is the host or user part of a URL a credential rather than a name?
-fn credential_like(seg: &str, userinfo: bool, depth: u8) -> bool {
+fn credential_like(seg: &str, userinfo: bool, near: bool, depth: u8) -> bool {
     if seg.len() < 8 {
         return false;
     }
-    if looks_secret(seg) || hides_secret(seg, depth) {
+    if judge(seg, true, near) || hides_secret(seg, depth) {
         return true;
     }
     // `+` and `=` padding never appear in a host name.
@@ -3189,7 +3201,7 @@ fn joined_secret(carry: &str, head: &str) -> bool {
     // digits (`AKIA` + 16 characters, then more of the same token).
     let id_start = AWS_PREFIXES.split('|').any(|p| carry.starts_with(p))
         && head.bytes().all(|b| b.is_ascii_alphanumeric());
-    (id_start || !judge(carry, false)) && (looks_secret(&joined) || partial_secret(&joined))
+    (id_start || !judge(carry, false, false)) && (looks_secret(&joined) || partial_secret(&joined))
 }
 
 /// Does the start of a line read as the rest of a token cut at the end of
@@ -3407,12 +3419,12 @@ const MAX_IDENT_RUNS: f64 = 0.45;
 /// character. A random 34 to 40 character token has a few word-like runs and
 /// about 0.4 class changes, just under the identifier limit
 /// (`MAX_IDENT_RUNS`); a real identifier of that length is mostly words.
-fn random_long(tok: &str, wide: bool) -> bool {
+fn random_long(tok: &str, wide: bool, near: bool) -> bool {
     (tok.len() >= 32
         && wordiness(tok) < 0.45
         && entropy(tok) >= 4.4
         && class_runs(tok) >= MIN_RANDOM_RUNS)
-        || (wide && tok.len() >= 32 && near_random(tok))
+        || (wide && near && tok.len() >= 32 && near_random(tok))
         || (wide && very_random(tok))
 }
 
@@ -3506,14 +3518,15 @@ const MIN_RANDOM_RUNS: f64 = 0.35;
 ///   entropy is near what a random token of that length has
 ///   (at least `min(4.0, log2(len) - 0.9)` bits per character).
 pub fn looks_secret(tok: &str) -> bool {
-    judge(tok, true)
+    judge(tok, true, true)
 }
 
-/// [`looks_secret`], with or without [`very_random`] (`wide`). The check that
+/// [`looks_secret`], with or without [`very_random`] (`wide`) and
+/// [`near_random`] (`near`; off for a URL user part the e-mail rule takes). The check that
 /// a carried line end is no secret on its own (`joined_secret`) asks for the
 /// narrow judge it always asked: a wider one there would keep the start of
 /// the next line visible that the join used to take.
-fn judge(tok: &str, wide: bool) -> bool {
+fn judge(tok: &str, wide: bool, near: bool) -> bool {
     if tok.len() < 20 || patterns().uuid.is_match(tok) {
         return false;
     }
@@ -3537,11 +3550,11 @@ fn judge(tok: &str, wide: bool) -> bool {
     if core.contains(['-', '_'])
         && core
             .split(['-', '_'])
-            .any(|part| part.len() >= 20 && part.len() < core.len() && judge(part, wide))
+            .any(|part| part.len() >= 20 && part.len() < core.len() && judge(part, wide, near))
     {
         return true;
     }
-    if (identifier_like(core) && !random_long(core, wide)) || dashed_name(core) {
+    if (identifier_like(core) && !random_long(core, wide, near)) || dashed_name(core) {
         return false;
     }
     let len = core.len() as f64;
