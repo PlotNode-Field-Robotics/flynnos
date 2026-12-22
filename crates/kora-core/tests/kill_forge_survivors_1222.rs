@@ -109,7 +109,7 @@ fn held_back(p: &Planner, device: &str, now_ms: i64) -> bool {
         .suppressed
         .iter()
         .any(|s| matches!(&s.reason, SuppressReason::Superseded { by } if by == "cover"));
-    assert_eq!(held, out.plans.is_empty(), "{:?}", out);
+    assert_eq!(held, out.plans.is_empty(), "{out:?}");
     held
 }
 
