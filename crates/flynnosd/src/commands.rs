@@ -201,7 +201,10 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             Ok(0)
         }
         Command::Status => status(&context(cli)?),
-        Command::Export { file } => export(&context(cli)?, file),
+        Command::Export {
+            file,
+            despite_checkpoints,
+        } => export(&context(cli)?, file, *despite_checkpoints),
         Command::Import { file, sha256 } => import(&context(cli)?, file, sha256.as_deref()),
         Command::Grants(g) => crate::grants::run(&context(cli)?, g),
         Command::Secrets(s) => crate::secrets::run(&context(cli)?, s),
@@ -361,7 +364,17 @@ fn abs_parent_dir(p: &Path) -> &Path {
     p.parent().unwrap_or(Path::new("/"))
 }
 
-fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
+/// What to do when `export` refuses over the checkpoints.
+const CHECKPOINT_REMEDIES: &str = "\
+what to do:
+  - history or checkpoints damaged or deleted: restore the newest good backup
+  - new or just imported box: run `flynnosd sextant keygen` if it has no card key, move the
+    `checkpoints` folder out of the data dir (keep it), then restart the service: it signs a
+    new checkpoint within seconds
+  - to save what is here first: run export again with --despite-checkpoint-failure; that
+    archive is not vouched for, so keep it apart from the good ones";
+
+fn export(ctx: &Ctx, file: &Path, despite_checkpoints: bool) -> Result<u8, String> {
     logging::init(
         logging::Level::Info,
         logging::Format::Text,
@@ -397,11 +410,22 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
     if checked.is_some() || crate::custody::dir(data).exists() {
         let ws = crate::verify::witnesses(data, &ctx.config.sextant.card_key);
         let report = crate::verify::verify_history(data, &ws);
-        if !report.ok() {
+        let problems = report.problems.join("\n  ");
+        // No flag gets past a history that is missing or does not replay.
+        if report.chain.is_none() {
             return Err(format!(
-                "the history does not agree with its signed checkpoints, so nothing was exported (`flynnosd verify` shows the whole check):\n  {}",
-                report.problems.join("\n  ")
+                "the history cannot be read, so nothing was exported:\n  {problems}"
             ));
+        }
+        if !report.ok() {
+            if !despite_checkpoints {
+                return Err(format!(
+                    "the signed checkpoints do not vouch for this history, so nothing was exported:\n  {problems}\n{CHECKPOINT_REMEDIES}"
+                ));
+            }
+            eprintln!(
+                "WARNING: exporting despite checkpoint problems:\n  {problems}\nWARNING: this archive is NOT vouched for. Its history may be cut short or rewritten. Keep it apart from your good backups and do not replace one with it."
+            );
         }
     }
     match checked {

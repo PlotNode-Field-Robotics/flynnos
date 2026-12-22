@@ -374,24 +374,61 @@ fn export_refuses_a_history_cut_short_or_stripped_of_its_checkpoints() {
     let full = fs::read(&store).unwrap();
     assert!(full.starts_with(&short) && full.len() > short.len());
 
-    let export = |name: &str| {
+    let export_with = |name: &str, flags: &[&str]| {
         let out = b.root.join(name);
-        let o = b.run(&["export", out.to_str().unwrap()]);
+        let mut args = vec!["export", out.to_str().unwrap()];
+        args.extend(flags);
+        let o = b.run(&args);
         (o.status.code(), text(&o), out.exists())
     };
+    let export = |name: &str| export_with(name, &[]);
+    let despite = |name: &str| export_with(name, &["--despite-checkpoint-failure"]);
     let (code, said, made) = export("good.flynnosx");
     assert!(code == Some(0) && made, "{said}");
+    // with nothing wrong the flag changes nothing and warns of nothing
+    let (code, said, made) = despite("good-flag.flynnosx");
+    assert!(
+        code == Some(0) && made && !said.contains("WARNING"),
+        "{said}"
+    );
 
     fs::write(&store, &short).unwrap();
     let (code, said, made) = export("cut.flynnosx");
     assert!(code == Some(1) && !made, "{said}");
     assert!(said.contains("history cut short?"), "{said}");
+    // the refusal says what to do
+    for hint in ["--despite-checkpoint-failure", "sextant keygen", "restore"] {
+        assert!(said.contains(hint), "{hint} missing in: {said}");
+    }
+    // told to, it copies what is there, and says what is wrong with it
+    let (code, said, made) = despite("cut-flag.flynnosx");
+    assert!(code == Some(0) && made, "{said}");
+    assert!(said.contains("history cut short?"), "{said}");
+    assert!(said.contains("NOT vouched for"), "{said}");
 
     fs::remove_dir_all(&ckpts).unwrap();
     let (code, said, made) = export("stripped.flynnosx");
     assert!(code == Some(1) && !made, "{said}");
     assert!(said.contains("there is no checkpoint, but"), "{said}");
     assert_eq!(b.run(&["verify"]).status.code(), Some(1));
+    let (code, said, made) = despite("stripped-flag.flynnosx");
+    assert!(code == Some(0) && made, "{said}");
+    assert!(said.contains("NOT vouched for"), "{said}");
+
+    // the flag never gets a history through that does not replay: cut in the
+    // middle of a record, altered, or gone with only checkpoints left
+    fs::write(&store, &full[..full.len() - 3]).unwrap();
+    let (code, said, made) = despite("torn.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+    let mut altered = full.clone();
+    altered[30] ^= 0xff;
+    fs::write(&store, altered).unwrap();
+    let (code, said, made) = despite("altered.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
+    fs::remove_file(&store).unwrap();
+    fs::create_dir_all(&ckpts).unwrap();
+    let (code, said, made) = despite("gone.flynnosx");
+    assert!(code == Some(1) && !made, "{said}");
 }
 
 #[test]

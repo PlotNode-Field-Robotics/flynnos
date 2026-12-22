@@ -16,15 +16,15 @@ Read this first: the archive does not hold everything. Never copied are the `sec
 ## Commands
 
 ### flynnosd export
-<!-- gem: cli/flynnosd export | 5d9159f213bfa4ea -->
+<!-- gem: cli/flynnosd export | 0fd530f1a67f0684 -->
 
-Use: `flynnosd export FILE`
+Use: `flynnosd export FILE [--despite-checkpoint-failure]`
 
 Copies the data folder into one archive file, checks the ledger first, then reads the archive back to prove it is whole.
 
 Changes: writes one new file. The data folder is not changed.
 
-It refuses when the file already exists (it never overwrites), when the file would be inside the data folder, when the service is running, and when the folder holds an unfinished import. It first checks the ledger and compares it with the signed checkpoints, as `verify` does, and prints `store verified: N records`. If a checkpoint disagrees, or checkpoints are missing where there should be some, it exports nothing and lists each problem: a history cut short looks whole on its own, and copying it would push out the good copies. It writes to `FILE.part`, reads that back, and only then renames it to FILE, so a failed export leaves no half file under the real name. The file is private to your user (mode 0600). On success it prints how many files and bytes it packed and a `sha256` line: write that down, because `import --sha256` can use it to catch a damaged copy.
+It refuses when the file already exists (it never overwrites), when the file would be inside the data folder, when the service is running, and when the folder holds an unfinished import. It first checks the ledger and compares it with the signed checkpoints, as `verify` does, and prints `store verified: N records`. If a checkpoint disagrees, or checkpoints are missing where there should be some, it exports nothing and lists each problem: a history cut short looks whole on its own, and copying it would push out the good copies. It also prints what to do. `--despite-checkpoint-failure` makes a rescue copy anyway. It writes to `FILE.part`, reads that back, and only then renames it to FILE, so a failed export leaves no half file under the real name. The file is private to your user (mode 0600). On success it prints how many files and bytes it packed and a `sha256` line: write that down, because `import --sha256` can use it to catch a damaged copy.
 
 ```
 flynnosd export /backups/flynnos-2026-12-13.flynnosx
@@ -88,6 +88,17 @@ result: ok
 Tampering, disk rot and a bad restore all look the same from here, a record or blob that no longer matches its hash, so one nightly run catches all three. A rewritten or cut history shows as `witness checkpoints: FAILED` with a `problem:` line naming the checkpoint file (`history rewritten?` or `history cut short?`). The service also stops signing new checkpoints on top of such a chain and logs why.
 
 ## Options
+
+### flynnosd --despite-checkpoint-failure
+<!-- gem: cli/flynnosd --despite-checkpoint-failure | 3e228e7a0e2c374f -->
+
+Use: `--despite-checkpoint-failure`: export a rescue copy although the signed checkpoints are missing or disagree; the archive is not vouched for
+
+Belongs to `flynnosd export`. Makes a copy although the signed checkpoints are missing, damaged or disagree with the history, which export otherwise refuses. Use it by hand to save what is on a damaged box before you repair or restore it; never put it in a nightly job. It prints every checkpoint problem and a warning that the archive is not vouched for: its history may be cut short or rewritten, so keep it apart from your good backups. The history itself must still replay. A broken, half-written or missing store is refused with the flag too. Any other command refuses the flag.
+
+```
+flynnosd export /backups/rescue-2026-12-13.flynnosx --despite-checkpoint-failure
+```
 
 ### flynnosd --sha256
 <!-- gem: cli/flynnosd --sha256 | c99e354a3dd1cfc6 -->

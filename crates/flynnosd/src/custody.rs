@@ -56,11 +56,16 @@
 //!   are not in this folder, so deleting it does not remove them. With no
 //!   card key ever made, holding no checkpoint is the normal state.
 //!
-//! Honest limit: deleting the card key as well as this folder looks like a
-//! box that never had a key, and whoever has root on the box can rewrite the
-//! chain, the files and re-sign with the key. These checkpoints catch a bug, a bad restore or
-//! an agent that edits the store; copies root cannot reach (FT-203) catch
-//! the rest.
+//! Honest limit: that newer checkpoints existed is known only from the
+//! `checkpoint` copy. Without any key, someone with file access can delete
+//! the newest `.ckpt`, copy an older one over `checkpoint` and cut the chain
+//! to match: `verify` and `export` then pass. The two-day rule only catches
+//! records left uncovered, not records cut away. Deleting the card key as
+//! well as this folder looks like a box that never had a key, and whoever
+//! has root on the box can rewrite the chain, the files and re-sign with the
+//! key. These checkpoints catch a bug, a bad restore or an agent that edits
+//! the store; closing the rest needs an outside witness, a copy of the head
+//! that person cannot reach (FT-203).
 
 use crate::logging;
 use crate::tlog::{self, Checkpoint, Tree, Vkey};
