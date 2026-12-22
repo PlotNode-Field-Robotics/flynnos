@@ -963,14 +963,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "flynnos-channel"
-version = "0.1.0"
-dependencies = [
- "flynnos-copy",
- "serde_json",
-]
-
-[[package]]
 name = "flynnos-codex"
 version = "0.1.0"
 dependencies = [
@@ -1504,7 +1496,6 @@ dependencies = [
  "flynnos-anchor",
  "flynnos-assets",
  "flynnos-bridge",
- "flynnos-channel",
  "flynnos-codex",
  "flynnos-config",
  "flynnos-copy",
