@@ -832,11 +832,11 @@ fn to_show(
     while !text.is_char_boundary(at) {
         at += 1;
     }
-    // a mask is shown whole or not at all
+    // a mask is shown whole or not at all, and never more than `want`
     if let Some(back) =
         (1..MASK.len().min(at + 1)).find(|b| text.as_bytes()[at - b..].starts_with(MASK.as_bytes()))
     {
-        at -= back;
+        at += MASK.len() - back;
     }
     let text = text.split_off(at);
     let n = text.len();
@@ -1234,7 +1234,7 @@ boot() {"#;
         let r = here("cutsecret").with_secrets(Arc::new(Holds));
         // far more than one answer carries, and the cut is inside the value
         let cmd = format!("seq 1 9000; printf 'pw={SECRET} end\\n'");
-        let o = r.start(&machine(), 0, "J-1", &cmd, 20, 60, 12).unwrap();
+        let o = r.start(&machine(), 0, "J-1", &cmd, 20, 60, 13).unwrap();
         assert_eq!(o.state, JobState::Done);
         assert_eq!(o.stdout, "[masked] end\n");
         assert!(o.stdout_bytes > o.stdout_shown);
@@ -1263,6 +1263,7 @@ boot() {"#;
             // the look back reaches the start, or only a little further
             for sent in [out.len(), want, want + 5] {
                 let s = shows(&out, want, sent, true);
+                assert!(s.len() <= want, "want {want}, sent {sent}: {s:?}");
                 for p in parts {
                     assert!(!s.contains(p), "want {want}, sent {sent}: {s:?}");
                 }
