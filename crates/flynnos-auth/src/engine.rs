@@ -325,6 +325,58 @@ fn source_blocked(st: &State, addr: &str) -> bool {
     st.sources.iter().any(|s| s.addr == addr && s.blocked)
 }
 
+/// The network a source key belongs to, for telling who is busiest: the /48 of
+/// an IPv6 /64 (one customer is often handed a whole /48), else the key itself.
+fn network(source: &str) -> String {
+    match source
+        .strip_suffix("/64")
+        .and_then(|a| a.parse::<std::net::Ipv6Addr>().ok())
+    {
+        Some(a) => {
+            let s = a.segments();
+            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+        }
+        None => source.to_string(),
+    }
+}
+
+/// Make room for one more consent request from `source` (FT-1515). A source at
+/// its own limit loses its own oldest. When all slots are taken, the busiest
+/// network loses its oldest; on a tie the asking network pays before a
+/// stranger does, so nobody pushes others out by asking again. A request the
+/// owner approved from the shell is never dropped.
+fn make_room(st: &mut State, source: &str) {
+    let waiting: Vec<usize> = (0..st.consents.len())
+        .filter(|&i| st.consents[i].local_approval.is_none())
+        .collect();
+    let own: Vec<usize> = waiting
+        .iter()
+        .copied()
+        .filter(|&i| st.consents[i].source == source)
+        .collect();
+    // new requests go on the end, so the first index is the oldest
+    let victim = if own.len() >= MAX_OPEN_CONSENTS_PER_SOURCE {
+        own.first().copied()
+    } else if st.consents.len() >= MAX_OPEN_CONSENTS {
+        let mine = network(source);
+        let nets: Vec<(usize, String)> = waiting
+            .iter()
+            .map(|&i| (i, network(&st.consents[i].source)))
+            .collect();
+        nets.iter()
+            .max_by_key(|(i, n)| {
+                let open = nets.iter().filter(|(_, m)| m == n).count();
+                (open, *n == mine, std::cmp::Reverse(*i))
+            })
+            .map(|(i, _)| *i)
+    } else {
+        None
+    };
+    if let Some(i) = victim {
+        st.consents.remove(i);
+    }
+}
+
 /// Revoke one live grant (no config needed: `flynnosd grants revoke`).
 pub fn revoke_grant(st: &mut State, id: &str, reason: &str, now: i64) -> bool {
     match st.grants.iter().position(|g| g.id == id && g.live()) {
@@ -509,8 +561,11 @@ impl Engine {
         if source_blocked(st, source) {
             return Err(AuthorizeError::SourceBlocked);
         }
-        // the global limit first: a refused request costs no source entry
-        if st.consents.len() >= MAX_OPEN_CONSENTS {
+        // full of requests the owner approved from the shell: none may go.
+        // Checked first: a refused request costs no source entry
+        if st.consents.len() >= MAX_OPEN_CONSENTS
+            && st.consents.iter().all(|c| c.local_approval.is_some())
+        {
             return Err(self.err_redirect(
                 &c.redirect_uri,
                 c.oauth_state.as_deref(),
@@ -528,6 +583,8 @@ impl Engine {
             s.blocked = true;
             return Err(AuthorizeError::SourceBlocked);
         }
+        // after the source's own limits: a blocked source drops nobody
+        make_room(st, source);
         let cookie = secret::new_secret(rng, secret::COOKIE);
         let o = Opened {
             id: secret::new_id(rng, 16),

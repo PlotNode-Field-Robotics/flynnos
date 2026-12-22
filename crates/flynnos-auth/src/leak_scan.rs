@@ -73,6 +73,45 @@ pub fn scan_json(v: &Value) -> Vec<String> {
     out
 }
 
+/// What a page shows in place of a string [`mask_json`] took out.
+pub const HIDDEN: &str = "[hidden]";
+
+/// Replace every token-shaped string value or key with [`HIDDEN`], so one bad
+/// field cannot take a whole page down. Returns where they were, as
+/// [`scan_json`] writes paths; a masked key is masked in its path too, so the
+/// paths are safe to log.
+pub fn mask_json(v: &mut Value) -> Vec<String> {
+    fn walk(v: &mut Value, path: &str, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if token_shaped(s) => {
+                *s = HIDDEN.to_string();
+                out.push(path.to_string());
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter_mut().enumerate() {
+                    walk(x, &format!("{path}[{i}]"), out);
+                }
+            }
+            Value::Object(m) => {
+                let bad: Vec<String> = m.keys().filter(|k| token_shaped(k)).cloned().collect();
+                for k in bad {
+                    if let Some(x) = m.remove(&k) {
+                        m.insert(HIDDEN.to_string(), x);
+                    }
+                    out.push(format!("{path}.{HIDDEN}"));
+                }
+                for (k, x) in m.iter_mut() {
+                    walk(x, &format!("{path}.{k}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, "$", &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +145,22 @@ mod tests {
         let v = json!({"a": [{"ok": "fine"}, {"bad": format!("fos_rt_{}", "Z".repeat(43))}]});
         assert_eq!(scan_json(&v), vec!["$.a[1].bad".to_string()]);
         assert!(scan_json(&json!({"n": 1, "s": "text"})).is_empty());
+    }
+
+    #[test]
+    fn masking_hides_token_shaped_values_and_keys_and_keeps_the_rest() {
+        let secret = format!("fos_rt_{}", "Z".repeat(43));
+        let mut v = json!({"a": [{"ok": "fine"}, {"bad": secret}], "n": 1});
+        v[secret.as_str()] = json!({"inner": secret});
+        let paths = mask_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"a": [{"ok": "fine"}, {"bad": HIDDEN}], "n": 1, HIDDEN: {"inner": HIDDEN}})
+        );
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(paths.contains(&"$.a[1].bad".to_string()));
+        assert!(paths.iter().all(|p| !p.contains(&secret)), "{paths:?}");
+        assert!(scan_json(&v).is_empty());
+        assert!(mask_json(&mut v).is_empty(), "nothing left to mask");
     }
 }

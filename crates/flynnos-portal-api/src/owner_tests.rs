@@ -6,7 +6,7 @@ use crate::test_support::{Rig, T0, phone, post, rq, send};
 use crate::{CommandEnvelope, CommandReply, Commands, OwnerPlanned, router};
 use axum::Router;
 use axum::body::Body;
-use flynnos_auth::portal_session::{Principal, Role, STEP_UP_TTL_MS, Stamp, StepUp};
+use flynnos_auth::portal_session::{DAY_MS, Principal, Role, STEP_UP_TTL_MS, Stamp, StepUp};
 use flynnos_webauthn::b64;
 use flynnos_webauthn::synth::Authenticator;
 use http::StatusCode;
@@ -86,8 +86,22 @@ impl Commands for Runner {
             .map(|p| p.1.clone())
     }
 
-    fn owner_apply(&self, who: &Stamp, proof: StepUp, plan_id: &str, _key: &str) -> CommandReply {
+    fn owner_apply(
+        &self,
+        who: &Stamp,
+        proof: StepUp,
+        plan_id: &str,
+        _key: &str,
+        auth_now: i64,
+    ) -> CommandReply {
         assert_eq!(proof.session_id(), session_of(who));
+        // as the real runner does
+        if !proof.fresh(auth_now) {
+            return CommandReply {
+                status: StatusCode::FORBIDDEN,
+                body: json!({"error": "not_permitted"}),
+            };
+        }
         self.0.lock().unwrap().applied.push((
             plan_id.to_string(),
             proof.session_id().to_string(),
@@ -207,6 +221,21 @@ async fn a_fresh_passkey_check_runs_the_planned_action_as_the_owner() {
         )]
     );
     assert!(s.rig.audit_has("step_up session="));
+}
+
+#[tokio::test]
+async fn a_step_up_still_applies_after_the_clock_jumped_ahead_and_back() {
+    let mut s = setup().await;
+    s.rig.advance(DAY_MS);
+    s.rig.auth.now_ms();
+    s.rig.advance(-DAY_MS);
+    let opts = s.begin("AS-1").await;
+    let body = finish_body("pl-1", &opts, &mut s.phone, &s.rig);
+    let r = s.finish(&body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(s.applied(), 1);
+    // stamped on the sign-in clock, a day ahead of the wall clock
+    assert_eq!(s.runner.0.lock().unwrap().applied[0].4, T0 + DAY_MS);
 }
 
 #[tokio::test]

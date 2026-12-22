@@ -3,12 +3,13 @@
 //! cap, the X-Forwarded-For handling and the stamp of a Portal write.
 
 use crate::test_support::{
-    COOKIE, HOST, ORIGIN, Rig, T0, get, laptop, phone, post, read_until, rq, send,
+    COOKIE, HOST, ORIGIN, Rig, T0, challenge_of, get, laptop, phone, post, read_until, rq, send,
 };
 use crate::{ApiState, CommandEnvelope, CommandReply, Commands, PeerAddr, router};
 use axum::body::Body;
 use flynnos_auth::portal_session::{DAY_MS, LinkKind, Principal, Role, Stamp};
-use flynnos_webauthn::synth::Authenticator;
+use flynnos_webauthn::b64;
+use flynnos_webauthn::synth::{Authenticator, Fmt};
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::net::IpAddr;
@@ -658,6 +659,123 @@ async fn the_clock_stepping_back_does_not_age_or_revive_anything() {
             .status,
         StatusCode::OK
     );
+}
+
+/// The wall clock jumps a day ahead and is put right.
+fn jump_a_day_ahead_and_back(rig: &Rig) {
+    rig.advance(DAY_MS);
+    rig.auth.now_ms();
+    rig.advance(-DAY_MS);
+}
+
+fn let_time_pass(rig: &Rig, ms: i64) {
+    rig.advance(ms);
+    rig.mono.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_sign_in_challenge_still_expires_after_the_clock_jumped_ahead_and_back() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    rig.first_session(&app, &a).await;
+    jump_a_day_ahead_and_back(&rig);
+    let late = rig.signin_body(&app, &mut a).await;
+    let_time_pass(&rig, 10 * 60 * 1000);
+    let r = send(&app, post("/api/v1/auth/signin/finish", &late, None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    // a prompt answer is still accepted
+    let r = rig.signin(&app, &mut a, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn an_idle_session_still_ends_after_the_clock_jumped_ahead_and_back() {
+    let rig = Rig::new();
+    let app = rig.app();
+    jump_a_day_ahead_and_back(&rig);
+    let c = rig.first_session(&app, &phone()).await;
+    // the wall clock is stuck in the past from here on: only real time passes
+    rig.mono
+        .fetch_add(30 * DAY_MS + 1000, std::sync::atomic::Ordering::SeqCst);
+    let r = send(&app, get("/api/v1/auth/security", Some(&c))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn portal_time_never_goes_back_and_never_stands_still() {
+    let rig = Rig::new();
+    assert_eq!(rig.auth.now_ms(), T0);
+    jump_a_day_ahead_and_back(&rig);
+    let high = rig.auth.now_ms();
+    assert_eq!(high, T0 + DAY_MS);
+    let_time_pass(&rig, 1);
+    assert_eq!(rig.auth.now_ms(), high + 1);
+    // back a year: time still moves on by what really passed
+    rig.advance(-365 * DAY_MS);
+    let_time_pass(&rig, 5000);
+    assert_eq!(rig.auth.now_ms(), high + 5001);
+    // the wall clock ahead again: it leads
+    rig.advance(400 * DAY_MS);
+    assert_eq!(rig.auth.now_ms(), T0 + 35 * DAY_MS + 5001);
+}
+
+// ------------------------------------------------------ odd labels (FT-1513)
+
+#[tokio::test]
+async fn a_token_shaped_passkey_name_is_refused_and_the_security_page_still_works() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let c = rig.first_session(&app, &a).await;
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    let begin = "/api/v1/auth/passkeys/add/begin";
+    let opts = send(&app, post(begin, &json!({}), Some(&c))).await.json();
+    let new = laptop().register(&rig.rp, &challenge_of(&opts), Fmt::None);
+    let r = send(
+        &app,
+        post(
+            "/api/v1/auth/passkeys/add/finish",
+            &json!({
+                "challenge_id": opts["challenge_id"],
+                "client_data_json": b64::encode(&new.client_data_json),
+                "attestation_object": b64::encode(&new.attestation_object),
+                "label": "Work-iPhone-17-Pro-Max-spare-passkey",
+            }),
+            Some(&c),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.json()["error"], "bad_label");
+    let sec = send(&app, get("/api/v1/auth/security", Some(&c))).await;
+    assert_eq!(sec.status, StatusCode::OK, "{}", sec.body);
+    assert_eq!(sec.json()["passkeys"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_token_shaped_name_already_stored_is_hidden_and_the_lists_still_open() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    let name = "Work-iPhone-17-Pro-Max-spare-passkey";
+    // stored before such names were refused
+    flynnos_auth::portal_session::PortalStore::new(rig.auth_dir.clone())
+        .update(|st| st.passkeys[0].label = name.into())
+        .unwrap();
+    for list in ["security", "passkeys", "sessions"] {
+        let r = send(&app, get(&format!("/api/v1/auth/{list}"), Some(&c))).await;
+        assert_eq!(r.status, StatusCode::OK, "{list}: {}", r.body);
+        assert!(!r.body.contains(name), "{list}: {}", r.body);
+        assert!(r.body.contains("[hidden]"), "{list}: {}", r.body);
+    }
+    // the row keeps the id a revoke needs, and the log says where, not what
+    let v = send(&app, get("/api/v1/auth/passkeys", Some(&c)))
+        .await
+        .json();
+    assert!(!v["passkeys"][0]["id"].as_str().unwrap().is_empty());
+    assert!(rig.audit_has("list_field_hidden $.passkeys[0].label"));
+    assert!(!rig.audit_has(name));
 }
 
 // ---------------------------------------------------------------- CSRF

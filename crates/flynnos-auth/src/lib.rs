@@ -51,8 +51,12 @@ pub const CODE_TTL_MS: i64 = 60 * 1000;
 pub const CONSENT_TTL_MS: i64 = 5 * 60 * 1000;
 /// Wrong PINs one consent request may take before it dies.
 pub const CONSENT_TRIES: u32 = 5;
-/// Consent requests open at once, at most.
-pub const MAX_OPEN_CONSENTS: usize = 3;
+/// Consent requests open at once, at most. When full, a new one takes the
+/// place of the busiest network's oldest, so strangers cannot use them all up.
+pub const MAX_OPEN_CONSENTS: usize = 64;
+/// Consent requests one source address may have open; one more replaces its
+/// own oldest.
+pub const MAX_OPEN_CONSENTS_PER_SOURCE: usize = 2;
 /// The previous refresh token may be reused this long after a rotation...
 pub const REFRESH_GRACE_MS: i64 = 30 * 1000;
 /// ...and at most this many times (a client retrying after a lost response).
