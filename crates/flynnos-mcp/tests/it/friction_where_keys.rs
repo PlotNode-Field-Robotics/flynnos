@@ -55,3 +55,52 @@ fn an_unknown_where_key_is_answered_short() {
     assert!(fix.contains("get @kinds"), "{sc}");
     assert!(fix.len() < 400, "{fix}");
 }
+
+/// FT-1585: `{"status":{}}` held for every item, so a bulk op with it got
+/// round the `"all":true` guard.
+#[test]
+fn an_empty_operator_object_is_refused_by_where_and_find() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    a.make_item(
+        "task",
+        json!({"title":"alpha","status":"todo"}),
+        "k-wk-0004",
+    );
+    for key in ["status", "link"] {
+        let mut filter = serde_json::Map::new();
+        filter.insert(key.into(), json!({}));
+        let (sc, err) = a.call(
+            "plan",
+            json!({"ops":[{"op":"void","where":{"filter": filter.clone()}}]}),
+        );
+        assert!(err, "{sc}");
+        assert!(sc.to_string().contains("invalid_argument"), "{sc}");
+        assert!(
+            sc.to_string()
+                .contains(&format!("/ops/0/where/filter/{key}")),
+            "{sc}"
+        );
+        let r = a.ok("find", json!({"queries":[{"filter": filter}]}));
+        let e = &r["results"][0]["error"];
+        assert_eq!(e["code"], "invalid_argument", "{r}");
+        assert!(e.to_string().contains(&format!("/filter/{key}")), "{r}");
+    }
+}
+
+/// FT-1466: the unknown-operator message names every operator that works.
+#[test]
+fn an_unknown_find_operator_lists_the_length_operators_too() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let r = a.ok(
+        "find",
+        json!({"queries":[{"filter":{"title":{"_like":"x"}}}]}),
+    );
+    let e = r["results"][0]["error"].to_string();
+    for op in [
+        "eq", "ne", "in", "lt", "lte", "gt", "gte", "exists", "contains", "len_gt", "len_lt",
+    ] {
+        assert!(e.contains(op), "{op} is not named: {e}");
+    }
+}

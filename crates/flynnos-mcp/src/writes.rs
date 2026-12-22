@@ -846,7 +846,7 @@ where
                 Err(f) => self.failure(op, f, None, None),
             };
         }
-        if let Some(r) = self.open_pr_cap_refusal(&ids) {
+        if let Some(r) = self.open_pr_cap_refusal(&ids, &actor.agent) {
             return r;
         }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
@@ -931,8 +931,10 @@ where
     /// above zero, a new claim on a build ticket is refused while PERISCOPE
     /// sees more than N open pull requests, so work stops piling up
     /// unmerged. Off (0) by default, and off when PERISCOPE is not set up or
-    /// its state cannot be read. Claims on other kinds and renewals pass.
-    fn open_pr_cap_refusal(&self, ids: &[u64]) -> Option<CallToolResult> {
+    /// its state cannot be read. Claims on other kinds and renewals pass, and
+    /// so does a build `agent` already holds: it is not new work, and a retry
+    /// of the claim that took it must get its token back (FT-1466).
+    fn open_pr_cap_refusal(&self, ids: &[u64], agent: &str) -> Option<CallToolResult> {
         let cap = u64::from(self.brief_cfg.open_pr_cap);
         if cap == 0 {
             return None;
@@ -940,8 +942,11 @@ where
         let state = self.brief_cfg.periscope_state.as_deref()?;
         let (build, now) = self.store.read(|v, now| {
             (
-                ids.iter()
-                    .any(|i| v.items.get(i).is_some_and(|it| it.kind == "build")),
+                ids.iter().any(|i| {
+                    v.items.get(i).is_some_and(|it| it.kind == "build")
+                        && v.live_claim(*i, now)
+                            .is_none_or(|c| c.holder.agent != agent)
+                }),
                 now,
             )
         });
@@ -1485,7 +1490,8 @@ where
 
     /// A plan's `where` filters on `created` or `updated` as find does: a
     /// date or time becomes ms and a whole day the reader's own `_within`
-    /// (FT-890). `None` when no op filters on either.
+    /// (FT-890). `None` when no op filters on either. A bound on a date field
+    /// that find would refuse is refused here too (FT-1586).
     fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
         let Some(ops) = args["ops"].as_array() else {
             return Ok(None);
@@ -1501,6 +1507,15 @@ where
             else {
                 continue;
             };
+            // a date field takes only what find takes as a date (FT-1586);
+            // the value stays as sent, so the selection does not change
+            let kinds: Option<Vec<String>> = o["where"]["kinds"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            let dates = self.when_keys(kinds.as_deref(), f);
             for (k, w) in f {
                 let at = format!("/ops/{i}/where/filter/{k}");
                 if w.as_object()
@@ -1510,8 +1525,18 @@ where
                         argument: at,
                         code: "invalid_argument",
                         message:
-                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains"
+                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"
                                 .into(),
+                    });
+                    continue;
+                }
+                if dates.contains(k)
+                    && let Err(m) = crate::reads::norm_when(k, w, &self.cfg.time_zone)
+                {
+                    errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message: m,
                     });
                     continue;
                 }

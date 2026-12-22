@@ -705,3 +705,83 @@ fn the_open_pr_cap_survives_the_settings_file_and_spares_other_kinds() {
     assert!(r["data"]["claim"].is_string(), "{r}");
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// FT-1466: a claim on a build whose answer was lost is sent again after the
+/// pull requests passed the cap. It must get its token back, not a refusal.
+#[test]
+fn a_replayed_build_claim_is_not_refused_by_the_open_pr_cap() {
+    let data = tmp("pr-cap-replay");
+    let state = data.join("state.json");
+    let mut st = periscope_state();
+    std::fs::write(&state, st.to_string()).unwrap();
+    let f = BriefFile {
+        periscope_state: Some(state.clone()),
+        open_pr_cap: 1,
+        gate: GateMode::Off,
+        ..file()
+    };
+    let zone = HomeZone::default();
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).unwrap(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(10_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let c = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_brief_cfg(build(&f, None));
+    let who = Ident {
+        actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let call = |tool: &str, args: Value| {
+        c.call(tool, args.as_object().cloned(), &who)
+            .structured_content
+            .unwrap()
+    };
+    let p = call(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"build","fields":{"subject":"first"}},
+            {"op":"create","kind":"build","fields":{"subject":"second"}}
+        ]}),
+    );
+    let a = call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-rep-0001"}),
+    );
+    let ids = a["data"]["created_ids"].clone();
+    let claim = json!({"ids":[ids[0]],"ttl_s":600,"idempotency_key":"k-rep-0002"});
+    let first = call("claim", claim.clone());
+    assert!(first["data"]["token"].is_string(), "{first}");
+
+    let pr = |n: u64| {
+        json!({"pr": n, "title": "t", "author": "bot", "branch": format!("b-{n}"),
+               "draft": false, "updated": 9_000_000, "refs": []})
+    };
+    st["state"]["example/app"]["open_prs"] = json!([pr(4), pr(5), pr(6)]);
+    std::fs::write(&state, st.to_string()).unwrap();
+
+    let again = call("claim", claim);
+    assert_eq!(again["data"]["token"], first["data"]["token"], "{again}");
+    // new build work is still refused
+    let second = call(
+        "claim",
+        json!({"ids":[ids[1]],"ttl_s":600,"idempotency_key":"k-rep-0003"}),
+    );
+    assert_eq!(second["error"]["code"], "not_permitted", "{second}");
+    let _ = std::fs::remove_dir_all(&data);
+}
