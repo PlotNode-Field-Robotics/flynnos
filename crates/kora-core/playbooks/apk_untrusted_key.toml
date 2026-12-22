@@ -1,6 +1,6 @@
-# Starter playbook: apk_untrusted_key (Updates). FT-1171. Hand written. Never trusts a key by itself.
+# Starter playbook: apk_untrusted_key (Updates). FT-1171. Hand written. Never trusts a key by itself. Source is journal (FT-1383), see alpine_repo_unreachable.
 [playbook.apk_untrusted_key]
-match     = { source = "app", template = "*UNTRUSTED signature*" }
+match     = { source = "journal", template = "*UNTRUSTED signature*" }
 severity  = "high"
 explain   = "apk rejected a repository index because its signing key is not trusted: {message}"
 remedy    = ["record:apk_untrusted_key"]

@@ -1,6 +1,16 @@
 # Starter playbook: dpkg_interrupted (Updates). Design v2 section 4.
+# FT-1383: two sources, as reboot_needed. Tentacle's own check reads /var/lib/dpkg/updates only
+# every few hours; apt's own sentence ("dpkg was interrupted, you must manually run 'dpkg
+# --configure -a'") reaches it at once as a journal line. Only that sentence, only from the apt or
+# dpkg family's own identifiers, never from a container; the confirm check reads the dpkg state
+# itself before anything acts. Narrow widening of a trusted-source playbook, flagged for review.
 [playbook.dpkg_interrupted]
-match     = { source = "packages", template = "*dpkg was interrupted*" }
+match     = { source = ["packages", "journal"], any = [
+  { source = "packages", template = "*dpkg was interrupted*" },
+  { source = "journal", no_container = true, fields = { identifier = "apt*" }, words = ["dpkg was interrupted"] },
+  { source = "journal", no_container = true, fields = { identifier = "dpkg*" }, words = ["dpkg was interrupted"] },
+  { source = "journal", no_container = true, fields = { identifier = "unattended-upgr*" }, words = ["dpkg was interrupted"] },
+] }
 confirm   = ["dpkg_interrupted:yes"]
 severity  = "high"
 explain   = "A package install was left half finished."

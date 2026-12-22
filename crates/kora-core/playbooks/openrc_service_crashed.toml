@@ -1,6 +1,6 @@
-# Starter playbook: openrc_service_crashed (Services). FT-1171. Hand written.
+# Starter playbook: openrc_service_crashed (Services). FT-1171. Hand written. Source is journal (FT-1383), see alpine_repo_unreachable.
 [playbook.openrc_service_crashed]
-match     = { source = "app", template = "*status: crashed*" }
+match     = { source = "journal", template = "*status: crashed*" }
 severity  = "normal"
 explain   = "OpenRC says a service crashed: {message}"
 remedy    = ["record:openrc_service_crashed"]

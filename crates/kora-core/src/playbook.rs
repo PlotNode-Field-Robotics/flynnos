@@ -16,7 +16,8 @@
 //! mode      = "warn"
 //! ```
 //!
-//! **match** (all given parts must hold): `source`; `template`, a glob
+//! **match** (all given parts must hold): `source`, one name or a list
+//! (`["journal", "systemd"]`: any of them, FT-1383); `template`, a glob
 //! ([`crate::glob`]) on the scrubbed message (also tried on the line without a
 //! syslog, journal or dmesg prefix, see [`crate::logprefix`]); `unit` and `container` globs;
 //! `fields`, a table of globs on event fields; `device_role`, which must be
@@ -25,6 +26,27 @@
 //! event's count). Two negative parts exclude: `not_unit`, a glob the unit
 //! must not match (an event with no unit passes), and `not_device_role`, a
 //! role the device and the things the event is about must not have.
+//!
+//! `no_container = true` (FT-1383) refuses a line that came from a container;
+//! a tool's own words (dnf, apt) count only when no container wrote them.
+//!
+//! `min_count` is the count on the event Tentacle delivers: the first line of
+//! a burst is delivered alone (count 1), and the folded repeats follow as one
+//! event whose count is the number of repeats after the first (FT-1385). So
+//! `min_count = 2` means the line was seen at least three times. Tentacle's own
+//! planner and Kora's read the same number.
+//!
+//! `any` (FT-1384) is a list of further match tables: the parts around it are
+//! shared and the event must also match at least one entry (one level only).
+//! It lets one playbook name one problem as the different lines it arrives in.
+//!
+//! **Sources.** A playbook names the source Tentacle really gives the line,
+//! not the one a log file would suggest: a line systemd itself wrote about a
+//! unit is `systemd` (only when journald's own fields prove it, FT-1369), the
+//! kernel's is `kernel`, any other program's text (a service's output, syslog,
+//! a container's log) is `journal`, and `app` is Tentacle's own checks of apps
+//! and itself. `tests/playbook_sources.rs` in the tentacle crate keeps this
+//! table honest.
 //!
 //! **Words** (FT-1167, FT-1168) match meaning instead of exact wording:
 //! `words` is a list, every entry must be present in the message, and an
@@ -124,6 +146,9 @@ pub const CHECKS: &[&str] = &[
     "fs_errors",
     "unit_failed",
     "unit_active",
+    // `unit_restarts_above:<unit>:<n>` holds when the unit was restarted at
+    // least n times (>= n) within the last 10 minutes; not the lifetime
+    // NRestarts, which a unit that ran for weeks would carry forever (FT-1367).
     "unit_restarts_above",
     "timer_missed",
     "container_unhealthy",
@@ -348,8 +373,8 @@ pub fn parse_step(s: &str, allowed: &[&str], what: &str) -> Result<StepTemplate,
 /// When this playbook applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Match {
-    /// The source, if it must be one.
-    pub source: Option<Source>,
+    /// The sources the event may come from (FT-1383); empty means any.
+    pub sources: Vec<Source>,
     /// A glob on the scrubbed message.
     pub template: Option<String>,
     /// Words every one of which must be in the message (lower case; each
@@ -361,6 +386,9 @@ pub struct Match {
     pub unit: Option<String>,
     /// A glob on the container.
     pub container: Option<String>,
+    /// The line must not come from a container (FT-1383): a container's own
+    /// log can say anything, so a tool's own words are only believed outside.
+    pub no_container: bool,
     /// Globs on fields (see [`Event::field`]).
     pub fields: BTreeMap<String, String>,
     /// A role the device (or the thing it is about) must have.
@@ -373,13 +401,16 @@ pub struct Match {
     pub min_severity: Option<Severity>,
     /// The least count (for bursts).
     pub min_count: Option<u64>,
+    /// When not empty, the event must also match at least one of these
+    /// (FT-1384): the parts above are shared, each entry adds its own.
+    pub any: Vec<Match>,
 }
 
 impl Match {
     /// Does the event match? `roles` are the roles the caller knows for
     /// the device and the things the event is about.
     pub fn matches(&self, e: &Event, roles: &BTreeSet<String>) -> bool {
-        if self.source.is_some_and(|s| s != e.source) {
+        if !self.sources.is_empty() && !self.sources.contains(&e.source) {
             return false;
         }
         if let Some(sev) = self.min_severity
@@ -407,6 +438,9 @@ impl Match {
         {
             return false;
         }
+        if self.no_container && e.container.is_some() {
+            return false;
+        }
         let glob_on = |pat: &Option<String>, val: Option<&str>| match pat {
             None => true,
             Some(p) => val.is_some_and(|v| glob::matches(p, v)),
@@ -424,7 +458,8 @@ impl Match {
         // system units: an event the Tentacle marked as from a user's own
         // systemd manager (`unit_scope` = `user:<uid>`) never matches it,
         // whatever the unit is called (FT-1369).
-        if (self.unit.is_some() || self.source == Some(Source::Systemd))
+        if (self.unit.is_some()
+            || (e.source == Source::Systemd && self.sources.contains(&Source::Systemd)))
             && e.field("unit_scope").is_some_and(|s| s != "system")
         {
             return false;
@@ -438,9 +473,14 @@ impl Match {
         if (!self.words.is_empty() || !self.not_words.is_empty()) && !self.words_hold(e) {
             return false;
         }
-        self.fields
+        if !self
+            .fields
             .iter()
             .all(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
+        {
+            return false;
+        }
+        self.any.is_empty() || self.any.iter().any(|m| m.matches(e, roles))
     }
 
     /// Do `words` and `not_words` hold for the event's message? The event's
@@ -843,7 +883,7 @@ impl Playbook {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMatch {
-    source: Option<String>,
+    source: Option<OneOrMany>,
     template: Option<String>,
     #[serde(default)]
     words: Vec<String>,
@@ -854,12 +894,24 @@ struct RawMatch {
     unit: Option<String>,
     container: Option<String>,
     #[serde(default)]
+    no_container: bool,
+    #[serde(default)]
     fields: BTreeMap<String, String>,
     device_role: Option<String>,
     not_unit: Option<String>,
     not_device_role: Option<String>,
     min_severity: Option<Severity>,
     min_count: Option<u64>,
+    #[serde(default)]
+    any: Vec<RawMatch>,
+}
+
+/// `source = "journal"` or `source = ["journal", "systemd"]`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -904,6 +956,96 @@ pub fn parse(text: &str) -> Result<Vec<Playbook>, Error> {
         .collect()
 }
 
+/// Build one match table. `nested` is true inside `any`, which may not
+/// nest again.
+fn build_match(raw: RawMatch, nested: bool) -> Result<Match, String> {
+    let sources = match &raw.source {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![parse_source(s)?],
+        Some(OneOrMany::Many(list)) => {
+            if list.is_empty() || list.len() > Source::ALL.len() {
+                return Err("source: a name or a list of one to ten names".into());
+            }
+            let mut v = Vec::new();
+            for s in list {
+                let src = parse_source(s)?;
+                if !v.contains(&src) {
+                    v.push(src);
+                }
+            }
+            v
+        }
+    };
+    if raw.words.len() > MAX_WORD_GROUPS || raw.not_words.len() > MAX_WORD_GROUPS {
+        return Err(format!(
+            "words and not_words take at most {MAX_WORD_GROUPS} entries each"
+        ));
+    }
+    for (name, values) in &raw.vars {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            || values.is_empty()
+            || values.len() > MAX_VAR_VALUES
+            || values
+                .iter()
+                .any(|v| v.trim().is_empty() || v.contains(['|', '{', '}']))
+        {
+            return Err(format!(
+                "vars.{name}: a name of a-z 0-9 _ and 1 to {MAX_VAR_VALUES} plain values"
+            ));
+        }
+    }
+    let vars = &raw.vars;
+    let words = raw
+        .words
+        .iter()
+        .map(|w| parse_alts(w, "words", vars))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut not_words = Vec::new();
+    for w in &raw.not_words {
+        not_words.extend(parse_alts(w, "not_words", vars)?);
+    }
+    if nested && !raw.any.is_empty() {
+        return Err("any: entries cannot hold another any".into());
+    }
+    if raw.any.len() > MAX_ANY {
+        return Err(format!("any takes at most {MAX_ANY} entries"));
+    }
+    let any = raw
+        .any
+        .into_iter()
+        .map(|m| build_match(m, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    if any.iter().any(|m| *m == Match::default()) {
+        return Err("any: an entry must say something".into());
+    }
+    Ok(Match {
+        sources,
+        template: raw.template,
+        words,
+        not_words,
+        unit: raw.unit,
+        container: raw.container,
+        no_container: raw.no_container,
+        fields: raw.fields,
+        device_role: raw.device_role,
+        not_unit: raw.not_unit,
+        not_device_role: raw.not_device_role,
+        min_severity: raw.min_severity,
+        min_count: raw.min_count,
+        any,
+    })
+}
+
+fn parse_source(s: &str) -> Result<Source, String> {
+    Source::parse(s).ok_or_else(|| format!("unknown source {s:?}"))
+}
+
+/// The most entries an `any` may hold.
+pub const MAX_ANY: usize = 8;
+
 fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
     let ctx = format!("playbook {}", crate::wire::trunc(&id, MAX_PLAYBOOK_ID));
     let err = |m: String| Error::new(ctx.clone(), m);
@@ -915,56 +1057,7 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
     {
         return Err(err("the id must be lower case letters, digits and _".into()));
     }
-    let source = match &r.matcher.source {
-        None => None,
-        Some(s) => Some(Source::parse(s).ok_or_else(|| err(format!("unknown source {s:?}")))?),
-    };
-    if r.matcher.words.len() > MAX_WORD_GROUPS || r.matcher.not_words.len() > MAX_WORD_GROUPS {
-        return Err(err(format!(
-            "words and not_words take at most {MAX_WORD_GROUPS} entries each"
-        )));
-    }
-    for (name, values) in &r.matcher.vars {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            || values.is_empty()
-            || values.len() > MAX_VAR_VALUES
-            || values
-                .iter()
-                .any(|v| v.trim().is_empty() || v.contains(['|', '{', '}']))
-        {
-            return Err(err(format!(
-                "vars.{name}: a name of a-z 0-9 _ and 1 to {MAX_VAR_VALUES} plain values"
-            )));
-        }
-    }
-    let vars = &r.matcher.vars;
-    let words = r
-        .matcher
-        .words
-        .iter()
-        .map(|w| parse_alts(w, "words", vars).map_err(&err))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut not_words = Vec::new();
-    for w in &r.matcher.not_words {
-        not_words.extend(parse_alts(w, "not_words", vars).map_err(&err)?);
-    }
-    let matcher = Match {
-        source,
-        template: r.matcher.template,
-        words,
-        not_words,
-        unit: r.matcher.unit,
-        container: r.matcher.container,
-        fields: r.matcher.fields,
-        device_role: r.matcher.device_role,
-        not_unit: r.matcher.not_unit,
-        not_device_role: r.matcher.not_device_role,
-        min_severity: r.matcher.min_severity,
-        min_count: r.matcher.min_count,
-    };
+    let matcher = build_match(r.matcher, false).map_err(&err)?;
     if matcher == Match::default() {
         return Err(err("match must say something".into()));
     }
