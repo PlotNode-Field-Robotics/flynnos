@@ -781,7 +781,6 @@ impl Kora {
                 .filter(|(_, c)| !c.ok)
                 .map(|(n, _)| n.chars().take(64).collect())
                 .collect();
-            let was_silent = g.hb.get(&b.device).is_some_and(|x| x.silent);
             g.hb.insert(
                 b.device.clone(),
                 HbState {
@@ -802,7 +801,10 @@ impl Kora {
                 Some(u) => g.real.take_unit_report(&b.device, u, now_ms),
                 None => g.real.forget_device_units(&b.device),
             }
-            if was_silent && let Some(id) = g.real.close_silence(&b.device, now_ms) {
+            // closed whether or not `silent` was remembered: accept and
+            // revoke drop the heartbeat state, and a restore may predate the
+            // flag, yet the incident stays open on disk (FT-1422)
+            if let Some(id) = g.real.close_silence(&b.device, now_ms) {
                 self.log(
                     Level::Info,
                     &format!("kora: {} sends heartbeats again ({id} closed)", b.device),

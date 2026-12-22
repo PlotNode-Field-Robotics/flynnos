@@ -646,6 +646,129 @@ fn a_silent_tentacle_opens_an_incident_and_alerts_then_closes() {
     assert_eq!(kora.health_view(back)["devices"][0]["state"], "ok");
 }
 
+/// A silent DV-13 with an open silence incident; returns its key, the time
+/// it went silent and the incident id.
+fn silent_dv13(kora: &Kora) -> (Ed25519KeyPair, i64, String) {
+    let k = enrol(kora, "DV-13", T0);
+    post(
+        kora,
+        &k,
+        &batch_of("DV-13", "b-1", vec![], vec![hb("DV-13", 1, T0)], T0),
+        T0,
+    );
+    let late = T0 + 4 * 60_000;
+    kora.tick(late, None);
+    let inc = kora.incidents_view(true, REAL, 10, late);
+    assert_eq!(inc["incidents"][0]["kind"], "silence", "{inc}");
+    let id = inc["incidents"][0]["id"].as_str().unwrap().to_string();
+    (k, late, id)
+}
+
+fn speaks(kora: &Kora, k: &Ed25519KeyPair, id: &str, seq: u64, at: i64) {
+    let b = batch_of("DV-13", id, vec![], vec![hb("DV-13", seq, at)], at);
+    assert_eq!(post(kora, k, &b, at).status, 200);
+}
+
+// FT-1422: a silence incident closes when the heartbeat returns
+#[test]
+fn a_silence_closes_on_the_next_heartbeat_after_a_key_change() {
+    let t = Tmp::new("silence-key");
+    let kora = open(t.path(), None);
+    let (_, late, _) = silent_dv13(&kora);
+    // a new key knocks while the old one is quiet, and the owner accepts it:
+    // accept drops the device's heartbeat state
+    let k2 = tentacle();
+    let w = late + 30_000;
+    let r = post(&kora, &k2, &batch_of("DV-13", "w-1", vec![], vec![], w), w);
+    assert!(is_forbidden(&r), "{r:?}");
+    kora.tick(w, None);
+    assert_eq!(kora.incidents_view(true, REAL, 10, w)["total"], 1);
+    let acc = late + 60_000;
+    kora.accept("DV-13", &fingerprint_of(&k2)[..8], acc)
+        .unwrap();
+    let back = acc + 30_000;
+    speaks(&kora, &k2, "b-2", 2, back);
+    assert_eq!(kora.incidents_view(true, REAL, 10, back)["total"], 0);
+    assert_eq!(kora.health_view(back)["devices"][0]["state"], "ok");
+}
+
+#[test]
+fn a_silence_closes_on_the_next_heartbeat_with_no_key_change() {
+    let t = Tmp::new("silence-plain");
+    let kora = open(t.path(), None);
+    let (k, late, _) = silent_dv13(&kora);
+    speaks(&kora, &k, "b-2", 2, late + 120_000);
+    assert_eq!(
+        kora.incidents_view(true, REAL, 10, late + 120_000)["total"],
+        0
+    );
+}
+
+#[test]
+fn a_silence_closes_after_kora_restarts() {
+    let t = Tmp::new("silence-restart");
+    let (k, late, id) = {
+        let kora = open(t.path(), None);
+        silent_dv13(&kora)
+    };
+    let back = late + 60_000;
+    let kora = open_with(t.path(), None, |_| {}, back);
+    assert_eq!(kora.incidents_view(true, REAL, 10, back)["total"], 1);
+    speaks(&kora, &k, "b-2", 2, back);
+    assert_eq!(kora.incidents_view(true, REAL, 10, back)["total"], 0);
+    assert!(kora.mcp_view(&id, back).unwrap()["open"] == json!(false));
+}
+
+#[test]
+fn a_silence_whose_flag_was_not_saved_still_closes_after_a_restart() {
+    let t = Tmp::new("silence-restart-key");
+    let (k2, back) = {
+        let kora = open(t.path(), None);
+        let (_, late, _) = silent_dv13(&kora);
+        // the key changes (heartbeat state dropped, saved), then Kora restarts
+        let k2 = tentacle();
+        let w = late + 10_000;
+        assert!(is_forbidden(&post(
+            &kora,
+            &k2,
+            &batch_of("DV-13", "w-1", vec![], vec![], w),
+            w
+        )));
+        kora.accept("DV-13", &fingerprint_of(&k2)[..8], w).unwrap();
+        (k2, w + 60_000)
+    };
+    let kora = open_with(t.path(), None, |_| {}, back);
+    assert_eq!(kora.incidents_view(true, REAL, 10, back)["total"], 1);
+    speaks(&kora, &k2, "b-2", 2, back);
+    assert_eq!(kora.incidents_view(true, REAL, 10, back)["total"], 0);
+}
+
+// FT-1422: `get @kora/inc-<id>` opens any incident, silence ones included
+#[test]
+fn get_kora_inc_id_opens_a_silence_incident() {
+    let t = Tmp::new("silence-get");
+    let kora = open(t.path(), None);
+    let (_, late, id) = silent_dv13(&kora);
+    assert!(id.starts_with("sinc-"), "{id}");
+    let hash = id.strip_prefix("sinc-").unwrap();
+    for path in [id.clone(), format!("inc-{id}"), format!("inc-{hash}")] {
+        let v = kora
+            .mcp_view(&path, late)
+            .unwrap_or_else(|| panic!("{path} did not open"));
+        assert_eq!(v["id"], json!(id), "{path}");
+        assert_eq!(v["kind"], "silence");
+    }
+    assert!(kora.mcp_view("inc-sinc-nope", late).is_none());
+    let more = kora.mcp_view("", late).unwrap()["more"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        more.contains("@kora/<id>") && more.contains("inc-<id>"),
+        "{more}"
+    );
+}
+
 #[test]
 fn a_sleepy_laptop_is_asleep_for_days_then_a_ticket_never_the_phone() {
     let t = Tmp::new("sleepy");
