@@ -5,6 +5,7 @@
   // carries one); "By last change" places every ticket by when it last
   // changed instead. Tickets with no date are listed under "No date".
   import BlockedMark from './BlockedMark.svelte';
+  import { day as dayOf } from './find';
   import KindIcon from './KindIcon.svelte';
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
@@ -13,7 +14,7 @@
 
   interface Props {
     rows: readonly IndexItem[];
-    /** Today, `2026-12-11` (UTC). */
+    /** Today on this device's clock, `2026-12-11`. */
     today: string;
     /** What the tickets are placed by. */
     by: 'due' | 'updated';
@@ -22,7 +23,7 @@
   }
   let { rows, today, by, onby, openId }: Props = $props();
 
-  const dateOf = $derived(by === 'due' ? ticketDate : (i: IndexItem) => (i.updated === null ? null : new Date(i.updated).toISOString().slice(0, 10)));
+  const dateOf = $derived(by === 'due' ? ticketDate : (i: IndexItem) => dayOf(i.updated));
   const placed = $derived(timelineWeeks(rows, today, dateOf));
   const dated = $derived(rows.length - placed.undated.length);
 
