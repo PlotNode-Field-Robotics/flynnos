@@ -363,7 +363,11 @@ fn patterns() -> &'static Patterns {
             // not base64 (a host stops at `.` or `:`); judged in code
             // (`scrub_url_run`).
             url_run: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)"),
-            jwt: glued(r"eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"),
+            // A JWT and a Slack token are cut wherever they start, also with
+            // letters or digits glued on in front (`xxoxp-...`, FT-1426,
+            // FT-1433, FT-1434): the shapes are too specific to be part of a
+            // word. The kept lead is empty.
+            jwt: r(r"()(eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,})"),
             github: glued(r"(?:gh[pousr]_[A-Za-z0-9_]{10,255}|github_pat_[A-Za-z0-9_]{10,255})"),
             // An access key id anywhere, with no word boundary in front or
             // behind (`AKIAAKIA...`, `AKIA<40 hex>`): a prefix and 16 or
@@ -376,7 +380,7 @@ fn patterns() -> &'static Patterns {
             )),
             // An AWS secret access key: exactly 40 base64 characters.
             aws_secret: r(r"[A-Za-z0-9/+]{40}"),
-            slack: glued(r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
+            slack: r(r"()(xox[abposr]-[A-Za-z0-9\-]{10,})"),
             sk: glued(r"(?:sk-|glpat-|[sr]k_(?:live|test)_)[A-Za-z0-9_\-]{10,}"),
             // `Authorization: <scheme> <value>` or `Authorization: <value>`.
             authorization: r(
@@ -969,6 +973,13 @@ impl Scrubber {
             // letters needs a digit, so a long word that starts with `AIDA`
             // or `ASIA` stays.
             let id = &s[m.start()..m.end() + rest];
+            // A prefix in the middle of a long random token (base64 of 32 or
+            // more characters with `ANPA` in it) is not an id: cutting there
+            // would leave the front of the token behind (FT-1351). The token
+            // goes whole by the rules below.
+            if mid_token(&s, m.start(), depth) {
+                return Scan::Resume(m.start() + 1);
+            }
             let exact = id.len() == 20 && id.bytes().all(|b| !b.is_ascii_lowercase());
             // A prefix doubled (`AKIAAKIA` and 16 capitals) is an id with a
             // prefix typed twice, as an echoed error shows it (FT-1236).
@@ -1443,13 +1454,40 @@ fn port_like(v: &str) -> bool {
             .chars()
             .next()
             .is_none_or(|c| "/?#),.;".contains(c))
+        && !(v[digits..].starts_with('/') && looks_secret(&v[digits + 1..]))
+}
+
+/// Does the match at `at` sit inside a long random token (letters, digits,
+/// `+`, `/`, `_`, `-`, `=` run of 32 or more that reads as a secret)?
+fn mid_token(s: &str, at: usize, depth: u8) -> bool {
+    let b = s.as_bytes();
+    let tok = |c: u8| c.is_ascii_alphanumeric() || b"+/_-=".contains(&c);
+    if at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b"+/".contains(&b[at - 1])) {
+        return false;
+    }
+    let mut start = at;
+    while start > 0 && tok(b[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at;
+    while end < b.len() && tok(b[end]) {
+        end += 1;
+    }
+    let run = &s[start..end];
+    run.len() >= 32 && at - start >= 8 && (looks_secret(run) || hides_secret(run, depth))
 }
 
 /// Is what follows `host:` a port and a path (`8443/api`) rather than a
 /// password? Digits up to the first `/`.
 fn port_path(v: &str) -> bool {
     match v.split_once('/') {
-        Some((port, _)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        // Digits, a slash and then random text is a base64 password that
+        // starts with a digit, not a port and a path (FT-1406).
+        Some((port, rest)) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && !(looks_secret(rest) || looks_secret(v))
+        }
         None => false,
     }
 }
@@ -3364,7 +3402,19 @@ fn random_long(tok: &str, wide: bool) -> bool {
         && wordiness(tok) < 0.45
         && entropy(tok) >= 4.4
         && class_runs(tok) >= MIN_RANDOM_RUNS)
+        || (tok.len() >= 32 && near_random(tok))
         || (wide && very_random(tok))
+}
+
+/// Two more bands of a random token of 32 or more characters that the check
+/// above refuses by a hair (FT-1337, FT-1386, FT-1406, FT-1351, FT-1434): a
+/// word-like share of up to 0.5 with an entropy of 4.45 and 0.33 class
+/// changes, or up to 0.55 with an entropy of 4.65. Words in camel case reach
+/// neither (they hold 4.2 bits at most), and the sentence-like token the
+/// tests keep (`mZvFBZ...`, 0.51 and 4.61) is outside both.
+fn near_random(tok: &str) -> bool {
+    let (w, e, r) = (wordiness(tok), entropy(tok), class_runs(tok));
+    (w <= 0.5 && e >= 4.45 && r >= 0.33) || (w < 0.55 && e >= 4.65 && r >= 0.33)
 }
 
 /// Shortest token [`very_random`] judges (a 256-bit key is 43 characters).
