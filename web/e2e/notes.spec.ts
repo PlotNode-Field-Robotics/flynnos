@@ -134,3 +134,90 @@ test('a tick line becomes a ticket in one plan, and a line already made shows it
   // nothing touched the note itself
   expect(JSON.stringify(sent)).not.toContain('"op":"update"');
 });
+
+const EDITED = () => row({ id: 'NT-4', first_line: 'Synthetic fence plan', preview: 'Synthetic fence plan', body: 'Synthetic fence plan' });
+
+test('a save with no connection keeps the editor and the draft, and says it was not saved', async ({ page }) => {
+  // FT-1631
+  const state = await openShell(page, '/notes?id=NT-4', { notes: [EDITED()] });
+  const pane = page.getByRole('main').getByRole('region', { name: 'The open note' });
+  await pane.getByRole('button', { name: 'Edit', exact: true }).click();
+  const box = pane.getByRole('textbox', { name: 'Note', exact: true });
+  await box.fill('Synthetic fence plan, more posts');
+  // the open note was read once, not over and over
+  expect(state.calls.filter((c) => c === 'GET /notes/NT-4').length).toBeLessThanOrEqual(1);
+  await page.route('**/api/**', (r) => r.abort('failed'));
+  const reread: string[] = [];
+  page.on('request', (r) => reread.push(`${r.method()} ${new URL(r.url()).pathname}`));
+  await pane.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(pane.getByRole('alert')).toContainText('Nothing was saved.');
+  await expect(box).toHaveValue('Synthetic fence plan, more posts');
+  await expect(pane).not.toContainText('could not be loaded');
+  expect(reread).not.toContain('GET /api/v1/notes/NT-4');
+});
+
+test('after a conflict, Save does not write the old draft over the other change', async ({ page }) => {
+  // FT-1632
+  const note = EDITED();
+  await openShell(page, '/notes?id=NT-4', { notes: [note] });
+  const sent: { ops: { expected_version: string; set: { body: string } }[] }[] = [];
+  await page.route('**/api/v1/command', async (r) => {
+    sent.push(JSON.parse(r.request().postData() ?? '{}'));
+    if (sent.length > 1) return r.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    Object.assign(note, { v: 'v:2', body: 'Synthetic fence plan, written elsewhere' });
+    await r.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"conflict"}' });
+  });
+  const pane = page.getByRole('main').getByRole('region', { name: 'The open note' });
+  await pane.getByRole('button', { name: 'Edit', exact: true }).click();
+  const box = pane.getByRole('textbox', { name: 'Note', exact: true });
+  await box.fill('Synthetic fence plan, my words');
+  const save = pane.getByRole('button', { name: 'Save', exact: true });
+  await save.click();
+  await expect(pane).toContainText('Synthetic fence plan, written elsewhere');
+  await expect(box).toHaveValue('Synthetic fence plan, my words');
+  await expect(save).toBeDisabled();
+  expect(sent).toHaveLength(1);
+  // only a choice made with both texts on screen writes over the other one
+  await pane.getByRole('button', { name: 'Keep mine' }).click();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1]!.ops[0]!.expected_version).toBe('v:2');
+  expect(sent[1]!.ops[0]!.set.body).toBe('Synthetic fence plan, my words');
+});
+
+test('leaving with something typed asks first', async ({ page }) => {
+  // FT-1638
+  await openShell(page, '/notes', { notes: [EDITED()] });
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'New note' }).click();
+  const box = main.getByRole('textbox', { name: 'Note', exact: true });
+  await box.fill('a synthetic unsaved thought');
+  let asked = 0;
+  page.on('dialog', (d) => {
+    asked += 1;
+    void d.dismiss();
+  });
+  await page.getByTestId('top-help').click();
+  await expect.poll(() => asked).toBe(1);
+  await expect(box).toHaveValue('a synthetic unsaved thought');
+  await expect(page).toHaveURL(/\/notes$/);
+  // closing the tab is objected to as well
+  expect(await page.evaluate(() => dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false);
+});
+
+test('opening another note over a draft asks first', async ({ page }) => {
+  // FT-1638: on a phone the list is out of sight here, so the way out is All notes
+  await openShell(page, '/notes?id=NT-4', { notes: [EDITED()] });
+  const pane = page.getByRole('main').getByRole('region', { name: 'The open note' });
+  await pane.getByRole('button', { name: 'Edit', exact: true }).click();
+  const box = pane.getByRole('textbox', { name: 'Note', exact: true });
+  await box.fill('a synthetic unsaved change');
+  const wide = (page.viewportSize()?.width ?? 0) >= 900;
+  const away = wide ? page.getByRole('main').getByRole('button', { name: 'New note' }) : pane.getByRole('link', { name: 'All notes' });
+  page.once('dialog', (d) => void d.dismiss());
+  await away.click();
+  await expect(box).toHaveValue('a synthetic unsaved change');
+  page.once('dialog', (d) => void d.accept());
+  await away.click();
+  await expect(page).toHaveURL(/\/notes$/);
+});
