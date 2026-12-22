@@ -73,7 +73,7 @@ flynnos-copy import --design ~/design --dry-run -- ssh arcade-runner
 ```
 
 ### flynnos-copy check
-<!-- gem: cli/flynnos-copy check | 0000000000000000 -->
+<!-- gem: cli/flynnos-copy check | c3e4697eb9d8f731 -->
 
 Use: `flynnos-copy check [--config FILE] [--machine NAME] [--max-age-h N]`
 
