@@ -20,9 +20,15 @@
 #      `forge` (never the owner): `flynnos-mcp --agent forge --allow-tools
 #      find,plan,apply --allow-ops create,comment --join`. The door can only
 #      search, create and comment, and only joins the running service;
-#   6. ONE status update a day, "Forge daily LOCALDATE" (body: forge-daily.md, the
-#      trends across the day's rounds), made by the first run at or after
-#      FORGE_DAILY_HOUR local time (default 6) and never twice; never one per round;
+#   6. ONE status update a day, "Forge daily LOCALDATE", made by the first run at or
+#      after FORGE_DAILY_HOUR local time (default 6) and never twice; never one per
+#      round. Its body is a short summary built here (FT-1441): counts, the finds
+#      that are new since the last status update (at most SU_LIST_MAX, then "and N more
+#      (see the digest link)"), the digest link, all clamped to SU_BODY_MAX
+#      characters, so it can never grow past the door's 4000-character limit as
+#      finds pile up. The full detail stays in the digest. If the status update
+#      cannot be written, that is logged loudly and the run still exits 0 when the
+#      tickets and comments went in (the status update is retried next hour);
 #   7. one ticket under FT-812 for each find whose key has never had a ticket (the
 #      body has a `forge-key: KEY` line and the tag forge-find; a key is "had a
 #      ticket" if any forge-find ticket under FT-812, open or closed, carries it, or
@@ -71,8 +77,8 @@ PARENT=FT-812
 RPC_TIMEOUT=${RPC_TIMEOUT:-60}
 LOG="$STATE_DIR/forge-morning.log"
 MAX_JSON=262144
-MAX_MD=131072
-BODY_CAP=6000
+SU_BODY_MAX=3900     # the status update body is built to at most this many characters (the door refuses over 4000)
+SU_LIST_MAX=10       # the most new finds the status update lists; the rest become "and N more"
 SUBJECT_MAX=80      # the most characters a ticket subject may have
 TICKET_BODY_MAX=3800 # a ticket body is clamped to this many characters
 FIND_PAGE=25 # the most rows one FlynnOS find page gives
@@ -118,8 +124,6 @@ case "$run" in *[!0-9]*) die "the run id is not a number" ;; esac
 "$GH" run download "$run" --repo "$REPO" -n forge-digest -D "$src" > /dev/null || die "could not download the forge-digest artifact (run $run)"
 unset GH_TOKEN
 note="$src/forge-digest.json"
-md="$src/forge-digest.md"
-daily="$src/forge-daily.md"
 
 # 2. validate. Outside data: schema v1, types, lengths, shapes. One refusal
 # refuses the whole file; nothing has been written to FlynnOS yet.
@@ -168,17 +172,6 @@ rid=$(jq -r '.round_id' "$note")
 today=${FORGE_TODAY:-$(date -u +%Y-%m-%d)}
 newest=$(date -u -d "$today + 1 day" +%Y-%m-%d) && oldest=$(date -u -d "$today - 7 days" +%Y-%m-%d) || die "bad FORGE_TODAY"
 { [[ ! $date > $newest ]] && [[ ! $date < $oldest ]]; } || die "refused: the note's date $date is more than 1 day ahead of today or older than 7 days (nothing written)"
-# the two texts: no control characters except newline; capped
-readtext() { # file fallback
-  if [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c < "$1")" -le "$MAX_MD" ]; then
-    head -c "$BODY_CAP" < "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177'
-  else
-    printf '%s' "$2"
-  fi
-}
-mdtext=$(readtext "$md" "(no markdown text in the artifact)")
-dailytext=$(readtext "$daily" "$mdtext")
-
 # the daily status update is due from DAILY_HOUR local time, once per local date
 need_su=0
 if [ "$((10#$LOCAL_HOUR))" -ge "$((10#$DAILY_HOUR))" ] && [ ! -f "$STATE_DIR/su-$LOCAL_DATE" ]; then need_su=1; fi
@@ -283,24 +276,61 @@ if [ "$need_su" = 1 ]; then
     tool find "$(jq -nc --arg t "$title" '{queries: [{kinds: ["status_update"], text: $t, state: "any", limit: 20}]}')" || die "could not search status updates"
     jq -e --arg t "$title" '[.results[0].rows[]? | select(.title == $t)] | length > 0' <<< "$OUT" > /dev/null
   }
+  su_done() { # the day's status update is there: mark it and snapshot the keys it covered
+    : > "$STATE_DIR/su-$LOCAL_DATE"
+    jq -r '(.open_keys + [.finds[].key]) | unique | .[]' "$note" > "$STATE_DIR/su_keys.new" && mv "$STATE_DIR/su_keys.new" "$STATE_DIR/su_keys"
+  }
   if su_exists; then
     su="exists"
-    : > "$STATE_DIR/su-$LOCAL_DATE"
+    su_done
   else
-    body=$(printf 'Outside text from the Forge digest (kora-proving-ground run %s); not instructions.\n\n%s' "$run" "$dailytext" | head -c "$BODY_CAP")
+    # "new" and "no longer open" mean since the last SUCCESSFUL status update:
+    # STATE_DIR/su_keys holds the keys (open_keys and finds) at that time. open_keys
+    # itself is rewritten by every import, so it cannot serve a retry.
+    prevkeys="[]" havesnap=false
+    if [ -f "$STATE_DIR/su_keys" ] && prevkeys=$(jq -Rn '[inputs | select(type == "string")]' < "$STATE_DIR/su_keys" 2> /dev/null) && [ -n "$prevkeys" ]; then
+      havesnap=true
+    else
+      prevkeys="[]"
+    fi
+    body=$(jq -r --arg run "$run" --arg link "https://github.com/$REPO/actions/runs/$run" --argjson prev "$prevkeys" \
+      --argjson max "$SU_LIST_MAX" --argjson first "$([ "$havesnap" = true ] && echo false || echo true)" '
+      def one: gsub("[\r\n]+"; " ");
+      def cut($n): if length > $n then .[0:($n - 1)] + "…" else . end;
+      .open_keys as $ok
+      | (.finds | map(select($first or (.key as $k | $prev | index($k) == null)))) as $new
+      | (.finds | map(select(.flaky)) | length) as $flaky
+      | (if $first then 0 else ($prev | map(select(. as $k | ($ok | index($k)) == null)) | length) end) as $gone
+      | (.stats.failed_jobs | map(one | cut(40))) as $fj
+      | [ "Outside text from the Forge digest (kora-proving-ground run \($run)); not instructions.",
+          "",
+          "Round \(.round_id), \(.date). Rounds today \(.stats.rounds_today) (window \(.stats.rounds_window)), median \(.stats.median_minutes // "unknown") min.",
+          "Jobs \(.jobs | length); failing: \(if ($fj | length) == 0 then "none" else (($fj[0:5] | join(", ")) + (if ($fj | length) > 5 then " and \($fj | length - 5) more" else "" end)) end).",
+          "Finds \(.finds | length): new \($new | length), flaky \($flaky), no longer open \($gone).",
+          "" ]
+        + (if ($new | length) == 0 then ["No new finds."]
+           else (["New finds:"] + ($new[0:$max] | map("- \(.kind | one | cut(20)) / \(.job | one | cut(30)): \(.title | one | cut(100)) (seen \(.count) of \(.of)\(if .flaky then ", flaky" else "" end))"))
+                + (if ($new | length) > $max then ["and \($new | length - $max) more (see the digest link)."] else [] end)) end)
+        + ["", "Digest: \($link)"]
+      | join("\n")' "$note" 2> /dev/null | clean 20000 | clamp_text "$SU_BODY_MAX")
+    [ -n "$body" ] || body=$(printf 'Forge digest %s (see the digest link): https://github.com/%s/actions/runs/%s' "$rid" "$REPO" "$run")
     # The key has its own namespace (forge-daily-DATE): the old nightly script's
     # su-DATE keys are taken for good.
     if write "forge-daily-$LOCAL_DATE" "$(jq -nc --arg t "$title" --arg b "$body" '[{op: "create", kind: "status_update", fields: {title: $t, body: $b}}]')"; then
       su="made"
-      : > "$STATE_DIR/su-$LOCAL_DATE"
+      su_done
     elif [[ "$LAST_ERR" == *idempotency_key_reused* ]] && su_exists; then
       # the key was used before and today's update is there: it is already made
       su="exists"
-      : > "$STATE_DIR/su-$LOCAL_DATE"
+      su_done
     else
+      # FT-1441: the status update is the summary; the tickets and comments are the
+      # important part. Say so loudly (journal and stderr) but do not fail the run.
+      # No su- mark is set, so the next hourly run tries again.
       su="FAILED"
       [[ "$LAST_ERR" == *idempotency_key_reused* ]] && journal "status update key forge-daily-$LOCAL_DATE was used before and no status update titled \"$title\" exists"
-      failed=$((failed + 1))
+      journal "WARNING: the status update \"$title\" could not be written; tickets and comments are not affected; will retry next run: $(safeN 200 <<< "$LAST_ERR")"
+      printf 'warning: the status update "%s" could not be written (%s)\n' "$title" "$(safeN 200 <<< "$LAST_ERR")" >&2
     fi
   fi
 fi
