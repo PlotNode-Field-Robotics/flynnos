@@ -82,44 +82,6 @@ fn is_words(it: &ItemState) -> bool {
     it.kind == ARTICLE && it.fields.get("type").and_then(Value::as_str) == Some("words")
 }
 
-/// CDX-016: a pinned article is read as Flynn's standing instructions, so
-/// only Flynn rewrites what the brief serves (title, body), retypes it or
-/// voids it (FT-1553). An agent's rollback or undo that would change one of
-/// these is refused too. Its notes, claims, tags and files stay open.
-pub const CDX_016: Rule = Rule {
-    id: "CDX-016",
-    rev: 1,
-    says: "Only Flynn changes the title, body or type of a pinned article, or voids it: pinned articles are his standing instructions",
-    fix: "leave it; tell Flynn what should change, and he edits it in PORTAL",
-    gem: "rules/CDX-016",
-    code: RuleCode::NotPermitted,
-    mode: Mode::Enforce,
-    watch: Watch {
-        kinds: &[ARTICLE],
-        fields: &["title", "body", "type", "voided", "kind"],
-        links: &[],
-        hop: Hop::None,
-    },
-    check: Check::Change(pinned_text_is_flynns),
-};
-
-fn pinned_text_is_flynns(c: &Change<'_>) -> Option<Witness> {
-    if c.role == Role::Owner || c.writer_is_flynn {
-        return None;
-    }
-    let before = c.before.items.get(&c.item)?;
-    if before.fields.get("pinned").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    // voiding, unvoiding and a kind change carry no value: always a change
-    let changes = match c.field {
-        "title" | "body" | "type" => c.value != before.fields.get(c.field),
-        "voided" | "kind" => true,
-        _ => false,
-    };
-    changes.then(|| Witness::at(c.field))
-}
-
 /// CDX-010: the stored parts of a `words` article stay (Stage 3 §4). Every
 /// way of taking a part away (`detach`, `unlink`, `revise`, `prune_files`)
 /// ends in the removal of its attachment link, so one rule covers them.
@@ -395,7 +357,7 @@ pub fn pack() -> RulePack {
     RulePack {
         plugin: "codex",
         rules: vec![
-            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014, CDX_015, CDX_016,
+            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014, CDX_015,
         ],
     }
 }

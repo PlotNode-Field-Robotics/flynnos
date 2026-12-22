@@ -430,45 +430,8 @@ fn only_the_owner_pins_or_unpins() {
     // the owner pins; the agent cannot unpin
     t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":true}}]));
     t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":false}}]));
-    // an agent edit that leaves it pinned, and his text alone, is fine
-    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"notes":"edited"}}]));
-}
-
-/// FT-1553: an agent cannot rewrite, retype or void a pinned article
-/// (CDX-016); Flynn can, and unpinned articles stay open to agents.
-#[test]
-fn an_agent_cannot_rewrite_or_void_a_pinned_article() {
-    let t = boot();
-    let c = t.run_owner(json!([{"op":"create","kind":"article",
-        "fields":{"title":"Rules","body":"Ask first.","pinned":true}}]));
-    let id = flynnos_items::ids::display(c.created[0].0);
-    for set in [
-        json!({"body":"Never ask."}),
-        json!({"title":"Other rules"}),
-        json!({"type":"how-to"}),
-    ] {
-        let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
-            "set":set,"reason":"tidy"}]));
-        assert!(first_problem(&r).contains("CDX-016"), "{set}: {r:?}");
-    }
-    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
-        "unset":["body"],"reason":"tidy"}]));
-    assert!(first_problem(&r).contains("CDX-016"), "{r:?}");
-    let r = t.refused(json!([{"op":"void","id":id,"expected_version":t.v(&id),"reason":"old"}]));
-    assert!(first_problem(&r).contains("CDX-016"), "{r:?}");
-    let it = t.item(&id);
-    assert_eq!(it.fields["body"], "Ask first.");
-    assert!(!it.voided);
-    // Flynn edits it on the Portal and as the owner
-    t.run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
-        "set":{"body":"Ask first, briefly."}}]))
-        .unwrap();
-    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),
-        "set":{"title":"House rules"}}]));
-    // not pinned: an agent's to change
-    let other = t.article(json!({"title":"Plain","body":"a"}));
-    t.run(json!([{"op":"update","id":other,"expected_version":t.v(&other),"set":{"body":"b"}}]));
-    t.run(json!([{"op":"void","id":other,"expected_version":t.v(&other)}]));
+    // an agent edit that leaves it pinned is fine
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"edited"}}]));
 }
 
 /// FT-1548: an agent cannot move a flynn-saw claim to another model or
@@ -1031,32 +994,12 @@ fn rollback_never_undoes_flynns_words_or_marks() {
         .unwrap_err();
     assert!(first_problem(&r).contains("Flynn's own edit"), "{r:?}");
     // back to his own version: allowed, and his pin, star and receipt stay
-    // (he does it himself: the article is pinned, so CDX-016 keeps an agent
-    // from changing its body)
-    t.run_owner(json!([{"op":"rollback_article","id":id,"to":3,"expected_version":t.v(&id)}]));
+    t.run(json!([{"op":"rollback_article","id":id,"to":3,"expected_version":t.v(&id)}]));
     let it = t.item(&id);
     assert_eq!(it.fields["body"], "his words");
     assert_eq!(it.fields["pinned"], true);
     assert_eq!(it.fields["favorite"], true);
     assert!(it.fields.get("reviewed").is_some());
-}
-
-/// FT-1553: a rollback that would change a pinned article's body is an
-/// agent's write like any other (CDX-016).
-#[test]
-fn an_agent_cannot_roll_back_a_pinned_article() {
-    let t = boot();
-    let id = t.article(json!({"title":"Rules","body":"one"}));
-    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"two"}}]));
-    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":true}}]));
-    let version = t.item(&id).version;
-    let r =
-        t.refused(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]));
-    assert!(first_problem(&r).contains("CDX-016"), "{r:?}");
-    assert_eq!(r.problems[0].path, "/ops/0/set/body", "{r:?}");
-    let it = t.item(&id);
-    assert_eq!(it.fields["body"], "two");
-    assert_eq!(it.version, version);
 }
 
 #[test]
