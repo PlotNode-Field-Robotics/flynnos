@@ -92,7 +92,7 @@ where
     }
 
     /// The same block for a replayed write, rebuilt from the ledger.
-    fn receipt_of(&self, rc: u64) -> Value {
+    pub(crate) fn receipt_of(&self, rc: u64) -> Value {
         self.store
             .receipt_for(rc)
             .map_or(Value::Null, |r| lean_receipt(r.to_json()))
@@ -1283,6 +1283,10 @@ where
                 false,
             );
         }
+        // a device call can have failed: say what it came to (FT-1502)
+        if let Some(o) = self.tron.device_outcome(rc) {
+            return self.device_replayed(op, &o);
+        }
         // built before the read below: `receipt_of` takes the store lock
         // itself, and the lock is not re-entrant
         let receipt = self.receipt_of(rc);
@@ -1982,7 +1986,7 @@ where
                 }],
             );
         };
-        if inline.is_none() && self.tron.is_device_plan(n) {
+        if inline.is_none() && self.tron.is_device_apply(n) {
             return self.apply_device_ops(Ok(n), &key, who, &self.principal(&actor));
         }
         // one guarded update may carry the claim the caller holds (the same
