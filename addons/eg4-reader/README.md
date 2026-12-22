@@ -115,6 +115,9 @@ Every write, from a control, the command line or an MQTT message:
   settings (bulk >= float, back-to-battery above back-to-utility, cut-off below
   back-to-utility; the related register is read from the inverter first), and
   refused with a log line otherwise;
+- is refused with a log line, never kept for later, when it comes from Home
+  Assistant while the serial port is closed, or has waited more than 5 seconds
+  behind a failing line: press the control again once the inverter is back;
 - reads the old value, writes it (Modbus function 06), reads it back and
   compares; a mismatch or an unreadable read-back is logged as an error;
 - is logged in the add-on log with register, old value, new value and source
