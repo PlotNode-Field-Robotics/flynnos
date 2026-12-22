@@ -9,9 +9,10 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@devices", 1),
     ("@device", 1),
     ("@health", 1),
-    // `@kora` and `@kora/{incidents,would-haves,health,unexplained,inc-<id>}` (FT-1002;
-    // 2: `health`, FT-1239; 3: `unexplained`, FT-1360)
-    ("@kora", 3),
+    // `@kora` and `@kora/{incidents,would-haves,health,unexplained,score,scorecard,inc-<id>}`
+    // (FT-1002; 2: `health`, FT-1239; 3: `unexplained`, FT-1360; 4: `score`,
+    // `scorecard`, FT-1363)
+    ("@kora", 4),
     (crate::view::REGISTRY, 1),
     (crate::orientation::REGISTRY, 1),
     // `@skill` and `@skill/<name>[@sha256:<hex>]` (2: the list's load counts)

@@ -1,0 +1,55 @@
+---
+id: kora_score
+kind: plan-op
+summary: Mark Kora's suggestions right, wrong, noise or missed, one at a time or a group, as an agent's mark
+spec_hash: 3a9aa2aea54a5dc2
+---
+
+# kora_score
+
+Scores what Kora would have done in warn mode: one suggestion, a list of them, or every row of a playbook, device and day. The mark is stored as an agent's, with your agent name and the door you came through, and is never shown or counted as Flynn's.
+
+## What it needs
+
+- `verdict` (required): `right` (the same as `agreed`: a person or Claude later did the same fix), `wrong` (it would have acted but should not have), `noise` (nobody needed it) or `missed` (an incident she had no plan for).
+- `note` (required): why, up to 500 characters.
+- Exactly one of:
+  - `target`: one id, a would-have (`wh-...`; its device copy counts too) or, for `missed`, an incident id, or a `miss-...` record to keep (`missed`) or withdraw (`noise`).
+  - `targets`: 1 to 200 such ids.
+  - `where`: `playbook`, `device` and `day` (`YYYY-MM-DD`, home time zone), at least one of them. Only rows with no mark yet are covered, unless `include_scored` is `true`.
+
+One op covers at most 500 rows and one plan at most 500 in all. Two ops of one plan may not cover the same row.
+- `ns`: `real` (default) or `lab`.
+
+No other key is allowed. The mark's writer, session and door are taken from your connection and cannot be sent. The note is run through the log scrubber before it is stored, and it shows as an agent's note, not device logs. An agent may write 2000 marks and 50 missed records in 24 hours. It goes alone in its plan (or beside `kora_miss`), never with item ops, and it has no inline `apply`: the plan has to show how many rows it covers first.
+
+## What comes back
+
+`plan` returns a `plan_id` (like `pl-k3`), `rows` and, per op, how many rows it covers by playbook, device and day, how many already carry Flynn's mark (yours is then kept in the history but not counted, because his mark wins), how many replace your own earlier mark, and a sample. Nothing is written. `apply` with the `plan_id` and `expect_rows` (the plan's `rows`, which must match) stores one mark per row and says how many it stored, how many count and how many stay as history only. A device copy and a Kora copy of one event are one row. Old `new_template` rows are not rows.
+
+`missed` on an incident id stores one `miss-` record for that incident as it was opened at that time (the plan names it under `occurrences`); it says nothing about later returns of the problem.
+
+Every mark stays in the history. Your newer mark replaces your older one; another agent's mark does not wash out a `wrong`: it counts until Flynn marks the row or the same agent, in the same session, marks it again (the plan says `other_agents_wrongs_that_stay`). Flynn's mark wins over every agent's.
+
+Proof is something to talk through with Flynn, never permission: going live is decided together with him, on the proof, and nothing reads it to change a mode or gate. A playbook and device are "ready to discuss" when there are at least 10 rows Flynn marked right, none wrong (an agent's `wrong` counts), over at least 14 days and on at least 3 different days. Agents' right marks show apart as `agents_only` progress and are not ready to discuss. Each applied plan leaves one comment on the Kora log ticket with the agent, session, door, plan digest, counts and verdicts.
+
+## When it fails
+
+- `invalid_argument`: no `verdict` or `note`, none or more than one of `target`, `targets`, `where`, an empty `where`, a bad day, or a key that is not listed, such as `by`.
+- `not_found`: an id is not a counted would-have, or no row matches (rows already scored are left out).
+- `too_many`: over 500 rows, or the agent's daily limit.
+- `not_supported`: Kora is off, or the op is mixed with item ops, or sent to `apply` without a plan.
+- `invalid_argument` also covers ops that cover the same row, and an `expect_rows` that is not the plan's `rows` (the plan stays for a retry).
+- `plan_not_found`, `plan_expired`: plan again.
+
+## Example
+
+```
+{"op":"kora_score","where":{"playbook":"oom_kill","device":"DV-13","day":"2026-12-21"},"verdict":"right","note":"same fix by hand"}
+```
+
+## See also
+
+- [kora_miss](../plan-op/kora_miss.md): record a miss she never saw
+- [plan](../mcp-tool/plan.md): preview first
+- [apply](../mcp-tool/apply.md): store the marks

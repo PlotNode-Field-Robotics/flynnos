@@ -1770,6 +1770,14 @@ fn new_template_notes_are_digest_rows_not_incidents_and_not_cross_incidents() {
     assert_eq!(v["lines"], 2, "{v}");
     // notes never flag as new or rising: only error-level rows do
     assert_eq!(kora.brief_block(t1)["unexplained_new"], 0);
+    // FT-1363: the note is counted in the digest and is no longer stored as
+    // a suggestion on a real device: the store has no new_template row
+    let stored =
+        std::fs::read_to_string(t.path().join("kora/real/would_haves.jsonl")).unwrap_or_default();
+    assert!(
+        !stored.contains("new_template"),
+        "a note was stored as a suggestion"
+    );
 }
 
 #[test]
