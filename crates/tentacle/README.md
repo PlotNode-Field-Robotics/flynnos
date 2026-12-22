@@ -48,13 +48,16 @@ checksum. Nothing is built on the device.
   checks that it is an arm64 Mach-O linking only the OS's own libraries, its
   minimum macOS version, its ad-hoc signature and its version; the Linux build
   of the same commit checks the Mac config. `dist/macos/install.sh` runs the
-  file's `--version` and `check-config` on the Mac before installing it.
+  file's `--version` and `check-config` on the Mac before installing it. No
+  CI job runs the released Mac file: run it on a real Mac before each release.
 - A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
   release with one tarball per target, `SHA256SUMS` and a build provenance
   attestation. A release that already exists is never replaced: fix a release
   by tagging a new version.
-- A manual run, or a pull request that changes the workflow or the Mac check
-  script, only builds and keeps the files as a workflow artifact.
+- A manual run or a pull request only builds and keeps the files as a workflow
+  artifact. A pull request that changes the workflow or the Mac check script
+  builds all three targets; one that changes only the shipped crates,
+  `Cargo.lock` or the toolchain builds the Mac file alone.
 
 To cut a release: bump `version` in `Cargo.toml` through a normal PR, then push
 the tag `tentacle-v<version>` on the merged commit.

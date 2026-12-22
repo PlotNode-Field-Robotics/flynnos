@@ -10,9 +10,13 @@
 # - Push a tag `tentacle-v<version>`: the tag must equal the tentacle crate
 #   version and be on main. Builds, checks, attests and publishes a new GitHub
 #   release. An existing release is never touched (tags are immutable).
-# - Run it by hand (workflow_dispatch), or open a pull request that changes this
-#   file or the Mac check script: builds and checks only, and keeps the files as
-#   a workflow artifact. Nothing is attested or published.
+# - Run it by hand (workflow_dispatch), or open a pull request that changes what
+#   it builds: builds and checks only, and keeps the files as a workflow
+#   artifact. Nothing is attested or published, and it is not a required check.
+#   A pull request that changes this file or the Mac check script builds all
+#   three; one that changes only crates, Cargo.lock or the toolchain builds only
+#   the Mac file (ci.yml already builds Linux), so a broken cross-build shows
+#   here and not first at tag time.
 #
 # Each Linux build runs inside a pinned rust:alpine image on a native runner
 # (ubuntu-24.04 and ubuntu-24.04-arm): no QEMU and no cross C compiler (ring
@@ -24,9 +28,11 @@
 # it ad hoc, which is enough for launchd; there is no paid Developer ID.
 # .github/scripts/check-macho.py checks the file in place of otool and codesign.
 # It cannot run here, so the same job builds the Linux tentacle from the same
-# commit for --version and the Mac config check; install.sh on the Mac runs the
-# file's own --version and check-config before it installs it. ci.yml still
-# builds, tests and installs natively on macOS (on main).
+# commit for --version and the Mac config check.
+#
+# NO JOB RUNS THE MAC FILE, here or in any other workflow. Running the released
+# file on a real Mac is a manual step before each release. (install.sh on the
+# Mac also runs its --version and check-config before it installs it.)
 #
 # Verify a download (both files, before the checksum and the install; see
 # crates/tentacle/README.md):
@@ -43,6 +49,11 @@ on:
     paths:
       - .github/workflows/tentacle-release.yml
       - .github/scripts/check-macho.py
+      - crates/tentacle/**
+      - crates/tentacle-act/**
+      - crates/kora-core/**
+      - Cargo.lock
+      - rust-toolchain.toml
 
 permissions:
   contents: read
@@ -56,22 +67,48 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the pull request's changed files
+
+      - name: Which targets
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          full=true
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --no-renames --name-only "$BASE...HEAD")
+            grep -qxE '\.github/(workflows/tentacle-release\.yml|scripts/check-macho\.py)' <<< "$changed" || full=false
+          fi
+          include='{"target":"aarch64-apple-darwin","os":"ubuntu-24.04"}'
+          if [ "$full" = true ]; then
+            include+=',{"target":"x86_64-unknown-linux-musl","os":"ubuntu-24.04"}'
+            include+=',{"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}'
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "matrix={\"include\":[$include]}" | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.target }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: ubuntu-24.04
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -149,7 +186,12 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add "$TARGET"
-          zig version
+          # Use the pinned zig: cargo-zigbuild would otherwise try
+          # `python3 -m ziglang` first. It falls back silently if the path
+          # does not exist, so check that it does.
+          export CARGO_ZIGBUILD_ZIG_COMMAND="$RUNNER_TEMP/zig/zig"
+          test -x "$CARGO_ZIGBUILD_ZIG_COMMAND"
+          "$CARGO_ZIGBUILD_ZIG_COMMAND" version
           cargo zigbuild --release --locked -p tentacle --target "$TARGET"
           # The Linux build of the same commit, for the checks that must run it.
           cargo build --release --locked -p tentacle
@@ -264,7 +306,8 @@ jobs:
 
   checksums:
     name: checksums
-    needs: build
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.full == 'true' }} # all three tarballs
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

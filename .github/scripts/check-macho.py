@@ -10,9 +10,11 @@ It reads the Mach-O file itself and fails unless:
 - its minimum macOS version is not newer than MAX_MINOS;
 - it carries an ad-hoc code signature whose SHA-256 hashes cover every byte
   up to the signature and match (arm64 macOS kills unsigned programs);
-- it holds the user agent "tentacle/VERSION" (compiled in from the crate
-  version).
-It also flips one byte of a copy and requires the signature check to fail.
+- nothing follows the signature: it and __LINKEDIT end where the file ends;
+- it holds the whole line "User-Agent: tentacle/VERSION" (compiled in from the
+  crate version).
+It also requires these checks to fail on a copy with one byte changed, on
+copies with bytes appended, and for the version with its last character cut.
 """
 import hashlib
 import struct
@@ -21,6 +23,7 @@ import sys
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
 MH_EXECUTE = 2
+LC_SEGMENT_64 = 0x19
 LC_LOAD_DYLINKER = 0x0E
 LC_CODE_SIGNATURE = 0x1D
 LC_VERSION_MIN_MACOSX = 0x24
@@ -67,6 +70,25 @@ def string_at(command, offset):
     return command[offset:].split(b"\0", 1)[0].decode()
 
 
+def check_end(data):
+    """The signature is the last thing in the file and in __LINKEDIT."""
+    ends, signatures = [], []
+    for cmd, c in load_commands(data):
+        if cmd == LC_SEGMENT_64 and c[8:24].rstrip(b"\0") == b"__LINKEDIT":
+            ends.append(sum(struct.unpack_from("<2Q", c, 40)))
+        elif cmd == LC_CODE_SIGNATURE:
+            signatures.append(struct.unpack_from("<2I", c, 8))
+    need(len(signatures) == 1, "not exactly one code signature")
+    start, size = signatures[0]
+    need(ends == [len(data)], "__LINKEDIT does not end where the file ends")
+    need(start + size == len(data), "the signature does not end the file")
+
+
+def version_marker(version):
+    # delimited on both sides, so 0.3.4 does not match 0.3.41
+    return f"User-Agent: tentacle/{version}\r\n".encode()
+
+
 def check_header(data, max_minos):
     libs, loader, minos, signature = [], None, [], None
     for cmd, c in load_commands(data):
@@ -83,7 +105,6 @@ def check_header(data, max_minos):
         elif cmd == LC_VERSION_MIN_MACOSX:
             minos.append(struct.unpack_from("<I", c, 8)[0])
         elif cmd == LC_CODE_SIGNATURE:
-            need(signature is None, "two code signatures")
             signature = struct.unpack_from("<2I", c, 8)
     for lib in libs:
         print(f"links {lib}")
@@ -107,6 +128,11 @@ def check_signature(data, signature):
     blob = data[start : start + size]
     magic, length, count = struct.unpack_from(">3I", blob)
     need(magic == SUPERBLOB_MAGIC and length <= size, "bad signature blob")
+    # only zero padding up to 16-byte alignment may follow the blob
+    need(
+        size - length < 16 and blob[length:] == bytes(size - length),
+        "bytes after the signature blob",
+    )
     slots = {}
     for i in range(count):
         kind, offset = struct.unpack_from(">2I", blob, 12 + 8 * i)
@@ -144,24 +170,35 @@ def check_signature(data, signature):
         print(f"ad-hoc signature: {n_code} page hashes of {page} bytes match")
 
 
+def must_fail(what, check, data, *args):
+    try:
+        check(data, *args)
+    except Bad as e:
+        print(f"{what} is refused: {e}")
+    else:
+        raise Bad(f"{what} still passes")
+
+
 def main():
     path, max_minos, version = sys.argv[1:]
     with open(path, "rb") as f:
         data = f.read()
     signature = check_header(data, max_minos)
+    check_end(data)
     check_signature(data, signature)
-    agent = f"tentacle/{version}".encode()
-    need(agent in data, f"the file does not hold {agent.decode()}")
-    print(f"holds {agent.decode()}")
-    # The check must be able to fail: change one byte that is signed.
+    need(version_marker(version) in data, f"the file is not tentacle {version}")
+    print(f"holds tentacle {version}")
+    # The checks must be able to fail.
     changed = bytearray(data)
     changed[signature[0] - 1] ^= 1
-    try:
-        check_signature(bytes(changed), signature)
-    except Bad as e:
-        print(f"a changed byte is refused: {e}")
-    else:
-        raise Bad("a changed byte still passes the signature check")
+    must_fail("a changed byte", check_signature, bytes(changed), signature)
+    for extra in (b"\0", b"appended"):
+        must_fail(f"a copy with {len(extra)} bytes appended", check_end, data + extra)
+    need(
+        version_marker(version[:-1]) not in data,
+        f"version {version[:-1]} also matches",
+    )
+    print(f"version {version[:-1]} does not match")
 
 
 if __name__ == "__main__":
