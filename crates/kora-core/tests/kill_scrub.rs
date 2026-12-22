@@ -815,9 +815,19 @@ fn the_corpus_scrubs_the_way_it_did() {
     // `<secret>/<secret>/<secret>@host` (FT-1350); (3) the WireGuard line
     // `PublicKey = X PrivateKey = X` loses the identical copy too (a value cut
     // once goes from the rest of the line, FT-1352). `sessions` did not move.
+    // The first two were re-blessed again for FT-1337, FT-1386, FT-1406: a random
+    // token of 32 or more characters under 60% word-like with 4.3 bits and a
+    // class change at 33% (and not in camel case), and a small-letters-and-digits
+    // token with its digits in four runs, now read `<secret>`. 170 of the 72578
+    // lines and checks of this file and `kill_scrub_edges.rs` changed, each
+    // compared with the old output: 169 went from visible to `<secret>`, one
+    // moved the cut inside a token (an AWS prefix in the middle of a token no
+    // longer ends the cut; two padding `=` of a four-`=` tail stay). Nothing
+    // else that was hidden is shown: a token in front of `@host.example` still
+    // reads `<email>` with its host.
     let want: [u64; 4] = [
-        0xf391_c4e1_c80f_da15,
-        0xbe3e_d9b7_3084_446b,
+        0x5ee8_3e02_ccb3_e208,
+        0xa0aa_d6a3_5509_d4ed,
         0x9f55_e9d1_1404_bf72,
         0xce1e_8fbc_37af_4f2d,
     ];

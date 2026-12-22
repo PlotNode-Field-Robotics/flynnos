@@ -363,7 +363,11 @@ fn patterns() -> &'static Patterns {
             // not base64 (a host stops at `.` or `:`); judged in code
             // (`scrub_url_run`).
             url_run: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)"),
-            jwt: glued(r"eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"),
+            // A JWT and a Slack token are cut wherever they start, also with
+            // letters or digits glued on in front (`xxoxp-...`, FT-1426,
+            // FT-1433, FT-1434): the shapes are too specific to be part of a
+            // word. The kept lead is empty.
+            jwt: r(r"()(eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,})"),
             github: glued(r"(?:gh[pousr]_[A-Za-z0-9_]{10,255}|github_pat_[A-Za-z0-9_]{10,255})"),
             // An access key id anywhere, with no word boundary in front or
             // behind (`AKIAAKIA...`, `AKIA<40 hex>`): a prefix and 16 or
@@ -376,7 +380,7 @@ fn patterns() -> &'static Patterns {
             )),
             // An AWS secret access key: exactly 40 base64 characters.
             aws_secret: r(r"[A-Za-z0-9/+]{40}"),
-            slack: glued(r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
+            slack: r(r"()(xox[abposr]-[A-Za-z0-9\-]{10,})"),
             sk: glued(r"(?:sk-|glpat-|[sr]k_(?:live|test)_)[A-Za-z0-9_\-]{10,}"),
             // `Authorization: <scheme> <value>` or `Authorization: <value>`.
             authorization: r(
@@ -957,6 +961,9 @@ impl Scrubber {
             };
         }
         let mut n = 0u32;
+        // The run of token characters around the last prefix found, judged
+        // once: (start, end, reads as a secret).
+        let mut run: (usize, usize, bool) = (0, 0, false);
         s = scan(&p.aws_any, &s, |c| {
             let Some(m) = c.get(0) else {
                 return Scan::Resume(0);
@@ -975,6 +982,26 @@ impl Scrubber {
             let doubled = id.len() >= 24
                 && id.bytes().all(|b| !b.is_ascii_lowercase())
                 && AWS_PREFIXES.split('|').any(|q| id[4..].starts_with(q));
+            // A prefix in the middle of a long random token (base64 of 32 or
+            // more characters with `ANPA` in it) is not an id: cutting there
+            // would leave the front of the token behind (FT-1351). The token
+            // goes whole by the rules below. A whole id (20 capitals and
+            // digits) is always cut as an id, also after a glued word, and so
+            // is any prefix that starts after a `/` or `=`; only this one
+            // match is skipped, a later id in the same run is judged on its
+            // own.
+            if m.start() >= run.1 {
+                run = token_run(&s, m.start(), depth);
+            }
+            let prev = m.start().checked_sub(1).map(|i| s.as_bytes()[i]);
+            if run.2
+                && !exact
+                && !doubled
+                && m.start() - run.0 >= 8
+                && prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+')
+            {
+                return Scan::Resume(m.start() + 1);
+            }
             if !exact && !doubled && !id.bytes().any(|b| b.is_ascii_digit()) {
                 return Scan::Resume(m.end());
             }
@@ -1443,13 +1470,40 @@ fn port_like(v: &str) -> bool {
             .chars()
             .next()
             .is_none_or(|c| "/?#),.;".contains(c))
+        && !(v[digits..].starts_with('/') && looks_secret(&v[digits + 1..]))
+}
+
+/// The run of token characters (letters, digits, `+ / _ - =`) around `at`,
+/// as its start, its end and whether it is 32 or more characters that read
+/// as a secret. Found once per run, so a line of nothing but `AKIA` is not
+/// scanned again at every match.
+fn token_run(s: &str, at: usize, depth: u8) -> (usize, usize, bool) {
+    let b = s.as_bytes();
+    let tok = |c: u8| c.is_ascii_alphanumeric() || b"+/_-=".contains(&c);
+    let mut start = at;
+    while start > 0 && tok(b[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at;
+    while end < b.len() && tok(b[end]) {
+        end += 1;
+    }
+    let run = &s[start..end];
+    let secret = run.len() >= 32 && (looks_secret(run) || hides_secret(run, depth));
+    (start, end, secret)
 }
 
 /// Is what follows `host:` a port and a path (`8443/api`) rather than a
 /// password? Digits up to the first `/`.
 fn port_path(v: &str) -> bool {
     match v.split_once('/') {
-        Some((port, _)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        // Digits, a slash and then random text is a base64 password that
+        // starts with a digit, not a port and a path (FT-1406).
+        Some((port, rest)) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && !(looks_secret(rest) || looks_secret(v))
+        }
         None => false,
     }
 }
@@ -2489,7 +2543,13 @@ fn scrub_url_run(
     // goes too (`dotless`, `redis://<base64>/mypass@cache:6379`).
     let before_at = userinfo;
     let userinfo = userinfo && rest.is_empty();
-    if credential_like(first, userinfo, depth) {
+    // In front of an `@` and a host name with a dot the e-mail rule takes
+    // a token the old judge did not read as a secret whole, host name
+    // included (`<email>`); the newer random-token rule (`near_random`) does
+    // not pull it out of that rule, or the host name would show. Elsewhere
+    // (no `@`, or a host with no dot) nothing else would hide it.
+    let near = !before_at || dotless;
+    if credential_like(first, userinfo, near, depth) {
         *n += 1;
         let segs: Vec<&str> = rest.split('/').collect();
         let tail: Vec<&str> = segs
@@ -2510,7 +2570,7 @@ fn scrub_url_run(
     if !first.is_empty()
         && !rest.is_empty()
         && !path_like(run)
-        && (looks_secret(run) || hides_secret(run, depth))
+        && (judge(run, true, near) || hides_secret(run, depth))
     {
         *n += 1;
         return Some("<secret>".to_string());
@@ -2519,11 +2579,11 @@ fn scrub_url_run(
 }
 
 /// Is the host or user part of a URL a credential rather than a name?
-fn credential_like(seg: &str, userinfo: bool, depth: u8) -> bool {
+fn credential_like(seg: &str, userinfo: bool, near: bool, depth: u8) -> bool {
     if seg.len() < 8 {
         return false;
     }
-    if looks_secret(seg) || hides_secret(seg, depth) {
+    if judge(seg, true, near) || hides_secret(seg, depth) {
         return true;
     }
     // `+` and `=` padding never appear in a host name.
@@ -3141,7 +3201,7 @@ fn joined_secret(carry: &str, head: &str) -> bool {
     // digits (`AKIA` + 16 characters, then more of the same token).
     let id_start = AWS_PREFIXES.split('|').any(|p| carry.starts_with(p))
         && head.bytes().all(|b| b.is_ascii_alphanumeric());
-    (id_start || !judge(carry, false)) && (looks_secret(&joined) || partial_secret(&joined))
+    (id_start || !judge(carry, false, false)) && (looks_secret(&joined) || partial_secret(&joined))
 }
 
 /// Does the start of a line read as the rest of a token cut at the end of
@@ -3359,12 +3419,66 @@ const MAX_IDENT_RUNS: f64 = 0.45;
 /// character. A random 34 to 40 character token has a few word-like runs and
 /// about 0.4 class changes, just under the identifier limit
 /// (`MAX_IDENT_RUNS`); a real identifier of that length is mostly words.
-fn random_long(tok: &str, wide: bool) -> bool {
+fn random_long(tok: &str, wide: bool, near: bool) -> bool {
     (tok.len() >= 32
         && wordiness(tok) < 0.45
         && entropy(tok) >= 4.4
         && class_runs(tok) >= MIN_RANDOM_RUNS)
+        || (wide && near && tok.len() >= 32 && near_random(tok))
         || (wide && very_random(tok))
+}
+
+/// A random token of 32 or more characters that the check above refuses by
+/// a hair (FT-1337, FT-1386, FT-1406, FT-1351, FT-1434): under 60% in
+/// word-like runs, 4.3 bits per character, a class change at 33% of the
+/// characters, and not a name in camel case. Words in camel case hold 4.2 bits
+/// at most, and nearly all of their capitals start a lower-case word
+/// ([`camel_like`]); random base64 does not.
+///
+/// A token of small letters and digits only (or capitals and digits), with
+/// its digits spread in four or more runs, is the same kind of token with a
+/// smaller alphabet: 36 symbols leave 4.0 bits and few class changes, so the
+/// numbers above miss it in one of seven. A name has its digits in one run at
+/// the end (`...Loader2026`), or has separators; see [`scattered_digits`].
+fn near_random(tok: &str) -> bool {
+    (wordiness(tok) < 0.6 && entropy(tok) >= 4.3 && class_runs(tok) >= 0.33 && !camel_like(tok))
+        || scattered_digits(tok)
+}
+
+/// Four or more capitals, 78% or more of them followed by a small letter
+/// (`ExampleServiceConfigurationLoader`): a name in camel case. Random base64
+/// has a median of 0.41 and 99% of tokens fall under 0.78.
+fn camel_like(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    let caps = b.iter().filter(|c| c.is_ascii_uppercase()).count();
+    let lowered = b
+        .windows(2)
+        .filter(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_lowercase())
+        .count();
+    caps >= 4 && lowered * 100 >= caps * 78
+}
+
+/// 32 or more small letters and digits (or capitals and digits) with a tenth
+/// of them digits in four or more separate runs, at 4.0 bits per character.
+fn scattered_digits(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    let lower = b
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let upper = b
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
+    let runs = b
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| c.is_ascii_digit() && (*i == 0 || !b[i - 1].is_ascii_digit()))
+        .count();
+    tok.len() >= 32
+        && (lower || upper)
+        && digits * 10 >= tok.len()
+        && runs >= 4
+        && entropy(tok) >= 4.0
 }
 
 /// Shortest token [`very_random`] judges (a 256-bit key is 43 characters).
@@ -3376,9 +3490,9 @@ const VERY_RANDOM_MIN: usize = 40;
 /// the characters or more and under 60% in word-like runs. A random 43 to 49
 /// character token reaches a word-like share of 0.47 by chance, which the
 /// check above refuses at 0.45 (FT-1340, FT-1351: a 43 character token with
-/// 47% and a 49 character one at 0.347 class changes leaked). Under 40
-/// characters the check above stands: such a token is also a long word by
-/// chance too often (`secret found in: mZvF...` stays).
+/// 47% and a 49 character one at 0.347 class changes leaked). From 32 to 39
+/// characters [`near_random`] judges it by a lower entropy and refuses the
+/// names in camel case by their capitals instead.
 fn very_random(tok: &str) -> bool {
     tok.len() >= VERY_RANDOM_MIN
         && entropy(tok) >= 4.6
@@ -3404,14 +3518,15 @@ const MIN_RANDOM_RUNS: f64 = 0.35;
 ///   entropy is near what a random token of that length has
 ///   (at least `min(4.0, log2(len) - 0.9)` bits per character).
 pub fn looks_secret(tok: &str) -> bool {
-    judge(tok, true)
+    judge(tok, true, true)
 }
 
-/// [`looks_secret`], with or without [`very_random`] (`wide`). The check that
+/// [`looks_secret`], with or without [`very_random`] (`wide`) and
+/// [`near_random`] (`near`; off for a URL user part the e-mail rule takes). The check that
 /// a carried line end is no secret on its own (`joined_secret`) asks for the
 /// narrow judge it always asked: a wider one there would keep the start of
 /// the next line visible that the join used to take.
-fn judge(tok: &str, wide: bool) -> bool {
+fn judge(tok: &str, wide: bool, near: bool) -> bool {
     if tok.len() < 20 || patterns().uuid.is_match(tok) {
         return false;
     }
@@ -3435,11 +3550,11 @@ fn judge(tok: &str, wide: bool) -> bool {
     if core.contains(['-', '_'])
         && core
             .split(['-', '_'])
-            .any(|part| part.len() >= 20 && part.len() < core.len() && judge(part, wide))
+            .any(|part| part.len() >= 20 && part.len() < core.len() && judge(part, wide, near))
     {
         return true;
     }
-    if (identifier_like(core) && !random_long(core, wide)) || dashed_name(core) {
+    if (identifier_like(core) && !random_long(core, wide, near)) || dashed_name(core) {
         return false;
     }
     let len = core.len() as f64;
