@@ -7,6 +7,7 @@
 //! It is served to loopback peers on a loopback listener only (404
 //! otherwise), and it only reads the last published snapshot.
 
+use flynnos_items::store::LedgerHealth;
 use flynnos_platform::Shutdown;
 use recognizer::SystemStatus;
 use std::io::{Read, Write};
@@ -25,6 +26,10 @@ pub struct Status {
     ready: AtomicBool,
     records: AtomicU64,
     head_seq: AtomicU64,
+    /// The live ledger; once attached it wins over the start-up counts.
+    ledger: OnceLock<Arc<LedgerHealth>>,
+    /// Why the store was opened read-only at start, if it was.
+    read_only: OnceLock<String>,
     system: OnceLock<Arc<SystemStatus>>,
     /// 0 off, 1 unsigned, 2 signed (the sextant anchor card).
     card: AtomicU8,
@@ -54,6 +59,8 @@ impl Status {
             ready: AtomicBool::new(false),
             records: AtomicU64::new(0),
             head_seq: AtomicU64::new(NONE),
+            ledger: OnceLock::new(),
+            read_only: OnceLock::new(),
             system: OnceLock::new(),
             card: AtomicU8::new(0),
             cert: OnceLock::new(),
@@ -65,6 +72,17 @@ impl Status {
         self.records.store(records, Ordering::SeqCst);
         self.head_seq
             .store(head_seq.unwrap_or(NONE), Ordering::SeqCst);
+    }
+
+    /// Report the live ledger: its counts, and `read_only` once writes have
+    /// stopped. The first call wins.
+    pub fn attach_ledger(&self, ledger: Arc<LedgerHealth>) {
+        let _ = self.ledger.set(ledger);
+    }
+
+    /// The store was opened read-only at start: say so, and why.
+    pub fn set_read_only(&self, why: &str) {
+        let _ = self.read_only.set(why.to_string());
     }
 
     /// Serve RECOGNIZER's status at `/system`. The first call wins.
@@ -121,24 +139,36 @@ impl Status {
 
     /// The JSON body of `/health`.
     pub fn json(&self) -> String {
-        let head = match self.head_seq.load(Ordering::SeqCst) {
-            NONE => "null".to_string(),
-            n => n.to_string(),
+        let ledger = self.ledger.get();
+        let (records, head_seq) = match ledger {
+            Some(l) => (l.records(), l.head_seq()),
+            None => (
+                self.records.load(Ordering::SeqCst),
+                Some(self.head_seq.load(Ordering::SeqCst)).filter(|n| *n != NONE),
+            ),
+        };
+        let head = head_seq.map_or_else(|| "null".to_string(), |n| n.to_string());
+        let stopped = self
+            .read_only
+            .get()
+            .map(String::as_str)
+            .or_else(|| ledger.and_then(|l| l.stopped()));
+        let (status, reason) = match stopped {
+            _ if !self.ready.load(Ordering::SeqCst) => ("starting", String::new()),
+            Some(why) => (
+                "read_only",
+                format!(",\"reason\":{}", serde_json::Value::from(why)),
+            ),
+            None => ("ok", String::new()),
         };
         let cert = match self.cert_health() {
             Some(c) => format!(",\"portal_cert\":{}", c.json()),
             None => String::new(),
         };
         format!(
-            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head},\"card\":\"{card}\"{cert}}}",
-            if self.ready.load(Ordering::SeqCst) {
-                "ok"
-            } else {
-                "starting"
-            },
+            "{{\"status\":\"{status}\"{reason},\"version\":\"{}\",\"uptime_s\":{},\"records\":{records},\"head_seq\":{head},\"card\":\"{card}\"{cert}}}",
             env!("CARGO_PKG_VERSION"),
             self.uptime_s(),
-            self.records.load(Ordering::SeqCst),
             card = match self.card.load(Ordering::SeqCst) {
                 2 => "signed",
                 1 => "unsigned",
@@ -296,6 +326,84 @@ mod tests {
                 && j.contains("\"records\":10")
                 && j.contains("\"head_seq\":9")
         );
+    }
+
+    /// A store that takes its first batch and then fails.
+    #[derive(Default)]
+    struct FailsLater {
+        inner: disc_store_file::MemStore,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl disc::Store for FailsLater {
+        type Error = disc_store_file::StoreError;
+        fn len(&self) -> Result<u64, Self::Error> {
+            self.inner.len()
+        }
+        fn read(&self, seq: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+            self.inner.read(seq)
+        }
+        fn append_batch(&mut self, batch: &[Vec<u8>]) -> Result<(), Self::Error> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(disc_store_file::StoreError::Io("no space left".into()));
+            }
+            self.inner.append_batch(batch)
+        }
+        fn sync(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// FT-1505: after a disk error health stops saying `ok`, and the counts
+    /// follow the ledger instead of staying at what start-up found.
+    #[test]
+    fn health_says_read_only_after_a_failed_write() {
+        use flynnos_items::store::{CounterRng, ItemStore, ManualClock};
+        let fail = Arc::new(AtomicBool::new(false));
+        let store = FailsLater {
+            fail: Arc::clone(&fail),
+            ..FailsLater::default()
+        };
+        let (reader, items) = ItemStore::open_for_tests(
+            store,
+            Arc::new(flynnos_items::TestSchema::default()),
+            Arc::new(ManualClock::new(1_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let add = || {
+            let who = flynnos_items::Actor {
+                agent: "a".into(),
+                session: "s".into(),
+            };
+            let ops = serde_json::json!([{"op":"create","kind":"task",
+                "fields":{"title":"t","description":"d"}}]);
+            let p = items.plan(&who, None, &ops).unwrap();
+            let stamp = flynnos_items::Stamp::AI_GUESS;
+            items
+                .commit(&who, &stamp, None, &p, serde_json::json!({}))
+                .map(drop)
+                .map_err(|f| f.code)
+        };
+        let status = Status::new();
+        status.set_store(0, None);
+        status.attach_ledger(reader.ledger_health());
+        status.set_ready(true);
+        add().unwrap();
+        let stored = reader.read_chain(|_, s| s.len() as u64);
+        let counts = format!("\"records\":{stored},\"head_seq\":{}", stored - 1);
+        let j = status.json();
+        assert!(
+            j.contains("\"status\":\"ok\"") && j.contains(&counts),
+            "{j}"
+        );
+
+        fail.store(true, Ordering::SeqCst);
+        assert!(add().is_err());
+        let j: serde_json::Value = serde_json::from_str(&status.json()).unwrap();
+        assert_eq!(j["status"], "read_only", "{j}");
+        assert!(j["reason"].as_str().unwrap().contains("no space left"));
+        assert_eq!(j["records"], stored);
     }
 
     #[test]

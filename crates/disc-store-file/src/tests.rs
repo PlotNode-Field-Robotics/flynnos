@@ -195,6 +195,50 @@ fn empty_batch_writes_nothing() {
     assert_eq!(fs::read(&p).unwrap(), b"DISCSEG1");
 }
 
+/// FT-1506: a write cut short by a full disk leaves no torn tail behind, so
+/// the reopen needs no room for a copy of it.
+#[test]
+fn a_full_disk_in_the_middle_of_a_frame_leaves_no_torn_tail() {
+    let tmp = TempDir::new();
+    let path = tmp.file("s.seg");
+    let mut s = open(&path).unwrap();
+    put(&mut s, &[b"first"]).unwrap();
+    let good = fs::read(&path).unwrap();
+
+    hook::full_disk_after(7);
+    assert!(matches!(put(&mut s, &[b"second"]), Err(StoreError::Io(_))));
+    assert_eq!(put(&mut s, &[b"third"]), Err(StoreError::Poisoned));
+    drop(s);
+    assert_eq!(fs::read(&path).unwrap(), good);
+    assert_eq!(read_all(&open(&path).unwrap()), vec![b"first".to_vec()]);
+}
+
+/// FT-1506: a torn tail already there can be left in place and read around.
+#[test]
+fn reading_before_a_torn_tail_changes_nothing() {
+    let tmp = TempDir::new();
+    let path = tmp.file("s.seg");
+    let mut s = open(&path).unwrap();
+    put(&mut s, &[b"first"]).unwrap();
+    drop(s);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0]);
+    fs::write(&path, &bytes).unwrap();
+
+    let mut s = FileStore::open_read_only_before_torn_tail(&path).unwrap();
+    assert_eq!(read_all(&s), vec![b"first".to_vec()]);
+    assert_eq!(put(&mut s, &[b"x"]), Err(StoreError::Poisoned));
+    drop(s);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // torn inside the header there is nothing to serve
+    fs::write(&path, &MAGIC[..3]).unwrap();
+    assert!(matches!(
+        FileStore::open_read_only_before_torn_tail(&path),
+        Err(StoreError::TornTail { .. })
+    ));
+}
+
 #[test]
 fn truncation_at_every_byte_of_the_last_frame_is_a_torn_tail() {
     let dir = TempDir::new();
