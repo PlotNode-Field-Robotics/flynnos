@@ -340,7 +340,19 @@ impl Pipeline {
         if let Err(e) = self.planner.set_state(st.planner) {
             problems.push(format!("planner state dropped: {e}"));
         }
-        self.deferred = st.deferred.into_iter().take(MAX_DEFERRED).collect();
+        // bounded: a state file is not trusted to be small
+        self.deferred = st
+            .deferred
+            .into_iter()
+            .take(MAX_DEFERRED)
+            .map(|mut d| {
+                d.event.message = crate::collectors::cut(&d.event.message, 2048).to_string();
+                d.event
+                    .fields
+                    .retain(|k, v| k.len() <= 64 && v.len() <= 1024);
+                d
+            })
+            .collect();
         problems
     }
 
@@ -756,24 +768,30 @@ impl Pipeline {
             // only what is still true. A unit is asked of this device, never
             // assumed; a collector is still stalled when no "running again"
             // arrived (that line drops it from the list, see `process`).
-            let still = match e.unit.clone() {
-                Some(unit) => {
-                    self.s
-                        .prober
-                        .as_ref()
-                        .and_then(|p| p.answer(&format!("unit_failed:{unit}"), now_ms))
-                        == Some(true)
-                }
-                None => e.field("collector").is_some(),
+            // `None`: could not be checked (breaker open, no systemctl, slow,
+            // the unit is still changing state). That is never "fine": it is
+            // reported, and says so.
+            let answer = match e.unit.clone() {
+                Some(unit) => self
+                    .s
+                    .prober
+                    .as_ref()
+                    .and_then(|p| p.answer(&format!("unit_failed:{unit}"), now_ms)),
+                None => e.field("collector").map(|_| true),
             };
-            if !still {
+            if answer == Some(false) {
                 continue;
             }
+            let note = if answer.is_some() {
+                "still failed when the planned work ended"
+            } else {
+                "could not check when the planned work ended"
+            };
             e.fields.remove(FIELD_PLANNED);
             e.fields
                 .insert(FIELD_AFTER_WINDOW.to_string(), "yes".to_string());
             e.time_ms = now_ms;
-            e.message = format!("{} (still failed when the planned work ended)", e.message);
+            e.message = format!("{} ({note})", e.message);
             let checks = self.answer_checks(&mut e, now_ms);
             outs.push(Out::Event(e.clone()));
             self.plan(&e, now_ms, &checks, outs);

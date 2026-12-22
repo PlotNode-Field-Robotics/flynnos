@@ -157,6 +157,7 @@ fn fake_systemctl(dir: &Path) -> String {
         for a in \"$@\"; do last=\"$a\"; done\n\
         case \"$last\" in\n\
           failed.service) echo failed;;\n\
+          hang.service) sleep 30;;\n\
           *) echo inactive;;\n\
         esac\n";
     std::fs::write(&p, script).unwrap();
@@ -414,4 +415,52 @@ fn a_stall_that_cleared_by_itself_is_not_said_again() {
     .with_field("collector", "systemd");
     p.process(fake, T0 + 5 * MIN);
     assert_eq!(events(&p.tick(end + 1)).len(), 1);
+}
+
+#[test]
+fn a_unit_that_cannot_be_checked_at_the_end_is_reported_not_dropped() {
+    let d = tmp("nocheck");
+    let end = T0 + 10 * MIN;
+    let w = window("update", &["failed.service"], T0, end);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    let now = T0 + 2 * MIN;
+    feed(&mut p, timeout_lines("failed.service", now), now);
+    // the fake systemctl is gone by the end (missing, as on a broken box)
+    std::fs::remove_file(d.join("systemctl")).unwrap();
+    let late = p.tick(end + 1);
+    let again = events(&late);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(
+        again[0]
+            .message
+            .contains("could not check when the planned work ended"),
+        "{}",
+        again[0].message
+    );
+    assert_eq!(again[0].field(FIELD_AFTER_WINDOW), Some("yes"));
+    // a unit that answers fine is still dropped
+    let d = tmp("fine");
+    let w = window("update", &["fine.service"], T0, end);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    feed(&mut p, timeout_lines("fine.service", now), now);
+    assert!(events(&p.tick(end + 1)).is_empty());
+}
+
+#[test]
+fn a_hung_systemctl_at_the_end_is_reported_too() {
+    let d = tmp("hung");
+    let end = T0 + 10 * MIN;
+    let w = window("update", &["hang.service"], T0, end);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    let now = T0 + 2 * MIN;
+    feed(&mut p, timeout_lines("hang.service", now), now);
+    let t = std::time::Instant::now();
+    let late = p.tick(end + 1);
+    assert!(t.elapsed() < std::time::Duration::from_secs(15));
+    let again = events(&late);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(again[0].message.contains("could not check"));
 }
