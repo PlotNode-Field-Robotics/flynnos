@@ -13,7 +13,7 @@ The item page shows one record at an address that never changes, so you can keep
 
 ## What you can do
 
-- **See where it stands.** The strip at the top has the id, the kind, `closed` if it is, who made it ("Flynn", or "Agent" or "Outside" with the name), a hold chip if an agent has claimed it, and the version. At the right, a word says Saved, Editing, Saving or Not saved.
+- **See where it stands.** The strip at the top has the id, the kind, `closed` if it is, who made it ("Flynn", or "Agent" or "Outside" with the name), a hold chip if an agent has claimed it, and the version. At the right, a word says Saved, Editing, Saving, Not saved or Not confirmed.
 - **Change the title.** Click it and type. The title is at most 80 characters and cannot be empty.
 - **Change a field.** Click the value. The fields you can change are status, priority, category, tags, due, start, planned, waiting on and the description. Kind is changeable too, among the ticket kinds. Other fields of a kind, such as a bug's repro, are shown but not editable here. Add field lists those that are not set yet. A list value saves as soon as you pick it.
 - **Close or reopen.** Close finishes the ticket in the kind's own done status. Reopen brings it back to an open status.
@@ -34,7 +34,8 @@ You open `/i/FT-21`, a bug. You press the status, pick Fixing, and the strip say
 
 - **Someone changed it first:** a save is checked against the version you read. If the ticket moved on, the page reloads it, says "Someone else changed this ticket since you opened it" and saves nothing. What you typed stays in the box.
 - **The server refuses a value:** the page says what the server said, followed by "Nothing was saved."
-- **Offline or no answer:** an item that cannot be read says "Cannot read this item right now". Reload to try again. A save that cannot reach the server says so and writes nothing. Nothing is shown as saved until the server has said so.
+- **Offline or no answer:** an item that cannot be read says "Cannot read this item right now". Reload to try again. If a later refresh of the item on screen fails, it stays, with what you typed, under "Could not refresh. This is what was last read." Nothing is shown as saved until the server has said so.
+- **No clear answer to a save:** if the answer is lost or the server errors, the page says it is not known whether it was saved. Trying the same thing again does not write it twice.
 - **No such item:** "Not found", with a link to Search.
 
 ## See also

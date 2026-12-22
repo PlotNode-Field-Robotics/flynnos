@@ -5,7 +5,7 @@
   // every card is a row of the local index, and its footer says how fresh the
   // copy is.
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
-  import { ApiFailure, postJson } from './api';
+  import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
   import { itemHref, openItem } from './router.svelte';
@@ -88,10 +88,12 @@
     cap.text = text;
     cap.phase = 'sending';
     try {
-      const r = await postJson<{ created?: string[]; replayed?: boolean }>('/capture', {
-        subject: text,
-        idempotency_key: key,
-      });
+      const r = await confirmed(
+        postJson<{ created?: string[]; replayed?: boolean }>('/capture', {
+          subject: text,
+          idempotency_key: key,
+        }),
+      );
       settle(text);
       cap.id = r.created?.[0] ?? null;
       cap.replayed = r.replayed === true;
@@ -99,9 +101,10 @@
       void syncIndex();
     } catch (e) {
       cap.phase = 'failed';
-      if (e instanceof ApiFailure) {
-        // the server answered: it did not write this
-        settle(text);
+      // a plain refusal wrote nothing; a lost answer, a server error, 408 and 429 may have (FT-1524)
+      if (e instanceof ApiFailure && e.status !== 408 && e.status !== 429) {
+        // signed out says nothing of an earlier try: its key is kept
+        if (e.status !== 401) settle(text);
         cap.why = e.status === 401 ? 'You are signed out.' : `The server refused it (${e.code}).`;
       } else {
         markUncertain(text, key);
