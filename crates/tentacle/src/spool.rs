@@ -16,10 +16,10 @@
 //!   the file never grows without bound.
 //! * An item Kora refuses moves to `quarantine.jsonl` beside the spool
 //!   (same line format, same permissions, FT-1570). It is capped at a
-//!   quarter of the spool cap; over it the lowest-severity, oldest item is
-//!   dropped first, critical ones last: that does delete, and is counted.
-//! * How many items in a row were quarantined is recorded too, so a restart
-//!   does not start the count again.
+//!   quarter of the spool cap; a full one takes no more (the item stays in
+//!   the spool). Nothing is deleted from it.
+//! * The refusals per **shape** (kind and source) are recorded too, and a
+//!   held shape's items are left out of batches, over a restart as well.
 //! * On open the file is read back; a torn last line (power cut while
 //!   writing) is skipped.
 
@@ -60,11 +60,24 @@ struct BatchLine {
     seqs: Vec<u64>,
 }
 
-/// Items quarantined in a row with nothing delivered.
+/// What Kora has refused, per shape.
 #[derive(Serialize, Deserialize)]
-struct StreakLine {
-    refused_streak: u32,
+struct ShapesLine {
+    shapes: BTreeMap<String, Shape>,
 }
+
+/// Where one shape of item stands with Kora.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shape {
+    /// Items set aside since one of this shape was last delivered.
+    pub refused: u32,
+    /// Its items stay in the spool, out of the batches.
+    pub held: bool,
+}
+
+/// Most shapes tracked; later ones share one. There are far fewer real ones:
+/// this bounds what a strange spool file can make.
+pub const MAX_SHAPES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct Line {
@@ -106,9 +119,8 @@ pub struct Spool {
     batch: Option<(String, Vec<u64>)>,
     /// The quarantine lines of a spool kept only in memory.
     held: Vec<u8>,
-    streak: u32,
+    shapes: BTreeMap<String, Shape>,
     quarantine_len: u64,
-    quarantine_dropped: u64,
 }
 
 /// The quarantine file is at most this fraction of the spool cap.
@@ -130,9 +142,8 @@ impl Spool {
             dropped_hard: 0,
             batch: None,
             held: Vec::new(),
-            streak: 0,
+            shapes: BTreeMap::new(),
             quarantine_len: 0,
-            quarantine_dropped: 0,
         }
     }
 
@@ -162,9 +173,9 @@ impl Spool {
                                 }
                                 s.settle_batch();
                             } else if let Ok(r) =
-                                serde_json::from_str::<StreakLine>(line.trim_end())
+                                serde_json::from_str::<ShapesLine>(line.trim_end())
                             {
-                                s.streak = r.refused_streak;
+                                s.shapes = r.shapes;
                             } else if let Ok(b) = serde_json::from_str::<BatchLine>(line.trim_end())
                             {
                                 s.batch = Some((b.batch, b.seqs));
@@ -310,17 +321,11 @@ impl Spool {
     }
 
     /// Move items to quarantine: written there first, then removed from the
-    /// spool. Returns how many quarantined items the size cap dropped. On
-    /// error nothing is removed.
-    pub fn quarantine(&mut self, seqs: &[u64]) -> Result<u64, String> {
-        let mut lines: Vec<(Severity, Vec<u8>)> = self
-            .quarantined_bytes()?
-            .split(|b| *b == b'\n')
-            .filter_map(|l| {
-                let parsed: Line = serde_json::from_slice(l).ok()?;
-                Some((parsed.sev, l.to_vec()))
-            })
-            .collect();
+    /// spool. An error (the file is full, or cannot be read or written)
+    /// removes nothing.
+    pub fn quarantine(&mut self, seqs: &[u64]) -> Result<(), String> {
+        let mut out = self.quarantined_bytes()?;
+        let mut added = 0;
         for it in seqs.iter().filter_map(|s| self.items.get(s)) {
             let l = Line {
                 seq: it.seq,
@@ -328,33 +333,19 @@ impl Spool {
                 kind: it.kind,
                 body: it.body.clone(),
             };
-            let text = serde_json::to_vec(&l).map_err(|_| "spool: cannot encode".to_string())?;
-            lines.push((it.sev, text));
-        }
-        let cap = self.cap / QUARANTINE_DIVISOR;
-        let mut size: u64 = lines.iter().map(|(_, l)| l.len() as u64 + 1).sum();
-        let mut lost = 0;
-        while size > cap {
-            // The first of the lowest severity is the oldest of it.
-            let Some(i) = (0..lines.len()).min_by_key(|i| (lines[*i].0, *i)) else {
-                break;
-            };
-            size -= lines.remove(i).1.len() as u64 + 1;
-            lost += 1;
-        }
-        let mut out = Vec::new();
-        for (_, l) in &lines {
-            out.extend_from_slice(l);
+            serde_json::to_writer(&mut out, &l).map_err(|_| "spool: cannot encode".to_string())?;
             out.push(b'\n');
+            added += 1;
+        }
+        if out.len() as u64 > self.cap / QUARANTINE_DIVISOR {
+            return Err("quarantine is full".into());
         }
         match self.quarantine_path() {
             Some(p) => write_atomic(&p, &out, 0o600)?,
             None => self.held = out,
         }
-        self.quarantine_len = lines.len() as u64;
-        self.quarantine_dropped += lost;
-        self.ack(seqs)?;
-        Ok(lost)
+        self.quarantine_len += added;
+        self.ack(seqs)
     }
 
     /// Items in quarantine now.
@@ -362,27 +353,67 @@ impl Spool {
         self.quarantine_len
     }
 
-    /// Items the quarantine's size cap has dropped since start.
-    pub fn quarantine_dropped(&self) -> u64 {
-        self.quarantine_dropped
+    /// The shape of a spooled item: its kind and its source.
+    pub fn shape_of(&self, it: &Item) -> String {
+        let source = it.body["source"]
+            .as_str()
+            .or_else(|| it.body["trigger"]["source"].as_str())
+            .unwrap_or("");
+        let kind = match it.kind {
+            Kind::Event => "event",
+            Kind::WouldHave => "would_have",
+        };
+        let name: String = format!("{kind}/{source}").chars().take(48).collect();
+        if self.shapes.len() >= MAX_SHAPES && !self.shapes.contains_key(&name) {
+            return "other".into();
+        }
+        name
     }
 
-    /// Items quarantined in a row with nothing delivered.
-    pub fn refused_streak(&self) -> u32 {
-        self.streak
+    /// Where a shape stands.
+    pub fn shape(&self, name: &str) -> Shape {
+        self.shapes.get(name).copied().unwrap_or_default()
     }
 
-    /// Record that count. A write that fails only costs it over a restart.
-    pub fn set_refused_streak(&mut self, n: u32) {
-        if n == self.streak {
+    /// The shapes whose items are held.
+    pub fn held_shapes(&self) -> Vec<String> {
+        self.shapes
+            .iter()
+            .filter(|(_, s)| s.held)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// Record where a shape stands. A write that fails only costs it over a
+    /// restart.
+    pub fn set_shape(&mut self, name: &str, shape: Shape) {
+        if self.shape(name) == shape {
             return;
         }
-        self.streak = n;
-        if let Ok(mut text) = serde_json::to_string(&StreakLine { refused_streak: n }) {
+        if shape == Shape::default() {
+            self.shapes.remove(name);
+        } else {
+            self.shapes.insert(name.to_string(), shape);
+        }
+        if let Ok(mut text) = serde_json::to_string(&ShapesLine {
+            shapes: self.shapes.clone(),
+        }) {
             text.push('\n');
             let _ = self.append(&text);
             self.sync();
         }
+    }
+
+    /// The oldest `n` items of the shapes that are not held.
+    pub fn peek_open(&self, n: usize) -> Vec<&Item> {
+        if !self.shapes.values().any(|s| s.held) {
+            return self.peek(n);
+        }
+        self.items
+            .values()
+            .filter(|i| !self.shape(&self.shape_of(i)).held)
+            .take(n)
+            .collect()
     }
 
     fn quarantine_path(&self) -> Option<PathBuf> {
@@ -496,9 +527,9 @@ impl Spool {
             out.extend_from_slice(t.as_bytes());
             out.push(b'\n');
         }
-        if self.streak > 0
-            && let Ok(t) = serde_json::to_string(&StreakLine {
-                refused_streak: self.streak,
+        if !self.shapes.is_empty()
+            && let Ok(t) = serde_json::to_string(&ShapesLine {
+                shapes: self.shapes.clone(),
             })
         {
             out.extend_from_slice(t.as_bytes());

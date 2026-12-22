@@ -149,9 +149,6 @@ pub struct HbState {
     /// Items the device has set aside as refused.
     #[serde(default)]
     pub quarantined: u64,
-    /// Items its quarantine cap has dropped.
-    #[serde(default)]
-    pub quarantine_dropped: u64,
     /// Collectors that report not ok.
     #[serde(default)]
     pub collectors_failing: Vec<String>,
@@ -882,7 +879,6 @@ impl Kora {
                     spool_depth: h.spool_depth,
                     spool_dropped: h.spool_dropped,
                     quarantined: h.quarantined,
-                    quarantine_dropped: h.quarantine_dropped,
                     collectors_failing: failing,
                     silent: false,
                 },
@@ -1188,7 +1184,6 @@ impl Kora {
                     spool_depth: 0,
                     spool_dropped: 0,
                     quarantined: 0,
-                    quarantine_dropped: 0,
                     collectors_failing: Vec::new(),
                     silent: false,
                 });

@@ -195,7 +195,6 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         spool_depth: 0,
         spool_dropped: 0,
         quarantined: 0,
-        quarantine_dropped: 0,
         collectors: BTreeMap::new(),
         units: None,
     }
@@ -2723,15 +2722,37 @@ fn quarantine_counts_show_in_health() {
     let k = enrol(&kora, "DV-4", T0);
     let mut beat = hb("DV-4", 1, T0);
     beat.quarantined = 3;
-    beat.quarantine_dropped = 2;
     let b = batch_of("DV-4", "b-q", vec![], vec![beat.clone()], T0);
     assert_eq!(post(&kora, &k, &b, T0).status, 200);
     let d = &kora.health_view(T0)["devices"][0];
     assert_eq!(d["quarantined"], 3);
-    assert_eq!(d["quarantine_dropped"], 2);
     let mut old = serde_json::to_value(&beat).unwrap();
     old.as_object_mut().unwrap().remove("quarantined");
-    old.as_object_mut().unwrap().remove("quarantine_dropped");
     let old: Heartbeat = serde_json::from_value(old).unwrap();
-    assert_eq!((old.quarantined, old.quarantine_dropped), (0, 0));
+    assert_eq!(old.quarantined, 0);
+}
+
+/// FT-1570: the `User-Agent` of the request reaches the choice of reply.
+#[test]
+fn the_route_passes_the_user_agent_on() {
+    let t = Tmp::new("skew-route");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let at = T0 + 120_000;
+    let b = batch_of("DV-4", "b-s", vec![], vec![], at - 3 * 86_400_000);
+    let body = serde_json::to_vec(&b).unwrap();
+    for (agent, status) in [("User-Agent: tentacle/0.3.43\r\n", 409), ("", 400)] {
+        let mut raw = format!(
+            "POST /kora/v1/ingest HTTP/1.1\r\nContent-Length: {}\r\nKora-Key: {}\r\n\
+             Kora-Signature: {}\r\n{agent}\r\n",
+            body.len(),
+            key_hex(&k),
+            batch::sign(&k, &body),
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+        let req = kora::http::read_request(&mut raw.as_slice(), batch::MAX_BODY).unwrap();
+        let r = kora::http::route(&kora, &req, at);
+        assert_eq!(r.status, status, "{r:?}");
+    }
 }

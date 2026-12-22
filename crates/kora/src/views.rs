@@ -207,7 +207,6 @@ impl Kora {
                     "spool_depth": hb.map(|h| h.spool_depth),
                     "spool_dropped": hb.map(|h| h.spool_dropped),
                     "quarantined": hb.map(|h| h.quarantined),
-                    "quarantine_dropped": hb.map(|h| h.quarantine_dropped),
                     "collectors_failing": hb.map(|h| h.collectors_failing.clone()).unwrap_or_default(),
                     "events_today": g.events_today.get(d).filter(|(day, _)| *day == today).map_or(0, |(_, n)| *n),
                     "open_incidents": open,

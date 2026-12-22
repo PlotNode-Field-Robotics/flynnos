@@ -173,13 +173,10 @@ impl Sinks {
         }
     }
 
-    fn quarantine_stats(&self) -> (u64, u64) {
+    fn quarantined(&self) -> u64 {
         match self {
-            Sinks::Live { spool, .. } => spool
-                .lock()
-                .map(|s| (s.quarantine_len(), s.quarantine_dropped()))
-                .unwrap_or((0, 0)),
-            Sinks::File(_) => (0, 0),
+            Sinks::Live { spool, .. } => spool.lock().map(|s| s.quarantine_len()).unwrap_or(0),
+            Sinks::File(_) => 0,
         }
     }
 
@@ -895,7 +892,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             lp.last_hb_ms = now;
             lp.hb_seq += 1;
             let (depth, dropped, _) = sinks.spool_stats();
-            let (quarantined, quarantine_dropped) = sinks.quarantine_stats();
+            let quarantined = sinks.quarantined();
             let hb = Heartbeat {
                 v: HEARTBEAT_V,
                 device: cfg.device.clone(),
@@ -907,7 +904,6 @@ pub fn run(opts: Options) -> Result<(), String> {
                 spool_depth: depth,
                 spool_dropped: dropped,
                 quarantined,
-                quarantine_dropped,
                 collectors: states.lock().map(|m| m.clone()).unwrap_or_default(),
                 units: unit_reporter.as_mut().and_then(|r| r.report(now)),
             };

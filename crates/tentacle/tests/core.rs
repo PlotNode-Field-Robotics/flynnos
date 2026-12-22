@@ -446,7 +446,6 @@ fn batches_pass_koras_real_ingest_checks() {
         spool_depth: 0,
         spool_dropped: 0,
         quarantined: 0,
-        quarantine_dropped: 0,
         collectors: Default::default(),
         units: None,
     });
@@ -503,7 +502,6 @@ fn batches_match_koras_ingest_shape() {
         spool_depth: 0,
         spool_dropped: 0,
         quarantined: 0,
-        quarantine_dropped: 0,
         collectors: Default::default(),
         units: None,
     });
@@ -771,7 +769,6 @@ fn batches_respect_koras_caps() {
             spool_depth: 0,
             spool_dropped: 0,
             quarantined: 0,
-            quarantine_dropped: 0,
             collectors: Default::default(),
             units: None,
         });
@@ -1286,7 +1283,6 @@ fn hb(seq: u64) -> kora_core::Heartbeat {
         spool_depth: 0,
         spool_dropped: 0,
         quarantined: 0,
-        quarantine_dropped: 0,
         collectors: Default::default(),
         units: None,
     }
@@ -2371,19 +2367,18 @@ fn spool_of(items: &[(Severity, &str)]) -> std::sync::Mutex<Spool> {
     std::sync::Mutex::new(s)
 }
 
-/// Run like the push thread: spool the self-events, and move the clock past
-/// every backoff. Returns the self-events.
+/// Run like the push thread, a step a second: spool the self-events.
+/// Returns them.
 fn run_pusher(
     p: &mut push::Pusher,
     sp: &std::sync::Mutex<Spool>,
     from: i64,
-    steps: usize,
+    steps: u32,
 ) -> Vec<Event> {
     let mut all = Vec::new();
-    let mut now = from;
-    for _ in 0..steps {
+    for i in 0..steps {
         let mut ev = Vec::new();
-        p.step(sp, now, &mut ev);
+        p.step(sp, from + i64::from(i) * 1000, &mut ev);
         for e in ev {
             sp.lock()
                 .unwrap()
@@ -2391,12 +2386,124 @@ fn run_pusher(
                 .unwrap();
             all.push(e);
         }
-        now = (p.backoff.until_ms + 1).max(now + 1);
     }
     all
 }
 
+/// Like [`run_pusher`], with a heartbeat queued every minute, as the agent
+/// does.
+fn run_beating(
+    p: &mut push::Pusher,
+    sp: &std::sync::Mutex<Spool>,
+    from: i64,
+    minutes: u32,
+) -> Vec<Event> {
+    let mut all = Vec::new();
+    for i in 0..minutes {
+        p.heartbeat(hb(u64::from(i)));
+        all.extend(run_pusher(p, sp, from + i64::from(i) * 60_000, 60));
+    }
+    all
+}
+
+/// Spool one event.
+fn put(sp: &std::sync::Mutex<Spool>, source: Source, sev: Severity, msg: &str) {
+    let e = Event::new("DV-13", source, 1, sev, msg);
+    sp.lock()
+        .unwrap()
+        .push(Kind::Event, sev, serde_json::to_value(&e).unwrap())
+        .unwrap();
+}
+
+/// The messages still in the spool.
+fn waiting(sp: &std::sync::Mutex<Spool>) -> Vec<String> {
+    sp.lock()
+        .unwrap()
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.body["message"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// How many of the quarantined items' messages start with `prefix`.
+fn set_aside(sp: &std::sync::Mutex<Spool>, prefix: &str) -> usize {
+    sp.lock()
+        .unwrap()
+        .quarantined()
+        .iter()
+        .filter(|b| b["message"].as_str().is_some_and(|m| m.starts_with(prefix)))
+        .count()
+}
+
+/// Everything is delivered, waiting or set aside: nothing is gone.
+fn accounted(sp: &std::sync::Mutex<Spool>, taken: &Log, msgs: &[String]) {
+    let waiting = waiting(sp);
+    let aside = sp.lock().unwrap().quarantined();
+    let taken = taken.lock().unwrap();
+    for m in msgs {
+        assert!(
+            waiting.contains(m)
+                || taken.messages.contains(m)
+                || aside.iter().any(|b| b["message"] == m.as_str()),
+            "{m} is gone"
+        );
+    }
+}
+
 const BAD: &str = r#"{"error":"bad_batch","message":"event 0: bad"}"#;
+const LIMIT: usize = push::QUARANTINE_LIMIT as usize;
+
+/// What a judged Kora has taken.
+#[derive(Default)]
+struct Taken {
+    messages: Vec<String>,
+    heartbeats: usize,
+}
+
+type Shared<T> = std::sync::Arc<T>;
+type Log = Shared<std::sync::Mutex<Taken>>;
+
+/// A Kora that refuses what `bad` says and records the rest.
+fn picky(bad: impl Fn(&push::Batch) -> bool + Send + 'static) -> (push::Pusher, Log) {
+    let taken: Log = Default::default();
+    let log = taken.clone();
+    let p = judged(move |b| {
+        if bad(b) {
+            return (400, BAD.into());
+        }
+        let mut t = log.lock().unwrap();
+        t.messages
+            .extend(b.events.iter().map(|e| e.message.clone()));
+        t.heartbeats += b.heartbeats.len();
+        (200, "{}".into())
+    });
+    (p, taken)
+}
+
+/// A switch for a Kora that is broken until it is not.
+fn switch() -> Shared<std::sync::atomic::AtomicBool> {
+    Shared::new(std::sync::atomic::AtomicBool::new(true))
+}
+
+fn on(s: &std::sync::atomic::AtomicBool) -> bool {
+    s.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn off(s: &std::sync::atomic::AtomicBool) {
+    s.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn numbered(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix} {i}.")).collect()
+}
+
+fn spool_from(source: Source, sev: Severity, msgs: &[String]) -> std::sync::Mutex<Spool> {
+    let sp = std::sync::Mutex::new(Spool::in_memory(64 << 20));
+    for m in msgs {
+        put(&sp, source, sev, m);
+    }
+    sp
+}
 
 #[test]
 fn a_kora_that_always_says_400_cannot_make_a_loop_or_lose_critical_events() {
@@ -2413,61 +2520,205 @@ fn a_kora_that_always_says_400_cannot_make_a_loop_or_lose_critical_events() {
 }
 
 #[test]
-fn many_refusals_in_a_row_stop_quarantining_and_errors_do_not_multiply() {
-    let mut p = judged(|_| (400, BAD.into()));
-    let msgs: Vec<String> = (0..20).map(|i| format!("event {i}")).collect();
-    let items: Vec<(Severity, &str)> = msgs
-        .iter()
-        .map(|m| (Severity::Critical, m.as_str()))
-        .collect();
-    let sp = spool_of(&items);
-    let ev = run_pusher(&mut p, &sp, 1000, 200);
-    let limit = push::QUARANTINE_LIMIT as usize;
-    assert_eq!(sp.lock().unwrap().quarantined().len(), limit);
-    // one per quarantined item and one for the hold, however long it goes on
-    assert_eq!(ev.len(), limit + 1, "{ev:?}");
-    assert_eq!(
-        sp.lock().unwrap().depth() as usize,
-        items.len() - limit + ev.len()
+fn heartbeats_taken_and_every_item_refused_sets_aside_five_of_each_shape() {
+    let broken = switch();
+    let b = broken.clone();
+    let (mut p, taken) = picky(move |batch| on(&b) && !batch.events.is_empty());
+    let msgs = numbered("event", 1000);
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    let ev = run_beating(&mut p, &sp, 1000, 120);
+    assert!(taken.lock().unwrap().heartbeats > 100, "they keep flowing");
+    // the items, and the reports about them: five of each shape
+    assert_eq!(set_aside(&sp, "event "), LIMIT);
+    assert_eq!(sp.lock().unwrap().quarantine_len() as usize, 2 * LIMIT);
+    // five reports and a hold for the items, a hold for the reports
+    assert_eq!(ev.len(), LIMIT + 2, "{ev:?}");
+    assert!(
+        ev.iter()
+            .any(|e| e.message.contains("holding event/journal")),
+        "{ev:?}"
     );
-    // holding: the wait has grown past the one-minute steps of the search
-    let now = p.backoff.until_ms + 1;
-    let mut more = Vec::new();
-    p.step(&sp, now, &mut more);
-    assert!(p.backoff.until_ms - now > push::REFUSED_MAX_WAIT_MS);
-    assert!(more.is_empty());
+    accounted(&sp, &taken, &msgs);
+    off(&broken);
+    run_beating(&mut p, &sp, 100_000_000, 30);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    accounted(&sp, &taken, &msgs);
+    assert_eq!(taken.lock().unwrap().messages.len(), 1000 - LIMIT + 2);
 }
 
 #[test]
-fn one_bad_item_is_quarantined_and_the_rest_delivered() {
-    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let seen = got.clone();
-    let mut p = judged(move |b| {
-        if b.events.iter().any(|e| e.message == "poison") {
-            return (400, BAD.into());
-        }
-        seen.lock()
-            .unwrap()
-            .extend(b.events.iter().map(|e| e.message.clone()));
-        (200, "{}".into())
-    });
-    let sp = spool_of(&[
-        (Severity::Info, "a"),
-        (Severity::Info, "b"),
-        (Severity::Info, "poison"),
-        (Severity::Critical, "c"),
-        (Severity::Info, "d"),
-    ]);
-    p.heartbeat(hb(1));
-    run_pusher(&mut p, &sp, 1000, 40);
-    let got = got.lock().unwrap();
-    for m in ["a", "b", "c", "d"] {
-        assert!(got.iter().any(|g| g == m), "{m} not delivered: {got:?}");
-    }
-    let q = sp.lock().unwrap().quarantined();
-    assert_eq!(q.len(), 1);
-    assert_eq!(q[0]["message"], "poison");
+fn a_kora_that_refuses_everything_gets_no_more_than_the_limit_and_recovers() {
+    let broken = switch();
+    let b = broken.clone();
+    let (mut p, taken) = picky(move |_| on(&b));
+    let msgs = numbered("event", 20);
+    let sp = spool_from(Source::Journal, Severity::Critical, &msgs);
+    run_beating(&mut p, &sp, 1000, 120);
+    assert_eq!(set_aside(&sp, "event "), LIMIT);
+    accounted(&sp, &taken, &msgs);
+    off(&broken);
+    run_beating(&mut p, &sp, 100_000_000, 30);
     assert_eq!(sp.lock().unwrap().depth(), 0);
+    accounted(&sp, &taken, &msgs);
+    assert!(taken.lock().unwrap().heartbeats > 0);
+}
+
+#[test]
+fn one_refused_collector_does_not_hold_the_others() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.source == Source::Docker));
+    let sp = std::sync::Mutex::new(Spool::in_memory(64 << 20));
+    let good = numbered("good", 300);
+    let bad = numbered("bad", 300);
+    for (g, b) in good.iter().zip(&bad) {
+        put(&sp, Source::Docker, Severity::Info, b);
+        put(&sp, Source::Journal, Severity::Info, g);
+    }
+    // ten minutes
+    run_pusher(&mut p, &sp, 1000, 600);
+    let got = taken.lock().unwrap().messages.clone();
+    for m in &good {
+        assert!(got.contains(m), "{m}");
+    }
+    assert_eq!(set_aside(&sp, "bad "), LIMIT);
+    assert_eq!(waiting(&sp).len(), bad.len() - LIMIT);
+    accounted(&sp, &taken, &bad);
+}
+
+#[test]
+fn good_items_behind_fifty_bad_ones_of_their_shape_arrive() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let mut msgs = numbered("bad", 50);
+    msgs.extend(numbered("good", 4));
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_pusher(&mut p, &sp, 1000, 20_000);
+    let got = taken.lock().unwrap().messages.clone();
+    for m in &msgs[50..] {
+        assert!(got.contains(m), "{m}");
+    }
+    accounted(&sp, &taken, &msgs);
+}
+
+#[test]
+fn a_new_good_item_behind_a_large_refused_backlog_is_tried_soon() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let msgs = numbered("bad", 500);
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    // hours of refused probes
+    run_pusher(&mut p, &sp, 1000, 20_000);
+    put(&sp, Source::Journal, Severity::Info, "fresh and good");
+    // two of the longest waits
+    run_pusher(&mut p, &sp, 100_000_000, 800);
+    assert!(
+        taken
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m == "fresh and good")
+    );
+    accounted(&sp, &taken, &msgs);
+}
+
+#[test]
+fn a_restart_during_a_hold_keeps_the_hold() {
+    let dir = tmp("holdrestart");
+    let broken = switch();
+    let msgs = numbered("event", 20);
+    let open = || std::sync::Mutex::new(Spool::open(&dir, 1 << 20).unwrap());
+    {
+        let sp = open();
+        for m in &msgs {
+            put(&sp, Source::Journal, Severity::Critical, m);
+        }
+    }
+    let taken_after = |restart: i64| {
+        let sp = open();
+        let b = broken.clone();
+        let (mut p, taken) = picky(move |_| on(&b));
+        run_pusher(&mut p, &sp, 1000 + restart * 100_000_000, 1200);
+        (sp, p, taken)
+    };
+    let held = {
+        let (sp, _, _) = taken_after(0);
+        assert_eq!(set_aside(&sp, "event "), LIMIT);
+        sp.lock().unwrap().held_shapes()
+    };
+    assert!(held.contains(&"event/journal".to_string()), "{held:?}");
+    let aside = open().lock().unwrap().quarantine_len();
+    for restart in 1..3 {
+        let (sp, _, _) = taken_after(restart);
+        assert_eq!(sp.lock().unwrap().quarantine_len(), aside);
+        assert_eq!(sp.lock().unwrap().held_shapes(), held);
+    }
+    off(&broken);
+    let (sp, _, taken) = taken_after(9);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    assert!(sp.lock().unwrap().held_shapes().is_empty());
+    accounted(&sp, &taken, &msgs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unwritable_quarantine_holds_the_shape_and_the_others_flow() {
+    let dir = tmp("qfail");
+    let sp = std::sync::Mutex::new(Spool::open(&dir, 1 << 20).unwrap());
+    put(&sp, Source::Docker, Severity::Critical, "poison");
+    let good = numbered("good", 20);
+    for m in &good {
+        put(&sp, Source::Journal, Severity::Info, m);
+    }
+    // the file cannot be written, as on a full disk
+    std::fs::create_dir(dir.join("quarantine.tmp")).unwrap();
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message == "poison"));
+    let ev = run_pusher(&mut p, &sp, 1000, 600);
+    for m in &good {
+        assert!(taken.lock().unwrap().messages.contains(m), "{m}");
+    }
+    assert!(waiting(&sp).contains(&"poison".to_string()));
+    assert!(sp.lock().unwrap().quarantined().is_empty());
+    assert!(
+        ev.iter().any(|e| e.message.contains("holding event/docker")
+            && e.message.contains("cannot be set aside")),
+        "{ev:?}"
+    );
+    // the disk is well again, and Kora takes another of that shape
+    std::fs::remove_dir(dir.join("quarantine.tmp")).unwrap();
+    put(&sp, Source::Docker, Severity::Info, "a good one");
+    run_pusher(&mut p, &sp, 100_000_000, 1200);
+    assert_eq!(set_aside(&sp, "poison"), 1);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_full_quarantine_deletes_nothing_and_holds_the_shape() {
+    let dir = tmp("qfull");
+    // room in quarantine for three items or so, in the spool for all
+    let sp = std::sync::Mutex::new(Spool::open(&dir, 4096).unwrap());
+    let bad = numbered("bad", 6);
+    for m in &bad {
+        put(&sp, Source::Docker, Severity::Info, m);
+    }
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.source == Source::Docker));
+    let ev = run_pusher(&mut p, &sp, 1000, 600);
+    let aside = set_aside(&sp, "bad ");
+    assert!((1..LIMIT).contains(&aside), "{aside}");
+    assert!(
+        ev.iter().any(|e| e.message.contains("quarantine is full")),
+        "{ev:?}"
+    );
+    put(&sp, Source::Journal, Severity::Info, "good");
+    run_pusher(&mut p, &sp, 100_000_000, 600);
+    assert!(taken.lock().unwrap().messages.contains(&"good".to_string()));
+    accounted(&sp, &taken, &bad);
+    let meta = std::fs::metadata(dir.join("quarantine.jsonl")).unwrap();
+    assert!(meta.len() <= 4096 / tentacle::spool::QUARANTINE_DIVISOR);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2512,248 +2763,6 @@ fn a_clock_refusal_keeps_everything_until_the_clock_is_right() {
         ));
         assert_eq!(sp.lock().unwrap().depth(), 0);
     }
-}
-
-#[test]
-fn a_plain_400_without_a_word_keeps_the_data() {
-    let mut p = judged(|_| (400, String::new()));
-    let sp = spool_of(&[(Severity::Info, "a"), (Severity::Info, "b")]);
-    let mut ev = Vec::new();
-    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
-    assert_eq!(sp.lock().unwrap().depth(), 2);
-    run_pusher(&mut p, &sp, 100_000, 50);
-    // moved aside, never deleted
-    let q = sp.lock().unwrap().quarantined();
-    for m in ["a", "b"] {
-        assert!(q.iter().any(|b| b["message"] == m), "{m}: {q:?}");
-    }
-}
-
-#[test]
-fn quarantine_is_bounded_private_and_drops_critical_last() {
-    let dir = tmp("quarantine");
-    let mut s = Spool::open(&dir, 4096).unwrap();
-    let add = |s: &mut Spool, sev: Severity, msg: String| {
-        let e = Event::new("DV-13", Source::Journal, 1, sev, msg);
-        s.push(Kind::Event, sev, serde_json::to_value(&e).unwrap())
-            .unwrap()
-    };
-    let crit = add(&mut s, Severity::Critical, "keep me".into());
-    s.quarantine(&[crit]).unwrap();
-    let mut lost = 0;
-    for i in 0..20 {
-        let seq = add(&mut s, Severity::Info, format!("filler {i}"));
-        lost += s.quarantine(&[seq]).unwrap();
-    }
-    assert!(lost > 0);
-    assert_eq!(s.depth(), 0);
-    let q = s.quarantined();
-    assert_eq!(q[0]["message"], "keep me");
-    assert_eq!(q.last().unwrap()["message"], "filler 19");
-    let meta = std::fs::metadata(dir.join("quarantine.jsonl")).unwrap();
-    assert!(meta.len() <= 4096 / tentacle::spool::QUARANTINE_DIVISOR);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// What a judged Kora has taken.
-#[derive(Default)]
-struct Taken {
-    messages: Vec<String>,
-    heartbeats: usize,
-}
-
-type Shared<T> = std::sync::Arc<T>;
-type Log = Shared<std::sync::Mutex<Taken>>;
-
-/// A Kora that refuses what `bad` says and records the rest.
-fn picky(bad: impl Fn(&push::Batch) -> bool + Send + 'static) -> (push::Pusher, Log) {
-    let taken: Log = Default::default();
-    let log = taken.clone();
-    let p = judged(move |b| {
-        if bad(b) {
-            return (400, BAD.into());
-        }
-        let mut t = log.lock().unwrap();
-        t.messages
-            .extend(b.events.iter().map(|e| e.message.clone()));
-        t.heartbeats += b.heartbeats.len();
-        (200, "{}".into())
-    });
-    (p, taken)
-}
-
-/// Like [`run_pusher`], with a heartbeat queued every second step: in the
-/// agent they are far rarer than steps, so items get their turns too.
-fn run_beating(p: &mut push::Pusher, sp: &std::sync::Mutex<Spool>, from: i64, beats: u64) {
-    for i in 0..beats {
-        p.heartbeat(hb(i));
-        run_pusher(p, sp, from + i64::try_from(i).unwrap() * 600_000, 2);
-    }
-}
-
-#[test]
-fn more_bad_items_than_the_limit_do_not_block_the_good_ones() {
-    for bad in [6usize, 50] {
-        let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
-        let mut msgs: Vec<String> = (0..bad).map(|i| format!("bad {i}")).collect();
-        msgs.extend(["good 1", "good 2", "good 3", "disk gone"].map(String::from));
-        let items: Vec<(Severity, &str)> = msgs
-            .iter()
-            .map(|m| {
-                let sev = if m == "disk gone" {
-                    Severity::Critical
-                } else {
-                    Severity::Info
-                };
-                (sev, m.as_str())
-            })
-            .collect();
-        let sp = spool_of(&items);
-        run_pusher(&mut p, &sp, 1000, 1000);
-        let got = &taken.lock().unwrap().messages;
-        for m in ["good 1", "good 2", "good 3", "disk gone"] {
-            assert!(got.iter().any(|g| g == m), "{bad} bad: {m} not delivered");
-        }
-        assert_eq!(sp.lock().unwrap().quarantined().len(), bad);
-        assert_eq!(sp.lock().unwrap().depth(), 0);
-    }
-}
-
-#[test]
-fn a_heartbeat_taken_while_holding_lets_quarantining_go_on() {
-    // every item is bad; only heartbeats are taken
-    let (mut p, taken) = picky(|b| !b.events.is_empty());
-    let msgs: Vec<String> = (0..12).map(|i| format!("bad {i}")).collect();
-    let items: Vec<(Severity, &str)> = msgs.iter().map(|m| (Severity::Info, m.as_str())).collect();
-    let sp = spool_of(&items);
-    run_beating(&mut p, &sp, 1000, 300);
-    assert!(taken.lock().unwrap().heartbeats > 0);
-    let q = sp.lock().unwrap().quarantined();
-    for m in &msgs {
-        assert!(q.iter().any(|b| b["message"] == m.as_str()), "{m}");
-    }
-}
-
-#[test]
-fn a_kora_that_refuses_everything_gets_no_more_than_the_limit_and_recovers() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let broken: Shared<AtomicBool> = Shared::new(AtomicBool::new(true));
-    let b = broken.clone();
-    let (mut p, taken) = picky(move |_| b.load(Ordering::Relaxed));
-    let msgs: Vec<String> = (0..20).map(|i| format!("event {i}")).collect();
-    let items: Vec<(Severity, &str)> = msgs
-        .iter()
-        .map(|m| (Severity::Critical, m.as_str()))
-        .collect();
-    let sp = spool_of(&items);
-    run_beating(&mut p, &sp, 1000, 300);
-    let limit = push::QUARANTINE_LIMIT as usize;
-    assert_eq!(sp.lock().unwrap().quarantined().len(), limit);
-    assert!(sp.lock().unwrap().depth() as usize >= items.len() - limit);
-    broken.store(false, Ordering::Relaxed);
-    run_beating(&mut p, &sp, 1_000_000_000, 40);
-    assert_eq!(sp.lock().unwrap().depth(), 0);
-    let taken = taken.lock().unwrap();
-    for m in &msgs[limit..] {
-        assert!(taken.messages.iter().any(|g| g == m), "{m}");
-    }
-    assert!(taken.heartbeats > 0);
-}
-
-#[test]
-fn a_restart_in_the_middle_of_a_hold_quarantines_nothing_more() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let dir = tmp("holdrestart");
-    let broken: Shared<AtomicBool> = Shared::new(AtomicBool::new(true));
-    let open = || std::sync::Mutex::new(Spool::open(&dir, 1 << 20).unwrap());
-    let sp = open();
-    for i in 0..20 {
-        let msg = format!("event {i}");
-        let e = Event::new("DV-13", Source::Journal, 1, Severity::Critical, msg);
-        sp.lock()
-            .unwrap()
-            .push(
-                Kind::Event,
-                Severity::Critical,
-                serde_json::to_value(&e).unwrap(),
-            )
-            .unwrap();
-    }
-    let limit = push::QUARANTINE_LIMIT as usize;
-    for restart in 0..3 {
-        let sp = open();
-        let b = broken.clone();
-        let (mut p, _) = picky(move |_| b.load(Ordering::Relaxed));
-        run_pusher(&mut p, &sp, 1000 + restart * 100_000_000, 60);
-        assert_eq!(sp.lock().unwrap().quarantined().len(), limit);
-        assert_eq!(sp.lock().unwrap().quarantine_len(), limit as u64);
-    }
-    broken.store(false, Ordering::Relaxed);
-    let sp = open();
-    let (mut p, taken) = picky(|_| false);
-    run_pusher(&mut p, &sp, 1_000_000_000, 40);
-    assert_eq!(sp.lock().unwrap().depth(), 0);
-    let got = &taken.lock().unwrap().messages;
-    for i in limit..20 {
-        assert!(got.iter().any(|g| *g == format!("event {i}")), "{i}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_failed_quarantine_write_keeps_the_item() {
-    let dir = tmp("qfail");
-    let mut s = Spool::open(&dir, 1 << 20).unwrap();
-    let e = Event::new("DV-13", Source::Journal, 1, Severity::Critical, "poison");
-    s.push(
-        Kind::Event,
-        Severity::Critical,
-        serde_json::to_value(&e).unwrap(),
-    )
-    .unwrap();
-    let sp = std::sync::Mutex::new(s);
-    // the file cannot be written, as on a full disk
-    std::fs::create_dir(dir.join("quarantine.tmp")).unwrap();
-    let (mut p, _) = picky(|b| b.events.iter().any(|e| e.message == "poison"));
-    run_pusher(&mut p, &sp, 1000, 20);
-    assert_eq!(sp.lock().unwrap().depth(), 1);
-    assert!(sp.lock().unwrap().quarantined().is_empty());
-    std::fs::remove_dir(dir.join("quarantine.tmp")).unwrap();
-    run_pusher(&mut p, &sp, 100_000_000, 20);
-    assert_eq!(sp.lock().unwrap().quarantined()[0]["message"], "poison");
-    assert_eq!(sp.lock().unwrap().depth(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_full_quarantine_is_reported_even_for_a_refused_report() {
-    let mut s = Spool::in_memory(4096);
-    let push_one = |s: &mut Spool, e: Event| {
-        s.push(Kind::Event, e.severity, serde_json::to_value(&e).unwrap())
-            .unwrap()
-    };
-    for i in 0..6 {
-        let msg = format!("filler {i}");
-        let e = Event::new("DV-13", Source::Journal, 1, Severity::Info, msg);
-        let seq = push_one(&mut s, e);
-        s.quarantine(&[seq]).unwrap();
-    }
-    let before = s.quarantine_dropped();
-    let report = Event::new("DV-13", Source::App, 1, Severity::Error, "a report")
-        .with_field("refusal", "quarantine");
-    push_one(&mut s, report);
-    let sp = std::sync::Mutex::new(s);
-    let mut p = judged(|_| (400, BAD.into()));
-    let mut ev = Vec::new();
-    p.step(&sp, 1000, &mut ev);
-    assert!(sp.lock().unwrap().quarantine_dropped() > before);
-    assert_eq!(ev.len(), 1, "{ev:?}");
-    assert!(ev[0].message.contains("quarantine full"), "{ev:?}");
 }
 
 #[test]

@@ -416,9 +416,6 @@ pub struct Heartbeat {
     /// Absent from an older Tentacle.
     #[serde(default)]
     pub quarantined: u64,
-    /// Items the quarantine's size cap has dropped since start.
-    #[serde(default)]
-    pub quarantine_dropped: u64,
     /// Each collector by name (`journal`, `kmsg`, `docker`...).
     #[serde(default)]
     pub collectors: BTreeMap<String, CollectorState>,

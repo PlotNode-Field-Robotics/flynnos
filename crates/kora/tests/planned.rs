@@ -120,7 +120,6 @@ fn hb(
         spool_depth: 0,
         spool_dropped: 0,
         quarantined: 0,
-        quarantine_dropped: 0,
         collectors: BTreeMap::new(),
         units,
     }
