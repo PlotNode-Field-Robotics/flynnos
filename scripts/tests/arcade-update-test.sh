@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests for the unattended mode of scripts/arcade-update.sh (AUTO=1): the
-# guards that run before anything is installed. curl, gh, sudo, systemctl
-# and date are stubs on PATH; nothing leaves the machine and nothing is
-# installed. Needs Linux on aarch64 (the arcade-build runner). Run from the
+# guards that run before anything is installed, and whole updates (install,
+# rollback, a run that is cut off) in a temporary folder. curl, gh, sudo,
+# systemctl and date are stubs on PATH; nothing leaves the machine and nothing
+# is installed on it. Needs Linux on aarch64 (the arcade-build runner). Run from the
 # repo root:
 #   bash scripts/tests/arcade-update-test.sh
 set -uo pipefail
@@ -97,13 +98,13 @@ run || no "listed build: exit $?"
 fetched "flynnos-aarch64-linux-$sha.tar.gz" && no "listed build: the tarball was fetched"
 rm "$w/state/arcade-failed"
 
-# the running install is unhealthy: one skip line, nothing fetched or listed
-run SVC_UP=0 || no "unhealthy: exit $?"
-grep -qx "flynnos-update: skip $sha: .*nothing changed" "$w/out" || no "unhealthy: no skip line: $(cat "$w/out")"
-[ "$(grep -c . "$w/out")" = 1 ] || no "unhealthy: more than one journal line"
-fetched "flynnos-aarch64-linux-$sha.tar.gz" && no "unhealthy: the tarball was fetched"
-[ ! -e "$w/state/arcade-failed" ] || no "unhealthy: the build was listed"
+# the running install is unhealthy: said loudly, and the newer build is fetched
+# and checked all the same (this one is not a real tarball, so it is refused)
+run SVC_UP=0 && no "unhealthy: a broken tarball was accepted"
+grep -q "^flynnos-update: WARNING: the running install is NOT HEALTHY .*$sha" "$w/out" || no "unhealthy: no warning line: $(cat "$w/out")"
+fetched "flynnos-aarch64-linux-$sha.tar.gz" || no "unhealthy: the newer build was not fetched"
 grep -q 'not healthy' "$w/state/arcade-update.log" || no "unhealthy: the run's log was not kept"
+rm -f "$w/state/arcade-failed"
 
 # the quiet window: one skip line, nothing fetched
 run FAKE_HHMM=0317 || no "quiet window: exit $?"
@@ -229,6 +230,273 @@ touch "$g/.gem.new/x"
 try_link || no "gem link: a directory in the way stopped the step"
 [ -d "$g/.gem.new" ] && [ ! -e "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: touched a directory in the way"
 grep -q 'in the way' "$w/gem-err" || no "gem link: no note for the directory in the way"
+
+# --- whole updates -------------------------------------------------------
+# A small box: "flynnosd" is a script whose version and health are in its text,
+# "running" is the copy that the systemctl stub makes at a restart. The script
+# under test is the real one with only the libpdfium pin swapped for a made-up file.
+x=$w/box
+mkdir -p "$x/stub" "$x/pkg"
+cp "$w/stub/gh" "$w/stub/date" "$x/stub/"
+echo "made-up library" > "$x/pkg/libpdfium.so"
+pin=$(sha256sum "$x/pkg/libpdfium.so" | cut -d' ' -f1)
+sed "s/^PDFIUM_SO_SHA256=.*/PDFIUM_SO_SHA256=$pin/" "$S" > "$x/update.sh"
+grep -q "^PDFIUM_SO_SHA256=$pin\$" "$x/update.sh" || no "box: the libpdfium pin was not swapped"
+all_bins="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos tentacle-fleet"
+
+cat > "$x/stub/curl" << 'EOF'
+#!/usr/bin/env bash
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
+done
+name=${url##*/}
+echo "$name" >> "$STUB_LOG"
+case "$url" in
+  https://portal.example.invalid/*)
+    [ ! -e "$BOX/caddy-down" ] || exit 7
+    case "$name" in
+      health) echo '{"ok":true}' ;;
+      build) printf '{"server":"%s","web":"%s"}\n' "$("$BOX/running" version)" "$(basename "$(readlink "$WEB_ROOT/current")")" ;;
+      build.json) cat "$WEB_ROOT/current/build.json" ;;
+    esac ;;
+  *) cp "$BOX/rel/$name" "$out" ;;
+esac
+EOF
+# KILL_AT_RESTART: the updater gets this signal as the restart begins; a build
+# whose text says HANG never gets ready
+cat > "$x/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$STUB_LOG"
+case "$*" in
+  *sea-backup*) exit 3 ;;
+  "is-active --quiet flynnosd") "$BOX/running" health ;;
+  "is-active flynnosd") if [ -e "$BOX/stopped" ]; then echo inactive; elif "$BOX/running" health; then echo active; else echo failed; fi ;;
+  *MainPID*) echo 4242 ;;
+  "restart flynnosd")
+    if [ -n "${KILL_AT_RESTART:-}" ]; then kill "-$KILL_AT_RESTART" "$(cat "$BOX/pid")"; exit 1; fi
+    cp "$BIN_DIR/flynnosd" "$BOX/running.new" && mv "$BOX/running.new" "$BOX/running"
+    ! grep -q HANG "$BOX/running" || exec /usr/bin/sleep 60
+    "$BOX/running" health ;;
+  "reset-failed flynnosd") ;;
+  *) exit 1 ;;
+esac
+EOF
+# FAIL: a command that matches this pattern fails
+cat > "$x/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+# shellcheck disable=SC2254
+case "$*" in ${FAIL:-none}) exit 1 ;; esac
+case "$1" in
+  sync | chown) exit 0 ;;
+  sha256sum) case "$2" in /proc/*) exec sha256sum "$BOX/running" ;; esac ;;
+  install) # nobody is root here
+    a=()
+    while [ $# -gt 0 ]; do case "$1" in -o | -g) shift 2 ;; *) a+=("$1"); shift ;; esac; done
+    set -- "${a[@]}" ;;
+esac
+exec "$@"
+EOF
+cat > "$x/stub/stat" << 'EOF'
+#!/usr/bin/env bash
+if [ "$2" = %u ]; then echo 0; else echo 755; fi
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$x/stub/sleep"
+chmod +x "$x"/stub/*
+
+daemon() { # $1 = version, $2 = ok, sick or HANG
+  local rc=0
+  [ "$2" = ok ] || rc=1
+  cat << EOF
+#!/usr/bin/env bash
+# $2
+case "\$1" in
+  version) echo "flynnosd $1" ;;
+  health) exit $rc ;;
+  status) "\$BOX/running" health || exit 1; echo "{\"version\":\"\$("\$BOX/running" version | cut -d' ' -f2)\"}" ;;
+esac
+EOF
+}
+release() { # $1 = sha, $2 = version, $3 = ok, sick or HANG: the newest build
+  local t=flynnos-aarch64-linux-$1 b
+  rm -rf "${x:?}/rel" "${x:?}/pkg/$t"
+  mkdir -p "$x/rel" "$x/pkg/$t/web"
+  for b in $all_bins; do printf '#!/usr/bin/env bash\n# %s\n' "$2" > "$x/pkg/$t/$b"; done
+  daemon "$2" "$3" > "$x/pkg/$t/flynnosd"
+  cp "$x/pkg/libpdfium.so" "$x/pkg/$t/"
+  (cd "$x/pkg/$t" && sha256sum libpdfium.so > PDFIUM.sha256)
+  echo "$1 1700000000" > "$x/pkg/$t/VERSION"
+  echo web > "$x/pkg/$t/web/index.html"
+  printf '{"build_id":"%s00000"}\n' "$1" > "$x/pkg/$t/web/build.json"
+  tar -czf "$x/rel/$t.tar.gz" -C "$x/pkg" "$t"
+  (cd "$x/rel" && sha256sum "$t.tar.gz" > SHA256SUMS)
+}
+box() { # $1 = ok or sick: version 1 (build aaaaaaa) is installed and running
+  rm -rf "${x:?}/bin" "${x:?}/lib" "${x:?}/state" "${x:?}/web" "${x:?}/caddy-down" "${x:?}/stopped"
+  mkdir -p "$x/bin" "$x/lib" "$x/state" "$x/web/aaaaaaa00000"
+  local b
+  # tentacle-fleet is not there yet: a rollback takes the new one away again
+  for b in $all_bins; do [ "$b" = tentacle-fleet ] || printf '#!/usr/bin/env bash\n# 1\n' > "$x/bin/$b"; done
+  daemon 1 "$1" > "$x/bin/flynnosd"
+  chmod +x "$x"/bin/*
+  cp "$x/bin/flynnosd" "$x/running"
+  echo "old library" > "$x/lib/libpdfium.so"
+  echo old > "$x/web/aaaaaaa00000/index.html"
+  echo '{"build_id":"aaaaaaa00000"}' > "$x/web/aaaaaaa00000/build.json"
+  ln -s "$x/web/aaaaaaa00000" "$x/web/current"
+  echo "aaaaaaa 1600000000" > "$x/state/arcade-build"
+}
+up() { # one AUTO=1 run on the box, with extra env words
+  : > "$x/log"
+  # what a killed run left behind may hold the lock for a moment
+  [ ! -e "$x/state/arcade-update.lock" ] || flock -w 10 "$x/state/arcade-update.lock" true
+  env PATH="$x/stub:$PATH" STUB_LOG="$x/log" BOX="$x" STATE_DIR="$x/state" BIN_DIR="$x/bin" LIB_DIR="$x/lib" \
+    WEB_ROOT="$x/web" CREDENTIALS_DIRECTORY="$w/creds" PORTAL_URL=https://portal.example.invalid AUTO=1 \
+    STATUS_TRIES=2 RESTART_TIMEOUT=2 "$@" \
+    bash -c 'echo $$ > "$BOX/pid"; exec bash "$BOX/update.sh"' > "$x/out" 2> "$x/err"
+}
+says() { grep -q -- "$2" "$x/out" || no "$1: the journal does not say '$2': $(cat "$x/out")"; }
+is_new() { # $1 = case: version 2 (build bbbbbbb) is installed, running and recorded
+  grep -q 'flynnosd 2' "$x/running" || no "$1: the new flynnosd is not running"
+  grep -q '^# 2' "$x/bin/flynnos-mcp" || no "$1: the new flynnos-mcp is not installed"
+  [ "$(readlink "$x/web/current")" = "$x/web/bbbbbbb00000" ] || no "$1: the new web build is not live"
+  grep -q '^bbbbbbb ' "$x/state/arcade-build" || no "$1: the new build is not recorded"
+  [ ! -e "$x/state/arcade-pending" ] || no "$1: the pending file was left"
+  [ ! -e "$x/bin/flynnosd.undo" ] || no "$1: the .undo copies were left"
+}
+is_old() { # $1 = case, $2 = "part" when the web step was made to fail: version 1 is back
+  grep -q 'flynnosd 1' "$x/running" || no "$1: the old flynnosd is not running"
+  cmp -s "$x/running" "$x/bin/flynnosd" || no "$1: the old flynnosd is not installed"
+  grep -q '^# 1' "$x/bin/flynnos-mcp" || no "$1: the old flynnos-mcp is not installed"
+  grep -q old "$x/lib/libpdfium.so" || no "$1: the old libpdfium is not installed"
+  [ ! -e "$x/bin/tentacle-fleet" ] || no "$1: a binary the box did not have was left"
+  grep -q '^aaaaaaa ' "$x/state/arcade-build" || no "$1: the recorded build changed"
+  [ "${2:-}" != part ] || return 0
+  [ "$(readlink "$x/web/current")" = "$x/web/aaaaaaa00000" ] || no "$1: the old web build is not live"
+  [ ! -e "$x/state/arcade-pending" ] || no "$1: the pending file was left"
+  [ ! -e "$x/bin/flynnosd.undo" ] || no "$1: the .undo copies were left"
+}
+listed() { grep -c '^bbbbbbb ' "$x/state/arcade-failed" 2> /dev/null || true; }
+
+# a good build on a healthy box
+release bbbbbbb 2 ok
+box ok
+up || no "good build: exit $? $(cat "$x/out" "$x/err")"
+is_new "good build"
+grep -q 'flynnosd 1' "$x/bin/flynnosd.prev" || no "good build: .prev is not the old one"
+
+# FT-1614: a build that hangs before it is ready is given up on and rolled back
+release bbbbbbb 2 HANG
+box ok
+up && no "hung build: exit 0"
+is_old "hung build"
+says "hung build" 'rolled back bbbbbbb'
+up || no "hung build: the next run failed"
+grep -q 'restart flynnosd' "$x/log" && no "hung build: it was tried again"
+
+# FT-1614: a stop signal in the middle rolls back in the same run
+release bbbbbbb 2 ok
+box ok
+up KILL_AT_RESTART=TERM && no "stop signal: exit 0"
+grep -q 'interrupted:' "$x/state/arcade-failed" || no "stop signal: the build was not listed"
+is_old "stop signal"
+
+# FT-1614: killed hard after the files were replaced: the next run undoes it, the
+# one after that gives the build its second try
+box ok
+up KILL_AT_RESTART=KILL && no "hard kill: exit 0"
+[ -e "$x/state/arcade-pending" ] || no "hard kill: no pending file"
+cmp -s "$x/bin/flynnosd" "$x/pkg/flynnos-aarch64-linux-bbbbbbb/flynnosd" || no "hard kill: the test did not stop half way"
+up && no "hard kill: the run that undid it exited 0"
+is_old "hard kill"
+[ "$(listed)" = 1 ] || no "hard kill: listed $(listed) times, not once"
+up || no "hard kill: the second try failed: $(cat "$x/out")"
+is_new "hard kill, second try"
+# cut off twice: not a third time
+box ok
+for _ in 1 2; do up KILL_AT_RESTART=KILL; up; done
+[ "$(listed)" = 2 ] || no "cut off twice: listed $(listed) times"
+up || no "cut off twice: exit $?"
+is_old "cut off twice"
+
+# FT-1614: a power cut after which the new build came up healthy: it is kept
+box ok
+up KILL_AT_RESTART=KILL
+cp "$x/bin/flynnosd" "$x/running"
+up || no "power cut: exit $? $(cat "$x/out")"
+is_new "power cut"
+says "power cut" 'finished an interrupted update'
+[ ! -e "$x/state/arcade-failed" ] || no "power cut: a healthy build was listed"
+
+# FT-1615: a broken box takes the newer build, and says how it started
+box sick
+echo "last good one" > "$x/bin/flynnosd.prev"
+up || no "fix on a broken box: exit $? $(cat "$x/out")"
+is_new "fix on a broken box"
+says "fix on a broken box" 'WARNING: the running install is NOT HEALTHY'
+grep -q 'last good one' "$x/bin/flynnosd.prev" || no "fix on a broken box: the last good .prev was overwritten"
+
+# FT-1615: the newer build is broken too: the files from before go back (not
+# .prev), every later run fails without touching anything, and a newer build goes in
+release bbbbbbb 2 sick
+box sick
+echo "last good one" > "$x/bin/flynnosd.prev"
+up && no "both broken: exit 0"
+is_old "both broken"
+says "both broken" 'rollback FAILED for bbbbbbb'
+cp "$x/state/arcade-update.log" "$x/log.before"
+up && no "both broken: the next run exited 0"
+says "both broken, next run" 'NOT HEALTHY'
+grep -q 'restart flynnosd' "$x/log" && no "both broken: the same build was tried again"
+cmp -s "$x/log.before" "$x/state/arcade-update.log" || no "both broken: the next run overwrote the log"
+sed -i 's/^bbbbbbb/ccccccc/' "$x/state/arcade-failed" # the listed one was another build
+release bbbbbbb 2 ok
+up || no "both broken: a newer build was not installed: $(cat "$x/out")"
+is_new "both broken, newer build"
+
+# FT-1615: only Caddy was down: the good build is rolled back, not blamed for good
+box ok
+touch "$x/caddy-down"
+up && no "Caddy down: exit 0"
+is_old "Caddy down"
+rm "$x/caddy-down"
+up || no "Caddy back: exit $? $(cat "$x/out")"
+is_new "Caddy back"
+
+# somebody stopped flynnosd (restoring the data): nothing starts it
+box ok
+touch "$x/stopped"
+up && no "stopped by hand: exit 0, so nobody hears that a build waits"
+says "stopped by hand" 'is STOPPED'
+grep -q 'restart flynnosd' "$x/log" && no "stopped by hand: it was started"
+# the same with a cut-off update waiting: it is kept for when flynnosd runs again
+box ok
+up KILL_AT_RESTART=KILL
+touch "$x/stopped"
+up && no "stopped, update cut off: exit 0"
+says "stopped, update cut off" 'is STOPPED'
+grep -q 'restart flynnosd' "$x/log" && no "stopped, update cut off: it was started"
+[ -e "$x/state/arcade-pending" ] || no "stopped, update cut off: the pending file is gone"
+rm "$x/stopped"
+up && no "started again: the run that undid it exited 0"
+is_old "started again"
+
+# FT-1623: the web step of the rollback fails: the others still run, and the
+# next run finishes it
+release bbbbbbb 2 sick
+box ok
+up FAIL='ln */aaaaaaa00000 */.current.new' && no "web step fails: exit 0"
+is_old "web step fails" part
+says "web step fails" 'NOT COMPLETE'
+grep -q 'reset-failed flynnosd' "$x/log" || no "web step fails: the start limit was not reset"
+[ -e "$x/state/arcade-pending" ] || no "web step fails: nothing is left for the next run"
+up && no "web step fails: the run that finished the rollback exited 0"
+is_old "web step fails, next run"
+[ "$(listed)" = 1 ] || no "web step fails: listed $(listed) times, not once"
+# FT-1623: no room for a copy (a full disk): the kept file itself goes back
+box ok
+up FAIL='cp -p *.prev *' && no "full disk: exit 0"
+is_old "full disk"
 
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"
