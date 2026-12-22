@@ -24,7 +24,7 @@ Copies the data folder into one archive file, checks the ledger first, then read
 
 Changes: writes one new file. The data folder is not changed.
 
-It refuses when the file already exists (it never overwrites), when the file would be inside the data folder, when the service is running, and when the folder holds an unfinished import. It first checks the ledger and prints `store verified: N records`. It writes to `FILE.part`, reads that back, and only then renames it to FILE, so a failed export leaves no half file under the real name. The file is private to your user (mode 0600). On success it prints how many files and bytes it packed and a `sha256` line: write that down, because `import --sha256` can use it to catch a damaged copy.
+It refuses when the file already exists (it never overwrites), when the file would be inside the data folder, when the service is running, and when the folder holds an unfinished import. It first checks the ledger and compares it with the signed checkpoints, as `verify` does, and prints `store verified: N records`. If a checkpoint disagrees, or checkpoints are missing where there should be some, it exports nothing and lists each problem: a history cut short looks whole on its own, and copying it would push out the good copies. It writes to `FILE.part`, reads that back, and only then renames it to FILE, so a failed export leaves no half file under the real name. The file is private to your user (mode 0600). On success it prints how many files and bytes it packed and a `sha256` line: write that down, because `import --sha256` can use it to catch a damaged copy.
 
 ```
 flynnosd export /backups/flynnos-2026-12-13.flynnosx
@@ -51,6 +51,8 @@ On Linux it refuses to fill your per-user default folder, because the service re
 
 Moving from a Mac to a Linux box: `flynnosd export` on the Mac, copy the file over, then on the new machine run `sudo flynnosd install --no-start`, `sudo flynnosd import FILE`, and start the service. Installing with a start first would create a new empty history in the folder, and then import would refuse it.
 
+The archive carries the old machine's `checkpoints` folder but not the card key that signed it. On the new machine `verify` and `export` therefore fail until you make a new key with `flynnosd sextant keygen`, move the imported `checkpoints` folder out of the data folder (keep it, it is the old machine's record) and restart the service, which signs a new one within seconds.
+
 ```
 sudo flynnosd import /backups/flynnos-2026-12-13.flynnosx --sha256 5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592
 ```
@@ -68,9 +70,9 @@ It does three things:
 
 - Re-hashes the whole ledger chain and names the first record that does not verify. This reads the whole store into memory, so it needs about what the service itself uses. A store that ends in a half-written record is read again up to three times, half a second apart, because the service may be in the middle of a write; only a tail that stays torn is a failure. A missing or empty store is a failure, never "empty".
 - Checks every blob the chain names: the file must exist, be a plain file (not a link) of the recorded size, and hash to its name.
-- Compares the chain head with every witness, a place that remembers a head. The only witness today is `checkpoints`, the signed checkpoints the service writes under `checkpoints/` in the data folder. A witness may be behind the chain. A witness ahead of it, or holding a different hash for a record the chain has, is a failure. Each stored checkpoint must be signed by the current card key or by one that `flynnosd sextant keygen --rotate` retired (a key found only in `checkpoints/vkeys` or `sextant/card-keys.json` is not trusted). No checkpoints yet is not a failure.
+- Compares the chain head with every witness, a place that remembers a head. The only witness today is `checkpoints`, the signed checkpoints the service writes under `checkpoints/` in the data folder. A witness may be behind the chain. A witness ahead of it, or holding a different hash for a record the chain has, is a failure. Each stored checkpoint must be signed by the current card key or by one that `flynnosd sextant keygen --rotate` retired (a key found only in `checkpoints/vkeys` or `sextant/card-keys.json` is not trusted). Having no checkpoint is fine when no card key was ever made, or when the history is less than a day old. With a card key and an older history it is a failure, because the service signs the first one within seconds: either the files were deleted, or the key is new and the service needs a restart. Leftovers are a failure too: a `checkpoint` file that matches no stored one, or records that piled up for more than two days after the newest one.
 
-Run it as the service's user or as root, because it reads the card keys from the secrets store, which must be private and owned by the service's user; anyone else gets `cannot be pinned`. It exits 0 when everything agrees and 1 on any mismatch or any check that could not run. It never repairs anything.
+Run it as the service's user or as root, because it reads the card keys from the secrets store, which must be private and owned by the service's user; anyone else gets `cannot be pinned` or `cannot be told`. It exits 0 when everything agrees and 1 on any mismatch or any check that could not run. It never repairs anything.
 
 ```
 sudo -u flynnos flynnosd verify --data-dir /var/lib/flynnos

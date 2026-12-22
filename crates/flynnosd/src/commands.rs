@@ -391,7 +391,20 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
             data.display()
         ));
     }
-    match store::check(data).map_err(|e| e.to_string())? {
+    let checked = store::check(data).map_err(|e| e.to_string())?;
+    // A history cut short replays cleanly: only its checkpoints show it. With
+    // checkpoints but no store file at all, the whole history is gone.
+    if checked.is_some() || crate::custody::dir(data).exists() {
+        let ws = crate::verify::witnesses(data, &ctx.config.sextant.card_key);
+        let report = crate::verify::verify_history(data, &ws);
+        if !report.ok() {
+            return Err(format!(
+                "the history does not agree with its signed checkpoints, so nothing was exported (`flynnosd verify` shows the whole check):\n  {}",
+                report.problems.join("\n  ")
+            ));
+        }
+    }
+    match checked {
         Some(s) => println!("store verified: {} records", s.records),
         None => println!("no DISC store file in the data dir yet"),
     }
