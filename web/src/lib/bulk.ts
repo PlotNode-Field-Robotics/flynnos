@@ -94,6 +94,9 @@ const keys = new Map<string, string>();
 /** The server has neither the plan nor a write under its key any more, so it cannot say what the first try did. */
 export class PlanGone extends Unconfirmed {}
 
+/** No clear answer, and asking again would go under a new key: nothing about a safe retry may be promised. */
+export class Unpromised extends Unconfirmed {}
+
 type Applied = { receipt?: unknown; created?: unknown };
 
 /**
@@ -133,6 +136,11 @@ export async function apply(planId: string, reason: string, signal?: AbortSignal
 /** What was asked for and has no clear answer yet, by its ops: the plan it went as. */
 const unanswered = new Map<string, string>();
 
+/** Forget a held try of these ops: it is known to be written, so asking for them again is a new change. */
+export function forget(ops: Record<string, unknown>[]) {
+  unanswered.delete(JSON.stringify(ops));
+}
+
 /**
  * Plan, then apply, for a change the person can simply ask for again: while
  * the answer is not known, asking for the same ops sends the same plan under
@@ -144,6 +152,10 @@ export async function applyOnce(ops: Record<string, unknown>[], reason: string):
   try {
     const r = await send(planId, reason);
     unanswered.delete(asked);
+    // a file taken off may be added again: a held attach would only replay the old one
+    if (ops.some((o) => o.op === 'detach')) {
+      for (const k of unanswered.keys()) if (k.includes('"op":"attach"')) unanswered.delete(k);
+    }
     return r;
   } catch (e) {
     if (e instanceof Unconfirmed && !(e instanceof PlanGone)) unanswered.set(asked, planId);

@@ -223,7 +223,7 @@
     marking = a.hash;
     markNote = null;
     try {
-      await markForClaude(id, blobId(a), `portal-readme-${crypto.randomUUID()}`);
+      await confirmed(markForClaude(id, blobId(a), `portal-readme-${crypto.randomUUID()}`));
       void syncIndex();
       if (!still(id)) return;
       markNote = { blob: a.hash, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
@@ -236,7 +236,11 @@
       markNote = {
         blob: a.hash,
         ok: false,
-        text: nothing ? 'Only a photo or a PDF can be read.' : 'Could not mark it. Nothing was written. Try again.',
+        text: nothing
+          ? 'Only a photo or a PDF can be read.'
+          : e instanceof Unconfirmed
+            ? 'No clear answer came back, so it is not known whether it was marked. Try again.'
+            : 'Could not mark it. Nothing was written. Try again.',
       };
     } finally {
       marking = null;
@@ -424,7 +428,16 @@
   }
 
   /** The note of a failed save: a lost answer is not called "not saved" (FT-1524). */
-  const failedNote = (where: string, err: unknown): Note => ({ where, state: err instanceof Unconfirmed ? 'unknown' : 'failed', text: failText(err) });
+  function failedNote(where: string, err: unknown, at = ''): Note {
+    const unknown = err instanceof Unconfirmed;
+    if (unknown && at) unsure[at] = true;
+    return { where, state: unknown ? 'unknown' : 'failed', text: failText(err) };
+  }
+
+  /** The `id@version` of saves that got no answer: a later conflict there may be with that very save. */
+  const unsure: Record<string, true> = {};
+  const conflictText = (at: string) =>
+    unsure[at] ? 'This ticket changed since you opened it, perhaps by your own earlier save that got no answer. It is reloaded.' : CONFLICT;
 
   async function saveEdit() {
     if (!item || !editing || saving) return;
@@ -472,10 +485,10 @@
           editing = { ...editing, v: fresh.v, before: now };
         }
         const shownNow = !fresh ? 'Reload to see it.' : now === '' ? 'Now: (not set).' : `Now: ${now.length > 200 ? `${now.slice(0, 200)}…` : now}`;
-        note = { where: e.name, state: 'conflict', text: `${CONFLICT} ${shownNow} Your text is still in the box: save again to write it.` };
+        note = { where: e.name, state: 'conflict', text: `${conflictText(`${id}@${e.v}`)} ${shownNow} Your text is still in the box: save again to write it.` };
       } else {
         const blocked = e.name === 'kind' && kindBlocked(err);
-        note = blocked ? { where: e.name, state: 'failed', text: blocked } : failedNote(e.name, err);
+        note = blocked ? { where: e.name, state: 'failed', text: blocked } : failedNote(e.name, err, `${id}@${e.v}`);
         // show what the server has; the editor stays pinned, so Save asks for the same write
         if (err instanceof Unconfirmed) await reload(id);
       }
@@ -524,9 +537,9 @@
       if (!still(id)) return;
       if (isConflict(err)) {
         await reload(id);
-        note = { where: 'close', state: 'conflict', text: `${CONFLICT} Look again, then press the button again if you still want to.` };
+        note = { where: 'close', state: 'conflict', text: `${conflictText(`${id}@${op.expected_version}`)} Look again, then press the button again if you still want to.` };
       } else {
-        note = failedNote('close', err);
+        note = failedNote('close', err, `${id}@${op.expected_version}`);
         if (err instanceof Unconfirmed) await reload(id);
       }
     }
@@ -612,9 +625,9 @@
       if (!still(id)) return;
       if (isConflict(err)) {
         await reload(id);
-        note = { where: 'tags', state: 'conflict', text: `${CONFLICT} Look at the tags again, then change them again if you still want to.` };
+        note = { where: 'tags', state: 'conflict', text: `${conflictText(`${id}@${op.expected_version}`)} Look at the tags again, then change them again if you still want to.` };
       } else {
-        note = failedNote('tags', err);
+        note = failedNote('tags', err, `${id}@${String(op.expected_version)}`);
         if (err instanceof Unconfirmed) await reload(id);
       }
     }

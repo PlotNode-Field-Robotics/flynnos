@@ -5,8 +5,8 @@
 // and the page never edits an agent's words into Flynn's or the other way
 // round (RL-18). Only Flynn pins; the server refuses anyone else.
 
-import { getJson, postJson, confirmed } from './api';
-import { apply, applyOnce, newKey, plan } from './bulk';
+import { getJson, postJson, confirmed, Unconfirmed } from './api';
+import { apply, applyOnce, newKey, plan, Unpromised } from './bulk';
 import type { CommandEnvelope } from './types';
 
 export type Who = 'all' | 'mine' | 'agents' | 'for_me';
@@ -143,7 +143,12 @@ export async function updateNote(id: string, v: string, set: Record<string, unkn
   if (Object.keys(set).length > 0) op.set = set;
   if (unset.length > 0) op.unset = unset;
   const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [op], idempotency_key: newKey(), reason: 'changed a note in the Portal' };
-  await confirmed(postJson<unknown>('/command', env));
+  try {
+    await confirmed(postJson<unknown>('/command', env));
+  } catch (e) {
+    // the next try has a new key: the version pin stops a second write, but no promise is made here
+    throw e instanceof Unconfirmed ? new Unpromised() : e;
+  }
 }
 
 /**

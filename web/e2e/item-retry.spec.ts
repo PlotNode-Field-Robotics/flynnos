@@ -112,3 +112,29 @@ test('Hand to Claude: a 502 after the write keeps the key, so trying again hands
   await expect(page.getByTestId('handoff-done')).toContainText('Already handed over');
   expect(state.handoffs).toHaveLength(1);
 });
+
+test('a change after a save that got no answer does not say nothing of yours was saved', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  state.loseAnswer.add('update');
+  await area.getByRole('heading', { level: 1 }).click();
+  await area.getByRole('textbox', { name: 'Title' }).fill('A first synthetic title');
+  await area.getByRole('button', { name: 'Save', exact: true }).click();
+  const note = page.getByTestId('save-note');
+  await expect(note).toContainText('it is not known whether this was saved');
+  await area.getByRole('textbox', { name: 'Title' }).fill('A second synthetic title');
+  await area.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(note).toContainText('perhaps by your own earlier save');
+  await expect(note).not.toContainText('nothing of yours was saved');
+});
+
+test('a note edit with no answer promises nothing about a retry', async ({ page }) => {
+  const T = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const body = 'Synthetic list\n- [ ] measure the wall';
+  const sparse = { v: 'v:1', title: null, first_line: 'Synthetic list', preview: 'Synthetic list', tags: [], pinned: false, archived: false, for: null, label: null, source: null, author: 'flynn', mine: true, ticks: { done: 0, all: 1 }, photos: 0, about: [], created_ms: T, updated_ms: T, attachments: [], versions: 1, notes_about: [] };
+  await openShell(page, '/notes?id=NT-3', { notes: [{ ...sparse, id: 'NT-3', body }] as never });
+  await page.route('**/api/v1/command', (r) => r.fulfill(bad));
+  await page.getByRole('main').getByRole('checkbox', { name: 'measure the wall' }).click();
+  await expect(page.getByRole('main')).toContainText('Look at what is shown before you try again');
+  await expect(page.getByRole('main')).not.toContainText('not written twice');
+});

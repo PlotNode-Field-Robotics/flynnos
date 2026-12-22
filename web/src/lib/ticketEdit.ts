@@ -5,7 +5,7 @@
 // its own append-only write (never versioned), so it is applied at once.
 
 import { ApiFailure, confirmed, postJson, Unconfirmed } from './api';
-import { applyOnce, PlanGone } from './bulk';
+import { applyOnce, PlanGone, Unpromised } from './bulk';
 import type { ItemChange, ItemField, ItemHistoryEntry, ItemResponse } from './item';
 import type { FieldDef } from './registry';
 import type { CommandEnvelope } from './types';
@@ -108,6 +108,7 @@ export function isConflict(e: unknown): boolean {
 /** A failed save in one plain line. "Nothing was saved" only when that is known. */
 export function failText(e: unknown): string {
   if (e instanceof PlanGone) return 'It is not known whether this was saved, and the server cannot tell any more. Look before you try again.';
+  if (e instanceof Unpromised) return 'No clear answer came back, so it is not known whether this was saved. Look at what is shown before you try again.';
   if (e instanceof Unconfirmed) return 'No clear answer came back, so it is not known whether this was saved. Trying the same thing again is safe: it is not written twice.';
   if (e instanceof ApiFailure) {
     if (e.code === 'sign_in_required') return 'You are signed out. Nothing was saved.';
