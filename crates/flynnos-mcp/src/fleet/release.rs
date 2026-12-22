@@ -128,6 +128,11 @@ pub struct Verified {
     pub dir: PathBuf,
     /// The checked Mac build, or the plain reason there is none to install.
     pub mac: Result<MacPin, String>,
+    /// The Home Assistant app version paired with this release: `version:` in
+    /// `addons/tentacle/config.yaml` at the tag's commit (the app bundles the
+    /// Tentacle built from that commit, FT-1287). The plain reason when it
+    /// cannot be read.
+    pub app: Result<String, String>,
 }
 
 /// What a Mac install is pinned to.
@@ -182,6 +187,24 @@ fn verify_mac(
         sha: want.clone(),
         install_sh: pinned,
     })
+}
+
+/// Where the Home Assistant app's config is in the repository.
+pub const APP_CONFIG_PATH: &str = "addons/tentacle/config.yaml";
+
+/// The app version a config file says (`version: "0.1.18"`, quoted or not).
+pub fn app_version(config: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(config).map_err(|_| "the app config is not text")?;
+    let v = text
+        .lines()
+        .find_map(|l| l.strip_prefix("version:"))
+        .map(|r| r.trim().trim_matches('"').to_owned())
+        .ok_or("the app config has no version line")?;
+    if super::script::valid_version(&v) {
+        Ok(v)
+    } else {
+        Err("the app config's version is not readable".into())
+    }
 }
 
 /// Where `install.sh` is in the repository.
@@ -249,6 +272,10 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
         }
     }
     let mac = verify_mac(gh, v, &commit, &sums, work);
+    let app = gh
+        .file_at_tag(&commit, APP_CONFIG_PATH)
+        .map_err(|e| format!("cannot read the app config at {tag}: {e}"))
+        .and_then(|b| app_version(&b));
     // a tag that moved while this ran is not trusted
     let again = gh
         .resolve_tag(&tag)
@@ -264,6 +291,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
         install_sh: pinned,
         dir: work.to_owned(),
         mac,
+        app,
     })
 }
 

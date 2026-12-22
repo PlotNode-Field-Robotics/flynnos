@@ -72,6 +72,8 @@ struct Gh {
     /// the Mac build's tarball, or only its installer, is not what was attested
     tamper_mac_tarball: bool,
     tamper_mac_install: bool,
+    /// the app version the release's `addons/tentacle/config.yaml` pairs ("": the file is unreadable)
+    app_ver: &'static str,
 }
 impl Gh {
     fn good() -> Gh {
@@ -87,6 +89,7 @@ impl Gh {
             no_mac: false,
             tamper_mac_tarball: false,
             tamper_mac_install: false,
+            app_ver: "0.1.8",
         }
     }
 }
@@ -152,8 +155,19 @@ impl Github for Gh {
             Err("no valid attestation".into())
         }
     }
-    fn file_at_tag(&self, sha: &str, _: &str) -> Result<Vec<u8>, String> {
+    fn file_at_tag(&self, sha: &str, path: &str) -> Result<Vec<u8>, String> {
         self.shas.borrow_mut().push(sha.into());
+        if path.ends_with("addons/tentacle/config.yaml") {
+            return Ok(if self.app_ver.is_empty() {
+                b"name: FlynnOS Tentacle\n".to_vec()
+            } else {
+                format!(
+                    "name: FlynnOS Tentacle\nversion: \"{}\"\nslug: x\n",
+                    self.app_ver
+                )
+                .into_bytes()
+            });
+        }
         Ok(b"install.sh body".to_vec())
     }
     fn tar_member(&self, _: &Path, member: &str) -> Result<Vec<u8>, String> {
@@ -194,19 +208,20 @@ struct Node {
     build_fails: bool,
     ha_latest: &'static str,
     // HA app fakes
-    backup_fails: bool,           // `ha backups new` fails
-    backup_mismatch: bool,        // the backup holds more than the one app
-    update_fails: bool,           // `ha addons update` fails and changes nothing
-    new_unhealthy: bool,          // the new app version never starts
-    restore_fails: bool,          // `ha backups restore` fails
-    restore_noop: bool,           // `ha backups restore` says ok and changes nothing
-    new_then_fails: bool,         // `ha backups new` makes the backup, then reports a failure
-    drop_after_update: bool,      // the connection breaks right after `ha addons update`
-    hb_err: bool,                 // Kora cannot be read for this device
+    image_code: &'static str, // what the registry answers for the app image ("": 200)
+    backup_fails: bool,       // `ha backups new` fails
+    backup_mismatch: bool,    // the backup holds more than the one app
+    update_fails: bool,       // `ha addons update` fails and changes nothing
+    new_unhealthy: bool,      // the new app version never starts
+    restore_fails: bool,      // `ha backups restore` fails
+    restore_noop: bool,       // `ha backups restore` says ok and changes nothing
+    new_then_fails: bool,     // `ha backups new` makes the backup, then reports a failure
+    drop_after_update: bool,  // the connection breaks right after `ha addons update`
+    hb_err: bool,             // Kora cannot be read for this device
     hb_wrong_after_restore: bool, // after a restore Kora shows another Tentacle
-    hb_mode: &'static str,        // "none_on_new" / "none_on_old": Kora has no heartbeat then
-    from_down: bool,              // the old app version is not running
-    booting: RefCell<u32>,        // the old version reports `starting` for this many looks
+    hb_mode: &'static str,    // "none_on_new" / "none_on_old": Kora has no heartbeat then
+    from_down: bool,          // the old app version is not running
+    booting: RefCell<u32>,    // the old version reports `starting` for this many looks
     // the Tentacle version Kora's heartbeat reports for an HA app ("": the app's own version)
     hb_tentacle: &'static str,
     hb_age_s: i64, // how old the heartbeat is (0: fresh)
@@ -243,6 +258,7 @@ impl Node {
             dirty: "",
             build_fails: false,
             ha_latest: "",
+            image_code: "",
             backup_fails: false,
             backup_mismatch: false,
             update_fails: false,
@@ -583,6 +599,14 @@ impl Fx {
         }
         if cmd.starts_with("ha addons --raw-json") || cmd.contains("ha store reload") {
             return ok(r#"{"result":"ok","data":{"addons":[{"slug":"core_ssh"},{"slug":"a1b2c3d4_flynnos_tentacle"}]}}"#.into());
+        }
+        if cmd.contains("ghcr.io/") {
+            let c = if n.image_code.is_empty() {
+                "200"
+            } else {
+                n.image_code
+            };
+            return ok(format!("FLYNNOS_IMAGE {c}\n"));
         }
         if cmd.starts_with("ha addons info") {
             let cur = if now.is_empty() {
@@ -1210,7 +1234,9 @@ fn a_version_marked_bad_is_not_tried_again_but_a_newer_one_is() {
     assert!(!fx.touched("HA", "ha backups") && !fx.touched("HA", "ha addons update"));
     // the store moves on to 0.1.9: that one is tried (backup first)
     fx.nodes[1].ha_latest = "0.1.9";
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let mut gh = Gh::good();
+    gh.app_ver = "0.1.9";
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
     assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
     assert!(ha_pos(&fx, "ha backups new") < ha_pos(&fx, "ha addons update"));
     // another device's version marker does not count
@@ -1724,6 +1750,179 @@ fn an_approve_on_a_lookalike_question_changes_nothing() {
 }
 
 // ---- FT-1287: the HA app is only current when its Tentacle is ----
+
+// ---- FT-1419: a missing app image waits; only the paired app version is installed ----
+
+#[test]
+fn a_missing_app_image_waits_and_is_never_marked_bad() {
+    let mut fx = with_ha();
+    fx.nodes[1].image_code = "404";
+    let (cfg, st, clk) = setup("ha-image-missing");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("not published yet"), "{w}");
+    // nothing was asked of the app, nothing recorded, the rollout is not halted
+    for what in [
+        "ha backups",
+        "ha addons update",
+        "ha addons restart",
+        "/options",
+    ] {
+        assert!(!fx.touched("HA", what), "{what}");
+    }
+    assert!(st.ha_bad("DV-9", "0.1.8").is_none());
+    assert!(st.ha_pending("DV-9").is_none() && st.ha_attempt("DV-9", "0.1.8").is_none());
+    assert!(!r.halted, "{}", r.line());
+    // the image appears: the next run updates, with the usual backup first
+    fx.nodes[1].image_code = "200";
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(ha_pos(&fx, "ha backups new") < ha_pos(&fx, "ha addons update"));
+}
+
+#[test]
+fn an_image_that_cannot_be_checked_waits_too() {
+    let mut fx = with_ha();
+    fx.nodes[1].image_code = "000";
+    let (cfg, st, clk) = setup("ha-image-unknown");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("cannot tell"), "{w}");
+    assert!(!fx.touched("HA", "ha addons update") && !fx.touched("HA", "ha backups"));
+    assert!(st.ha_bad("DV-9", "0.1.8").is_none());
+}
+
+#[test]
+fn a_registry_refusal_waits_and_says_the_code() {
+    for code in ["401", "503"] {
+        let mut fx = with_ha();
+        fx.nodes[1].image_code = code;
+        let (cfg, st, clk) = setup(&format!("ha-image-{code}"));
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Waiting(w) = out(&r, "HA") else {
+            panic!("{}", r.line())
+        };
+        assert!(w.contains(&format!("registry answered {code}")), "{w}");
+        assert!(!fx.touched("HA", "ha addons update") && !fx.touched("HA", "ha backups"));
+        assert!(st.ha_bad("DV-9", "0.1.8").is_none());
+        assert!(!r.halted);
+    }
+}
+
+#[test]
+fn a_wait_that_repeats_files_one_ticket_and_shows_when_it_began() {
+    let mut fx = with_ha();
+    fx.nodes[1].image_code = "404";
+    let (cfg, st, clk) = setup("ha-wait-stuck");
+    let mut last = String::new();
+    for run in 1..=7usize {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Waiting(w) = out(&r, "HA") else {
+            panic!("{}", r.line())
+        };
+        assert!(w.contains("since 1970-01-01 00:16Z"), "{w}");
+        assert!(w.contains(&format!("run {run}")), "{w}");
+        let n = fx
+            .tickets
+            .iter()
+            .filter(|(k, _)| k.contains("ha-wait"))
+            .count();
+        // silent for five runs, exactly one ticket at the sixth, none after
+        assert_eq!(n, usize::from(run >= 6), "run {run}");
+        last = w;
+    }
+    assert!(last.contains("run 7"));
+    let keys: std::collections::BTreeSet<_> = fx
+        .tickets
+        .iter()
+        .filter(|(k, _)| k.contains("ha-wait"))
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    // the image appears: the wait is forgotten and the update goes ahead
+    fx.nodes[1].image_code = "200";
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(st.note_ha_wait("DV-9", "image-missing-0.1.8", 5).unwrap().1 == 1);
+}
+
+#[test]
+fn a_wait_whose_reason_keeps_changing_still_files_its_ticket() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-wait-alternating");
+    for run in 1..=7usize {
+        fx.nodes[1].image_code = ["401", "503", "000"][run % 3];
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Waiting(w) = out(&r, "HA") else {
+            panic!("{}", r.line())
+        };
+        assert!(w.contains(&format!("run {run}")), "{w}");
+        let n = fx
+            .tickets
+            .iter()
+            .filter(|(k, _)| k.contains("ha-wait"))
+            .count();
+        assert_eq!(n, usize::from(run >= 6), "run {run}");
+    }
+}
+
+#[test]
+fn a_store_newer_than_the_paired_app_version_waits() {
+    // the store already lists 0.1.9; this release is paired with 0.1.8
+    let mut fx = with_ha();
+    fx.nodes[1].ha_latest = "0.1.9";
+    let (cfg, st, clk) = setup("ha-store-newer");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("newer than") && w.contains("0.1.8"), "{w}");
+    for what in ["ha backups", "ha addons update", "ghcr.io/"] {
+        assert!(!fx.touched("HA", what), "{what}");
+    }
+    assert!(st.ha_bad("DV-9", "0.1.9").is_none());
+    assert!(!r.halted, "{}", r.line());
+}
+
+#[test]
+fn a_store_behind_the_paired_app_version_or_an_unreadable_pairing_waits() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-store-behind");
+    let mut gh = Gh::good();
+    gh.app_ver = "0.1.9"; // the store has only 0.1.8
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("not yet at"), "{w}");
+    assert!(!fx.touched("HA", "ha addons update") && !fx.touched("HA", "ha backups"));
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-pairing-unreadable");
+    let mut gh = Gh::good();
+    gh.app_ver = "";
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("not known"), "{w}");
+    assert!(!fx.touched("HA", "ha addons update") && !fx.touched("HA", "ha backups"));
+}
+
+#[test]
+fn the_paired_version_with_its_image_updates_as_before() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("ha-paired-normal");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    assert!(ha_pos(&fx, "ha backups new") < ha_pos(&fx, "ha backups info"));
+    assert!(ha_pos(&fx, "ha backups info") < ha_pos(&fx, "ha addons update"));
+    assert!(fx.touched("HA", "ghcr.io/"));
+    assert_core_untouched(&fx);
+}
 
 fn ha_no_app_update(hb_tentacle: &'static str) -> Fx {
     let mut ha = Node::new("DV-9", "HA", "ha", "aarch64", None);

@@ -351,6 +351,42 @@ pub fn valid_slug(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// The registry the app images are on, and who owns them.
+const HA_IMAGE_OWNER: &str = "plotnode-field-robotics";
+
+/// Ask the registry (anonymously, read-only) whether the app image for
+/// `version` exists, for this device's architecture. Prints one line,
+/// `FLYNNOS_IMAGE <http code>` (`000` when the registry or its token could
+/// not be reached). `version` must pass [`valid_version`].
+pub fn ha_image_check(version: &str) -> String {
+    if !valid_version(version) {
+        return "echo \"FLYNNOS_IMAGE 000\"\n".to_owned();
+    }
+    format!(
+        r#"case "$(uname -m)" in aarch64|arm64) a=aarch64;; x86_64|amd64) a=amd64;; *) echo "FLYNNOS_IMAGE 000"; exit 0;; esac
+r="{HA_IMAGE_OWNER}/$a-addon-tentacle"
+t=$(curl -fsS --max-time 20 "https://ghcr.io/token?scope=repository:$r:pull" 2>/dev/null | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+c=$(curl -sS --max-time 20 -o /dev/null -w '%{{http_code}}' -I -H "Authorization: Bearer $t" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "https://ghcr.io/v2/$r/manifests/{version}" 2>/dev/null)
+echo "FLYNNOS_IMAGE ${{c:-000}}"
+"#
+    )
+}
+
+/// The http code in the output of [`ha_image_check`].
+pub fn image_status(stdout: &str) -> Option<u16> {
+    stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("FLYNNOS_IMAGE "))
+        .and_then(|c| c.trim().parse().ok())
+}
+
+/// Is version `a` newer than `b`? Numeric by dotted part; anything that is
+/// not a number sorts as 0.
+pub fn version_gt(a: &str, b: &str) -> bool {
+    let k = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    k(a) > k(b)
+}
+
 /// Update the app to the store's version (the Supervisor restarts it).
 pub fn ha_update(slug: &str) -> String {
     format!("ha addons update {}\n", q(slug))
@@ -620,6 +656,46 @@ mod tests {
         assert!(valid_slug("a1b2c3d4_flynnos_tentacle"));
         assert!(!valid_slug("x; reboot_flynnos_tentacle"));
         assert!(!valid_slug("core_ssh"));
+    }
+
+    /// FT-1419: the token sed once had an empty replacement (so the registry
+    /// always answered 401). Run the very sed the script carries on a sample
+    /// token answer, and check the whole script parses.
+    #[test]
+    fn the_image_check_reads_the_token_and_is_valid_shell() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let s = ha_image_check("0.1.8");
+        assert!(s.contains("manifests/0.1.8"));
+        let sed = s
+            .split("| sed -n '")
+            .nth(1)
+            .and_then(|r| r.split("' )").next().or_else(|| r.split('\'').next()))
+            .unwrap();
+        let sed = sed.split('\'').next().unwrap();
+        let mut c = Command::new("sed")
+            .args(["-n", sed])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"token":"abc123","expires_in":300}"#)
+            .unwrap();
+        let o = c.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "abc123", "{sed}");
+        // the whole script parses, and an unusable version never reaches a shell
+        let f = std::env::temp_dir().join(format!("image-check-{}.sh", std::process::id()));
+        std::fs::write(&f, &s).unwrap();
+        let o = Command::new("bash").arg("-n").arg(&f).output().unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(!ha_image_check("0.1.8; reboot").contains("reboot"));
+        assert_eq!(image_status("x\nFLYNNOS_IMAGE 401\n"), Some(401));
+        assert_eq!(image_status("nothing"), None);
+        assert!(version_gt("0.1.10", "0.1.9") && !version_gt("0.1.8", "0.1.8"));
     }
 
     #[test]

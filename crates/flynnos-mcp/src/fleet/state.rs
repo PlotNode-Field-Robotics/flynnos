@@ -316,6 +316,35 @@ impl State {
         .map_err(|e| format!("attempt file: {e}"))
     }
 
+    /// A wait that keeps repeating (FT-1419): the same cause for this device,
+    /// when it was first seen, and in how many runs. A different cause starts
+    /// over. Returns (first_seen_ms, runs including this one).
+    pub fn note_ha_wait(&self, dev: &str, cause: &str, now_ms: i64) -> Result<(i64, u32), String> {
+        let f = self.dev_file("ha-wait", dev)?;
+        let (first, runs) = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| {
+                let mut l = t.lines();
+                (l.next()? == cause).then_some(())?;
+                Some((
+                    l.next()?.trim().parse().ok()?,
+                    l.next()?.trim().parse().ok()?,
+                ))
+            })
+            .unwrap_or((now_ms, 0u32));
+        let runs = runs + 1;
+        std::fs::write(&f, format!("{cause}\n{first}\n{runs}\n"))
+            .map_err(|e| format!("wait file: {e}"))?;
+        Ok((first, runs))
+    }
+
+    /// The device is no longer waiting on anything of that kind.
+    pub fn clear_ha_wait(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("ha-wait", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
     pub fn clear_ha_attempt(&self, dev: &str, latest: &str) {
         if let Ok(f) = self.dev_file("ha-attempt", &format!("{dev}-{latest}")) {
             let _ = std::fs::remove_file(f);
