@@ -1,148 +1,19 @@
-# The NUC's graceful media maintenance run (design v2 section 6, Flynn's answer 1).
+# The NUC's media maintenance run, REPORT ONLY (FT-1444, Flynn 12-22).
 # The media_maintenance playbook starts it once the quiet window opens and the
-# box is idle. Each stage is verified before the next. A stage with
-# only_if_running is skipped when that service was not running before the run,
-# so a switch Flynn turned off on purpose stays off. Jellyfin stays up until
-# the reboot.
+# box is idle. Kora never installs updates or reboots a device on her own, so
+# this flow changes nothing: it does not stop, pull or recreate any container,
+# it does not upgrade packages and it does not reboot. It does a dry-run package
+# simulation and records a fixed reminder that Flynn picks the time. The record
+# carries no package list and no reboot flag.
+# (The earlier graceful quiesce / update / reboot / bring-back flow was removed
+# in FT-1444; a test keeps any upgrade or reboot verb out of the whole pack.)
 
 [maintenance.nuc_media]
 
-# 2. Quiesce, in order.
-[[maintenance.nuc_media.quiesce]]
-name            = "pause every active torrent and let the pieces flush"
-only_if_running = "qbittorrent"
-steps           = ["pause_torrents:qbittorrent"]
-verify          = "torrents_paused:qbittorrent"
-
-[[maintenance.nuc_media.quiesce]]
-name            = "stop Sonarr once its imports finish (up to 10 minutes)"
-only_if_running = "sonarr"
-steps           = ["wait_imports_idle:sonarr:10m", "stop_container:sonarr"]
-verify          = "container_stopped:sonarr"
-
-[[maintenance.nuc_media.quiesce]]
-name            = "stop Radarr once its imports finish (up to 10 minutes)"
-only_if_running = "radarr"
-steps           = ["wait_imports_idle:radarr:10m", "stop_container:radarr"]
-verify          = "container_stopped:radarr"
-
-[[maintenance.nuc_media.quiesce]]
-name            = "stop Bazarr"
-only_if_running = "bazarr"
-steps           = ["stop_container:bazarr"]
-verify          = "container_stopped:bazarr"
-
-[[maintenance.nuc_media.quiesce]]
-name            = "stop qBittorrent"
-only_if_running = "qbittorrent"
-steps           = ["stop_container:qbittorrent"]
-verify          = "container_stopped:qbittorrent"
-
-[[maintenance.nuc_media.quiesce]]
-name            = "stop Gluetun last"
-only_if_running = "gluetun"
-steps           = ["stop_container:gluetun"]
-verify          = "container_stopped:gluetun"
-
-# 3 and 4. Update packages, then containers, then reboot if one is needed.
 [[maintenance.nuc_media.update]]
-name   = "simulate the package upgrade; abort if it would remove packages"
-steps  = ["apt_simulate"]
-verify = "simulation_clean"
+name  = "simulate the package upgrade (a dry run; installs nothing)"
+steps = ["apt_simulate"]
 
 [[maintenance.nuc_media.update]]
-name  = "apply the package upgrade"
-steps = ["apt_upgrade"]
-
-[[maintenance.nuc_media.update]]
-name            = "pull the new gluetun image"
-only_if_running = "gluetun"
-steps           = ["container_pull:gluetun"]
-
-[[maintenance.nuc_media.update]]
-name            = "pull the new qbittorrent image"
-only_if_running = "qbittorrent"
-steps           = ["container_pull:qbittorrent"]
-
-[[maintenance.nuc_media.update]]
-name            = "pull the new prowlarr image"
-only_if_running = "prowlarr"
-steps           = ["container_pull:prowlarr"]
-
-[[maintenance.nuc_media.update]]
-name            = "pull the new sonarr image"
-only_if_running = "sonarr"
-steps           = ["container_pull:sonarr"]
-
-[[maintenance.nuc_media.update]]
-name            = "pull the new radarr image"
-only_if_running = "radarr"
-steps           = ["container_pull:radarr"]
-
-[[maintenance.nuc_media.update]]
-name            = "pull the new bazarr image"
-only_if_running = "bazarr"
-steps           = ["container_pull:bazarr"]
-
-
-[[maintenance.nuc_media.update]]
-name   = "reboot if one is needed, and come back"
-steps  = ["reboot_if_needed"]
-verify = "heartbeat_ok"
-
-# 5. Bring back, in dependency order, checking each step before the next.
-[[maintenance.nuc_media.bring_back]]
-name   = "drives present and mounted"
-verify = "mount_present:/mnt/media"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "Gluetun healthy"
-only_if_running = "gluetun"
-steps           = ["container_recreate:gluetun"]
-verify          = "vpn_healthy:gluetun"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "the VPN leak check"
-only_if_running = "gluetun"
-verify          = "vpn_leak_free:gluetun"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "qBittorrent up"
-only_if_running = "qbittorrent"
-steps           = ["container_recreate:qbittorrent"]
-verify          = "container_healthy:qbittorrent"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "torrents resumed"
-only_if_running = "qbittorrent"
-steps           = ["resume_torrents:qbittorrent"]
-verify          = "torrents_active:qbittorrent"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "Prowlarr up"
-only_if_running = "prowlarr"
-steps           = ["container_recreate:prowlarr"]
-verify          = "http_ok:prowlarr"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "Sonarr up and answering"
-only_if_running = "sonarr"
-steps           = ["container_recreate:sonarr"]
-verify          = "http_ok:sonarr"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "Radarr up and answering"
-only_if_running = "radarr"
-steps           = ["container_recreate:radarr"]
-verify          = "http_ok:radarr"
-
-[[maintenance.nuc_media.bring_back]]
-name            = "Bazarr up and answering"
-only_if_running = "bazarr"
-steps           = ["container_recreate:bazarr"]
-verify          = "http_ok:bazarr"
-
-[[maintenance.nuc_media.bring_back]]
-name   = "Jellyfin up and streaming a test file"
-steps  = ["start_unit:jellyfin.service"]
-verify = "jellyfin_stream_ok"
+name  = "record a reminder to check for updates and a reboot; Flynn picks the time"
+steps = ["record:check_updates_and_reboot_Flynn_picks_the_time"]
