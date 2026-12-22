@@ -2242,9 +2242,9 @@ where
                         && let Some(f) = fields
                             .iter()
                             .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
-                        // FT-959: meters added one after another to an item
-                        // this batch creates build on each other
-                        && !(id.starts_with('$') && f == "meter_defs")
+                        // FT-959, FT-1584: add_meter builds on the meters
+                        // earlier ops left, as updates of a `$handle` item do
+                        && !(f == "meter_defs" && (id.starts_with('$') || name == "add_meter"))
                     {
                         problems.push(
                             Problem::new(
