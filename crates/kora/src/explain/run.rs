@@ -329,6 +329,7 @@ mod tests {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         }
     }
 

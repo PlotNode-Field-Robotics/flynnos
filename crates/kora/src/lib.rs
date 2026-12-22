@@ -801,6 +801,7 @@ impl Kora {
                 Some(u) => g.real.take_unit_report(&b.device, u, now_ms),
                 None => g.real.forget_device_units(&b.device),
             }
+            g.real.device_reported(&b.device, now_ms);
             // closed whether or not `silent` was remembered: accept and
             // revoke drop the heartbeat state, and a restore may predate the
             // flag, yet the incident stays open on disk (FT-1422)

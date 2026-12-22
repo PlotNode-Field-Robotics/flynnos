@@ -710,6 +710,7 @@ impl Engine {
                 ticket: None,
                 alerted_ms: None,
                 reopens: 0,
+                unheard: Default::default(),
             });
         if reopened {
             // it starts again with the weight of this occurrence, not the
@@ -1014,6 +1015,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         track.open = Some(id.clone());
         // the per-device incidents of this class join it
@@ -1131,6 +1133,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         let evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
@@ -1193,6 +1196,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());

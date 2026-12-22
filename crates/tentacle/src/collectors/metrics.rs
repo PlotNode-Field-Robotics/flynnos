@@ -14,6 +14,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 
 use super::{Poll, cut};
+use crate::conditions::FIELD_MOUNT_KEY;
 use crate::util::Edge;
 
 /// One PSI line's averages.
@@ -91,12 +92,83 @@ pub struct Mount {
     pub target: String,
     /// The file system type.
     pub fstype: String,
-    /// Mounted read-only (`ro` among the mount options).
+    /// The file system itself is read-only.
     pub read_only: bool,
 }
 
-/// Parse /proc/self/mounts, keeping local file systems, one entry per
-/// source device (bind mounts and btrfs subvolumes share it).
+/// Parse /proc/self/mountinfo, keeping local file systems, one entry per
+/// source device.
+///
+/// Read-only is what the file system itself says (the options after ` - `),
+/// not the mount's own options: under `ProtectSystem=strict` the Tentacle
+/// sees every disk mounted `ro` while the host writes to it.
+///
+/// Of a source's mount points the one showing the whole file system is kept
+/// (not a bind mount of a folder in it). A mount point hidden under a later
+/// mount is left out: `statvfs` there would answer for the other one.
+pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
+    struct Line<'a> {
+        root: String,
+        target: String,
+        fstype: &'a str,
+        source: &'a str,
+        read_only: bool,
+    }
+    let lines: Vec<Line<'_>> = text
+        .lines()
+        .filter_map(|line| {
+            // `id parent major:minor root target options [optional]... -
+            // fstype source super-options`
+            let (mount, fs) = line.split_once(" - ")?;
+            let mut m = mount.split(' ').skip(3);
+            let (root, target) = (m.next()?, m.next()?);
+            let mut f = fs.split(' ');
+            let (fstype, source, options) = (f.next()?, f.next()?, f.next()?);
+            Some(Line {
+                root: unescape_octal(root),
+                target: unescape_octal(target),
+                fstype,
+                source,
+                read_only: options.split(',').any(|o| o == "ro"),
+            })
+        })
+        .collect();
+    // the last mount on a target is the one that is seen there
+    let top: BTreeMap<&str, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.target.as_str(), i))
+        .collect();
+    let mut best: BTreeMap<&str, usize> = BTreeMap::new();
+    let rank = |i: usize| (lines[i].root != "/", lines[i].root.len(), i);
+    for (i, l) in lines.iter().enumerate() {
+        if !FS_TYPES.contains(&l.fstype) || top.get(l.target.as_str()) != Some(&i) {
+            continue;
+        }
+        let kept = best.entry(l.source).or_insert(i);
+        if rank(i) < rank(*kept) {
+            *kept = i;
+        }
+    }
+    let mut kept: Vec<usize> = best.into_values().collect();
+    kept.sort_unstable();
+    kept.into_iter()
+        .map(|i| {
+            let l = &lines[i];
+            Mount {
+                source: l.source.to_string(),
+                target: l.target.clone(),
+                fstype: l.fstype.to_string(),
+                read_only: l.read_only,
+            }
+        })
+        .collect()
+}
+
+/// Parse /proc/self/mounts, for when mountinfo cannot be read: one entry
+/// per source. Nothing is called read-only, because the options here are the
+/// sandbox's, and a disk wrongly taken as read-only is never reported full.
+/// (Disc images and squashfs are not in [`FS_TYPES`] at all.)
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -111,12 +183,11 @@ pub fn parse_mounts(text: &str) -> Vec<Mount> {
         if !seen.insert(src.to_string()) {
             continue;
         }
-        let read_only = p.next().is_some_and(|o| o.split(',').any(|x| x == "ro"));
         out.push(Mount {
             source: src.to_string(),
             target: unescape_octal(tgt),
             fstype: fs.to_string(),
-            read_only,
+            read_only: false,
         });
     }
     out
@@ -216,6 +287,7 @@ pub struct Metrics {
     last_disk_sample_ms: Option<i64>,
     temp_warn_c: f64,
     temp_edges: BTreeMap<String, Edge>,
+    statvfs: fn(&Path) -> Result<crate::sys::FsStat, String>,
 }
 
 impl Metrics {
@@ -235,7 +307,14 @@ impl Metrics {
             last_disk_sample_ms: None,
             temp_warn_c,
             temp_edges: BTreeMap::new(),
+            statvfs: crate::sys::statvfs,
         }
+    }
+
+    /// Ask `f`, not the system, how full a mount is (tests).
+    pub fn with_statvfs(mut self, f: fn(&Path) -> Result<crate::sys::FsStat, String>) -> Metrics {
+        self.statvfs = f;
+        self
     }
 
     fn read(&self, name: &str) -> Option<String> {
@@ -310,10 +389,13 @@ impl Poll for Metrics {
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
         out.push(self.system_sample(device, now_ms));
         let remind = 6 * 3600 * 1000;
-        let mounts = self
-            .read("self/mounts")
-            .map(|t| parse_mounts(&t))
-            .unwrap_or_default();
+        let mounts = match self.read("self/mountinfo") {
+            Some(t) => parse_mountinfo(&t),
+            None => self
+                .read("self/mounts")
+                .map(|t| parse_mounts(&t))
+                .unwrap_or_default(),
+        };
         // Disk samples go out every `disk_sample_every` (FT-838); the
         // pipeline judges from them whether a disk is full (FT-1558).
         let disk_samples = self.last_disk_sample_ms.is_none_or(|t| {
@@ -323,7 +405,7 @@ impl Poll for Metrics {
             self.last_disk_sample_ms = Some(now_ms);
         }
         for m in mounts.into_iter().take(64) {
-            let Ok(st) = crate::sys::statvfs(Path::new(&m.target)) else {
+            let Ok(st) = (self.statvfs)(Path::new(&m.target)) else {
                 continue;
             };
             if st.total == 0 {
@@ -343,6 +425,7 @@ impl Poll for Metrics {
                 )
                 .with_field("sample", "disk")
                 .with_field("mount", cut(&m.target, 200))
+                .with_field(FIELD_MOUNT_KEY, cut(&m.target, 400))
                 .with_field("fstype", m.fstype.clone())
                 .with_field("used_pct", used_pct.to_string())
                 .with_field("free_bytes", st.avail.to_string())

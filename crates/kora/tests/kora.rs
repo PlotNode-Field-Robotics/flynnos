@@ -2292,6 +2292,7 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         store
             .append_incident(&rec("inc-a", "fa", 5, Severity::Error))

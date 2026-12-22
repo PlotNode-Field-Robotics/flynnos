@@ -43,7 +43,7 @@ use kora_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::conditions::{self, Conditions, DiskSample, Said};
+use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
 
 /// What comes out of the pipeline. Short-lived (handed straight to the
@@ -565,6 +565,9 @@ impl Pipeline {
     pub fn process(&mut self, raw: Event, now_ms: i64) -> Vec<Out> {
         self.stats.events_in += 1;
         let mut outs = Vec::new();
+        // the disk sample's mount before scrubbing: kept here, never sent
+        let mut raw = raw;
+        let mount_key = raw.fields.remove(FIELD_MOUNT_KEY);
         let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
@@ -587,7 +590,7 @@ impl Pipeline {
                 self.emit(e, now_ms, &mut outs);
                 return outs;
             }
-            self.levels(&e, now_ms, &mut outs);
+            self.levels(&e, mount_key.as_deref(), now_ms, &mut outs);
             self.trends(&e, now_ms, &mut outs);
             self.emit(e, now_ms, &mut outs);
             return outs;
@@ -907,6 +910,7 @@ impl Pipeline {
         for Said {
             mut event,
             reminder,
+            fresh,
         } in said
         {
             self.unsaved = true;
@@ -915,11 +919,9 @@ impl Pipeline {
                 outs.push(Out::Event(event));
                 continue;
             }
-            // over: the local planner forgets the episode, so the next one
-            // is planned again
-            if event.field("state") == Some("cleared")
-                && let Some(subject) = event.field("subject")
-            {
+            // a new trouble, not one flapping back: the local planner
+            // forgets the last episode, so this one is planned
+            if fresh && let Some(subject) = event.field("subject") {
                 let key = format!("subject={subject}");
                 let ids: &[&str] = match event.field("condition") {
                     Some(conditions::DISK_FULL) => &["disk_full"],
@@ -940,7 +942,7 @@ impl Pipeline {
         std::mem::take(&mut self.unsaved)
     }
 
-    fn levels(&mut self, e: &Event, now_ms: i64, outs: &mut Vec<Out>) {
+    fn levels(&mut self, e: &Event, mount_key: Option<&str>, now_ms: i64, outs: &mut Vec<Out>) {
         let mut said = Vec::new();
         let number = |k: &str| e.fields.get(k).and_then(|v| v.parse::<f64>().ok());
         let device = self.s.device.clone();
@@ -962,6 +964,7 @@ impl Pipeline {
                 if let (Some(mount), Some(used_pct)) = (e.fields.get("mount"), number("used_pct")) {
                     let d = DiskSample {
                         mount,
+                        key: mount_key.unwrap_or(mount),
                         used_pct,
                         read_only: e.fields.get("ro").map(String::as_str) == Some("yes"),
                     };
@@ -987,8 +990,10 @@ impl Pipeline {
         };
         self.timers_seen_ms = at;
         let mut said = Vec::new();
+        let sc = self.scrubbers.entry(Source::Metrics).or_default();
+        let mut scrub = |name: &str| sc.scrub(name).text;
         self.conditions
-            .timers(&self.s.device, at, &timers, &mut said);
+            .timers(&self.s.device, at, &timers, &mut scrub, &mut said);
         self.say(said, now_ms, outs);
     }
 

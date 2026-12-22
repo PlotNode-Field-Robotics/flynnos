@@ -7,6 +7,11 @@
 //! pipeline state, so a restarted Tentacle still says when it ends, and
 //! something already over the limit at the first start is said too.
 //!
+//! While it lasts it is said again once a day, whatever the numbers do:
+//! Kora closes an incident that goes without that reminder while the device
+//! is reporting, so a lost "cleared" (or lost state) cannot keep one open
+//! for ever.
+//!
 //! All of it is report only: nothing here changes the device.
 
 use std::collections::BTreeMap;
@@ -23,6 +28,9 @@ pub const DISK_FULL: &str = "disk_full";
 pub const MEMORY_SHORT: &str = "memory_short";
 /// `condition` of a scheduled job that stopped running.
 pub const JOB_SILENT: &str = "job_silent";
+/// The field a disk sample carries its mount point in, as the device has it.
+/// The pipeline takes it off before anything is scrubbed or sent.
+pub const FIELD_MOUNT_KEY: &str = "mount_key";
 
 /// A disk is nearly full after this many samples in a row at or over the
 /// limit (Linux samples every 5 minutes), so a file that is there for a
@@ -41,9 +49,13 @@ pub const MEM_LOW_PCT: f64 = 10.0;
 pub const MEM_LOW_SAMPLES: u32 = 5;
 /// ...and no longer once used memory is under this for as many samples.
 pub const MEM_CLEAR_PCT: f64 = 85.0;
-/// A full disk or short memory is said again this often while it lasts, in
-/// case the first was lost. It opens nothing new.
+/// A condition is said again this often while it lasts, in case the first
+/// was lost and so Kora knows it still holds. It opens nothing new.
 const REMIND_MS: i64 = 24 * 3600 * 1000;
+/// A condition that comes back sooner than this after it cleared is the same
+/// trouble flapping: the planner keeps its cooldown and tries, so an hourly
+/// peak makes at most one suggestion a day.
+pub const SETTLED_MS: i64 = 24 * 3600 * 1000;
 
 /// Mounts that are watched although they are mounted read-only: a PiKVM
 /// keeps its image store read-only except while it writes to it, and it
@@ -73,13 +85,23 @@ struct Level {
     round_ms: i64,
     /// Rounds since it was seen (disks).
     missed: u32,
+    /// The mount as it is sent: scrubbed, and kept so it stays the same
+    /// (disks). Two disks may share it.
+    #[serde(default)]
+    subject: String,
 }
 
 /// One watched timer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Job {
-    /// The unit the report is about.
+    /// The unit the report is about, scrubbed.
     unit: String,
+    /// The timer's name as it is sent, scrubbed.
+    #[serde(default)]
+    subject: String,
+    /// When it was last said.
+    #[serde(default)]
+    said_ms: i64,
     /// Reported silent, and not yet as running again.
     silent: bool,
     /// Looks in a row without it.
@@ -89,6 +111,7 @@ struct Job {
 /// What is saved across restarts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Conditions {
+    /// By a hash of the mount point as the device has it, never sent.
     #[serde(default)]
     disks: BTreeMap<String, Level>,
     #[serde(default)]
@@ -107,6 +130,9 @@ pub struct Conditions {
     /// The last look at the timers.
     #[serde(default)]
     looked_ms: i64,
+    /// When each `condition|subject` last cleared, for [`SETTLED_MS`].
+    #[serde(default)]
+    cleared: BTreeMap<String, i64>,
 }
 
 /// One thing to say.
@@ -116,6 +142,9 @@ pub struct Said {
     pub event: Event,
     /// A reminder of something already said: send it, plan nothing.
     pub reminder: bool,
+    /// It was not said, or was over for [`SETTLED_MS`]: a new trouble, so
+    /// the planner starts afresh.
+    pub fresh: bool,
 }
 
 impl Said {
@@ -123,6 +152,7 @@ impl Said {
         Said {
             event,
             reminder: false,
+            fresh: false,
         }
     }
 }
@@ -145,8 +175,11 @@ fn disk_event(device: &str, t: i64, mount: &str, sev: Severity, state: &str, msg
 /// One disk sample, as the pipeline got it.
 #[derive(Debug, Clone, Copy)]
 pub struct DiskSample<'a> {
-    /// The mount point.
+    /// The mount point as sent (scrubbed).
     pub mount: &'a str,
+    /// The mount point as the device has it: tells apart two disks whose
+    /// scrubbed names are equal. Only its hash is kept; it is never sent.
+    pub key: &'a str,
     /// Percent used.
     pub used_pct: f64,
     /// Mounted read-only.
@@ -156,7 +189,18 @@ pub struct DiskSample<'a> {
 impl Conditions {
     /// Is this disk reported as full now?
     pub fn disk_is_full(&self, mount: &str) -> bool {
-        self.disks.get(mount).is_some_and(|l| l.over)
+        self.disks.values().any(|l| l.over && l.subject == mount)
+    }
+
+    /// Was this gone for long enough that coming back is a new trouble?
+    fn settled(&self, condition: &str, subject: &str, t: i64) -> bool {
+        self.cleared
+            .get(&format!("{condition}|{subject}"))
+            .is_none_or(|c| t.saturating_sub(*c) >= SETTLED_MS)
+    }
+
+    fn note_cleared(&mut self, condition: &str, subject: &str, t: i64) {
+        note_cleared(&mut self.cleared, condition, subject, t);
     }
 
     /// Is memory reported as short now?
@@ -187,17 +231,29 @@ impl Conditions {
     ) {
         let DiskSample {
             mount,
+            key,
             used_pct,
             read_only,
         } = d;
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
         }
-        if !self.disks.contains_key(mount) && self.disks.len() >= MAX_WATCHED {
+        let key = kora_core::hash::id("mnt-", &[key]);
+        if !self.disks.contains_key(&key) && self.disks.len() >= MAX_WATCHED {
             return;
         }
         let watched = !read_only || WATCHED_READ_ONLY.contains(&mount);
-        let l = self.disks.entry(mount.to_string()).or_default();
+        let subject = self
+            .disks
+            .get(&key)
+            .map(|l| l.subject.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| mount.to_string());
+        // another full disk that is sent under the same name
+        let twin = self.twin(&key, &subject);
+        let fresh = !twin && self.settled(DISK_FULL, &subject, t);
+        let l = self.disks.entry(key).or_default();
+        l.subject.clone_from(&subject);
         l.round_ms = t;
         l.missed = 0;
         // a disk that turned read-only is left as it was: its errors have
@@ -210,9 +266,11 @@ impl Conditions {
         } else {
             Severity::Warning
         };
-        let full = |sev| {
-            let msg = format!("disk {mount} is {used_pct}% full");
-            disk_event(device, t, mount, sev, "over", msg)
+        // not "is N% full": that is the old collector's line, which
+        // msd_filling still matches, and one problem is one suggestion
+        let full = || {
+            let msg = format!("disk {subject} nearly full: {used_pct}% used");
+            disk_event(device, t, &subject, severity, "over", msg)
                 .with_field("used_pct", used_pct.to_string())
         };
         let clear_below = limit - DISK_CLEAR_MARGIN_PCT;
@@ -222,7 +280,10 @@ impl Conditions {
                 l.over = true;
                 l.run = 0;
                 l.said_ms = t;
-                out.push(Said::new(full(severity)));
+                out.push(Said {
+                    fresh,
+                    ..Said::new(full())
+                });
             }
             return;
         }
@@ -230,22 +291,27 @@ impl Conditions {
         if l.run >= DISK_SAMPLES {
             l.over = false;
             l.run = 0;
-            let msg = format!("disk {mount} is back under {clear_below}% full");
-            out.push(Said::new(disk_event(
-                device,
-                t,
-                mount,
-                Severity::Notice,
-                "cleared",
-                msg,
-            )));
-        } else if used_pct >= limit && t.saturating_sub(l.said_ms) >= REMIND_MS {
+            // Kora has one incident for the name: it ends with the last one
+            if !twin {
+                let msg = format!("disk {subject} is back under {clear_below}% full");
+                let e = disk_event(device, t, &subject, Severity::Notice, "cleared", msg);
+                out.push(Said::new(e));
+                self.note_cleared(DISK_FULL, &subject, t);
+            }
+        } else if l.run == 0 && t.saturating_sub(l.said_ms) >= REMIND_MS {
             l.said_ms = t;
             out.push(Said {
-                event: full(severity),
                 reminder: true,
+                ..Said::new(full())
             });
         }
+    }
+
+    /// Is another disk with this sent name reported as full?
+    fn twin(&self, key: &str, subject: &str) -> bool {
+        self.disks
+            .iter()
+            .any(|(k, l)| k != key && l.over && l.subject == subject)
     }
 
     /// A new round of disk samples: a full disk that stopped appearing is
@@ -253,7 +319,8 @@ impl Conditions {
     fn new_disk_round(&mut self, device: &str, t: i64, out: &mut Vec<Said>) {
         let last = self.disk_round_ms;
         self.disk_round_ms = t;
-        self.disks.retain(|mount, l| {
+        let mut gone = Vec::new();
+        self.disks.retain(|_, l| {
             if l.round_ms == last {
                 return true;
             }
@@ -262,18 +329,19 @@ impl Conditions {
                 return true;
             }
             if l.over {
-                let msg = format!("disk {mount} is no longer mounted");
-                out.push(Said::new(disk_event(
-                    device,
-                    t,
-                    mount,
-                    Severity::Notice,
-                    "cleared",
-                    msg,
-                )));
+                gone.push(l.subject.clone());
             }
             false
         });
+        for subject in gone {
+            if self.disk_is_full(&subject) {
+                continue;
+            }
+            let msg = format!("disk {subject} is no longer mounted");
+            let e = disk_event(device, t, &subject, Severity::Notice, "cleared", msg);
+            out.push(Said::new(e));
+            self.note_cleared(DISK_FULL, &subject, t);
+        }
     }
 
     /// One Linux memory sample.
@@ -308,6 +376,7 @@ impl Conditions {
         used_pct: Option<f64>,
         out: &mut Vec<Said>,
     ) {
+        let fresh = self.settled(MEMORY_SHORT, "memory", t);
         let l = &mut self.memory;
         let said = |sev, state: &str, msg: String| {
             let mut e = tag(
@@ -332,7 +401,10 @@ impl Conditions {
                 l.over = true;
                 l.run = 0;
                 l.said_ms = t;
-                out.push(Said::new(said(Severity::Warning, "over", msg)));
+                out.push(Said {
+                    fresh,
+                    ..Said::new(said(Severity::Warning, "over", msg))
+                });
             }
             return;
         }
@@ -345,18 +417,34 @@ impl Conditions {
                 "cleared",
                 "memory is no longer short".to_string(),
             )));
-        } else if short && t.saturating_sub(l.said_ms) >= REMIND_MS {
+            self.note_cleared(MEMORY_SHORT, "memory", t);
+        } else if l.run == 0 && t.saturating_sub(l.said_ms) >= REMIND_MS {
             l.said_ms = t;
+            let msg = if short {
+                msg
+            } else {
+                "memory is still short: not yet back to normal".to_string()
+            };
             out.push(Said {
-                event: said(Severity::Warning, "over", msg),
                 reminder: true,
+                ..Said::new(said(Severity::Warning, "over", msg))
             });
         }
     }
 
     /// One look at the device's timers, made at `t`. A job that stopped is
-    /// said once; it is over when it runs again or is removed or disabled.
-    pub fn timers(&mut self, device: &str, t: i64, timers: &[TimerState], out: &mut Vec<Said>) {
+    /// said once; it is over when it runs again, or its timer is removed,
+    /// masked or disabled. A timer that is only stopped or failed is such a
+    /// job, not the end of one. `scrub` is the event scrubber: what is sent
+    /// about a timer goes through it.
+    pub fn timers(
+        &mut self,
+        device: &str,
+        t: i64,
+        timers: &[TimerState],
+        scrub: &mut dyn FnMut(&str) -> String,
+        out: &mut Vec<Said>,
+    ) {
         if t == self.looked_ms {
             return;
         }
@@ -364,10 +452,18 @@ impl Conditions {
             self.awake_since_ms = t;
         }
         self.looked_ms = t;
-        let cleared = |name: &str, unit: &str, why: &str| {
-            let msg = format!("{unit} {why}");
-            let e = Event::new(device, Source::Metrics, t, Severity::Notice, msg).with_unit(unit);
-            Said::new(tag(e, JOB_SILENT, name, "cleared"))
+        // the suffix is kept, so a playbook's `*.timer` still matches
+        let mut clean = |name: &str| match name.rsplit_once('.') {
+            Some((stem, kind)) => format!("{}.{kind}", scrub(stem)),
+            None => scrub(name),
+        };
+        let of = |e: Event, subject: &str, unit: &str, state: &str| {
+            tag(e.with_unit(unit), JOB_SILENT, subject, state)
+        };
+        let cleared = |job: &Job, why: &str| {
+            let msg = format!("{} {why}", job.unit);
+            let e = Event::new(device, Source::Metrics, t, Severity::Notice, msg);
+            Said::new(of(e, &job.subject, &job.unit, "cleared"))
         };
         for timer in timers.iter().filter(|x| x.watched) {
             let name = timer.unit.as_str();
@@ -376,7 +472,16 @@ impl Conditions {
             }
             let job = self.jobs.entry(name.to_string()).or_default();
             job.missed = 0;
-            job.unit = timer.report_as();
+            if job.subject.is_empty() {
+                job.subject = clean(name);
+                job.unit = clean(&timer.report_as());
+            }
+            let stopped = if timer.running {
+                ""
+            } else {
+                " (the timer is enabled but not running)"
+            };
+            let subject = job.subject.clone();
             // no run since this boot (systemd does not always keep it)
             if let Some(run) = timer.last_run_ms {
                 let before = self.rhythm.last_ms(name);
@@ -391,22 +496,50 @@ impl Conditions {
                     }
                     if job.silent && before.is_some_and(|b| run > b) {
                         job.silent = false;
-                        out.push(cleared(name, &job.unit, "ran again"));
+                        let said = cleared(job, "ran again");
+                        if !self.jobs.values().any(|j| j.silent && j.subject == subject) {
+                            out.push(said);
+                            note_cleared(&mut self.cleared, JOB_SILENT, &subject, t);
+                        }
+                        continue;
                     }
                 }
             }
-            if !job.silent
-                && let Some(quiet) = self.rhythm.overdue_job(name, t, self.awake_since_ms)
-            {
+            if !job.silent {
+                let Some(quiet) = self.rhythm.overdue_job(name, t, self.awake_since_ms) else {
+                    continue;
+                };
                 job.silent = true;
+                job.said_ms = t;
                 let finding = Finding::Silent {
-                    quiet,
+                    quiet: kora_core::detect::Quiet {
+                        template: subject.clone(),
+                        ..quiet
+                    },
                     unit: Some(job.unit.clone()),
                 };
-                let e = finding.to_event(device, t);
-                out.push(Said::new(tag(e, JOB_SILENT, name, "over")));
+                let mut e = finding.to_event(device, t);
+                e.message.push_str(stopped);
+                let fresh = self
+                    .cleared
+                    .get(&format!("{JOB_SILENT}|{subject}"))
+                    .is_none_or(|c| t.saturating_sub(*c) >= SETTLED_MS);
+                out.push(Said {
+                    fresh,
+                    ..Said::new(tag(e, JOB_SILENT, &subject, "over"))
+                });
+            } else if t.saturating_sub(job.said_ms) >= REMIND_MS {
+                job.said_ms = t;
+                let msg = format!("{} has still not run{stopped}", job.unit);
+                let e = Event::new(device, Source::Metrics, t, Severity::Warning, msg)
+                    .with_field("detector", "silence");
+                out.push(Said {
+                    reminder: true,
+                    ..Said::new(of(e, &subject, &job.unit, "over"))
+                });
             }
         }
+        let mut gone = Vec::new();
         let rhythm = &mut self.rhythm;
         self.jobs.retain(|name, job| {
             if timers.iter().any(|x| x.watched && x.unit == *name) {
@@ -418,13 +551,27 @@ impl Conditions {
             }
             rhythm.forget(name);
             if job.silent {
-                out.push(cleared(
-                    name,
-                    &job.unit,
-                    "is no longer watched (removed or disabled)",
-                ));
+                gone.push(job.clone());
             }
             false
         });
+        for job in gone {
+            if self
+                .jobs
+                .values()
+                .any(|j| j.silent && j.subject == job.subject)
+            {
+                continue;
+            }
+            out.push(cleared(&job, "is no longer watched (removed or disabled)"));
+            self.note_cleared(JOB_SILENT, &job.subject, t);
+        }
+    }
+}
+
+fn note_cleared(map: &mut BTreeMap<String, i64>, condition: &str, subject: &str, t: i64) {
+    map.retain(|_, c| t.saturating_sub(*c) < SETTLED_MS);
+    if map.len() < MAX_WATCHED {
+        map.insert(format!("{condition}|{subject}"), t);
     }
 }

@@ -3,12 +3,13 @@
 //! the reason; and every detector a playbook asks for is really made.
 //! Synthetic data only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kora_core::planner::PlanContext;
 use kora_core::playbook::Match;
 use kora_core::{Event, Planner, Severity, Source};
+use tentacle::collectors::docker::parse_event;
 
 /// Detectors no code makes and no playbook may rely on until one does.
 /// kora-core has `HourlyRate` (`rate`) and `Cusum` (`change`), but nothing
@@ -27,6 +28,7 @@ struct Signal {
     severity: Severity,
     message: &'static str,
     unit: Option<&'static str>,
+    container: Option<&'static str>,
     fields: &'static [(&'static str, &'static str)],
     roles: &'static [&'static str],
     want: Want,
@@ -38,6 +40,7 @@ fn s(source: Source, severity: Severity, message: &'static str, want: Want) -> S
         severity,
         message,
         unit: None,
+        container: None,
         fields: &[],
         roles: &[],
         want,
@@ -58,7 +61,68 @@ impl Signal {
 fn signals() -> Vec<Signal> {
     use Severity::{Critical, Error, Info, Notice, Warning};
     use Source::{App, Metrics, Network, Packages, Smart, Systemd, Udev};
-    vec![
+    let mut all = docker_signals();
+    all.extend([
+        // the agent's own reports about an order from Kora, and about
+        // sending to her
+        s(
+            App,
+            Warning,
+            "order o-1 not run: 2 tentacle-act runs already in flight",
+            Ignored("about Kora's own order; she sees that no result came"),
+        ),
+        s(
+            App,
+            Error,
+            "order o-1 failed or was refused: x",
+            Ignored("the result of Kora's own order, which she records"),
+        ),
+        s(
+            App,
+            Error,
+            "spool: x",
+            Ignored("no playbook yet: the spool cannot be written"),
+        ),
+        s(
+            App,
+            Error,
+            "Kora refused a batch as malformed and it was dropped: x",
+            Ignored("a bug to fix in code, not a thing to do on a device"),
+        ),
+        s(
+            App,
+            Warning,
+            "Kora does not take this device yet (pending); keeping the spool",
+            Ignored("waits for the owner to accept the device"),
+        ),
+        s(
+            App,
+            Error,
+            "Kora refused a one-item batch as too large (9 bytes); the item was dropped",
+            Ignored("a bug to fix in code"),
+        ),
+        s(
+            Metrics,
+            Error,
+            "memory pressure is critical",
+            Ignored("the pipeline reports sustained critical pressure as memory_short"),
+        )
+        .with(&[("check", "memory_pressure"), ("os", "macos")]),
+        s(
+            Systemd,
+            Warning,
+            "cannot read the timers (3 tries): a stopped job will not be noticed",
+            Ignored("no playbook: a Tentacle's own blind spot, seen on the device"),
+        )
+        .with(&[("check", "timers")]),
+        s(
+            App,
+            Warning,
+            "supervisor issue added: x (system)",
+            Ignored("no playbook yet (Home Assistant Supervisor)"),
+        ),
+    ]);
+    all.extend([
         // detectors
         s(
             Metrics,
@@ -337,10 +401,117 @@ fn signals() -> Vec<Signal> {
         s(
             App,
             Warning,
-            "the last full backup is 9 days old",
+            "no backup in 9 days",
             Ignored("no playbook yet (Home Assistant backups)"),
         ),
+    ]);
+    all
+}
+
+/// Docker's level events, made by the collector's own parser.
+fn docker_signals() -> Vec<Signal> {
+    [
+        (
+            r#""oom""#,
+            "",
+            Ignored("the kernel's out-of-memory line has oom_kill, and a die follows"),
+        ),
+        (r#""die""#, r#","exitCode":"137""#, Playbook("container_died")),
+        (
+            r#""restart""#,
+            "",
+            Ignored("a restart that comes back is fine; a die or unhealthy has a playbook"),
+        ),
+        (
+            r#""health_status: unhealthy""#,
+            "",
+            Playbook("container_unhealthy"),
+        ),
     ]
+    .into_iter()
+    .map(|(action, extra, want)| {
+        let line = format!(
+            r#"{{"Type":"container","Action":{action},"Actor":{{"Attributes":{{"name":"x"{extra}}}}},"time":1}}"#
+        );
+        let e = parse_event("DV-0", line.as_bytes()).unwrap();
+        assert!(e.severity >= Severity::Warning, "{}", e.message);
+        let message: &'static str = e.message.leak();
+        let mut sig = s(e.source, e.severity, message, want);
+        sig.container = Some("x");
+        sig
+    })
+    .collect()
+}
+
+/// How many times each source file names a level that is Warning or worse.
+/// A new one fails here: add the signal it makes to the table above, with
+/// its playbook or the reason it has none, then raise the count. (Some are
+/// not events of their own: reading a log line's level, ordering, tests of
+/// a level.)
+const LEVELS: &[(&str, usize)] = &[
+    ("agent.rs", 9),
+    ("collectors/apps.rs", 3),
+    ("collectors/docker.rs", 4),
+    ("collectors/journal.rs", 13),
+    ("collectors/mac_metrics.rs", 3),
+    ("collectors/mac_power.rs", 1),
+    ("collectors/mac_system.rs", 4),
+    ("collectors/metrics.rs", 1),
+    ("collectors/network.rs", 4),
+    ("collectors/oslog.rs", 4),
+    ("collectors/packages.rs", 4),
+    ("collectors/pi.rs", 2),
+    ("collectors/quiet.rs", 2),
+    ("collectors/rollup.rs", 2),
+    ("collectors/smart.rs", 3),
+    ("collectors/supervisor.rs", 4),
+    ("collectors/systemd.rs", 3),
+    ("collectors/udev.rs", 1),
+    ("conditions.rs", 5),
+    ("push.rs", 5),
+    ("spool.rs", 1),
+];
+
+#[test]
+fn a_new_level_event_cannot_be_added_without_a_signal() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut got = BTreeMap::new();
+    count_levels(&src, &src, &mut got);
+    let want: BTreeMap<String, usize> = LEVELS.iter().map(|(f, n)| (f.to_string(), *n)).collect();
+    assert_eq!(got, want);
+}
+
+fn count_levels(root: &Path, dir: &Path, out: &mut BTreeMap<String, usize>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count_levels(root, &path, out);
+            continue;
+        }
+        if path.extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+        let mut n = 0;
+        for line in lines {
+            // importing the levels would hide them from this count
+            assert!(
+                !(line.trim_start().starts_with("use ") && line.contains("Severity::")),
+                "{}: {line}",
+                path.display()
+            );
+            n += ["Warning", "Error", "Critical"]
+                .iter()
+                .map(|l| line.matches(&format!("Severity::{l}")).count())
+                .sum::<usize>();
+        }
+        if n > 0 {
+            let name = path.strip_prefix(root).unwrap().to_string_lossy();
+            out.insert(name.into_owned(), n);
+        }
+    }
 }
 
 #[test]
@@ -353,6 +524,9 @@ fn every_signal_has_a_playbook_or_a_reason() {
         }
         if let Some(u) = sig.unit {
             e = e.with_unit(u);
+        }
+        if let Some(c) = sig.container {
+            e = e.with_container(c);
         }
         let ctx = PlanContext {
             now_ms: 1,

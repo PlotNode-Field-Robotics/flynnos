@@ -1,14 +1,23 @@
 //! FT-1558 and FT-1562: a full disk, short memory and a silent job, from
 //! the Tentacle's samples to Kora's incidents. Synthetic data only.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kora::engine::{Engine, EngineCfg};
 use kora::model::IncidentRecord;
 use kora::store::Store;
+use kora_core::planned::Window;
+use kora_core::planner::PlanContext;
 use kora_core::{Event, Planner, Severity, Source};
-use tentacle::collectors::systemd::{TimerState, UnitInventory, parse_timers, parse_utc_stamp};
+use tentacle::collectors::Poll;
+use tentacle::collectors::metrics::{Metrics, parse_mountinfo, parse_mounts};
+use tentacle::collectors::systemd::{
+    Systemd, TimerState, UnitInventory, parse_timers, parse_utc_stamp,
+};
+use tentacle::conditions::FIELD_MOUNT_KEY;
 use tentacle::pipeline::{Out, Pipeline, PipelineState, Settings};
+use tentacle::sys::FsStat;
 
 const T0: i64 = 1_800_000_000_000;
 const MIN: i64 = 60_000;
@@ -25,6 +34,8 @@ struct Rig {
     said: Vec<String>,
     /// The playbooks the Tentacle planned with.
     local: Vec<String>,
+    /// Every event sent.
+    sent: Vec<Event>,
 }
 
 impl Drop for Rig {
@@ -64,6 +75,7 @@ fn rig_on(tag: &str, os: Option<&str>) -> Rig {
         dir,
         said: Vec::new(),
         local: Vec::new(),
+        sent: Vec::new(),
     }
 }
 
@@ -82,6 +94,7 @@ impl Rig {
                         self.said.push(format!("{c} {s} {st}"));
                     }
                     self.kora.process(&e, t);
+                    self.sent.push(e);
                 }
                 Out::WouldHave(w) => self.local.push(w.playbook),
             }
@@ -93,6 +106,17 @@ impl Rig {
         let t = e.time_ms;
         let outs = self.p.process(e, t);
         self.take(outs, t);
+    }
+
+    /// A heartbeat, as Kora gets it.
+    fn beat(&mut self, t: i64) {
+        self.kora.device_reported("DV-0", t);
+    }
+
+    /// The Tentacle starts again with nothing saved.
+    fn lose_state(&mut self) {
+        self.units = UnitInventory::new(10 * MIN);
+        self.p = Pipeline::new(settings(None, &self.units), T0).unwrap();
     }
 
     fn disk(&mut self, t: i64, mount: &str, pct: f64) {
@@ -204,13 +228,14 @@ fn back_under_closes_it_and_a_value_at_the_limit_does_not_flap() {
     feed(&mut r, &[86.9, 86.0]);
     assert_eq!(r.said.last().unwrap(), "disk_full / cleared");
     assert_eq!(r.open("disk_full"), 0);
-    // full again later: the same incident comes back, planned again
+    // full again soon after: the same incident comes back, not planned again
     feed(&mut r, &[95.0, 95.0]);
     let all = r.incidents("disk_full");
     assert_eq!(all.len(), 1);
     assert!(all[0].is_open());
     assert_eq!(all[0].reopens, 1);
-    assert_eq!(all[0].would_haves.len(), 2);
+    assert_eq!(all[0].would_haves.len(), 1);
+    assert_eq!(r.local.len(), 1);
 }
 
 #[test]
@@ -275,19 +300,197 @@ fn read_only_and_shared_mounts_never_alarm() {
 
 #[test]
 fn always_full_file_systems_are_not_even_sampled() {
-    let mounts = tentacle::collectors::metrics::parse_mounts(
-        "/dev/loop1 /snap/core/1 squashfs ro 0 0\n\
-         /dev/sr0 /media/cd iso9660 ro 0 0\n\
-         overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0\n\
-         tmpfs /run tmpfs rw 0 0\n\
-         /dev/sda1 /boot/ro ext4 ro,relatime 0 0\n\
-         /dev/sda2 / ext4 rw,errors=remount-ro 0 0\n",
+    let mounts = parse_mountinfo(
+        "1 0 7:1 / /snap/core/1 ro - squashfs /dev/loop1 ro\n\
+         2 0 11:0 / /media/cd ro - iso9660 /dev/sr0 ro\n\
+         3 0 0:50 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw\n\
+         4 0 0:40 / /run rw - tmpfs tmpfs rw\n\
+         5 0 8:1 / /boot/ro ro,relatime - ext4 /dev/sda1 ro\n\
+         6 0 8:2 / / ro,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro\n\
+         7 0 8:3 / /home rw - ext4 /dev/sda3 rw\n\
+         8 0 0:41 / /home rw - tmpfs tmpfs rw\n\
+         garbage\n",
     );
     let got: Vec<(&str, bool)> = mounts
         .iter()
         .map(|m| (m.target.as_str(), m.read_only))
         .collect();
+    // /home is hidden under a later mount: statvfs would not answer for it
     assert_eq!(got, vec![("/boot/ro", true), ("/", false)]);
+    // without mountinfo nothing is taken as read-only from the options,
+    // which are the sandbox's own
+    let fallback = parse_mounts("/dev/sda2 / ext4 ro,nosuid 0 0\n");
+    assert!(!fallback[0].read_only);
+}
+
+/// The mount table as the Tentacle sees it under `ProtectSystem=strict`:
+/// every disk `ro` in the mount options, `rw` in the file system's own.
+const SANDBOX: &str = "\
+22 1 8:1 / / ro,nosuid,noatime shared:231 master:1 - ext4 /dev/sdX1 rw
+30 22 8:1 /var/lib/tentacle /var/lib/tentacle rw,nosuid shared:232 master:1 - ext4 /dev/sdX1 rw
+31 22 8:2 / /boot/firmware ro,relatime shared:233 - vfat /dev/sdX2 rw,fmask=0022
+32 22 8:17 / /mnt/big\\040data ro,relatime shared:234 master:2 propagate_from:1 - ext4 /dev/sdY1 rw
+33 22 8:17 / /srv/second ro,relatime - ext4 /dev/sdY1 rw
+34 22 8:33 / /mnt/archive ro,relatime - ext4 /dev/sdZ1 ro
+35 22 0:40 / /tmp rw - tmpfs tmpfs rw
+";
+
+fn nearly_full(_: &Path) -> Result<FsStat, String> {
+    Ok(FsStat {
+        total: 100,
+        avail: 5,
+        free: 5,
+        inodes_free: 1000,
+    })
+}
+
+#[test]
+fn a_full_disk_is_reported_from_inside_the_sandbox() {
+    let mut r = rig("sandbox");
+    std::fs::create_dir_all(r.dir.join("proc/self")).unwrap();
+    std::fs::write(r.dir.join("proc/self/mountinfo"), SANDBOX).unwrap();
+    // the sandbox's mounts file says `ro` too, and must not be asked
+    std::fs::write(
+        r.dir.join("proc/self/mounts"),
+        "/dev/sdX1 / ext4 ro,nosuid 0 0\n",
+    )
+    .unwrap();
+    let mut metrics = Metrics::new(
+        r.dir.join("proc"),
+        r.dir.join("sys"),
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+        85.0,
+    )
+    .with_statvfs(nearly_full);
+    for i in 0..2 {
+        let mut events = Vec::new();
+        metrics.poll("DV-0", T0 + i * 5 * MIN, &mut events).unwrap();
+        for e in events {
+            r.feed(e);
+        }
+    }
+    assert_eq!(
+        r.said,
+        vec![
+            "disk_full / over",
+            "disk_full /boot/firmware over",
+            "disk_full /mnt/big data over",
+        ]
+    );
+    assert_eq!(r.open("disk_full"), 3);
+    // the unscrubbed mount stays inside
+    assert!(r.sent.iter().all(|e| e.field(FIELD_MOUNT_KEY).is_none()));
+}
+
+#[test]
+fn two_disks_with_one_scrubbed_name_do_not_reset_each_other() {
+    let mut r = rig("twins");
+    let feed = |r: &mut Rig, i: i64, a: f64, b: f64| {
+        let t = T0 + i * 5 * MIN;
+        for (raw, pct) in [("/mnt/a", a), ("/mnt/b", b)] {
+            r.feed(disk(t, "/mnt/share", pct).with_field(FIELD_MOUNT_KEY, raw));
+        }
+    };
+    // one full, one empty: the empty one does not undo the full one's count
+    feed(&mut r, 0, 99.0, 10.0);
+    feed(&mut r, 1, 99.0, 10.0);
+    assert_eq!(r.said, vec!["disk_full /mnt/share over"]);
+    // both full; the first is freed: Kora's one incident stays open
+    feed(&mut r, 2, 99.0, 99.0);
+    feed(&mut r, 3, 99.0, 99.0);
+    feed(&mut r, 4, 10.0, 99.0);
+    feed(&mut r, 5, 10.0, 99.0);
+    assert!(r.said.iter().all(|s| s.ends_with("over")), "{:?}", r.said);
+    assert_eq!(r.open("disk_full"), 1);
+    feed(&mut r, 6, 10.0, 10.0);
+    feed(&mut r, 7, 10.0, 10.0);
+    assert_eq!(r.said.last().unwrap(), "disk_full /mnt/share cleared");
+    assert_eq!(r.open("disk_full"), 0);
+}
+
+#[test]
+fn the_pikvm_image_store_is_one_suggestion() {
+    let mut r = rig("msd");
+    for i in 0..2 {
+        let t = T0 + i * 5 * MIN;
+        r.feed(disk(t, "/var/lib/kvmd/msd", 95.0).with_field("ro", "yes"));
+    }
+    let over = r
+        .sent
+        .iter()
+        .find(|e| e.field("state") == Some("over"))
+        .unwrap();
+    let ctx = PlanContext {
+        now_ms: T0,
+        roles: ["pikvm".to_string()].into(),
+        ..PlanContext::default()
+    };
+    assert_eq!(
+        Planner::starter().unwrap().matching(over, &ctx),
+        vec!["disk_full"]
+    );
+}
+
+// ---------- the way out when "cleared" is lost ----------
+
+#[test]
+fn an_incident_no_longer_reported_closes_and_a_refill_is_new() {
+    let mut r = rig("lost");
+    r.disk(T0, "/", 99.0);
+    r.disk(T0 + 5 * MIN, "/", 99.0);
+    r.lose_state();
+    // freed meanwhile: no "cleared" is ever sent
+    let mut t = T0 + 10 * MIN;
+    while t < T0 + DAY {
+        r.beat(t);
+        r.disk(t, "/", 40.0);
+        t += 5 * MIN;
+    }
+    assert_eq!(r.open("disk_full"), 1, "not before a day and a half");
+    while t < T0 + 2 * DAY {
+        r.beat(t);
+        r.disk(t, "/", 40.0);
+        t += 5 * MIN;
+    }
+    assert_eq!(r.open("disk_full"), 0);
+    // months later it fills again: a new incident with its own record
+    let later = T0 + 90 * DAY;
+    r.disk(later, "/", 99.0);
+    r.disk(later + 5 * MIN, "/", 99.0);
+    let all = r.incidents("disk_full");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(r.open("disk_full"), 1);
+    assert_eq!(r.kora.would_haves().count(), 2);
+}
+
+#[test]
+fn reminders_silence_and_planned_work_keep_it_open() {
+    // hovering under the limit for days: reminded, so it stays
+    let mut r = rig("hovering");
+    r.disk(T0, "/", 95.0);
+    for i in 1..1440 {
+        let t = T0 + i * 5 * MIN;
+        r.beat(t);
+        r.disk(t, "/", if i < 3 { 95.0 } else { 88.0 });
+    }
+    assert_eq!(r.open("disk_full"), 1);
+    // a silent device sends neither beats nor reminders
+    r.beat(T0 + 30 * DAY);
+    assert_eq!(r.open("disk_full"), 1);
+    // planned work: the beats go on, the time does not count
+    r.kora.set_windows(vec![Window {
+        who: "install".into(),
+        what: "update".into(),
+        device: "DV-0".into(),
+        units: Vec::new(),
+        start_ms: T0 + 30 * DAY,
+        end_ms: T0 + 40 * DAY,
+    }]);
+    for i in 0..1440 {
+        r.beat(T0 + 30 * DAY + i * 5 * MIN);
+    }
+    assert_eq!(r.open("disk_full"), 1);
 }
 
 // ---------- short memory ----------
@@ -318,6 +521,31 @@ fn memory_that_stays_short_is_one_incident_until_it_is_fine_again() {
 }
 
 #[test]
+fn memory_peaking_every_hour_is_suggested_at_most_once_a_day() {
+    let mut r = rig("peak");
+    let peak = |r: &mut Rig, from: i64| {
+        for m in 0..60 {
+            r.mem(from + m * MIN, if m < 5 { 95.0 } else { 50.0 });
+        }
+    };
+    for h in 0..72 {
+        peak(&mut r, T0 + h * HOUR);
+    }
+    let times: Vec<i64> = r.kora.would_haves().map(|w| w.received_ms).collect();
+    assert!((1..=3).contains(&times.len()), "{times:?}");
+    assert!(times.windows(2).all(|w| w[1] - w[0] >= DAY), "{times:?}");
+    assert!(r.local.len() <= 3, "{:?}", r.local);
+    let all = r.incidents("memory_short");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].would_haves.len() <= 3);
+    // clear for two days: the next peak is a new trouble
+    let before = times.len();
+    peak(&mut r, T0 + 120 * HOUR);
+    assert_eq!(r.kora.would_haves().count(), before + 1);
+    assert_eq!(r.incidents("memory_short")[0].would_haves.len(), 1);
+}
+
+#[test]
 fn a_mac_counts_only_critical_pressure() {
     let mut r = rig_on("mac", Some("macos"));
     for i in 0..30 {
@@ -344,6 +572,7 @@ fn timer(unit: &str, last_run_ms: i64) -> TimerState {
         starts: unit.replace(".timer", ".service"),
         last_run_ms: Some(last_run_ms),
         watched: true,
+        running: true,
     }
 }
 
@@ -363,7 +592,16 @@ fn a_daily_backup_that_stops_is_said_once_and_ends_when_it_runs() {
     let mut r = rig("backup");
     let stops = T0 + 10 * DAY;
     run_timer(&mut r, "nas-backup.timer", DAY, T0, T0 + 20 * DAY, stops);
-    assert_eq!(r.said, vec!["job_silent nas-backup.timer over"]);
+    // said when it is missed and once a day after: one incident
+    assert!(r.said.len() > 1);
+    assert!(
+        r.said
+            .iter()
+            .all(|s| s == "job_silent nas-backup.timer over"),
+        "{:?}",
+        r.said
+    );
+    assert_eq!(r.incidents("backup_silent")[0].would_haves.len(), 1);
     assert_eq!(r.open("backup_silent"), 1);
     assert_eq!(
         r.open("timer_missed"),
@@ -408,7 +646,11 @@ fn a_stopped_timer_is_missed_after_a_restart_of_the_tentacle_too() {
         stops + 14 * DAY,
         stops,
     );
-    assert_eq!(r.said, vec!["job_silent fstrim.timer over"]);
+    assert!(
+        r.said.iter().all(|s| s == "job_silent fstrim.timer over") && !r.said.is_empty(),
+        "{:?}",
+        r.said
+    );
     assert_eq!(r.open("timer_missed"), 1);
 }
 
@@ -480,6 +722,145 @@ fn a_removed_or_disabled_timer_does_not_alarm_and_ends_its_incident() {
 }
 
 #[test]
+fn a_lost_first_report_of_a_silent_job_is_made_good_by_the_reminder() {
+    let mut r = rig("lost-job");
+    let stops = T0 + 10 * DAY;
+    run_timer(&mut r, "a.timer", HOUR, T0, stops + 12 * HOUR, stops);
+    assert_eq!(r.said.len(), 1);
+    // Kora never got it
+    std::fs::create_dir_all(r.dir.join("other")).unwrap();
+    let cfg = EngineCfg {
+        ns: "real",
+        window_ms: 30 * MIN,
+        cross_min_devices: 2,
+    };
+    r.kora = Engine::open(
+        cfg,
+        Store::open(&r.dir.join("other")).unwrap(),
+        Planner::starter().unwrap(),
+    );
+    run_timer(
+        &mut r,
+        "a.timer",
+        HOUR,
+        stops + 12 * HOUR,
+        stops + 2 * DAY,
+        stops,
+    );
+    assert_eq!(r.open("timer_missed"), 1);
+    assert_eq!(r.kora.would_haves().count(), 1);
+}
+
+#[test]
+fn a_stopped_or_failed_timer_is_a_job_that_stopped() {
+    let mut r = rig("stopped");
+    let stops = T0 + 10 * DAY;
+    run_timer(&mut r, "a.timer", HOUR, T0, stops, stops);
+    // `systemctl stop`: still enabled, not running, last run forgotten
+    let stopped = TimerState {
+        running: false,
+        last_run_ms: None,
+        ..timer("a.timer", stops)
+    };
+    for i in 0..600 {
+        r.look(stops + i * 5 * MIN, std::slice::from_ref(&stopped));
+    }
+    assert!(
+        r.said.iter().all(|s| s == "job_silent a.timer over") && !r.said.is_empty(),
+        "{:?}",
+        r.said
+    );
+    assert_eq!(r.open("timer_missed"), 1);
+    assert!(
+        r.sent
+            .iter()
+            .all(|e| e.message.contains("enabled but not running"))
+    );
+}
+
+#[test]
+fn a_timer_that_ran_once_and_is_inactive_never_alarms() {
+    let mut r = rig("once");
+    let done = TimerState {
+        running: false,
+        ..timer("once.timer", T0)
+    };
+    for i in 0..(30 * 288) {
+        r.look(T0 + i * 5 * MIN, std::slice::from_ref(&done));
+    }
+    assert!(r.said.is_empty(), "{:?}", r.said);
+}
+
+#[test]
+fn timer_names_are_scrubbed() {
+    let mut r = rig("scrub");
+    let stops = T0 + 10 * DAY;
+    run_timer(
+        &mut r,
+        "sync-192.0.2.7.timer",
+        HOUR,
+        T0,
+        stops + 2 * DAY,
+        stops,
+    );
+    assert!(!r.sent.is_empty());
+    for e in &r.sent {
+        let subject = e.field("subject").unwrap();
+        assert!(subject.ends_with(".timer"), "{subject}");
+        for text in [subject, e.unit.as_deref().unwrap(), e.message.as_str()] {
+            assert!(!text.contains("192.0.2.7"), "{text}");
+        }
+    }
+    assert_eq!(r.open("timer_missed"), 1);
+}
+
+/// A `systemctl` whose timer `show` fails while `broken` lies beside it, and
+/// which counts those calls.
+#[test]
+fn timers_that_cannot_be_read_are_said_once_and_not_retried_every_poll() {
+    let r = rig("showfail");
+    let fake = r.dir.join("systemctl");
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-systemctl-timers"),
+        &fake,
+    )
+    .unwrap();
+    std::fs::write(r.dir.join("broken"), "").unwrap();
+    let mut p = Systemd::new(
+        fake.to_str().unwrap().into(),
+        Duration::from_secs(30),
+        3,
+        Duration::from_secs(600),
+    )
+    .with_inventory(UnitInventory::new(10 * MIN));
+    let mut out = Vec::new();
+    let calls = || {
+        std::fs::read_to_string(r.dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let said = |out: &[Event]| -> Vec<String> {
+        out.iter()
+            .filter(|e| e.field("check") == Some("timers"))
+            .map(|e| e.message.clone())
+            .collect()
+    };
+    // half an hour of polls
+    for i in 0..60 {
+        p.poll("DV-0", T0 + i * 30_000, &mut out).unwrap();
+    }
+    assert_eq!(calls(), 3, "every five minutes, then hourly");
+    assert_eq!(said(&out).len(), 1, "{:?}", said(&out));
+    std::fs::remove_file(r.dir.join("broken")).unwrap();
+    for i in 60..200 {
+        p.poll("DV-0", T0 + i * 30_000, &mut out).unwrap();
+    }
+    assert_eq!(said(&out).len(), 2);
+    assert_eq!(said(&out)[1], "the timers are read again");
+}
+
+#[test]
 fn timers_are_read_from_systemctl_show() {
     assert_eq!(parse_utc_stamp("Thu 1970-01-01 00:00:01 UTC"), Some(1000));
     assert_eq!(parse_utc_stamp("Fri 2027-01-15 08:00:00 UTC"), Some(T0));
@@ -505,6 +886,15 @@ fn timers_are_read_from_systemctl_show() {
             ("run-1.timer", false, None),
         ]
     );
+    // an enabled timer that is stopped or failed is still watched; a masked
+    // or disabled one is not
+    let t2 = parse_timers(
+        "Id=a.timer\nActiveState=failed\nUnitFileState=enabled\n\n\
+         Id=b.timer\nActiveState=inactive\nUnitFileState=enabled\n\n\
+         Id=c.timer\nActiveState=inactive\nUnitFileState=masked\n",
+    );
+    let got: Vec<(bool, bool)> = t2.iter().map(|x| (x.watched, x.running)).collect();
+    assert_eq!(got, vec![(true, false), (true, false), (false, false)]);
     // a backup whose timer does not say so is reported as the job
     assert_eq!(t[0].report_as(), "backup-home.service");
 }
