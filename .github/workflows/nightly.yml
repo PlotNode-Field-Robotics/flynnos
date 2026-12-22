@@ -343,6 +343,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           FILTER: ${{ inputs.filter }}
+          SHARDS_IN: ${{ inputs.shards }}
         run: |
           set -uo pipefail
           export LC_ALL=C
@@ -375,10 +376,17 @@ jobs:
           # the per-shard totals (a shard that was lost has no total, so M is then partial)
           tested_n=$(wc -l < "$RUNNER_TEMP/tested.txt")
           total_m=$(cat "$RUNNER_TEMP"/shards/*/total.txt 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
-          shards_n=$(find "$RUNNER_TEMP/shards" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+          shards_n=0
+          [ ! -d "$RUNNER_TEMP/shards" ] || shards_n=$(find "$RUNNER_TEMP/shards" -mindepth 1 -maxdepth 1 -type d | wc -l) || shards_n=0
+          # shards the run was set up to start: 1 for a filter run, the dispatched list, else all 8
+          if [ -n "$FILTER" ]; then shards_want=1
+          else shards_want=$(echo "${SHARDS_IN:-[0,1,2,3,4,5,6,7]}" | jq 'length' 2>/dev/null) || shards_want=8; fi
           slice_line=
           for f in "$RUNNER_TEMP"/shards/*/slice.txt; do slice_line=$(cat "$f"); break; done
-          tested_line="Tested tonight: $tested_n of $total_m mutants in the slice ($shards_n of 8 shards reported)."
+          tested_line="Tested tonight: $tested_n of $total_m mutants in the slice ($shards_n of $shards_want shards reported)."
+          if [ "$shards_n" -lt "$shards_want" ]; then
+            tested_line="$tested_line M is partial: $((shards_want - shards_n)) shard(s) did not upload results (lost runner, cancelled or failed)."
+          fi
           echo "$tested_line" | tee -a "$GITHUB_STEP_SUMMARY"
           # Only the scheduled run, or a dispatch on main without a filter, writes the shared
           # issues. A run on another branch, or one filtered to a few mutants, only prints.
@@ -449,15 +457,16 @@ jobs:
               gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md" || { echo "::error::could not update the survivors issue #$num"; fail=1; }
               gh issue reopen "$num" --repo "$repo" 2>/dev/null || true
               if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
-                # Written to a file first and cut with head on the FILE: a pipe into head
-                # closes early under pipefail and fails the step (SIGPIPE) even when gh worked.
+                # Written to a file first and cut from the FILE: a pipe into head closes early
+                # under pipefail and fails the step (SIGPIPE) even when gh worked.
                 {
                   echo "New in $run_url :"; echo; echo "$tested_line"
                   [ -z "$slice_line" ] || echo "Slice: $slice_line"
                   echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"
                   echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"
                 } > "$RUNNER_TEMP/comment.full"
-                head -c 60000 "$RUNNER_TEMP/comment.full" > "$RUNNER_TEMP/comment.md"
+                # cut on a line boundary (LC_ALL=C: bytes), as the GEM body below does
+                awk '{ n += length($0) + 1; if (n > 60000) exit; print }' "$RUNNER_TEMP/comment.full" > "$RUNNER_TEMP/comment.md"
                 gh issue comment "$num" --repo "$repo" --body-file "$RUNNER_TEMP/comment.md" || { echo "::error::could not comment on the survivors issue #$num"; fail=1; }
               fi
             else
