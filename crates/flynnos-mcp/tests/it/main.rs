@@ -86,6 +86,7 @@ mod gem;
 mod gem_marks;
 mod health;
 mod hidden_chars;
+mod history_paging;
 mod hub;
 mod human;
 mod kora_score_ops;

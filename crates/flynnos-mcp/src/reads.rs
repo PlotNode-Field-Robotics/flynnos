@@ -487,13 +487,108 @@ fn is_name(key: &str, text: &str) -> bool {
 /// A text is never cut shorter than this many bytes.
 const MIN_TEXT: usize = 40;
 
+/// How long a text in a `view: history` entry stays when the answer is over
+/// its budget.
+const HISTORY_TEXT: usize = 300;
+
+/// Shorten every text in a history entry to `cap` bytes, noting each under
+/// `notes` by its path. Ids, addresses and who wrote it stay whole.
+fn shorten_texts(x: &mut Value, path: &str, cap: usize, notes: &mut Map<String, Value>) {
+    let under = |k: &str| {
+        if path.is_empty() {
+            k.to_owned()
+        } else {
+            format!("{path}.{k}")
+        }
+    };
+    match x {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                let kept = matches!(k.as_str(), "cut" | "agent" | "session" | "t_local")
+                    || v.as_str().is_some_and(|t| is_name(k, t));
+                if !kept {
+                    shorten_texts(v, &under(k), cap, notes);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (i, v) in a.iter_mut().enumerate() {
+                shorten_texts(v, &under(&i.to_string()), cap, notes);
+            }
+        }
+        Value::String(t) if t.len() > cap => {
+            // a second, shorter cut keeps the first total
+            let total = notes
+                .get(path)
+                .and_then(|n| n["total_chars"].as_u64())
+                .unwrap_or_else(|| t.chars().count() as u64);
+            let mut keep = cap;
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            t.truncate(keep);
+            notes.insert(
+                path.to_owned(),
+                json!({"shown_chars": t.chars().count(), "total_chars": total}),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Fit a `view: history` item into `room` bytes (FT-1464): long texts in its
+/// entries are shortened, then the oldest entries dropped. `cut.history` and
+/// `history_omitted` count what is left out and `history_more` reads it.
+fn fit_history(j: &mut Value, room: usize) -> bool {
+    if size_of(j) <= room {
+        return false;
+    }
+    let Some(shown) = j["history"].as_array().map(Vec::len) else {
+        return false;
+    };
+    let total = shown + j["history_omitted"].as_u64().unwrap_or(0) as usize;
+    // said first, so the sizes below count these keys
+    j["cut"]["history"] = json!({"shown": shown, "total": total});
+    j["history_omitted"] = json!(total);
+    j["history_more"] =
+        json!({"tool": "history", "arguments": {"id": j["id"].clone(), "full": true}});
+    let shorten = |j: &mut Value, cap: usize| {
+        for e in j["history"].as_array_mut().into_iter().flatten() {
+            let mut notes = e["cut"].as_object().cloned().unwrap_or_default();
+            shorten_texts(e, "", cap, &mut notes);
+            if !notes.is_empty() {
+                e["cut"] = Value::Object(notes);
+            }
+        }
+    };
+    shorten(j, HISTORY_TEXT);
+    // newest first, so the oldest go first
+    while size_of(j) > room && j["history"].as_array().is_some_and(|a| a.len() > 1) {
+        j["history"].as_array_mut().and_then(Vec::pop);
+    }
+    if size_of(j) > room {
+        shorten(j, MIN_TEXT);
+    }
+    if size_of(j) > room {
+        j["history"] = json!([]);
+    }
+    let shown = j["history"].as_array().map_or(0, Vec::len);
+    j["cut"]["history"]["shown"] = json!(shown);
+    if total > shown {
+        j["history_omitted"] = json!(total - shown);
+    } else if let Some(o) = j.as_object_mut() {
+        o.remove("history_omitted");
+    }
+    true
+}
+
 /// Cut one answer item down to `room` bytes: a registry's history first,
 /// then whatever list (children, links, a registry's pages) or text (a
 /// body) is longest, lists from their end and texts to a shorter start.
 /// Each cut is named under the item's `cut`, by its key, with what was shown
 /// and the total (FT-577, FT-630, FT-556). Returns whether anything was cut.
 fn fit_item(j: &mut Value, room: usize) -> bool {
-    let mut any = false;
+    let mut any = fit_history(j, room);
     if size_of(j) > room
         && j["kind"] == "registry"
         && let Some(f) = j["fields"].as_object_mut()
@@ -2048,7 +2143,9 @@ where
             let mut voided = Vec::new();
             let mut omitted = Vec::new();
             let mut partial = Vec::new();
-            let mut used = 200usize;
+            // a history read keeps more back for the notes around the items,
+            // so the whole answer stays within max_bytes (FT-1464)
+            let mut used = if view == "history" { 400usize } else { 200 };
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
             let mut scan: Option<Vec<crate::gem_marks::MarkRec>> = None;
@@ -2679,14 +2776,25 @@ where
             let mut rows = Vec::new();
             let mut used = 200;
             let mut cut = false;
-            for (_, j) in all.into_iter().take(limit) {
-                let n = size_of(&j) + 1;
-                if used + n > max_bytes && !rows.is_empty() {
-                    cut = true;
+            // rows of one write share a seq (a claim on many items has a row
+            // per item) and the cursor is a seq, so they go out together or
+            // not at all; the first group of a page always goes whole (FT-1463)
+            let mut page = all.into_iter().peekable();
+            while rows.len() < limit
+                && let Some((seq, j)) = page.next()
+            {
+                let mut group = vec![j];
+                while let Some((_, j)) = page.next_if(|(s, _)| *s == seq) {
+                    group.push(j);
+                }
+                let n: usize = group.iter().map(|j| size_of(j) + 1).sum();
+                let too_big = used + n > max_bytes;
+                if !rows.is_empty() && (too_big || rows.len() + group.len() > limit) {
+                    cut |= too_big;
                     break;
                 }
                 used += n;
-                rows.push(j);
+                rows.extend(group);
             }
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
@@ -2697,7 +2805,7 @@ where
             if !newest_first && let Some(l) = last {
                 o["next_since"] = json!(format!("m:{l}"));
             }
-            if cut || total > limit {
+            if cut || total > rows.len() {
                 o["truncated"] = json!(true);
                 o["narrow"] = if newest_first {
                     if let Some(f) = first {
