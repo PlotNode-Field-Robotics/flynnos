@@ -27,7 +27,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "export",
-        "export FILE",
+        "export FILE [--despite-checkpoint-failure]",
         "copy the data dir into one verified archive",
     ),
     (
@@ -162,6 +162,10 @@ pub const FLAGS: &[(&str, &str)] = &[
     (
         "--sha256",
         "HEX: import refuses unless the archive digest matches",
+    ),
+    (
+        "--despite-checkpoint-failure",
+        ": export a rescue copy although the signed checkpoints are missing or disagree; the archive is not vouched for",
     ),
     ("--no-start", ": install without starting"),
     ("--scopes", "SCOPES: grants approve, the scopes to grant"),

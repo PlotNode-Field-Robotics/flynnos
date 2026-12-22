@@ -206,3 +206,37 @@ fn i_have_read_it_from_the_portal_is_written_and_a_stale_version_is_a_conflict()
         StatusCode::UNPROCESSABLE_ENTITY
     );
 }
+
+/// FT-1467: the landing runs under the one store lock, so it must not build
+/// the item page (which walks every item) once per article.
+#[test]
+fn the_landing_builds_no_item_page_and_its_cards_match_the_page() {
+    let c = rig();
+    for n in 1..=3 {
+        agent_run(
+            &c,
+            json!([{"op": "create", "kind": "article", "fields": {
+                "title": format!("Synthetic note {n}"), "type": "reference", "area": "lab",
+                "body": "A synthetic note.", "tags": ["solar"],
+                "claims": [{"text": "Reads 5 per s", "mark": "source-says", "source": "manual"}]}}]),
+            &format!("k-cdx-020{n}"),
+        );
+    }
+    let built = || crate::portal_find::LABELS_BUILT.with(std::cell::Cell::get);
+    let before = built();
+    let l = landing(&c, Some("synthetic"));
+    assert_eq!(built(), before, "a card was cut from a whole item page");
+    assert_eq!(l["count"], 3);
+
+    let reader = c.core.tron.reader();
+    let schema = reader.schema().clone();
+    reader.read(|v, now| {
+        for one in l["cards"].as_array().unwrap() {
+            let id = one["id"].as_str().unwrap();
+            let n = flynnos_items::ids::make_id("CDX", id[4..].parse().unwrap()).unwrap();
+            let page = crate::portal_item::render(&*schema, v, n, now).unwrap();
+            let from_page = crate::portal_codex::card(&page, one["review"].as_str(), "helper-a");
+            assert_eq!(*one, from_page);
+        }
+    });
+}

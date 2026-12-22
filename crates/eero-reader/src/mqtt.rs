@@ -11,7 +11,7 @@
 
 use crate::config::MqttCfg;
 use crate::log;
-use crate::publish::{STATUS_TOPIC, Sink};
+use crate::publish::{READER_TOPIC, Sink};
 use rumqttc::{Client, Event, LastWill, MqttOptions, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -173,7 +173,7 @@ pub fn connect(cfg: &MqttCfg) -> Result<Link, String> {
     // The topology graph is bigger than rumqttc's 10 KiB default.
     opts.set_max_packet_size(16 * 1024, 2 * 1024 * 1024);
     opts.set_last_will(LastWill::new(
-        STATUS_TOPIC,
+        READER_TOPIC,
         "offline",
         QoS::AtLeastOnce,
         true,

@@ -159,22 +159,11 @@ jobs:
             done ) &
           watcher=$!
           trap 'kill $watcher 2>/dev/null' EXIT
-          # portal-live's gem_real test spawns the real flynnos-mcp binary, but
-          # cargo-mutants tests each scratch tree for the mutated packages only, so
-          # a shard that does not mutate flynnos-mcp has none (baseline exit 4).
-          # Build it once here and hand its path to the tests.
-          cargo build --locked -p flynnos-mcp
-          export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
           extra=()
           if [ -n "$FILTER" ]; then extra=(--re "$FILTER"); fi
-          # portal-live's codex_real test finds flynnos-mcp next to its own test
-          # binary (not through FLYNNOS_MCP_BIN), which a scratch tree does not
-          # have, so it panics there: it is skipped (after the second --, an
-          # argument to the test binaries). The normal test runs still run it.
           timeout 6000 cargo mutants --workspace --shard "$shard" --jobs 2 \
             --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
-            --cargo-arg=--locked --colors never --no-shuffle "${extra[@]}" \
-            -- -- --skip a_human_session_saves_edits_stars_and_rolls_back
+            --cargo-arg=--locked --colors never --no-shuffle "${extra[@]}"
           rc=$?
           set -e
           mkdir -p mutants.out

@@ -13,7 +13,8 @@
 //!    head, and a witness may check more against the whole chain
 //!    ([`Witness::audit`]). The first is the signed checkpoints under
 //!    `<data>/checkpoints` (FT-201, [`crate::custody::CheckpointWitness`]):
-//!    every one must verify and agree with the chain. The seam is the
+//!    every one must verify and agree with the chain, and having none where
+//!    some are due is a failure (FT-1504). The seam is the
 //!    [`Witness`] trait and [`witnesses`]: a new witness (FT-203) is a new
 //!    impl added to the list, with no change to the rest.
 //!
@@ -173,6 +174,18 @@ pub fn verify(data_dir: &Path, witnesses: &[Box<dyn Witness>]) -> Report {
     r.chain = Some((state.len() as u64, head.map(|h| h.seq), head.map(|h| h.h)));
     check_blobs(data_dir, &state, &mut r);
     check_witnesses(&state, witnesses, &mut r);
+    r
+}
+
+/// The chain and its witnesses only, no blobs: what `export` asks before it
+/// calls a copy good (FT-1508). Never writes.
+pub fn verify_history(data_dir: &Path, witnesses: &[Box<dyn Witness>]) -> Report {
+    let mut r = Report::default();
+    if let Some(state) = replay(data_dir, &mut r) {
+        let head = state.head();
+        r.chain = Some((state.len() as u64, head.map(|h| h.seq), head.map(|h| h.h)));
+        check_witnesses(&state, witnesses, &mut r);
+    }
     r
 }
 

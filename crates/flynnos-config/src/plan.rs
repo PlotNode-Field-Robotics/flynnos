@@ -2,8 +2,8 @@
 //!
 //! The plan compares what the resolved `flynnos.toml` generates with what is
 //! on disk now (parsed, so comments and layout never show up as changes).
-//! Each changed line says what it needs: `LIVE` (nothing), `RELOAD` (reload
-//! the view), `RESTART` (restart the service) or `NEEDS-YES` (the owner's yes).
+//! Each changed line says what it needs: `LIVE` (nothing), `RESTART` (restart
+//! the service) or `NEEDS-YES` (the owner's yes).
 
 use crate::model::{Component, Resolved, Table};
 use std::collections::BTreeMap;
@@ -14,7 +14,6 @@ use toml::Value;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Impact {
     Live,
-    Reload,
     Restart,
     NeedsYes,
 }
@@ -23,7 +22,6 @@ impl Impact {
     pub fn label(self) -> &'static str {
         match self {
             Impact::Live => "LIVE",
-            Impact::Reload => "RELOAD",
             Impact::Restart => "RESTART",
             Impact::NeedsYes => "NEEDS-YES",
         }
@@ -145,27 +143,19 @@ impl Match {
 }
 
 /// THE table of what a changed key needs: the first rule that matches wins,
-/// and a key no rule matches is RESTART (flynnosd.toml) or RELOAD (portal.toml).
+/// and a key no rule matches is RESTART.
 /// Which changes need the owner's yes is decided here and nowhere else: moving
-/// a line between `NeedsYes` and `Restart` or `Reload` is a one-line change.
+/// a line between `NeedsYes` and `Restart` is a one-line change.
 ///
 /// Today (Flynn, AI-first): the owner's yes covers exposure through
 /// `[service.remote]`, the name of a device credential, the data dir and the
-/// store settings (a wrong `store.recovery` can lose records), and the
-/// pop-up terminal's host (a full shell). Devices coming and going, their
-/// doors and the PORTAL connectors are changes Claude may apply.
+/// store settings (a wrong `store.recovery` can lose records). Devices coming
+/// and going and their doors are changes Claude may apply.
 pub const RULES: &[(&str, Match, Impact)] = &[
     ("flynnosd", Match::Exact("data_dir"), Impact::NeedsYes),
     ("flynnosd", Match::Prefix("store."), Impact::NeedsYes),
     ("flynnosd", Match::Prefix("remote"), Impact::NeedsYes),
     ("flynnosd", Match::Suffix(".credential"), Impact::NeedsYes),
-    (
-        "portal",
-        Match::Exact("portal.terminal.host"),
-        Impact::NeedsYes,
-    ),
-    ("portal", Match::Prefix("connectors."), Impact::Reload),
-    ("portal", Match::Prefix("portal."), Impact::Reload),
 ];
 
 /// What a changed key needs.
@@ -173,16 +163,7 @@ pub fn impact(component: &str, key: &str) -> Impact {
     RULES
         .iter()
         .find(|(c, m, _)| *c == component && m.hits(key))
-        .map_or_else(
-            || {
-                if component == "portal" {
-                    Impact::Reload
-                } else {
-                    Impact::Restart
-                }
-            },
-            |r| r.2,
-        )
+        .map_or(Impact::Restart, |r| r.2)
 }
 
 /// Flatten a table to `dotted.key -> value`. A list of tables is keyed by
@@ -224,11 +205,9 @@ fn walk(v: &Value, at: &str, out: &mut BTreeMap<String, String>) {
 }
 
 /// Where each component goes.
-pub fn path_of<'a>(targets: &'a crate::apply::Targets, component: &str) -> &'a Path {
-    match component {
-        "flynnosd" => &targets.flynnosd,
-        _ => &targets.portal,
-    }
+pub fn path_of<'a>(targets: &'a crate::apply::Targets, _component: &str) -> &'a Path {
+    // flynnosd.toml is the only generated file (`model::COMPONENTS`)
+    &targets.flynnosd
 }
 
 /// The lines that turn `old` into `new`.

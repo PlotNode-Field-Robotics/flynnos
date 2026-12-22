@@ -226,4 +226,4 @@ Few general tools. Always loaded: `brief`, `find`, `get`, `plan`, `apply`. Plugi
 - An imported asset can be marked `ignore` with a reason (for example a guest's phone on the network); the reason is required unless the owner does it (rule `AS-006`, and the closed loophole of a blank reason; tickets-spec §5.4).
 - Attachments: a ticket row carries a `flynn://blob/sha256:` link; reading its bytes through MCP `resources/read` is pending #222. Previews come from the jailed preview worker (#217, merged; `viewer.md`; its own-user layer is #223).
 
-**Live view and logs.** The tickets view and the logs tail on real ARCADE data, with writes as Flynn the human, are described in `docs/portal-live.md` (#191, #200).
+**Live view and logs.** The native Mac app that showed the tickets view and the logs tail on real ARCADE data (#191, #200) was removed (F-056); the web Portal shows them now.

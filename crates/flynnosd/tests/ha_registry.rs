@@ -228,3 +228,74 @@ fn a_half_done_places_import_is_finished_by_the_next_run() {
     let r = s.sync(&registry(), true).unwrap();
     assert_eq!((r.places_created, r.places_adopted), (0, 0));
 }
+
+/// Run one op as Flynn.
+fn flynn_does(tron: &Tron<MemStore>, op: Value, key: &str) {
+    let flynn = Principal::cli("test", "t");
+    let p = tron
+        .plan(&flynn, &json!([op]), None)
+        .unwrap_or_else(|r| panic!("{:?}", r.problems));
+    tron.apply(&flynn, p.n, key).unwrap();
+}
+
+fn void_place(tron: &Tron<MemStore>, name: &str, key: &str) {
+    let (id, v) = tron.reader().read(|v, _| {
+        let i = v
+            .items
+            .values()
+            .find(|i| !i.voided && i.fields.get("name") == Some(&json!(name)))
+            .unwrap();
+        (flynnos_items::ids::display(i.id), i.version)
+    });
+    flynn_does(
+        tron,
+        json!({"op":"void","id":id,"expected_version":format!("v:{v}"),"reason":"synthetic test"}),
+        key,
+    );
+}
+
+/// The registry with a new floor listed before the others.
+fn with_a_new_first_floor() -> flynnos_ha_read::registry::Registry {
+    let mut reg = registry();
+    let mut floor = reg.floors[0].clone();
+    floor.id = "upper".into();
+    floor.name = "Upper floor".into();
+    reg.floors.insert(0, floor);
+    reg
+}
+
+#[test]
+fn a_voided_place_stays_gone_after_the_places_import() {
+    let (tron, s) = rig();
+    s.sync(&registry(), true).unwrap();
+    void_place(&tron, "Garage", "k-void-1");
+    void_place(&tron, "Ground floor", "k-void-2");
+    let r = s.sync(&registry(), true).unwrap();
+    assert_eq!((r.places_created, r.places_adopted), (0, 0));
+    assert_eq!(items(&tron, "place").len(), 1);
+}
+
+#[test]
+fn another_floor_listed_first_does_not_run_the_places_import_again() {
+    let (tron, s) = rig();
+    s.sync(&registry(), true).unwrap();
+    void_place(&tron, "Yard", "k-void-1");
+    let r = s.sync(&with_a_new_first_floor(), true).unwrap();
+    assert_eq!((r.places_created, r.places_adopted), (0, 0));
+    assert_eq!(items(&tron, "place").len(), 2);
+}
+
+#[test]
+fn an_import_whose_first_place_was_flynns_own_is_not_run_again() {
+    let (tron, s) = rig();
+    flynn_does(
+        &tron,
+        json!({"op":"create","kind":"place","fields":{"name":"Ground floor","type":"area"}}),
+        "k-own-1",
+    );
+    s.sync(&registry(), true).unwrap();
+    void_place(&tron, "Yard", "k-void-1");
+    let r = s.sync(&with_a_new_first_floor(), true).unwrap();
+    assert_eq!((r.places_created, r.places_adopted), (0, 0));
+    assert_eq!(items(&tron, "place").len(), 2);
+}

@@ -1,19 +1,19 @@
 ---
 id: flynnos
 kind: settings
-summary: flynnos.toml, the one settings file for every machine: its layout, per-machine overrides, devices, the Portal and the nightly copy
+summary: flynnos.toml, the one settings file for every machine: its layout, per-machine overrides, devices and the nightly copy
 spec_hash: e36754bb16dff66b
 ---
 
 # flynnos
 
-`flynnos.toml` is the one settings file for all your machines. You edit it, and `flynnos apply` turns it into the files the programs really read: `flynnosd.toml` for the service and `portal.toml` for the terminal Portal. You open it whenever you want to change how FlynnOS behaves, add a device, or give one machine a different setting from the others.
+`flynnos.toml` is the one settings file for all your machines. You edit it, and `flynnos apply` turns it into the file the service really reads, `flynnosd.toml`. You open it whenever you want to change how FlynnOS behaves, add a device, or give one machine a different setting from the others.
 
 The file is at `~/.config/flynnos/flynnos.toml`, unless `FLYNNOS_CONFIG` or `--config` names another. Machines are named by you (for example `arcade` for the server and `mac`); `flynnos` picks the machine from `--machine`, then `FLYNNOS_MACHINE`, then `mac` on a Mac and `arcade` on Linux.
 
-Danger: `flynnos apply` changes the real settings of a running server. Some changes can hurt, and `flynnos apply` makes you say yes to them: the data folder, any `[store]` key, `[service.remote]` (what is reachable from outside), the name of a device credential, and the pop-up terminal's host. Look at the preview first. Add `--try 120` to go back by itself unless you run `flynnos keep`, and `flynnos rollback` puts an earlier generation back.
+Danger: `flynnos apply` changes the real settings of a running server. Some changes can hurt, and `flynnos apply` makes you say yes to them: the data folder, any `[store]` key, `[service.remote]` (what is reachable from outside), and the name of a device credential. Look at the preview first. Add `--try 120` to go back by itself unless you run `flynnos keep`, and `flynnos rollback` puts an earlier generation back.
 
-To change a setting safely: edit the file, run `flynnos check` (it checks the file for every machine against the real programs and refuses anything they would refuse), run `flynnos apply --dry-run`, then `flynnos apply --yes --why "reason"`. Each changed line in the preview says what it needs: LIVE (nothing), RELOAD (reload the Portal), RESTART (restart the service), or NEEDS-YES. Whether a restart is needed depends on the line: add `--restart` to restart the service after it writes. A secret is never written in this file: a key named like a password or token, or a value that looks like a key, is refused and its value is never printed. Put the secret in the secrets store and name it.
+To change a setting safely: edit the file, run `flynnos check` (it checks the file for every machine against the real programs and refuses anything they would refuse), run `flynnos apply --dry-run`, then `flynnos apply --yes --why "reason"`. Each changed line in the preview says what it needs: LIVE (nothing), RESTART (restart the service), or NEEDS-YES. Whether a restart is needed depends on the line: add `--restart` to restart the service after it writes. A secret is never written in this file: a key named like a password or token, or a value that looks like a key, is refused and its value is never printed. Put the secret in the secrets store and name it.
 
 ## Example
 
@@ -30,9 +30,6 @@ level = "info"
 id = "arcade"
 plugin = "arcade"
 
-[connectors.arcade]
-host = "flynnos@server.example"
-
 [machine.NAME]
 runs = ["flynnosd"]
 [machine.NAME.service.log]
@@ -43,7 +40,7 @@ In the last part, write your own machine's name in place of `NAME`, for example 
 
 ## Settings
 
-The `[connectors]` part, which tells the terminal Portal how to reach the server, has its own page: [flynnos.connectors](../settings/flynnos.connectors.md).
+The web Portal's settings are part of the service: `[service.portal]`, see [flynnosd.portal](../settings/flynnosd.portal.md). A `[connectors]` or `[portal]` part at the top level was for the old Mac app, which is gone: `flynnos check` refuses it and says to delete it.
 
 ### schema
 <!-- gem: config-key/flynnos.schema | e1c2f04d1ad20d77 -->
@@ -93,30 +90,6 @@ id = "arcade"
 plugin = "arcade"
 ```
 
-### portal
-<!-- gem: config-key/flynnos.portal | 472d4963c4a49408 -->
-
-Value: table: [portal.terminal], the pop-up terminal's host
-
-The terminal Portal's own settings. Today the only one is `[portal.terminal]` with its `host`. Do not mix it up with `[service.portal]`, which turns on the web Portal and is a setting of the service (see [flynnosd.portal](../settings/flynnosd.portal.md)). Written into `portal.toml`. Changes are RELOAD lines.
-
-```toml
-[portal.terminal]
-host = "server.example"
-```
-
-### portal.terminal.host
-<!-- gem: config-key/flynnos.portal.terminal.host | 431097743a35e6d7 -->
-
-Value: a Host from the owner's ssh config
-
-The server for the terminal Portal's pop-up terminal, a real shell. It is handed to `ssh` as it is, so your own `~/.ssh/config` decides the user, the key and any jump host. Write `user@host` or a `Host` alias from that file. A value that is empty, starts with `-` or holds a space is refused. Danger: this opens a shell on that machine as the user your ssh config picks. In `flynnos apply` a change to it is a NEEDS-YES line.
-
-```toml
-[portal.terminal]
-host = "server.example"
-```
-
 ### copy
 <!-- gem: config-key/flynnos.copy | ce11c29f905feb8d -->
 
@@ -151,7 +124,7 @@ on_hand_edit = "skip_path"
 
 Value: table: overrides for one machine; tables merge, scalars and lists replace
 
-Overrides for one machine, named by you. The name is lower-case letters, digits and `-`, starting with a letter, up to 32 characters. It can hold `runs`, `home`, `service`, `device`, `connectors`, `portal` and `copy`. The merge rule is the same for every key: tables merge deeply, and a value or a list in the machine section replaces the base value, so a `[[machine.NAME.device]]` list replaces the whole device list. There are no conditions and no templates. Once the file declares any machine, resolving for a name it does not declare is an error, so a typo does not quietly give you the base settings.
+Overrides for one machine, named by you. The name is lower-case letters, digits and `-`, starting with a letter, up to 32 characters. It can hold `runs`, `home`, `service`, `device` and `copy`. The merge rule is the same for every key: tables merge deeply, and a value or a list in the machine section replaces the base value, so a `[[machine.NAME.device]]` list replaces the whole device list. There are no conditions and no templates. Once the file declares any machine, resolving for a name it does not declare is an error, so a typo does not quietly give you the base settings.
 
 ```toml
 [machine.NAME.service.log]
@@ -161,15 +134,15 @@ level = "debug"
 Write your own machine's name in place of `NAME`.
 
 ### machine.NAME.runs
-<!-- gem: config-key/flynnos.machine.NAME.runs | fe9b1fffe2d3fb09 -->
+<!-- gem: config-key/flynnos.machine.NAME.runs | f990786e57543a2c -->
 
-Value: list of flynnosd and portal: which files this machine generates, default both
+Value: list of the files this machine generates: flynnosd, the only one today (default)
 
-Which files this machine writes: a list made of `flynnosd` and `portal`. The default is both. The server normally runs only `flynnosd` and your Mac only `portal`, so each writes only its own file. Any other word is refused.
+Which files this machine writes. `flynnosd` (the service's `flynnosd.toml`) is the only one today, and the default. An empty list means the machine writes none. Any other word is refused.
 
 ```toml
 [machine.NAME]
-runs = ["portal"]
+runs = ["flynnosd"]
 ```
 
 Write your own machine's name in place of `NAME`.
@@ -178,5 +151,4 @@ Write your own machine's name in place of `NAME`.
 
 - [flynnosd](../settings/flynnosd.md): the keys that go under `[service]`
 - [flynnosd.device](../settings/flynnosd.device.md): the keys of a `[[device]]`
-- [flynnos.connectors](../settings/flynnos.connectors.md): how the terminal Portal reaches the server
 - [flynnosd.portal](../settings/flynnosd.portal.md): the web Portal's settings

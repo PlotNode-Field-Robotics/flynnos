@@ -18,8 +18,10 @@
 //!   its floor. A place Flynn already has with the same name in the same
 //!   spot is adopted rather than doubled. Every place the import made or
 //!   adopted carries `ha_id`; the first one is marked last, and once it is
-//!   marked the import never runs again, so after the first read FlynnOS is
-//!   the source. A run that stopped half way is finished by the next one. Nothing is ever
+//!   marked the import never runs again, whatever order Home Assistant lists
+//!   things in later and even if Flynn voids places (FT-1469), so after the
+//!   first read FlynnOS is the source. A run that stopped half way is
+//!   finished by the next one. Nothing is ever
 //!   written to Home Assistant from here: see the PR for what the FlynnOS to
 //!   Home Assistant half would need.
 //!
@@ -29,6 +31,8 @@ use crate::logging;
 use flynnos_ha_read::registry::{self, Device, Registry};
 use flynnos_ha_read::{Host, Level, Timing};
 use flynnos_items::ids::display;
+use flynnos_items::model::Event;
+use flynnos_items::store::reasons_of;
 use flynnos_platform::Shutdown;
 use flynnos_tron::{ApplyErr, Done, Principal, Tron};
 use serde_json::{Value, json};
@@ -46,6 +50,8 @@ pub const SOURCE: &str = "ha";
 pub const METER_FIRMWARE: &str = "firmware";
 /// Most new suggestions from one read, so the swipe stack is not flooded.
 pub const MAX_NEW_PER_RUN: usize = 50;
+/// The reason on the write that marks the first place: the import finished.
+const IMPORT_DONE: &str = "Home Assistant places import finished";
 /// The maker name of FlynnOS's own device in Home Assistant (its summary
 /// sensors): never suggested as an asset.
 const OWN_MAKER: &str = "FlynnOS";
@@ -162,6 +168,34 @@ where
         })
     }
 
+    /// Did an import finish, ever? Voided places count, and Home Assistant
+    /// may list another floor or area first by now (FT-1469). Any of:
+    /// a place carries `first`, the mark of the first one in this read; a
+    /// place the import made without a mark was marked later (only the first
+    /// one is made so, also by imports before this check); or a write gave
+    /// [`IMPORT_DONE`] (the first one was Flynn's own place, adopted).
+    fn import_done(&self, first: &str) -> bool {
+        self.tron.reader().read(|v, _| {
+            v.items.values().filter(|i| i.kind == "place").any(|i| {
+                if i.fields.get("ha_id").and_then(Value::as_str) == Some(first) {
+                    return true;
+                }
+                let made_unmarked = i.history.first().is_some_and(|h| {
+                    h.meta.agent == AGENT
+                        && matches!(&h.ev, Event::Created { fields, .. } if !fields.contains_key("ha_id"))
+                });
+                i.history.iter().any(|h| {
+                    h.meta.agent == AGENT
+                        && matches!(&h.ev, Event::Patched { set, .. } if set.contains_key("ha_id"))
+                        && (made_unmarked
+                            || v.journal.get(&h.meta.rc).is_some_and(|j| {
+                                reasons_of(&j.blob, i.id).iter().any(|r| r == IMPORT_DONE)
+                            }))
+                })
+            })
+        })
+    }
+
     fn suggest(&self, d: &Device, reg: &Registry) -> Result<(), String> {
         let mut fields = json!({"name": d.name, "external_ids": {"ha_device": d.id}});
         if let Some(m) = &d.manufacturer {
@@ -230,11 +264,7 @@ where
         let Some(first) = plan.first().map(|p| p.2.clone()) else {
             return Ok(());
         };
-        if self
-            .places()
-            .iter()
-            .any(|p| p.ha_id.as_deref() == Some(first.as_str()))
-        {
+        if self.import_done(&first) {
             return Ok(());
         }
         let mut floor_place: BTreeMap<&str, u64> = BTreeMap::new();
@@ -250,23 +280,27 @@ where
             }
         }
         if let Some(id) = first_id {
-            self.mark_place(id, &first)?;
+            self.mark_place(id, &first, Some(IMPORT_DONE))?;
         }
         Ok(())
     }
 
-    fn mark_place(&self, id: u64, mark: &str) -> Result<(), String> {
+    fn mark_place(&self, id: u64, mark: &str, reason: Option<&str>) -> Result<(), String> {
         let Some(p) = self.places().into_iter().find(|p| p.id == id) else {
             return Ok(());
         };
         if p.ha_id.as_deref() == Some(mark) {
             return Ok(());
         }
-        self.run(json!([{
+        let mut op = json!({
             "op": "update", "id": display(p.id),
             "expected_version": format!("v:{}", p.version),
             "set": {"ha_id": mark},
-        }]))?;
+        });
+        if let Some(why) = reason {
+            op["reason"] = json!(why);
+        }
+        self.run(json!([op]))?;
         Ok(())
     }
 
@@ -291,7 +325,7 @@ where
         });
         if let Some(p) = mine {
             if !defer {
-                self.mark_place(p.id, mark)?;
+                self.mark_place(p.id, mark, None)?;
             }
             r.places_adopted += 1;
             return Ok(p.id);

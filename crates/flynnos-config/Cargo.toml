@@ -8,10 +8,9 @@ description = "flynnos-config: the one environment file (flynnos.toml, F-017). C
 license.workspace = true
 
 [dependencies]
-# The real types the generated files are checked against: flynnosd's
-# service config (and the [[device]] checks it runs) and PORTAL's connector.
+# The real type the generated file is checked against: flynnosd's service
+# config (and the [[device]] checks it runs).
 flynnosd = { path = "../flynnosd" }
-portal-live = { path = "../portal-live" }
 # `[copy]` is checked against the type flynnos-copy reads (light: no service code).
 flynnos-copy = { path = "../flynnos-copy" }
 # Default directories per OS.

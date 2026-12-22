@@ -1,8 +1,8 @@
 //! The Codex landing for the Portal (Codex C3, FT-1030): the daemon's side of
 //! `GET /api/v1/codex`.
 //!
-//! One card per live article, cut from the item page's own answer
-//! ([`render`]): so a card carries nothing the article's page would not show
+//! One card per live article, cut from the item page's own article view
+//! ([`render_card`]): so a card carries nothing the article's page would not show
 //! (no sensitive field, no hidden-kind id, only files the download route
 //! serves), and the same clipping. A card holds the title, type, area, tags,
 //! pinned and favourite, when and by whom it last changed, the main picture
@@ -18,7 +18,7 @@
 //! files wait for an article (`@codex`).
 
 use crate::portal_find::clip;
-use crate::portal_item::{hidden_prefixes, render, scrub};
+use crate::portal_item::{hidden_prefixes, render_card, scrub};
 use flynnos_items::model::View;
 use flynnos_items::schema::Schema;
 use flynnos_items::store::ItemReader;
@@ -165,12 +165,11 @@ fn landing(schema: &dyn Schema, v: &View, now: i64, q: Option<&str>) -> Value {
     // newest change first
     articles.sort_by(|a, b| b.updated.t.cmp(&a.updated.t).then(b.id.cmp(&a.id)));
     for it in articles.into_iter().take(MAX_CARDS) {
-        let Some(page) = render(schema, v, it.id, now) else {
+        let Some(page) = render_card(schema, v, it.id) else {
             continue;
         };
-        let computed = schema.computed(v, it, now);
-        let review = computed.get("review").and_then(Value::as_str);
-        cards.push(card(&page, review, &it.updated.agent));
+        let review = flynnos_codex::review::of(v, it).state();
+        cards.push(card(&page, Some(review), &it.updated.agent));
     }
     let waiting = schema
         .registry(v, now, "@codex")

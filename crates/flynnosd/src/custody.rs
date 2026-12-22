@@ -46,11 +46,26 @@
 //!   writer recomputes the root at the last checkpoint's size from the chain
 //!   it has now; if that differs, or the chain is shorter (a bad restore, a
 //!   rewrite), it stops signing and says why, and `verify` fails.
+//! - **Missing is a failure.** The writer signs the first checkpoint seconds
+//!   after the chain has a record, so with a card key in the secrets store
+//!   and a chain whose first record is over a day old there must be one:
+//!   `verify` fails when there is none. It also fails when `checkpoint` or
+//!   `vkeys` is there without a stored checkpoint, when `checkpoint` is not a
+//!   copy of a stored one (the newest was deleted), and when records piled up
+//!   for over two days after the newest one. The key and the record times
+//!   are not in this folder, so deleting it does not remove them. With no
+//!   card key ever made, holding no checkpoint is the normal state.
 //!
-//! Honest limit: whoever has root on the box can rewrite the chain, the files
-//! and re-sign with the key. These checkpoints catch a bug, a bad restore or
-//! an agent that edits the store; copies root cannot reach (FT-203) catch
-//! the rest.
+//! Honest limit: that newer checkpoints existed is known only from the
+//! `checkpoint` copy. Without any key, someone with file access can delete
+//! the newest `.ckpt`, copy an older one over `checkpoint` and cut the chain
+//! to match: `verify` and `export` then pass. The two-day rule only catches
+//! records left uncovered, not records cut away. Deleting the card key as
+//! well as this folder looks like a box that never had a key, and whoever
+//! has root on the box can rewrite the chain, the files and re-sign with the
+//! key. These checkpoints catch a bug, a bad restore or an agent that edits
+//! the store; closing the rest needs an outside witness, a copy of the head
+//! that person cannot reach (FT-203).
 
 use crate::logging;
 use crate::tlog::{self, Checkpoint, Tree, Vkey};
@@ -78,6 +93,9 @@ pub const VKEYS: &str = "vkeys";
 pub const EXT: &str = "ckpt";
 /// The longest gap between two checkpoints.
 pub const DAY_MS: i64 = 86_400_000;
+/// The longest stretch of records (first to newest) the newest checkpoint may
+/// leave uncovered before `verify` calls it stale: twice the writer's gap.
+pub const STALE_MS: i64 = 2 * DAY_MS;
 /// How often the writer looks at the head.
 pub const TICK: Duration = Duration::from_secs(10);
 /// The format the skills digest is taken over.
@@ -557,6 +575,8 @@ pub fn spawn(
 /// The newest one is the head the witness reports.
 pub struct CheckpointWitness {
     found: Result<Found, String>,
+    /// The clock when it was opened, for how old an uncovered chain is.
+    now_ms: i64,
 }
 
 #[derive(Default)]
@@ -564,19 +584,28 @@ struct Found {
     /// `(file, checkpoint, extension)` of every file that read and verified.
     good: Vec<(String, Checkpoint, Ext)>,
     problems: Vec<String>,
+    /// No checkpoint file at all, though a card key is configured (now or
+    /// before a rotation): fine only while the chain is new.
+    none_but_keyed: bool,
 }
 
 impl CheckpointWitness {
     /// The witness for `data`, its keys pinned to the card key named
     /// `card_key` in the secrets store.
     pub fn open(data: &Path, card_key: &str) -> CheckpointWitness {
-        CheckpointWitness::with_keys(data, pinned_keys(data, card_key))
+        CheckpointWitness::with_keys(data, pinned_keys(data, card_key), logging::now_ms())
     }
 
-    /// The witness with the pinned public keys given (or why there are none).
-    pub fn with_keys(data: &Path, pinned: Result<Vec<[u8; 32]>, String>) -> CheckpointWitness {
+    /// The witness with the pinned public keys given (none when no card key
+    /// is configured, an error when that cannot be told), at `now_ms`.
+    pub fn with_keys(
+        data: &Path,
+        pinned: Result<Vec<[u8; 32]>, String>,
+        now_ms: i64,
+    ) -> CheckpointWitness {
         CheckpointWitness {
             found: load(&dir(data), &pinned),
+            now_ms,
         }
     }
 }
@@ -586,7 +615,8 @@ impl CheckpointWitness {
 /// card keys `flynnosd sextant keygen --rotate` retired, also kept in the
 /// secrets store ([`crate::sextant::retired_keys`]). Never `vkeys` or the
 /// data dir's `card-keys.json`: those sit beside the files they would vouch
-/// for.
+/// for. An empty list means no card key was ever made here; an error means
+/// that cannot be told.
 pub fn pinned_keys(data: &Path, card_key: &str) -> Result<Vec<[u8; 32]>, String> {
     use crate::sextant::{KeyLoad, load_key, retired_keys};
     let values = crate::devices::secret_paths(data).values;
@@ -595,7 +625,8 @@ pub fn pinned_keys(data: &Path, card_key: &str) -> Result<Vec<[u8; 32]>, String>
     match fs::symlink_metadata(&values) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return Err(format!("{} is not a plain directory", values.display())),
-        Err(_) => return Err("there is no secrets store, so no card key".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", values.display())),
     }
     let creds = flynnos_devices::secrets::SecretStore::open(values)
         .map_err(|e| format!("the secrets store cannot be opened: {e}"))?;
@@ -609,20 +640,58 @@ pub fn pinned_keys(data: &Path, card_key: &str) -> Result<Vec<[u8; 32]>, String>
             keys.push(k);
         }
     }
-    if keys.is_empty() {
-        return Err(format!("no card key named {card_key} is configured"));
-    }
     Ok(keys)
 }
 
+/// The text of the `checkpoint` copy, `None` when there is no such file. One
+/// that is not a small plain file reads as empty, so it matches nothing.
+fn read_latest(d: &Path) -> Result<Option<String>, String> {
+    let path = d.join(LATEST);
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= tlog::MAX_NOTE as u64 => {
+            Ok(Some(fs::read_to_string(&path).unwrap_or_default()))
+        }
+        Ok(_) => Ok(Some(String::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 fn load(d: &Path, pinned: &Result<Vec<[u8; 32]>, String>) -> Result<Found, String> {
+    // before the files: the service writes the file first and the copy second,
+    // so a copy read here has its file in the list below
+    let latest = read_latest(d)?;
     let files = stored(d)?;
     let mut f = Found::default();
     if files.is_empty() {
+        if latest.is_some() || fs::symlink_metadata(d.join(VKEYS)).is_ok() {
+            f.problems.push(format!(
+                "{DIR}/ has {LATEST} or {VKEYS} but no .{EXT} file (checkpoints deleted?)"
+            ));
+        } else {
+            match pinned {
+                Ok(keys) => f.none_but_keyed = !keys.is_empty(),
+                Err(why) => f.problems.push(format!(
+                    "there is no checkpoint, and whether one is due cannot be told: {why}"
+                )),
+            }
+        }
         return Ok(f);
+    }
+    match &latest {
+        None => f.problems.push(format!(
+            "{LATEST}, the copy of the newest checkpoint, is missing (deleted?)"
+        )),
+        Some(text) if !files.iter().any(|(_, t)| t == text) => f.problems.push(format!(
+            "{LATEST} is not a copy of any stored .{EXT} file (newest checkpoint deleted?)"
+        )),
+        Some(_) => {}
     }
     let mut keys = Vec::new();
     match pinned {
+        Ok(p) if p.is_empty() => f
+            .problems
+            .push("the checkpoint key cannot be pinned: no card key is configured".into()),
         Err(why) => f
             .problems
             .push(format!("the checkpoint key cannot be pinned: {why}")),
@@ -688,6 +757,23 @@ impl Witness for CheckpointWitness {
         };
         let mut out = f.problems.clone();
         let len = state.len() as u64;
+        let time_of = |seq: u64| state.record(seq).map(|r| r.header.t);
+        if f.none_but_keyed
+            && time_of(0).is_some_and(|first| self.now_ms.saturating_sub(first) > DAY_MS)
+        {
+            out.push(format!(
+                "there is no checkpoint, but a card key is configured and the history of {len} records is over a day old (checkpoints deleted? if the key is new, restart the service: it signs one within seconds)"
+            ));
+        }
+        if let Some((name, cp, _)) = f.good.last()
+            && let (Some(first), Some(newest)) = (time_of(cp.size), time_of(len.saturating_sub(1)))
+            && newest.saturating_sub(first) > STALE_MS
+        {
+            out.push(format!(
+                "{name} is the newest checkpoint, but {} records over more than two days came after it (newer checkpoints deleted, or signing stopped?)",
+                len - cp.size
+            ));
+        }
         let mut tree = Tree::new();
         for (name, cp, e) in &f.good {
             if cp.size > len {
@@ -739,6 +825,11 @@ mod tests {
     /// Append `n` single-record batches of synthetic data (`tag` makes a
     /// different history) and return the state.
     fn grow(dir: &Path, n: u32, tag: &str) -> State {
+        grow_at(dir, n, tag, 1_000)
+    }
+
+    /// `grow`, its records stamped from `t0` on.
+    fn grow_at(dir: &Path, n: u32, tag: &str, t0: i64) -> State {
         fs::create_dir_all(dir).unwrap();
         let mut store =
             FileStore::open(&store_path(dir), SyncPolicy::Always, Recovery::Refuse).unwrap();
@@ -756,7 +847,7 @@ mod tests {
                 payload: format!("synthetic {tag} {sver}").into_bytes(),
             };
             let ctx = Ctx {
-                t_src: 1_000 + i64::from(sver),
+                t_src: t0 + i64::from(sver),
                 tsrc: 1,
                 ceiling: 4,
                 rules: [0; 32],
@@ -790,7 +881,110 @@ mod tests {
         vec![Box::new(CheckpointWitness::with_keys(
             dir,
             Ok(vec![*key().public_key()]),
+            NOW,
         ))]
+    }
+
+    /// The clock `ws` checks at: seconds after `grow`'s first record.
+    const NOW: i64 = 10_000;
+
+    /// `ws` at another time.
+    fn ws_at(dir: &Path, now: i64) -> Vec<Box<dyn Witness>> {
+        let keys = Ok(vec![*key().public_key()]);
+        vec![Box::new(CheckpointWitness::with_keys(dir, keys, now))]
+    }
+
+    #[test]
+    fn deleting_the_checkpoint_folder_fails_verify_when_a_card_key_is_configured() {
+        let dir = tmpdir("custody-deleted");
+        let s = grow(&dir, 3, "a");
+        card_key_in_store(&dir, None);
+        let mut w = writer(&dir, 1000);
+        step(&mut w, &s, 1).unwrap();
+        let real = || crate::verify::witnesses(&dir, "sextant-card-key");
+        assert!(
+            verify(&dir, &real()).ok(),
+            "{}",
+            verify(&dir, &real()).render()
+        );
+
+        fs::remove_dir_all(super::dir(&dir)).unwrap();
+        let r = verify(&dir, &real());
+        assert_eq!(r.exit_code(), 1);
+        let text = r.render();
+        assert!(text.contains("witness checkpoints: FAILED"), "{text}");
+        assert!(text.contains("there is no checkpoint, but"), "{text}");
+        // the folder left in place but empty is the same
+        fs::create_dir_all(super::dir(&dir)).unwrap();
+        assert_eq!(verify(&dir, &real()).exit_code(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_first_run_without_a_checkpoint_passes_for_a_day_and_without_a_key_for_good() {
+        let dir = tmpdir("custody-first-run");
+        let s = grow(&dir, 2, "a");
+        let first = s.record(0).unwrap().header.t;
+        assert!(verify(&dir, &ws_at(&dir, first + DAY_MS)).ok());
+        assert!(!verify(&dir, &ws_at(&dir, first + DAY_MS + 1)).ok());
+        let keyless = |keys| -> Vec<Box<dyn Witness>> {
+            vec![Box::new(CheckpointWitness::with_keys(&dir, keys, i64::MAX))]
+        };
+        assert!(verify(&dir, &keyless(Ok(Vec::new()))).ok());
+        // a key store that cannot be read is not the same as no key
+        let r = verify(&dir, &keyless(Err("synthetic".into())));
+        assert_eq!(r.exit_code(), 1);
+        assert!(r.render().contains("cannot be told"), "{}", r.render());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_only_the_newest_checkpoint_files_fails_verify() {
+        let dir = tmpdir("custody-newest-gone");
+        let s = grow(&dir, 2, "a");
+        let mut w = writer(&dir, 1);
+        step(&mut w, &s, 1).unwrap();
+        let old_copy = fs::read(super::dir(&dir).join(LATEST)).unwrap();
+        let s = grow(&dir, 2, "a");
+        let p = w.observe(&s, 2, || SKILLS.into()).unwrap().unwrap();
+        let newest = w.write(&p).unwrap();
+        assert!(verify(&dir, &ws(&dir)).ok());
+
+        // the copy still names the deleted one
+        fs::remove_file(newest).unwrap();
+        let text = verify(&dir, &ws(&dir)).render();
+        assert!(text.contains("newest checkpoint deleted?"), "{text}");
+        assert!(text.contains("result: FAILED"), "{text}");
+        // a copy that lags one file (a crash between the two writes) is fine
+        fs::write(super::dir(&dir).join(LATEST), old_copy).unwrap();
+        assert!(verify(&dir, &ws(&dir)).ok());
+        // no copy at all is not
+        fs::remove_file(super::dir(&dir).join(LATEST)).unwrap();
+        assert_eq!(verify(&dir, &ws(&dir)).exit_code(), 1);
+        // nor is a folder with only its key list left
+        fs::remove_file(super::dir(&dir).join(&stored(&super::dir(&dir)).unwrap()[0].0)).unwrap();
+        let text = verify(&dir, &ws(&dir)).render();
+        assert!(text.contains("checkpoints deleted?"), "{text}");
+        assert!(text.contains("result: FAILED"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_piling_up_for_days_after_the_newest_checkpoint_fail_verify() {
+        let dir = tmpdir("custody-stale");
+        let s = grow(&dir, 1, "a");
+        let mut w = writer(&dir, 1000);
+        step(&mut w, &s, 1).unwrap();
+        // a long pause, then one new record: nothing piled up
+        grow_at(&dir, 1, "a", 9 * DAY_MS);
+        let r = verify(&dir, &ws(&dir));
+        assert!(r.ok(), "{}", r.render());
+        // records two days and more apart, none of them covered
+        grow_at(&dir, 1, "a", 11 * DAY_MS + 1_000);
+        let r = verify(&dir, &ws(&dir));
+        assert_eq!(r.exit_code(), 1);
+        assert!(r.render().contains("signing stopped?"), "{}", r.render());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A checkpoint signed by another synthetic key (what a forger without

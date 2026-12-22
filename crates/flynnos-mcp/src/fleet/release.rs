@@ -128,6 +128,8 @@ pub struct Verified {
     pub dir: PathBuf,
     /// The checked Mac build, or the plain reason there is none to install.
     pub mac: Result<MacPin, String>,
+    /// The Mac files were read and do not check out ([`Refused::bad_files`]).
+    pub mac_bad_files: bool,
     /// The Home Assistant app version paired with this release: `version:` in
     /// `addons/tentacle/config.yaml` at the tag's commit (the app bundles the
     /// Tentacle built from that commit, FT-1287). The plain reason when it
@@ -153,7 +155,7 @@ fn verify_mac(
     commit: &str,
     sums: &BTreeMap<String, String>,
     work: &Path,
-) -> Result<MacPin, String> {
+) -> Result<MacPin, Refused> {
     let tag = v.tag();
     let n = v.tarball(MAC_TARGET);
     let want = sums
@@ -168,7 +170,7 @@ fn verify_mac(
         .map_err(|e| format!("attestation of {n} refused: {e}"))?;
     let bytes = std::fs::read(&file).map_err(|e| format!("{n}: {e}"))?;
     if &sha256_hex(&bytes) != want {
-        return Err(format!("{n} does not match SHA256SUMS"));
+        return Err(Refused::bad(format!("{n} does not match SHA256SUMS")));
     }
     let pinned = sha256_hex(
         &gh.file_at_tag(commit, MAC_INSTALL_SH_PATH)
@@ -179,9 +181,9 @@ fn verify_mac(
         .tar_member(&file, &member)
         .map_err(|e| format!("the Mac install.sh is not in {n}: {e}"))?;
     if sha256_hex(&inside) != pinned {
-        return Err(format!(
+        return Err(Refused::bad(format!(
             "the Mac install.sh in {n} differs from the one at {tag}"
-        ));
+        )));
     }
     Ok(MacPin {
         sha: want.clone(),
@@ -210,8 +212,50 @@ pub fn app_version(config: &[u8]) -> Result<String, String> {
 /// Where `install.sh` is in the repository.
 pub const INSTALL_SH_PATH: &str = "crates/tentacle/dist/install.sh";
 
+/// Why a release was refused.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub why: String,
+    /// The files were read and do not check out: a wrong checksum, a script
+    /// that is not the one at the tag, a tag that moved or is not on main.
+    /// Anything that could be GitHub not answering is not this. A refused
+    /// attestation is not either: `gh` exits the same way for "not signed"
+    /// and "could not ask".
+    pub bad_files: bool,
+}
+
+impl Refused {
+    fn bad(why: String) -> Refused {
+        Refused {
+            why,
+            bad_files: true,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused {
+            why,
+            bad_files: false,
+        }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Refused {
+        why.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// Run every trust check. The error is the plain reason for refusing.
-pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, String> {
+pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Refused> {
     let tag = v.tag();
     // the tag is resolved to a commit once; every later check uses that commit
     let commit = gh
@@ -222,13 +266,15 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(format!("{tag} did not resolve to a commit sha"));
+        return Err(format!("{tag} did not resolve to a commit sha").into());
     }
     if !gh
         .tag_on_main(&commit)
         .map_err(|e| format!("cannot tell whether {tag} is on main: {e}"))?
     {
-        return Err(format!("{tag} does not point at a commit on main"));
+        return Err(Refused::bad(format!(
+            "{tag} does not point at a commit on main"
+        )));
     }
     std::fs::create_dir_all(work).map_err(|e| format!("work dir: {e}"))?;
     let mut names: Vec<String> = TARGETS.iter().map(|t| v.tarball(t)).collect();
@@ -251,7 +297,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
             .ok_or_else(|| format!("SHA256SUMS has no line for {n}"))?;
         let bytes = std::fs::read(work.join(&n)).map_err(|e| format!("{n}: {e}"))?;
         if &sha256_hex(&bytes) != want {
-            return Err(format!("{n} does not match SHA256SUMS"));
+            return Err(Refused::bad(format!("{n} does not match SHA256SUMS")));
         }
         sha.insert(t.to_owned(), want.clone());
     }
@@ -266,12 +312,14 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
             .tar_member(&work.join(v.tarball(t)), &member)
             .map_err(|e| format!("install.sh is not in the {t} tarball: {e}"))?;
         if sha256_hex(&inside) != pinned {
-            return Err(format!(
+            return Err(Refused::bad(format!(
                 "install.sh in the {t} tarball differs from install.sh at {tag}"
-            ));
+            )));
         }
     }
     let mac = verify_mac(gh, v, &commit, &sums, work);
+    let mac_bad_files = mac.as_ref().is_err_and(|e| e.bad_files);
+    let mac = mac.map_err(|e| e.why);
     let app = gh
         .file_at_tag(&commit, APP_CONFIG_PATH)
         .map_err(|e| format!("cannot read the app config at {tag}: {e}"))
@@ -281,9 +329,9 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
         .resolve_tag(&tag)
         .map_err(|e| format!("cannot resolve {tag} again: {e}"))?;
     if again != commit {
-        return Err(format!(
+        return Err(Refused::bad(format!(
             "{tag} moved from {commit} to {again} during the checks"
-        ));
+        )));
     }
     Ok(Verified {
         version: v,
@@ -291,6 +339,7 @@ pub fn verify(gh: &dyn Github, v: Version, work: &Path) -> Result<Verified, Stri
         install_sh: pinned,
         dir: work.to_owned(),
         mac,
+        mac_bad_files,
         app,
     })
 }

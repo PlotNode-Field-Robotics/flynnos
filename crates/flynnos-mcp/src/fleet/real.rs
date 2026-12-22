@@ -233,7 +233,7 @@ pub struct McpFlynn {
     agent: String,
     /// Where planned work is registered for Kora (FT-1367): the
     /// updater's own `planned/` folder, which she reads. `None`: not registered.
-    planned_dir: Option<PathBuf>,
+    planned: Option<PlannedFiles>,
 }
 
 /// Why a tool call did not give data.
@@ -292,7 +292,7 @@ impl McpFlynn {
             id: 0,
             epic: epic.into(),
             agent: agent.into(),
-            planned_dir: None,
+            planned: None,
         };
         f.rpc(
             "initialize",
@@ -307,7 +307,7 @@ impl McpFlynn {
 
     /// Register planned work in Kora's folder (FT-1367).
     pub fn with_planned_dir(mut self, dir: Option<PathBuf>) -> McpFlynn {
-        self.planned_dir = dir;
+        self.planned = dir.map(PlannedFiles::new);
         self
     }
 
@@ -444,24 +444,70 @@ pub fn write_planned(dir: &Path, w: &kora_core::planned::Window) -> Result<(), S
     std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("planned work file: {e}"))
 }
 
-impl Flynn for McpFlynn {
-    fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
-        let Some(dir) = self.planned_dir.clone() else {
-            return;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+/// The planned-work windows this run opened, in the folder Kora reads.
+pub struct PlannedFiles {
+    dir: PathBuf,
+    open: Vec<kora_core::planned::Window>,
+}
+
+impl PlannedFiles {
+    pub fn new(dir: PathBuf) -> PlannedFiles {
+        PlannedFiles {
+            dir,
+            open: Vec::new(),
+        }
+    }
+
+    /// Work starts on a device: a window from `now_ms` for `minutes` (at most
+    /// 30). Best effort: a window that cannot be written is no window.
+    pub fn open(&mut self, device: &str, what: &str, units: &[&str], now_ms: i64, minutes: u32) {
         let w = kora_core::planned::Window {
             who: "fleet-updater".into(),
             what: what.into(),
-            device: dev.id.clone(),
+            device: device.into(),
             units: units.iter().map(|u| (*u).to_string()).collect(),
-            start_ms: now,
-            end_ms: now + i64::from(minutes.min(30)) * 60_000,
+            start_ms: now_ms,
+            end_ms: now_ms + i64::from(minutes.min(30)) * 60_000,
         };
-        // best effort: a window that cannot be written is no window
-        let _ = write_planned(&dir, &w);
+        if write_planned(&self.dir, &w).is_ok() {
+            self.open
+                .retain(|o| o.device != w.device || o.what != w.what);
+            self.open.push(w);
+        }
+    }
+
+    /// The work on a device is over (FT-1435): every window opened for it now
+    /// ends `settle_s` seconds after `now_ms`, or sooner if it already did.
+    pub fn over(&mut self, device: &str, now_ms: i64, settle_s: u32) {
+        let dir = &self.dir;
+        self.open.retain(|w| {
+            if w.device != device {
+                return true;
+            }
+            let mut w = w.clone();
+            w.end_ms = w.end_ms.min(now_ms + i64::from(settle_s) * 1000);
+            // best effort: what cannot be rewritten still ends by itself
+            let _ = write_planned(dir, &w);
+            false
+        });
+    }
+}
+
+fn unix_ms() -> i64 {
+    SystemClock.now_ms()
+}
+
+impl Flynn for McpFlynn {
+    fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
+        if let Some(p) = &mut self.planned {
+            p.open(&dev.id, what, units, unix_ms(), minutes);
+        }
+    }
+
+    fn planned_over(&mut self, dev: &Dev, settle_s: u32) {
+        if let Some(p) = &mut self.planned {
+            p.over(&dev.id, unix_ms(), settle_s);
+        }
     }
 
     fn devices(&mut self) -> Result<Vec<Dev>, String> {

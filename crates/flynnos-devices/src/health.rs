@@ -987,6 +987,14 @@ impl Monitor {
         fx
     }
 
+    /// The question of an [`Effect::Raise`] for target `i` could not be
+    /// written: the next bad probe raises it again (FT-1468).
+    pub fn raise_failed(&mut self, i: usize) {
+        if let Some(t) = self.targets.get_mut(i) {
+            t.alerted = false;
+        }
+    }
+
     /// Every target, worst first, important before the rest within a state.
     pub fn status(&self) -> Vec<TargetStatus> {
         let mut v: Vec<TargetStatus> = self

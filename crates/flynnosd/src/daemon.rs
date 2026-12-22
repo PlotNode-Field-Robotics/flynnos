@@ -663,7 +663,7 @@ pub const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(20)
 pub fn run(ctx: &Ctx) -> Result<(), String> {
     // who may bring in a newer import of a record (RC-009, RC-014)
     flynnos_records::rules::set_import_agents(ctx.config.records.import_agents.clone());
-    let logs = Arc::new(iotower::LogBus::system());
+    let logs = Arc::new(iotower::LogBus::system().with_persist(Arc::new(logging::AuthRecord)));
     logging::attach(Arc::clone(&logs));
     logging::init(
         ctx.config.log_level,

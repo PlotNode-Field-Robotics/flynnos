@@ -16,6 +16,7 @@
 //! Recording never stops checking: a ledger error is logged and the loop goes on.
 
 use crate::logging;
+use flynnos_assets::computed::text;
 use flynnos_devices::Hub;
 use flynnos_devices::health::{
     Board, Checks, Effect, Monitor, Reach, State, TargetConfig, evaluate,
@@ -36,10 +37,19 @@ pub const AGENT: &str = "up";
 pub const SOURCE: &str = "up";
 /// The text meter transitions are recorded on.
 pub const METER_HEALTH: &str = "health";
+/// The text meter a pinned asset's last seen is recorded on.
+const METER_LAST_SEEN: &str = "last-seen";
+/// A pinned asset gets a new last-seen reading at most this often (FT-1470):
+/// each one is a permanent record and a change to the asset.
+const LAST_SEEN_EVERY_S: u64 = 86_400;
+/// The words before the epoch in a last-seen reading.
+const ANSWERED_AT: &str = "answered at ";
 
 /// Where effects go. The ledger one is [`LedgerSink`]; tests use a recorder.
 pub trait Sink {
-    fn apply(&mut self, targets: &BTreeMap<String, TargetConfig>, fx: &[Effect]);
+    /// Write the effects. `false`: a [`Effect::Raise`] among them was not
+    /// written, so it must be raised again.
+    fn apply(&mut self, targets: &BTreeMap<String, TargetConfig>, fx: &[Effect]) -> bool;
 }
 
 pub fn now_ms() -> i64 {
@@ -77,7 +87,9 @@ pub fn step(
         for e in &fx {
             log_effect(e);
         }
-        sink.apply(&map, &fx);
+        if !sink.apply(&map, &fx) {
+            monitor.raise_failed(*i);
+        }
     }
     board.publish(monitor.status());
     due.len()
@@ -224,7 +236,14 @@ where
     fn seen(&self, cfg: &TargetConfig, at_ms: i64) -> Result<(), Fail> {
         if let Some(a) = &cfg.asset {
             // a pinned asset: a text reading, since an import would make another
-            return self.reading(a, "last-seen", &format!("answered at {}", at_ms / 1000));
+            let at = (at_ms / 1000).max(0) as u64;
+            if self
+                .last_seen_written(a)
+                .is_some_and(|w| at.abs_diff(w) < LAST_SEEN_EVERY_S)
+            {
+                return Ok(());
+            }
+            return self.reading(a, METER_LAST_SEEN, &format!("{ANSWERED_AT}{at}"));
         }
         // The asset already exists: leave it alone. Its import stamp holds
         // the first answer, and rewriting only `seen_at` on every restart
@@ -240,6 +259,19 @@ where
             "fields": {"name": cfg.name, "type": "computer"},
         }]))
         .map(|_| ())
+    }
+
+    /// The newest time (epoch s) the asset's last-seen readings hold. Read
+    /// from the ledger, so a restart does not write again.
+    fn last_seen_written(&self, asset: &str) -> Option<u64> {
+        self.tron.reader().read(|v, _| {
+            flynnos_assets::computed::readings(v)
+                .filter(|r| {
+                    text(r, "asset") == Some(asset) && text(r, "meter") == Some(METER_LAST_SEEN)
+                })
+                .filter_map(|r| text(r, "value")?.strip_prefix(ANSWERED_AT)?.parse().ok())
+                .max()
+        })
     }
 
     /// A text reading; the meter is added the first time.
@@ -388,13 +420,16 @@ impl<S: disc::Store + Send + Sync> Sink for LedgerSink<S>
 where
     S::Error: std::fmt::Debug,
 {
-    fn apply(&mut self, targets: &BTreeMap<String, TargetConfig>, fx: &[Effect]) {
+    fn apply(&mut self, targets: &BTreeMap<String, TargetConfig>, fx: &[Effect]) -> bool {
+        let mut raised = true;
         for e in fx {
             // the asset is made by the first "seen"; keep that order
             if let Err(f) = self.one(targets, e) {
                 logging::warn("up: could not record", &[("error", &f.text)]);
+                raised &= !matches!(e, Effect::Raise { .. });
             }
         }
+        raised
     }
 }
 
