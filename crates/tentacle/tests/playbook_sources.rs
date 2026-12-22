@@ -361,6 +361,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("container_died", &[Docker]),
         ("container_unhealthy", &[Docker]),
         ("disk_filling_trend", &[Metrics]),
+        ("disk_full", &[Metrics]),
         ("disk_io_errors", &[Kmsg]),
         ("dns_failing", &[Network]),
         ("dpkg_interrupted", &[Packages, Journal]),
@@ -385,6 +386,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         // No producer yet: nothing writes this line. The source is the design's.
         ("media_maintenance", &[App]),
         ("memory_leak_trend", &[Metrics]),
+        ("memory_short", &[Metrics]),
         ("mmc_errors", &[Kmsg]),
         ("mount_missing", &[Systemd]),
         ("msd_filling", &[Metrics]),

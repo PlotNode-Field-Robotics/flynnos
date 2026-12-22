@@ -67,7 +67,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.41
+v=0.3.44
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -152,9 +152,27 @@ after the first release with this, a device waits 24 hours once. A hole of 3
 hours or more (a laptop that sleeps, a box that was off) starts the history
 again, and the Tentacle says so once as an info event, so **a laptop that
 sleeps rarely gets trend warnings**; that is the honest answer, not a fault.
-Memory also has a plain floor that needs no history: available memory under
-10% for five samples in a row (not on a Mac). At start the Tentacle logs a
+At start the Tentacle logs a
 sampling setting that can never reach the samples a trend needs.
+
+**Conditions (report only).** Three things are said once when they start and
+once when they end; Kora keeps one incident open in between, and what is on
+is saved in `pipeline.json`.
+
+- A **disk** at or over `disk_warn_pct` (90) for two samples; over again once
+  under that minus 3 for two samples, or when it is unmounted. Read-only
+  mounts are left out (except a PiKVM's image store), and on a Mac only the
+  data volume is judged, not `/`, which shares its space.
+- **Memory** with under 10% available for five samples; over once under 85%
+  used for five. A Mac counts only `critical` memory pressure.
+- A **systemd timer** that stopped firing. It needs four intervals seen while
+  the device stayed on (and eight days for a job more often than every two
+  days), and is late after the larger of 1.5 usual and 1.25 longest
+  intervals, plus an hour: a daily job after about 37 hours, a weekly one
+  after about ten and a half days. Only time the device was watched without a
+  15-minute hole counts, so **a laptop that sleeps nightly gets no report**.
+  Stopped, disabled, removed and one-off timers are not reported. Cron jobs,
+  user-session timers, Macs and OpenRC are not covered.
 
 **Limits of the service.** `dist/tentacle.service` allows 128 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
@@ -230,12 +248,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.41-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.44-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.41-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.44-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

@@ -4,8 +4,8 @@
 //!
 //! Each poll sends samples (`fields.sample` = `metrics`, `disk`,
 //! `temperature`), which the pipeline does not deduplicate and which feed
-//! its trend detector, plus a warning when a disk or a sensor crosses its
-//! threshold (and a notice when it comes back).
+//! its trend and disk-full detectors ([`crate::conditions`]), plus a warning
+//! when a sensor crosses its threshold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -91,6 +91,8 @@ pub struct Mount {
     pub target: String,
     /// The file system type.
     pub fstype: String,
+    /// Mounted read-only (`ro` among the mount options).
+    pub read_only: bool,
 }
 
 /// Parse /proc/self/mounts, keeping local file systems, one entry per
@@ -109,10 +111,12 @@ pub fn parse_mounts(text: &str) -> Vec<Mount> {
         if !seen.insert(src.to_string()) {
             continue;
         }
+        let read_only = p.next().is_some_and(|o| o.split(',').any(|x| x == "ro"));
         out.push(Mount {
             source: src.to_string(),
             target: unescape_octal(tgt),
             fstype: fs.to_string(),
+            read_only,
         });
     }
     out
@@ -210,9 +214,7 @@ pub struct Metrics {
     interval: Duration,
     disk_sample_every: Duration,
     last_disk_sample_ms: Option<i64>,
-    disk_warn_pct: f64,
     temp_warn_c: f64,
-    disk_edges: BTreeMap<String, Edge>,
     temp_edges: BTreeMap<String, Edge>,
 }
 
@@ -223,7 +225,6 @@ impl Metrics {
         sys_root: PathBuf,
         interval: Duration,
         disk_sample_every: Duration,
-        disk_warn_pct: f64,
         temp_warn_c: f64,
     ) -> Metrics {
         Metrics {
@@ -232,9 +233,7 @@ impl Metrics {
             interval,
             disk_sample_every,
             last_disk_sample_ms: None,
-            disk_warn_pct,
             temp_warn_c,
-            disk_edges: BTreeMap::new(),
             temp_edges: BTreeMap::new(),
         }
     }
@@ -315,8 +314,8 @@ impl Poll for Metrics {
             .read("self/mounts")
             .map(|t| parse_mounts(&t))
             .unwrap_or_default();
-        // Disk samples go out every `disk_sample_every` (FT-838); the fill
-        // warning below is still checked on every poll.
+        // Disk samples go out every `disk_sample_every` (FT-838); the
+        // pipeline judges from them whether a disk is full (FT-1558).
         let disk_samples = self.last_disk_sample_ms.is_none_or(|t| {
             now_ms.saturating_sub(t) >= self.disk_sample_every.as_millis() as i64 || now_ms < t
         });
@@ -335,56 +334,23 @@ impl Poll for Metrics {
             let usable = used + st.avail as f64;
             let used_pct = pct(used, usable);
             if disk_samples {
-                out.push(
-                    Event::new(
-                        device,
-                        Source::Metrics,
-                        now_ms,
-                        Severity::Info,
-                        format!("disk sample {}", m.target),
-                    )
-                    .with_field("sample", "disk")
-                    .with_field("mount", cut(&m.target, 200))
-                    .with_field("fstype", m.fstype.clone())
-                    .with_field("used_pct", used_pct.to_string())
-                    .with_field("free_bytes", st.avail.to_string())
-                    .with_field("inodes_free", st.inodes_free.to_string()),
-                );
-            }
-            let edge = self.disk_edges.entry(m.target.clone()).or_default();
-            if used_pct >= self.disk_warn_pct {
-                if edge.bad(now_ms, remind) {
-                    let sev = if used_pct >= 98.0 {
-                        Severity::Error
-                    } else {
-                        Severity::Warning
-                    };
-                    out.push(
-                        Event::new(
-                            device,
-                            Source::Metrics,
-                            now_ms,
-                            sev,
-                            format!("disk {} is {used_pct}% full", m.target),
-                        )
-                        .with_field("mount", cut(&m.target, 200))
-                        .with_field("used_pct", used_pct.to_string()),
-                    );
+                let mut e = Event::new(
+                    device,
+                    Source::Metrics,
+                    now_ms,
+                    Severity::Info,
+                    format!("disk sample {}", m.target),
+                )
+                .with_field("sample", "disk")
+                .with_field("mount", cut(&m.target, 200))
+                .with_field("fstype", m.fstype.clone())
+                .with_field("used_pct", used_pct.to_string())
+                .with_field("free_bytes", st.avail.to_string())
+                .with_field("inodes_free", st.inodes_free.to_string());
+                if m.read_only {
+                    e = e.with_field("ro", "yes");
                 }
-            } else if edge.good() {
-                out.push(
-                    Event::new(
-                        device,
-                        Source::Metrics,
-                        now_ms,
-                        Severity::Notice,
-                        format!(
-                            "disk {} is back under {}% full",
-                            m.target, self.disk_warn_pct
-                        ),
-                    )
-                    .with_field("mount", cut(&m.target, 200)),
-                );
+                out.push(e);
             }
         }
         let temps = read_hwmon(&self.sys_root);

@@ -87,6 +87,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         include_str!("../playbooks/container_unhealthy.toml"),
     ),
     (
+        "disk_full.toml",
+        include_str!("../playbooks/disk_full.toml"),
+    ),
+    (
         "disk_filling_trend.toml",
         include_str!("../playbooks/disk_filling_trend.toml"),
     ),
@@ -174,6 +178,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
     (
         "memory_leak_trend.toml",
         include_str!("../playbooks/memory_leak_trend.toml"),
+    ),
+    (
+        "memory_short.toml",
+        include_str!("../playbooks/memory_short.toml"),
     ),
     (
         "mmc_errors.toml",

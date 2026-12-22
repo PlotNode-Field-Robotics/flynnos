@@ -315,7 +315,6 @@ fn build_collectors(
                 cfg.sys_root.clone(),
                 secs(c.metrics.interval_s, 60),
                 Duration::from_secs(c.metrics.disk_sample_s),
-                c.metrics.disk_warn_pct,
                 c.metrics.temp_warn_c,
             ))),
             c.metrics.max_events_per_min,
@@ -409,7 +408,6 @@ fn build_collectors(
             Box::new(Polled(collectors::mac_metrics::MacMetrics::new(
                 secs(c.mac_metrics.interval_s, 60),
                 c.mac_metrics.mounts.clone(),
-                c.mac_metrics.disk_warn_pct,
             ))),
             c.mac_metrics.max_events_per_min,
         ));
@@ -659,6 +657,11 @@ pub fn run(opts: Options) -> Result<(), String> {
         warmup_ms: i64::try_from(cfg.pipeline.new_template_warmup_s.saturating_mul(1000))
             .unwrap_or(i64::MAX),
         trend_threshold: cfg.pipeline.trend_threshold_pct,
+        disk_full_pct: if cfg.platform == crate::config::Platform::Macos {
+            cfg.collectors.mac_metrics.disk_warn_pct
+        } else {
+            cfg.collectors.metrics.disk_warn_pct
+        },
         trend_horizon_ms: i64::try_from(cfg.pipeline.trend_horizon_h.saturating_mul(3_600_000))
             .unwrap_or(i64::MAX),
         // Every event from a Mac says so (FT-832 item 4).
@@ -898,7 +901,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             lp.last_cursor_save_ms = now;
             sinks.sync();
         }
-        if !out_mode && now - lp.last_state_save_ms >= 300_000 {
+        if !out_mode && (pipeline.take_unsaved() || now - lp.last_state_save_ms >= 300_000) {
             save_state(&pipeline, &state_file, &mut lp.last_state_hash);
             lp.last_state_save_ms = now;
         }
