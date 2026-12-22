@@ -234,6 +234,36 @@ fn a_device_waits_for_the_yes_and_then_runs_a_command() {
 }
 
 #[test]
+fn a_command_too_long_to_keep_is_marked_cut_with_its_length_and_hash() {
+    let r = rig();
+    r.ready();
+    r.says("hydrap0id done 0 0 0 0 0\n");
+    let command = format!("{}uptime", "#".repeat(4_994));
+    r.ok(
+        "device",
+        json!({"do": "run", "device": "DV-1", "command": command, "why": "synthetic check"}),
+    );
+    let args = r.core.tron.reader().read(|v, _| {
+        v.device_actions
+            .values()
+            .find(|d| d.rec.phase == "intent")
+            .and_then(|d| d.rec.args.clone())
+            .unwrap()
+    });
+    assert_eq!(
+        (&args["cut"], &args["chars"]),
+        (&json!(true), &json!(5_000)),
+        "{args}"
+    );
+    assert_eq!(
+        args["sha256"],
+        flynnos_items::canon::sha256_hex(command.as_bytes())
+    );
+    let kept = args["command"].as_str().unwrap();
+    assert!(kept.ends_with("[cut: 5000 characters in all]"), "{kept}");
+}
+
+#[test]
 fn a_slow_command_is_a_job_any_chat_can_check_and_stop() {
     let r = rig();
     r.ready();

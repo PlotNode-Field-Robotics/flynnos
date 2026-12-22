@@ -11,7 +11,7 @@
 use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
-use flynnos_items::canon::hash_value;
+use flynnos_items::canon::{hash_value, sha256_hex};
 use flynnos_items::model::{DeviceActionRec, View};
 use serde_json::{Value, json};
 
@@ -84,6 +84,20 @@ pub fn job_id(no: u64) -> String {
     format!("J-{no}")
 }
 
+/// What the intent keeps of a command. `masked` is what may be written down;
+/// one too long to keep is cut and says so, with the length and the SHA-256
+/// of `raw`, the text that is sent, so what followed the cut still shows.
+fn command_args(masked: &str, raw: &str, limit_s: u32) -> Value {
+    let mut kept: String = masked.chars().take(COMMAND_KEPT).collect();
+    if kept.len() == masked.len() {
+        return json!({"command": kept, "limit_s": limit_s});
+    }
+    let chars = raw.chars().count();
+    kept.push_str(&format!(" [cut: {chars} characters in all]"));
+    json!({"command": kept, "limit_s": limit_s, "cut": true, "chars": chars,
+        "sha256": sha256_hex(raw.as_bytes())})
+}
+
 fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
     match r {
         Ok(j) => {
@@ -144,12 +158,7 @@ where
         c: Command<'_>,
     ) -> Result<(u64, Result<JobReport, Failed>), String> {
         let hide = reach.masker();
-        let shown: String = hide
-            .text(c.label.unwrap_or(c.text))
-            .chars()
-            .take(COMMAND_KEPT)
-            .collect();
-        let args = json!({"command": shown, "limit_s": c.limit_s});
+        let args = command_args(&hide.text(c.label.unwrap_or(c.text)), c.text, c.limit_s);
         let intent = DeviceActionRec {
             phase: "intent".into(),
             device: m.id.clone(),
