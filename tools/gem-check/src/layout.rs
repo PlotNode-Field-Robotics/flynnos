@@ -206,7 +206,9 @@ fn command(id: &str) -> &'static str {
         "flynnos-resolver" => "flynnos-resolver",
         "flynnosd" => match word {
             "install" | "uninstall" | "--user" | "--no-start" => "flynnosd install",
-            "export" | "import" | "verify" | "--sha256" => "flynnosd export",
+            "export" | "import" | "verify" | "--sha256" | "--despite-checkpoint-failure" => {
+                "flynnosd export"
+            }
             "ca" => "flynnosd ca",
             "grants" | "--scopes" | "--label" | "--all" => "flynnosd grants",
             "owner" | "--recovery" | "--keep-other-passkeys" => "flynnosd owner",
