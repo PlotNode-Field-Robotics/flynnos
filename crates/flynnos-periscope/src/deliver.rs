@@ -271,6 +271,36 @@ fn sched_green(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -
     }
 }
 
+/// A scheduled job with no schedule: one comment on its open ticket, if it
+/// has one.
+fn sched_stopped(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -> Outcome {
+    let Write::SchedStopped {
+        repo,
+        workflow,
+        gone,
+    } = &p.write
+    else {
+        return Outcome::Done;
+    };
+    let key = crate::ledger::sched_key(repo, workflow);
+    match locate(door, session, &key) {
+        Ok(Some(f)) if f.open => comment_on(
+            door,
+            session,
+            &f.id,
+            if *gone {
+                crate::ledger::SCHED_GONE_COMMENT
+            } else {
+                crate::ledger::SCHED_STOPPED_COMMENT
+            },
+            &p.key,
+        )
+        .map_or_else(|o| o, |()| Outcome::Done),
+        Ok(_) => Outcome::Done,
+        Err(o) => o,
+    }
+}
+
 /// Send one write. `parent` is the ticket a new scheduled-job ticket goes
 /// under (`[ledger] sched_parent`), if any.
 pub fn send_one(
@@ -338,6 +368,7 @@ pub fn send_one(
         }
         Write::SchedBad { .. } => sched_bad(door, session, p, parent),
         Write::SchedGreen { .. } => sched_green(door, session, p),
+        Write::SchedStopped { .. } => sched_stopped(door, session, p),
         Write::Comment { ticket, body } => {
             match call("comment", calls::comment(ticket, body, &p.key)) {
                 Ok(r) if !r.is_error => Outcome::Done,
@@ -1052,6 +1083,93 @@ mod tests {
             assert_eq!(send_one(&mut d, &mut None, &green, None), Outcome::Done);
             assert_eq!(tools(&d), ["find", "find"]);
         }
+    }
+
+    #[test]
+    fn a_job_with_no_schedule_comments_once_on_its_open_ticket_and_makes_none() {
+        use crate::ledger::{Outbox, writes_for};
+        let stop = Pending {
+            key: "sched:example/app:nightly:sched_stopped@9".into(),
+            write: Write::SchedStopped {
+                repo: "example/app".into(),
+                workflow: "nightly".into(),
+                gone: false,
+            },
+            tries: 0,
+            since_ms: 0,
+            next_ms: 0,
+            blocked_ms: 0,
+        };
+        let mut d = SchedDoor {
+            open: vec![row("FT-9", "sched:example/app/nightly", 4)],
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &stop, None), Outcome::Done);
+        assert_eq!(tools(&d), ["find", "comment"]);
+        assert_eq!(d.calls[1].1["id"], "FT-9");
+        let said = d.calls[1].1["body"].as_str().unwrap().to_string();
+        assert!(
+            said.contains("no longer has a schedule; PERISCOPE stopped watching it"),
+            "{said}"
+        );
+        // deleted, disabled or renamed: its own words, never "no schedule"
+        let gone = Pending {
+            write: Write::SchedStopped {
+                repo: "example/app".into(),
+                workflow: "nightly".into(),
+                gone: true,
+            },
+            ..stop.clone()
+        };
+        let mut d = SchedDoor {
+            open: vec![row("FT-9", "sched:example/app/nightly", 4)],
+            ..SchedDoor::default()
+        };
+        assert_eq!(send_one(&mut d, &mut None, &gone, None), Outcome::Done);
+        let said = d.calls[1].1["body"].as_str().unwrap().to_string();
+        assert!(
+            said.contains("No active workflow with this name any more"),
+            "{said}"
+        );
+        assert!(said.contains("renamed"), "{said}");
+        assert!(
+            said.contains("still scheduled under the new name"),
+            "{said}"
+        );
+        assert!(!said.contains("no longer has a schedule"), "{said}");
+        assert!(!said.contains("schedule:"), "{said}");
+        // no ticket, or only a closed one: nothing is written, nothing is made
+        for closed in [vec![], vec![row("FT-9", "sched:example/app/nightly", 4)]] {
+            let mut d = SchedDoor {
+                closed,
+                ..SchedDoor::default()
+            };
+            assert_eq!(send_one(&mut d, &mut None, &stop, None), Outcome::Done);
+            assert_eq!(tools(&d), ["find", "find"]);
+        }
+        // the event queues exactly that write, once, and it survives the file
+        let mut p = Periscope::new(vec![crate::RepoCfg::new("example/app", "core")]);
+        p.state
+            .insert("example/app".into(), crate::RepoState::default());
+        let e = Event {
+            repo: "example/app".into(),
+            team: "core".into(),
+            at_ms: 5,
+            seen_ms: 6,
+            kind: crate::EventKind::SchedStopped {
+                workflow: "nightly".into(),
+                gone: false,
+            },
+        };
+        let w = writes_for(&p, std::slice::from_ref(&e), None);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].0, format!("sched:{}", e.key()));
+        let mut o = Outbox::default();
+        assert!(o.offer(w[0].0.clone(), w[0].1.clone(), 0).queued);
+        assert!(!o.offer(w[0].0.clone(), w[0].1.clone(), 1).queued);
+        let back = Outbox::from_json(&serde_json::from_str(&o.to_json().to_string()).unwrap(), 0);
+        assert_eq!(back, o);
+        assert_eq!(Event::from_json(&e.to_json()), Some(e));
     }
 
     #[test]

@@ -210,6 +210,13 @@ impl RepoCfg {
         format!("/repos/{}/actions/workflows?per_page=100", self.repo)
     }
 
+    /// The workflow file `path` on the default branch (FT-1428): read to see
+    /// whether the workflow still has a `schedule:` trigger. `path` must have
+    /// passed [`workflow_file_path`].
+    pub fn contents_path(&self, path: &str) -> String {
+        format!("/repos/{}/contents/{path}?ref={}", self.repo, self.main)
+    }
+
     /// The scheduled runs of one workflow, for a workflow the full
     /// [`RepoCfg::sched_path`] list left out.
     pub fn wf_runs_path(&self, id: u64) -> String {
@@ -451,6 +458,19 @@ pub enum EventKind {
     SchedGreen {
         workflow: String,
     },
+    /// A scheduled job that was told bad no longer has a schedule: its
+    /// workflow file on the default branch has no `schedule:` trigger, so
+    /// there is no run to be late for (FT-1428). Told once; PERISCOPE stops
+    /// watching the job.
+    ///
+    /// `gone`: there is no active workflow of that name any more (deleted,
+    /// switched off, or renamed), which is not the same as a workflow whose
+    /// schedule was removed: a renamed one is still scheduled under its new
+    /// name.
+    SchedStopped {
+        workflow: String,
+        gone: bool,
+    },
     Release {
         tag: String,
     },
@@ -511,6 +531,19 @@ impl Event {
                     clean(workflow)
                 )
             }
+            EventKind::SchedStopped { workflow, gone } => {
+                if *gone {
+                    format!(
+                        "Scheduled job {} on {name}'s main: no active workflow with this name any more; PERISCOPE stopped watching it",
+                        clean(workflow)
+                    )
+                } else {
+                    format!(
+                        "Scheduled job {} on {name}'s main no longer has a schedule; PERISCOPE stopped watching it",
+                        clean(workflow)
+                    )
+                }
+            }
             EventKind::Release { tag } => format!("{name} released {}", clean(tag)),
         }
     }
@@ -536,6 +569,12 @@ impl Event {
             EventKind::SchedGreen { workflow } => {
                 format!("{}:{workflow}:sched_green@{}", self.repo, self.at_ms)
             }
+            EventKind::SchedStopped { workflow, gone } => format!(
+                "{}:{workflow}:sched_{}@{}",
+                self.repo,
+                if *gone { "gone" } else { "stopped" },
+                self.at_ms
+            ),
             EventKind::Release { tag } => format!("{}@{tag}", self.repo),
         }
     }
@@ -587,6 +626,11 @@ impl Event {
                 v["kind"] = json!("sched_green");
                 v["workflow"] = json!(workflow);
             }
+            EventKind::SchedStopped { workflow, gone } => {
+                v["kind"] = json!("sched_stopped");
+                v["workflow"] = json!(workflow);
+                v["gone"] = json!(gone);
+            }
             EventKind::Release { tag } => {
                 v["kind"] = json!("release");
                 v["tag"] = json!(tag);
@@ -628,6 +672,10 @@ impl Event {
             },
             "sched_green" => EventKind::SchedGreen {
                 workflow: s("workflow")?,
+            },
+            "sched_stopped" => EventKind::SchedStopped {
+                workflow: s("workflow")?,
+                gone: v["gone"].as_bool().unwrap_or(false),
             },
             "release" => EventKind::Release { tag: s("tag")? },
             _ => return None,
@@ -878,6 +926,9 @@ pub struct Wf {
     /// `active`, `deleted`, `disabled_manually`, `disabled_inactivity`,
     /// `disabled_fork`.
     pub state: String,
+    /// The workflow file's path in the repository (`.github/workflows/x.yml`),
+    /// empty when GitHub did not say.
+    pub path: String,
 }
 
 /// The workflows in a `GET /repos/{r}/actions/workflows` reply, and
@@ -896,6 +947,7 @@ pub fn parse_workflows(body: &str) -> Result<(Vec<Wf>, bool), String> {
                     .or_else(|| w["path"].as_str())?
                     .to_string(),
                 state: str_of(w, "state"),
+                path: str_of(w, "path"),
             })
         })
         .collect();
@@ -903,6 +955,91 @@ pub fn parse_workflows(body: &str) -> Result<(Vec<Wf>, bool), String> {
         .as_u64()
         .is_some_and(|t| t <= items.len() as u64);
     Ok((items, complete))
+}
+
+/// A workflow file path fit to put in a request (FT-1428): under
+/// `.github/workflows/`, a `.yml` or `.yaml` file, plain characters only. The
+/// path comes from GitHub's list (outside text), so anything else is not read.
+pub fn workflow_file_path(path: &str) -> Option<&str> {
+    let ok = path.starts_with(".github/workflows/")
+        && path.len() <= 200
+        && (path.ends_with(".yml") || path.ends_with(".yaml"))
+        && !path.contains("..")
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    ok.then_some(path)
+}
+
+/// The bytes of standard base64 (GitHub wraps it in newlines).
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in text.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Whether workflow YAML may have a `schedule` trigger (FT-1428). A text
+/// search, not a YAML parser: comments are cut first, then the answer is yes
+/// if the word `schedule` stands alone anywhere (a key, `on: schedule`,
+/// `on: [push, schedule]`, a `- schedule` item, a flow map). It leans to yes:
+/// a job is only ever dropped when the word is really not there.
+pub fn yaml_has_schedule(yaml: &str) -> bool {
+    yaml.lines().any(|line| {
+        let mut code = line;
+        let mut prev_space = true;
+        for (i, c) in line.char_indices() {
+            if c == '#' && prev_space {
+                code = &line[..i];
+                break;
+            }
+            prev_space = c.is_whitespace();
+        }
+        // the word on its own, anywhere outside a comment: a key, `on: schedule`,
+        // `on: [push, schedule]`, a `- schedule` item. `on_schedule` is not it.
+        code.match_indices("schedule").any(|(i, w)| {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let before = code[..i].chars().next_back();
+            let after = code[i + w.len()..].chars().next();
+            !before.is_some_and(word) && !after.is_some_and(word)
+        })
+    })
+}
+
+/// Whether a `GET /repos/{r}/contents/{path}` reply is a workflow file with a
+/// `schedule:` trigger. An error when it is not a readable text file (too big,
+/// a directory, not base64, not UTF-8, empty): the caller then keeps judging
+/// the job as before.
+pub fn parse_workflow_file(body: &str) -> Result<bool, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("workflow file: {e}"))?;
+    if v["type"].as_str().is_some_and(|t| t != "file") || v["encoding"].as_str() != Some("base64") {
+        return Err("workflow file: not a base64 file".to_string());
+    }
+    let raw = base64_decode(v["content"].as_str().ok_or("workflow file: no content")?)
+        .ok_or("workflow file: bad base64")?;
+    let text = String::from_utf8(raw).map_err(|_| "workflow file: not text".to_string())?;
+    if text.trim().is_empty() {
+        return Err("workflow file: empty".to_string());
+    }
+    Ok(yaml_has_schedule(&text))
 }
 
 /// How a scheduled workflow stands with GitHub.
@@ -1137,6 +1274,12 @@ pub struct Periscope {
     wf_checked: BTreeMap<String, (i64, bool)>,
     /// repo -> when its workflow list last failed to read (not saved).
     wf_failed: BTreeMap<String, i64>,
+    /// `repo \u{1f} workflow` -> when its workflow file was last read, and
+    /// whether it has a `schedule:` trigger (`None`: the read failed). Read
+    /// only for a job that is bad, at most hourly (not saved; FT-1428).
+    triggers: BTreeMap<String, (i64, Option<bool>)>,
+    /// Workflow files read in this repository's current poll.
+    trigger_reads: usize,
     /// repo -> why its scheduled jobs could not be judged this poll.
     sched_err: BTreeMap<String, String>,
     /// Writes the ledger door refuses (`not_permitted`): how many wait, and
@@ -1433,6 +1576,7 @@ impl Periscope {
         now_ms: i64,
     ) -> Vec<Event> {
         self.read_workflows(http, cfg, now_ms);
+        self.trigger_reads = 0;
         let mut runs = match self.read_sched(http, cfg) {
             Ok(r) => r,
             Err(e) => {
@@ -1453,7 +1597,71 @@ impl Periscope {
         if full {
             self.fill_sched(http, cfg, &mut runs, now_ms);
         }
-        self.derive_sched(cfg, st, &runs, full, now_ms)
+        self.derive_sched(http, cfg, st, &runs, full, now_ms)
+    }
+
+    /// Whether the workflow `wf` is known to have no `schedule:` trigger on
+    /// the default branch (FT-1428): then there is no run to be late for. One
+    /// read of its file, kept an hour ([`WF_REREAD_MS`]; a failed read
+    /// [`WF_RETRY_MS`]), at most [`WF_READS_PER_POLL`] a poll, and asked only
+    /// about a job that is bad, so a healthy job costs nothing. With the file
+    /// unread, unreadable or a path that is not a workflow path: `false`, and
+    /// the job is judged as before. The ETag makes a repeat read free.
+    fn schedule_removed(
+        &mut self,
+        http: &mut dyn Http,
+        cfg: &RepoCfg,
+        wfs: &WfList,
+        wf: &str,
+        now_ms: i64,
+    ) -> bool {
+        // every active workflow of this name (GitHub allows several): the job
+        // is dropped only when each of them is known to have no schedule
+        let active: Vec<&Wf> = wfs
+            .items
+            .iter()
+            .filter(|w| w.name == wf && w.state == "active")
+            .collect();
+        if active.is_empty() {
+            return false;
+        }
+        let mut all_off = true;
+        for w in active {
+            let Some(path) = workflow_file_path(&w.path) else {
+                return false;
+            };
+            let key = format!("{}\u{1f}{path}", cfg.repo);
+            let cached = self.triggers.get(&key).copied().filter(|(at, has)| {
+                let keep = if has.is_some() {
+                    WF_REREAD_MS
+                } else {
+                    WF_RETRY_MS
+                };
+                now_ms - at < keep
+            });
+            let has = match cached {
+                Some((_, has)) => has,
+                None => {
+                    if self.trigger_reads >= WF_READS_PER_POLL {
+                        return false;
+                    }
+                    self.trigger_reads += 1;
+                    let has = self
+                        .read_one(http, &cfg.contents_path(path), parse_workflow_file)
+                        .ok();
+                    self.triggers.insert(key, (now_ms, has));
+                    has
+                }
+            };
+            // unreadable: keep judging the job as before
+            if has != Some(false) {
+                all_off = false;
+                if has.is_none() {
+                    return false;
+                }
+            }
+        }
+        all_off
     }
 
     /// Read the merge state of the open pull requests older than a day, the
@@ -1695,6 +1903,7 @@ impl Periscope {
     /// a job already bad when PERISCOPE first reads it is told at once.
     fn derive_sched(
         &mut self,
+        http: &mut dyn Http,
         cfg: &RepoCfg,
         st: &RepoState,
         runs: &[Run],
@@ -1746,6 +1955,17 @@ impl Periscope {
             if standing == Standing::Silent
                 || (!inactive && now_ms - last_run_ms >= WORKFLOW_GONE_MS)
             {
+                // deleted or switched off while its ticket stood: say so once
+                if standing == Standing::Silent && self.sched.get(&key).is_some_and(|s| s.flagged) {
+                    let e = ev(
+                        last_run_ms,
+                        EventKind::SchedStopped {
+                            workflow: wf.to_string(),
+                            gone: true,
+                        },
+                    );
+                    push(self, e);
+                }
                 self.sched.remove(&key);
                 continue;
             }
@@ -1777,6 +1997,27 @@ impl Periscope {
                 since_ms = last_run_ms;
             }
             let flagged_now = bad_in_row >= SCHED_TICKET_AFTER || missing;
+            // a job that is bad, or told bad before, is asked whether its
+            // workflow still has a schedule: if not, nothing is late, the
+            // ticket (if any) is told once, and the job is not watched
+            if (flagged_now || prior.flagged)
+                && standing == Standing::Active
+                && self.schedule_removed(http, cfg, &wfs, wf, now_ms)
+            {
+                if prior.flagged {
+                    let e = ev(
+                        last_run_ms,
+                        EventKind::SchedStopped {
+                            workflow: wf.to_string(),
+                            gone: false,
+                        },
+                    );
+                    push(self, e);
+                }
+                self.sched.remove(&key);
+                present.pop();
+                continue;
+            }
             // stays told until it runs well again
             let flagged = flagged_now || (prior.flagged && green.is_none());
             let bad_url = newest_bad
@@ -1861,6 +2102,16 @@ impl Periscope {
             if standing == Standing::Silent
                 || (!inactive && now_ms - s.last_run_ms >= WORKFLOW_GONE_MS)
             {
+                if standing == Standing::Silent && s.flagged {
+                    let e = ev(
+                        s.last_run_ms,
+                        EventKind::SchedStopped {
+                            workflow: wf,
+                            gone: true,
+                        },
+                    );
+                    push(self, e);
+                }
                 self.sched.remove(&key);
                 continue;
             }
@@ -1869,11 +2120,28 @@ impl Periscope {
                     .wf_checked
                     .get(&key)
                     .is_some_and(|(t, ok)| *ok && now_ms - *t < 2 * WF_REREAD_MS);
-            if looked
+            let would_flag = looked
                 && s.bad_in_row == 0
                 && !s.missing
-                && (inactive || overdue(s.period_ms, s.last_run_ms, now_ms))
+                && (inactive || overdue(s.period_ms, s.last_run_ms, now_ms));
+            if (s.flagged || would_flag)
+                && standing == Standing::Active
+                && self.schedule_removed(http, cfg, &wfs, &wf, now_ms)
             {
+                if s.flagged {
+                    let e = ev(
+                        s.last_run_ms,
+                        EventKind::SchedStopped {
+                            workflow: wf,
+                            gone: false,
+                        },
+                    );
+                    push(self, e);
+                }
+                self.sched.remove(&key);
+                continue;
+            }
+            if would_flag {
                 s.missing = true;
                 s.since_ms = s.last_run_ms;
                 s.flagged = true;

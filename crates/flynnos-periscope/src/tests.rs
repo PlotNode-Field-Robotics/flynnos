@@ -2572,3 +2572,316 @@ fn the_brief_counts_writes_the_door_refuses_and_keeps_it_across_a_restart() {
             .is_none()
     );
 }
+
+// ---- FT-1428: a workflow with no schedule is not "missing" ----
+
+const WF_PATH: &str = ".github/workflows/nightly.yml";
+const WITH_SCHEDULE: &str = "name: nightly\non:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\njobs:\n  t:\n    runs-on: ubuntu-latest\n";
+const NO_SCHEDULE: &str = "name: nightly\non:\n  workflow_dispatch:\n# schedule:\n#   - cron: '0 3 * * *'\njobs:\n  t:\n    runs-on: ubuntu-latest\n";
+
+fn b64(text: &str) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in text.as_bytes().chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        if out.len().is_multiple_of(60) {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The file `WF_PATH` of `example/app` as GitHub's contents reply serves it.
+fn put_workflow_file(gh: &mut Fake, yaml: &str) {
+    let cfg = RepoCfg::new("example/app", "t");
+    gh.put(
+        cfg.contents_path(WF_PATH),
+        json!({"type": "file", "encoding": "base64", "content": b64(yaml)}).to_string(),
+    );
+}
+
+/// `example/app` with three old green nights of `nightly` (late by the 10th),
+/// the workflow listed as `state` with its file path, its file `yaml`.
+fn nightly_repo(state: &str, yaml: &str) -> Fake {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([]),
+        Value::Array(old_nightly("nightly", 1)),
+        json!([]),
+    );
+    set_nightly_listing(&mut gh, state);
+    put_workflow_file(&mut gh, yaml);
+    gh
+}
+
+fn set_nightly_listing(gh: &mut Fake, state: &str) {
+    let w = json!({"id": 100, "name": "nightly", "state": state, "path": WF_PATH});
+    gh.set_workflows("example/app", &[w], 1);
+}
+
+fn stopped(ev: &[Event]) -> Vec<String> {
+    ev.iter()
+        .filter(|e| matches!(e.kind, EventKind::SchedStopped { .. }))
+        .map(Event::line)
+        .collect()
+}
+
+#[test]
+fn the_yaml_search_finds_a_schedule_key_and_nothing_else() {
+    assert!(yaml_has_schedule(WITH_SCHEDULE));
+    assert!(!yaml_has_schedule(NO_SCHEDULE));
+    assert!(yaml_has_schedule(
+        "on: { schedule: [{cron: '0 3 * * *'}] }\n"
+    ));
+    assert!(yaml_has_schedule("on:\n  'schedule':\n    - cron: x\n"));
+    assert!(yaml_has_schedule(
+        "on:\n  schedule: # nightly\n    - cron: x\n"
+    ));
+    // a word in a name or a comment is not the trigger
+    // it leans to yes: the bare word anywhere outside a comment counts
+    assert!(yaml_has_schedule("on: schedule\n"));
+    assert!(yaml_has_schedule("on: [schedule]\n"));
+    assert!(yaml_has_schedule("on: [push, schedule]\n"));
+    assert!(yaml_has_schedule("on:\n  - push\n  - schedule\n"));
+    assert!(yaml_has_schedule("name: schedule helper\non: push\n"));
+    assert!(!yaml_has_schedule(
+        "on: push\njobs:\n  on_schedule:\n    steps: []\n"
+    ));
+    // a file that is not readable text says nothing either way
+    assert!(parse_workflow_file(&json!({"encoding": "none", "content": ""}).to_string()).is_err());
+    assert!(
+        parse_workflow_file(
+            &json!({"type": "file", "encoding": "base64", "content": ""}).to_string()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        parse_workflow_file(
+            &json!({"type": "file", "encoding": "base64", "content": b64(WITH_SCHEDULE)})
+                .to_string()
+        ),
+        Ok(true)
+    );
+    // only a workflow file path is ever asked for
+    assert!(workflow_file_path(WF_PATH).is_some());
+    for bad in [
+        "",
+        "README.md",
+        ".github/workflows/../../x.yml",
+        ".github/workflows/a b.yml",
+        ".github/workflows/x.yml?ref=other",
+        ".github/workflows/x.txt",
+    ] {
+        assert!(workflow_file_path(bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn a_workflow_whose_schedule_was_removed_is_not_called_missing() {
+    let now = ms("2026-01-10T12:00:00Z");
+    // the same late job: with a schedule it is missing, without one it is not
+    let mut gh = nightly_repo("active", WITH_SCHEDULE);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    assert_eq!(sched_kinds(&p.poll(&mut gh, now)).len(), 1);
+
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let ev = p.poll(&mut gh, now);
+    assert!(sched_kinds(&ev).is_empty(), "{ev:?}");
+    // never told bad, so no ticket and nothing to say on one
+    assert!(stopped(&ev).is_empty(), "{ev:?}");
+    let b = p.brief_section(0, now, None);
+    assert_eq!(b["scheduled_red"], json!([]));
+    assert_eq!(b["scheduled_watched"], 0);
+    // later polls stay quiet, and the file is read once an hour, not every poll
+    let reads = |gh: &Fake| gh.paths.iter().filter(|x| x.contains("/contents/")).count();
+    assert_eq!(reads(&gh), 1);
+    for k in 1..=5 {
+        let ev = p.poll(&mut gh, now + k * 60_000);
+        assert!(ev.is_empty(), "{ev:?}");
+    }
+    assert_eq!(reads(&gh), 1);
+    p.poll(&mut gh, now + WF_REREAD_MS + 60_000);
+    assert_eq!(reads(&gh), 2);
+}
+
+#[test]
+fn a_job_told_missing_then_losing_its_schedule_is_said_once_and_dropped() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let mut gh = nightly_repo("active", WITH_SCHEDULE);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    assert_eq!(sched_kinds(&p.poll(&mut gh, now)).len(), 1);
+    assert_eq!(p.brief_section(0, now, None)["scheduled_watched"], 1);
+    // the schedule is removed from the file on main
+    put_workflow_file(&mut gh, NO_SCHEDULE);
+    let later = now + WF_REREAD_MS + 60_000;
+    let ev = p.poll(&mut gh, later);
+    assert_eq!(stopped(&ev).len(), 1, "{ev:?}");
+    assert!(
+        stopped(&ev)[0].contains("no longer has a schedule; PERISCOPE stopped watching it"),
+        "{ev:?}"
+    );
+    assert!(sched_kinds(&ev).is_empty());
+    let b = p.brief_section(0, later, None);
+    assert_eq!(b["scheduled_red"], json!([]));
+    assert_eq!(b["scheduled_watched"], 0);
+    // said once: later polls add nothing
+    for k in 1..=3 {
+        let t = later + WF_REREAD_MS * k + 60_000;
+        assert!(p.poll(&mut gh, t).is_empty());
+    }
+}
+
+#[test]
+fn a_deleted_or_disabled_workflow_with_a_ticket_is_said_once_and_never_missing() {
+    let now = ms("2026-01-10T12:00:00Z");
+    for state in ["deleted", "disabled_manually", "disabled_fork"] {
+        let mut gh = nightly_repo("active", WITH_SCHEDULE);
+        let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+        assert_eq!(sched_kinds(&p.poll(&mut gh, now)).len(), 1, "{state}");
+        set_nightly_listing(&mut gh, state);
+        let later = now + WF_REREAD_MS + 60_000;
+        let ev = p.poll(&mut gh, later);
+        assert!(sched_kinds(&ev).is_empty(), "{state}: {ev:?}");
+        assert_eq!(stopped(&ev).len(), 1, "{state}: {ev:?}");
+        // gone, not "no schedule": a rename keeps the job scheduled
+        assert!(
+            stopped(&ev)[0].contains("no active workflow with this name any more"),
+            "{state}: {ev:?}"
+        );
+        assert!(!stopped(&ev)[0].contains("no longer has a schedule"));
+        assert!(matches!(
+            ev.iter()
+                .find(|e| matches!(e.kind, EventKind::SchedStopped { .. }))
+                .unwrap()
+                .kind,
+            EventKind::SchedStopped { gone: true, .. }
+        ));
+        let b = p.brief_section(0, later, None);
+        assert_eq!(b["scheduled_red"], json!([]), "{state}");
+        assert_eq!(b["scheduled_watched"], 0, "{state}");
+        assert!(
+            p.poll(&mut gh, later + WF_REREAD_MS + 60_000).is_empty(),
+            "{state}"
+        );
+    }
+    // one that was never told bad has no ticket: nothing is said at all
+    let mut gh = nightly_repo("deleted", WITH_SCHEDULE);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    assert!(p.poll(&mut gh, now).is_empty());
+}
+
+#[test]
+fn a_job_that_is_still_scheduled_and_late_is_still_missing() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let mut gh = nightly_repo("active", WITH_SCHEDULE);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let ev = p.poll(&mut gh, now);
+    assert_eq!(sched_kinds(&ev).len(), 1, "{ev:?}");
+    assert!(stopped(&ev).is_empty());
+    let b = p.brief_section(0, now, None);
+    assert_eq!(b["scheduled_red"][0]["kind"], "missing");
+    // the file cannot be read (404), is not a workflow path, or lacks the
+    // path: judged exactly as before
+    let mut gh = nightly_repo("active", WITH_SCHEDULE);
+    gh.pages
+        .remove(&RepoCfg::new("example/app", "t").contents_path(WF_PATH));
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    assert_eq!(sched_kinds(&p.poll(&mut gh, now)).len(), 1);
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    let w = json!({"id": 100, "name": "nightly", "state": "active", "path": "../x.yml"});
+    gh.set_workflows("example/app", &[w], 1);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    assert_eq!(sched_kinds(&p.poll(&mut gh, now)).len(), 1);
+    assert!(gh.paths.iter().all(|x| !x.contains("/contents/")));
+}
+
+#[test]
+fn a_red_job_that_lost_its_schedule_opens_nothing() {
+    // two bad nights in a row, then the schedule is removed: no ticket
+    let runs = vec![nightly(1, 8, "failure"), nightly(2, 9, "failure")];
+    let now = ms("2026-01-10T00:00:00Z");
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), Value::Array(runs), json!([]));
+    set_nightly_listing(&mut gh, "active");
+    put_workflow_file(&mut gh, NO_SCHEDULE);
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let ev = p.poll(&mut gh, now);
+    assert!(sched_kinds(&ev).is_empty(), "{ev:?}");
+    assert_eq!(p.brief_section(0, now, None)["scheduled_red"], json!([]));
+}
+
+#[test]
+fn two_workflows_with_one_name_are_dropped_only_when_neither_has_a_schedule() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let second = ".github/workflows/nightly-b.yml";
+    let run = |a: &str, b: Option<&str>| {
+        let mut gh = nightly_repo("active", a);
+        let ws = [
+            json!({"id": 100, "name": "nightly", "state": "active", "path": WF_PATH}),
+            json!({"id": 101, "name": "nightly", "state": "active", "path": second}),
+        ];
+        gh.set_workflows("example/app", &ws, 2);
+        if let Some(b) = b {
+            gh.put(
+                RepoCfg::new("example/app", "t").contents_path(second),
+                json!({"type": "file", "encoding": "base64", "content": b64(b)}).to_string(),
+            );
+        }
+        let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+        sched_kinds(&p.poll(&mut gh, now)).len()
+    };
+    // both off: dropped
+    assert_eq!(run(NO_SCHEDULE, Some(NO_SCHEDULE)), 0);
+    // one still scheduled: still judged (late, so missing)
+    assert_eq!(run(NO_SCHEDULE, Some(WITH_SCHEDULE)), 1);
+    assert_eq!(run(WITH_SCHEDULE, Some(NO_SCHEDULE)), 1);
+    // one cannot be read: judged as before
+    assert_eq!(run(NO_SCHEDULE, None), 1);
+}
+
+#[test]
+fn no_more_than_four_workflow_files_are_read_in_a_poll() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let cfg = RepoCfg::new("example/app", "t");
+    let mut gh = Fake::default();
+    let mut runs = Vec::new();
+    let mut ws = Vec::new();
+    for k in 0..6u64 {
+        let name = format!("job{k}");
+        runs.extend(old_nightly(&name, 10 * (k + 1)));
+        let path = format!(".github/workflows/job{k}.yml");
+        ws.push(json!({"id": 100 + k, "name": name, "state": "active", "path": path}));
+    }
+    gh.set("example/app", json!([]), Value::Array(runs), json!([]));
+    gh.set_workflows("example/app", &ws, 6);
+    for k in 0..6 {
+        gh.put(
+            cfg.contents_path(&format!(".github/workflows/job{k}.yml")),
+            json!({"type": "file", "encoding": "base64", "content": b64(NO_SCHEDULE)}).to_string(),
+        );
+    }
+    let reads = |gh: &Fake| gh.paths.iter().filter(|x| x.contains("/contents/")).count();
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    // six late jobs: four files are read, so four are dropped, two still stand
+    let ev = p.poll(&mut gh, now);
+    assert_eq!(reads(&gh), WF_READS_PER_POLL);
+    assert_eq!(sched_kinds(&ev).len(), 2, "{ev:?}");
+    // the next poll reads the other two (the four are kept an hour)
+    let ev = p.poll(&mut gh, now + 60_000);
+    assert_eq!(reads(&gh), 6);
+    // the two told missing a poll ago are now said to have no schedule
+    assert!(sched_kinds(&ev).is_empty(), "{ev:?}");
+    assert_eq!(stopped(&ev).len(), 2, "{ev:?}");
+    assert_eq!(p.brief_section(0, now, None)["scheduled_watched"], 0);
+}
