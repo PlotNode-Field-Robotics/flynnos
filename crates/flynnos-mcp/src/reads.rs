@@ -829,6 +829,21 @@ where
         for f in sel.iter().filter(|f| !known.contains(f)) {
             out.push(match near_field(f, &known) {
                 Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
+                // FT-953: several kinds are listed one by one, so a field is
+                // not claimed for a kind that lacks it
+                None if kinds.is_some_and(|k| k.len() > 1) => {
+                    let per: Vec<String> = kinds
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|kd| {
+                            let own = self.scoped_filter_keys(Some(std::slice::from_ref(kd)));
+                            let own: Vec<String> =
+                                own.into_iter().filter(|n| known.contains(n)).collect();
+                            format!("fields of {kd}: {}", own.join(", "))
+                        })
+                        .collect();
+                    format!("unknown field {f}: ignored; {}", per.join("; "))
+                }
                 None => {
                     let of = match kinds {
                         Some(k) if !k.is_empty() => format!("fields of {}", k.join(", ")),
