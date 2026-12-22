@@ -421,6 +421,7 @@ pub struct Packages {
     root: PathBuf,
     proc_root: PathBuf,
     interval: Duration,
+    facts: Option<crate::probe::Facts>,
     /// Where the standing facts last told are kept, so a restart does not
     /// tell them again (FT-1385).
     memory: Option<PathBuf>,
@@ -434,6 +435,7 @@ impl Packages {
             root,
             proc_root,
             interval,
+            facts: None,
             memory: None,
             first_poll: true,
         }
@@ -455,6 +457,15 @@ impl Packages {
         if let Some(p) = &self.memory {
             let _ = crate::util::write_atomic(p, format!("{key}\n{now_ms}\n").as_bytes(), 0o600);
         }
+    }
+
+    /// Also tell the check prober what each poll found (FT-1367), so the
+    /// `security_updates_pending` and `updates_pending` checks are answered
+    /// from this poll and never by running the package manager again.
+    #[must_use]
+    pub fn with_facts(mut self, facts: crate::probe::Facts) -> Packages {
+        self.facts = Some(facts);
+        self
     }
 
     fn at(&self, p: &str) -> PathBuf {
@@ -566,6 +577,12 @@ impl Poll for Packages {
                 }
             }
         };
+        if let Some(f) = &self.facts {
+            f.set("security", now_ms, pending.security);
+            if !pending.updates_unknown {
+                f.set("updates", now_ms, pending.updates);
+            }
+        }
         let reboot = self.reboot_required(mgr, t);
         let dpkg = mgr == Manager::Apt && self.dpkg_interrupted();
         let mut evs = events(device, now_ms, mgr, &pending, reboot, dpkg);

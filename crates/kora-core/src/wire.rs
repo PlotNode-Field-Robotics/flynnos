@@ -415,6 +415,12 @@ pub struct Heartbeat {
     /// Each collector by name (`journal`, `kmsg`, `docker`...).
     #[serde(default)]
     pub collectors: BTreeMap<String, CollectorState>,
+    /// The systemd units loaded on the device, so Kora's own plans keep a
+    /// restart step for a unit that exists (FT-1367). Absent from an old
+    /// Tentacle, and from a device without systemd: Kora then knows
+    /// nothing about its units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<crate::reality::UnitReport>,
 }
 
 impl Heartbeat {
@@ -434,6 +440,9 @@ impl Heartbeat {
         }
         if self.collectors.len() > MAX_FIELDS {
             return Err(Error::new(ctx(), "too many collectors"));
+        }
+        if let Some(u) = &self.units {
+            u.check().map_err(|m| Error::new(ctx(), m))?;
         }
         Ok(())
     }

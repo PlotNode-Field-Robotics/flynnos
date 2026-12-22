@@ -229,6 +229,7 @@ fn build_collectors(
     journal_cursor: Option<String>,
     kmsg_resume: Option<(String, u64)>,
     units: Option<UnitInventory>,
+    facts: crate::probe::Facts,
 ) -> Vec<(Box<dyn Collector>, u32)> {
     let c = &cfg.collectors;
     let kmsg_live = Arc::new(AtomicBool::new(false));
@@ -328,6 +329,7 @@ fn build_collectors(
                     cfg.proc_root.clone(),
                     secs(c.packages.interval_s, 6 * 3600),
                 )
+                .with_facts(facts)
                 .with_memory(state_dir.join("packages.facts")),
             )),
             c.packages.max_events_per_min,
@@ -631,6 +633,22 @@ pub fn run(opts: Options) -> Result<(), String> {
             i64::try_from(cfg.collectors.systemd.interval_s.unwrap_or(30).max(1)).unwrap_or(30);
         UnitInventory::new(((poll_s * 3 + 60).max(300)) * 1000)
     });
+    // FT-1367: answers to the confirm checks, read from this device. A Mac
+    // is never acted on and has no systemd or Docker to ask.
+    let facts = crate::probe::Facts::default();
+    let prober = (cfg.platform != crate::config::Platform::Macos).then(|| {
+        crate::probe::Prober::new(
+            crate::probe::ProbeCfg {
+                systemctl: cfg.collectors.systemd.systemctl.clone(),
+                docker_socket: PathBuf::from(&cfg.collectors.docker.socket),
+                root: PathBuf::from("/"),
+                proc_root: cfg.proc_root.clone(),
+                sys_root: cfg.sys_root.clone(),
+            },
+            facts.clone(),
+        )
+    });
+    let mut unit_reporter = units.clone().map(crate::unit_report::UnitReporter::new);
     let settings = Settings {
         device: cfg.device.clone(),
         roles: cfg.roles.clone(),
@@ -648,6 +666,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         units: units.clone(),
         update_marker: Some(crate::update_quiet::DEFAULT_MARKER.into()),
         unit_dirs: crate::update_quiet::default_unit_dirs(),
+        prober,
+        sys_root: Some("/sys".into()),
     };
     let mut pipeline = Pipeline::new(settings, started)?;
     let state_file = state_dir.join("pipeline.json");
@@ -750,7 +770,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let (tx, rx) = sync_channel::<Raw>(4096);
     let queue_full = Arc::new(AtomicU64::new(0));
-    let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units);
+    let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units, facts);
     let mut names = Vec::new();
     for (c, budget) in list {
         let name = c.name();
@@ -855,6 +875,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                 spool_depth: depth,
                 spool_dropped: dropped,
                 collectors: states.lock().map(|m| m.clone()).unwrap_or_default(),
+                units: unit_reporter.as_mut().and_then(|r| r.report(now)),
             };
             sinks.heartbeat(&hb, &hb_slot);
             notify.status(&format!(

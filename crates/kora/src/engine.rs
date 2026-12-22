@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planner::{PlanContext, Planner, PlannerState, Units};
+use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
     Cause, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V,
     WouldHave,
@@ -52,6 +53,9 @@ pub struct EngineCfg {
 struct Saved {
     #[serde(default)]
     planner: Option<PlannerState>,
+    /// The unit lists devices told her (FT-1367); they age by themselves.
+    #[serde(default)]
+    units: DeviceUnits,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -108,10 +112,10 @@ pub struct Engine {
     grouper: IncidentGrouper,
     maps: BTreeMap<String, DependencyMap>,
     empty: DependencyMap,
-    /// The units loaded on each device, when Kora has been told (FT-1354).
-    /// A device with no entry is `Units::Unknown`: Kora makes no unit step
-    /// for it.
-    units: BTreeMap<String, BTreeSet<String>>,
+    /// The units loaded on each device, when Kora has been told (FT-1354,
+    /// FT-1367). A device with no fresh list is `Units::Unknown`: Kora
+    /// makes no unit step for it.
+    units: DeviceUnits,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -203,11 +207,12 @@ impl Engine {
     /// Open the namespace: load what is on disk.
     pub fn open(cfg: EngineCfg, store: Store, planner: Planner) -> Engine {
         let mut planner = planner;
-        if let Some(Saved {
-            planner: Some(state),
-        }) = store.load_state::<Saved>()
-        {
-            let _ = planner.set_state(state);
+        let mut units = DeviceUnits::default();
+        if let Some(saved) = store.load_state::<Saved>() {
+            if let Some(state) = saved.planner {
+                let _ = planner.set_state(state);
+            }
+            units = saved.units;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -248,7 +253,7 @@ impl Engine {
             planner,
             maps: BTreeMap::new(),
             empty: DependencyMap::default(),
-            units: BTreeMap::new(),
+            units,
             incidents,
             cross: BTreeMap::new(),
             would_haves,
@@ -269,14 +274,25 @@ impl Engine {
     /// makes its own plans from its own list and Kora keeps those as they
     /// come).
     pub fn set_device_units(&mut self, device: &str, units: BTreeSet<String>) {
-        self.units.insert(device.to_string(), units);
+        self.units.set_fixed(device, units);
+    }
+
+    /// Take the unit report from a device's heartbeat (FT-1367). Only the
+    /// device's own heartbeat may be passed here.
+    pub fn take_unit_report(&mut self, device: &str, report: &UnitReport, now_ms: i64) {
+        self.units.apply(device, report, now_ms);
+    }
+
+    /// A device's heartbeat had no unit report (an old Tentacle, a device
+    /// without systemd, a rolled-back Tentacle): forget the list she held,
+    /// so it is `Unknown` again at once.
+    pub fn forget_device_units(&mut self, device: &str) {
+        self.units.forget(device);
     }
 
     /// What Kora knows about a device's units.
-    fn units_of(&self, device: &str) -> Units {
-        self.units
-            .get(device)
-            .map_or(Units::Unknown, |u| Units::Known(u.clone()))
+    fn units_of(&self, device: &str, now_ms: i64) -> Units {
+        self.units.units(device, now_ms)
     }
 
     /// Set a device's dependency map.
@@ -490,7 +506,9 @@ impl Engine {
         let ctx = PlanContext {
             now_ms,
             roles: map.roles_for(e),
-            units: self.units_of(&e.device),
+            units: self.units_of(&e.device, now_ms),
+            // the answers the device's own Tentacle gave, while fresh
+            checks: decode_checks(e.field(FIELD_CHECKS), now_ms),
             ..PlanContext::default()
         };
         let matching: Vec<String> = self
@@ -958,7 +976,7 @@ impl Engine {
         .with_field("interval_s", (interval_ms / 1000).to_string());
         let ctx = PlanContext {
             now_ms,
-            units: self.units_of(device),
+            units: self.units_of(device, now_ms),
             ..PlanContext::default()
         };
         let plans = if sleepy {
@@ -1184,6 +1202,7 @@ impl Engine {
         }
         let saved = Saved {
             planner: Some(self.planner.state().clone()),
+            units: self.units.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

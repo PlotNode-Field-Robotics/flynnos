@@ -13,7 +13,11 @@
 //!    that the key stays quiet until [`Planner::resolved`] is called;
 //! 4. the confirm checks are rendered and their results looked up in
 //!    [`PlanContext::checks`] (results the caller has not run show as
-//!    not run);
+//!    not run, and a check that could not be answered is never read as
+//!    yes). **When a check ran and failed, the problem is already gone**
+//!    (FT-1367): the plan holds one `record` step and no fix, says so in
+//!    its notes, and does not use up a try, so the same problem coming back
+//!    later gets its full set of tries;
 //! 5. the actions are the playbook's `pause` steps, then its `remedy`
 //!    steps (a `run_maintenance:<flow>` step expands into that flow), with
 //!    `{field}` placeholders filled from the event;
@@ -92,6 +96,19 @@ pub const FIELD_STOP_TIMEOUT: &str = "stop_timeout";
 /// The event field the Tentacle sets (`yes`) on an event about a service
 /// that a systemd timer starts (FT-1356).
 pub const FIELD_TIMER_JOB: &str = "timer_job";
+
+/// The event field the Tentacle sets (`yes`) on a kernel `USB disconnect`
+/// that came right after a clean unmount of a filesystem (FT-1367): the
+/// drive was taken off on purpose, so it did not drop. The Tentacle makes
+/// it from its own kernel log reads; a log line cannot set it.
+pub const FIELD_CLEAN_REMOVAL: &str = "clean_removal";
+
+/// Is this event a drive taken off in an orderly way (a USB disconnect that
+/// followed a clean unmount)? Only the `usb_drive_dropped` plan is quiet
+/// for it: it would pause the arr apps and fight a removal that was meant.
+pub fn orderly_removal(playbook_id: &str, e: &Event) -> bool {
+    playbook_id == "usb_drive_dropped" && e.field(FIELD_CLEAN_REMOVAL) == Some("yes")
+}
 
 /// How long after the installer started the update quiet lasts. The
 /// window ends by itself: a fault after it is reported as usual.
@@ -298,6 +315,9 @@ pub enum SuppressReason {
     /// A Tentacle update is going on and this is the noise it makes
     /// (FT-1356).
     Updating,
+    /// The drive was taken off in an orderly way: a clean unmount came
+    /// right before the USB disconnect (FT-1367).
+    OrderlyRemoval,
     /// Another playbook already has a plan for this unit that covers it: a
     /// unit in a restart loop is not restarted again (FT-1384).
     Superseded {
@@ -470,6 +490,14 @@ impl Planner {
                 });
                 continue;
             }
+            if orderly_removal(&pb.id, event) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::OrderlyRemoval,
+                });
+                continue;
+            }
             let max_tries = if changes_units(pb) && own_error_timer_job(event) {
                 pb.max_tries.min(1)
             } else {
@@ -505,6 +533,7 @@ impl Planner {
                 continue;
             }
             let tries = track.map_or(0, |t| t.tries);
+            let gone = gone_checks(pb, event, ctx);
             let escalated = tries >= max_tries;
             let next = tries.saturating_add(1);
             let plan = build_plan(
@@ -517,13 +546,16 @@ impl Planner {
                     attempt: next,
                     escalated,
                     max_tries,
+                    gone: gone.clone(),
                 },
             );
+            // a plan for a problem that is gone starts the cooldown but
+            // uses up no try
             self.state.tracks.insert(
                 tk,
                 Track {
                     last_ms: ctx.now_ms,
-                    tries: next,
+                    tries: if gone.is_empty() { next } else { tries },
                 },
             );
             let proven = pb
@@ -630,12 +662,53 @@ pub fn plan_key(pb: &Playbook, event: &Event) -> String {
     event.fingerprint.clone()
 }
 
+/// The confirm checks of a playbook for an event, rendered (`unit_failed:x.service`).
+/// A check whose arguments could not be filled in is left out.
+pub fn rendered_confirms(pb: &Playbook, event: &Event) -> Vec<String> {
+    pb.confirm
+        .iter()
+        .filter_map(|c| {
+            let (step, problems) = c.render(event);
+            problems.is_empty().then(|| step.to_string())
+        })
+        .collect()
+}
+
+/// The confirm checks, over all playbooks the event matches, that a caller
+/// would have to answer to plan for it: what a Tentacle should look up
+/// before the event goes out (FT-1367). No state change.
+pub fn confirm_checks_for(planner: &Planner, event: &Event, ctx: &PlanContext) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for pb in &planner.playbooks {
+        if pb.matcher.matches(event, &ctx.roles) {
+            for c in rendered_confirms(pb, event) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The confirm checks of `pb` that ran and failed: the problem is not there
+/// any more. A check that was not run or could not be answered is not in
+/// the list.
+fn gone_checks(pb: &Playbook, event: &Event, ctx: &PlanContext) -> Vec<String> {
+    rendered_confirms(pb, event)
+        .into_iter()
+        .filter(|c| ctx.checks.get(c) == Some(&false))
+        .collect()
+}
+
 /// Which try of a key a plan is.
 struct Try<'a> {
     key: &'a str,
     attempt: u32,
     escalated: bool,
     max_tries: u32,
+    /// Confirm checks that ran and failed: the problem is already gone.
+    gone: Vec<String>,
 }
 
 fn build_plan(
@@ -650,7 +723,10 @@ fn build_plan(
         attempt,
         escalated,
         max_tries,
+        ref gone,
     } = *t;
+    // a problem that is gone has no escalation either
+    let escalated = escalated && gone.is_empty();
     let mut blocked = Vec::new();
     let mut notes = Vec::new();
 
@@ -766,6 +842,14 @@ fn build_plan(
     }
     if escalated {
         notes.push(format!("tried {max_tries} times without a fix; escalating"));
+    }
+    if !gone.is_empty() {
+        // FT-1367: the problem went away before Kora looked. A record, no fix.
+        actions = vec![Step::new("record", &[pb.id.as_str()])];
+        notes.push(format!(
+            "already gone: {} no longer holds; nothing to fix, recorded only",
+            gone.join(", ")
+        ));
     }
 
     let id = hash::id(

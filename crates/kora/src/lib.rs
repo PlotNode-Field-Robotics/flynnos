@@ -47,6 +47,7 @@ pub mod http;
 pub mod lab;
 pub mod model;
 pub mod orders;
+pub mod plan_text;
 pub mod score;
 pub mod store;
 pub mod views;
@@ -585,7 +586,7 @@ impl Kora {
         if sig.len() != 64 || !batch::verify(&key, body, &sig) {
             return Reply::new(404, Value::Null);
         }
-        let b: batch::Batch = match serde_json::from_slice(body) {
+        let mut b: batch::Batch = match serde_json::from_slice(body) {
             Ok(b) => b,
             Err(_) => {
                 if lock(&self.inner).enrol.key_enrolled_anywhere(&key) {
@@ -607,6 +608,12 @@ impl Kora {
         }
         if !self.directory.device(&b.device).is_some_and(|d| d.ready) {
             return forbidden();
+        }
+        // FT-1367: check answers are a device's own word about itself. An
+        // event a watcher sends about another device never carries them.
+        let own = b.device.clone();
+        for e in b.events.iter_mut().filter(|e| e.device != own) {
+            e.fields.remove(kora_core::reality::FIELD_CHECKS);
         }
         let mut g = lock(&self.inner);
         let seen = g.enrol.standing(&b.device, &key, now_ms);
@@ -784,6 +791,12 @@ impl Kora {
                     silent: false,
                 },
             );
+            // the unit list the device told her, or none: then what she
+            // held is forgotten (FT-1367)
+            match &h.units {
+                Some(u) => g.real.take_unit_report(&b.device, u, now_ms),
+                None => g.real.forget_device_units(&b.device),
+            }
             if was_silent && let Some(id) = g.real.close_silence(&b.device, now_ms) {
                 self.log(
                     Level::Info,
@@ -1008,7 +1021,7 @@ impl Kora {
                     w.plan.playbook,
                     w.plan.id,
                     if acts.is_empty() {
-                        "no action".to_string()
+                        plan_text::no_action_text(&w.plan)
                     } else {
                         acts.join(", ")
                     }

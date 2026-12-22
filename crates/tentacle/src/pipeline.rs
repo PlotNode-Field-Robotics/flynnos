@@ -30,8 +30,10 @@ use std::path::PathBuf;
 use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_threshold};
 use kora_core::drain::Change;
 use kora_core::planner::{
-    FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, PlannerState, Units,
+    FIELD_CLEAN_REMOVAL, FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS,
+    PlannerState, Units, confirm_checks_for,
 };
+use kora_core::reality::{FIELD_CHECKS, encode_checks};
 use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
 use kora_core::{
     DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Severity, Source, WouldHave,
@@ -86,6 +88,14 @@ pub struct Settings {
     /// checks only the shape of a unit name. With one, a missing or stale
     /// list makes the planner leave every unit step out (FT-1354).
     pub units: Option<crate::collectors::systemd::UnitInventory>,
+    /// Answers the confirm checks of the playbooks an event matches, from
+    /// this device (FT-1367). `None` (a Mac, tests): no check is answered,
+    /// so every one reads as not run.
+    pub prober: Option<crate::probe::Prober>,
+    /// `/sys`: where an unmounted drive is traced to the USB port it hangs
+    /// on, so a clean unmount excuses only that port's disconnect
+    /// (FT-1367). `None`: no drive is traced and none is excused.
+    pub sys_root: Option<PathBuf>,
 }
 
 impl Settings {
@@ -104,6 +114,8 @@ impl Settings {
             update_marker: None,
             unit_dirs: Vec::new(),
             units: None,
+            prober: None,
+            sys_root: None,
         }
     }
 }
@@ -201,6 +213,10 @@ const TREND_REPEAT_MS: i64 = 6 * 3600 * 1000;
 /// Most fingerprints held for deduplication at once.
 pub const MAX_PENDING: usize = 4096;
 
+/// How long after a clean unmount a USB disconnect still counts as the
+/// drive being taken off in an orderly way.
+pub const CLEAN_REMOVAL_MS: i64 = 5 * 60 * 1000;
+
 /// Counters for the heartbeat and the logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -229,6 +245,9 @@ pub struct Pipeline {
     mem_low_said_ms: Option<i64>,
     /// Units whose stop just timed out, by unit, when (FT-1356).
     stop_timeouts: BTreeMap<String, i64>,
+    /// When clean unmounts were read in the kernel log, newest last
+    /// (FT-1367).
+    clean_unmounts: VecDeque<(i64, String)>,
     timers: crate::update_quiet::TimerJobs,
     /// Counters.
     pub stats: Stats,
@@ -269,6 +288,34 @@ pub fn strip_unit_prefix<'a>(msg: &'a str, unit: Option<&str>, ident: Option<&st
     msg
 }
 
+/// The USB port a block device hangs on (`1-2`, `1-2.3`), from its sysfs
+/// path, while it is still there. `None` for anything that is not on USB
+/// or cannot be traced.
+pub fn usb_port_of_block(sys_root: &std::path::Path, name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let real = std::fs::canonicalize(sys_root.join("class/block").join(name)).ok()?;
+    real.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .rfind(|c| {
+            let mut it = c.splitn(2, '-');
+            let (bus, rest) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            !bus.is_empty()
+                && bus.bytes().all(|b| b.is_ascii_digit())
+                && !rest.is_empty()
+                && rest
+                    .split('.')
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_string)
+}
+
 fn clean_id(s: &str) -> String {
     let c: String = s.chars().filter(|c| !c.is_control()).collect();
     crate::collectors::cut(&c, MAX_ID).to_string()
@@ -291,6 +338,7 @@ impl Pipeline {
             mem_low_run: 0,
             mem_low_said_ms: None,
             stop_timeouts: BTreeMap::new(),
+            clean_unmounts: VecDeque::new(),
             timers: crate::update_quiet::TimerJobs::new(s_dirs, std::time::Duration::from_secs(60)),
             stats: Stats::default(),
         })
@@ -382,6 +430,9 @@ impl Pipeline {
         // device's own; a log line cannot set them (they are written over).
         e.fields.remove(FIELD_UPDATE_STARTED_MS);
         e.fields.remove(FIELD_TIMER_JOB);
+        // FT-1367: the check answers are this device's own, made after
+        // this point; one that came in with a log line is not believed
+        e.fields.remove(FIELD_CHECKS);
         let tentacle_unit = e.unit.as_deref().is_some_and(|u| u.starts_with("tentacle"));
         if (tentacle_unit || e.message.contains("stalled"))
             && let Some(ms) = self
@@ -468,6 +519,7 @@ impl Pipeline {
             e.message = stripped.to_string();
         }
         self.mark_stop_timeout(&mut e, now_ms);
+        self.mark_clean_removal(&mut e, now_ms);
         let sample = e.fields.contains_key("sample");
         if sample {
             e.refresh_fingerprint();
@@ -525,6 +577,60 @@ impl Pipeline {
         }
     }
 
+    /// FT-1367: remember a clean unmount in the kernel log (ext4 and XFS say
+    /// so in their own words), and set `clean_removal=yes` on a `USB
+    /// disconnect` that follows one within [`CLEAN_REMOVAL_MS`]. A drive that
+    /// just vanishes prints no unmount line, so a real drop is never marked.
+    /// A log line cannot set the field itself: it is taken off first.
+    fn mark_clean_removal(&mut self, e: &mut Event, now_ms: i64) {
+        e.fields.remove(FIELD_CLEAN_REMOVAL);
+        // only the kernel's own words count: the kernel ring buffer, or a
+        // journal entry whose transport the journal itself says is the
+        // kernel. A syslog line any user can write (`logger -t kernel`)
+        // carries neither.
+        let kernel = e.source == Source::Kmsg
+            || (e.source == Source::Journal
+                && e.fields.get("transport").map(String::as_str) == Some("kernel"));
+        if !kernel {
+            return;
+        }
+        let m = e.message.to_ascii_lowercase();
+        if m.contains("unmounting filesystem") && (m.starts_with("ext4-fs") || m.starts_with("xfs"))
+        {
+            // which drive: the name in the first parentheses, traced to
+            // the USB port it hangs on while it is still there
+            let port = m
+                .split_once('(')
+                .and_then(|(_, r)| r.split_once(')'))
+                .map(|(n, _)| n.trim().to_string())
+                .and_then(|n| {
+                    self.s
+                        .sys_root
+                        .as_deref()
+                        .and_then(|root| usb_port_of_block(root, &n))
+                });
+            if let Some(port) = port {
+                self.clean_unmounts.push_back((now_ms, port));
+                while self.clean_unmounts.len() > 16 {
+                    self.clean_unmounts.pop_front();
+                }
+            }
+        } else if m.contains("usb disconnect")
+            && let Some(gone) = m
+                .strip_prefix("usb ")
+                .and_then(|r| r.split(':').next())
+                .map(str::trim)
+            && self.clean_unmounts.iter().any(|(t, port)| {
+                now_ms >= *t
+                    && now_ms - *t <= CLEAN_REMOVAL_MS
+                    && (port == gone || port.starts_with(&format!("{gone}.")))
+            })
+        {
+            e.fields
+                .insert(FIELD_CLEAN_REMOVAL.to_string(), "yes".to_string());
+        }
+    }
+
     /// Deduplicate, then emit.
     fn admit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {
         // findings made here (new template, trend) are stamped too
@@ -576,25 +682,65 @@ impl Pipeline {
         let mut summary = p.first;
         summary.count = p.repeats;
         summary.time_ms = p.first_repeat_ms;
+        let checks = self.answer_checks(&mut summary, now_ms);
         outs.push(Out::Event(summary.clone()));
-        self.plan(&summary, now_ms, outs);
+        self.plan(&summary, now_ms, &checks, outs);
     }
 
     fn emit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {
         self.stamp(&mut e);
+        let checks = self.answer_checks(&mut e, now_ms);
         outs.push(Out::Event(e.clone()));
-        self.plan(&e, now_ms, outs);
+        self.plan(&e, now_ms, &checks, outs);
     }
 
-    fn plan(&mut self, e: &Event, now_ms: i64, outs: &mut Vec<Out>) {
+    fn roles_of(&self, e: &Event) -> BTreeSet<String> {
+        let mut roles = self.s.roles.clone();
+        roles.extend(self.s.deps.roles_for(e));
+        roles
+    }
+
+    /// FT-1367: answer, from this device, the confirm checks of the
+    /// playbooks the event matches, and stamp the answers on the event
+    /// ([`FIELD_CHECKS`]) so Kora's plan sees them too. A check that cannot
+    /// be answered is left out (read as not run, never as yes).
+    fn answer_checks(&self, e: &mut Event, now_ms: i64) -> BTreeMap<String, bool> {
+        e.fields.remove(FIELD_CHECKS);
+        let Some(prober) = &self.s.prober else {
+            return BTreeMap::new();
+        };
+        let ctx = PlanContext {
+            now_ms,
+            roles: self.roles_of(e),
+            ..PlanContext::default()
+        };
+        let wanted = confirm_checks_for(&self.planner, e, &ctx);
+        if wanted.is_empty() {
+            return BTreeMap::new();
+        }
+        let answers = prober.answers(&wanted, now_ms);
+        if !answers.is_empty() {
+            e.fields
+                .insert(FIELD_CHECKS.to_string(), encode_checks(now_ms, &answers));
+        }
+        answers.into_iter().collect()
+    }
+
+    fn plan(
+        &mut self,
+        e: &Event,
+        now_ms: i64,
+        checks: &BTreeMap<String, bool>,
+        outs: &mut Vec<Out>,
+    ) {
         if self.s.mode != RunMode::Warn {
             return;
         }
-        let mut roles = self.s.roles.clone();
-        roles.extend(self.s.deps.roles_for(e));
+        let roles = self.roles_of(e);
         let ctx = PlanContext {
             now_ms,
             roles,
+            checks: checks.clone(),
             units: self
                 .s
                 .units
