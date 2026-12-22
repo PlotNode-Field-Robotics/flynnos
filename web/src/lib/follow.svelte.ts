@@ -10,7 +10,10 @@
 //   tab);
 // - the path passes followAllowed (the twin of the server's allowlist);
 // - it is not on a page it must not be moved from (sign-in, enrol, security,
-//   or an address that is not a screen, such as a future approval page);
+//   approval, the extension's authorize tap, or an address that is not a
+//   screen): there the show is dropped;
+// - it is on a screen a show may move it from (MOVABLE_FROM); on any other
+//   screen the marker offers "Open" instead;
 // - nothing is mid-edit: no sheet or dialog open, no form field focused, no
 //   text typed in a text box (the Capture box, a hand-off note). Then the tab
 //   stays and the marker offers "Open" instead.
@@ -18,7 +21,7 @@
 // replay a reconnecting stream gets does not move it again.
 
 import { followAllowed, nameOf } from './followAllowed';
-import { goTo, here, pushHere, route, type ViewId } from './router.svelte';
+import { goTo, here, pushHere, route, screenOf, type ViewId } from './router.svelte';
 import { status } from './status.svelte';
 import type { ShowNotice } from './types';
 
@@ -28,8 +31,10 @@ const CHANNEL = 'flynn-follow';
 /** How many show seqs the device remembers as handled. */
 const SEEN_CAP = 20;
 
-/** Screens a show may move a tab away from (never sign-in, enrol, security or an unknown address). */
+/** Screens a show may move a tab away from; other screens are offered "Open". */
 const MOVABLE_FROM: readonly ViewId[] = ['home', 'search', 'capture', 'assets', 'more', 'github', 'item', 'views'];
+/** Screens where a show is dropped: no move and no offer (nor on an unknown address). */
+const NEVER_ON: readonly ViewId[] = ['signin', 'enrol', 'security', 'approve', 'ext-authorize'];
 /** Input types that hold typed text (a draft that a move would lose). */
 const TEXT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'number', 'password']);
 
@@ -53,7 +58,7 @@ class Follow {
   active = $state(true);
   /** The last show that moved this tab, and the screen it landed on. */
   shown = $state<(Shown & { at: string }) | null>(null);
-  /** A show that came while something was mid-edit: offered, not followed. */
+  /** A show that was not followed (mid-edit, or a screen it does not move from): offered. */
   pending = $state<Shown | null>(null);
   /**
    * Counts the times the address changed under the screen: a show's move, or
@@ -179,8 +184,8 @@ export function onShow(n: ShowNotice) {
   }
   // a page Flynn must not be moved from (Security, anything unknown): no move and
   // no offer either, so nothing appears there at a moment Claude picks
-  if (!MOVABLE_FROM.includes(route.view as ViewId)) return;
-  if (midEdit()) {
+  if (!screenOf(route.view) || NEVER_ON.includes(route.view as ViewId)) return;
+  if (!MOVABLE_FROM.includes(route.view as ViewId) || midEdit()) {
     follow.pending = to;
     return;
   }
