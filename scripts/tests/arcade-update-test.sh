@@ -258,13 +258,13 @@ case "$url" in
     case "$name" in
       health) echo '{"ok":true}' ;;
       build) printf '{"server":"%s","web":"%s"}\n' "$("$BOX/running" version)" "$(basename "$(readlink "$WEB_ROOT/current")")" ;;
-      build.json) cat "$WEB_ROOT/current/build.json" ;;
+      build.json) if [ -n "${BAD_WEB:-}" ] && [[ $(readlink "$WEB_ROOT/current") = *bbbbbbb* ]]; then exit 7; fi; cat "$WEB_ROOT/current/build.json" ;;
     esac ;;
   *) cp "$BOX/rel/$name" "$out" ;;
 esac
 EOF
 # KILL_AT_RESTART: the updater gets this signal as the restart begins; a build
-# whose text says HANG never gets ready
+# whose text says HANG never gets ready. CADDY_DIES: Caddy goes down at the restart
 cat > "$x/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$STUB_LOG"
@@ -276,6 +276,7 @@ case "$*" in
   "restart flynnosd")
     if [ -n "${KILL_AT_RESTART:-}" ]; then kill "-$KILL_AT_RESTART" "$(cat "$BOX/pid")"; exit 1; fi
     cp "$BIN_DIR/flynnosd" "$BOX/running.new" && mv "$BOX/running.new" "$BOX/running"
+    [ -z "${CADDY_DIES:-}" ] || touch "$BOX/caddy-down"
     ! grep -q HANG "$BOX/running" || exec /usr/bin/sleep 60
     "$BOX/running" health ;;
   "reset-failed flynnosd") ;;
@@ -428,6 +429,16 @@ is_new "power cut"
 says "power cut" 'finished an interrupted update'
 [ ! -e "$x/state/arcade-failed" ] || no "power cut: a healthy build was listed"
 
+# FT-1614: cut off after the build was proven healthy, before it was recorded:
+# the next run records it and does not install it again
+box ok
+up FAIL='tee */arcade-build' && no "not recorded: exit 0"
+[ -e "$x/state/arcade-pending" ] || no "not recorded: no pending file"
+up || no "not recorded: the next run failed: $(cat "$x/out")"
+is_new "not recorded"
+grep -q 'restart flynnosd' "$x/log" && no "not recorded: it was installed again"
+grep -q 'flynnosd 1' "$x/bin/flynnosd.prev" || no "not recorded: .prev is not the old one"
+
 # FT-1615: a broken box takes the newer build, and says how it started
 box sick
 echo "last good one" > "$x/bin/flynnosd.prev"
@@ -456,12 +467,29 @@ is_new "both broken, newer build"
 
 # FT-1615: only Caddy was down: the good build is rolled back, not blamed for good
 box ok
+echo "last good one" > "$x/bin/flynnosd.prev"
 touch "$x/caddy-down"
 up && no "Caddy down: exit 0"
 is_old "Caddy down"
+[ "$(cat "$x/bin/flynnosd.prev")" = "last good one" ] || no "Caddy down: the last good .prev was overwritten"
 rm "$x/caddy-down"
 up || no "Caddy back: exit $? $(cat "$x/out")"
 is_new "Caddy back"
+# Caddy breaks during the update and stays down: not blamed on the build for good
+box ok
+up CADDY_DIES=1 && no "Caddy dies: exit 0"
+is_old "Caddy dies"
+grep -q '^bbbbbbb [^ ]* unhealthy-box:' "$x/state/arcade-failed" || no "Caddy dies: listed as $(cat "$x/state/arcade-failed")"
+rm "$x/caddy-down"
+up || no "Caddy dies, then back: exit $? $(cat "$x/out")"
+is_new "Caddy dies, then back"
+# only the new web build is broken: that one is listed for good
+box ok
+up BAD_WEB=1 && no "bad web build: exit 0"
+is_old "bad web build"
+grep -q '^bbbbbbb [^ ]* rolled back:' "$x/state/arcade-failed" || no "bad web build: not listed for good"
+up BAD_WEB=1 || no "bad web build: the next run failed"
+grep -q 'restart flynnosd' "$x/log" && no "bad web build: it was tried again"
 
 # somebody stopped flynnosd (restoring the data): nothing starts it
 box ok

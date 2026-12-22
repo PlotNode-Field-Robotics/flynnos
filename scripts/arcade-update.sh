@@ -50,7 +50,8 @@
 # written to STATE_DIR/arcade-failed and is never tried again by itself; a
 # newer build is. FORCE=1, or deleting its line, tries it again by hand.
 # Two kinds of line do not blame the build for good: "interrupted:" (tried once
-# more) and "unhealthy-box:" (tried once more when the install is healthy again).
+# more) and "unhealthy-box:" (the install was unhealthy before the update, or the
+# Portal stayed down after the rollback: tried again when the install is healthy).
 #
 # While files are being replaced, STATE_DIR/arcade-pending says so (what is
 # going in and how to undo it). It goes away only when the new build is proven
@@ -420,6 +421,7 @@ p_lib=0      # 1: libpdfium.so has a copy too
 p_web=""     # what `current` named (none: there was no link; empty: the web app is not part of this)
 p_placed=0   # 1: every new file is in place
 p_listed=0   # 1: undoing has begun
+p_done=0     # 1: proven healthy, only the bookkeeping is left
 write_pending() { # on disk, copies included, before the first file is replaced
   printf '%s\n' "sha=$p_sha" "epoch=$p_epoch" "ver=$p_ver" "web_id=$p_web_id" "undo=$p_undo" \
     "saved=$p_saved" "fresh=$p_fresh" "lib=$p_lib" "web=$p_web" | sudo tee "$PENDING.new" > /dev/null
@@ -432,15 +434,19 @@ read_pending() {
     case "$k" in
       sha) p_sha=$v ;; epoch) p_epoch=$v ;; ver) p_ver=$v ;; web_id) p_web_id=$v ;; undo) p_undo=$v ;;
       saved) p_saved=$v ;; fresh) p_fresh=$v ;; lib) p_lib=$v ;; web) p_web=$v ;;
-      placed) p_placed=$v ;; listed) p_listed=$v ;;
+      placed) p_placed=$v ;; listed) p_listed=$v ;; done) p_done=$v ;;
     esac
   done < "$PENDING"
 }
 commit_update() { # the new build is proven healthy: nothing to undo from here on
   installing=0
+  # $PENDING goes last: a cut before that is finished by the next run, so the
+  # build is never installed a second time (over the .prev copies)
+  echo "done=1" | sudo tee -a "$PENDING" > /dev/null
+  sudo sync
+  printf '%s %s\n' "$p_sha" "$p_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
   sudo sync
   sudo rm -f "$PENDING"
-  printf '%s %s\n' "$p_sha" "$p_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
 }
 put_back() { # $1 = folder, $2 = file
   # a full disk has no room for a copy: then the kept file itself is linked in
@@ -484,6 +490,15 @@ undo_update() { # $1 = why, for the failed list
     rollback_ok=1
   fi
   restart_helpers
+  # the Portal does not answer with the previous build either: it broke during
+  # the update, so this build is tried again when the box is healthy
+  case "$1" in
+    "rolled back:"*)
+      if [ "$rollback_ok" = 1 ] && [ "$undo_bad" = 0 ] && ! wait_for portal_ok "$(current_web_id)" ""; then
+        err "the Portal through Caddy ($PORTAL_URL) does not answer with the previous build either"
+        sudo sed -i "s/^\($p_sha [^ ]*\) rolled back:.*/\1 unhealthy-box: the Portal through Caddy broke during the update/" "$FAILED"
+      fi ;;
+  esac
   sudo sync
   if [ "$undo_bad" = 1 ]; then
     err "The rollback is not complete (see above); the next run tries again"
@@ -509,8 +524,8 @@ if [ -e "$PENDING" ]; then
   [ -n "$p_sha" ] || die "$PENDING cannot be read; check the installed files, then delete it"
   err "the update to $p_sha was interrupted"
   settle
-  if [ "$p_placed" = 1 ] && [ "$p_listed" != 1 ] && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" \
-    && wait_for portal_ok "$p_web_id" "$p_ver"; then
+  if [ "$p_done" = 1 ] || { [ "$p_placed" = 1 ] && [ "$p_listed" != 1 ] \
+    && wait_for check_up "$BIN_DIR/flynnosd" "$p_ver" && wait_for portal_ok "$p_web_id" "$p_ver"; }; then
     commit_update
     say "It is complete and healthy: build $p_sha stays"
     journal "installed $p_sha (flynnosd $p_ver): finished an interrupted update"
@@ -733,7 +748,8 @@ fi
 CORE="flynnosd flynnos-mcp"
 have_current=1
 for b in $CORE; do [ -f "$BIN_DIR/$b" ] || have_current=0; done
-if [ "$have_current" = 1 ] && ! { plain_ok && running_is "$BIN_DIR/flynnosd"; }; then
+# (sick: a check at the start of this run failed, the Portal through Caddy included)
+if [ "$have_current" = 1 ] && { [ "$sick" = 1 ] || ! { plain_ok && running_is "$BIN_DIR/flynnosd"; }; }; then
   err "note: the current install is not healthy, so $BIN_DIR/*.prev is left as it was"
   p_undo=undo
   sick=1
@@ -791,7 +807,7 @@ else
   if [ "$sick" = 1 ]; then
     undo_update "unhealthy-box: it did not come up, but the install was not healthy before it either"
   else
-    undo_update "rolled back: it did not come up (local or through Caddy); not retried"
+    undo_update "rolled back: it did not come up (local or through Caddy)"
   fi
   exit 1
 fi
