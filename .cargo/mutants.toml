@@ -114,6 +114,10 @@ exclude_re = [
     # the restart point to the start of the same multi-byte character; a name
     # that begins on it would need 129 or more characters, over the 128 limit.
     'scrub\.rs:935:28: replace \+= with -= ',
+    # forget_seen (FT-1405): `if n > 0 { replace; gone += n }` against `n >= 0`.
+    # With n == 0 the replace returns the same text and `gone += 0`, so the
+    # result is identical. No line number: the name is enough.
+    'scrub\.rs:\d+:\d+: replace > with >= in forget_seen$',
     # ---- crates/kora-core/src/drain.rs (FT-1170) ----
     # Drain::tokenize: `toks.len() > max` against `>=`; at exactly `max` the
     # split-off last token is the same token that is pushed back, so the
