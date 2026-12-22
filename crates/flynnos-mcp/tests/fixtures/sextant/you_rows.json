@@ -62,6 +62,7 @@
       "kind": "handoff",
       "fields": {
        "objective": "Wire the sub-panel",
+       "remaining": ["the next step"],
        "receiver": "code"
       }
      }
@@ -106,6 +107,7 @@
       "kind": "handoff",
       "fields": {
        "objective": "Finish the load table",
+       "remaining": ["the next step"],
        "receiver": "desk-a"
       }
      },
@@ -114,6 +116,7 @@
       "kind": "handoff",
       "fields": {
        "objective": "Anyone may check the shed lights",
+       "remaining": ["the next step"],
        "receiver": "any"
       }
      }

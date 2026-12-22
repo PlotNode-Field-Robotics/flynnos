@@ -2,7 +2,7 @@
 id: handoff
 kind: item-kind
 summary: A note from one session to the next saying what to do, what is settled, what is left and what must hold
-spec_hash: 9bf57a9b4e1251fe
+spec_hash: 3b25808835df32ab
 ---
 
 # handoff
@@ -15,14 +15,14 @@ A handoff (`CP-n`, the same counter as checkpoints) is a note from one session t
 |---|---|
 | `objective` | Required. What the next session is to do, up to 300 characters. |
 | `established` | What is settled: up to 20 texts of at most 200 characters |
-| `remaining` | What is left: up to 20 texts |
+| `remaining` | Required. What is left: up to 20 texts of at most 200 characters |
 | `constraints` | What must hold: up to 20 texts |
 | `claim` | The claim the work is under, up to 20 characters |
 | `worktree` | Where the code is, up to 200 characters |
 | `branch` | The branch, up to 120 characters |
 | `cursor` | The marker to wake from, a whole number |
 | `card_hash` | The orientation card it was written under, up to 16 characters |
-| `receiver` | Who it is for: `desk-a`, `code`, `next-chat` or `any`, up to 80 characters |
+| `receiver` | Required. Who it is for: `desk-a`, `code`, `next-chat` or `any`, up to 80 characters |
 | `state` | `open` (the default), `accepted` or `expired` |
 | `accepted_by` | The session that took it, up to 48 characters. `accept_handoff` sets it. |
 

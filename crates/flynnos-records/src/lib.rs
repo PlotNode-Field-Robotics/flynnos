@@ -412,6 +412,9 @@ pub fn is_media_player(s: &str) -> bool {
 /// When to write a status update, as `@kinds` says it.
 const STATUS_UPDATE_USE: &str = "When Flynn says \"update status\", write one covering what was done since the newest (brief: status_updates)";
 
+/// What `@kinds` says about a person (FT-974).
+const PERSON_USE: &str = "full_name and private_notes are masked to agents on every read, even the agent that wrote them, and find text does not search them: write-only for agents. Look a person up by id or by relation, and ask Flynn for the rest";
+
 /// What `@kinds` says about a note.
 const NOTE_USE: &str = "author is set by the server (flynn or the agent); an agent writing for Flynn sets for: flynn; an agent never changes the title or body of Flynn's note (RL-18)";
 
@@ -607,13 +610,21 @@ impl Schema for RecordSchema {
         false
     }
     /// A rejected or withdrawn decision counts as closed in a read's state;
-    /// a decided one is in force and stays open (FT-904).
+    /// a decided one is in force and stays open (FT-904). An open loop whose
+    /// own `state` is closed or handed_back is closed too, so
+    /// `find state:open` leaves it out (FT-1211).
     fn settled(&self, it: &ItemState) -> bool {
-        it.kind == DECISION
-            && matches!(
+        match it.kind.as_str() {
+            DECISION => matches!(
                 it.fields.get("status").and_then(Value::as_str),
                 Some("rejected" | "withdrawn")
-            )
+            ),
+            OPEN_LOOP => matches!(
+                it.fields.get("state").and_then(Value::as_str),
+                Some("closed" | "handed_back")
+            ),
+            _ => false,
+        }
     }
     /// The records' own rows of `@kinds`; the registry joins them to the
     /// ticket rows.
@@ -637,6 +648,9 @@ impl Schema for RecordSchema {
                 if k.name == STATUS_UPDATE {
                     row["use"] = json!(STATUS_UPDATE_USE);
                 }
+                if k.name == PERSON {
+                    row["use"] = json!(PERSON_USE);
+                }
                 if k.name == NOTE {
                     row["computed"] = json!(["author"]);
                     row["use"] = json!(NOTE_USE);
@@ -648,7 +662,7 @@ impl Schema for RecordSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N (a handoff: objective*, established/remaining/constraints as lists of strings, claim, worktree, branch, cursor, receiver, state; link it to its ticket with references), mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), note NT-N (title, body*, tags, pinned, archived, for, label, source; author is the server's; an agent never edits Flynn's title or body), status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N (a handoff: objective*, remaining*/receiver*, established/constraints as lists of strings, claim, worktree, branch, cursor, state; link it to its ticket with references), mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), note NT-N (title, body*, tags, pinned, archived, for, label, source; author is the server's; an agent never edits Flynn's title or body), status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
             self.name()
         )
     }

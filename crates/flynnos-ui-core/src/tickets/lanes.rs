@@ -344,6 +344,12 @@ impl State {
             .filter(|(_, g)| *g == group)
             .map(|(s, _)| *s)
             .collect();
+        // FT-1164: a task has review beside doing, but a drag or a move key
+        // into In progress means doing, as it always has; review is picked
+        // in the status editor
+        if t.row.kind == "task" && group == Group::Active && options.contains(&"doing") {
+            return self.status_move(t, "doing");
+        }
         match options.as_slice() {
             [] => self.refuse(format!("a {} has no {} status", t.row.kind, group.as_str())),
             [one] => self.status_move(t, one),

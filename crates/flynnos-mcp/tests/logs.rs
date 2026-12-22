@@ -284,6 +284,11 @@ fn get_at_logs_counts_per_source_and_level() {
     let r = &sc["items"][0]["fields"];
     assert_eq!(r["unacked"], 1);
     assert_eq!(r["lines"], json!({"info": 2, "error": 1}));
+    // FT-953: lines and retained are told apart
+    assert!(
+        r["lines_note"].as_str().unwrap().contains("retained"),
+        "{r}"
+    );
     let tron = r["sources"]
         .as_array()
         .unwrap()

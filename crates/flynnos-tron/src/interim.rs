@@ -1974,6 +1974,38 @@ where
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
+            // FT-1245: a for_each template of a close, reopen or update takes
+            // the reason (one for the whole for_each) and the note (one comment
+            // per value), as the plain op does
+            let mut template_note: Option<Value> = None;
+            let o_has_reason = op.get("reason").is_some();
+            if op.get("op").and_then(Value::as_str) == Some("for_each")
+                && let Some(o) = op.as_object_mut()
+                && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
+            {
+                let reason = t.remove("reason");
+                if reason.is_some() && o_has_reason {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/template/reason"),
+                            "invalid_argument",
+                            "the for_each has a reason already, and a template reason would be dropped",
+                        )
+                        .fix("give the reason once: on the for_each, or in the template"),
+                    );
+                }
+                if matches!(
+                    t.get("op").and_then(Value::as_str),
+                    Some("close" | "reopen" | "update")
+                ) {
+                    template_note = t.remove("note");
+                }
+                if let Some(r) = reason
+                    && !o.contains_key("reason")
+                {
+                    o.insert("reason".into(), r);
+                }
+            }
             if let Some(o) = op.as_object_mut()
                 && let Some(r) = o.remove("reason")
             {
@@ -2068,6 +2100,75 @@ where
                                     p.message = p.message.replacen("body", "note", 1);
                                 }
                                 problems.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(note) = template_note {
+                // {prev} (the handle of the copy before) has no meaning in a
+                // comment: refuse it, never turn it into empty text
+                if note.as_str().is_some_and(|n| {
+                    n.match_indices("{prev}")
+                        .any(|(i, _)| !n[..i].ends_with('{'))
+                }) {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/template/note"),
+                            "invalid_argument",
+                            "{prev} is not available in a note: a note is a comment, and the copy before has no handle there",
+                        )
+                        .fix("use {i} or {value} in the note, or write {{prev}} for the literal text"),
+                    );
+                    continue;
+                }
+                let tmpl_id = op
+                    .get("template")
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let values = op
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let np = format!("{path}/template/note");
+                match tmpl_id {
+                    None => problems.push(
+                        Problem::new(
+                            np,
+                            "invalid_argument",
+                            "note goes on a close or update of one item by id",
+                        )
+                        .fix("send one comment op per item beside the ops instead"),
+                    ),
+                    Some(tid) if tid.starts_with('$') => problems.push(Problem::new(
+                        np,
+                        "invalid_argument",
+                        "note on a template of an item made in this plan: it has no id to comment on until the apply",
+                    )),
+                    Some(tid) => {
+                        for (k, val) in values.iter().enumerate() {
+                            let sval = match val {
+                                Value::String(s) => s.clone(),
+                                Value::Number(n) => n.to_string(),
+                                _ => continue, // the planner names a bad value
+                            };
+                            let id = flynnos_items::plan::subst_template(&Value::String(tid.clone()), k + 1, &sval);
+                            let body = flynnos_items::plan::subst_template(&note, k + 1, &sval);
+                            let c = json!({"op": "comment", "id": id, "body": body});
+                            match self.comment_op(&c, &path) {
+                                Ok(c) => {
+                                    comments.push(c);
+                                    comment_paths.push(np.clone());
+                                }
+                                Err(mut p) => {
+                                    if p.path.ends_with("/body") {
+                                        p.path = np.clone();
+                                        p.message = p.message.replacen("body", "note", 1);
+                                    }
+                                    problems.push(p);
+                                }
                             }
                         }
                     }

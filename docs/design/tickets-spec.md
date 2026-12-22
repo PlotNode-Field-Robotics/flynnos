@@ -146,7 +146,7 @@ Groups: `backlog`, `todo`, `active`, `waiting`, `done`, `canceled`. `close` move
 | Kind | Statuses (group) | Extra fields |
 |---|---|---|
 | `idea` | new(backlog), exploring(active), parked(waiting), promoted(done), dropped(canceled) | none (F-011 #1); can't have children |
-| `task` | backlog, todo, doing(active), waiting, done, canceled | none |
+| `task` | backlog, todo, doing(active), review(active), waiting, done, canceled | none |
 | `chore` | todo, doing(active), done, skipped(canceled) | none |
 | `errand` | todo, done, canceled | none |
 | `maintenance` | todo, scheduled(todo), doing(active), waiting_parts(waiting), done, skipped(canceled) | `parts` TextList, `cost` Money; requires `about` → asset |
@@ -236,7 +236,7 @@ Imports create assets with `confirm=unconfirmed`, hidden from default finds (`st
 - **Limits:** 512 MiB per blob, store quota in config; over the limit is `payload_too_large`.
 - **Upload paths:** a local path (stdio agents, only under configured roots), base64 ≤1 MiB inline, or `POST /blobs` on the HTTP transport (web view, phone). URL fetch comes later (needs an HTTP client).
 - **Derivatives**, keyed `(hash, deriver, version)`, made by a separate worker process with time and memory limits: image thumbnail (EXIF stripped; GPS dropped unless the owner turns it on per item), PDF page count + text + first-page render, archive manifest from the central directory or tar headers only. Archive guards: entry cap 10,000, total uncompressed cap 4 GiB, ratio cap 100, no nested expansion, refuse `..`, absolute paths, symlinks and overlapping entries.
-- **Reads:** `get` returns `{blob, filename, mime, size, caption, preview?}` and a `resource_link` `flynn://blob/sha256:…`; the bytes come through MCP `resources/read` on that URI (F-036 #3, **pending #222**: a template `flynn://blob/sha256:{hash}`, read scope, at most 8 MiB, checked against the hash); image bytes only with `view=full` or `show`; always a text line too.
+- **Reads:** `get` returns `{blob, filename, mime, size, caption, preview?}` and one MCP `resource_link` content block `flynn://blob/sha256:…` per file (the row names the hash once, in `blob`; FT-1050); the bytes come through MCP `resources/read` on that URI (F-036 #3, **pending #222**: a template `flynn://blob/sha256:{hash}`, read scope, at most 8 MiB, checked against the hash); image bytes only with `view=full` or `show`; always a text line too.
 
 ## 7. Recurrence (`flynnos-recur`, WP-7)
 

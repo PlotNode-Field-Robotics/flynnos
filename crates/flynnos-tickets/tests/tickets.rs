@@ -2804,3 +2804,16 @@ fn going_into_work_while_blocked_warns_in_every_kind() {
         );
     }
 }
+
+/// FT-1164: a task takes status review, as a build and a bug do.
+#[test]
+fn a_task_takes_status_review() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"check it"}));
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"review"}}]),
+    );
+    assert_eq!(t.status(&id), "review");
+}

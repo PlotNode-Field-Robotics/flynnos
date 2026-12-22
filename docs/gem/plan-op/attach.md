@@ -20,7 +20,7 @@ Control, bidi and invisible characters are refused in the name and caption. The 
 
 ## What comes back
 
-A plan row for the new link. After `apply`, `get` with view `work` or `full` lists it under `attachments` with a `resource_link` and its `view` id for [@view](../registry/view.md), and the history shows it.
+A plan row for the new link. After `apply`, `get` with view `work` or `full` lists it under `attachments` with its `blob` id (the hash is named once; the viewer id is `@view/` plus the blob id, see [@view](../registry/view.md), and the result carries one `resource_link` content block per file), and the history shows it.
 
 ## When it fails
 

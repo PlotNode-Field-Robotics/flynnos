@@ -232,7 +232,7 @@ fn decisions_keep_their_numbers_through_the_kernel() {
             {"op":"create","kind":"legacy_decision","fields":{"title":"old one","heading":"D-001: old one"}},
             {"op":"create","kind":"rule","fields":{"code":"RULE-X-01","group":"S","text":"t",
                 "strength":"must","scope":"all","decisions":["F-001"]}},
-            {"op":"create","kind":"handoff","fields":{"objective":"carry on"}},
+            {"op":"create","kind":"handoff","fields":{"objective":"carry on","remaining":["x"],"receiver":"any"}},
             {"op":"create","kind":"checkpoint","fields":{"summary":"s"}},
             {"op":"create","kind":"open_loop","fields":{"text":"owed","item":"F-1"}},
         ]),

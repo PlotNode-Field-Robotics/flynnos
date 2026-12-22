@@ -81,13 +81,22 @@ pub(crate) fn warn_bad_handle(
         return;
     };
     let sent: String = sent.chars().take(40).collect();
+    // FT-1206: a session works only for the connection that called brief
+    // (its door and agent name). A subagent or a second door has its own
+    // connection, so a handle it was given, or got from another door, is
+    // foreign there: it is not a server bug, so say what to do.
+    let fix = if code == "session_foreign" {
+        "that session was minted for a different connection (another agent name or door, such as a parent agent, a subagent or the other of connector and local tools): a session works only on the connection that called brief. Call brief on THIS connection and pass the session it gives on every call; do not pass a session between agents or doors"
+    } else {
+        "that session is not known (a typo, or the server restarted): call brief and pass the session it gives on every call"
+    };
     m.insert(
         "session_warning".into(),
         json!({
             "code": code,
             "sent": sent,
             "recorded_session": recorded,
-            "fix": "that session is not one of yours: call brief and pass the session it gives on every call",
+            "fix": fix,
         }),
     );
     // the text block mirrors the structured answer
