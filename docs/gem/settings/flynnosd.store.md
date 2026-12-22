@@ -47,6 +47,13 @@ Value: truncate|refuse, default truncate
 
 What the service does at start when the last write was cut short, for example by a crash. With `truncate`, the default, it cuts the file back to the last whole batch. Before cutting, it copies the removed bytes into `recovered/` in the data folder as `disc-tail-<time>.bin` and logs a warning, so nothing is thrown away unseen. With `refuse` it stops and leaves the file alone for you to look at. Damage anywhere but the very end is never repaired by either choice. If the unreadable end is bigger than 16 MiB, the service will not cut it even with `truncate`: restore from an export or inspect the file.
 
+If the service will not start and says `corrupt frame at byte N`, the damage is not a cut-short last write, and good history may follow it. To recover:
+
+1. Stop the service and copy `disc.seg` somewhere safe. Work from that copy.
+2. Look at the bytes from N on, and check your newest export. Restoring that export is the usual fix.
+3. Cut the file to N bytes (`truncate -s N disc.seg`) only if you know that everything after N is bad: it removes every record from there on.
+4. Start the service again and run `flynnosd verify`.
+
 ```toml
 [store]
 recovery = "refuse"

@@ -157,8 +157,9 @@ impl Sink for MqttSink {
     }
 }
 
-/// A command for one device: the setting key and the payload text.
-pub type Command = (String, String);
+/// A command for one device: the setting key, the payload text and when it was
+/// received, so that one that waited too long is refused, not run late.
+pub type Command = (String, String, Instant);
 
 /// Connect and start the network thread. The returned counter goes up on every
 /// (re)connect and when Home Assistant announces it is online; devices re-send
@@ -230,7 +231,7 @@ pub fn connect(
                     }
                     for (t, tx) in &routes {
                         if let Some(key) = t.command_key(&p.topic) {
-                            let _ = tx.send((key.to_string(), body.clone()));
+                            let _ = tx.send((key.to_string(), body.clone(), Instant::now()));
                         }
                     }
                 }

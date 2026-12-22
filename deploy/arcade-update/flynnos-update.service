@@ -4,7 +4,8 @@
 #
 # What a run does: reads SHA256SUMS from the arcade-latest release and stops
 # quietly when that build is installed or listed as failed; otherwise checks
-# that the running install is healthy (locally and through Caddy), downloads,
+# that the running install is healthy (locally and through Caddy; if it is not,
+# it says so loudly and goes on, since a fix can only arrive that way), downloads,
 # verifies the checksum AND the build attestation (always required here),
 # installs, restarts flynnosd and checks it again locally and through Caddy,
 # rolling back on any failure. One line per install, skip, refusal or
@@ -31,7 +32,9 @@
 [Unit]
 Description=FlynnOS: install a new ARCADE build (unattended, with rollback)
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/deploy/arcade-update
-After=network-online.target flynnosd.service caddy.service
+# not After=flynnosd.service: that waits for a flynnosd that is still starting,
+# without a limit, so a build that hangs at its start could never be undone
+After=network-online.target caddy.service
 Wants=network-online.target
 ConditionPathExists=/usr/local/sbin/flynnos-arcade-update
 

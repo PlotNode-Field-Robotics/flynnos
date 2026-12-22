@@ -35,6 +35,18 @@ pub struct State {
     dir: PathBuf,
 }
 
+/// The reason a hold file gives. Only a plain file is read: a FIFO or a
+/// device there would hang the run. Anything else gives no text (the caller
+/// still holds).
+fn file_reason(file: &std::path::Path) -> String {
+    std::fs::metadata(file)
+        .is_ok_and(|m| m.is_file())
+        .then(|| std::fs::read(file).ok())
+        .flatten()
+        .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+}
+
 impl State {
     pub fn open(dir: &Path) -> Result<State, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("state dir {}: {e}", dir.display()))?;
@@ -73,11 +85,13 @@ impl State {
     /// per-version file carried counts too (so a dry run says the same).
     pub fn mac_hold(&self) -> Option<String> {
         let generic = "standing hold (hold-mac)";
-        // The file exists in any form (unreadable, not text, a folder): hold.
-        if std::fs::symlink_metadata(self.dir.join(MAC_HOLD)).is_ok() {
-            let why = std::fs::read(self.dir.join(MAC_HOLD))
-                .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
-                .unwrap_or_default();
+        // The file exists in any form (unreadable, not text, a folder), or
+        // whether it exists cannot be told: hold. Only "not found" is no.
+        let file = self.dir.join(MAC_HOLD);
+        let missing = std::fs::symlink_metadata(&file)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !missing {
+            let why = file_reason(&file);
             return Some(if why.is_empty() { generic.into() } else { why });
         }
         // The old hold counts only before the migration has ever run; once
@@ -86,6 +100,30 @@ impl State {
             return None;
         }
         self.migration_candidate().map(|t| hold_reason(&t))
+    }
+
+    /// A standing hold on one Mac (FT-1380): while `hold-mac-<device id>`
+    /// exists, in any form, that Mac is updated to no version. Its text is the
+    /// reason. It is removed only by hand. `hold-mac` (all Macs) is separate.
+    pub fn mac_device_hold(&self, dev: &str) -> Option<String> {
+        // only `DV-<n>` names a hold file, so it can never be `hold-mac-migrated`
+        let file = kora_core::batch::valid_device(dev)
+            .then(|| self.dev_file(MAC_HOLD, dev).ok())
+            .flatten();
+        let Some(file) = file else {
+            return Some("its device id cannot name a hold file".into());
+        };
+        match std::fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        // only a plain file is read: a pipe there must not stop the run
+        let why = file_reason(&file);
+        Some(if why.is_empty() {
+            "standing hold".into()
+        } else {
+            why
+        })
     }
 
     /// The text of the newest `halted-mac-*` file when it is the FT-1380 hold

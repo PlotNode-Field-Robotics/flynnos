@@ -620,12 +620,6 @@ fn config(v: &mut Vec<Item>) {
     for (k, what) in flynnos_config::gem::KEYS {
         add("flynnos", (*k).to_string(), what);
     }
-    for (k, what) in portal_live::config::CONNECTOR_KEYS {
-        add("flynnos", format!("connectors.arcade.{k}"), what);
-    }
-    for (k, what) in portal_live::config::TERMINAL_KEYS {
-        add("flynnos", format!("portal.terminal.{k}"), what);
-    }
     // the flynnos-periscope service's own config file (`[webhook]`, FT-181)
     for (k, what) in flynnos_periscope::WEBHOOK_KEYS {
         add("periscope", format!("webhook.{k}"), what);

@@ -84,6 +84,8 @@ flags:
   --config-dir <dir>  config dir (env FLYNNOS_CONFIG_DIR)
 
 install flags:   --user <name> (Linux service account, default flynnos), --no-start
+export flags:    --despite-checkpoint-failure (rescue copy only: export although the signed
+                 checkpoints are missing or disagree; the archive is NOT vouched for)
 import flags:    --sha256 <hex> (refuse unless the archive digest matches)
 secrets flags:   add: --kind <kind>; rotate: --generate
 sextant flags:   keygen: --rotate
@@ -107,6 +109,8 @@ pub enum Command {
     Status,
     Export {
         file: PathBuf,
+        /// Copy although the signed checkpoints are missing or disagree.
+        despite_checkpoints: bool,
     },
     Import {
         file: PathBuf,
@@ -219,6 +223,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut user = None;
     let mut no_start = false;
     let mut sha256 = None;
+    let mut despite_checkpoints = false;
     let mut scopes = None;
     let mut label = None;
     let mut all = false;
@@ -244,6 +249,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--user" => user = Some(value("--user")?),
             "--sha256" => sha256 = Some(value("--sha256")?.to_ascii_lowercase()),
             "--no-start" => no_start = true,
+            "--despite-checkpoint-failure" => despite_checkpoints = true,
             "--scopes" => scopes = Some(value("--scopes")?),
             "--label" => label = Some(value("--label")?),
             "--all" => all = true,
@@ -274,6 +280,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ("--user", user.is_some()),
             ("--no-start", no_start),
             ("--sha256", sha256.is_some()),
+            ("--despite-checkpoint-failure", despite_checkpoints),
             ("--scopes", scopes.is_some()),
             ("--label", label.is_some()),
             ("--all", all),
@@ -330,9 +337,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         "export" => {
             exactly(1, "one argument: the archive file to create")?;
-            flags_ok(&[])?;
+            flags_ok(&["--despite-checkpoint-failure"])?;
             Command::Export {
                 file: PathBuf::from(&rest[0]),
+                despite_checkpoints,
             }
         }
         "import" => {
@@ -712,6 +720,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn export_ignores_checkpoint_problems_only_when_told_to() {
+        for (args, want) in [
+            (&["export", "a.x"][..], false),
+            (&["export", "a.x", "--despite-checkpoint-failure"], true),
+        ] {
+            assert_eq!(
+                p(args).unwrap().command,
+                Command::Export {
+                    file: "a.x".into(),
+                    despite_checkpoints: want
+                }
+            );
+        }
+        assert!(
+            p(&["import", "a.x", "--despite-checkpoint-failure"])
+                .unwrap_err()
+                .contains("does not apply")
+        );
     }
 
     #[test]

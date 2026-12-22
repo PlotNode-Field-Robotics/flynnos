@@ -199,6 +199,33 @@ pub struct Index {
     avg_len: f64,
     /// first lower-case word of a name -> (entity, name)
     by_word: HashMap<String, Vec<(usize, usize)>>,
+    /// every item that is not voided, with the kind a question sees it as
+    pub live: BTreeMap<u64, &'static str>,
+}
+
+/// What a build needs from the ledger, copied out so the build itself can
+/// run after the ledger is let go (FT-1485).
+pub struct Source {
+    seq: u64,
+    entities: Vec<Entity>,
+    live: BTreeMap<u64, &'static str>,
+    items: Vec<SourceItem>,
+}
+
+struct SourceItem {
+    id: u64,
+    info: ItemInfo,
+    passages: Vec<SourcePassage>,
+}
+
+struct SourcePassage {
+    kind: String,
+    class: Class,
+    raw: Raw,
+    state: &'static str,
+    outside: bool,
+    /// the title, on the item's first own passage
+    head: String,
 }
 
 fn s<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
@@ -439,36 +466,29 @@ fn title_of(it: &ItemState) -> String {
         .to_owned()
 }
 
-impl Index {
-    /// Build the index from `view` at ledger position `seq`. `outside` says
+impl Source {
+    /// Copy what the index is built from out of `view`. `outside` says
     /// whether a write (an item's creation, a comment) came from an outside
     /// source.
-    pub fn build(view: &View, seq: u64, outside: &dyn Fn(&Meta) -> bool) -> Index {
-        let entities = entities(view);
-        let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        for (e, ent) in entities.iter().enumerate() {
-            for (n, name) in ent.names.iter().enumerate() {
-                by_word
-                    .entry(name.words[0].to_lowercase())
-                    .or_default()
-                    .push((e, n));
-            }
-        }
-        // longest names first, so `MacBook Pro 2` wins over `MacBook Pro`
-        for v in by_word.values_mut() {
-            v.sort_by_key(|(e, n)| std::cmp::Reverse(entities[*e].names[*n].words.len()));
-        }
-        let mut ix = Index {
-            seq,
-            passages: Vec::new(),
-            items: BTreeMap::new(),
-            entities,
-            df: HashMap::new(),
-            avg_len: 1.0,
-            by_word,
+    pub fn gather(view: &View, outside: &dyn Fn(&Meta) -> bool) -> Source {
+        let mut source = Source {
+            seq: view.last_seq,
+            entities: entities(view),
+            live: BTreeMap::new(),
+            items: Vec::new(),
         };
         for it in view.items.values() {
-            if it.voided || private_kind(&it.kind) {
+            if it.voided {
+                continue;
+            }
+            let seen_as = match it.kind.as_str() {
+                "device" => "device",
+                "asset" => "asset",
+                "article" => "article",
+                _ => "item",
+            };
+            source.live.insert(it.id, seen_as);
+            if private_kind(&it.kind) {
                 continue;
             }
             let own = class_of(&it.kind);
@@ -499,13 +519,21 @@ impl Index {
                         .is_some_and(|o| !o.voided && !private_kind(&o.kind))
                 }));
             let item_outside = it.history.first().is_none_or(|h| outside(&h.meta));
+            let mut passages = Vec::new();
             if let Some(class) = own {
                 let state = state_of(it, class);
-                for (n, r) in item_raws(it, class).into_iter().enumerate() {
+                for (n, raw) in item_raws(it, class).into_iter().enumerate() {
                     // the title rides on the first passage only, so a long
                     // ticket's title does not count once per section
-                    let head = if n == 0 { title.as_str() } else { "" };
-                    ix.push(it, &it.kind, class, r, state, item_outside, head, &mut info);
+                    let head = if n == 0 { title.clone() } else { String::new() };
+                    passages.push(SourcePassage {
+                        kind: it.kind.clone(),
+                        class,
+                        raw,
+                        state,
+                        outside: item_outside,
+                        head,
+                    });
                 }
             }
             let state = match own {
@@ -513,42 +541,78 @@ impl Index {
                 _ => "current",
             };
             for c in comments {
-                let r = Raw {
-                    anchor: format!("c{}", c.no),
-                    heading: None,
-                    text: c.body.clone(),
-                    recorded_ms: c.meta.t,
-                };
-                ix.push(
-                    it,
-                    "comment",
-                    Class::Comment,
-                    r,
+                passages.push(SourcePassage {
+                    kind: "comment".into(),
+                    class: Class::Comment,
+                    raw: Raw {
+                        anchor: format!("c{}", c.no),
+                        heading: None,
+                        text: c.body.clone(),
+                        recorded_ms: c.meta.t,
+                    },
                     state,
-                    outside(&c.meta),
-                    "",
-                    &mut info,
-                );
+                    outside: outside(&c.meta),
+                    head: String::new(),
+                });
             }
-            ix.items.insert(it.id, info);
+            source.items.push(SourceItem {
+                id: it.id,
+                info,
+                passages,
+            });
+        }
+        source
+    }
+}
+
+impl Index {
+    /// Build the index from what [`Source::gather`] copied.
+    pub fn from_source(source: Source) -> Index {
+        let entities = source.entities;
+        let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (e, ent) in entities.iter().enumerate() {
+            for (n, name) in ent.names.iter().enumerate() {
+                by_word
+                    .entry(name.words[0].to_lowercase())
+                    .or_default()
+                    .push((e, n));
+            }
+        }
+        // longest names first, so `MacBook Pro 2` wins over `MacBook Pro`
+        for v in by_word.values_mut() {
+            v.sort_by_key(|(e, n)| std::cmp::Reverse(entities[*e].names[*n].words.len()));
+        }
+        let mut ix = Index {
+            seq: source.seq,
+            passages: Vec::new(),
+            items: BTreeMap::new(),
+            entities,
+            df: HashMap::new(),
+            avg_len: 1.0,
+            by_word,
+            live: source.live,
+        };
+        for mut item in source.items {
+            for p in item.passages {
+                ix.push(item.id, p, &mut item.info);
+            }
+            ix.items.insert(item.id, item.info);
         }
         let total: u64 = ix.passages.iter().map(|p| u64::from(p.len)).sum();
         ix.avg_len = (total as f64 / ix.passages.len().max(1) as f64).max(1.0);
         ix
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push(
-        &mut self,
-        it: &ItemState,
-        kind: &str,
-        class: Class,
-        r: Raw,
-        state: &'static str,
-        outside: bool,
-        head: &str,
-        info: &mut ItemInfo,
-    ) {
+    fn push(&mut self, item: u64, passage: SourcePassage, info: &mut ItemInfo) {
+        let SourcePassage {
+            kind,
+            class,
+            raw: r,
+            state,
+            outside,
+            head,
+        } = passage;
+        let head = head.as_str();
         let mut indexed = String::with_capacity(head.len() + r.text.len() + 40);
         indexed.push_str(head);
         indexed.push('\n');
@@ -568,7 +632,7 @@ impl Index {
         }
         let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
         let mut ids = ids_in(&indexed);
-        ids.remove(&it.id);
+        ids.remove(&item);
         info.mentions.extend(mentions.iter().copied());
         info.ids.extend(ids.iter().copied());
         // a passage with no text of its own (a ticket with no body) shows
@@ -579,8 +643,8 @@ impl Index {
             r.text
         };
         self.passages.push(Passage {
-            item: it.id,
-            kind: kind.to_owned(),
+            item,
+            kind,
             class,
             anchor: r.anchor,
             heading: r.heading,

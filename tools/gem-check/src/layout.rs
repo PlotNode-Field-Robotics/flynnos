@@ -91,11 +91,6 @@ const HOSTS: &[(&str, &str, &str)] = &[
     ),
     (
         "settings",
-        "flynnos.connectors",
-        "How an app reaches FlynnOS",
-    ),
-    (
-        "settings",
         "flynnosd",
         "flynnosd: folders, time zone, log and health page",
     ),
@@ -189,22 +184,20 @@ fn command(id: &str) -> &'static str {
     let (program, rest) = id.split_once(' ').unwrap_or((id, ""));
     let word = rest.split(' ').next().unwrap_or("");
     match program {
-        "flynnos" => {
-            match word {
-                "check" | "show" | "gen" => "flynnos check",
-                "apply" | "keep" | "revert-now" | "revert-due" | "rollback" | "try-watch"
-                | "--dry-run" | "--yes" | "--try" | "--expect" | "--why" | "--restart"
-                | "--unrecorded" | "--ledger-data" | "--flynnosd-target" | "--portal-target" => {
-                    "flynnos apply"
-                }
-                "migrate" | "config" | "--undo" | "--flynnosd" | "--portal" | "--out"
-                | "--force" => "flynnos migrate",
-                "bridge" | "--from" | "--expires" | "--worker" | "--no-limits" | "--live"
-                | "--data" | "--exe" | "--read-only" | "--allow-ops" | "--allow-tools"
-                | "--limit" => "flynnos bridge",
-                _ => "flynnos",
+        "flynnos" => match word {
+            "check" | "show" | "gen" => "flynnos check",
+            "apply" | "keep" | "revert-now" | "revert-due" | "rollback" | "try-watch"
+            | "--dry-run" | "--yes" | "--try" | "--expect" | "--why" | "--restart"
+            | "--unrecorded" | "--ledger-data" | "--flynnosd-target" => "flynnos apply",
+            "migrate" | "config" | "--undo" | "--flynnosd" | "--out" | "--force" => {
+                "flynnos migrate"
             }
-        }
+            "bridge" | "--from" | "--expires" | "--worker" | "--no-limits" | "--live"
+            | "--data" | "--exe" | "--read-only" | "--allow-ops" | "--allow-tools" | "--limit" => {
+                "flynnos bridge"
+            }
+            _ => "flynnos",
+        },
         "flynnos-bridge" => "flynnos bridge",
         "flynnos-anchor" => "flynnos-anchor",
         "flynnos-copy" => "flynnos-copy",
@@ -213,7 +206,9 @@ fn command(id: &str) -> &'static str {
         "flynnos-resolver" => "flynnos-resolver",
         "flynnosd" => match word {
             "install" | "uninstall" | "--user" | "--no-start" => "flynnosd install",
-            "export" | "import" | "verify" | "--sha256" => "flynnosd export",
+            "export" | "import" | "verify" | "--sha256" | "--despite-checkpoint-failure" => {
+                "flynnosd export"
+            }
             "ca" => "flynnosd ca",
             "grants" | "--scopes" | "--label" | "--all" => "flynnosd grants",
             "owner" | "--recovery" | "--keep-other-passkeys" => "flynnosd owner",
@@ -228,7 +223,6 @@ fn settings(id: &str) -> &'static str {
     let mut parts = id.split('.');
     let (file, part) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     match (file, part.trim_end_matches("[]")) {
-        ("flynnos", "connectors") => "flynnos.connectors",
         ("flynnos", _) => "flynnos",
         ("periscope", _) => "periscope",
         ("resolver", _) => "resolver",

@@ -355,6 +355,122 @@ fn a_flipped_byte_before_the_end_is_corruption_and_never_repaired() {
     assert_eq!(fs::read(&p).unwrap(), bytes);
 }
 
+/// Four frames; returns the file's bytes and where each frame starts.
+fn four_frames() -> (Vec<u8>, Vec<usize>) {
+    let mut bytes = b"DISCSEG1".to_vec();
+    let mut starts = Vec::new();
+    for recs in [
+        &[b"first".as_slice(), b"second"][..],
+        &[b"third"],
+        &[b"fourth", b""],
+        &[b"fifth"],
+    ] {
+        starts.push(bytes.len());
+        bytes.extend_from_slice(&frame(recs));
+    }
+    (bytes, starts)
+}
+
+/// Both ways of opening must name the damage at `offset` and change nothing.
+fn assert_corrupt_and_untouched(p: &Path, bytes: &[u8], offset: usize, what: &str) {
+    fs::write(p, bytes).unwrap();
+    let want = StoreError::Corrupt {
+        offset: offset as u64,
+    };
+    assert_eq!(open(p).unwrap_err(), want, "{what}");
+    assert_eq!(open_truncating(p).unwrap_err(), want, "{what}");
+    assert_eq!(fs::read(p).unwrap(), bytes, "{what}");
+}
+
+#[test]
+fn a_damaged_length_before_the_end_is_corruption_and_never_cut() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let (good, starts) = four_frames();
+    fs::write(&p, &good).unwrap();
+    assert_eq!(open(&p).unwrap().len().unwrap(), 6);
+
+    // Every frame but the last still has a whole frame after it.
+    for &start in &starts[..3] {
+        let mut bytes = good.clone();
+        bytes[start + 4] = 0xff; // top byte of body_len
+        assert_corrupt_and_untouched(&p, &bytes, start, "length past the end");
+
+        // The damaged length may also end exactly at the end of the file.
+        let mut bytes = good.clone();
+        let to_end = (good.len() - start - 12) as u32;
+        bytes[start + 4..start + 8].copy_from_slice(&to_end.to_be_bytes());
+        assert_corrupt_and_untouched(&p, &bytes, start, "length to the end");
+    }
+}
+
+#[test]
+fn a_damaged_length_is_still_corruption_when_the_last_frame_is_torn() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let (mut bytes, starts) = four_frames();
+    bytes[starts[1] + 4] = 0xff;
+    // The third frame stays whole; the fourth is cut at every byte.
+    for cut in starts[3]..bytes.len() {
+        assert_corrupt_and_untouched(&p, &bytes[..cut], starts[1], &format!("cut at {cut}"));
+    }
+}
+
+#[test]
+fn a_torn_last_frame_after_several_is_still_cut() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let (good, starts) = four_frames();
+    let last = starts[3];
+    // Every cut: inside the header, right after it, and inside the body.
+    for cut in last + 1..good.len() {
+        fs::write(&p, &good[..cut]).unwrap();
+        assert_eq!(
+            open(&p).unwrap_err(),
+            StoreError::TornTail {
+                valid_len: last as u64,
+                file_len: cut as u64
+            },
+            "cut at {cut}"
+        );
+        let s = open_truncating(&p).unwrap();
+        assert_eq!(s.len().unwrap(), 5, "cut at {cut}");
+        drop(s);
+        assert_eq!(fs::read(&p).unwrap(), &good[..last], "cut at {cut}");
+    }
+}
+
+#[test]
+fn only_a_well_formed_frame_counts_as_a_whole_frame() {
+    let good = frame(&[b"ab", b""]);
+    assert!(starts_with_whole_frame(&good));
+    let mut more = good.clone();
+    more.push(7);
+    assert!(starts_with_whole_frame(&more), "bytes after it are fine");
+    for cut in 0..good.len() {
+        assert!(!starts_with_whole_frame(&good[..cut]), "cut at {cut}");
+    }
+    for i in 0..good.len() {
+        let mut bad = good.clone();
+        bad[i] ^= 1;
+        assert!(!starts_with_whole_frame(&bad), "flip at {i}");
+    }
+    // A right CRC does not save a wrong shape.
+    let made = |count: u32, body: &[u8]| {
+        let len = body.len() as u32;
+        let mut f = count.to_be_bytes().to_vec();
+        f.extend_from_slice(&len.to_be_bytes());
+        f.extend_from_slice(&frame_crc(count, len, body).to_be_bytes());
+        f.extend_from_slice(body);
+        f
+    };
+    assert!(starts_with_whole_frame(&made(1, &[0, 0, 0, 1, 9])));
+    assert!(!starts_with_whole_frame(&made(0, &[])));
+    assert!(!starts_with_whole_frame(&made(1, &[0, 0, 0, 1, 9, 9])));
+    assert!(!starts_with_whole_frame(&made(1, &[0, 0, 0, 2, 9])));
+    assert!(!starts_with_whole_frame(&made(2, &[0, 0, 0, 1, 9])));
+}
+
 #[test]
 fn a_huge_length_in_the_last_frame_header_is_torn_without_allocating() {
     let dir = TempDir::new();

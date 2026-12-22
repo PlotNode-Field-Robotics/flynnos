@@ -14,7 +14,7 @@ use crate::discovery::{BRIDGE_STATUS, Topics, extra_messages, link_messages, mai
 use crate::entities::{main_state, pack_state};
 use crate::frame::{Frame, FrameReader, encode};
 use crate::log;
-use crate::snapshot::{BlockId, Snapshot};
+use crate::snapshot::{BLOCK_FRESH, BlockId, Snapshot};
 use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -36,6 +36,8 @@ pub type Command = (String, String);
 struct Pending {
     plan: Plan,
     sent: Instant,
+    /// The whole frame went into the socket.
+    written: bool,
     deadline: Instant,
     source: &'static str,
 }
@@ -61,7 +63,7 @@ pub struct Engine<S: Sink> {
 }
 
 /// How long extra-battery frames may be missing before it counts as gone.
-const EXTRA_FRESH: Duration = Duration::from_secs(15);
+const EXTRA_FRESH: Duration = BLOCK_FRESH;
 
 impl<S: Sink> Engine<S> {
     pub fn new(cfg: Config, sink: S, prefix: &str, now: Instant) -> Self {
@@ -118,26 +120,53 @@ impl<S: Sink> Engine<S> {
         self.sink.publish(&l, "ON", true);
     }
 
-    pub fn disconnected(&mut self) {
+    /// The frame `command` returned was written to the socket in full. Until
+    /// this is called the write counts as not sent.
+    pub fn written(&mut self) {
+        let Some(p) = self.pending.last_mut() else {
+            return;
+        };
+        p.written = true;
+        if p.plan.link_drop {
+            log::warn(&format!(
+                "write sent control={} value={} source={}: POWER OFF sent, everything on the outputs loses power",
+                p.plan.key, p.plan.shown, p.source
+            ));
+        } else {
+            log::info(&format!(
+                "write sent control={} value={} old={:?} source={}",
+                p.plan.key, p.plan.shown, p.plan.old, p.source
+            ));
+        }
+    }
+
+    /// The link is gone, and `end` says how. A write still waiting is not
+    /// confirmed by that, with one exception: power off, when the frame was
+    /// written and then the unit itself closed the link.
+    pub fn disconnected(&mut self, end: &LinkEnd) {
         let now = Instant::now();
         for p in std::mem::take(&mut self.pending) {
-            if p.plan.link_drop {
+            let (key, shown) = (p.plan.key, &p.plan.shown);
+            if p.plan.link_drop && p.written && *end == LinkEnd::Closed {
                 let ms = now.saturating_duration_since(p.sent).as_millis();
                 log::warn(&format!(
-                    "write ok control={} value={} confirmed_by=link_dropped in_ms={ms} source={}: the unit stopped talking after the power-off command",
-                    p.plan.key, p.plan.shown, p.source
+                    "write ok control={key} value={shown} confirmed_by=link_closed in_ms={ms} source={}: the unit closed the link after the power-off command",
+                    p.source
                 ));
-                self.last_write = format!(
-                    "{} {}: confirmed (link dropped after {ms} ms)",
-                    p.plan.key, p.plan.shown
-                );
+                self.last_write =
+                    format!("{key} {shown}: confirmed (the unit closed the link after {ms} ms)");
                 continue;
             }
+            let sent = if p.written {
+                "sent"
+            } else {
+                "the send failed, the unit may never have got it"
+            };
             log::warn(&format!(
-                "write lost control={} value={}: the link dropped before the unit reported it",
-                p.plan.key, p.plan.shown
+                "write unknown control={key} value={shown} link_end={end:?} source={}: not confirmed ({sent})",
+                p.source
             ));
-            self.last_write = format!("{} {}: link lost, not confirmed", p.plan.key, p.plan.shown);
+            self.last_write = format!("{key} {shown}: unknown, link lost, not confirmed ({sent})");
         }
         self.link_up = false;
         self.set_online(false);
@@ -249,7 +278,9 @@ impl<S: Sink> Engine<S> {
         if self.online != Some(true) {
             return;
         }
-        let mut m = main_state(&self.snap);
+        // Only what is shown is filtered; writes are still checked against
+        // `self.snap`.
+        let mut m = main_state(&self.snap.fresh_view(now, BLOCK_FRESH));
         m.insert("last_write".into(), Value::String(self.last_write.clone()));
         m.insert("mqtt_drops".into(), Value::from(self.sink.dropped()));
         let t = self.topics.state();
@@ -315,12 +346,13 @@ impl<S: Sink> Engine<S> {
         for p in late {
             if p.plan.link_drop {
                 // Power off: no frame in the second half of the window means
-                // the unit went silent (it is off); frames still arriving mean
-                // it ignored the command.
+                // the unit went silent. It may be off, or only out of reach,
+                // so that confirms nothing. Frames still arriving mean it
+                // ignored the command.
                 let half = p.sent + (p.deadline.saturating_duration_since(p.sent) / 2);
                 if self.last_frame < half {
                     log::warn(&format!(
-                        "write ok control={} value={} confirmed_by=frames_stopped last_frame_ms_after_send={} source={}",
+                        "write unknown control={} value={} last_frame_ms_after_send={} source={}: sent, the unit went silent, not confirmed",
                         p.plan.key,
                         p.plan.shown,
                         self.last_frame
@@ -329,7 +361,7 @@ impl<S: Sink> Engine<S> {
                         p.source
                     ));
                     self.last_write = format!(
-                        "{} {}: confirmed (the unit went silent)",
+                        "{} {}: sent, the unit went silent, not confirmed",
                         p.plan.key, p.plan.shown
                     );
                 } else {
@@ -401,21 +433,11 @@ impl<S: Sink> Engine<S> {
         match controls::plan(key, payload, &self.snap) {
             Err(e) => refuse(self, &e),
             Ok(plan) => {
-                if plan.link_drop {
-                    log::warn(&format!(
-                        "write sent control={} value={} source={source}: POWER OFF sent, everything on the outputs loses power",
-                        plan.key, plan.shown
-                    ));
-                } else {
-                    log::info(&format!(
-                        "write sent control={} value={} old={:?} source={source}",
-                        plan.key, plan.shown, plan.old
-                    ));
-                }
                 let frame = plan.frame.clone();
                 self.pending.push(Pending {
                     plan,
                     sent: now,
+                    written: false,
                     deadline: now + self.cfg.write_timeout,
                     source,
                 });
@@ -480,10 +502,11 @@ pub fn run_link<S: Read + Write, K: Sink>(
         }
         let now = Instant::now();
         while let Ok((key, payload)) = cmds.try_recv() {
-            if let Some(frame) = engine.command(&key, &payload, now, "mqtt")
-                && let Err(e) = stream.write_all(&frame)
-            {
-                return LinkEnd::Io(e.kind().to_string());
+            if let Some(frame) = engine.command(&key, &payload, now, "mqtt") {
+                if let Err(e) = stream.write_all(&frame) {
+                    return LinkEnd::Io(e.kind().to_string());
+                }
+                engine.written();
             }
         }
         for frame in engine.tick(now, generation.load(Ordering::SeqCst)) {
@@ -538,7 +561,7 @@ pub fn serve<K: Sink>(
                     stop,
                     cfg.stale_timeout,
                 );
-                engine.disconnected();
+                engine.disconnected(&end);
                 log::warn(&format!("link ended: {end:?}; reconnecting"));
                 if end == LinkEnd::Stop {
                     return;
@@ -554,7 +577,7 @@ pub fn serve<K: Sink>(
                 }
                 // Tell Home Assistant straight away (and again on every try is
                 // not needed: set_online only publishes on a change).
-                engine.disconnected();
+                engine.disconnected(&LinkEnd::Io(e));
             }
         }
         let until = Instant::now() + backoff;
@@ -715,7 +738,7 @@ mod tests {
         let (mut e, t) = engine(false);
         feed_all(&mut e, t);
         e.tick(t, 1);
-        e.disconnected();
+        e.disconnected(&LinkEnd::Closed);
         assert_eq!(e.sink().last(AVAIL), Some("offline"));
         assert_eq!(e.sink().last(LINK), Some("OFF"));
         assert_eq!(
@@ -835,7 +858,7 @@ mod tests {
         let (mut e, t) = engine(true);
         feed_all(&mut e, t);
         e.command("ac_out", "OFF", t, "test").unwrap();
-        e.disconnected();
+        e.disconnected(&LinkEnd::Closed);
         assert!(e.last_write().contains("link lost"));
         assert_eq!(e.pending_writes(), 0);
     }
@@ -873,11 +896,12 @@ mod tests {
     }
 
     #[test]
-    fn power_off_is_confirmed_by_the_link_dropping() {
+    fn power_off_is_confirmed_by_the_unit_closing_the_link() {
         let (mut e, t) = engine(true);
         feed_all(&mut e, t);
         let t1 = t + Duration::from_secs(1);
         let f = e.command("power_off", "PRESS", t1, "test").expect("sent");
+        e.written();
         assert_eq!(f, encode(2, 32, 41, &[0, 0]));
         // fresh pushes do not confirm (or deny) it on their own
         feed_all(&mut e, t1 + Duration::from_millis(200));
@@ -886,7 +910,7 @@ mod tests {
             e.command("ac_out", "OFF", t1, "test").is_none(),
             "nothing else meanwhile"
         );
-        e.disconnected();
+        e.disconnected(&LinkEnd::Closed);
         assert!(
             e.last_write().starts_with("power_off PRESS: confirmed"),
             "{}",
@@ -896,13 +920,18 @@ mod tests {
     }
 
     #[test]
-    fn power_off_is_confirmed_by_silence_or_a_mismatch_if_still_talking() {
+    fn power_off_then_silence_is_not_confirmed_and_a_mismatch_if_still_talking() {
         // silent: the last frame came right after the send
         let (mut e, t) = engine(true);
         feed_all(&mut e, t);
         e.command("power_off", "PRESS", t, "test").unwrap();
         e.tick(t + Duration::from_secs(5), 1);
         assert!(e.last_write().contains("went silent"), "{}", e.last_write());
+        assert!(
+            e.last_write().contains("not confirmed"),
+            "{}",
+            e.last_write()
+        );
         // still talking at the end of the window
         let (mut e, t) = engine(true);
         feed_all(&mut e, t);
@@ -916,11 +945,138 @@ mod tests {
         );
     }
 
+    /// A quiet link that cannot send. It queues a power-off press on the first
+    /// read (commands queued before the link is up are dropped).
+    struct NoSend(Option<std::sync::mpsc::Sender<Command>>);
+    impl Read for NoSend {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(tx) = self.0.take() {
+                tx.send(("power_off".into(), "PRESS".into())).unwrap();
+            }
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for NoSend {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn power_off_that_could_not_be_sent_is_not_confirmed() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = NoSend(Some(tx));
+        let end = run_link(
+            &mut e,
+            &mut s,
+            &rx,
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+            Duration::from_secs(20),
+        );
+        assert!(matches!(end, LinkEnd::Io(_)), "{end:?}");
+        assert_eq!(e.pending_writes(), 1, "the press reached the engine");
+        e.disconnected(&end);
+        assert!(
+            e.last_write()
+                .starts_with("power_off PRESS: unknown, link lost, not confirmed (the send failed"),
+            "{}",
+            e.last_write()
+        );
+    }
+
+    #[test]
+    fn power_off_is_confirmed_only_when_sent_and_the_unit_closed_the_link() {
+        let ends = [
+            (true, LinkEnd::Io("timed out".into())),
+            (true, LinkEnd::Stale),
+            (true, LinkEnd::Stop),
+            (false, LinkEnd::Closed),
+        ];
+        for (written, end) in ends {
+            let (mut e, t) = engine(true);
+            feed_all(&mut e, t);
+            e.command("power_off", "PRESS", t, "test").unwrap();
+            if written {
+                e.written();
+            }
+            e.disconnected(&end);
+            assert!(
+                e.last_write().contains("unknown, link lost, not confirmed"),
+                "{written} {end:?}: {}",
+                e.last_write()
+            );
+            assert_eq!(e.pending_writes(), 0);
+        }
+    }
+
+    fn state(e: &Engine<Recorder>) -> Value {
+        serde_json::from_str(e.sink().last(STATE).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_module_that_stops_reporting_turns_unknown() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        e.tick(t, 1);
+        assert!(!state(&e)["ac_out"].is_null());
+        for s in (3..=60).step_by(3) {
+            let now = t + Duration::from_secs(s);
+            e.on_frame(&fixture("pd"), now);
+            e.tick(now, 1);
+        }
+        let st = state(&e);
+        assert!(st["ac_out"].is_null(), "inverter value still shown");
+        assert!(st["ac_in_present"].is_null(), "derived from the inverter");
+        assert!(st["dc_input_active"].is_null(), "MPPT value still shown");
+        assert!(st["battery_power"].is_null(), "no pack is reporting");
+        assert!(st["charging"].is_null(), "the charge limit is not known");
+        assert!(st["problem"].is_null(), "no fault cannot be claimed");
+        assert!(!st["input_power"].is_null(), "PD still reports");
+        assert!(!st["battery_level"].is_null(), "PD has the level too");
+        // What a write is checked against is unchanged.
+        assert!(e.snapshot().int("inv_cfg_ac_en").is_some());
+        // The module comes back: so do its values.
+        let now = t + Duration::from_secs(61);
+        e.on_frame(&fixture("inv"), now);
+        e.publish_state(now);
+        assert!(!state(&e)["ac_out"].is_null());
+    }
+
+    #[test]
+    fn a_removed_extra_battery_leaves_the_bank_power_and_problem_flag() {
+        let (mut e, t) = engine(false);
+        feed_all(&mut e, t);
+        // The extra battery shows a fault, then it is unplugged.
+        let pack = e.snap.packs[1].as_mut().unwrap();
+        pack.map.insert("bms_err".into(), crate::layout::Val::I(1));
+        pack.map
+            .insert("calc_power".into(), crate::layout::Val::F(-500.0));
+        e.publish_state(t);
+        assert_eq!(state(&e)["problem"], true);
+        for s in (3..=30).step_by(3) {
+            let now = t + Duration::from_secs(s);
+            for name in ["pd", "ems", "inv", "mppt", "bms_main"] {
+                e.on_frame(&fixture(name), now);
+            }
+            e.tick(now, 1);
+        }
+        let st = state(&e);
+        assert!(!st["battery_power"].is_null());
+        assert_eq!(st["battery_power"], st["main_battery_power"]);
+        assert_eq!(st["problem"], false);
+    }
+
     #[test]
     fn the_wifi_link_sensor_is_announced_while_the_unit_is_away() {
         let t = Instant::now();
         let mut e = Engine::new(cfg(false), Recorder::default(), "homeassistant", t);
-        e.disconnected();
+        e.disconnected(&LinkEnd::Closed);
         e.tick(t, 1);
         let cfg_topic = "homeassistant/binary_sensor/ecoflow_ecoflow_delta_pro/wifi_link/config";
         assert!(e.sink().last(cfg_topic).is_some_and(|p| !p.is_empty()));
@@ -937,7 +1093,7 @@ mod tests {
     fn reconnect_forgets_the_old_state() {
         let (mut e, t) = engine(true);
         feed_all(&mut e, t);
-        e.disconnected();
+        e.disconnected(&LinkEnd::Closed);
         e.connected(t);
         assert!(!e.snapshot().ready());
         assert!(e.command("ac_out", "OFF", t, "test").is_none());

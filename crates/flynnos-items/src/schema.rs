@@ -241,6 +241,9 @@ pub struct Questions {
     pub answered: String,
 }
 
+/// See [`Schema::home_zone`].
+pub type HomeZone = std::sync::Arc<dyn Fn(i64) -> i32 + Send + Sync>;
+
 /// The ticket model, as the generic layers see it.
 pub trait Schema: Send + Sync {
     /// A short name and version, e.g. `test/1`.
@@ -277,6 +280,12 @@ pub trait Schema: Send + Sync {
         _path: &str,
     ) -> Vec<Warning> {
         Vec::new()
+    }
+    /// The home zone's UTC offset in seconds at an instant (ms), for an op
+    /// that reads a bare date of an item of `kind` (F-013). Default: none
+    /// (UTC).
+    fn home_zone(&self, _kind: &str) -> Option<HomeZone> {
+        None
     }
     /// The fields a compact row of an item of `kind` shows when a read names
     /// none. Default: [`Schema::summary_fields`].

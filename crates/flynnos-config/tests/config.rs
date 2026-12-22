@@ -54,19 +54,13 @@ plugin = "linux-host"
 [device.ssh]
 host = "box.example"
 
-[connectors.arcade]
-host = "flynnos@arcade.example"
-
-[portal.terminal]
-host = "arcade"
-
 [machine.arcade]
 runs = ["flynnosd"]
 
 [machine.mac]
-runs = ["portal"]
-[machine.mac.portal.terminal]
-host = "arcade-mac"
+runs = ["flynnosd"]
+[machine.mac.service.log]
+level = "warn"
 "#;
 
 fn env(t: &Tmp, machine: &str) -> Env {
@@ -75,7 +69,6 @@ fn env(t: &Tmp, machine: &str) -> Env {
         state_dir: t.path("state"),
         targets: Targets {
             flynnosd: t.path("etc/flynnosd.toml"),
-            portal: t.path("portal.toml"),
         },
         machine: machine.into(),
         author: "tester".into(),
@@ -127,6 +120,26 @@ fn schema_is_required_and_known_keys_only() {
 }
 
 #[test]
+fn a_section_of_the_removed_mac_app_says_to_delete_it() {
+    for (text, at) in [
+        ("[connectors.arcade]\nhost = \"a\"", "connectors"),
+        ("[portal]\nx = 1", "portal"),
+        ("[machine.mac.portal]\nx = 1", "machine.mac.portal"),
+    ] {
+        let e = err(&format!("schema = 1\n{text}"));
+        assert!(
+            e.starts_with(at) && e.contains("delete this section"),
+            "{e}"
+        );
+    }
+    let e = err("schema = 1\n[machine.mac]\nruns = [\"portal\"]");
+    assert!(
+        e.starts_with("machine.mac.runs") && e.contains("delete it"),
+        "{e}"
+    );
+}
+
+#[test]
 fn time_zone_belongs_in_home() {
     let e = err("schema = 1\n[service]\ntime_zone = \"UTC\"");
     assert!(e.contains("[home]"), "{e}");
@@ -139,8 +152,6 @@ fn real_types_have_the_last_word() {
     let e = err("schema = 1\n[service.log]\nlevel = \"loud\"");
     assert!(e.contains("log.level"), "{e}");
     assert!(e.contains("flynnosd.toml"), "{e}");
-    let e = err("schema = 1\n[connectors.arcade]\ntransport = \"tcp\"\nhost = \"a\"");
-    assert!(e.contains("transport"), "{e}");
     let e = err("schema = 1\n[home]\ntime_zone = \"Mars/Olympus\"");
     assert!(e.contains("time_zone"), "{e}");
     // an error inside a machine override is found too
@@ -152,10 +163,10 @@ fn real_types_have_the_last_word() {
 fn secrets_are_named_never_written() {
     for bad in [
         "[service]\n[service.remote]\npublic_url = \"https://m.example\"\napi_token = \"abc\"",
-        "[portal.terminal]\nhost = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\"",
-        "[portal.terminal]\nhost = \"a8f3c91d77e2b04a5c6d8e9f0a1b2c3d4e5f6a7b8c9d\"",
+        "[service.example]\nhost = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\"",
+        "[service.example]\nhost = \"a8f3c91d77e2b04a5c6d8e9f0a1b2c3d4e5f6a7b8c9d\"",
         "[[device]]\nid = \"x\"\nplugin = \"linux-host\"\npassword = \"hunter2\"",
-        "[portal.terminal]\nhost = \"-----BEGIN OPENSSH PRIVATE KEY-----\"",
+        "[service.example]\nhost = \"-----BEGIN OPENSSH PRIVATE KEY-----\"",
     ] {
         let e = err(&format!("schema = 1\n{bad}"));
         assert!(e.contains("secret"), "{bad}: {e}");
@@ -246,9 +257,9 @@ fn machine_overrides_merge_by_one_rule() {
 
     let mac = c.resolve("mac").unwrap();
     assert_eq!(mac.components.len(), 1);
-    assert_eq!(mac.components[0].name, "portal");
-    let term = mac.components[0].table["portal"]["terminal"]["host"].as_str();
-    assert_eq!(term, Some("arcade-mac"));
+    assert_eq!(mac.components[0].name, "flynnosd");
+    let level = mac.components[0].table["log"]["level"].as_str();
+    assert_eq!(level, Some("warn"), "each machine gets its own overrides");
     assert!(
         c.resolve("iphone")
             .unwrap_err()
@@ -270,7 +281,7 @@ fn lists_replace_whole() {
 #[test]
 fn no_machines_declared_means_base_for_any_name() {
     let c = Config::parse("schema = 1\n[home]\ntime_zone = \"UTC\"").unwrap();
-    assert_eq!(c.resolve("anything").unwrap().components.len(), 2);
+    assert_eq!(c.resolve("anything").unwrap().components.len(), 1);
 }
 
 // ---- apply ----
@@ -285,7 +296,6 @@ fn first_apply_writes_atomically_and_records_generation_one() {
     assert_eq!(out.generation, Some(1));
     let written = read(&e.targets.flynnosd);
     flynnosd::config::Config::parse(&written).unwrap();
-    assert!(!e.targets.portal.exists(), "arcade runs only flynnosd");
     let s = Store::new(&e.state_dir);
     let g = s.load(1).unwrap();
     assert_eq!(
@@ -379,24 +389,28 @@ fn a_bad_file_never_reaches_disk() {
 
 #[test]
 fn a_failed_write_puts_earlier_files_back() {
-    let (t, mut e) = setup(
-        "base",
-        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
-    );
-    // flynnosd.toml exists with old content; portal's target is a directory so its rename fails
-    std::fs::create_dir_all(t.path("etc")).unwrap();
-    std::fs::write(&e.targets.flynnosd, "time_zone = \"America/Phoenix\"\n").unwrap();
-    std::fs::create_dir_all(&e.targets.portal).unwrap();
-    e.machine = "base".into();
-    let r = apply::apply(&e, &opts(1));
-    assert!(r.is_err());
+    let (t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let second = BASE.replace("\"info\"", "\"debug\"");
+    std::fs::write(&e.master, &second).unwrap();
+    apply::apply(&e, &opts(2)).unwrap();
+    let before = read(&e.targets.flynnosd);
+    assert!(before.contains("debug"));
+    // a rollback writes flynnosd.toml first, then flynnos.toml; that one is a
+    // link here, which is never written through, so the second write fails
+    let real = t.path("real.toml");
+    std::fs::rename(&e.master, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &e.master).unwrap();
+    let r = apply::rollback(&e, Some(1), &opts(3))
+        .unwrap_err()
+        .to_string();
+    assert!(r.contains("put back"), "{r}");
+    assert_eq!(read(&e.targets.flynnosd), before);
+    assert_eq!(read(&real), second);
     assert_eq!(
-        read(&e.targets.flynnosd),
-        "time_zone = \"America/Phoenix\"\n"
-    );
-    assert!(
-        Store::new(&e.state_dir).list().is_empty(),
-        "no generation for a failed apply"
+        Store::new(&e.state_dir).list().len(),
+        2,
+        "no generation for a failed rollback"
     );
 }
 
@@ -615,31 +629,21 @@ plugin = "linux-host"
 host = "box.example"
 "#;
 
-const OLD_PORTAL: &str = r#"
-[connectors.arcade]
-host = "flynnos@arcade.example"
-identity = "~/.ssh/flynnos-test"
-
-[portal.terminal]
-host = "arcade"
-"#;
-
 #[test]
 fn migrate_builds_a_file_that_resolves_to_the_same_files() {
-    let text = migrate::migrate(&Sources {
-        flynnosd: Some(OLD_FLYNNOSD.into()),
-        portal: Some(OLD_PORTAL.into()),
-    })
+    let text = migrate::migrate_for(
+        &Sources {
+            flynnosd: Some(OLD_FLYNNOSD.into()),
+        },
+        Some("arcade"),
+    )
     .unwrap();
     let c = Config::parse(&text).unwrap();
     c.check().unwrap();
-    assert_eq!(c.machines(), ["arcade", "mac"]);
+    assert_eq!(c.machines(), ["arcade"]);
     let arcade = c.resolve("arcade").unwrap();
     let old: toml::Table = OLD_FLYNNOSD.parse().unwrap();
     assert_eq!(arcade.components[0].table, old);
-    let mac = c.resolve("mac").unwrap();
-    let old: toml::Table = OLD_PORTAL.parse().unwrap();
-    assert_eq!(mac.components[0].table, old);
 
     // and the first apply over the old files changes nothing
     let t = Tmp::new();
@@ -648,7 +652,6 @@ fn migrate_builds_a_file_that_resolves_to_the_same_files() {
         state_dir: t.path("state"),
         targets: Targets {
             flynnosd: t.path("flynnosd.toml"),
-            portal: t.path("portal.toml"),
         },
         machine: "arcade".into(),
         author: "t".into(),
@@ -673,36 +676,21 @@ fn migrate_builds_a_file_that_resolves_to_the_same_files() {
 #[test]
 fn migrate_one_source_has_no_machine_tables() {
     let text = migrate::migrate(&Sources {
-        flynnosd: None,
-        portal: Some(OLD_PORTAL.into()),
+        flynnosd: Some(OLD_FLYNNOSD.into()),
     })
     .unwrap();
     assert!(!text.contains("[machine"));
-    assert!(text.contains("[connectors.arcade]"));
+    assert!(text.contains("[service.log]"));
     assert!(migrate::migrate(&Sources::default()).is_err());
 }
 
 #[test]
 fn migrate_refuses_what_it_cannot_place() {
-    let new_style = "schema = 1\n[connectors.arcade]\nhost = \"a\"\n";
-    let e = migrate::migrate(&Sources {
-        flynnosd: None,
-        portal: Some(new_style.into()),
-    })
-    .unwrap_err();
-    assert!(e.to_string().contains("already"), "{e}");
     let e = migrate::migrate(&Sources {
         flynnosd: Some("bogus = 1".into()),
-        portal: None,
     })
     .unwrap_err();
     assert!(e.to_string().contains("bogus"), "{e}");
-    let e = migrate::migrate(&Sources {
-        flynnosd: None,
-        portal: Some("[colors]\nx = 1\n[connectors.arcade]\nhost = \"a\"".into()),
-    })
-    .unwrap_err();
-    assert!(e.to_string().contains("colors"), "{e}");
 }
 
 // ---- migrate: every table flynnosd reads ----
@@ -890,7 +878,6 @@ fn migrate_carries_every_table_and_round_trips() {
     let text = migrate::migrate_for(
         &Sources {
             flynnosd: Some(ALL_TABLES.into()),
-            portal: None,
         },
         Some("arcade"),
     )
@@ -910,7 +897,6 @@ fn migrate_carries_every_table_and_round_trips() {
         state_dir: t.path("state"),
         targets: Targets {
             flynnosd: t.path("flynnosd.toml"),
-            portal: t.path("portal.toml"),
         },
         machine: "arcade".into(),
         author: "t".into(),
@@ -958,7 +944,6 @@ fn migrate_covers_every_top_level_key_flynnosd_reads() {
     // and a key flynnosd does not read is still refused, by flynnosd's parser
     let e = migrate::migrate(&Sources {
         flynnosd: Some(format!("{ALL_TABLES}\n[no_such_table]\nx = 1\n")),
-        portal: None,
     })
     .unwrap_err();
     assert!(e.to_string().contains("no_such_table"), "{e}");
@@ -1017,8 +1002,6 @@ fn flynnos(t: &Tmp, args: &[&str]) -> std::process::Output {
         .arg(t.path("state"))
         .arg("--flynnosd-target")
         .arg(t.path("out/flynnosd.toml"))
-        .arg("--portal-target")
-        .arg(t.path("out/portal.toml"))
         .arg("--machine")
         .arg("arcade")
         .stdin(std::process::Stdio::null())
@@ -1121,10 +1104,7 @@ fn write_atomic_never_follows_a_planted_name_or_link() {
 
 #[test]
 fn modes_are_kept_and_new_files_are_private_where_they_should_be() {
-    let (t, e) = setup(
-        "base",
-        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
-    );
+    let (t, e) = setup("base", "schema = 1\n[home]\ntime_zone = \"UTC\"\n");
     std::fs::create_dir_all(t.path("etc")).unwrap();
     std::fs::write(&e.targets.flynnosd, "time_zone = \"America/Phoenix\"\n").unwrap();
     std::fs::set_permissions(&e.targets.flynnosd, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -1141,12 +1121,6 @@ fn modes_are_kept_and_new_files_are_private_where_they_should_be() {
     if is_root() {
         assert_eq!((m.uid(), m.gid()), (0, 4242), "and its owner and group");
     }
-    let p = std::fs::metadata(&e.targets.portal).unwrap();
-    assert_eq!(
-        p.permissions().mode() & 0o7777,
-        0o600,
-        "a new PORTAL file is private"
-    );
     let s = std::fs::metadata(e.state_dir.join("generations/0001/meta.toml")).unwrap();
     assert_eq!(s.permissions().mode() & 0o7777, 0o600);
 }
@@ -1260,18 +1234,17 @@ fn a_stale_watcher_never_acts_on_an_older_try() {
 #[test]
 fn the_deadman_is_written_before_the_files_and_dropped_on_failure() {
     // a failing apply with --try leaves no pending marker
-    let (_t3, e3) = setup(
-        "base",
-        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
-    );
+    let (t3, e3) = setup("base", "schema = 1\n[home]\ntime_zone = \"UTC\"\n");
     apply::apply(&e3, &opts(1)).unwrap();
     std::fs::write(
         &e3.master,
-        "schema = 1\n[home]\ntime_zone = \"Europe/Paris\"\n[connectors.arcade]\nhost = \"b\"\n",
+        "schema = 1\n[home]\ntime_zone = \"Europe/Paris\"\n",
     )
     .unwrap();
-    std::fs::remove_file(&e3.targets.portal).unwrap();
-    std::fs::create_dir(&e3.targets.portal).unwrap();
+    // the target is a link now, which is never written through: the write fails
+    let real = t3.path("real.toml");
+    std::fs::rename(&e3.targets.flynnosd, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &e3.targets.flynnosd).unwrap();
     let mut o = opts(10);
     o.try_secs = Some(60);
     assert!(apply::apply(&e3, &o).is_err());
@@ -1280,6 +1253,63 @@ fn the_deadman_is_written_before_the_files_and_dropped_on_failure() {
         read(&e3.targets.flynnosd).contains("America/Phoenix")
             || read(&e3.targets.flynnosd).contains("UTC")
     );
+}
+
+/// Generation 2 as main recorded it before the Mac app was removed: a
+/// `portal.toml` beside `flynnosd.toml`, from a master that still has the
+/// app's section. A new `--try` (generation 3) is then waiting on top of it.
+fn a_try_over_an_old_two_file_generation() -> (Tmp, Env, String) {
+    let (t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(100)).unwrap();
+    let s = Store::new(&e.state_dir);
+    let mut old = s.load(1).unwrap();
+    old.number = 2;
+    old.parent = Some(1);
+    old.master = format!("{BASE}\n[connectors.arcade]\nhost = \"a\"\n");
+    old.files.push((
+        "portal".into(),
+        "[connectors.arcade]\nhost = \"a\"\n".into(),
+    ));
+    s.record(&old).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"debug\"")).unwrap();
+    let mut o = opts(200);
+    o.try_secs = Some(100);
+    assert_eq!(apply::apply(&e, &o).unwrap().generation, Some(3));
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+    (t, e, old.master)
+}
+
+#[test]
+fn a_try_reverts_onto_an_old_generation_that_has_a_portal_file() {
+    for by_hand in [false, true] {
+        let (t, e, old_master) = a_try_over_an_old_two_file_generation();
+        let reverted = if by_hand {
+            apply::revert_now(&e, 210)
+        } else {
+            apply::revert_due(&e, 300)
+        };
+        assert_eq!(reverted.unwrap(), Some(4), "by hand: {by_hand}");
+        let s = Store::new(&e.state_dir);
+        assert!(s.pending().is_none(), "nothing blocks the next apply");
+        assert!(read(&e.targets.flynnosd).contains("info"));
+        assert_eq!(read(&e.master), old_master);
+        assert!(!t.path("portal.toml").exists() && !t.path("etc/portal.toml").exists());
+        let names: Vec<String> = s.load(4).unwrap().files.into_iter().map(|f| f.0).collect();
+        assert_eq!(names, ["flynnosd"]);
+    }
+}
+
+#[test]
+fn a_generation_with_an_unknown_file_is_still_refused() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let s = Store::new(&e.state_dir);
+    let mut odd = s.load(1).unwrap();
+    odd.number = 2;
+    odd.files.push(("toaster".into(), "x = 1\n".into()));
+    s.record(&odd).unwrap();
+    let err = apply::rollback(&e, Some(2), &opts(2)).unwrap_err();
+    assert!(err.to_string().contains("unknown file toaster"), "{err}");
 }
 
 #[test]
@@ -1334,13 +1364,7 @@ fn the_yes_table_says_what_flynn_decided() {
     ] {
         assert_eq!(impact("flynnosd", k), Impact::Restart, "{k}");
     }
-    assert_eq!(impact("portal", "connectors.arcade.host"), Impact::Reload);
-    assert_eq!(impact("portal", "portal.terminal.host"), Impact::NeedsYes);
-    assert!(
-        plan::RULES
-            .iter()
-            .all(|(c, _, _)| ["flynnosd", "portal"].contains(c))
-    );
+    assert!(plan::RULES.iter().all(|(c, _, _)| *c == "flynnosd"));
 }
 
 #[test]
@@ -1365,31 +1389,31 @@ fn a_device_coming_and_going_is_not_a_yes_but_its_credential_is() {
 #[test]
 fn more_ways_to_write_a_secret_are_caught() {
     for bad in [
-        "[portal.terminal]\npassword = 12345678",
-        "[portal.terminal]\ntoken = [\"a\", \"b\"]",
-        "[portal.terminal]\nhost = \"https://user:hunter2@example.com/x\"",
-        "[portal.terminal]\nhost = \"dGhpcy9pcy9hL2xvbmcvYmFzZTY0L3NlY3JldC92YWx1ZTEyMw==\"",
-        "[portal.terminal]\npsk = \"x\"",
-        "[portal.terminal]\nauth = \"x\"",
-        "[portal.terminal]\nbearer = \"x\"",
-        "[portal.terminal]\ncookie = \"x\"",
-        "[portal.terminal]\npwd = \"x\"",
-        "[portal.terminal]\npass = \"x\"",
-        "[portal.terminal]\nssh_key = \"x\"",
-        "[portal.terminal.nested]\nclient-secret = 5",
+        "[service.example]\npassword = 12345678",
+        "[service.example]\ntoken = [\"a\", \"b\"]",
+        "[service.example]\nhost = \"https://user:hunter2@example.com/x\"",
+        "[service.example]\nhost = \"dGhpcy9pcy9hL2xvbmcvYmFzZTY0L3NlY3JldC92YWx1ZTEyMw==\"",
+        "[service.example]\npsk = \"x\"",
+        "[service.example]\nauth = \"x\"",
+        "[service.example]\nbearer = \"x\"",
+        "[service.example]\ncookie = \"x\"",
+        "[service.example]\npwd = \"x\"",
+        "[service.example]\npass = \"x\"",
+        "[service.example]\nssh_key = \"x\"",
+        "[service.example.nested]\nclient-secret = 5",
     ] {
         let e = err(&format!("schema = 1\n{bad}"));
         assert!(e.contains("secret"), "{bad}: {e}");
     }
     for ok in [
-        "[portal.terminal]\ntoken_file = \"/etc/flynnos/token\"",
-        "[portal.terminal]\nkey_ref = \"ha.admin\"",
-        "[portal.terminal]\nsecret_name = \"ha.admin\"",
-        "[portal.terminal]\nhost = \"123e4567-e89b-12d3-a456-426614174000\"",
-        "[portal.terminal]\nhost = \"a-very-long-host-name-for-the-box.home.example\"",
-        "[portal.terminal]\nhost = \"/var/lib/flynnos2/some/long/path/with/digits/123\"",
-        "[portal.terminal]\nhost = \"flynnos@arcade.example\"",
-        "[portal.terminal]\nkeys = []",
+        "[service.example]\ntoken_file = \"/etc/flynnos/token\"",
+        "[service.example]\nkey_ref = \"ha.admin\"",
+        "[service.example]\nsecret_name = \"ha.admin\"",
+        "[service.example]\nhost = \"123e4567-e89b-12d3-a456-426614174000\"",
+        "[service.example]\nhost = \"a-very-long-host-name-for-the-box.home.example\"",
+        "[service.example]\nhost = \"/var/lib/flynnos2/some/long/path/with/digits/123\"",
+        "[service.example]\nhost = \"flynnos@arcade.example\"",
+        "[service.example]\nkeys = []",
     ] {
         Config::parse(&format!("schema = 1\n{ok}")).unwrap_or_else(|e| panic!("{ok}: {e}"));
     }

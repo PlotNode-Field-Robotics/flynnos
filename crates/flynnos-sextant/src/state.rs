@@ -12,6 +12,7 @@ use crate::model::{
     SessionStatus, Shown,
 };
 use crate::orient::{EvKind, EventLog, WindowStats};
+use crate::retract::merge_open;
 use crate::store::{Line, MS_PER_DAY, OpStore, RDetail, RStep, SnapRec, day_of};
 use flynnos_items::store::{Clock, Rng};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -774,6 +775,29 @@ impl Sextant {
         n
     }
 
+    /// Moves the read log past changes the session has now been told about
+    /// (or that do not matter to it). Unlike [`Sextant::record_shown`] the
+    /// marker moves even when the version did not: a link change is found by
+    /// its seq alone, and must not be found again (FT-1480).
+    pub fn advance_shown(&self, handle: &str, items: &[(u64, u32)], marker: Seq) {
+        let (mut g, _) = self.enter();
+        if !g.st.sessions.contains_key(handle) {
+            return;
+        }
+        for &(i, v) in items {
+            let old = g.st.shown.get(handle).and_then(|m| m.get(&i)).copied();
+            if old.is_some_and(|x| v <= x.v && marker <= x.m) {
+                continue;
+            }
+            g.commit(Line::Shown {
+                s: handle.to_string(),
+                i,
+                v: old.map_or(v, |x| x.v.max(v)),
+                m: old.map_or(marker, |x| x.m.max(marker)),
+            });
+        }
+    }
+
     pub fn shown(&self, handle: &str) -> BTreeMap<u64, Shown> {
         self.lock()
             .st
@@ -791,8 +815,9 @@ impl Sextant {
 
     /// First delivery of a retraction (state becomes `Delivered`). If a
     /// different open retraction exists for the same item it is marked
-    /// `Superseded` first. Re-delivering the same id is a no-op. Returns
-    /// false for an unknown session.
+    /// `Superseded` first and the new one takes over what it said
+    /// ([`merge_open`], FT-1477). Re-delivering the same id is a no-op.
+    /// Returns false for an unknown session.
     pub fn deliver_retraction(&self, r: &Retraction) -> bool {
         let (mut g, now) = self.enter();
         if !g.st.sessions.contains_key(&r.session) {
@@ -803,11 +828,13 @@ impl Sextant {
                 .get(&r.session)
                 .and_then(|m| m.get(&r.item))
                 .cloned();
+        let mut r = r.clone();
         if let Some(old) = existing {
             if old.id == r.id {
                 return true;
             }
             if old.state.is_open() {
+                r = merge_open(&old, &r);
                 g.commit(Line::Retract {
                     s: r.session.clone(),
                     r: old.id,

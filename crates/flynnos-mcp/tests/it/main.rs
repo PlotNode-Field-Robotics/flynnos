@@ -3,6 +3,7 @@
 //! A new test file goes in this folder and gets its `mod` line here.
 
 mod activity;
+mod apply_release_retry;
 mod apps;
 mod assets;
 mod attachments;
@@ -19,6 +20,7 @@ mod budget;
 mod codex;
 mod common;
 mod date_order;
+mod device_fingerprint;
 mod device_jobs;
 mod device_registry;
 mod devices;
@@ -84,6 +86,7 @@ mod gem;
 mod gem_marks;
 mod health;
 mod hidden_chars;
+mod history_paging;
 mod hub;
 mod human;
 mod kora_score_ops;

@@ -340,6 +340,96 @@ pub fn compute(session: &str, shown: &BTreeMap<u64, Shown>, view: &View) -> Comp
     out
 }
 
+/// The name a changed label has in the `was` / `is` text (see [`render`]).
+fn text_key(label: &str) -> &str {
+    match label {
+        "closed" | "reopened" | "voided" => "state",
+        other => other,
+    }
+}
+
+/// `key -> value` of a `was` / `is` text, for the labels it was rendered
+/// from. A text that does not start with its first key (a changed procedure
+/// says its line in plain words) is that key's value as it stands. A key the
+/// clip cut off is missing.
+fn text_values<'a>(text: &'a str, labels: &'a [String]) -> BTreeMap<&'a str, &'a str> {
+    let mut starts: Vec<(&str, usize, usize)> = Vec::new(); // key, piece start, value start
+    let mut at = 0;
+    for key in labels.iter().map(|l| text_key(l)) {
+        if starts.iter().any(|(k, _, _)| *k == key) {
+            continue;
+        }
+        if starts.is_empty() {
+            let lead = format!("{key}=");
+            at = if text.starts_with(&lead) {
+                lead.len()
+            } else {
+                0
+            };
+            starts.push((key, 0, at));
+        } else {
+            let lead = format!("; {key}=");
+            if let Some(i) = text[at..].find(&lead) {
+                let from = at + i;
+                at = from + lead.len();
+                starts.push((key, from, at));
+            }
+        }
+    }
+    let ends = starts.iter().skip(1).map(|s| s.1).chain([text.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|((key, _, from), to)| (*key, &text[*from..to]))
+        .collect()
+}
+
+/// `new` replacing the still open `old` for the same item: the read log moved
+/// on when `old` was delivered, so `new` alone says only what changed since.
+/// The result keeps where the session last stood (`seen_v`, `seen_m` and the
+/// older `was`), lists the changes of both with the newest `is`, and has the
+/// stricter class, so nothing unacknowledged is lost (FT-1477).
+pub(crate) fn merge_open(old: &Retraction, new: &Retraction) -> Retraction {
+    let changed: Vec<String> = old
+        .changed
+        .iter()
+        .chain(&new.changed)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // `first` wins where both have a value
+    let join = |first: BTreeMap<&str, &str>, second: BTreeMap<&str, &str>| {
+        let mut done: BTreeSet<&str> = BTreeSet::new();
+        let mut parts: Vec<String> = Vec::new();
+        for key in changed.iter().map(|l| text_key(l)) {
+            if done.insert(key)
+                && let Some(v) = first.get(key).or_else(|| second.get(key))
+            {
+                parts.push(format!("{key}={v}"));
+            }
+        }
+        clip(parts.join("; "))
+    };
+    let was = join(
+        text_values(&old.was, &old.changed),
+        text_values(&new.was, &new.changed),
+    );
+    let is = join(
+        text_values(&new.is, &new.changed),
+        text_values(&old.is, &old.changed),
+    );
+    Retraction {
+        class: old.class.min(new.class),
+        seen_v: old.seen_v,
+        seen_m: old.seen_m,
+        was,
+        is,
+        changed,
+        ..new.clone()
+    }
+}
+
 /// True when `new` replaces `old` (rule 6): same session and item, a different
 /// id, and `old` still open. [`Sextant::deliver_retraction`] applies it.
 pub fn supersedes(new: &Retraction, old: &Retraction) -> bool {
@@ -359,7 +449,7 @@ pub fn deliver(sx: &Sextant, handle: &str, computed: &Computed, marker: Seq) -> 
     }
     let mut adv: Vec<(u64, u32)> = computed.advances.clone();
     adv.extend(computed.retractions.iter().map(|r| (r.item, r.now_v)));
-    sx.record_shown(handle, &adv, marker);
+    sx.advance_shown(handle, &adv, marker);
     n
 }
 
@@ -1014,6 +1104,153 @@ mod tests {
         let open = r.sx.open_retractions(&r.handle);
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, new.id);
+    }
+
+    /// FT-1477: the text of a decision changes (not acknowledged), then its
+    /// priority: the one open row says both, from where the session stood.
+    #[test]
+    fn newer_change_keeps_the_unacked_earlier_change() {
+        let r = rig();
+        let text = entry(
+            2,
+            20,
+            "desk-b",
+            "s-9-zzzz",
+            patched(json!({"title":"Use a; b=c"})),
+        );
+        let prio = entry(
+            3,
+            50,
+            "desk-c",
+            "s-8-yyyy",
+            patched(json!({"priority":"high"})),
+        );
+        let fields = json!({"title":"Use a","priority":"low"});
+        let first = item("decision", fields.clone(), vec![text.clone()]);
+        r.sx.record_shown(&r.handle, &[(first.id, 1)], 12);
+        let comp = compute(&r.handle, &r.sx.shown(&r.handle), &view_of(vec![first]));
+        deliver(&r.sx, &r.handle, &comp, 30);
+        let second = item("decision", fields, vec![text, prio]);
+        let comp = compute(&r.handle, &r.sx.shown(&r.handle), &view_of(vec![second]));
+        assert_eq!(comp.retractions[0].changed, ["priority"]);
+        deliver(&r.sx, &r.handle, &comp, 60);
+        let open = r.sx.open_retractions(&r.handle);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "r:50:FT-12");
+        assert_eq!(open[0].changed, ["priority", "title"]);
+        assert_eq!(open[0].was, "priority=low; title=Use a");
+        assert_eq!(open[0].is, "priority=high; title=Use a; b=c");
+        assert_eq!((open[0].seen_v, open[0].seen_m, open[0].now_v), (1, 12, 3));
+    }
+
+    /// FT-1477: both rows change the same field and the state; a procedure's
+    /// plain-words line survives being merged twice.
+    #[test]
+    fn merge_open_keeps_the_oldest_was_and_the_newest_is() {
+        let row = |seq: u64, changed: &[&str], was: &str, is: &str| Retraction {
+            id: format!("r:{seq}:FT-12"),
+            session: "s-2-bbbb".into(),
+            item: 12,
+            class: RClass::Behavioural,
+            seen_v: 1,
+            seen_m: 12,
+            now_v: 2,
+            seq,
+            changed: changed.iter().map(|c| (*c).to_string()).collect(),
+            was: was.into(),
+            is: is.into(),
+            by: "desk-b".into(),
+            state: RState::Delivered,
+            delivered_ms: None,
+            acked_ms: None,
+        };
+        let a = row(
+            20,
+            &["closed", "due"],
+            "state=open; due=none",
+            "state=closed; due=2026-12-09",
+        );
+        let b = row(
+            30,
+            &["due", "reopened"],
+            "due=2026-12-09; state=closed",
+            "due=2026-12-10; state=open",
+        );
+        let m = merge_open(&a, &b);
+        assert_eq!(m.changed, ["closed", "due", "reopened"]);
+        assert_eq!(m.was, "state=open; due=none");
+        assert_eq!(m.is, "state=open; due=2026-12-10");
+        assert_eq!(m.id, "r:30:FT-12");
+
+        let p = row(40, &["current"], "tidy v1 (the version loaded)", "tidy v2");
+        let m = merge_open(&merge_open(&a, &p), &b);
+        assert_eq!(m.changed, ["closed", "current", "due", "reopened"]);
+        assert_eq!(
+            m.was,
+            "state=open; current=tidy v1 (the version loaded); due=none"
+        );
+        assert_eq!(m.is, "state=open; current=tidy v2; due=2026-12-10");
+    }
+
+    /// FT-1480: a link change does not bump the item version. Once told and
+    /// acknowledged it stays told, also after the acknowledged row is dropped.
+    #[test]
+    fn acked_link_retraction_does_not_come_back_after_a_day() {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let sx = Sextant::open(
+            Box::new(MemOpStore::new(clock.clone())),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .expect("open");
+        let h = sx.mint("desk-a", Door::Ssh, "stdio").id;
+        let link = |seq: u64, session: &str, to: &str| {
+            entry(
+                1,
+                seq,
+                "desk-b",
+                session,
+                json!({"e":"link_added","link":{"ty":"blocks","to":to}}),
+            )
+        };
+        let foreign = link(40, "s-9-zzzz", "FT-3");
+        let it = item("decision", json!({}), vec![foreign.clone()]);
+        let id = it.id;
+        let view = view_of(vec![it]);
+        sx.record_brief(&h, 35, None, None);
+        sx.record_shown(&h, &[(id, 1)], 35);
+
+        let comp = compute(&h, &sx.shown(&h), &view);
+        assert_eq!(deliver(&sx, &h, &comp, 45), 1);
+        sx.record_brief(&h, 45, None, None);
+        assert_eq!(
+            sx.ack_retraction(&h, &comp.retractions[0].id),
+            AckResult::Acked
+        );
+
+        clock.advance(25 * 3_600_000);
+        sx.touch(&h, false); // the day roll drops the acknowledged row
+        assert!(sx.retraction(&h, "r:40:FT-12").is_none());
+        let comp = compute(&h, &sx.shown(&h), &view);
+        assert_eq!(comp, Computed::default());
+
+        // a later link is still news, and an own one is passed over once
+        let own = link(50, &h, "FT-4");
+        let view = view_of(vec![item(
+            "decision",
+            json!({}),
+            vec![foreign.clone(), own.clone()],
+        )]);
+        let comp = compute(&h, &sx.shown(&h), &view);
+        assert_eq!(comp.advances, vec![(id, 1)]);
+        deliver(&sx, &h, &comp, 55);
+        assert_eq!(compute(&h, &sx.shown(&h), &view), Computed::default());
+        let later = link(60, "s-9-zzzz", "FT-5");
+        let view = view_of(vec![item("decision", json!({}), vec![foreign, own, later])]);
+        let comp = compute(&h, &sx.shown(&h), &view);
+        assert_eq!(comp.retractions.len(), 1);
+        assert_eq!(comp.retractions[0].was, "link:blocks=FT-3,FT-4");
     }
 
     #[test]
