@@ -19,6 +19,22 @@ fn io(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Io(format!("{what}: {e}"))
 }
 
+/// One process talks on the line at a time, or their frames interleave
+/// (FT-1545). Only "somebody else holds it" refuses: a system that cannot lock
+/// a serial device goes on unlocked, as before.
+fn lock(file: &File) -> Result<(), Error> {
+    // SAFETY: the descriptor is valid while `file` is borrowed.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    {
+        return Err(Error::Io(
+            "port in use by another eg4-reader (stop the service or the other command first)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Serial {
     /// Open `path` at 9600 8N1. The path is not echoed in errors beyond the OS message.
     pub fn open(path: &str) -> Result<Serial, Error> {
@@ -28,6 +44,9 @@ impl Serial {
             .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
             .open(path)
             .map_err(|e| io("open", e))?;
+        // Before the line is touched: the flush below would cut another
+        // process's transaction in two.
+        lock(&file)?;
         let fd = file.as_raw_fd();
         // SAFETY: `fd` is a valid open descriptor owned by `file` for this whole
         // block, and `tio` is a plain C struct that tcgetattr fully initialises.
@@ -83,7 +102,14 @@ impl Serial {
 }
 
 impl Transport for Serial {
+    fn release(&mut self) {
+        // SAFETY: the descriptor is valid while `self.file` is open.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+
+    // every transaction starts here, so a released lock is taken back first
     fn discard_input(&mut self) -> Result<(), Error> {
+        lock(&self.file)?;
         // SAFETY: the descriptor is valid while `self.file` is open.
         if unsafe { libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH) } != 0 {
             return Err(io("tcflush", std::io::Error::last_os_error()));
@@ -127,5 +153,46 @@ impl Transport for Serial {
             }
             Err(e) => Err(io("read", e)),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A pseudo-terminal: the master (kept open) and the slave's path.
+    fn pty() -> (File, String) {
+        let master = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open("/dev/ptmx")
+            .unwrap();
+        let mut name = [0 as libc::c_char; 64];
+        // SAFETY: `master` is open, and `name` is as long as the size passed.
+        let path = unsafe {
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0);
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
+            assert_eq!(
+                libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()),
+                0
+            );
+            std::ffi::CStr::from_ptr(name.as_ptr())
+        };
+        (master, path.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_second_open_of_the_port_is_refused_until_the_first_lets_go() {
+        let (_master, path) = pty();
+        let mut first = Serial::open(&path).unwrap();
+        let refused = Serial::open(&path).err().unwrap().to_string();
+        assert!(refused.contains("port in use"), "{refused}");
+        first.release();
+        let second = Serial::open(&path).unwrap();
+        let refused = first.discard_input().unwrap_err().to_string();
+        assert!(refused.contains("port in use"), "{refused}");
+        drop(second);
+        first.discard_input().unwrap();
     }
 }

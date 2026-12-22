@@ -1004,3 +1004,25 @@ fn wire_connect_with_will_retained_publishes_and_clean_goodbye() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_repository_dropped_across_a_reconnect_or_a_restart_is_removed() {
+    let cleared =
+        |log: &[(String, String, bool)]| log.iter().filter(|(_, p, r)| p.is_empty() && *r).count();
+    let file = std::env::temp_dir().join(format!("ci-announced-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let (p, rec) = publisher();
+    let mut p = p.with_state_file(file.clone());
+    p.on_connect(Ok(snap()), NOW);
+    let (restarted, again) = publisher();
+    let mut restarted = restarted.with_state_file(file.clone());
+    rec.take();
+    p.on_connect(Ok(CiSnapshot::default()), NOW);
+    let log = rec.take();
+    assert_eq!(cleared(&log), 6 + 1 + 1, "{log:?}");
+    // the second publisher read the file before the first one emptied it
+    restarted.on_connect(Ok(CiSnapshot::default()), NOW);
+    let log = again.take();
+    assert_eq!(cleared(&log), 6 + 1 + 1, "{log:?}");
+    let _ = std::fs::remove_file(&file);
+}

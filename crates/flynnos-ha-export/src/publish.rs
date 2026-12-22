@@ -2,6 +2,7 @@
 //! [`Exporter`] writes to a [`Sink`]. Tests use a recording sink; the real
 //! one is in [`crate::mqtt`].
 
+use crate::announced::AnnouncedFile;
 use crate::assets;
 use crate::collect::Collector;
 use crate::config::HaExport;
@@ -11,6 +12,7 @@ use crate::model::{clean_up, up_problems};
 use crate::mqtt::{Host, Level};
 use crate::update;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,8 +28,9 @@ pub struct Exporter<S: Sink> {
     version: &'static str,
     host: Option<Arc<dyn Host>>,
     /// Up-list entities whose discovery config has been published:
-    /// object id to its discovery topic (kept so it can be removed again).
-    announced_up: BTreeMap<String, String>,
+    /// object id to its discovery topic (kept so it can be removed again)
+    /// and whether the sink has taken the config on this connection.
+    announced_up: BTreeMap<String, (String, bool)>,
     /// A publish failed and nothing has gone through since (logged once).
     failing: bool,
     /// Up-list problems already logged (each is logged once).
@@ -35,7 +38,8 @@ pub struct Exporter<S: Sink> {
     /// The counts the alert event entity compares against (FT-307).
     watch: events::Watch,
     /// Per-asset discovery configs announced (FT-304): topic to payload, so a
-    /// changed one is sent again and one that is gone is removed.
+    /// changed one is sent again and one that is gone is removed. An empty
+    /// payload means "to be sent again".
     announced_assets: BTreeMap<String, String>,
     /// The retained state topics written for those assets: one that is gone
     /// is cleared too, so the last readings do not stay on the broker.
@@ -43,6 +47,8 @@ pub struct Exporter<S: Sink> {
     /// Set on every status tick: a newer signed build is known (FT-310). The
     /// Install gate reads it.
     update_available: Option<Arc<AtomicBool>>,
+    /// The announced Up and asset topics on disk (FT-1543).
+    file: Option<AnnouncedFile>,
 }
 
 pub const ONLINE: &str = "online";
@@ -63,6 +69,61 @@ impl<S: Sink> Exporter<S> {
             announced_assets: BTreeMap::new(),
             asset_states: BTreeSet::new(),
             update_available: None,
+            file: None,
+        }
+    }
+
+    /// Keep the announced topics in `path`, and take over those an earlier
+    /// run left there, so that what is gone since is removed. Only topics of
+    /// this publisher's own Up and asset entities are taken over.
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        let file = AnnouncedFile::open(path);
+        let config = format!("{}/", self.cfg.discovery_prefix);
+        let asset_state = format!("{}/asset/", self.cfg.topic_prefix);
+        for t in file.topics() {
+            if t.starts_with(&asset_state) && t.ends_with("/state") {
+                self.asset_states.insert(t.clone());
+                continue;
+            }
+            let Some(rest) = t.strip_prefix(&config) else {
+                continue;
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            let [_, node, object, "config"] = parts[..] else {
+                continue;
+            };
+            if node == DEVICE_ID && object.starts_with("up_") {
+                self.announced_up
+                    .insert(object.to_string(), (t.clone(), false));
+            } else if node
+                .strip_prefix(DEVICE_ID)
+                .is_some_and(|n| n.starts_with('_'))
+            {
+                self.announced_assets.insert(t.clone(), String::new());
+            }
+        }
+        self.file = Some(file);
+        self
+    }
+
+    fn save_announced(&mut self) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        let now = self
+            .announced_up
+            .values()
+            .map(|(t, _)| t)
+            .chain(self.announced_assets.keys())
+            .chain(&self.asset_states)
+            .cloned()
+            .collect();
+        if let Err(e) = file.save(now) {
+            let msg = format!(
+                "home assistant export: cannot keep the list of announced topics ({})",
+                e.kind()
+            );
+            self.log(Level::Warn, &msg);
         }
     }
 
@@ -86,8 +147,10 @@ impl<S: Sink> Exporter<S> {
 
     /// Publish one message. The first failure after a good run is logged (the
     /// queue was full or the connection is gone); the next success re-arms it.
-    fn put(&mut self, topic: &str, payload: &str, retain: bool) {
-        if self.sink.publish(topic, payload, retain) {
+    /// True when the sink took the message.
+    fn put(&mut self, topic: &str, payload: &str, retain: bool) -> bool {
+        let sent = self.sink.publish(topic, payload, retain);
+        if sent {
             self.failing = false;
         } else if !self.failing {
             self.failing = true;
@@ -96,6 +159,7 @@ impl<S: Sink> Exporter<S> {
                 "home assistant export: a message was not sent (the queue is full or the connection is gone); later ones may be lost too",
             );
         }
+        sent
     }
 
     fn announce(&mut self, specs: &[EntitySpec]) {
@@ -109,14 +173,21 @@ impl<S: Sink> Exporter<S> {
     /// Run on every (re)connect: retained discovery configs for every
     /// entity, then `online`, then a first state of both groups.
     pub fn on_connect(&mut self, now: i64) {
-        self.announced_up.clear();
-        self.announced_assets.clear();
+        // the broker may have lost everything, so all is sent again; what was
+        // announced is remembered, so that what left meanwhile is removed
+        for (_, sent) in self.announced_up.values_mut() {
+            *sent = false;
+        }
+        for payload in self.announced_assets.values_mut() {
+            payload.clear();
+        }
         let specs = static_entities();
         self.announce(&specs);
         self.announce_extras();
         let up = self.collector.up_list();
         self.sync_up_entities(&up);
         self.sync_assets();
+        self.save_announced();
         let topic = availability(&self.cfg);
         self.put(&topic, ONLINE, true);
         self.tick_services();
@@ -159,12 +230,12 @@ impl<S: Sink> Exporter<S> {
             .cloned()
             .collect();
         for t in gone {
-            self.put(&t, "", true);
-            self.announced_assets.remove(&t);
+            if self.put(&t, "", true) {
+                self.announced_assets.remove(&t);
+            }
         }
         for (t, p) in want {
-            if self.announced_assets.get(&t) != Some(&p) {
-                self.put(&t, &p, true);
+            if self.announced_assets.get(&t) != Some(&p) && self.put(&t, &p, true) {
                 self.announced_assets.insert(t, p);
             }
         }
@@ -191,20 +262,22 @@ impl<S: Sink> Exporter<S> {
             .announced_up
             .iter()
             .filter(|(o, _)| !now.contains(o.as_str()))
-            .map(|(o, t)| (o.clone(), t.clone()))
+            .map(|(o, (t, _))| (o.clone(), t.clone()))
             .collect();
         for (object, topic) in gone {
-            self.put(&topic, "", true);
-            self.announced_up.remove(&object);
+            if self.put(&topic, "", true) {
+                self.announced_up.remove(&object);
+            }
         }
-        let fresh: Vec<EntitySpec> = specs
-            .into_iter()
-            .filter(|e| !self.announced_up.contains_key(&e.object))
-            .collect();
-        self.announce(&fresh);
-        for e in fresh {
+        for e in specs {
+            if self.announced_up.get(&e.object).is_some_and(|(_, s)| *s) {
+                continue;
+            }
+            let payload = discovery_payload(&self.cfg, &e, self.version).to_string();
             let topic = discovery_topic(&self.cfg, &e);
-            self.announced_up.insert(e.object, topic);
+            if self.put(&topic, &payload, true) {
+                self.announced_up.insert(e.object, (topic, true));
+            }
         }
     }
 
@@ -227,14 +300,18 @@ impl<S: Sink> Exporter<S> {
         let mut live = BTreeSet::new();
         for c in self.sync_assets() {
             let topic = assets::state_topic(&self.cfg, &c);
-            self.put(&topic, &assets::state_json(&c).to_string(), true);
+            if self.put(&topic, &assets::state_json(&c).to_string(), true) {
+                self.asset_states.insert(topic.clone());
+            }
             live.insert(topic);
         }
         let gone: Vec<String> = self.asset_states.difference(&live).cloned().collect();
         for topic in gone {
-            self.put(&topic, "", true);
+            if self.put(&topic, "", true) {
+                self.asset_states.remove(&topic);
+            }
         }
-        self.asset_states = live;
+        self.save_announced();
         // the alert event (FT-307): not retained, so a restart never replays
         // one; only a rise in a count fires
         let needs = snap.sea.map(|c| c.waiting_on_flynn);
@@ -264,15 +341,16 @@ impl<S: Sink> Exporter<S> {
         }
     }
 
-    /// The feature is switched off while running: remove every entity from
-    /// Home Assistant (an empty retained payload on each discovery topic),
-    /// then say offline. A restart with the feature on announces them again.
+    /// Remove every entity from Home Assistant (an empty retained payload on
+    /// each discovery topic), then say offline. Nothing calls this yet: with
+    /// `enabled = false` the service never connects, so the retained topics
+    /// stay on the broker until the device is deleted in Home Assistant.
     pub fn retire(&mut self) {
         for e in static_entities() {
             let topic = discovery_topic(&self.cfg, &e);
             self.put(&topic, "", true);
         }
-        let topics: Vec<String> = self.announced_up.values().cloned().collect();
+        let topics: Vec<String> = self.announced_up.values().map(|(t, _)| t.clone()).collect();
         for topic in topics {
             self.put(&topic, "", true);
         }
@@ -295,6 +373,7 @@ impl<S: Sink> Exporter<S> {
         if let Some(f) = &self.update_available {
             f.store(false, Ordering::SeqCst);
         }
+        self.save_announced();
         self.goodbye();
     }
 
@@ -930,5 +1009,105 @@ mod tests {
         ex.retire();
         assert!(!flag.load(Ordering::SeqCst), "retired: no install");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Refuses the first publish to a topic containing `0`, takes the rest.
+    #[derive(Clone)]
+    struct RefuseOnce(Arc<Mutex<Option<&'static str>>>, Rec);
+    impl Sink for RefuseOnce {
+        fn publish(&mut self, t: &str, p: &str, r: bool) -> bool {
+            let mut refuse = self.0.lock().unwrap();
+            if refuse.is_some_and(|s| t.contains(s)) {
+                *refuse = None;
+                return false;
+            }
+            self.1.publish(t, p, r)
+        }
+    }
+
+    #[test]
+    fn a_refused_config_is_not_counted_as_announced() {
+        let rec = Rec::default();
+        let sink = RefuseOnce(Arc::new(Mutex::new(Some("/up_eg4/"))), rec.clone());
+        let c = Collector::with(
+            Box::new(NoRunner),
+            Paths {
+                reboot_required: "/nonexistent/r".into(),
+                update_stamp: "/nonexistent/s".into(),
+            },
+            Box::new(Up(Arc::new(Mutex::new(vec![entry("eg4", State::Up)])))),
+            "0.1.0",
+        );
+        let cfg = HaExport {
+            enabled: true,
+            host: "mqtt.example".into(),
+            ..HaExport::default()
+        };
+        let mut ex = Exporter::new(cfg, sink, c, "0.1.0");
+        let sent = |rec: &Rec| {
+            rec.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _, _)| t.ends_with("/up_eg4/config"))
+                .count()
+        };
+        ex.on_connect(0);
+        assert_eq!(sent(&rec), 0, "refused");
+        ex.tick_status(60);
+        assert_eq!(sent(&rec), 1, "sent again on the next tick");
+    }
+
+    fn one_asset() -> crate::assets::AssetFacts {
+        crate::assets::AssetFacts {
+            id: "AS-7".into(),
+            name: "Test generator".into(),
+            make: None,
+            model: None,
+            lifecycle: Some("in_service".into()),
+            area: None,
+            meters: Vec::new(),
+        }
+    }
+
+    const LIFE: &str = "homeassistant/sensor/arcade_flynnos_as_7/lifecycle/config";
+
+    #[test]
+    fn an_asset_switched_off_while_the_broker_was_away_is_removed_on_connect() {
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        st.lock().unwrap().assets = vec![one_asset()];
+        ex.on_connect(0);
+        st.lock().unwrap().assets = Vec::new();
+        ex.on_connect(60);
+        let gone = empties(&rec);
+        assert!(gone.iter().any(|t| t == LIFE), "{gone:?}");
+        assert!(gone.iter().any(|t| t == "flynnos/arcade/asset/as_7/state"));
+    }
+
+    #[test]
+    fn what_left_while_the_service_was_stopped_is_removed_after_a_restart() {
+        let file = std::env::temp_dir().join(format!("ha-announced-{}", std::process::id()));
+        // a topic that is not this publisher's own must never be cleared
+        let other = "homeassistant/sensor/other_app/temp/config";
+        std::fs::write(&file, format!("{other}\n")).unwrap();
+        let (ex, _, st) = live(base(), "/nonexistent/s", None);
+        let mut ex = ex.with_state_file(file.clone());
+        st.lock().unwrap().assets = vec![one_asset()];
+        st.lock().unwrap().up = vec![entry("nas", State::Up)];
+        ex.on_connect(0);
+        let (ex, rec, _) = live(base(), "/nonexistent/s", None);
+        let mut ex = ex.with_state_file(file.clone());
+        ex.on_connect(60);
+        let gone = empties(&rec);
+        for t in [
+            LIFE,
+            "flynnos/arcade/asset/as_7/state",
+            "homeassistant/sensor/arcade_flynnos/up_nas/config",
+        ] {
+            assert!(gone.iter().any(|g| g == t), "{t}: {gone:?}");
+        }
+        assert!(!gone.iter().any(|g| g == other), "{gone:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        let _ = std::fs::remove_file(&file);
     }
 }

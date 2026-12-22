@@ -176,7 +176,8 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         &cfg.topology_topic,
         cfg.topology_max_bytes,
         cfg.clients.clone(),
-    );
+    )
+    .with_state_file(cfg.session_file.with_file_name("eero-announced.txt"));
     let mut poller: Option<Poller<Https, FileStore>> = None;
     let mut reading = Reading::default();
     let mut state = ReaderState::LoginRequired;
