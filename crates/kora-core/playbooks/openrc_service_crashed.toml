@@ -1,16 +1,12 @@
-# FT-1417: OpenRC says "* status: crashed" (rc-service status), but a log shipper or another tool words it as
-# "status=crashed", "status - crashed", "service X crashed", "OpenRC: X has crashed". Each way is its own entry, so a lone
-# "crashed" (an app's own text) or "status" does not fire. Generic crash lines with no OpenRC wording
-# ("application crashed", a kernel panic) are other problems and stay unmatched. English only (FT-1191).
+# FT-1417: OpenRC says "* status: crashed" (rc-service status); another tool or shipper may word it "rc-service X status=crashed" or
+# "openrc: X has crashed". Anything beyond the exact "status: crashed" needs an OpenRC word (openrc, rc-service, rc-status,
+# supervise-daemon, init.d) on the same line, so a systemd, docker, gpg or dbus "crashed" never fires. Generic crash lines
+# ("application crashed", "Journal crashed", a kernel panic, a systemd-journald status=crashed) are other problems and stay
+# unmatched. English only (FT-1191).
 # Starter playbook: openrc_service_crashed (Services). FT-1171. Hand written. Source is journal (FT-1383), see alpine_repo_unreachable.
 [playbook.openrc_service_crashed]
-match     = { source = "journal", not_words = ["not crashed", "never crashed", "no crash"], any = [
+match     = { source = "journal", not_words = ["not crashed", "never crashed"], any = [
   { template = "*status: crashed*" },
-  { template = "*status=crashed*" },
-  { template = "*status = crashed*" },
-  { template = "*status - crashed*" },
-  { template = "*status is crashed*" },
-  { words = ["service crashed|service * crashed|daemon crashed"] },
   { words = ["openrc|rc-service|rc-status|supervise-daemon|init.d", "crashed"] },
 ] }
 severity  = "normal"

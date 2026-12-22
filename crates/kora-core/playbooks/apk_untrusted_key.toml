@@ -1,10 +1,10 @@
 # FT-1415: apk also says "signature not trusted" (and "UNTRUSTED signature" in other case). The words need a signature
-# and an untrusted word together, or apk, a key and one; a BAD signature or a lone "trusted" does not fire. English only (FT-1191).
+# and an untrusted word together with apk or alpine (a TLS or gpg "signature not trusted" stays quiet), or apk, a key and one; a BAD signature or a lone "trusted" does not fire. English only (FT-1191).
 # Starter playbook: apk_untrusted_key (Updates). FT-1171. Hand written. Never trusts a key by itself. Source is journal (FT-1383), see alpine_repo_unreachable.
 [playbook.apk_untrusted_key]
 match     = { source = "journal", any = [
   { template = "*UNTRUSTED signature*" },
-  { words = ["signature", "untrusted|not trusted|no trusted"] },
+  { words = ["signature", "untrusted|not trusted|no trusted", "apk|alpine"] },
   { words = ["apk|apkindex|alpine", "key", "untrusted|not trusted"] },
 ] }
 severity  = "high"

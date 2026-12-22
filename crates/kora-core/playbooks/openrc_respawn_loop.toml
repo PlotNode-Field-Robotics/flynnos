@@ -9,8 +9,8 @@
 [playbook.openrc_respawn_loop]
 match     = { source = "journal", words = ["supervise-daemon"], any = [
   { words = ["exited with return code|exited with exit code|exited with status|exited with code|terminated with return code"], min_count = 2 },
-  { words = ["respawning too fast|respawn limit|respawn attempts|respawned * too many times|too many respawns|respawn_max exceeded"] },
-  { words = ["respawn rate|respawn frequency|respawn count|respawns", "exceed|excessive|too high|too fast|too many|over the limit|threshold"] },
+  { words = ["respawning too fast|respawn limit|respawn attempts|respawned * too many times|too many respawns|respawn_max exceeded|respawning too rapid"] },
+  { words = ["respawn rate|respawn frequency|respawn count|respawns", "exceed|excessive|too high|too fast|too many|over the limit"] },
 ] }
 severity  = "high"
 explain   = "An Alpine service keeps being respawned by supervise-daemon: {message}"

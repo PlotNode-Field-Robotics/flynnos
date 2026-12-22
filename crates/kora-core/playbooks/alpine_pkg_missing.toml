@@ -1,12 +1,12 @@
 # FT-1414: apk says "unable to select packages", and other tools or shippers say "failed to select", "cannot choose",
 # "could not resolve package ... no such package". The select/choose/resolve wording needs "package" beside it, so a mirror
-# or host that cannot be selected or resolved does not fire. English only (FT-1191).
+# or host that cannot be selected or resolved does not fire. The reworded lines also need apk or alpine on the line, so apt, dnf, pip and npm lines stay quiet. English only (FT-1191).
 # Starter playbook: alpine_pkg_missing (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); its unrelated confirm check was dropped. Source is journal (FT-1383): an Alpine system log line reaches Tentacle through the journal; nothing gives it as app.
 [playbook.alpine_pkg_missing]
 match     = { source = "journal", any = [
   { template = "*unable to select packages*" },
-  { words = ["no such package"] },
-  { words = ["unable to select|unable to choose|cannot select|cannot choose|failed to select|failed to choose|could not select|could not choose|unable to resolve|cannot resolve|could not resolve|failed to resolve", "package|packages", "no such|not found|missing|does not exist|not available"] },
+  { words = ["no such package", "apk|alpine"] },
+  { words = ["unable to select|unable to choose|cannot select|cannot choose|failed to select|failed to choose|could not select|could not choose|unable to resolve|cannot resolve|could not resolve|failed to resolve", "package|packages", "no such|not found|missing|does not exist|not available", "apk|alpine"] },
 ] }
 severity  = "normal"
 explain   = "Alpine apk cannot find a package the system asks for: {message}"
