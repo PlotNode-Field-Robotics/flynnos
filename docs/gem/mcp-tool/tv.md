@@ -20,7 +20,7 @@ FlynnOS sends from ARCADE. It talks to the TV over TLS and trusts only the certi
   - `rest`: the page (`url`) the TV shows as its screensaver, with the same `width`, `bare` and `fit`. Needs `why`.
   - `status`: whether the TV answers, and what it shows.
   - `list`: the ready screens, and those waiting for Flynn. Needs only `devices:read`.
-  - `pair`: puts a new TV on the list as waiting. Needs `name`, `entity` and `address`. A TV already on the list only gets a new key; its record stays as it is.
+  - `pair`: puts a new TV on the list as waiting. Needs `name`, `entity` and `address`. A TV already on the list gets a new key. If its address and player are the ones on the list, its record stays as it is; if they differ, or it was retired, a new waiting record is made for Flynn to approve (a waiting record somebody changed stays as it is, and the answer says to set the new details on it).
 - `screen`: which TV, by name or id (`DV-12`). Left out: the only ready one.
 - `text`: plain text, up to 1 MB.
 - `item`: an item id (`FT-12`). The TV shows its id, title and body.
@@ -42,7 +42,7 @@ Pairing opens the TV app's pairing window over ADB with a one-time code, reads i
 
 For `show`, `home` and `rest`: `screen`, `name`, `record` (the number of the recorded show), and from the TV `drawn_ms` (when it was on the screen) and `total_ms`. For a page: `css_width`, the width it was laid out at. For a PDF: `page` and `pages`, how many it has. `woke` says when Home Assistant had to wake it first.
 
-For `status`: `answers` (it answered), `app_in_front` (the FlynnOS app is in front; false means another app or a dark screen), `resting` (its screensaver runs), `app_api_level` (the TV's Android API level), `last_shown` (what FlynnOS last put there and when) and `say`, one line in plain words. For `list`: `screens` (ready, with id and name) and `waiting`. For `pair`: `paired`, `state` `waiting`, `screen_pin` and what comes next; for a TV already on the list, `again` with its id.
+For `status`: `answers` (it answered), `app_in_front` (the FlynnOS app is in front; false means another app or a dark screen), `resting` (its screensaver runs), `app_api_level` (the TV's Android API level), `last_shown` (what FlynnOS last put there and when) and `say`, one line in plain words. For `list`: `screens` (ready, with id and name) and `waiting`. For `pair`: `paired`, `state` `waiting`, `screen_pin` and what comes next; for a TV already on the list with the same address and player, `again` with its id. When a ready TV moved, `replaces` names its record, which stays as it is until Flynn approves the new one on the Portal as that TV set up again.
 
 ## When it fails
 

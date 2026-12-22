@@ -680,6 +680,109 @@ fn pairing_reads_the_pin_through_home_assistant_and_lists_the_tv_as_waiting_once
     assert!(asked[2].contains("tls sha256"), "{}", asked[2]);
 }
 
+/// FT-1611: pairing a TV that moved, or was retired, leaves a waiting record
+/// with its address; the record Flynn said yes to is not touched.
+#[test]
+fn pairing_a_tv_that_moved_or_was_retired_leaves_a_record_to_approve() {
+    let line = format!("I FlynnOS: pairing open for two minutes; tls sha256 {PIN}");
+    let mut answers = ha_pairing(&line);
+    answers.extend(ha_pairing(&line));
+    answers.extend(ha_pairing(&line));
+    let (port, ha) = fake_ha(answers);
+    let r = rig_with(Some(port));
+    let id = r.screen("hall tv", true);
+    let prepared = json!({"ok": true, "code": "00112233445566778899aabbccddeeff"});
+    r.says_in_turn(&[
+        prepared.clone(),
+        json!({"ok": true}),
+        prepared.clone(),
+        json!({"ok": true}),
+        prepared,
+        json!({"ok": true}),
+    ]);
+    let pair = |a: &str| {
+        json!({"do": "pair", "name": "den tv",
+            "entity": "media_player.synthetic_tv", "address": a})
+    };
+    let listed = |r: &Rig| {
+        r.core.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| !it.voided && it.fields.get("screen_pin") == Some(&json!(PIN)))
+                .map(|it| {
+                    (
+                        it.fields["name"].clone(),
+                        it.fields["state"].clone(),
+                        it.fields["addresses"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let v = r.ok("tv", pair("10.255.0.9"));
+    assert_eq!(
+        (&v["state"], &v["replaces"]),
+        (&json!("waiting"), &json!(id)),
+        "{v}"
+    );
+    assert_eq!(
+        listed(&r),
+        [
+            (json!("hall tv"), json!("ready"), json!(["192.0.2.60"])),
+            (json!("hall tv"), json!("waiting"), json!(["10.255.0.9"]))
+        ]
+    );
+    let v_new = |r: &Rig| {
+        r.core.store.read(|v, _| {
+            let it = v
+                .items
+                .values()
+                .rfind(|it| it.fields.get("screen_pin") == Some(&json!(PIN)))
+                .unwrap();
+            flynnos_items::ids::display(it.id)
+        })
+    };
+    // moved again before the yes: one waiting record, with the newest address
+    r.ok("tv", pair("10.255.0.10"));
+    assert_eq!(
+        listed(&r),
+        [
+            (json!("hall tv"), json!("ready"), json!(["192.0.2.60"])),
+            (json!("hall tv"), json!("waiting"), json!(["10.255.0.10"]))
+        ]
+    );
+    // the yes, then retired: pairing it again brings it back to be approved
+    let new = v_new(&r);
+    let ops = r
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_tron::device_accept::accept_ops(v, &new, Some(&id)))
+        .unwrap()
+        .1;
+    let me = flynnos_tron::principal::Principal::web_owner("flynn", "portal:1", "pk-synthetic");
+    let plan = r.core.tron.plan(&me, &ops, None).unwrap();
+    r.core.tron.apply(&me, plan.n, "k-flynn-moved").unwrap();
+    let ver = r.ok("get", json!({"ids": [id]}))["items"][0]["v"].clone();
+    r.write(
+        json!({"op": "update", "id": id, "expected_version": ver,
+            "set": {"state": "retired"}, "reason": "synthetic check"}),
+        "k-retire-tv",
+    );
+    let v = r.ok("tv", pair("10.255.0.10"));
+    assert_eq!(v["state"], "waiting", "{v}");
+    let at = json!(["10.255.0.10"]);
+    assert_eq!(
+        listed(&r),
+        [
+            (json!("hall tv"), json!("retired"), at.clone()),
+            (json!("den tv"), json!("waiting"), at)
+        ]
+    );
+    ha.join().unwrap();
+}
+
 /// FT-997: status says in plain fields whether the TV answers, whether the
 /// FlynnOS app is in front, and what FlynnOS last showed there.
 #[test]
