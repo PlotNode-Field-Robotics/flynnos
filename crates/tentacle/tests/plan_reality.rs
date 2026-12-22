@@ -16,8 +16,12 @@ use tentacle::probe::{Facts, ProbeCfg, Prober};
 
 const T0: i64 = 1_797_000_000_000;
 
+/// A fresh folder per call: tests run side by side, so two callers with the
+/// same name must never share one (the USB tests raced on macOS).
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("tentacle-pr-{}-{name}", std::process::id()));
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("tentacle-pr-{}-{name}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
