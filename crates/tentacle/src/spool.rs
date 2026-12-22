@@ -14,6 +14,10 @@
 //! * Delivered and dropped items are removed by rewriting the
 //!   file (temporary file, fsync, rename) once enough of it is dead, so
 //!   the file never grows without bound.
+//! * An item Kora refuses moves to `quarantine.jsonl` beside the spool
+//!   (same line format, same permissions, FT-1570). It is capped at a
+//!   quarter of the spool cap; over it the lowest-severity, oldest item is
+//!   dropped first, critical ones last.
 //! * On open the file is read back; a torn last line (power cut while
 //!   writing) is skipped.
 
@@ -92,7 +96,12 @@ pub struct Spool {
     /// Items dropped over the hard ceiling, critical ones included.
     pub dropped_hard: u64,
     batch: Option<(String, Vec<u64>)>,
+    /// The quarantine lines of a spool kept only in memory.
+    held: Vec<u8>,
 }
+
+/// The quarantine file is at most this fraction of the spool cap.
+pub const QUARANTINE_DIVISOR: u64 = 4;
 
 impl Spool {
     /// A spool kept only in memory (`--out` mode and tests).
@@ -109,6 +118,7 @@ impl Spool {
             dropped: 0,
             dropped_hard: 0,
             batch: None,
+            held: Vec::new(),
         }
     }
 
@@ -278,6 +288,77 @@ impl Spool {
         self.append(&text)?;
         self.settle_batch();
         self.maybe_compact()
+    }
+
+    /// Move items to quarantine: written there first, then removed from the
+    /// spool. Returns how many quarantined items the size cap dropped. On
+    /// error nothing is removed.
+    pub fn quarantine(&mut self, seqs: &[u64]) -> Result<u64, String> {
+        let mut lines: Vec<(Severity, Vec<u8>)> = self
+            .quarantined_bytes()?
+            .split(|b| *b == b'\n')
+            .filter_map(|l| {
+                let parsed: Line = serde_json::from_slice(l).ok()?;
+                Some((parsed.sev, l.to_vec()))
+            })
+            .collect();
+        for it in seqs.iter().filter_map(|s| self.items.get(s)) {
+            let l = Line {
+                seq: it.seq,
+                sev: it.sev,
+                kind: it.kind,
+                body: it.body.clone(),
+            };
+            let text = serde_json::to_vec(&l).map_err(|_| "spool: cannot encode".to_string())?;
+            lines.push((it.sev, text));
+        }
+        let cap = self.cap / QUARANTINE_DIVISOR;
+        let mut size: u64 = lines.iter().map(|(_, l)| l.len() as u64 + 1).sum();
+        let mut lost = 0;
+        while size > cap {
+            // The first of the lowest severity is the oldest of it.
+            let Some(i) = (0..lines.len()).min_by_key(|i| (lines[*i].0, *i)) else {
+                break;
+            };
+            size -= lines.remove(i).1.len() as u64 + 1;
+            lost += 1;
+        }
+        let mut out = Vec::new();
+        for (_, l) in &lines {
+            out.extend_from_slice(l);
+            out.push(b'\n');
+        }
+        match self.quarantine_path() {
+            Some(p) => write_atomic(&p, &out, 0o600)?,
+            None => self.held = out,
+        }
+        self.ack(seqs)?;
+        Ok(lost)
+    }
+
+    fn quarantine_path(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.with_file_name("quarantine.jsonl"))
+    }
+
+    fn quarantined_bytes(&self) -> Result<Vec<u8>, String> {
+        let Some(p) = self.quarantine_path() else {
+            return Ok(self.held.clone());
+        };
+        match std::fs::read(p) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("quarantine: {}", e.kind())),
+        }
+    }
+
+    /// The bodies in quarantine, oldest first.
+    pub fn quarantined(&self) -> Vec<serde_json::Value> {
+        self.quarantined_bytes()
+            .unwrap_or_default()
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Line>(l).ok())
+            .map(|l| l.body)
+            .collect()
     }
 
     /// Forget the batch once none of its items is waiting any more.

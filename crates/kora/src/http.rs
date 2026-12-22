@@ -144,6 +144,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Content Too Large",
         429 => "Too Many Requests",
         503 => "Service Unavailable",

@@ -321,16 +321,20 @@ fn batches_are_checked_idempotent_and_rate_limited() {
     assert_eq!(r.body["mode"], "warn");
     // the same batch again is taken once
     assert_eq!(post(&kora, &k, &b, T0).body["duplicate"], true);
-    // an item about another device, a bad version, a clock far off
-    let mut bad = batch_of("DV-4", "b-2", vec![e.clone()], vec![], T0);
+    // an item about another device, a bad version, a clock far off (in a
+    // later minute: refused batches count in the rate window too)
+    let t1 = T0 + 120_000;
+    let mut bad = batch_of("DV-4", "b-2", vec![e.clone()], vec![], t1);
     bad.events[0].device = "DV-13".into();
     bad.events[0].refresh_fingerprint();
-    assert_eq!(post(&kora, &k, &bad, T0).status, 400);
-    let mut bad = batch_of("DV-4", "b-3", vec![], vec![], T0);
+    assert_eq!(post(&kora, &k, &bad, t1).status, 400);
+    let mut bad = batch_of("DV-4", "b-3", vec![], vec![], t1);
     bad.v = 9;
-    assert_eq!(post(&kora, &k, &bad, T0).status, 400);
-    let bad = batch_of("DV-4", "b-4", vec![], vec![], T0 - 3 * 86_400_000);
-    assert_eq!(post(&kora, &k, &bad, T0).status, 400);
+    assert_eq!(post(&kora, &k, &bad, t1).status, 400);
+    let bad = batch_of("DV-4", "b-4", vec![], vec![], t1 - 3 * 86_400_000);
+    let r = post(&kora, &k, &bad, t1);
+    assert_eq!(r.status, 409, "{r:?}");
+    assert_eq!(r.body["error"], "clock_skew");
     // an event with an over-long message fails kora-core's check
     let mut long = e.clone();
     long.message = "x".repeat(kora_core::wire::MAX_MESSAGE + 1);
@@ -338,8 +342,8 @@ fn batches_are_checked_idempotent_and_rate_limited() {
         post(
             &kora,
             &k,
-            &batch_of("DV-4", "b-5", vec![long], vec![], T0),
-            T0
+            &batch_of("DV-4", "b-5", vec![long], vec![], t1),
+            t1
         )
         .status,
         400
@@ -359,7 +363,7 @@ fn batches_are_checked_idempotent_and_rate_limited() {
     let r = post(&kora, &k, &batch_of("DV-4", "b-6", many, vec![], T0), T0);
     assert_eq!(r.status, 429);
     assert!(r.body["retry_after_s"].as_i64().unwrap() >= 1);
-    // batches per minute: 5 (two taken so far, plus the hello)
+    // batches per minute: 5 (a fresh window: the refused ones were later)
     let mut last = 0;
     for i in 0..6 {
         last = post(
@@ -2621,4 +2625,42 @@ fn a_device_clock_far_off_does_not_move_a_digest_row_out_of_today() {
     let v = kora.unexplained_view(T0);
     let row = &v["devices"][0]["rows"][0];
     assert_eq!(row["first_ms"], T0 - 86_400_000, "{v}");
+}
+
+/// FT-1570: a refused batch counts in the rate window, and old events in a
+/// freshly stamped batch are taken.
+#[test]
+fn refused_batches_are_rate_limited_and_old_events_are_taken() {
+    let t = Tmp::new("refused-rate");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let at = T0 + 120_000;
+    let skewed = batch_of("DV-4", "b-s", vec![], vec![], at - 3 * 86_400_000);
+    let mut bad = batch_of("DV-4", "b-v", vec![], vec![], at);
+    bad.v = 9;
+    let junk = b"not a batch".to_vec();
+    let sig = batch::sign(&k, &junk);
+    // batches per minute: 5
+    assert_eq!(post(&kora, &k, &skewed, at).status, 409);
+    assert_eq!(post(&kora, &k, &bad, at).status, 400);
+    assert_eq!(kora.ingest(&key_hex(&k), &sig, &junk, at).status, 400);
+    assert_eq!(post(&kora, &k, &skewed, at).status, 409);
+    assert_eq!(post(&kora, &k, &bad, at).status, 400);
+    for b in [&skewed, &bad] {
+        let r = post(&kora, &k, b, at);
+        assert_eq!(r.status, 429, "{r:?}");
+    }
+    assert_eq!(kora.ingest(&key_hex(&k), &sig, &junk, at).status, 429);
+    // a stranger's skewed batch still learns nothing
+    assert!(is_forbidden(&post(&kora, &tentacle(), &skewed, at)));
+    let later = at + 60_000;
+    let old = Event::new(
+        "DV-4",
+        Source::Journal,
+        later - 30 * 86_400_000,
+        Severity::Critical,
+        "an old event",
+    );
+    let b = batch_of("DV-4", "b-old", vec![old], vec![], later);
+    assert_eq!(post(&kora, &k, &b, later).status, 200);
 }

@@ -567,6 +567,33 @@ impl Kora {
         }
     }
 
+    /// A batch from an enrolled key that Kora will not take still counts in
+    /// the device's rate window, so a refused sender cannot loop past the
+    /// limit (FT-1570): over it, `429` instead of `reply`.
+    fn refused(&self, g: &mut Inner, device: &str, now_ms: i64, reply: Reply) -> Reply {
+        let minute = now_ms.div_euclid(60_000);
+        let w = g.rate.entry(device.to_string()).or_default();
+        if w.minute != minute {
+            *w = RateWin {
+                minute,
+                ..RateWin::default()
+            };
+        }
+        if w.batches < self.cfg.batches_per_min {
+            w.batches = w.batches.saturating_add(1);
+            return reply;
+        }
+        if !w.limited {
+            w.limited = true;
+            self.save(g);
+        }
+        let wait = 60 - (now_ms.rem_euclid(60_000) / 1000);
+        Reply::new(
+            429,
+            json!({"error": "rate_limited", "retry_after_s": wait.max(1)}),
+        )
+    }
+
     /// One signed batch from a Tentacle (`POST /kora/v1/ingest`). `key_hex`
     /// and `sig_hex` are the `Kora-Key` and `Kora-Signature` headers.
     ///
@@ -577,7 +604,9 @@ impl Kora {
     /// another device, or a bad shape from a key not enrolled. A new key is
     /// recorded as waiting (within the waiting path's limits, see
     /// [`enrol::Enrolments::standing`]). Only an enrolled key hears 400 for
-    /// a bad shape.
+    /// a bad shape, or 409 `clock_skew` when `sent_ms` is too far from
+    /// Kora's clock (not a 400: an older Tentacle deletes what gets one,
+    /// FT-1570). Both count in the device's rate window.
     pub fn ingest(&self, key_hex: &str, sig_hex: &str, body: &[u8], now_ms: i64) -> Reply {
         if body.len() > batch::MAX_BODY {
             return Reply::new(413, json!({"error": "too_large"}));
@@ -592,20 +621,36 @@ impl Kora {
         let mut b: batch::Batch = match serde_json::from_slice(body) {
             Ok(b) => b,
             Err(_) => {
-                if lock(&self.inner).enrol.key_enrolled_anywhere(&key) {
-                    return Reply::new(
-                        400,
-                        json!({"error": "bad_batch", "message": "the body is not a kora-batch/1 document"}),
-                    );
-                }
-                return forbidden();
+                let mut g = lock(&self.inner);
+                let Some(device) = g.enrol.device_of_key(&key) else {
+                    return forbidden();
+                };
+                let reply = Reply::new(
+                    400,
+                    json!({"error": "bad_batch", "message": "the body is not a kora-batch/1 document"}),
+                );
+                return self.refused(&mut g, &device, now_ms, reply);
             }
         };
+        // before the shape check: a wrong clock is told apart from bad data
+        if b.sent_ms.abs_diff(now_ms) > batch::MAX_SKEW_MS.unsigned_abs() {
+            let mut g = lock(&self.inner);
+            if !g.enrol.is_enrolled(&b.device, &key) {
+                return forbidden();
+            }
+            let reply = Reply::new(
+                409,
+                json!({"error": "clock_skew", "message": "sent_ms is too far from Kora's clock", "kora_ms": now_ms}),
+            );
+            return self.refused(&mut g, &b.device, now_ms, reply);
+        }
         // the subjects come from the stored, accepted grant only
         let grant = lock(&self.inner).effective_grant(&b.device, &key);
         if let Err(m) = b.check_with(now_ms, grant.as_ref()) {
-            if lock(&self.inner).enrol.is_enrolled(&b.device, &key) {
-                return Reply::new(400, json!({"error": "bad_batch", "message": m}));
+            let mut g = lock(&self.inner);
+            if g.enrol.is_enrolled(&b.device, &key) {
+                let reply = Reply::new(400, json!({"error": "bad_batch", "message": m}));
+                return self.refused(&mut g, &b.device, now_ms, reply);
             }
             return forbidden();
         }
@@ -646,7 +691,8 @@ impl Kora {
         if grant_now != grant
             && let Err(m) = b.check_with(now_ms, grant_now.as_ref())
         {
-            return Reply::new(400, json!({"error": "bad_batch", "message": m}));
+            let reply = Reply::new(400, json!({"error": "bad_batch", "message": m}));
+            return self.refused(&mut g, &b.device, now_ms, reply);
         }
         // more about one watched device than its cap in one batch can
         // never be taken: refused for good, not "try later"
@@ -659,13 +705,14 @@ impl Kora {
             .values()
             .any(|n| *n > grants::SUBJECT_EVENTS_PER_MIN)
         {
-            return Reply::new(
+            let reply = Reply::new(
                 400,
                 json!({"error": "bad_batch", "message": format!(
                     "more than {} events about one watched device in one batch: split it",
                     grants::SUBJECT_EVENTS_PER_MIN
                 )}),
             );
+            return self.refused(&mut g, &b.device, now_ms, reply);
         }
         let seen_key = format!("{}/{}", b.device, b.batch_id);
         if g.seen_batches.contains(&seen_key) {

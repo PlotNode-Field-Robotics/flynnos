@@ -581,7 +581,11 @@ fn a_retry_keeps_its_batch_id() {
         })
         .collect();
     assert_eq!(ids[0], ids[1]);
-    assert_eq!(sent[0].1, sent[1].1, "the same bytes go again");
+    let json = |i: usize| serde_json::from_slice::<serde_json::Value>(&sent[i].1).unwrap();
+    let (mut first, again) = (json(0), json(1));
+    assert_eq!(again["sent_ms"], 99_000, "stamped when sent");
+    first["sent_ms"] = again["sent_ms"].clone();
+    assert_eq!(first, again, "the same batch goes again");
     assert_eq!(
         sp.lock().unwrap().depth(),
         1,
@@ -662,17 +666,19 @@ fn replies_403_400_429_and_413() {
     assert_eq!(ev.len(), 1, "one self-event, not one per try");
     assert_eq!(sp.lock().unwrap().depth(), 3);
 
-    // 400: drop the batch, report it.
+    // 400: nothing is deleted, and it backs off (FT-1570).
     let (mut p, _) = pusher(vec![(
         400,
         r#"{"error":"bad_batch","message":"event 0: bad"}"#,
         None,
     )]);
     let sp = spool_with(2);
+    let before = sp.lock().unwrap().depth();
     let mut ev = Vec::new();
-    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Dropped(_)));
-    assert_eq!(sp.lock().unwrap().depth(), 0);
-    assert!(ev[0].message.contains("malformed"));
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(sp.lock().unwrap().depth(), before);
+    assert_eq!(p.step(&sp, 1000, &mut ev), push::Step::Waiting);
+    assert!(ev.is_empty());
 
     // 429: honour Retry-After.
     let (mut p, _) = pusher(vec![(429, "", Some(120))]);
@@ -2310,4 +2316,238 @@ fn push_failures_are_logged_once_then_rate_limited() {
     assert!(back.contains("works again"), "{back}");
     assert_eq!(l.delivered(t + 130_000), None, "only the first success");
     assert!(l.failed(t + 140_000, "x").unwrap().contains("failed: x"));
+}
+
+// ---------- a refused batch is never thrown away (FT-1570) ----------
+
+type Answer = Box<dyn Fn(&push::Batch) -> (u16, String) + Send>;
+
+/// A Kora that answers by looking at the batch.
+struct Judge(Answer);
+
+impl push::Transport for Judge {
+    fn post(
+        &self,
+        _path: &str,
+        body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        let b: push::Batch = serde_json::from_slice(body).unwrap();
+        let (status, body) = (self.0)(&b);
+        Ok(push::Response {
+            status,
+            body: body.into_bytes(),
+            retry_after_s: None,
+        })
+    }
+}
+
+fn judged(answer: impl Fn(&push::Batch) -> (u16, String) + Send + 'static) -> push::Pusher {
+    push::Pusher::new(
+        Box::new(Judge(Box::new(answer))),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        std::time::Duration::from_secs(300),
+    )
+}
+
+/// Items as (severity, message).
+fn spool_of(items: &[(Severity, &str)]) -> std::sync::Mutex<Spool> {
+    let mut s = Spool::in_memory(64 << 20);
+    for (sev, msg) in items {
+        let e = Event::new("DV-13", Source::Journal, 1, *sev, *msg);
+        s.push(Kind::Event, *sev, serde_json::to_value(&e).unwrap())
+            .unwrap();
+    }
+    std::sync::Mutex::new(s)
+}
+
+/// Run like the push thread: spool the self-events, and move the clock past
+/// every backoff. Returns the self-events.
+fn run_pusher(
+    p: &mut push::Pusher,
+    sp: &std::sync::Mutex<Spool>,
+    from: i64,
+    steps: usize,
+) -> Vec<Event> {
+    let mut all = Vec::new();
+    let mut now = from;
+    for _ in 0..steps {
+        let mut ev = Vec::new();
+        p.step(sp, now, &mut ev);
+        for e in ev {
+            sp.lock()
+                .unwrap()
+                .push(Kind::Event, e.severity, serde_json::to_value(&e).unwrap())
+                .unwrap();
+            all.push(e);
+        }
+        now = (p.backoff.until_ms + 1).max(now + 1);
+    }
+    all
+}
+
+const BAD: &str = r#"{"error":"bad_batch","message":"event 0: bad"}"#;
+
+#[test]
+fn a_kora_that_always_says_400_cannot_make_a_loop_or_lose_critical_events() {
+    let mut p = judged(|_| (400, BAD.into()));
+    let sp = spool_of(&[
+        (Severity::Critical, "disk gone"),
+        (Severity::Critical, "power lost"),
+    ]);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(p.step(&sp, 1000, &mut ev), push::Step::Waiting);
+    assert_eq!(sp.lock().unwrap().depth(), 2);
+    assert!(sp.lock().unwrap().quarantined().is_empty());
+}
+
+#[test]
+fn many_refusals_in_a_row_stop_quarantining_and_errors_do_not_multiply() {
+    let mut p = judged(|_| (400, BAD.into()));
+    let msgs: Vec<String> = (0..20).map(|i| format!("event {i}")).collect();
+    let items: Vec<(Severity, &str)> = msgs
+        .iter()
+        .map(|m| (Severity::Critical, m.as_str()))
+        .collect();
+    let sp = spool_of(&items);
+    let ev = run_pusher(&mut p, &sp, 1000, 200);
+    let limit = push::QUARANTINE_LIMIT as usize;
+    assert_eq!(sp.lock().unwrap().quarantined().len(), limit);
+    // one per quarantined item and one for the hold, however long it goes on
+    assert_eq!(ev.len(), limit + 1, "{ev:?}");
+    assert_eq!(
+        sp.lock().unwrap().depth() as usize,
+        items.len() - limit + ev.len()
+    );
+    // holding: the wait has grown past the one-minute steps of the search
+    let now = p.backoff.until_ms + 1;
+    let mut more = Vec::new();
+    p.step(&sp, now, &mut more);
+    assert!(p.backoff.until_ms - now > push::REFUSED_MAX_WAIT_MS);
+    assert!(more.is_empty());
+}
+
+#[test]
+fn one_bad_item_is_quarantined_and_the_rest_delivered() {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = got.clone();
+    let mut p = judged(move |b| {
+        if b.events.iter().any(|e| e.message == "poison") {
+            return (400, BAD.into());
+        }
+        seen.lock()
+            .unwrap()
+            .extend(b.events.iter().map(|e| e.message.clone()));
+        (200, "{}".into())
+    });
+    let sp = spool_of(&[
+        (Severity::Info, "a"),
+        (Severity::Info, "b"),
+        (Severity::Info, "poison"),
+        (Severity::Critical, "c"),
+        (Severity::Info, "d"),
+    ]);
+    p.heartbeat(hb(1));
+    run_pusher(&mut p, &sp, 1000, 40);
+    let got = got.lock().unwrap();
+    for m in ["a", "b", "c", "d"] {
+        assert!(got.iter().any(|g| g == m), "{m} not delivered: {got:?}");
+    }
+    let q = sp.lock().unwrap().quarantined();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0]["message"], "poison");
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+}
+
+#[test]
+fn a_clock_refusal_keeps_everything_until_the_clock_is_right() {
+    const HOUR: i64 = 3_600_000;
+    let kora_now = 1000 * HOUR;
+    // A new Kora's answer, and an old Kora's (a 400 with only words).
+    let answers: [(u16, &str); 2] = [
+        (409, r#"{"error":"clock_skew"}"#),
+        (
+            400,
+            r#"{"error":"bad_batch","message":"sent_ms is too far from Kora's clock"}"#,
+        ),
+    ];
+    for (status, body) in answers {
+        let mut p = judged(move |b| match b.check(kora_now) {
+            Ok(()) => (200, "{}".into()),
+            Err(_) => (status, body.into()),
+        });
+        // the event's own time is long before either clock
+        let sp = spool_of(&[(Severity::Critical, "disk gone")]);
+        let mut ev = Vec::new();
+        let wrong = kora_now - 48 * HOUR;
+        let step = p.step(&sp, wrong, &mut ev);
+        assert!(
+            matches!(&step, push::Step::Retry(w) if w.contains("clock")),
+            "{step:?}"
+        );
+        assert_eq!(p.step(&sp, wrong, &mut ev), push::Step::Waiting);
+        assert!(p.backoff.until_ms <= wrong + push::REFUSED_MAX_WAIT_MS);
+        assert!(matches!(
+            p.step(&sp, wrong + HOUR, &mut ev),
+            push::Step::Retry(_)
+        ));
+        assert_eq!(ev.len(), 1, "one self-event, not one per try");
+        assert_eq!(sp.lock().unwrap().depth(), 1);
+        assert!(sp.lock().unwrap().quarantined().is_empty());
+        // the clock is set right: the kept batch goes, stamped now
+        assert!(matches!(
+            p.step(&sp, kora_now, &mut ev),
+            push::Step::Delivered { items: 1, .. }
+        ));
+        assert_eq!(sp.lock().unwrap().depth(), 0);
+    }
+}
+
+#[test]
+fn a_plain_400_without_a_word_keeps_the_data() {
+    let mut p = judged(|_| (400, String::new()));
+    let sp = spool_of(&[(Severity::Info, "a"), (Severity::Info, "b")]);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(sp.lock().unwrap().depth(), 2);
+    run_pusher(&mut p, &sp, 100_000, 50);
+    // moved aside, never deleted
+    let q = sp.lock().unwrap().quarantined();
+    for m in ["a", "b"] {
+        assert!(q.iter().any(|b| b["message"] == m), "{m}: {q:?}");
+    }
+}
+
+#[test]
+fn quarantine_is_bounded_private_and_drops_critical_last() {
+    let dir = tmp("quarantine");
+    let mut s = Spool::open(&dir, 4096).unwrap();
+    let add = |s: &mut Spool, sev: Severity, msg: String| {
+        let e = Event::new("DV-13", Source::Journal, 1, sev, msg);
+        s.push(Kind::Event, sev, serde_json::to_value(&e).unwrap())
+            .unwrap()
+    };
+    let crit = add(&mut s, Severity::Critical, "keep me".into());
+    s.quarantine(&[crit]).unwrap();
+    let mut lost = 0;
+    for i in 0..20 {
+        let seq = add(&mut s, Severity::Info, format!("filler {i}"));
+        lost += s.quarantine(&[seq]).unwrap();
+    }
+    assert!(lost > 0);
+    assert_eq!(s.depth(), 0);
+    let q = s.quarantined();
+    assert_eq!(q[0]["message"], "keep me");
+    assert_eq!(q.last().unwrap()["message"], "filler 19");
+    let meta = std::fs::metadata(dir.join("quarantine.jsonl")).unwrap();
+    assert!(meta.len() <= 4096 / tentacle::spool::QUARANTINE_DIVISOR);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

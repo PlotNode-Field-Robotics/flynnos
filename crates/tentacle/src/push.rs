@@ -18,13 +18,22 @@
 //!   takes it once;
 //! * replies: 2xx (`{accepted, plans, mode}` or `{duplicate: true}`) is
 //!   delivered; 403 (device unknown, waiting or refused) keeps the spool
-//!   and waits long; 400 is a bug on this side, so the batch is dropped and
-//!   reported; 429 waits for `Retry-After`; 413 halves the batch, and when
-//!   the batch is already down to one item that one item is dropped with a
-//!   self-event and the pusher backs off (no hot loop); anything else
-//!   retries with backoff;
+//!   and waits long; 429 waits for `Retry-After`; 413 halves the batch, and
+//!   when the batch is already down to one item that one item is dropped
+//!   with a self-event and the pusher backs off (no hot loop); anything
+//!   else retries with backoff;
+//! * a clock refusal (`error: "clock_skew"`, or an older Kora's 400 about
+//!   `sent_ms`) keeps everything and retries with backoff. `sent_ms` is
+//!   stamped, and the batch signed, at every send, so a kept batch goes
+//!   through once the clock is right;
+//! * any other 400 never deletes and always backs off (FT-1570). The batch
+//!   is halved until the refused item is alone, then that item moves to the
+//!   spool's quarantine file. After [`QUARANTINE_LIMIT`] items in a row
+//!   with nothing delivered it is a mismatch with Kora, not bad data: the
+//!   rest of the spool is held;
 //! * heartbeats taken for a batch go back in the queue if the batch cannot
-//!   be sealed or Kora answers 413, so none are lost;
+//!   be sealed or Kora answers 413 or 400; a batch of heartbeats alone that
+//!   Kora refuses is discarded (the next heartbeat replaces them);
 //! * orders only ever reach `tentacle-act` through [`gate`], and at most
 //!   [`MAX_ACT_IN_FLIGHT`] run at once ([`ActSlots`]); the rest are refused
 //!   with a self-event. Kora's reply carries none yet.
@@ -53,6 +62,15 @@ pub use kora_core::batch::{
 pub const REFUSED_MAX_WAIT_MS: i64 = 60_000;
 /// How long to wait after a 429 without `Retry-After`.
 pub const TOO_MANY_WAIT_MS: i64 = 60_000;
+/// Most items quarantined one after another, with no spool item delivered
+/// in between, before the pusher holds the spool instead. A few bad events
+/// in a row happen (one collector writing one bad shape); more than this
+/// looks like a Kora and a Tentacle that do not agree, where every item
+/// would be refused.
+pub const QUARANTINE_LIMIT: u32 = 5;
+/// The event field that marks the self-event about a quarantined item, so a
+/// refused one does not make another.
+const REFUSAL_FIELD: &str = "refusal";
 
 /// Kora's reply (fields it does not know yet are ignored).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -440,10 +458,8 @@ pub fn run_act(socket: &str, order: &Order, timeout: Duration) -> serde_json::Va
 #[derive(Debug, Clone)]
 struct Sealed {
     seqs: Vec<u64>,
-    /// The heartbeats in it, put back in the queue if Kora answers 413.
-    heartbeats: Vec<Heartbeat>,
-    body: Vec<u8>,
-    sig: String,
+    /// Not yet signed: `sent_ms` is stamped at every send.
+    batch: Batch,
 }
 
 /// What one [`Pusher::step`] did.
@@ -462,8 +478,10 @@ pub enum Step {
     },
     /// Not delivered; tried again later. Why.
     Retry(String),
-    /// Kora said the batch was malformed: it was dropped.
+    /// Kora answered 413 for one item alone: it was dropped.
     Dropped(String),
+    /// Kora refused one item alone: it was moved to the quarantine file.
+    Quarantined(String),
     /// Kora does not take this device yet (403): the spool is kept.
     Refused(String),
 }
@@ -479,6 +497,14 @@ pub struct Pusher {
     pub backoff: Backoff,
     pending: Option<Sealed>,
     refused_reported: bool,
+    clock_reported: bool,
+    holding_reported: bool,
+    heartbeats_reported: bool,
+    /// Items quarantined since a spool item was last delivered.
+    quarantined_in_a_row: u32,
+    /// The next batch goes without heartbeats, to see whether they are
+    /// what Kora refuses.
+    skip_heartbeats: bool,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
     pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
 }
@@ -508,6 +534,11 @@ impl Pusher {
             backoff: Backoff::new(max_backoff),
             pending: None,
             refused_reported: false,
+            clock_reported: false,
+            holding_reported: false,
+            heartbeats_reported: false,
+            quarantined_in_a_row: 0,
+            skip_heartbeats: false,
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -542,7 +573,8 @@ impl Pusher {
         // Resume the recorded batch (after a restart) under its own id,
         // without adding anything new to it.
         let resumed = spool.batch();
-        let hbs: Vec<Heartbeat> = if resumed.is_some() {
+        let skip = std::mem::take(&mut self.skip_heartbeats);
+        let hbs: Vec<Heartbeat> = if resumed.is_some() || skip {
             Vec::new()
         } else {
             self.heartbeats
@@ -617,7 +649,7 @@ impl Pusher {
                 used.len()
             )
         });
-        let (mut body, mut sig) = seal(&b, &self.key)?;
+        let (mut body, _) = seal(&b, &self.key)?;
         // Too big for Kora: send the first half (the rest goes next time).
         while body.len() > MAX_BODY && (b.events.len() + b.would_haves.len()) > 1 {
             let keep_e = b.events.len() / 2;
@@ -639,16 +671,14 @@ impl Pusher {
                 }
                 _ => false,
             });
-            (body, sig) = seal(&b, &self.key)?;
+            (body, _) = seal(&b, &self.key)?;
         }
         if !used.is_empty() {
             spool.set_batch(&b.batch_id, &used)?;
         }
         Ok(Some(Sealed {
             seqs: used,
-            heartbeats: b.heartbeats,
-            body,
-            sig,
+            batch: b,
         }))
     }
 
@@ -660,6 +690,7 @@ impl Pusher {
         if self.pending.is_none() {
             let sealed = {
                 let Ok(mut sp) = spool.lock() else {
+                    self.backoff.fail(now);
                     return Step::Retry("spool lock".into());
                 };
                 self.seal_next(&mut sp, now)
@@ -673,14 +704,22 @@ impl Pusher {
                 }
             }
         }
-        let Some(p) = self.pending.clone() else {
+        let Some(p) = self.pending.as_mut() else {
             return Step::Idle;
         };
-        let headers = [
-            ("Kora-Key", self.key.public_hex()),
-            ("Kora-Signature", p.sig.clone()),
-        ];
-        let resp = match self.transport.post(BATCH_PATH, &p.body, &headers) {
+        // Stamped now, not when the batch was first made: a batch kept over
+        // an outage or a wrong clock must not carry the old time.
+        p.batch.sent_ms = now;
+        let p = p.clone();
+        let (body, sig) = match seal(&p.batch, &self.key) {
+            Ok(x) => x,
+            Err(e) => {
+                self.backoff.fail(now);
+                return Step::Retry(e);
+            }
+        };
+        let headers = [("Kora-Key", self.key.public_hex()), ("Kora-Signature", sig)];
+        let resp = match self.transport.post(BATCH_PATH, &body, &headers) {
             Ok(r) => r,
             Err(e) => {
                 self.backoff.fail(now);
@@ -701,19 +740,29 @@ impl Pusher {
                 sp.clear_batch();
             }
         };
+        if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
+            return self.clock_refused(now, events);
+        }
         match resp.status {
             200..=299 => {
                 done(self);
                 self.backoff.ok();
                 self.cur_max = self.batch_max;
                 self.refused_reported = false;
+                self.clock_reported = false;
+                if !p.seqs.is_empty() {
+                    self.quarantined_in_a_row = 0;
+                    self.holding_reported = false;
+                }
+                if !p.batch.heartbeats.is_empty() {
+                    self.heartbeats_reported = false;
+                }
                 Step::Delivered {
                     items: p.seqs.len(),
                     orders: reply.orders,
                 }
             }
             400 => {
-                done(self);
                 let why: String = reply
                     .message
                     .or(reply.error)
@@ -722,12 +771,7 @@ impl Pusher {
                     .filter(|c| !c.is_control())
                     .take(200)
                     .collect();
-                events.push(push_event(
-                    &self.device,
-                    Severity::Error,
-                    format!("Kora refused a batch as malformed and it was dropped: {why}"),
-                ));
-                Step::Dropped(why)
+                self.bad_batch(spool, p, why, now, events)
             }
             403 => {
                 let state: String = reply
@@ -756,7 +800,7 @@ impl Pusher {
                 if let Ok(mut sp) = spool.lock() {
                     sp.clear_batch();
                 }
-                self.requeue_heartbeats(p.heartbeats.clone());
+                self.requeue_heartbeats(p.batch.heartbeats.clone());
                 if p.seqs.len() <= 1 {
                     // Already one item (or none): it can get no smaller.
                     // Drop that item so it cannot block the spool, say so,
@@ -780,12 +824,12 @@ impl Pusher {
                         if dropped > 0 {
                             format!(
                                 "Kora refused a one-item batch as too large ({} bytes); the item was dropped",
-                                p.body.len()
+                                body.len()
                             )
                         } else {
                             format!(
                                 "Kora refused a batch with no spool items as too large ({} bytes)",
-                                p.body.len()
+                                body.len()
                             )
                         },
                     ));
@@ -808,4 +852,126 @@ impl Pusher {
             }
         }
     }
+    /// Kora says the clocks disagree: keep everything, try again (at most a
+    /// minute apart, so a corrected clock is used quickly).
+    fn clock_refused(&mut self, now: i64, events: &mut Vec<Event>) -> Step {
+        let why = "Kora refused the batch: this device's clock and Kora's are too far apart; \
+                   check the time (NTP). The spool is kept";
+        if !self.clock_reported {
+            self.clock_reported = true;
+            events.push(push_event(&self.device, Severity::Warning, why.into()));
+        }
+        self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
+        Step::Retry(why.into())
+    }
+
+    /// A 400 that is not about the clock. Nothing is deleted from the spool
+    /// except by moving one isolated item to quarantine.
+    fn bad_batch(
+        &mut self,
+        spool: &Mutex<Spool>,
+        p: Sealed,
+        why: String,
+        now: i64,
+        events: &mut Vec<Event>,
+    ) -> Step {
+        // Seal again, under a new id.
+        self.pending = None;
+        if let Ok(mut sp) = spool.lock() {
+            sp.clear_batch();
+        }
+        let items = p.seqs.len();
+        if items == 0 {
+            // Heartbeats alone: nothing to keep, the next one replaces them.
+            self.backoff.fail(now);
+            if !self.heartbeats_reported {
+                self.heartbeats_reported = true;
+                events.push(push_event(
+                    &self.device,
+                    Severity::Error,
+                    format!("Kora refused a heartbeat and it was discarded: {why}"),
+                ));
+            }
+            return Step::Retry(format!("Kora refused a heartbeat: {why}"));
+        }
+        let holding = self.quarantined_in_a_row >= QUARANTINE_LIMIT;
+        if holding {
+            self.backoff.fail(now);
+        } else {
+            self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
+        }
+        if !p.batch.heartbeats.is_empty() {
+            self.requeue_heartbeats(p.batch.heartbeats);
+            self.skip_heartbeats = true;
+            return Step::Retry(format!(
+                "Kora refused a batch; trying without heartbeats: {why}"
+            ));
+        }
+        if items > 1 {
+            self.cur_max = items / 2;
+            return Step::Retry(format!(
+                "Kora refused a batch; halving to find the item: {why}"
+            ));
+        }
+        self.cur_max = 1;
+        if holding {
+            if !self.holding_reported {
+                self.holding_reported = true;
+                events.push(push_event(
+                    &self.device,
+                    Severity::Error,
+                    format!(
+                        "Kora refused {QUARANTINE_LIMIT} items in a row and still refuses: \
+                         Tentacle and Kora do not agree; holding the spool: {why}"
+                    ),
+                ));
+            }
+            return Step::Retry(format!("Kora refuses every item; holding the spool: {why}"));
+        }
+        let moved = match spool.lock() {
+            Ok(mut sp) => {
+                // Do not report the refusal of a refusal report.
+                let own = p.seqs.iter().any(|s| {
+                    sp.get(*s)
+                        .is_some_and(|i| i.body["fields"].get(REFUSAL_FIELD).is_some())
+                });
+                sp.quarantine(&p.seqs).map(|lost| (own, lost))
+            }
+            Err(_) => Err("spool lock".to_string()),
+        };
+        match moved {
+            Ok((own, lost)) => {
+                self.quarantined_in_a_row += 1;
+                if !own {
+                    let full = if lost > 0 {
+                        format!(" (quarantine full: {lost} items dropped from it)")
+                    } else {
+                        String::new()
+                    };
+                    events.push(
+                        push_event(
+                            &self.device,
+                            Severity::Error,
+                            format!(
+                                "Kora refused an item; it was moved to quarantine{full}: {why}"
+                            ),
+                        )
+                        .with_field(REFUSAL_FIELD, "quarantine"),
+                    );
+                }
+                Step::Quarantined(why)
+            }
+            // It stays in the spool.
+            Err(e) => Step::Retry(format!("cannot quarantine a refused item: {e}")),
+        }
+    }
+}
+
+/// Is this refusal about `sent_ms`? Kora says `clock_skew`; an older Kora
+/// only has the words of its shape check.
+fn is_clock_refusal(r: &Reply) -> bool {
+    r.error.as_deref() == Some("clock_skew")
+        || r.message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("sent_ms is too far"))
 }

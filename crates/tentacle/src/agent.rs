@@ -500,7 +500,9 @@ fn spawn_pusher(
                             handle_order(&ctx, order, &spool);
                         }
                     }
-                    push::Step::Retry(why) | push::Step::Dropped(why) => {
+                    push::Step::Retry(why)
+                    | push::Step::Dropped(why)
+                    | push::Step::Quarantined(why) => {
                         if let Some(line) = plog.failed(now, &why) {
                             log(&line);
                         }

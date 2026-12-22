@@ -67,7 +67,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.41
+v=0.3.43
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -163,6 +163,24 @@ it sat at its memory cap, in swap, and waited long enough that a `systemctl`
 it started could pass its own time limit. The PiKVM drop-in keeps its tighter
 48 MB (with swap allowed there).
 
+## When Kora refuses a batch (FT-1570)
+
+A refusal never deletes what is spooled, and every one backs off.
+
+- **Clock.** If this device's clock is more than 24 hours from Kora's, the
+  whole spool is kept and tried again (at most a minute apart). The log says
+  so; set the clock (NTP) and it goes through.
+- **A bad item.** The batch is halved until the item Kora refuses is alone;
+  it moves to `quarantine.jsonl` beside the spool (mode 0600, at most a
+  quarter of the spool cap, critical items dropped last).
+- **Everything refused.** After 5 items in a row with nothing delivered, the
+  Tentacle and Kora do not agree (usually versions): the spool is held and
+  tried again with the longest backoff. Update the older side.
+
+An older Tentacle (0.3.41 and before) keeps its spool on a clock refusal from
+a new Kora, but keeps resending the old `sent_ms` of the batch it had already
+made: restart it after the clock is right.
+
 ## PiKVM
 
 The PiKVM runs the normal Tentacle with a PiKVM profile. Its root file system is
@@ -230,12 +248,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.41-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.43-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.41-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.43-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 
