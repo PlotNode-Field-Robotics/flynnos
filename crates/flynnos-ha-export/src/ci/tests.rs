@@ -1026,3 +1026,16 @@ fn a_repository_dropped_across_a_reconnect_or_a_restart_is_removed() {
     assert_eq!(cleared(&log), 6 + 1 + 1, "{log:?}");
     let _ = std::fs::remove_file(&file);
 }
+
+#[test]
+fn a_repository_not_polled_yet_is_not_removed() {
+    let (mut p, rec) = publisher();
+    p.on_connect(Ok(snap()), NOW);
+    rec.take();
+    let mut v = state();
+    v["state"]["example-org/alpha"]["polled"] = Value::Null;
+    p.on_connect(Ok(CiSnapshot::from_state(&v).unwrap()), NOW);
+    let log = rec.take();
+    assert!(!log.iter().any(|(_, p, _)| p.is_empty()), "{log:?}");
+    assert!(log.contains(&(A_AVAIL.to_string(), "offline".to_string(), true)));
+}

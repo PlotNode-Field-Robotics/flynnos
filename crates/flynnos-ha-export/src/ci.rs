@@ -343,6 +343,9 @@ pub struct RepoCi {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CiSnapshot {
     pub repos: Vec<RepoCi>,
+    /// Slugs of repositories that are listed but not fully read yet: they are
+    /// not gone, so nothing of theirs is removed.
+    pub unread: Vec<String>,
 }
 
 fn invisible(c: char) -> bool {
@@ -422,14 +425,25 @@ impl CiSnapshot {
             .as_object()
             .ok_or_else(|| "the PERISCOPE state has no repositories".to_string())?;
         let main = v["main"].as_object();
-        let mut names: Vec<&String> = state.keys().filter(|r| valid_repo(r)).collect();
-        names.sort();
-        names.truncate(MAX_REPOS);
+        // the configured repositories too: one not polled yet has no state
+        let configured = v["repos"].as_array().into_iter().flatten();
+        let names: BTreeSet<&str> = configured
+            .filter_map(|c| c["repo"].as_str())
+            .chain(state.keys().map(String::as_str))
+            .filter(|r| valid_repo(r))
+            .collect();
         let mut taken = BTreeSet::new();
         let mut repos = Vec::new();
-        for repo in names {
-            let s = &state[repo.as_str()];
+        let mut unread = Vec::new();
+        for repo in names.into_iter().take(MAX_REPOS) {
+            let id = unique(&mut taken, slug(repo, 60, "repo"));
+            // without main's colours no repository's workflows are known
+            if main.is_none() {
+                unread.push(id.clone());
+            }
+            let s = &v["state"][repo];
             let Some(polled_ms) = s["polled"].as_i64() else {
+                unread.push(id);
                 continue;
             };
             let (mut queued, mut in_progress) = (0u32, 0u32);
@@ -485,8 +499,8 @@ impl CiSnapshot {
                 })
                 .collect();
             repos.push(RepoCi {
-                repo: repo.clone(),
-                slug: unique(&mut taken, slug(repo, 60, "repo")),
+                repo: repo.to_string(),
+                slug: id,
                 queued,
                 in_progress,
                 workflows,
@@ -496,7 +510,7 @@ impl CiSnapshot {
                 polled_s: polled_ms.div_euclid(1000),
             });
         }
-        Ok(CiSnapshot { repos })
+        Ok(CiSnapshot { repos, unread })
     }
 
     /// The newest poll time of any repository, in epoch seconds.
@@ -922,10 +936,25 @@ impl<S: Sink> CiPublisher<S> {
 
     fn sync(&mut self, s: &CiSnapshot) {
         let want = discovery_messages(&self.cfg, s, self.version);
+        // topics of a repository not read yet stay, whatever `want` says
+        let kept: Vec<(String, String)> = s
+            .unread
+            .iter()
+            .map(|u| {
+                (
+                    format!("/flynnos_ci_{u}/"),
+                    format!("{}/{u}/", self.cfg.topic_prefix),
+                )
+            })
+            .collect();
+        let stays = |t: &str| {
+            kept.iter()
+                .any(|(node, own)| t.contains(node.as_str()) || t.starts_with(own.as_str()))
+        };
         let gone: Vec<String> = self
             .announced
             .keys()
-            .filter(|t| !want.contains_key(*t))
+            .filter(|t| !want.contains_key(*t) && !stays(t))
             .cloned()
             .collect();
         for t in gone {
@@ -941,7 +970,12 @@ impl<S: Sink> CiPublisher<S> {
         }
         // a repository left the list: its last values must not linger
         let now: BTreeSet<String> = s.repos.iter().map(|r| state_topic(&self.cfg, r)).collect();
-        let old: Vec<String> = self.state_topics.difference(&now).cloned().collect();
+        let old: Vec<String> = self
+            .state_topics
+            .difference(&now)
+            .filter(|t| !stays(t))
+            .cloned()
+            .collect();
         for t in old {
             if self.put(&t, "", true) {
                 self.state_topics.remove(&t);
@@ -959,7 +993,10 @@ impl<S: Sink> CiPublisher<S> {
             .cloned()
             .collect();
         for t in old {
-            if self.put(&t, "", true) {
+            if stays(&t) {
+                // kept, but its retained values must not show as live
+                self.set_repo_available(&t, false);
+            } else if self.put(&t, "", true) {
                 self.repo_available.remove(&t);
             }
         }

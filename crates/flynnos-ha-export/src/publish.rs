@@ -31,6 +31,9 @@ pub struct Exporter<S: Sink> {
     /// object id to its discovery topic (kept so it can be removed again)
     /// and whether the sink has taken the config on this connection.
     announced_up: BTreeMap<String, (String, bool)>,
+    /// The Up list has held a target since the start. Until then an empty
+    /// one is the board not filled yet, and nothing is removed for it.
+    up_loaded: bool,
     /// A publish failed and nothing has gone through since (logged once).
     failing: bool,
     /// Up-list problems already logged (each is logged once).
@@ -63,6 +66,7 @@ impl<S: Sink> Exporter<S> {
             version,
             host: None,
             announced_up: BTreeMap::new(),
+            up_loaded: false,
             failing: false,
             logged_up: BTreeSet::new(),
             watch: events::Watch::default(),
@@ -223,10 +227,11 @@ impl<S: Sink> Exporter<S> {
                 want.insert(t, p.to_string());
             }
         }
+        let loaded = self.collector.assets_loaded();
         let gone: Vec<String> = self
             .announced_assets
             .keys()
-            .filter(|t| !want.contains_key(*t))
+            .filter(|t| loaded && !want.contains_key(*t))
             .cloned()
             .collect();
         for t in gone {
@@ -258,10 +263,11 @@ impl<S: Sink> Exporter<S> {
         }
         let specs = up_entities(up);
         let now: BTreeSet<&str> = specs.iter().map(|e| e.object.as_str()).collect();
+        self.up_loaded |= !up.is_empty();
         let gone: Vec<(String, String)> = self
             .announced_up
             .iter()
-            .filter(|(o, _)| !now.contains(o.as_str()))
+            .filter(|(o, _)| self.up_loaded && !now.contains(o.as_str()))
             .map(|(o, (t, _))| (o.clone(), t.clone()))
             .collect();
         for (object, topic) in gone {
@@ -305,7 +311,11 @@ impl<S: Sink> Exporter<S> {
             }
             live.insert(topic);
         }
-        let gone: Vec<String> = self.asset_states.difference(&live).cloned().collect();
+        let gone: Vec<String> = if self.collector.assets_loaded() {
+            self.asset_states.difference(&live).cloned().collect()
+        } else {
+            Vec::new()
+        };
         for topic in gone {
             if self.put(&topic, "", true) {
                 self.asset_states.remove(&topic);
@@ -718,6 +728,7 @@ mod tests {
         sea: Option<SeaCounts>,
         up: Vec<UpEntry>,
         assets: Vec<crate::assets::AssetFacts>,
+        assets_unloaded: bool,
         urgent: u32,
     }
     struct LiveInputs(Arc<Mutex<Live>>);
@@ -736,6 +747,9 @@ mod tests {
         }
         fn up_list(&self) -> Vec<UpEntry> {
             self.0.lock().unwrap().up.clone()
+        }
+        fn assets_loaded(&self) -> bool {
+            !self.0.lock().unwrap().assets_unloaded
         }
         fn assets(&self) -> Vec<crate::assets::AssetFacts> {
             self.0.lock().unwrap().assets.clone()
@@ -1095,8 +1109,9 @@ mod tests {
         st.lock().unwrap().assets = vec![one_asset()];
         st.lock().unwrap().up = vec![entry("nas", State::Up)];
         ex.on_connect(0);
-        let (ex, rec, _) = live(base(), "/nonexistent/s", None);
+        let (ex, rec, st) = live(base(), "/nonexistent/s", None);
         let mut ex = ex.with_state_file(file.clone());
+        st.lock().unwrap().up = vec![entry("eg4", State::Up)];
         ex.on_connect(60);
         let gone = empties(&rec);
         for t in [
@@ -1107,7 +1122,40 @@ mod tests {
             assert!(gone.iter().any(|g| g == t), "{t}: {gone:?}");
         }
         assert!(!gone.iter().any(|g| g == other), "{gone:?}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !kept.contains("_as_7") && !kept.contains("up_nas"),
+            "{kept}"
+        );
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn nothing_is_removed_before_the_first_good_load() {
+        let file = std::env::temp_dir().join(format!("ha-unloaded-{}", std::process::id()));
+        let nas = "homeassistant/sensor/arcade_flynnos/up_nas/config";
+        std::fs::write(&file, format!("{nas}\n")).unwrap();
+        let (ex, rec, st) = live(base(), "/nonexistent/s", None);
+        let mut ex = ex.with_state_file(file.clone());
+        ex.on_connect(0);
+        assert!(!empties(&rec).iter().any(|t| t == nas), "board not filled");
+        st.lock().unwrap().up = vec![entry("eg4", State::Up)];
+        ex.tick_status(60);
+        assert!(empties(&rec).iter().any(|t| t == nas));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn an_empty_list_from_a_failed_load_removes_nothing() {
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        st.lock().unwrap().assets = vec![one_asset()];
+        ex.on_connect(0);
+        st.lock().unwrap().assets = Vec::new();
+        st.lock().unwrap().assets_unloaded = true;
+        ex.on_connect(60);
+        assert!(!empties(&rec).iter().any(|t| t.contains("as_7")));
+        st.lock().unwrap().assets_unloaded = false;
+        ex.tick_status(120);
+        assert!(empties(&rec).iter().any(|t| t == LIFE));
     }
 }

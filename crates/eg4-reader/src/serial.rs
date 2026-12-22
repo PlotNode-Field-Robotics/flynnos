@@ -20,19 +20,20 @@ fn io(what: &str, e: impl std::fmt::Display) -> Error {
 }
 
 /// One process talks on the line at a time, or their frames interleave
-/// (FT-1545). Only "somebody else holds it" refuses: a system that cannot lock
-/// a serial device goes on unlocked, as before.
+/// (FT-1545). Fails closed: a port that cannot be locked is not used at all.
 fn lock(file: &File) -> Result<(), Error> {
     // SAFETY: the descriptor is valid while `file` is borrowed.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
-    {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock {
         return Err(Error::Io(
             "port in use by another eg4-reader (stop the service or the other command first)"
                 .into(),
         ));
     }
-    Ok(())
+    Err(io("cannot lock the port", e))
 }
 
 impl Serial {
@@ -180,6 +181,18 @@ mod tests {
             std::ffi::CStr::from_ptr(name.as_ptr())
         };
         (master, path.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn any_lock_error_refuses_the_port() {
+        // flock on an O_PATH descriptor fails with "bad descriptor", not "busy"
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/dev/null")
+            .unwrap();
+        let e = lock(&file).unwrap_err().to_string();
+        assert!(e.contains("cannot lock the port"), "{e}");
     }
 
     #[test]
