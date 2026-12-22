@@ -69,7 +69,11 @@ pub fn build(net: &Network, updated: &str) -> Value {
         })
         .collect();
 
-    let mut clients: Vec<&Client> = net.clients.iter().filter(|c| c.connected).collect();
+    let mut clients: Vec<&Client> = net
+        .clients
+        .iter()
+        .filter(|c| c.connected == Some(true))
+        .collect();
     clients.sort_by_key(|c| (c.name().to_ascii_lowercase(), c.mac.clone()));
 
     let mut client_vals = Vec::new();
