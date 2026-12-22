@@ -105,6 +105,20 @@ pub struct Item {
     /// Its JSON.
     pub body: serde_json::Value,
     bytes: u64,
+    /// Kind and source, worked out once.
+    shape: String,
+}
+
+fn shape_name(kind: Kind, body: &serde_json::Value) -> String {
+    let source = body["source"]
+        .as_str()
+        .or_else(|| body["trigger"]["source"].as_str())
+        .unwrap_or("");
+    let kind = match kind {
+        Kind::Event => "event",
+        Kind::WouldHave => "would_have",
+    };
+    format!("{kind}/{source}").chars().take(48).collect()
 }
 
 /// The spool.
@@ -193,6 +207,7 @@ impl Spool {
                                     seq: l.seq,
                                     sev: l.sev,
                                     kind: l.kind,
+                                    shape: shape_name(l.kind, &l.body),
                                     body: l.body,
                                     bytes: n as u64,
                                 });
@@ -298,6 +313,7 @@ impl Spool {
             seq,
             sev,
             kind,
+            shape: shape_name(kind, &line.body),
             body: line.body,
             bytes,
         });
@@ -374,20 +390,11 @@ impl Spool {
     }
 
     /// The shape of a spooled item: its kind and its source.
-    pub fn shape_of(&self, it: &Item) -> String {
-        let source = it.body["source"]
-            .as_str()
-            .or_else(|| it.body["trigger"]["source"].as_str())
-            .unwrap_or("");
-        let kind = match it.kind {
-            Kind::Event => "event",
-            Kind::WouldHave => "would_have",
-        };
-        let name: String = format!("{kind}/{source}").chars().take(48).collect();
-        if self.shapes.len() >= MAX_SHAPES && !self.shapes.contains_key(&name) {
-            return "other".into();
+    pub fn shape_of<'a>(&self, it: &'a Item) -> &'a str {
+        if self.shapes.len() >= MAX_SHAPES && !self.shapes.contains_key(&it.shape) {
+            return "other";
         }
-        name
+        &it.shape
     }
 
     /// Where a shape stands.
@@ -423,7 +430,7 @@ impl Spool {
     /// Whether this item may go in a batch.
     pub fn open_to_send(&self, it: &Item) -> bool {
         !self.is_parked(it.seq)
-            && (!self.shapes.values().any(|s| s.held) || !self.shape(&self.shape_of(it)).held)
+            && (!self.shapes.values().any(|s| s.held) || !self.shape(self.shape_of(it)).held)
     }
 
     /// The oldest `n` items that may go in a batch.

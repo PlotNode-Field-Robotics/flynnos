@@ -516,6 +516,8 @@ fn spawn_pusher(
                         }
                         set_push_state(&states, false, Some(why));
                     }
+                    // Each wait is long, so each one gets its line.
+                    push::Step::ProbeRefused(why) => log(&why),
                     push::Step::Heartbeat { orders } => {
                         for order in orders.iter().take(16) {
                             handle_order(&ctx, order, &spool);

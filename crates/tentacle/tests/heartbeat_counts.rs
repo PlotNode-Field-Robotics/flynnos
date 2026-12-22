@@ -1,6 +1,7 @@
-//! FT-1570: the agent's own heartbeat says how many items are parked and held.
+//! FT-1570: what the agent's own heartbeat says about refused items.
 
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -12,14 +13,25 @@ use tentacle::config::{Collectors, Config};
 use tentacle::push;
 use tentacle::spool::{Kind, Shape, Spool};
 
-/// A Kora on loopback that refuses the parked items, takes the rest and
-/// passes heartbeats on.
-fn kora(seen: mpsc::Sender<(u64, u64)>) -> String {
+/// What a heartbeat said.
+#[derive(Debug)]
+struct Beat {
+    parked: u64,
+    held: u64,
+    push_ok: bool,
+}
+
+/// A Kora on loopback that refuses the items saying so, takes the rest and
+/// passes heartbeats on. While `down`, it hangs up.
+fn kora(seen: mpsc::Sender<Beat>, down: Arc<AtomicBool>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            if down.load(Ordering::Relaxed) {
+                continue;
+            }
             let Some(req) = kora::http::read_request(&mut stream, push::MAX_BODY) else {
                 continue;
             };
@@ -29,7 +41,11 @@ fn kora(seen: mpsc::Sender<(u64, u64)>) -> String {
                     status = 400;
                 } else {
                     for h in b.heartbeats {
-                        let _ = seen.send((h.parked, h.held));
+                        let _ = seen.send(Beat {
+                            parked: h.parked,
+                            held: h.held,
+                            push_ok: h.collectors.get("push").is_none_or(|c| c.ok),
+                        });
                     }
                 }
             }
@@ -43,13 +59,11 @@ fn kora(seen: mpsc::Sender<(u64, u64)>) -> String {
     url
 }
 
-#[test]
-fn the_agent_fills_the_parked_and_held_counts_in_its_heartbeat() {
-    let dir = std::env::temp_dir().join(format!("tentacle-hbq-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    {
-        let mut s = Spool::open(&dir.join("spool"), 1 << 20).unwrap();
-        for i in 0..2 {
+/// Spool `n` items Kora will refuse; their sequence numbers.
+fn spool_refused(dir: &Path, n: u32) -> (Spool, Vec<u64>) {
+    let mut s = Spool::open(&dir.join("spool"), 1 << 20).unwrap();
+    let seqs = (0..n)
+        .map(|i| {
             let e = Event::new(
                 "DV-13",
                 Source::Journal,
@@ -58,17 +72,16 @@ fn the_agent_fills_the_parked_and_held_counts_in_its_heartbeat() {
                 format!("refused {i}"),
             );
             let body = serde_json::to_value(&e).unwrap();
-            let seq = s.push(Kind::Event, e.severity, body).unwrap();
-            s.set_parked(&[seq], true);
-        }
-        let held = Shape {
-            refused: push::PARK_LIMIT,
-            held: true,
-        };
-        s.set_shape("event/journal", held);
-    }
-    let (tx, rx) = mpsc::channel();
-    let url = kora(tx);
+            s.push(Kind::Event, e.severity, body).unwrap()
+        })
+        .collect();
+    (s, seqs)
+}
+
+type Agent = std::thread::JoinHandle<Result<(), String>>;
+
+/// An agent with no collectors, sending a heartbeat a second.
+fn start(dir: &Path, url: &str) -> (Arc<AtomicBool>, Agent) {
     let off: String = Collectors::NAMES
         .iter()
         .map(|n| format!("[collectors.{n}]\nenabled = false\n"))
@@ -88,9 +101,58 @@ fn the_agent_fills_the_parked_and_held_counts_in_its_heartbeat() {
             stop: flag,
         })
     });
-    let counts = rx.recv_timeout(Duration::from_secs(60));
+    (stop, agent)
+}
+
+#[test]
+fn the_agent_fills_the_parked_and_held_counts_in_its_heartbeat() {
+    let dir = std::env::temp_dir().join(format!("tentacle-hbq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let (mut s, seqs) = spool_refused(&dir, 2);
+        s.set_parked(&seqs, true);
+        let held = Shape {
+            refused: push::PARK_LIMIT,
+            held: true,
+        };
+        s.set_shape("event/journal", held);
+    }
+    let (tx, rx) = mpsc::channel();
+    let url = kora(tx, Arc::default());
+    let (stop, agent) = start(&dir, &url);
+    let beat = rx.recv_timeout(Duration::from_secs(60)).unwrap();
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
-    assert_eq!(counts, Ok((2, 1)));
+    assert_eq!((beat.parked, beat.held), (2, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One parked item and nothing but heartbeats after it: Kora's refusals of
+/// it are no push failure, a lost connection is.
+#[test]
+fn a_refused_item_tried_again_is_not_a_push_failure() {
+    let dir = std::env::temp_dir().join(format!("tentacle-hbp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(spool_refused(&dir, 1));
+    let (tx, rx) = mpsc::channel();
+    let down = Arc::new(AtomicBool::new(false));
+    let url = kora(tx, Arc::clone(&down));
+    let (stop, agent) = start(&dir, &url);
+    let next = || rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    // ten beats with it parked, the item tried again more than once meanwhile
+    let mut parked = 0;
+    while parked < 10 {
+        let beat = next();
+        parked += u32::from(beat.parked == 1);
+        // the first few may still tell of the search for it
+        assert!(parked <= 3 || beat.push_ok, "{beat:?}");
+    }
+    down.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_secs(3));
+    down.store(false, Ordering::Relaxed);
+    while next().push_ok {}
+    while !next().push_ok {}
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

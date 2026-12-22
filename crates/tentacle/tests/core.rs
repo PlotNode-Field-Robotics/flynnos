@@ -2637,6 +2637,69 @@ fn one_bad_item_is_parked_and_everything_else_arrives() {
 }
 
 #[test]
+fn bad_items_among_many_good_ones_do_not_cost_a_search_from_the_top_each() {
+    let requests = Shared::<std::sync::atomic::AtomicUsize>::default();
+    let n = requests.clone();
+    let (mut p, taken) = picky(move |b| {
+        // the slow retries of parked items are not part of the search
+        if !b.batch_id.starts_with("p-") {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        b.events.iter().any(|e| e.message.starts_with("bad "))
+    });
+    let msgs: Vec<String> = (0..1000)
+        .map(|i| {
+            let kind = if i % 20 == 10 { "bad" } else { "good" };
+            format!("{kind} {i}.")
+        })
+        .collect();
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_pusher(&mut p, &sp, 1000, 4000);
+    assert_eq!(taken.lock().unwrap().messages.len(), 950);
+    assert_eq!(parked(&sp, "bad "), 50);
+    // a jump back to the full batch after every success takes about 1000
+    let n = requests.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(n < 750, "{n}");
+}
+
+#[test]
+fn a_parked_item_kora_takes_unparks_its_whole_shape_at_once() {
+    let broken = switch();
+    let b = broken.clone();
+    let sizes = Shared::<std::sync::Mutex<Vec<usize>>>::default();
+    let log = sizes.clone();
+    let (mut p, taken) = picky(move |batch| {
+        if !on(&b) {
+            log.lock().unwrap().push(batch.events.len());
+        }
+        on(&b)
+    });
+    let msgs = numbered("event", 4);
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_pusher(&mut p, &sp, 1000, 60);
+    assert_eq!(parked(&sp, "event "), 4);
+    off(&broken);
+    run_pusher(&mut p, &sp, 100_000_000, 10);
+    assert_eq!(*sizes.lock().unwrap(), [1, 3]);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    accounted(&sp, &taken, &msgs);
+}
+
+#[test]
+fn a_never_parked_item_kora_takes_lifts_the_hold_and_nothing_else() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let bad = numbered("bad", LIMIT);
+    let sp = spool_from(Source::Journal, Severity::Info, &bad);
+    run_pusher(&mut p, &sp, 1000, 600);
+    assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
+    put(&sp, Source::Journal, Severity::Info, "good");
+    run_pusher(&mut p, &sp, 100_000_000, 1200);
+    assert!(taken.lock().unwrap().messages.contains(&"good".to_string()));
+    assert!(sp.lock().unwrap().held_shapes().is_empty());
+    assert_eq!(parked(&sp, "bad "), LIMIT);
+}
+
+#[test]
 fn a_400_with_an_empty_body_keeps_the_data() {
     let mut p = judged(|_| (400, String::new()));
     let sp = spool_of(&[(Severity::Info, "a"), (Severity::Info, "b")]);

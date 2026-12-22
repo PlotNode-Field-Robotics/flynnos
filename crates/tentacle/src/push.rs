@@ -549,6 +549,9 @@ pub enum Step {
     Dropped(String),
     /// Kora refused one item alone: it was parked.
     Parked(String),
+    /// Kora still refuses an item tried again: she answered, so this is no
+    /// failure of the push.
+    ProbeRefused(String),
     /// Kora does not take this device yet (403): the spool is kept.
     Refused(String),
     /// Heartbeats sent on their own were taken, while items are not.
@@ -852,17 +855,18 @@ impl Pusher {
     ) -> Option<Step> {
         let (name, seq, was_parked, batch) = {
             let mut sp = spool.lock().ok()?;
-            let mut names: BTreeSet<String> = sp.held_shapes().into_iter().collect();
+            let held_shapes = sp.held_shapes();
+            let mut names: BTreeSet<&str> = held_shapes.iter().map(String::as_str).collect();
             names.extend(sp.parked().map(|i| sp.shape_of(i)));
             let (name, seq) = names.into_iter().find_map(|name| {
                 let probe = self
                     .probes
-                    .entry(name.clone())
+                    .entry(name.to_string())
                     .or_insert_with(|| Probe::new(self.max_backoff, now));
                 if !probe.wait.ready(now) {
                     return None;
                 }
-                let held = sp.shape(&name).held;
+                let held = sp.shape(name).held;
                 let items: Vec<&Item> = sp
                     .peek(usize::MAX)
                     .into_iter()
@@ -873,7 +877,7 @@ impl Pusher {
                     // every step.
                     probe.wait.wait_until(now, now + PROBE_IDLE_MS);
                 }
-                probe.pick(&items).map(|seq| (name, seq))
+                probe.pick(&items).map(|seq| (name.to_string(), seq))
             })?;
             let mut batch = self.batch_of(format!("p-{now}-{seq}"), now, Vec::new());
             if !matches!(add_item(&mut batch, sp.get(seq)?), Added::Yes) {
@@ -928,12 +932,16 @@ impl Pusher {
                 }
             }
             429 => self.slow_down(now, resp.retry_after_s),
-            s => {
+            400 => {
                 probe.wait.fail(now);
-                Step::Retry(format!(
-                    "a {name} item tried again got HTTP {s}: {}",
+                Step::ProbeRefused(format!(
+                    "Kora still refuses a {name} item: {}",
                     reply_why(reply)
                 ))
+            }
+            s => {
+                probe.wait.fail(now);
+                Step::Retry(format!("Kora answered HTTP {s} to a {name} item"))
             }
         })
     }
@@ -942,6 +950,10 @@ impl Pusher {
     pub fn step(&mut self, spool: &Mutex<Spool>, now: i64, events: &mut Vec<Event>) -> Step {
         if !self.slow.ready(now) {
             return Step::Waiting;
+        }
+        // Nothing left to find: heartbeats travel in batches again.
+        if self.trouble && spool.lock().is_ok_and(|s| s.peek_open(1).is_empty()) {
+            self.trouble = false;
         }
         if self.trouble
             && let Some(s) = self.step_heartbeats(now, events)
@@ -993,7 +1005,7 @@ impl Pusher {
                 let shapes: BTreeSet<String> = p
                     .seqs
                     .iter()
-                    .filter_map(|s| sp.get(*s).map(|i| sp.shape_of(i)))
+                    .filter_map(|s| sp.get(*s).map(|i| sp.shape_of(i).to_string()))
                     .collect();
                 for name in shapes {
                     sp.set_shape(&name, Shape::default());
@@ -1020,8 +1032,10 @@ impl Pusher {
                 if !p.batch.heartbeats.is_empty() {
                     self.heartbeats_reported = false;
                 }
-                self.cur_max = self.batch_max;
                 if !p.seqs.is_empty() {
+                    // Grow again step by step: a jump to the full batch
+                    // would hit the next refused item and halve all over.
+                    self.cur_max = (self.cur_max * 2).min(self.batch_max);
                     self.trouble = false;
                 }
                 Step::Delivered {
@@ -1160,7 +1174,7 @@ impl Pusher {
         let Some(item) = p.seqs.first().and_then(|s| sp.get(*s)) else {
             return Step::Retry(why);
         };
-        let name = sp.shape_of(item);
+        let name = sp.shape_of(item).to_string();
         let mut shape = sp.shape(&name);
         sp.set_parked(&p.seqs, true);
         shape.refused = shape.refused.saturating_add(1);
