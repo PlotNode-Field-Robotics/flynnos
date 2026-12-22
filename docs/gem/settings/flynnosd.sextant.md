@@ -211,7 +211,7 @@ runner = "2027-01-31"
 
 Value: absolute path, default none: PERISCOPE's state.json; when set, brief shows a github block from it
 
-The absolute path of PERISCOPE's `state.json`. Set it and `brief` shows a `github` block: what happened on GitHub since that session's last `brief`, main's failing workflows, the run queue and the open pull requests. Without it (the default) there is no block, and a missing or broken file just leaves the block out.
+The absolute path of PERISCOPE's `state.json`. Set it and `brief` shows a `github` block: what happened on GitHub since that session's last `brief`, main's failing workflows, the run queue and the open pull requests. An open pull request shows its title only when its branch is in the repository itself or its author is the owner; anyone else's is listed by number, as from an outside author. Without it (the default) there is no block, and a missing or broken file just leaves the block out.
 
 The file is written by `flynnos-periscope run` with mode 0640 in a 0750 folder, so the user that runs the MCP hub must be in the PERISCOPE user's group to read it. The service opens it without following a symlink and reads at most 16 MiB. Agents read GitHub through `brief` and never call GitHub themselves.
 

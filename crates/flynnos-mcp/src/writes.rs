@@ -846,7 +846,7 @@ where
                 Err(f) => self.failure(op, f, None, None),
             };
         }
-        if let Some(r) = self.open_pr_cap_refusal(&ids) {
+        if let Some(r) = self.open_pr_cap_refusal(&ids, &actor.agent) {
             return r;
         }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
@@ -931,8 +931,10 @@ where
     /// above zero, a new claim on a build ticket is refused while PERISCOPE
     /// sees more than N open pull requests, so work stops piling up
     /// unmerged. Off (0) by default, and off when PERISCOPE is not set up or
-    /// its state cannot be read. Claims on other kinds and renewals pass.
-    fn open_pr_cap_refusal(&self, ids: &[u64]) -> Option<CallToolResult> {
+    /// its state cannot be read. Claims on other kinds and renewals pass, and
+    /// so does a build `agent` already holds: it is not new work, and a retry
+    /// of the claim that took it must get its token back (FT-1466).
+    fn open_pr_cap_refusal(&self, ids: &[u64], agent: &str) -> Option<CallToolResult> {
         let cap = u64::from(self.brief_cfg.open_pr_cap);
         if cap == 0 {
             return None;
@@ -940,8 +942,11 @@ where
         let state = self.brief_cfg.periscope_state.as_deref()?;
         let (build, now) = self.store.read(|v, now| {
             (
-                ids.iter()
-                    .any(|i| v.items.get(i).is_some_and(|it| it.kind == "build")),
+                ids.iter().any(|i| {
+                    v.items.get(i).is_some_and(|it| it.kind == "build")
+                        && v.live_claim(*i, now)
+                            .is_none_or(|c| c.holder.agent != agent)
+                }),
                 now,
             )
         });
@@ -1483,9 +1488,50 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
+    /// What a plan's `where` may not hold: the reader's own operators, and a
+    /// bound on a date field that find would refuse (FT-1586). The values are
+    /// left as sent, so the selection does not change.
+    fn where_refusals(&self, w: &Value, at: &str) -> Vec<crate::validate::ArgError> {
+        let Some(f) = w["filter"].as_object() else {
+            return Vec::new();
+        };
+        let kinds: Option<Vec<String>> = w["kinds"].as_array().map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+        let dates = self.when_keys(kinds.as_deref(), f);
+        let mut errs = Vec::new();
+        for (k, w) in f {
+            let message = if w
+                .as_object()
+                .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
+            {
+                Some(
+                    "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"
+                        .into(),
+                )
+            } else if dates.contains(k) {
+                crate::reads::norm_when(k, w, &self.cfg.time_zone).err()
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                errs.push(crate::validate::ArgError {
+                    argument: format!("{at}/{k}"),
+                    code: "invalid_argument",
+                    message,
+                });
+            }
+        }
+        errs
+    }
+
     /// A plan's `where` filters on `created` or `updated` as find does: a
     /// date or time becomes ms and a whole day the reader's own `_within`
-    /// (FT-890). `None` when no op filters on either.
+    /// (FT-890). `None` when no op filters on either. [`Self::where_refusals`]
+    /// are answered here too, for `for_each` templates as well.
     fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
         let Some(ops) = args["ops"].as_array() else {
             return Ok(None);
@@ -1494,6 +1540,31 @@ where
         let mut changed = false;
         let mut errs = Vec::new();
         for (i, o) in ops.iter().enumerate() {
+            // a template's copies are checked as they will be expanded; only
+            // refused, never rewritten
+            if o["op"] == "for_each" {
+                let values = o["values"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                for (n, value) in values.iter().take(flynnos_items::plan::MAX_OPS).enumerate() {
+                    let value = value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned);
+                    let copy = flynnos_items::plan::subst_template(&o["template"], n + 1, &value);
+                    let at = format!("/ops/{i}/template/where/filter");
+                    for e in self.where_refusals(&copy["where"], &at) {
+                        if !errs
+                            .iter()
+                            .any(|x: &crate::validate::ArgError| x.argument == e.argument)
+                        {
+                            errs.push(e);
+                        }
+                    }
+                }
+                continue;
+            }
+            errs.extend(self.where_refusals(&o["where"], &format!("/ops/{i}/where/filter")));
             let Some(f) = o
                 .get("where")
                 .and_then(|w| w.get("filter"))
@@ -1503,18 +1574,6 @@ where
             };
             for (k, w) in f {
                 let at = format!("/ops/{i}/where/filter/{k}");
-                if w.as_object()
-                    .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
-                {
-                    errs.push(crate::validate::ArgError {
-                        argument: at,
-                        code: "invalid_argument",
-                        message:
-                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains"
-                                .into(),
-                    });
-                    continue;
-                }
                 if !matches!(k.as_str(), "created" | "updated") {
                     continue;
                 }
