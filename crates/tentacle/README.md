@@ -38,16 +38,23 @@ checksum. Nothing is built on the device.
 - The workflow `.github/workflows/tentacle-release.yml` builds static musl
   binaries of `tentacle` and `tentacle-act` for `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`. One file runs on Debian, Ubuntu, Arch ARM and
-  NixOS alike.
-- Each build is checked: no ELF interpreter and no shared libraries,
+  NixOS alike. The same workflow builds `tentacle` for Apple Silicon Macs
+  (`aarch64-apple-darwin`) on a Linux runner with a pinned zig
+  (cargo-zigbuild), without Apple's SDK.
+- Each Linux build is checked: no ELF interpreter and no shared libraries,
   `tentacle --version` and `tentacle-act --version` match, and `tentacle check-config` passes on every
   example config in `dist/`.
+- The Mac file cannot run on the builder. `.github/scripts/check-macho.py`
+  checks that it is an arm64 Mach-O linking only the OS's own libraries, its
+  minimum macOS version, its ad-hoc signature and its version; the Linux build
+  of the same commit checks the Mac config. `dist/macos/install.sh` runs the
+  file's `--version` and `check-config` on the Mac before installing it.
 - A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
   release with one tarball per target, `SHA256SUMS` and a build provenance
   attestation. A release that already exists is never replaced: fix a release
   by tagging a new version.
-- A manual run, or a pull request that changes the workflow, only builds and
-  keeps the files as a workflow artifact.
+- A manual run, or a pull request that changes the workflow or the Mac check
+  script, only builds and keeps the files as a workflow artifact.
 
 To cut a release: bump `version` in `Cargo.toml` through a normal PR, then push
 the tag `tentacle-v<version>` on the merged commit.
