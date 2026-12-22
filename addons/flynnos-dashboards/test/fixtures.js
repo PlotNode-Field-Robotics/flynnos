@@ -2,7 +2,7 @@
  * pack ids, names and values are made up, shaped like what the readers publish. */
 export const NOW = Date.now();
 const st = (id, state, attrs = {}) => ({ entity_id: id, state: String(state), attributes: attrs, last_changed: new Date(NOW - 3 * 3600e3).toISOString(), last_updated: new Date(NOW - 4e3).toISOString() });
-export function states({ topo = false, down = false, dis = false, red = false } = {}) {
+export function states({ topo = false, down = false, dis = false, red = false, eg4gone = false, wangone = false, fo = '' } = {}) {
   const S = {}; const add = (id, state, a) => { S[id] = st(id, state, a); };
   const PACKS = [['aa01', 85, 7.8], ['bb02', 91, 7.1], ['cc03', 93, 6.4], ['dd04', 81, 8.3], ['ee05', 81, 8.1], ['ff06', 72, 9.0]];
   /* dis: the bank is discharging about 485 W at 91 % of ~30 kWh, so the runtime is a day or more (multi-day case) */
@@ -46,6 +46,17 @@ export function states({ topo = false, down = false, dis = false, red = false } 
     /* red: node:3 is offline; backhaul edges are inferred like the real reader's; only some clients carry measured traffic */
     if (red) { nodes.slice(1).forEach((n) => edges.push({ from: n.id, to: 'node:1', kind: 'backhaul', inferred: true })); edges.forEach((e) => { if (e.from.startsWith('client:') && +e.from.slice(7) % 4 === 1) { delete e.down_mbps; delete e.up_mbps; } }); }
     add('sensor.eero_network_topology', clients.length, { nodes, clients, edges, friendly_name: 'Topology' });
+  }
+  /* a stopped reader: every entity it made stays in HA as unavailable */
+  if (eg4gone) Object.keys(S).filter((k) => /\.eg4_/.test(k)).forEach((k) => { S[k].state = 'unavailable'; });
+  if (wangone) S['binary_sensor.eero_wan_status'].state = 'unavailable';
+  /* FlynnOS status export, ids as HA makes them from device "ARCADE FlynnOS" + entity name
+   * (crates/flynnos-ha-export/src/entities.rs). fo = 'stale': one stale backup; 'dead': exporter gone,
+   * 'unk': one problem flag is unknown, the rest are off. */
+  if (fo) {
+    [['flynnosd_problem', 'flynnosd problem'], ['sea_backup_stale', 'sea backup stale'], ['something_is_down', 'Something is down']].forEach(([id, name]) => {
+      add(`binary_sensor.arcade_flynnos_${id}`, fo === 'dead' ? 'unavailable' : id !== 'sea_backup_stale' ? 'off' : fo === 'unk' ? 'unknown' : 'on', { device_class: 'problem', friendly_name: 'ARCADE FlynnOS ' + name });
+    });
   }
   return S;
 }
