@@ -3255,3 +3255,160 @@ fn a_rollback_says_so_and_a_dry_run_says_nothing() {
     let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(PLANNED.with(|p| p.borrow().is_empty()));
 }
+
+// ---- the standing Mac hold (FT-1446) ----
+
+const HOLD_TEXT: &str = "HOLD (FT-1380, 2000-01-01): the first live Mac update waits for a person at a Mac. Not a failure. Delete this file to release.";
+
+fn state_file(tag: &str, name: &str) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!("fleet-test-{tag}-{}", std::process::id()))
+        .join("state")
+        .join(name)
+}
+
+fn v(patch: u32) -> flynnos_mcp::fleet::release::Version {
+    flynnos_mcp::fleet::release::Version(0, 3, patch)
+}
+
+#[test]
+fn a_standing_hold_stops_the_macs_on_any_version_until_the_file_is_removed() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-hold");
+    // a hold, and a per-version halt of an older release that means nothing now
+    std::fs::write(
+        state_file("mac-hold", "hold-mac"),
+        "synthetic reason, for a test",
+    )
+    .unwrap();
+    st.halt_mac(v(21), "an old failure").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(
+        w.starts_with("Macs held: synthetic reason, for a test"),
+        "{w}"
+    );
+    assert!(
+        r.line().contains("Macs held: synthetic reason"),
+        "{}",
+        r.line()
+    );
+    assert!(mac_install_cmd(&fx).is_none(), "no Mac was touched");
+    assert_eq!(
+        out(&r, "ARCADE"),
+        Outcome::Updated(OLD.into()),
+        "Linux goes on"
+    );
+    // the hold is not removed by the updater, run after run, newer release or not
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(matches!(out(&r, "MAC"), Outcome::Waiting(w) if w.contains("Macs held")));
+        assert!(state_file("mac-hold", "hold-mac").exists());
+    }
+    assert!(mac_install_cmd(&fx).is_none());
+    // removing the file by hand lets the update resume
+    std::fs::remove_file(state_file("mac-hold", "hold-mac")).unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!state_file("mac-hold", "hold-mac").exists());
+}
+
+#[test]
+fn per_version_mac_halts_still_work_as_before() {
+    // a halt on an older version does not stop the newer one
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-halt-old");
+    st.halt_mac(v(21), "a Mac failed on the older release")
+        .unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    // a halt on this version stops the Macs, says so, and is not a standing hold
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-halt-this");
+    st.halt_mac(v(22), "a Mac failed on this release").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.contains("halted") && !w.contains("Macs held"), "{w}");
+    assert!(!state_file("mac-halt-this", "hold-mac").exists());
+    assert!(mac_install_cmd(&fx).is_none());
+}
+
+#[test]
+fn the_newest_ft1380_hold_file_becomes_the_standing_hold_once() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-migrate");
+    // older files may be anything; the newest one is the hold
+    st.halt_mac(v(21), "a Mac failed").unwrap();
+    st.halt_mac(v(30), HOLD_TEXT).unwrap();
+    st.halt_mac(v(40), HOLD_TEXT).unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Waiting(w) = out(&r, "MAC") else {
+        panic!("{}", r.line());
+    };
+    assert!(w.starts_with("Macs held: HOLD (FT-1380"), "{w}");
+    let made = std::fs::read_to_string(state_file("mac-migrate", "hold-mac")).unwrap();
+    assert_eq!(made, HOLD_TEXT);
+    assert!(mac_install_cmd(&fx).is_none());
+    // removed by hand: it is never made again, and the Macs update
+    std::fs::remove_file(state_file("mac-migrate", "hold-mac")).unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(!state_file("mac-migrate", "hold-mac").exists());
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+}
+
+#[test]
+fn a_failure_file_is_never_turned_into_a_hold() {
+    // the newest file is a failure: an older hold text is not looked at
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("mac-migrate-fail");
+    st.halt_mac(v(10), HOLD_TEXT).unwrap();
+    st.halt_mac(v(21), "MAC: the update failed; restored")
+        .unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(!state_file("mac-migrate-fail", "hold-mac").exists());
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    // a hold file that shows up after the first run is not migrated either
+    st.halt_mac(v(50), HOLD_TEXT).unwrap();
+    let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(!state_file("mac-migrate-fail", "hold-mac").exists());
+}
+
+#[test]
+fn a_dry_run_reports_the_hold_and_writes_nothing() {
+    let mut fx = with_mac(|_| {});
+    let (mut cfg, st, clk) = setup("mac-migrate-dry");
+    cfg.dry_run = true;
+    st.halt_mac(v(40), HOLD_TEXT).unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Waiting(w) if w.contains("Macs held")),
+        "{}",
+        r.line()
+    );
+    assert!(!state_file("mac-migrate-dry", "hold-mac").exists());
+    assert!(!state_file("mac-migrate-dry", "hold-mac-migrated").exists());
+}

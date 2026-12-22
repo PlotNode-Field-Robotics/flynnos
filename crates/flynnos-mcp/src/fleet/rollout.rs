@@ -250,6 +250,9 @@ pub fn run_once(
     state: &State,
 ) -> Report {
     let mut rep = Report::default();
+    if !cfg.dry_run {
+        state.migrate_mac_hold();
+    }
     // A begun app update on Home Assistant is settled first, on every run,
     // before the release is read: it needs only what its marker recorded, so
     // GitHub being down, a refused release, a halt or a stopped canary never
