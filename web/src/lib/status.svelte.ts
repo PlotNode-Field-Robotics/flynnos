@@ -41,7 +41,8 @@ export async function checkBuild() {
 /**
  * Is anyone signed in? The security page's list is the cheapest route that
  * needs a session: 200 signed in, 401 not. 401 is a normal answer; anything
- * else is not.
+ * else is not, and only a 401 ends a session: a signed-in app stays signed in
+ * (and mounted, with what was typed) while the server cannot be asked.
  */
 export async function checkSession() {
   try {
@@ -53,7 +54,7 @@ export async function checkSession() {
       status.auth = 'signed_out';
       status.reach = 'up';
     } else {
-      status.auth = 'unreachable';
+      if (status.auth !== 'signed_in') status.auth = 'unreachable';
       status.reach = 'down';
     }
   }
