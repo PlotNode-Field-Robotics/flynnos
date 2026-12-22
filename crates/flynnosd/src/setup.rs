@@ -70,16 +70,11 @@ fn host_name(name: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-/// What makes two host key lines the same key: what the owner is shown, the
-/// fingerprint, which a comment after the key does not change. A line that is
-/// no key counts by its first two words.
+/// What makes two host key lines the same key: the fingerprint the owner is
+/// shown. One key can be spelled more than one way (`=` added to its end), and
+/// the join must see through that. A line that is no key is only itself.
 fn key_id(line: &str) -> String {
-    flynnos_devices::fingerprint::of(line).unwrap_or_else(|| {
-        line.split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ")
-    })
+    flynnos_devices::fingerprint::of(line).unwrap_or_else(|| line.to_owned())
 }
 
 fn field<'a>(it: &'a ItemState, f: &str) -> &'a str {
@@ -531,35 +526,51 @@ mod tests {
         assert!(e.0 == "conflict" && e.1.contains("give the id"), "{e:?}");
     }
 
-    /// A join under `name` with the bench's key and a comment after it.
-    fn commented(name: &str, a: &str) -> Vec<(String, String)> {
-        let mut f = form(name, &format!("{REAL_KEY} synthetic-comment"));
-        f.push(("address".into(), a.into()));
+    /// A join under `name` with the bench's key, `tail` added to it, at a new
+    /// address.
+    fn respelled(name: &str, tail: &str) -> Vec<(String, String)> {
+        let mut f = form(name, &format!("{REAL_KEY}{tail}"));
+        f.push(("address".into(), "192.0.2.66".into()));
         f
     }
 
+    const NOT_A_KEY: &str = "a host key is its type and the key";
+
     #[test]
-    fn a_key_with_a_comment_appended_under_another_name_still_gets_the_clash_note() {
+    fn a_key_with_a_comment_appended_is_refused_at_the_door() {
+        let d = desk("comment-ready");
+        d.join(&at("192.0.2.1")).unwrap();
+        accept(&d, "DV-1", None);
+        let before = devices(&d);
+        let e = d
+            .join(&respelled("bench", " synthetic-comment"))
+            .unwrap_err();
+        assert!(e.contains(NOT_A_KEY), "{e}");
+        assert_eq!(devices(&d), before);
+    }
+
+    #[test]
+    fn a_key_with_a_comment_appended_under_another_name_is_refused_and_leaves_no_record() {
         let d = desk("comment-waiting");
         d.join(&at("192.0.2.1")).unwrap();
-        d.join(&commented("other", "192.0.2.66")).unwrap();
+        let before = devices(&d);
+        let e = d
+            .join(&respelled("other", " synthetic-comment"))
+            .unwrap_err();
+        assert!(e.contains(NOT_A_KEY), "{e}");
+        assert_eq!(devices(&d), before);
+    }
+
+    #[test]
+    fn another_spelling_of_the_same_key_still_gets_the_clash_note() {
+        let d = desk("padded");
+        d.join(&at("192.0.2.1")).unwrap();
+        d.join(&respelled("other", "=")).unwrap();
         let n = notes(&d);
         assert!(
             n[1].contains("DV-1 also waits with the same host key"),
             "{n:?}"
         );
-        assert_eq!(devices(&d)[0].2, json!(["bench.local", "192.0.2.1"]));
-    }
-
-    #[test]
-    fn a_key_with_a_comment_appended_still_matches_the_ready_device() {
-        let d = desk("comment-ready");
-        d.join(&at("192.0.2.1")).unwrap();
-        accept(&d, "DV-1", None);
-        let says = d.join(&commented("other", "192.0.2.66")).unwrap();
-        assert!(says.contains("DV-1 set up again"), "{says}");
-        let n = notes(&d);
-        assert!(n[1].contains("DV-1 has this identity"), "{n:?}");
     }
 
     #[test]
