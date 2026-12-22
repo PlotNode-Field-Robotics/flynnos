@@ -133,7 +133,10 @@ fn a_section_of_the_removed_mac_app_says_to_delete_it() {
         );
     }
     let e = err("schema = 1\n[machine.mac]\nruns = [\"portal\"]");
-    assert!(e.contains("machine.mac.runs"), "{e}");
+    assert!(
+        e.starts_with("machine.mac.runs") && e.contains("delete it"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -1250,6 +1253,63 @@ fn the_deadman_is_written_before_the_files_and_dropped_on_failure() {
         read(&e3.targets.flynnosd).contains("America/Phoenix")
             || read(&e3.targets.flynnosd).contains("UTC")
     );
+}
+
+/// Generation 2 as main recorded it before the Mac app was removed: a
+/// `portal.toml` beside `flynnosd.toml`, from a master that still has the
+/// app's section. A new `--try` (generation 3) is then waiting on top of it.
+fn a_try_over_an_old_two_file_generation() -> (Tmp, Env, String) {
+    let (t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(100)).unwrap();
+    let s = Store::new(&e.state_dir);
+    let mut old = s.load(1).unwrap();
+    old.number = 2;
+    old.parent = Some(1);
+    old.master = format!("{BASE}\n[connectors.arcade]\nhost = \"a\"\n");
+    old.files.push((
+        "portal".into(),
+        "[connectors.arcade]\nhost = \"a\"\n".into(),
+    ));
+    s.record(&old).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"debug\"")).unwrap();
+    let mut o = opts(200);
+    o.try_secs = Some(100);
+    assert_eq!(apply::apply(&e, &o).unwrap().generation, Some(3));
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+    (t, e, old.master)
+}
+
+#[test]
+fn a_try_reverts_onto_an_old_generation_that_has_a_portal_file() {
+    for by_hand in [false, true] {
+        let (t, e, old_master) = a_try_over_an_old_two_file_generation();
+        let reverted = if by_hand {
+            apply::revert_now(&e, 210)
+        } else {
+            apply::revert_due(&e, 300)
+        };
+        assert_eq!(reverted.unwrap(), Some(4), "by hand: {by_hand}");
+        let s = Store::new(&e.state_dir);
+        assert!(s.pending().is_none(), "nothing blocks the next apply");
+        assert!(read(&e.targets.flynnosd).contains("info"));
+        assert_eq!(read(&e.master), old_master);
+        assert!(!t.path("portal.toml").exists() && !t.path("etc/portal.toml").exists());
+        let names: Vec<String> = s.load(4).unwrap().files.into_iter().map(|f| f.0).collect();
+        assert_eq!(names, ["flynnosd"]);
+    }
+}
+
+#[test]
+fn a_generation_with_an_unknown_file_is_still_refused() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let s = Store::new(&e.state_dir);
+    let mut odd = s.load(1).unwrap();
+    odd.number = 2;
+    odd.files.push(("toaster".into(), "x = 1\n".into()));
+    s.record(&odd).unwrap();
+    let err = apply::rollback(&e, Some(2), &opts(2)).unwrap_err();
+    assert!(err.to_string().contains("unknown file toaster"), "{err}");
 }
 
 #[test]

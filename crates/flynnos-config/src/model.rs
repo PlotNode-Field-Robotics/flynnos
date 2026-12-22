@@ -40,6 +40,10 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// The files a machine can generate, in the order they are written.
 pub const COMPONENTS: &[&str] = &["flynnosd"];
 
+/// The Mac app's generated file. Never made any more, but generations recorded
+/// before the app was removed can still list it.
+pub(crate) const RETIRED_COMPONENT: &str = "portal";
+
 /// Sections only the native Mac app read. It was removed (F-056), so a file
 /// that still has one is told to drop it instead of a bare "unknown key".
 const RETIRED_KEYS: &[&str] = &["connectors", "portal"];
@@ -252,6 +256,12 @@ fn check_runs(v: &Value, at: &str) -> Result<(), Problem> {
     for x in a {
         match x.as_str() {
             Some(s) if COMPONENTS.contains(&s) => {}
+            Some(RETIRED_COMPONENT) => {
+                return Err(problem(
+                    at,
+                    "`portal` was for the native Mac app, which is gone (F-056): delete it from this list",
+                ));
+            }
             _ => {
                 return Err(problem(
                     at,
