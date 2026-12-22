@@ -34,7 +34,7 @@ Names are looked up first. `TABLE` is the device DV-4 and pulls in what links to
 - `coverage`: `kinds` searched, `passages` in the index, `matched`, `status_updates_matched`, `index_seq` and `ledger_head` with `index_current`, `truncated` and `next_cursor`.
 - `next`: the exact [get](../mcp-tool/get.md) call for the top hit.
 
-The index lives in memory. It is rebuilt when the ledger has moved since the last call, so an answer always matches the ledger head it read.
+The index lives in memory. It is rebuilt when the ledger has moved since the last call, so an answer always matches the ledger head it read. The build runs after that read, so writes do not wait for it.
 
 ## When it fails
 
