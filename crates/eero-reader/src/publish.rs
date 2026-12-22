@@ -11,10 +11,13 @@
 //! retained graph on the configured topology topic (`flynnos/network/topology`).
 
 use crate::config::ClientMode;
+use crate::log;
 use crate::model::{Client, Network, Node};
 use crate::topology;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
 
 /// `online` only while the network values come from a recent good read.
 pub const STATUS_TOPIC: &str = "flynnos/eero/status";
@@ -99,6 +102,11 @@ pub struct Publisher<S: Sink> {
     latency_seen: bool,
     generation: u64,
     reader_generation: Option<u64>,
+    /// A reply with both lists has been read since the start.
+    full_seen: bool,
+    /// The announced discovery topics on disk, and what it holds (FT-1543).
+    state_file: Option<PathBuf>,
+    saved: String,
 }
 
 fn device_for(identifier: &str, name: &str, model: &str) -> Value {
@@ -123,6 +131,54 @@ impl<S: Sink> Publisher<S> {
             latency_seen: false,
             generation: 0,
             reader_generation: None,
+            full_seen: false,
+            state_file: None,
+            saved: String::new(),
+        }
+    }
+
+    /// Keep the announced discovery topics in `path`, and take over those an
+    /// earlier run left there, so that what is gone since is removed. Only
+    /// this reader's own config topics are taken over.
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        self.saved = std::fs::read_to_string(&path).unwrap_or_default();
+        let prefix = format!("{}/", self.prefix);
+        for t in self.saved.lines() {
+            if t.starts_with(&prefix) && t.contains("/flynnos_eero/") && t.ends_with("/config") {
+                self.latency_seen |= t.contains("_speed_latency/");
+                self.announced.insert(t.to_string(), String::new());
+            }
+        }
+        self.state_file = Some(path);
+        self
+    }
+
+    /// Write the list when it changed: topics only, mode 0600, renamed over
+    /// the old file so a cut-off save keeps it.
+    fn save_announced(&mut self) {
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        let now: String = self.announced.keys().map(|t| format!("{t}\n")).collect();
+        if now == self.saved {
+            return;
+        }
+        let tmp = path.with_extension("tmp");
+        let write = || -> std::io::Result<()> {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            let mut f = o.open(&tmp)?;
+            f.write_all(now.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        };
+        match write() {
+            Ok(()) => self.saved = now,
+            Err(e) => log::warn(&format!(
+                "cannot keep the list of announced topics ({})",
+                e.kind()
+            )),
         }
     }
 
@@ -168,8 +224,14 @@ impl<S: Sink> Publisher<S> {
     }
 
     /// Send configs that are new, changed or (after a reconnect / HA restart)
-    /// all of them; remove the ones that are gone.
-    fn sync(&mut self, wanted: Vec<(String, Value)>, generation: u64) {
+    /// all of them; remove the ones that are gone. `stays` says which of
+    /// those that are not wanted may not be removed on this reply.
+    fn sync(
+        &mut self,
+        wanted: Vec<(String, Value)>,
+        generation: u64,
+        stays: impl Fn(&str) -> bool,
+    ) {
         let resend = generation != self.generation;
         self.generation = generation;
         let mut keep = BTreeMap::new();
@@ -183,7 +245,7 @@ impl<S: Sink> Publisher<S> {
         let gone: Vec<String> = self
             .announced
             .keys()
-            .filter(|t| !keep.contains_key(*t) && !t.contains("/reader_"))
+            .filter(|t| !keep.contains_key(*t) && !t.contains("/reader_") && !stays(t))
             .cloned()
             .collect();
         for t in gone {
@@ -202,9 +264,18 @@ impl<S: Sink> Publisher<S> {
             }
             self.announced.remove(&t);
         }
+        if resend {
+            // kept but not sent again: send it when it is next wanted
+            for (t, c) in &mut self.announced {
+                if !keep.contains_key(t) && !t.contains("/reader_") {
+                    c.clear();
+                }
+            }
+        }
         for (t, c) in keep {
             self.announced.insert(t, c);
         }
+        self.save_announced();
     }
 
     fn reader_entities(&self) -> Vec<(String, Value)> {
@@ -267,6 +338,7 @@ impl<S: Sink> Publisher<S> {
                 self.announced.insert(t, c.to_string());
             }
             self.reader_generation = Some(generation);
+            self.save_announced();
         }
         let mut m = json!({"status": state.as_str()});
         if let Some(p) = last_poll {
@@ -467,7 +539,15 @@ impl<S: Sink> Publisher<S> {
         for c in &tracked {
             ents.push(self.client_entity(c));
         }
-        self.sync(ents, generation);
+        let (has_nodes, has_clients) = (net.has_nodes, net.has_clients);
+        self.full_seen |= has_nodes && has_clients;
+        let full_seen = self.full_seen;
+        self.sync(ents, generation, |t| {
+            !full_seen
+                || (!has_clients && t.contains("/device_tracker/"))
+                || (!has_nodes && t.contains("_node"))
+        });
+        self.publish_unknown(net);
 
         // states
         let sp = net.speed.as_ref();
@@ -475,7 +555,7 @@ impl<S: Sink> Publisher<S> {
             "wan_status": net.internet_status,
             "wan_up": net.isp_up,
             "mesh_status": net.mesh_status,
-            "clients": net.clients_count,
+            "clients": net.has_clients.then_some(net.clients_count),
             "speed_down_mbps": sp.and_then(|s| s.down_mbps),
             "speed_up_mbps": sp.and_then(|s| s.up_mbps),
             "speed_latency_ms": sp.and_then(|s| s.latency_ms),
@@ -521,7 +601,11 @@ impl<S: Sink> Publisher<S> {
             );
         }
 
-        // the graph
+        // the graph, from both lists only
+        if !(net.has_nodes && net.has_clients) {
+            self.sink.publish(TOPOLOGY_STATE, "None", true);
+            return;
+        }
         let graph = topology::build(net, updated);
         let (full, _) = topology::fit(graph.clone(), self.topology_max_bytes);
         self.sink.publish(&self.topology_topic.clone(), &full, true);
@@ -529,6 +613,37 @@ impl<S: Sink> Publisher<S> {
         self.sink.publish(TOPOLOGY_ATTRS, &small, true);
         self.sink
             .publish(TOPOLOGY_STATE, &net.clients_count.to_string(), true);
+    }
+
+    /// The nodes and trackers of a list that is missing from this reply are
+    /// kept, and their retained states say unknown, not the old values.
+    fn publish_unknown(&mut self, net: &Network) {
+        for topic in self.announced.keys() {
+            if !net.has_clients
+                && topic.contains("/device_tracker/")
+                && let Some(id) = topic.split('/').find_map(|p| p.strip_prefix("client_"))
+            {
+                self.sink
+                    .publish(&format!("flynnos/eero/client/{id}/state"), "None", true);
+            }
+            let node = topic
+                .split('/')
+                .find_map(|p| p.strip_prefix("net")?.strip_suffix("_status"))
+                .and_then(|p| p.split_once("_node"));
+            if !net.has_nodes
+                && let Some((n, id)) = node
+            {
+                let unknown = json!({
+                    "status": null, "clients": null, "backhaul": null,
+                    "mesh_bars": null, "firmware": null,
+                });
+                self.sink.publish(
+                    &format!("flynnos/eero/node/{n}/{id}/state"),
+                    &unknown.to_string(),
+                    true,
+                );
+            }
+        }
     }
 
     /// Clean shutdown: say offline (the broker's last will covers a crash).
@@ -807,6 +922,67 @@ pub mod tests {
         ] {
             assert_eq!(p.sink().find(t), Some(""), "{t} cleared");
         }
+    }
+
+    #[test]
+    fn a_client_that_left_while_the_reader_was_stopped_is_removed() {
+        let file = std::env::temp_dir().join(format!("eero-announced-{}", std::process::id()));
+        // a topic that is not this reader's own must never be cleared
+        let other = "homeassistant/sensor/other_app/temp/config";
+        std::fs::write(&file, format!("{other}\n")).unwrap();
+        let mut net = sample();
+        let mut p = publisher(ClientMode::All).with_state_file(file.clone());
+        p.publish_network(&net, "t", 1);
+        net.clients.remove(3); // the phone
+        let mut p = publisher(ClientMode::All).with_state_file(file.clone());
+        p.publish_network(&net, "t", 1);
+        let removed: Vec<&str> = p
+            .sink()
+            .0
+            .iter()
+            .filter(|(t, c, _)| t.starts_with("homeassistant/") && c.is_empty())
+            .map(|(t, _, _)| t.as_str())
+            .collect();
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert!(removed[0].contains("client_00005e005304"));
+        assert_eq!(
+            p.sink().find("flynnos/eero/client/00005e005304/attributes"),
+            Some("")
+        );
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(!kept.contains("client_00005e005304"), "{kept}");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_reply_without_a_device_list_removes_nothing() {
+        let mut p = publisher(ClientMode::All);
+        let mut net = sample();
+        p.publish_network(&net, "t", 1);
+        let removed = |p: &Publisher<Rec>| {
+            p.sink()
+                .0
+                .iter()
+                .filter(|(t, c, _)| t.starts_with("homeassistant/") && c.is_empty())
+                .count()
+        };
+        net.clients.clear();
+        net.nodes.clear();
+        (net.has_clients, net.has_nodes) = (false, false);
+        p.publish_network(&net, "t", 1);
+        assert_eq!(removed(&p), 0);
+        assert_eq!(
+            p.sink().find("flynnos/eero/client/00005e005301/state"),
+            Some("None")
+        );
+        let node: Value =
+            serde_json::from_str(p.sink().find("flynnos/eero/node/1001/502/state").unwrap())
+                .unwrap();
+        assert!(node["status"].is_null());
+        // a list that is there and shorter does remove
+        (net.has_clients, net.has_nodes) = (true, true);
+        p.publish_network(&net, "t", 1);
+        assert!(removed(&p) > 0);
     }
 
     #[test]

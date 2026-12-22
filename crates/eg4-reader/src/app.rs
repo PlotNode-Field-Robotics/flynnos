@@ -357,10 +357,12 @@ fn reopen_if_failing<T: Transport, S: Sink>(
     open: impl FnOnce(&str) -> Result<T, Error>,
 ) {
     let n = poller.consecutive_errors();
-    if n > 0
-        && n.is_multiple_of(6)
-        && let Ok(p) = open(&dev.port)
-    {
+    if n == 0 || !n.is_multiple_of(6) {
+        return;
+    }
+    // the old handle holds the port's lock, which would refuse the new one
+    poller.release_transport();
+    if let Ok(p) = open(&dev.port) {
         refuse_queued(dev, rx);
         poller.replace_transport(p);
         log::info(&format!("{}: serial port reopened", dev.name));

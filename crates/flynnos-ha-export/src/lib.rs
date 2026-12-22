@@ -33,6 +33,10 @@
 //! [`publish`] (what goes out and when, against a [`publish::Sink`]) and
 //! [`mqtt`] (the thin rumqttc runner).
 //!
+//! The announced Up, asset and CI topics are also kept in a small file in
+//! the service's data directory, so that what left while the service was
+//! stopped is removed at the next connect.
+//!
 //! `[ha_export] portal_url` (optional, https) adds the device page's link to
 //! the Portal (`configuration_url`). The configs are retained, so Home
 //! Assistant has them again after its own restart; they are also resent on
@@ -53,6 +57,7 @@
 // One unsafe call only: `libc::geteuid` in `config` (the password file's owner).
 #![deny(unsafe_code)]
 
+mod announced;
 pub mod assets;
 pub mod ci;
 pub mod collect;

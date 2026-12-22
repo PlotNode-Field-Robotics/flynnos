@@ -50,6 +50,22 @@ with sync_playwright() as p:
     def expect(name, ok, got):
         if not ok: errors.append(f'assert {name}: got {got!r}')
     if not sys.argv[2:]:
+        # a new temperature under the same state "sunny" must be drawn (FT-1545)
+        pg = b.new_page()
+        pg.goto(f'http://127.0.0.1:{port}/addons/flynnos-dashboards/test/harness.html?view=overview')
+        pg.wait_for_function('window.__ready===true', timeout=15000)
+        pg.evaluate("""() => {
+          const hass = (t, at) => ({ config: { unit_system: { temperature: '°F' } }, locale: {}, callWS: async () => ({}),
+            states: { 'weather.home': { entity_id: 'weather.home', state: 'sunny', last_updated: at, attributes: { temperature: t, temperature_unit: '°F' } } } });
+          window.__wx = ['flynnos-weather', 'flynnos-solar-today'].map((tag) => {
+            const e = document.createElement(tag); e.setConfig({}); document.body.appendChild(e); e.hass = hass(61, '2030-01-01T00:00:00Z'); return e;
+          });
+          window.__wx.forEach((e) => { e.hass = hass(87, '2030-01-01T01:00:00Z'); });
+        }""")
+        pg.wait_for_timeout(2500)  # cards paint at most every 2 s
+        got = pg.evaluate("() => window.__wx.map((e) => e.shadowRoot.querySelector('.big .num, .wx .num').textContent)")
+        expect('weather attributes repaint', got == ['87', '87'], got)
+        pg.close()
         head, = texts('overview', 'ok', 'flynnos-header h1')
         expect('healthy house is all clear', 'Everything is running.' in head, head)
         head, notes = texts('overview', 'eg4gone', 'flynnos-header h1', 'flynnos-notices .n b')
