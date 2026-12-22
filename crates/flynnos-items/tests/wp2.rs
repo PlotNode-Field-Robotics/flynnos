@@ -1064,3 +1064,146 @@ fn ft610_an_unlink_checks_the_version_it_is_sent() {
     );
     s.read(|v, _| assert_eq!(v.links.live().count(), 0));
 }
+
+/// Tickets that nest: FT-1 with FT-2 under it, and FT-3 on its own.
+fn nested() -> ItemWriter<MemStore> {
+    let mut kinds = TestSchema::default().kinds()[..1].to_vec();
+    kinds[0].parent_kinds = vec!["epic".into()];
+    let s = ItemStore::open_for_tests(
+        MemStore::new(),
+        Arc::new(Mini {
+            name: "nested",
+            kinds,
+        }),
+        Arc::new(ManualClock::new(1_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap()
+    .1;
+    run(
+        &s,
+        json!([
+            {"op":"create","kind":"epic","as":"$a","fields":{"title":"one"}},
+            {"op":"create","kind":"epic","parent":"$a","fields":{"title":"two"}},
+            {"op":"create","kind":"epic","fields":{"title":"three"}},
+        ]),
+    );
+    s
+}
+
+#[test]
+fn a_move_under_a_new_item_that_sits_below_it_is_refused_cycle() {
+    let s = nested();
+    // the new item right under FT-1, then under FT-1's child
+    for under in ["FT-1", "FT-2"] {
+        let r = refused(
+            &s,
+            json!([
+                {"op":"create","kind":"epic","as":"$e","parent":under,"fields":{"title":"x"}},
+                {"op":"move","id":"FT-1","expected_version":"v:1","parent":"$e"},
+            ]),
+        );
+        assert_eq!(at_and_code(&r), [("/ops/1/parent".into(), "cycle")]);
+        assert_eq!(
+            r.problems[0].message,
+            "moving FT-1 under $e would make it its own ancestor"
+        );
+    }
+    // the loop closes one move later, through the move under the new item
+    let r = refused(
+        &s,
+        json!([
+            {"op":"create","kind":"epic","as":"$e","parent":"FT-3","fields":{"title":"x"}},
+            {"op":"move","id":"FT-1","expected_version":"v:1","parent":"$e"},
+            {"op":"move","id":"FT-3","expected_version":"v:1","parent":"FT-2"},
+        ]),
+    );
+    assert_eq!(at_and_code(&r), [("/ops/2/parent".into(), "cycle")]);
+    // without a loop the same shape still goes through
+    run(
+        &s,
+        json!([
+            {"op":"create","kind":"epic","as":"$e","parent":"FT-3","fields":{"title":"x"}},
+            {"op":"move","id":"FT-1","expected_version":"v:1","parent":"$e"},
+        ]),
+    );
+    s.read(|v, _| assert_eq!(v.items[&1].parent, Some(4)));
+}
+
+/// A ledger as written before FT-1583: FT-2 sits under FT-1, and FT-1 was
+/// moved under FT-2.
+fn looped_ledger() -> MemStore {
+    let mut store = MemStore::new();
+    let mut state = disc::load(&store, &disc_sha256::Sha256Digest).unwrap();
+    let mk = |kind: u16, sv: u16, stream: u64, sver: u32, mut body: Value| {
+        body["m"] = json!({"rc":1,"t":7,"agent":"old","session":"s"});
+        disc::Draft {
+            kind,
+            sv,
+            stream,
+            sver,
+            label: disc::LABEL_AI_GUESS,
+            credential: false,
+            basis: None,
+            payload: serde_json::to_vec(&body).unwrap(),
+        }
+    };
+    let created = |kind: &str, parent: Value| json!({"e":"created","kind":kind,"prefix":"FT","fields":{"title":"t"},"parent":parent,"links":[]});
+    let drafts = [
+        mk(16, 2, 1, 1, created("epic", json!(null))),
+        mk(16, 2, 2, 1, created("task", json!(1))),
+        mk(18, 1, 1, 2, json!({"e":"moved","from":null,"to":2})),
+    ];
+    let ctx = disc::Ctx {
+        t_src: 0,
+        tsrc: 1,
+        ceiling: disc::LABEL_AI_GUESS,
+        rules: [0; 32],
+        steps: drafts.len() as u8,
+        signer: 0,
+    };
+    disc::append_in_place(&mut state, &drafts, &ctx, &disc_sha256::Sha256Digest).unwrap();
+    disc::persist_new(&mut store, &state).unwrap();
+    store
+}
+
+/// Runs `f` on its own thread, so a walk that never ends fails the test
+/// instead of hanging the run.
+fn ends(f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the walk did not end, or an assertion above failed");
+}
+
+#[test]
+fn a_ledger_that_holds_a_parent_loop_can_be_read_and_repaired() {
+    ends(|| {
+        let s = ItemStore::open_for_tests(
+            looped_ledger(),
+            Arc::new(TestSchema::default()),
+            Arc::new(ManualClock::new(9)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap()
+        .1;
+        s.read(|v, _| {
+            assert_eq!(v.items[&1].parent, Some(2));
+            assert_eq!(v.items[&2].parent, Some(1));
+            assert_eq!(v.descendants(1), [2]);
+            assert_eq!(v.descendants(2), [1]);
+        });
+        // the move that repairs it counts the descendants, and ends
+        let ops = json!([{"op":"move","id":"FT-1","expected_version":"v:2","parent":null}]);
+        let p = s.plan(&actor("a"), None, &ops).unwrap();
+        assert_eq!(p.preview[0]["carries_descendants"], json!(1));
+        run(&s, ops);
+        s.read(|v, _| {
+            assert_eq!(v.items[&1].parent, None);
+            assert!(v.descendants(2).is_empty());
+        });
+    });
+}

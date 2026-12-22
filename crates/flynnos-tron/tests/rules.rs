@@ -891,3 +891,65 @@ fn a_portal_person_may_change_his_own_field_without_a_reason_an_agent_may_not() 
         "p2",
     );
 }
+
+/// A ledger as written before FT-1583: FT-2 sits under FT-1, and FT-1 was
+/// moved under FT-2.
+fn looped_ledger() -> MemStore {
+    let mut store = MemStore::new();
+    let mut state = disc::load(&store, &disc_sha256::Sha256Digest).unwrap();
+    let mk = |kind: u16, sv: u16, stream: u64, sver: u32, mut body: Value| {
+        body["m"] = json!({"rc":1,"t":7,"agent":"old","session":"s"});
+        disc::Draft {
+            kind,
+            sv,
+            stream,
+            sver,
+            label: disc::LABEL_AI_GUESS,
+            credential: false,
+            basis: None,
+            payload: serde_json::to_vec(&body).unwrap(),
+        }
+    };
+    let created = |kind: &str, parent: Value| json!({"e":"created","kind":kind,"prefix":"FT","fields":{"title":"t"},"parent":parent,"links":[]});
+    let drafts = [
+        mk(16, 2, 1, 1, created("epic", json!(null))),
+        mk(16, 2, 2, 1, created("task", json!(1))),
+        mk(18, 1, 1, 2, json!({"e":"moved","from":null,"to":2})),
+    ];
+    let ctx = disc::Ctx {
+        t_src: 0,
+        tsrc: 1,
+        ceiling: disc::LABEL_AI_GUESS,
+        rules: [0; 32],
+        steps: drafts.len() as u8,
+        signer: 0,
+    };
+    disc::append_in_place(&mut state, &drafts, &ctx, &disc_sha256::Sha256Digest).unwrap();
+    disc::persist_new(&mut store, &state).unwrap();
+    store
+}
+
+/// Runs `f` on its own thread, so a walk that never ends fails the test
+/// instead of hanging the run.
+fn ends(f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the walk did not end, or an assertion above failed");
+}
+
+#[test]
+fn a_cancel_on_a_parent_loop_ends() {
+    ends(|| {
+        let t = boot_with(looped_ledger(), pack(vec![]));
+        let c = t.cancel_ops(&[1], false).unwrap();
+        assert_eq!(c.left_open, [2]);
+        assert_eq!(c.ops.as_array().unwrap().len(), 1);
+        let c = t.cancel_ops(&[1], true).unwrap();
+        assert!(c.left_open.is_empty());
+        assert_eq!(c.ops.as_array().unwrap().len(), 2);
+    });
+}

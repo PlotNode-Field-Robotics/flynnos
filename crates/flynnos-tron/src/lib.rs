@@ -312,10 +312,7 @@ where
                 if open(*id) && done.insert(*id) {
                     ops.push(close(*id));
                 }
-                let mut stack: Vec<u64> =
-                    v.children.get(id).into_iter().flatten().copied().collect();
-                while let Some(c) = stack.pop() {
-                    stack.extend(v.children.get(&c).into_iter().flatten().copied());
+                for c in v.descendants(*id) {
                     if !open(c) || ids.contains(&c) {
                         continue;
                     }
