@@ -5,8 +5,8 @@
 // and the page never edits an agent's words into Flynn's or the other way
 // round (RL-18). Only Flynn pins; the server refuses anyone else.
 
-import { getJson, postJson } from './api';
-import { apply, newKey, plan } from './bulk';
+import { getJson, postJson, confirmed } from './api';
+import { apply, applyOnce, newKey, plan } from './bulk';
 import type { CommandEnvelope } from './types';
 
 export type Who = 'all' | 'mine' | 'agents' | 'for_me';
@@ -131,9 +131,7 @@ export async function createNote(body: string, tags: string[], about: string | n
   if (tags.length > 0) fields.tags = tags;
   const op: Record<string, unknown> = { op: 'create', kind: 'note', fields };
   if (about) op.links = [{ type: 'about', to: about }];
-  const p = await plan([op], 'wrote a note in the Portal');
-  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: p.planId, idempotency_key: newKey(), reason: 'wrote a note in the Portal' };
-  const r = await postJson<{ created?: unknown }>('/command', env);
+  const r = await applyOnce([op], 'wrote a note in the Portal');
   const made = Array.isArray(r.created) ? r.created.find((x): x is string => typeof x === 'string' && x.startsWith('NT-')) : undefined;
   if (!made) throw new Error('no note id came back');
   return made;
@@ -145,7 +143,7 @@ export async function updateNote(id: string, v: string, set: Record<string, unkn
   if (Object.keys(set).length > 0) op.set = set;
   if (unset.length > 0) op.unset = unset;
   const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [op], idempotency_key: newKey(), reason: 'changed a note in the Portal' };
-  await postJson<unknown>('/command', env);
+  await confirmed(postJson<unknown>('/command', env));
 }
 
 /**
@@ -159,9 +157,7 @@ export async function makeTicket(noteId: string, subject: string, line: string):
     { op: 'create', kind: 'task', as: '$t', fields: { subject, origin_note: noteId } },
     { op: 'link', from: noteId, type: 'sparked', to: '$t', anchor: { quote: line } },
   ];
-  const p = await plan(ops, 'made a ticket from a note line in the Portal');
-  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: p.planId, idempotency_key: newKey(), reason: 'made a ticket from a note line in the Portal' };
-  const r = await postJson<{ created?: unknown }>('/command', env);
+  const r = await applyOnce(ops, 'made a ticket from a note line in the Portal');
   const made = Array.isArray(r.created) ? r.created.find((x): x is string => typeof x === 'string' && x.startsWith('FT-')) : undefined;
   if (!made) throw new Error('no ticket id came back');
   return made;

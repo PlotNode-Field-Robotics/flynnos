@@ -6,7 +6,7 @@
 // calls plan, shows the preview, and calls apply only when the person says so
 // (a board move is one item, so it applies at once after its plan).
 
-import { ApiFailure, postJson } from './api';
+import { ApiFailure, confirmed, postJson, Unconfirmed } from './api';
 import type { CommandEnvelope } from './types';
 import type { IndexItem } from './localIndex.svelte';
 
@@ -83,14 +83,73 @@ export async function plan(ops: Record<string, unknown>[], reason: string, signa
   const env: CommandEnvelope = { v: 1, mode: 'plan', ops, idempotency_key: newKey(), reason };
   const p = parsePlan(await postJson<unknown>('/command', env, signal));
   if (!p) throw new Error('the plan is not in a shape this page knows');
+  // a plan id used again (a restarted server) starts with no key of its own
+  keys.delete(p.planId);
   return p;
+}
+
+/** Plans sent with no clear answer, and the key each one went under (FT-1524). */
+const keys = new Map<string, string>();
+
+/** The server has neither the plan nor a write under its key any more, so it cannot say what the first try did. */
+export class PlanGone extends Unconfirmed {}
+
+type Applied = { receipt?: unknown; created?: unknown };
+
+/**
+ * Send one plan's apply. Throws `Unconfirmed` while it is not known whether it
+ * was written; the same plan sent again then goes under the same key, so it is
+ * never written twice. Any other failure means nothing was written.
+ */
+async function send(planId: string, reason: string, signal?: AbortSignal): Promise<Applied> {
+  const held = keys.get(planId);
+  const key = held ?? newKey();
+  keys.set(planId, key);
+  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: planId, idempotency_key: key, reason };
+  try {
+    const r = await confirmed(postJson<Applied>('/command', env, signal));
+    keys.delete(planId);
+    return r;
+  } catch (e) {
+    if (e instanceof ApiFailure && held !== undefined) {
+      if (e.code === 'plan_not_found' || e.code === 'plan_expired') {
+        keys.delete(planId);
+        throw new PlanGone();
+      }
+      // the server looks the key up before it judges the plan: only a refusal of the plan
+      // itself says the first try wrote nothing (signed out or too many says nothing of it)
+      if (!(e.status === 422 || (e.status === 409 && e.code !== 'idempotency_key_reused'))) throw new Unconfirmed();
+    }
+    if (!(e instanceof Unconfirmed)) keys.delete(planId);
+    throw e;
+  }
 }
 
 /** Commit a plan. Resolves with the receipt the server gave. */
 export async function apply(planId: string, reason: string, signal?: AbortSignal): Promise<string> {
-  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: planId, idempotency_key: newKey(), reason };
-  const r = await postJson<{ receipt?: unknown }>('/command', env, signal);
-  return str(r.receipt);
+  return str((await send(planId, reason, signal)).receipt);
+}
+
+/** What was asked for and has no clear answer yet, by its ops: the plan it went as. */
+const unanswered = new Map<string, string>();
+
+/**
+ * Plan, then apply, for a change the person can simply ask for again: while
+ * the answer is not known, asking for the same ops sends the same plan under
+ * the same key instead of planning a second write.
+ */
+export async function applyOnce(ops: Record<string, unknown>[], reason: string): Promise<Applied> {
+  const asked = JSON.stringify(ops);
+  const planId = unanswered.get(asked) ?? (await plan(ops, reason)).planId;
+  try {
+    const r = await send(planId, reason);
+    unanswered.delete(asked);
+    return r;
+  } catch (e) {
+    if (e instanceof Unconfirmed && !(e instanceof PlanGone)) unanswered.set(asked, planId);
+    else unanswered.delete(asked);
+    throw e;
+  }
 }
 
 /** Take a receipt back: plan the undo, then apply it. */
@@ -101,6 +160,8 @@ export async function undo(receipt: string): Promise<void> {
 
 /** What a failed plan or apply means, in plain words. */
 export function explain(e: unknown): string {
+  if (e instanceof PlanGone) return 'It is not known whether this was saved, and the server cannot tell any more. Look before you try again.';
+  if (e instanceof Unconfirmed) return 'No clear answer came back, so it is not known whether this was saved. Look before you try again.';
   if (e instanceof ApiFailure) {
     switch (e.code) {
       case 'conflict':

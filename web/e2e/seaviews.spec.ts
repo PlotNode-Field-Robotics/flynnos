@@ -346,3 +346,22 @@ test('the new controls are at least 44 px', async ({ page }) => {
   expect(board.length).toBe(8);
   for (const [name, h] of board) expect(h, name).toBeGreaterThanOrEqual(43.5);
 });
+
+test('a bulk edit whose answer was a 502 keeps its preview, and applying again writes once', async ({ page }) => {
+  const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10, loseAnswerAs: 502 });
+  state.loseAnswer.add('update');
+  await pick(page, 'FT-1').check();
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('done');
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  const dlg = page.getByRole('dialog', { name: 'Preview of the change' });
+  await dlg.getByRole('button', { name: 'Apply to 1 item' }).click();
+  await expect(dlg.getByRole('alert')).toContainText('it is not known whether this was saved');
+  await expect(dlg).not.toContainText('Nothing was written.');
+  await dlg.getByRole('button', { name: 'Apply to 1 item' }).click();
+  await expect(page.locator('[data-bulk-done]')).toContainText('rc-1');
+  const applies = state.commands.filter((c) => c.mode === 'apply');
+  expect(applies).toHaveLength(2);
+  expect(applies[1]).toEqual(applies[0]);
+});

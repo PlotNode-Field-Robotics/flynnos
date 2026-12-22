@@ -28,7 +28,7 @@ You press the Needs you lane and see two tickets. You open the first, answer it,
 
 ## When something goes wrong
 
-- **Offline:** the list still shows the last copy, and nothing new appears until you are online. A move or a new ticket needs the server and says if it could not be saved.
+- **Offline:** the list still shows the last copy, and nothing new appears until you are online. A move or a new ticket needs the server and says if it could not be saved. When no clear answer comes back to a move or a bulk edit, it says it is not known whether it was saved; a bulk edit keeps its preview, and applying again does not write it twice.
 - **Nothing shows:** "Nothing matches" means the words and filters leave nothing; press Clear the filters. "No tickets here" means this device has no copy yet.
 - **A save is refused:** the ticket stays where it was, and the page says why.
 

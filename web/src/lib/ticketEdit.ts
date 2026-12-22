@@ -4,8 +4,8 @@
 // the apply of that plan, pinned to the version the page read. A comment is
 // its own append-only write (never versioned), so it is applied at once.
 
-import { ApiFailure, postJson } from './api';
-import { apply, plan } from './bulk';
+import { ApiFailure, confirmed, postJson, Unconfirmed } from './api';
+import { applyOnce, PlanGone } from './bulk';
 import type { ItemChange, ItemField, ItemHistoryEntry, ItemResponse } from './item';
 import type { FieldDef } from './registry';
 import type { CommandEnvelope } from './types';
@@ -81,10 +81,13 @@ export function updateOp(id: string, v: string, name: string, editor: Editor, dr
   return { op: 'update', id, expected_version: v, set: { [name]: value } };
 }
 
-/** Plan one op, then apply that plan: one recorded change. Resolves with the receipt. */
+/**
+ * Plan one op, then apply that plan: one recorded change. Resolves with the
+ * receipt. Asking again after a lost answer sends the same apply (FT-1524).
+ */
 export async function saveOp(op: Record<string, unknown>, reason: string): Promise<string> {
-  const p = await plan([op], reason);
-  return apply(p.planId, reason);
+  const { receipt } = await applyOnce([op], reason);
+  return typeof receipt === 'string' ? receipt : '';
 }
 
 /**
@@ -94,7 +97,7 @@ export async function saveOp(op: Record<string, unknown>, reason: string): Promi
  */
 export async function addComment(id: string, body: string, key: string): Promise<void> {
   const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [{ op: 'comment', id, body }], idempotency_key: key };
-  await postJson<unknown>('/command', env);
+  await confirmed(postJson<unknown>('/command', env));
 }
 
 /** Did the server refuse because the item changed since the page read it? */
@@ -102,8 +105,10 @@ export function isConflict(e: unknown): boolean {
   return e instanceof ApiFailure && e.code === 'conflict';
 }
 
-/** A failed save in one plain line. Nothing is written when a save fails. */
+/** A failed save in one plain line. "Nothing was saved" only when that is known. */
 export function failText(e: unknown): string {
+  if (e instanceof PlanGone) return 'It is not known whether this was saved, and the server cannot tell any more. Look before you try again.';
+  if (e instanceof Unconfirmed) return 'No clear answer came back, so it is not known whether this was saved. Trying the same thing again is safe: it is not written twice.';
   if (e instanceof ApiFailure) {
     if (e.code === 'sign_in_required') return 'You are signed out. Nothing was saved.';
     if (e.status === 422 || e.code === 'invalid_argument' || e.code === 'refused') {

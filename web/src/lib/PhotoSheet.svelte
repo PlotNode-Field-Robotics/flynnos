@@ -8,7 +8,7 @@
   // meanwhile nothing is attached and the sheet says so; the photo stays
   // picked, so Save again works after the page reloads.
   import Sheet from './Sheet.svelte';
-  import { apply, plan } from './bulk';
+  import { applyOnce } from './bulk';
   import { failText, isConflict } from './ticketEdit';
   import { sizeText } from './item';
   import { pick, send, uploadText, type Picked } from './upload';
@@ -75,8 +75,7 @@
     if (at >= 0) ops.push({ op: 'update', id, expected_version: version, set: { body: withFigure(body, at, p.stored.filename, cap) } });
     const reason = 'added a photo from the phone';
     try {
-      const pl = await plan(ops, reason);
-      await apply(pl.planId, reason);
+      await applyOnce(ops, reason);
     } catch (e) {
       if (isConflict(e)) {
         phase = 'stale';

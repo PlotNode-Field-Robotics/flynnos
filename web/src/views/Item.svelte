@@ -90,7 +90,8 @@
   const short = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 
-  type Load = { phase: 'loading' } | { phase: 'ok'; item: ItemResponse } | { phase: 'missing' } | { phase: 'failed' };
+  // `stale`: the last re-read failed, so what is shown is the one before it (FT-1521)
+  type Load = { phase: 'loading' } | { phase: 'ok'; item: ItemResponse; stale?: boolean } | { phase: 'missing' } | { phase: 'failed' };
   let load = $state<Load>({ phase: 'loading' });
 
   // the newest answer wins; a change notice refreshes in place (no flash)
@@ -118,9 +119,15 @@
       })
       .catch((e: unknown) => {
         if (mine !== seq) return;
-        shown = null;
         // 401 is handled once for the whole app (back to sign-in)
-        load = e instanceof ApiFailure && (e.status === 404 || e.status === 400) ? { phase: 'missing' } : { phase: 'failed' };
+        const gone = e instanceof ApiFailure && (e.status === 404 || e.status === 400);
+        // a failed re-read of the item on screen keeps it, with what is open and typed
+        if (!gone && load.phase === 'ok' && load.item.id === id) {
+          load = { ...load, stale: true };
+          return;
+        }
+        shown = null;
+        load = gone ? { phase: 'missing' } : { phase: 'failed' };
       });
   });
 
@@ -287,7 +294,9 @@
       if (!still(id)) return;
       note = { where: 'files', state: 'saved', text: fresh ? 'File removed.' : 'File removed. Reload to see it.' };
     } catch (err) {
-      if (still(id)) note = { where: 'files', state: 'failed', text: failText(err) };
+      if (!still(id)) return;
+      note = failedNote('files', err);
+      if (err instanceof Unconfirmed) await reload(id);
     }
   }
 
@@ -316,7 +325,7 @@
   type Editing = { name: string; draft: string; before: string; v: string };
   let editing = $state<Editing | null>(null);
   /** The one plain line about the last save, shown where it happened. */
-  type Note = { where: string; state: 'saving' | 'saved' | 'failed' | 'conflict'; text: string };
+  type Note = { where: string; state: 'saving' | 'saved' | 'failed' | 'conflict' | 'unknown'; text: string };
   let note = $state<Note | null>(null);
   const saving = $derived(note?.state === 'saving');
   let commentDraft = $state('');
@@ -414,6 +423,9 @@
     return `This ticket is in “${item?.category_label ?? code}”, a hidden category, so its kind cannot change. Pick another category first, then change the kind. Nothing was saved.`;
   }
 
+  /** The note of a failed save: a lost answer is not called "not saved" (FT-1524). */
+  const failedNote = (where: string, err: unknown): Note => ({ where, state: err instanceof Unconfirmed ? 'unknown' : 'failed', text: failText(err) });
+
   async function saveEdit() {
     if (!item || !editing || saving) return;
     const e = editing;
@@ -462,7 +474,10 @@
         const shownNow = !fresh ? 'Reload to see it.' : now === '' ? 'Now: (not set).' : `Now: ${now.length > 200 ? `${now.slice(0, 200)}…` : now}`;
         note = { where: e.name, state: 'conflict', text: `${CONFLICT} ${shownNow} Your text is still in the box: save again to write it.` };
       } else {
-        note = { where: e.name, state: 'failed', text: (e.name === 'kind' && kindBlocked(err)) || failText(err) };
+        const blocked = e.name === 'kind' && kindBlocked(err);
+        note = blocked ? { where: e.name, state: 'failed', text: blocked } : failedNote(e.name, err);
+        // show what the server has; the editor stays pinned, so Save asks for the same write
+        if (err instanceof Unconfirmed) await reload(id);
       }
     }
   }
@@ -511,7 +526,8 @@
         await reload(id);
         note = { where: 'close', state: 'conflict', text: `${CONFLICT} Look again, then press the button again if you still want to.` };
       } else {
-        note = { where: 'close', state: 'failed', text: failText(err) };
+        note = failedNote('close', err);
+        if (err instanceof Unconfirmed) await reload(id);
       }
     }
   }
@@ -562,7 +578,7 @@
         void syncIndex();
         if (fresh) keepPin(was, fresh);
         const look = fresh ? 'The list below shows what the server has now: look at it before you try again.' : 'Reload the page and look at the list before you try again.';
-        note = { where: 'links', state: 'failed', text: `No clear answer came back, so it is not known whether this was saved. ${look}` };
+        note = { where: 'links', state: 'unknown', text: `No clear answer came back, so it is not known whether this was saved. ${look}` };
         return false;
       }
       note = isConflict(err)
@@ -598,7 +614,8 @@
         await reload(id);
         note = { where: 'tags', state: 'conflict', text: `${CONFLICT} Look at the tags again, then change them again if you still want to.` };
       } else {
-        note = { where: 'tags', state: 'failed', text: failText(err) };
+        note = failedNote('tags', err);
+        if (err instanceof Unconfirmed) await reload(id);
       }
     }
   }
@@ -647,6 +664,7 @@
   const saveState = $derived.by((): { word: string; state: string } => {
     if (note?.state === 'saving') return { word: 'Saving', state: 'saving' };
     if (note?.state === 'failed' || note?.state === 'conflict') return { word: 'Not saved', state: 'failed' };
+    if (note?.state === 'unknown') return { word: 'Not confirmed', state: 'failed' };
     if (editing) return { word: 'Editing', state: 'editing' };
     return { word: 'Saved', state: 'saved' };
   });
@@ -771,7 +789,7 @@
     } catch (err) {
       if (!still(id)) return;
       // the text stays in the box
-      note = { where: 'comment', state: 'failed', text: failText(err) };
+      note = failedNote('comment', err);
     }
   }
 
@@ -830,7 +848,7 @@
   {#if note && note.where === where}
     <p
       class="note"
-      class:bad={note.state === 'failed' || note.state === 'conflict'}
+      class:bad={note.state === 'failed' || note.state === 'conflict' || note.state === 'unknown'}
       role={note.state === 'saving' || note.state === 'saved' ? 'status' : 'alert'}
       data-testid="save-note"
       data-state={note.state}
@@ -879,7 +897,8 @@
       {#if editorOf(e) === 'tags'}<span class="hint">Separate tags with commas.</span>{/if}
     {/if}
     <div class="actions">
-      {#if editorOf(e) !== 'select'}
+      <!-- after a lost answer a pick list has a button too: the same pick again fires no change -->
+      {#if editorOf(e) !== 'select' || (note?.state === 'unknown' && note.where === e.name)}
         <button class="btn btn-primary" type="submit" disabled={saving || (e.name === 'subject' && e.draft.trim().length > MAX_SUBJECT)}>{saving ? 'Saving' : 'Save'}</button>
       {:else if saving}
         <span class="hint" role="status">Saving</span>
@@ -1050,6 +1069,9 @@
 
 <div class="item" class:article-page={!!item?.article} class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
   <div class="scroll">
+    {#if load.phase === 'ok' && load.stale}
+      <p class="note" role="status" data-testid="refresh-failed">Could not refresh. This is what was last read.</p>
+    {/if}
     {#if load.phase === 'loading'}
       <h1 class="mono">{route.id ?? 'Item'}</h1>
       <p class="hint" role="status">Loading</p>

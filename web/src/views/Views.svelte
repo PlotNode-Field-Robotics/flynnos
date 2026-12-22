@@ -70,6 +70,7 @@
   import TicketForm from '../lib/TicketForm.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
   import Sheet from '../lib/Sheet.svelte';
+  import { Unconfirmed } from '../lib/api';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
   import { categories, liveCodes, loadCategories } from '../lib/categories.svelte';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
@@ -844,6 +845,8 @@
       await refresh();
     } catch (e) {
       moveError = explain(e);
+      // it may have moved: show what the server has
+      if (e instanceof Unconfirmed) await refresh();
     } finally {
       moving.delete(item.id);
     }
