@@ -866,6 +866,14 @@ pub struct Playbook {
     pub escalate: Vec<StepTemplate>,
     /// The mode.
     pub mode: Mode,
+    /// Playbooks that make no plan for a unit while this one has a plan for
+    /// it (FT-1384): a unit in a restart loop is not restarted again by
+    /// `unit_failed`.
+    pub supersedes: Vec<String>,
+    /// When the event itself proves the problem (a line that can only be a
+    /// restart loop), the cover starts at the first plan; without a proof it
+    /// starts only once the plan escalates or its check passes.
+    pub supersede_on: Option<Match>,
 }
 
 impl Playbook {
@@ -934,6 +942,9 @@ struct RawPlaybook {
     #[serde(default)]
     escalate: Vec<String>,
     mode: Option<Mode>,
+    #[serde(default)]
+    supersedes: Vec<String>,
+    supersede_on: Option<RawMatch>,
 }
 
 #[derive(Deserialize)]
@@ -1057,6 +1068,7 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
     {
         return Err(err("the id must be lower case letters, digits and _".into()));
     }
+    let self_id = id.clone();
     let matcher = build_match(r.matcher, false).map_err(&err)?;
     if matcher == Match::default() {
         return Err(err("match must say something".into()));
@@ -1113,8 +1125,30 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
     if max_tries == 0 || max_tries > 100 {
         return Err(err("max_tries must be 1 to 100".into()));
     }
+    if r.supersedes.len() > MAX_ANY
+        || r.supersedes.iter().any(|id| {
+            id.is_empty()
+                || id.len() > MAX_PLAYBOOK_ID
+                || *id == self_id
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    {
+        return Err(err(
+            "supersedes: up to 8 other playbook ids (a-z 0-9 _)".into()
+        ));
+    }
     if r.explain.trim().is_empty() {
         return Err(err("explain must not be empty".into()));
+    }
+    let supersede_on = r
+        .supersede_on
+        .map(|m| build_match(m, false))
+        .transpose()
+        .map_err(&err)?;
+    if supersede_on.is_some() && r.supersedes.is_empty() {
+        return Err(err("supersede_on needs supersedes".into()));
     }
     Ok(Playbook {
         id,
@@ -1130,5 +1164,7 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
         max_tries,
         escalate,
         mode: r.mode.unwrap_or(Mode::Warn),
+        supersedes: r.supersedes,
+        supersede_on,
     })
 }
