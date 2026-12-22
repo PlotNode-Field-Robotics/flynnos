@@ -43,7 +43,7 @@ A new device is `waiting`. Nobody has checked it, so what it says about itself i
 You can say yes in two places. Either way it is you who decides.
 
 - **In the Portal.** Open Devices from the side menu, then the waiting device. Check the name, the addresses and the SSH fingerprint it gave (the short `SHA256:` text that `ssh-keygen -l` prints for its key), then press Approve. The page approves exactly the facts it showed: if the device changed in the meantime, nothing is approved, and the page shows the new facts. Your browser asks for your passkey: Touch ID on a Mac, Face ID on an iPhone, the fingerprint on a tablet. One passkey check approves exactly this one device and nothing else. If you cancel, nothing changes and you can try again.
-- **In a chat.** Tell Claude yes to that device. Claude then uses `do` set to `accept` of the `device` tool. Claude must not do this without your word.
+- **In a chat.** Tell Claude yes to that device. Ask Claude for the device's SSH fingerprint first (`do` set to `list` shows it, and the old one when a device of that name is already on the list) and compare it, as in the Portal. Claude then uses `do` set to `accept` of the `device` tool. Claude must not do this without your word.
 
 After yes, the device is `ready`, and Claude can run commands on it with full admin rights. The Devices page shows whether it is up or off; off is normal for a device that is asleep or switched off.
 
