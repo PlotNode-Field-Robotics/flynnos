@@ -336,8 +336,8 @@ pub struct Plan {
     /// Pushed values that must show up for the write to count as confirmed.
     /// Empty only for power off (`link_drop`).
     pub expect: Vec<Expect>,
-    /// Power off: confirmed by the link dropping or the unit going silent,
-    /// never by `expect`.
+    /// Power off: confirmed only by the unit closing the link after the frame
+    /// was written, never by `expect`.
     pub link_drop: bool,
     /// What the state said before the write, for the log.
     pub old: Option<i64>,
