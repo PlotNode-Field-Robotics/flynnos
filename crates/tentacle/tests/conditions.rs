@@ -36,6 +36,8 @@ struct Rig {
     local: Vec<String>,
     /// Every event sent.
     sent: Vec<Event>,
+    /// Every would-have sent, as JSON.
+    plans: Vec<String>,
 }
 
 impl Drop for Rig {
@@ -76,6 +78,7 @@ fn rig_on(tag: &str, os: Option<&str>) -> Rig {
         said: Vec::new(),
         local: Vec::new(),
         sent: Vec::new(),
+        plans: Vec::new(),
     }
 }
 
@@ -96,7 +99,10 @@ impl Rig {
                     self.kora.process(&e, t);
                     self.sent.push(e);
                 }
-                Out::WouldHave(w) => self.local.push(w.playbook),
+                Out::WouldHave(w) => {
+                    self.plans.push(serde_json::to_string(&w).unwrap());
+                    self.local.push(w.playbook);
+                }
             }
         }
         self.kora.close_stale(t);
@@ -814,11 +820,9 @@ fn timer_names_are_scrubbed() {
     assert_eq!(r.open("timer_missed"), 1);
 }
 
-/// A `systemctl` whose timer `show` fails while `broken` lies beside it, and
-/// which counts those calls.
-#[test]
-fn timers_that_cannot_be_read_are_said_once_and_not_retried_every_poll() {
-    let r = rig("showfail");
+/// A `systemctl` in the rig's folder whose timer `show` fails while `broken`
+/// lies beside it, and which counts those calls; and a collector using it.
+fn failing_systemctl(r: &Rig) -> Systemd {
     let fake = r.dir.join("systemctl");
     std::os::unix::fs::symlink(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-systemctl-timers"),
@@ -826,38 +830,135 @@ fn timers_that_cannot_be_read_are_said_once_and_not_retried_every_poll() {
     )
     .unwrap();
     std::fs::write(r.dir.join("broken"), "").unwrap();
-    let mut p = Systemd::new(
+    Systemd::new(
         fake.to_str().unwrap().into(),
         Duration::from_secs(30),
         3,
         Duration::from_secs(600),
     )
-    .with_inventory(UnitInventory::new(10 * MIN));
+    .with_inventory(r.units.clone())
+}
+
+fn timer_calls(r: &Rig) -> usize {
+    std::fs::read_to_string(r.dir.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Poll the collector, tick the pipeline and beat, every 5 minutes.
+fn run_collector(r: &mut Rig, p: &mut Systemd, from: i64, to: i64) {
+    let mut t = from;
+    while t < to {
+        r.beat(t);
+        let mut events = Vec::new();
+        p.poll("DV-0", t, &mut events).unwrap();
+        for e in events {
+            r.feed(e);
+        }
+        let outs = r.p.tick(t);
+        r.take(outs, t);
+        t += 5 * MIN;
+    }
+}
+
+#[test]
+fn timers_that_cannot_be_read_are_not_retried_every_poll() {
+    let r = rig("retry");
+    let mut p = failing_systemctl(&r);
     let mut out = Vec::new();
-    let calls = || {
-        std::fs::read_to_string(r.dir.join("calls"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    let said = |out: &[Event]| -> Vec<String> {
-        out.iter()
-            .filter(|e| e.field("check") == Some("timers"))
-            .map(|e| e.message.clone())
-            .collect()
-    };
     // half an hour of polls
     for i in 0..60 {
         p.poll("DV-0", T0 + i * 30_000, &mut out).unwrap();
     }
-    assert_eq!(calls(), 3, "every five minutes, then hourly");
-    assert_eq!(said(&out).len(), 1, "{:?}", said(&out));
+    assert_eq!(timer_calls(&r), 3, "every five minutes, then hourly");
+    assert!(p.degraded().unwrap().contains("cannot read the timers"));
+    assert_eq!(r.units.timers_unread(), Some(true));
     std::fs::remove_file(r.dir.join("broken")).unwrap();
     for i in 60..200 {
         p.poll("DV-0", T0 + i * 30_000, &mut out).unwrap();
     }
-    assert_eq!(said(&out).len(), 2);
-    assert_eq!(said(&out)[1], "the timers are read again");
+    assert_eq!(p.degraded(), None);
+    assert_eq!(r.units.timers_unread(), Some(false));
+}
+
+#[test]
+fn unreadable_timers_show_in_kora_and_keep_silent_jobs_open() {
+    let mut r = rig("unread");
+    let stops = T0 + 10 * DAY;
+    let broke = stops + 12 * HOUR;
+    run_timer(&mut r, "a.timer", HOUR, T0, broke, stops);
+    assert_eq!(r.open("timer_missed"), 1);
+    let mut p = failing_systemctl(&r);
+    run_collector(&mut r, &mut p, broke, broke + 4 * DAY);
+    assert_eq!(r.open("timers_unread"), 1);
+    assert_eq!(r.incidents("timers_unread")[0].would_haves.len(), 1);
+    assert_eq!(r.open("timer_missed"), 1, "not closed while unread");
+    std::fs::remove_file(r.dir.join("broken")).unwrap();
+    run_collector(&mut r, &mut p, broke + 4 * DAY, broke + 7 * DAY);
+    assert_eq!(r.open("timers_unread"), 0);
+    assert_eq!(r.open("timer_missed"), 1, "reminded again");
+    // the same beats do close it once nothing reminds
+    r.lose_state();
+    for i in 0..600 {
+        r.beat(broke + 7 * DAY + i * 5 * MIN);
+    }
+    assert_eq!(r.open("timer_missed"), 0);
+}
+
+#[test]
+fn a_clock_that_was_ahead_does_not_hold_back_reminders_or_a_new_report() {
+    let mut r = rig("ahead");
+    let ahead = T0 + 10 * DAY;
+    r.disk(ahead, "/", 99.0);
+    r.disk(ahead + 5 * MIN, "/", 99.0);
+    // set back: the reminder does not wait for the clock to catch up
+    r.disk(T0, "/", 99.0);
+    assert_eq!(r.said, vec!["disk_full / over"; 2]);
+    // cleared while ahead again, then set back: a refill is planned
+    r.disk(ahead + 10 * MIN, "/", 40.0);
+    r.disk(ahead + 15 * MIN, "/", 40.0);
+    assert_eq!(r.said.last().unwrap(), "disk_full / cleared");
+    r.disk(T0 + 5 * MIN, "/", 99.0);
+    r.disk(T0 + 10 * MIN, "/", 99.0);
+    assert_eq!(r.local, vec!["disk_full".to_string(); 2]);
+}
+
+#[test]
+fn a_mount_that_is_scrubbed_is_never_sent_raw_or_hashed() {
+    let raw = "/mnt/192.0.2.7";
+    let mut r = rig("hidden");
+    std::fs::create_dir_all(r.dir.join("proc/self")).unwrap();
+    std::fs::write(
+        r.dir.join("proc/self/mountinfo"),
+        format!("1 0 8:1 / {raw} rw - ext4 /dev/sdX1 rw\n"),
+    )
+    .unwrap();
+    let mut metrics = Metrics::new(
+        r.dir.join("proc"),
+        r.dir.join("sys"),
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+        85.0,
+    )
+    .with_statvfs(nearly_full);
+    for i in 0..2 {
+        let mut events = Vec::new();
+        metrics.poll("DV-0", T0 + i * 5 * MIN, &mut events).unwrap();
+        for e in events {
+            r.feed(e);
+        }
+    }
+    assert_eq!(r.open("disk_full"), 1);
+    assert!(!r.plans.is_empty());
+    let mut sent = r.plans.clone();
+    sent.extend(r.sent.iter().map(|e| serde_json::to_string(e).unwrap()));
+    assert!(sent.iter().any(|s| s.contains("<ip4:")), "{sent:?}");
+    let hash = kora_core::hash::id("mnt-", &[raw]);
+    let digits = hash.trim_start_matches("mnt-");
+    for s in &sent {
+        assert!(!s.contains("192.0.2.7") && !s.contains(digits), "{s}");
+    }
 }
 
 #[test]

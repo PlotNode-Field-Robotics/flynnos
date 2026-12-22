@@ -194,13 +194,20 @@ impl Engine {
 
     /// A heartbeat from `device`: count its reporting time against its open
     /// conditions, and close those that are no longer reported. Time the
-    /// device was silent, or in planned work, does not count.
+    /// device was silent, or in planned work, does not count; nor, for
+    /// silent jobs, time it said it cannot read its timers.
     pub fn device_reported(&mut self, device: &str, now_ms: i64) {
         let planned = self
             .windows
             .iter()
             .any(|w| w.device == device && w.active(now_ms));
         let prefix = format!("{PREFIX}{device}:");
+        let jobs = format!("{prefix}job_silent:");
+        let unread = format!("{prefix}timers_unread:");
+        let blind = self
+            .incidents
+            .values()
+            .any(|r| r.is_open() && r.fingerprint.starts_with(&unread));
         let mut over = Vec::new();
         for r in self.incidents.values_mut() {
             if !r.is_open() || !r.fingerprint.starts_with(&prefix) {
@@ -208,7 +215,10 @@ impl Engine {
             }
             let gap = now_ms.saturating_sub(r.unheard.beat_ms);
             r.unheard.beat_ms = now_ms;
-            if planned || !(1..=BEAT_GAP_MS).contains(&gap) {
+            if planned
+                || (blind && r.fingerprint.starts_with(&jobs))
+                || !(1..=BEAT_GAP_MS).contains(&gap)
+            {
                 continue;
             }
             let before = r.unheard.ms;

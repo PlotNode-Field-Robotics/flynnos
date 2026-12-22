@@ -28,6 +28,9 @@ pub const DISK_FULL: &str = "disk_full";
 pub const MEMORY_SHORT: &str = "memory_short";
 /// `condition` of a scheduled job that stopped running.
 pub const JOB_SILENT: &str = "job_silent";
+/// `condition` of timers that cannot be read: no stopped job is noticed
+/// while it lasts, and Kora does not close the silent jobs she holds.
+pub const TIMERS_UNREAD: &str = "timers_unread";
 /// The field a disk sample carries its mount point in, as the device has it.
 /// The pipeline takes it off before anything is scrubbed or sent.
 pub const FIELD_MOUNT_KEY: &str = "mount_key";
@@ -130,6 +133,9 @@ pub struct Conditions {
     /// The last look at the timers.
     #[serde(default)]
     looked_ms: i64,
+    /// The timers cannot be read.
+    #[serde(default)]
+    unread: Level,
     /// When each `condition|subject` last cleared, for [`SETTLED_MS`].
     #[serde(default)]
     cleared: BTreeMap<String, i64>,
@@ -196,7 +202,7 @@ impl Conditions {
     fn settled(&self, condition: &str, subject: &str, t: i64) -> bool {
         self.cleared
             .get(&format!("{condition}|{subject}"))
-            .is_none_or(|c| t.saturating_sub(*c) >= SETTLED_MS)
+            .is_none_or(|c| due(t, *c, SETTLED_MS))
     }
 
     fn note_cleared(&mut self, condition: &str, subject: &str, t: i64) {
@@ -298,7 +304,7 @@ impl Conditions {
                 out.push(Said::new(e));
                 self.note_cleared(DISK_FULL, &subject, t);
             }
-        } else if l.run == 0 && t.saturating_sub(l.said_ms) >= REMIND_MS {
+        } else if l.run == 0 && due(t, l.said_ms, REMIND_MS) {
             l.said_ms = t;
             out.push(Said {
                 reminder: true,
@@ -418,7 +424,7 @@ impl Conditions {
                 "memory is no longer short".to_string(),
             )));
             self.note_cleared(MEMORY_SHORT, "memory", t);
-        } else if l.run == 0 && t.saturating_sub(l.said_ms) >= REMIND_MS {
+        } else if l.run == 0 && due(t, l.said_ms, REMIND_MS) {
             l.said_ms = t;
             let msg = if short {
                 msg
@@ -429,6 +435,40 @@ impl Conditions {
                 reminder: true,
                 ..Said::new(said(Severity::Warning, "over", msg))
             });
+        }
+    }
+
+    /// Whether the timers can be read, as of `t`: said when they cannot,
+    /// again once a day, and when they can.
+    pub fn timers_unread(&mut self, device: &str, t: i64, unread: bool, out: &mut Vec<Said>) {
+        let fresh = self.settled(TIMERS_UNREAD, "timers", t);
+        let said = |sev, state: &str, msg: &str| {
+            let e = Event::new(device, Source::Metrics, t, sev, msg);
+            tag(e, TIMERS_UNREAD, "timers", state)
+        };
+        let over = || {
+            let msg = "cannot read the timers: a stopped job will not be noticed";
+            said(Severity::Warning, "over", msg)
+        };
+        let l = &mut self.unread;
+        if unread && !l.over {
+            l.over = true;
+            l.said_ms = t;
+            out.push(Said {
+                fresh,
+                ..Said::new(over())
+            });
+        } else if unread && due(t, l.said_ms, REMIND_MS) {
+            l.said_ms = t;
+            out.push(Said {
+                reminder: true,
+                ..Said::new(over())
+            });
+        } else if !unread && l.over {
+            l.over = false;
+            let msg = "the timers are read again";
+            out.push(Said::new(said(Severity::Notice, "cleared", msg)));
+            self.note_cleared(TIMERS_UNREAD, "timers", t);
         }
     }
 
@@ -523,12 +563,12 @@ impl Conditions {
                 let fresh = self
                     .cleared
                     .get(&format!("{JOB_SILENT}|{subject}"))
-                    .is_none_or(|c| t.saturating_sub(*c) >= SETTLED_MS);
+                    .is_none_or(|c| due(t, *c, SETTLED_MS));
                 out.push(Said {
                     fresh,
                     ..Said::new(tag(e, JOB_SILENT, &subject, "over"))
                 });
-            } else if t.saturating_sub(job.said_ms) >= REMIND_MS {
+            } else if due(t, job.said_ms, REMIND_MS) {
                 job.said_ms = t;
                 let msg = format!("{} has still not run{stopped}", job.unit);
                 let e = Event::new(device, Source::Metrics, t, Severity::Warning, msg)
@@ -569,8 +609,15 @@ impl Conditions {
     }
 }
 
+/// Has `every` passed since `at`? A time in the future means the clock was
+/// ahead and has been set back: that counts as passed, or nothing would be
+/// said again until the clock caught up.
+fn due(t: i64, at: i64, every: i64) -> bool {
+    t < at || t.saturating_sub(at) >= every
+}
+
 fn note_cleared(map: &mut BTreeMap<String, i64>, condition: &str, subject: &str, t: i64) {
-    map.retain(|_, c| t.saturating_sub(*c) < SETTLED_MS);
+    map.retain(|_, c| !due(t, *c, SETTLED_MS));
     if map.len() < MAX_WATCHED {
         map.insert(format!("{condition}|{subject}"), t);
     }

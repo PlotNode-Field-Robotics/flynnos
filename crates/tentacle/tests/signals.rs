@@ -109,12 +109,19 @@ fn signals() -> Vec<Signal> {
         )
         .with(&[("check", "memory_pressure"), ("os", "macos")]),
         s(
-            Systemd,
+            Metrics,
             Warning,
-            "cannot read the timers (3 tries): a stopped job will not be noticed",
-            Ignored("no playbook: a Tentacle's own blind spot, seen on the device"),
+            "cannot read the timers: a stopped job will not be noticed",
+            Playbook("timers_unread"),
         )
-        .with(&[("check", "timers")]),
+        .with(&[("condition", "timers_unread"), ("state", "over")]),
+        s(
+            Metrics,
+            Notice,
+            "the timers are read again",
+            Ignored("ends timers_unread"),
+        )
+        .with(&[("condition", "timers_unread"), ("state", "cleared")]),
         s(
             App,
             Warning,
@@ -465,9 +472,9 @@ const LEVELS: &[(&str, usize)] = &[
     ("collectors/rollup.rs", 2),
     ("collectors/smart.rs", 3),
     ("collectors/supervisor.rs", 4),
-    ("collectors/systemd.rs", 3),
+    ("collectors/systemd.rs", 2),
     ("collectors/udev.rs", 1),
-    ("conditions.rs", 5),
+    ("conditions.rs", 6),
     ("push.rs", 5),
     ("spool.rs", 1),
 ];

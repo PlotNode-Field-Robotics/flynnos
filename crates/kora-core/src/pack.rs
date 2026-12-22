@@ -184,6 +184,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         include_str!("../playbooks/memory_short.toml"),
     ),
     (
+        "timers_unread.toml",
+        include_str!("../playbooks/timers_unread.toml"),
+    ),
+    (
         "mmc_errors.toml",
         include_str!("../playbooks/mmc_errors.toml"),
     ),

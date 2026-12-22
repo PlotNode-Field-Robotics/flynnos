@@ -926,6 +926,7 @@ impl Pipeline {
                 let ids: &[&str] = match event.field("condition") {
                     Some(conditions::DISK_FULL) => &["disk_full"],
                     Some(conditions::MEMORY_SHORT) => &["memory_short"],
+                    Some(conditions::TIMERS_UNREAD) => &["timers_unread"],
                     _ => &["backup_silent", "timer_missed"],
                 };
                 for id in ids {
@@ -980,6 +981,12 @@ impl Pipeline {
     /// The scheduled jobs: looked at when the systemd collector has a new
     /// list of the timers.
     fn jobs(&mut self, now_ms: i64, outs: &mut Vec<Out>) {
+        if let Some(unread) = self.s.units.as_ref().and_then(|i| i.timers_unread()) {
+            let mut said = Vec::new();
+            self.conditions
+                .timers_unread(&self.s.device, now_ms, unread, &mut said);
+            self.say(said, now_ms, outs);
+        }
         let Some((at, timers)) = self
             .s
             .units

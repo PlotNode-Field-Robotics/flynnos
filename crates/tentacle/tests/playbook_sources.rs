@@ -387,6 +387,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("media_maintenance", &[App]),
         ("memory_leak_trend", &[Metrics]),
         ("memory_short", &[Metrics]),
+        ("timers_unread", &[Metrics]),
         ("mmc_errors", &[Kmsg]),
         ("mount_missing", &[Systemd]),
         ("msd_filling", &[Metrics]),

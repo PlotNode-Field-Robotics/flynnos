@@ -177,14 +177,18 @@ suggested again.
   after about 37 hours, a weekly one after about ten and a half days. Only
   time the device was watched without a 15-minute hole counts, so **a laptop
   that sleeps nightly gets no report**. Disabled, masked, removed and one-off
-  timers are not reported. If `systemctl show` fails three times in a row,
-  that is said once and it is tried hourly.
+  timers are not reported. If
+  `systemctl show` fails three times in a row, the collector is shown as
+  degraded, Kora holds a `timers_unread` incident until it works again (and
+  closes no silent job meanwhile), and it is tried hourly.
 
 Not covered: cron jobs, user-session timers, Macs and OpenRC; a job that had
 already stopped before the Tentacle first saw it; calendar rhythms such as
 "days 1 to 7 of a month"; `OnBootSec`-only timers; a disk going from 90% to
-99% is not decided again; a disk mounted under `/home` or `/root`, which the
-service cannot see; a mergerfs pool itself (its member disks are watched).
+99% is not decided again; two disks sent under the same name share one
+incident; static timers stopped on purpose by their service; a disk mounted
+under `/home` or `/root`, which the service cannot see; a mergerfs pool
+itself (its member disks are watched).
 
 **Limits of the service.** `dist/tentacle.service` allows 128 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle

@@ -126,7 +126,7 @@ const TIMER_LOOK_MS: i64 = 5 * 60 * 1000;
 /// `systemctl show` for the timers takes about 0.1 s; one that takes this
 /// long has failed, and must not hold the collector.
 const TIMER_TIMEOUT: Duration = Duration::from_secs(10);
-/// After this many failures in a row it is said, and tried less often.
+/// After this many failures in a row it is reported, and tried less often.
 const TIMER_FAILS_SAID: u32 = 3;
 /// How often it is then tried.
 const TIMER_RETRY_MS: i64 = 60 * 60 * 1000;
@@ -145,6 +145,8 @@ pub struct UnitInventory {
     max_age_ms: i64,
     /// The last look at the timers, for the job-silence check (FT-1562).
     timers: Arc<Mutex<Option<TimerLook>>>,
+    /// Whether reading the timers keeps failing; `None` until known.
+    unread: Arc<Mutex<Option<bool>>>,
 }
 
 impl UnitInventory {
@@ -154,6 +156,7 @@ impl UnitInventory {
             inner: Arc::new(Mutex::new(None)),
             max_age_ms,
             timers: Arc::default(),
+            unread: Arc::default(),
         }
     }
 
@@ -162,6 +165,19 @@ impl UnitInventory {
         if let Ok(mut g) = self.timers.lock() {
             *g = Some((at_ms, timers));
         }
+        self.set_unread(false);
+    }
+
+    /// Record whether reading the timers keeps failing.
+    pub fn set_unread(&self, unread: bool) {
+        if let Ok(mut g) = self.unread.lock() {
+            *g = Some(unread);
+        }
+    }
+
+    /// Whether reading the timers keeps failing, when known.
+    pub fn timers_unread(&self) -> Option<bool> {
+        self.unread.lock().ok().and_then(|g| *g)
     }
 
     /// The last look at the timers, if one was made after `after_ms`.
@@ -424,12 +440,7 @@ impl Systemd {
     }
 
     /// One look at systemd: the units' states, or why not.
-    fn look(
-        &mut self,
-        device: &str,
-        now_ms: i64,
-        out: &mut Vec<Event>,
-    ) -> Result<Vec<UnitState>, String> {
+    fn look(&mut self, now_ms: i64) -> Result<Vec<UnitState>, String> {
         // One listing serves both: the services to watch and, for the
         // planner, every unit a restart could name (FT-1354). A unit that
         // failed and is no longer loaded is not in it.
@@ -458,7 +469,7 @@ impl Systemd {
         if let Some(inv) = &self.inventory {
             inv.set(all.iter().cloned().collect(), now_ms);
         }
-        self.look_at_timers(device, now_ms, &all, out);
+        self.look_at_timers(now_ms, &all);
         let units: Vec<String> = all
             .into_iter()
             .filter(|u| u.ends_with(".service"))
@@ -480,9 +491,10 @@ impl Systemd {
     }
 
     /// Every few minutes, when each timer last fired. A call that keeps
-    /// failing is said once, tried only hourly, and said again when it works:
-    /// until then no stopped job can be noticed.
-    fn look_at_timers(&mut self, device: &str, now_ms: i64, all: &[String], out: &mut Vec<Event>) {
+    /// failing is noted in the inventory (the pipeline reports it), shown as
+    /// a degraded collector, and tried only hourly: until it works no
+    /// stopped job can be noticed.
+    fn look_at_timers(&mut self, now_ms: i64, all: &[String]) {
         let Some(inv) = self.inventory.clone() else {
             return;
         };
@@ -520,24 +532,13 @@ impl Systemd {
                 _ => None,
             }
         };
-        let said = |sev, msg: String| {
-            Event::new(device, Source::Systemd, now_ms, sev, msg).with_field("check", "timers")
-        };
         let Some(timers) = timers else {
             self.timers_failed = self.timers_failed.saturating_add(1);
-            if self.timers_failed == TIMER_FAILS_SAID {
-                out.push(said(
-                    Severity::Warning,
-                    format!(
-                        "cannot read the timers ({TIMER_FAILS_SAID} tries): a stopped job will not be noticed"
-                    ),
-                ));
+            if self.timers_failed >= TIMER_FAILS_SAID {
+                inv.set_unread(true);
             }
             return;
         };
-        if self.timers_failed >= TIMER_FAILS_SAID {
-            out.push(said(Severity::Notice, "the timers are read again".into()));
-        }
         self.timers_failed = 0;
         self.known_timers = timers
             .iter()
@@ -617,16 +618,20 @@ impl Poll for Systemd {
     }
 
     fn degraded(&self) -> Option<String> {
-        (self.slow_in_a_row > 0).then(|| {
+        let slow = (self.slow_in_a_row > 0).then(|| {
             format!(
                 "slow: systemctl timed out on {} poll(s) in a row",
                 self.slow_in_a_row
             )
-        })
+        });
+        let timers = (self.timers_failed >= TIMER_FAILS_SAID)
+            .then(|| "cannot read the timers: stopped jobs are not noticed".to_string());
+        let why: Vec<String> = slow.into_iter().chain(timers).collect();
+        (!why.is_empty()).then(|| why.join("; "))
     }
 
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
-        let r = self.look(device, now_ms, out);
+        let r = self.look(now_ms);
         if let Some(states) = self.settle(device, now_ms, r, out)? {
             self.tracker
                 .update(device, now_ms, &states, self.threshold, self.window_ms, out);

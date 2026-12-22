@@ -336,6 +336,13 @@ case!(
         .with_field("subject", "memory")
         .with_field("state", "over")
 );
+case!(
+    timers_unread,
+    ev(Source::Metrics, "cannot read the timers")
+        .with_field("condition", "timers_unread")
+        .with_field("subject", "timers")
+        .with_field("state", "over")
+);
 // Updates.
 case!(
     security_updates_waiting,
@@ -1085,6 +1092,7 @@ const CASES: &[&str] = &[
     "backup_silent",
     "disk_full",
     "memory_short",
+    "timers_unread",
     "security_updates_waiting",
     "reboot_needed",
     "dpkg_interrupted",
@@ -1881,6 +1889,11 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
         ),
         ("disk_full", disk_full::event(), disk_full::roles()),
         ("memory_short", memory_short::event(), memory_short::roles()),
+        (
+            "timers_unread",
+            timers_unread::event(),
+            timers_unread::roles(),
+        ),
         (
             "security_updates_waiting",
             security_updates_waiting::event(),
