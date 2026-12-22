@@ -3863,15 +3863,15 @@ fn a_hold_on_one_mac_still_lets_a_begun_install_be_settled() {
     fx.nodes[2].drop_on_install = false;
     fx.log.clear();
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert_eq!(out(&r, "MAC2"), Outcome::Current, "{}", r.line());
-    assert!(st.pending("DV-9").is_none());
-    assert!(!fx.touched("MAC2", "shasum -a 256 -c --strict"));
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    // settled (it is healthy on the new version), then held like any other run
+    assert!(st.pending("DV-9").is_none(), "{}", r.line());
+    assert!(!fx.cmds("MAC2").is_empty(), "it was looked at");
     assert!(
         matches!(out(&r, "MAC2"), Outcome::Waiting(w) if w.starts_with("held (hold-mac-DV-9)")),
         "{}",
         r.line()
     );
+    assert!(!fx.touched("MAC2", "shasum -a 256 -c --strict"));
 }
 
 #[test]
