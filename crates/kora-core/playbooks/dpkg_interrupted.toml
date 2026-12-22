@@ -3,7 +3,9 @@
 # every few hours; apt's own sentence ("dpkg was interrupted, you must manually run 'dpkg
 # --configure -a'") reaches it at once as a journal line. Only that sentence, only from the apt or
 # dpkg family's own identifiers, never from a container; the confirm check reads the dpkg state
-# itself before anything acts. Narrow widening of a trusted-source playbook, flagged for review.
+# itself before reporting. Narrow widening of a trusted-source playbook, flagged for review.
+# FT-1444 (Flynn, 12-22): report only. Finishing a half-done install is installing updates, which
+# Kora never does on her own: the plan records it, and Flynn runs the command. No dpkg_configure here.
 [playbook.dpkg_interrupted]
 match     = { source = ["packages", "journal"], any = [
   { source = "packages", template = "*dpkg was interrupted*" },
@@ -13,9 +15,9 @@ match     = { source = ["packages", "journal"], any = [
 ] }
 confirm   = ["dpkg_interrupted:yes"]
 severity  = "high"
-explain   = "A package install was left half finished."
-remedy    = ["apt_simulate", "verify:simulation_clean", "dpkg_configure", "verify:simulation_clean"]
-expect    = "dpkg is consistent again"
+explain   = "A package install was left half finished. Kora only reports this; she installs nothing. Flynn finishes it with 'sudo dpkg --configure -a' when it suits him."
+remedy    = ["record:dpkg_interrupted"]
+expect    = "Flynn sees the report and runs 'sudo dpkg --configure -a' when it suits him"
 cooldown  = "1h"
 max_tries = 2
 escalate  = ["alert:portal", "ticket:fingerprint"]

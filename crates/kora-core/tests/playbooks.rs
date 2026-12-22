@@ -1393,7 +1393,7 @@ fn modes_are_always_the_playbooks() {
 }
 
 #[test]
-fn media_maintenance_plan_expands_the_flow() {
+fn media_maintenance_plan_is_report_only() {
     let mut p = planner();
     let mut ctx = ctx_at(T0, &[]);
     ctx.was_running = ["gluetun", "prowlarr"]
@@ -1409,13 +1409,15 @@ fn media_maintenance_plan_expands_the_flow() {
         .find(|w| w.playbook == "media_maintenance")
         .expect("plan");
     assert!(w.actions.iter().all(|a| a.verb != "run_maintenance"));
-    assert!(
-        w.actions
-            .iter()
-            .any(|a| a.to_string() == "container_recreate:gluetun")
+    // FT-1444: report only. A dry run and a record, nothing that changes the box.
+    let acts: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
+    assert_eq!(
+        acts,
+        vec![
+            "apt_simulate".to_string(),
+            "record:check_updates_and_reboot_Flynn_picks_the_time".to_string(),
+        ]
     );
-    assert!(!w.actions.iter().any(|a| a.to_string().contains("sonarr")));
-    assert!(w.notes.iter().any(|n| n.contains("sonarr was not running")));
     assert!(w.blocked.is_empty());
 }
 
@@ -3220,6 +3222,121 @@ fn update_playbooks_never_plan_an_upgrade_or_a_reboot() {
                 for w in mine {
                     for a in &w.actions {
                         assert!(!banned(&a.verb), "{id}/{mode}/{os}: {a} planned");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// FT-1444 (Flynn, 12-22): nothing in the whole starter pack, no playbook and
+/// no maintenance flow, can plan a step that upgrades, installs, changes a
+/// container image, reboots or takes the box offline, in any mode.
+/// A future playbook that brings one back fails here.
+#[test]
+fn no_starter_playbook_or_flow_can_plan_an_upgrade_or_a_reboot() {
+    // Upgrades, reboots, container image changes, finishing a half-done
+    // install, and any unit verb aimed at a power or offline target.
+    let banned = |verb: &str, args: &[String]| {
+        let offline = [
+            "reboot.",
+            "poweroff.",
+            "halt.",
+            "kexec.",
+            "ctrl-alt-del.",
+            "soft-reboot.",
+            "runlevel0.",
+            "runlevel6.",
+            "shutdown.",
+            "rescue.",
+            "emergency.",
+            "suspend.",
+            "hibernate.",
+            "hybrid-sleep.",
+            "suspend-then-hibernate.",
+            "sleep.",
+            "systemd-reboot",
+            "systemd-poweroff",
+            "systemd-halt",
+            "systemd-kexec",
+            "systemd-soft-reboot",
+            "systemd-suspend",
+            "systemd-hibernate",
+            "systemd-hybrid-sleep",
+        ];
+        verb.contains("reboot")
+            || verb.contains("upgrade")
+            || [
+                "container_pull",
+                "container_recreate",
+                "container_rollback",
+                "dpkg_configure",
+            ]
+            .contains(&verb)
+            || (verb.ends_with("_unit")
+                && args
+                    .iter()
+                    .any(|a| offline.iter().any(|p| a.starts_with(p))))
+    };
+    assert!(banned("start_unit", &["reboot.target".to_string()]));
+    assert!(!banned("restart_unit", &["jellyfin.service".to_string()]));
+    // Every verb in every playbook, whatever mode it runs in.
+    let p = planner();
+    for pb in p.playbooks() {
+        for s in pb.remedy.iter().chain(&pb.pause).chain(&pb.escalate) {
+            assert!(
+                !banned(&s.verb, &s.args),
+                "{}: {} in the playbook",
+                pb.id,
+                s.verb
+            );
+        }
+    }
+    // Every step of every maintenance flow, whatever was running before.
+    let flows = pack::flows().expect("flows load");
+    assert!(!flows.is_empty());
+    for f in &flows {
+        let all: BTreeSet<String> = [
+            "qbittorrent",
+            "sonarr",
+            "radarr",
+            "bazarr",
+            "gluetun",
+            "prowlarr",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for running in [all, BTreeSet::new()] {
+            for st in f.expand(&running).steps {
+                assert!(!banned(&st.verb, &st.args), "flow {}: {st}", f.name);
+            }
+        }
+        for st in f
+            .quiesce
+            .iter()
+            .chain(&f.update)
+            .chain(&f.bring_back)
+            .flat_map(|s| &s.steps)
+        {
+            assert!(!banned(&st.verb, &st.args), "flow {}: {st}", f.name);
+        }
+    }
+    // The plans every starter playbook makes in every mode, on Linux and from a Mac.
+    for (id, event, r) in all_cases() {
+        for mode in ["observe", "warn", "ask", "enforce"] {
+            let src = pack::PLAYBOOK_FILES
+                .iter()
+                .find(|(_, t)| t.contains(&format!("[playbook.{id}]")))
+                .expect("file")
+                .1
+                .replace("mode      = \"warn\"", &format!("mode      = \"{mode}\""));
+            let mut pl = Planner::new(playbook::parse(&src).expect("parses"), Default::default());
+            for os in ["linux", "macos"] {
+                let ev = event.clone().with_field("os", os);
+                for w in pl.plan(&ev, &ctx_at(T0, r)).plans {
+                    for a in &w.actions {
+                        assert!(!banned(&a.verb, &a.args), "{id}/{mode}/{os}: {a} planned");
                     }
                 }
             }

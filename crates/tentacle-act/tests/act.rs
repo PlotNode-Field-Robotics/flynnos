@@ -654,6 +654,55 @@ fn units_must_be_on_the_list_and_never_denied() {
     assert!(allow::plan(&Step::new("verify", &["unit_active", "other.service"]), &c).is_ok());
 }
 
+/// FT-1443: the power targets and services are never touched, by any unit
+/// verb or pause. A restart of one would reboot, halt or power off the box.
+#[test]
+fn power_units_are_never_touched() {
+    for unit in [
+        "reboot.target",
+        "poweroff.target",
+        "halt.target",
+        "kexec.target",
+        "ctrl-alt-del.target",
+        "soft-reboot.target",
+        "runlevel0.target",
+        "runlevel6.target",
+        "shutdown.target",
+        "rescue.target",
+        "rescue.service",
+        "emergency.target",
+        "emergency.service",
+        "suspend.target",
+        "hibernate.target",
+        "hybrid-sleep.target",
+        "suspend-then-hibernate.target",
+        "sleep.target",
+        "systemd-reboot.service",
+        "systemd-poweroff.service",
+        "systemd-halt.service",
+        "systemd-kexec.service",
+        "systemd-soft-reboot.service",
+    ] {
+        assert!(allow::unit_denied(unit), "{unit}");
+        for verb in [
+            "restart_unit",
+            "reset_failed_unit",
+            "stop_unit",
+            "start_unit",
+        ] {
+            let o = sign(order(vec![Step::new(verb, &[unit])]), &kora_key());
+            assert!(refused(&o).contains("never-touch"), "{verb} {unit}");
+        }
+        let o = sign(
+            order(vec![Step::new("pause", &["unit", unit])]),
+            &kora_key(),
+        );
+        assert!(refused(&o).contains("never-touch"), "pause {unit}");
+    }
+    // A look-alike that is not a power unit is still judged by the list.
+    assert!(!allow::unit_denied("rebooter.service"));
+}
+
 #[test]
 fn the_nonce_file_must_be_under_its_directory() {
     let key = |_p: &Path| Ok("ab".repeat(32));
