@@ -26,6 +26,7 @@ A plan row with the final `resolution`, a `status` change when the close moves i
 ## When it fails
 
 - `illegal_state`: already closed.
+- `too_many`: a close that moves the status writes two history records, so about 127 closes fit in one plan, or 84 with a `note` each (see [plan](../mcp-tool/plan.md)).
 - `invalid_argument`: a resolution or status that does not fit the kind. The fix lists the ones that do.
 - A rule can refuse (for example a `duplicate` with no link); the refusal lists its ids in `rules`.
 - `conflict`, `version_required`, `not_found`, `locked`: as for `update`.

@@ -27,7 +27,8 @@ You type `pump ft-1`. Only tickets with a word starting `pump` and an id startin
 
 ## When something goes wrong
 
-- **Offline:** search still answers from the last copy, and the bottom line says "Offline. Searching the copy from" the date. If there is no copy yet, it says so, and nothing can be found until you are online once.
+- **Offline:** in an app that is already open, search still answers from the last copy, and the bottom line says "Offline. Searching the copy from" the date. If there is no copy yet, it says so, and nothing can be found until you are online once.
+- **Started or reloaded with no signal:** the app shows the sign-in page, and Search cannot be opened until the server answers and you press Try again.
 - **The copy is old:** the bottom line says when it was synced. Changes made elsewhere show up after it syncs again.
 - **A ticket is missing:** it may be new and not synced yet, or it is a person's record, which is never kept here.
 

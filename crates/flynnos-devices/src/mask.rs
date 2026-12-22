@@ -88,6 +88,55 @@ impl Masker {
         s[..keep].to_owned()
     }
 
+    /// [`text`](Self::text) for `s` whose start was cut off somewhere, with
+    /// everything gone that may be the rest of a secret: no detector knows a
+    /// secret by its end. The first line goes too when it ends within `look`
+    /// bytes (else its first two words, for `Bearer <token>`): it is
+    /// not whole.
+    pub fn text_cut_at_start(&self, s: &str, look: usize) -> String {
+        let s = self.text(&s[self.cut_secret_len(s)..]);
+        if s.starts_with(MASK) {
+            return s;
+        }
+        let mut near = look.min(s.len());
+        while !s.is_char_boundary(near) {
+            near -= 1;
+        }
+        let spaces = || s[..near].match_indices(char::is_whitespace);
+        let at = match s[..near].find('\n').or(spaces().nth(1).map(|(i, _)| i)) {
+            Some(i) => i + s[i..].chars().next().map_or(0, char::len_utf8),
+            // one word longer than `look` is no token
+            None if s.len() > near => near,
+            None => s
+                .find(|c| !(word_char(c) || matches!(c, '.' | '=')))
+                .unwrap_or(s.len()),
+        };
+        s[at..].to_owned()
+    }
+
+    /// How much of the start of `s` is the rest of a known value or of a
+    /// private-key block that began before it.
+    fn cut_secret_len(&self, s: &str) -> usize {
+        let mut cut = pem_rest(s);
+        for v in &self.exact {
+            let rest = v.char_indices().skip(1).map(|(i, _)| &v[i..]);
+            if let Some(r) = rest.into_iter().find(|r| s.starts_with(r)) {
+                cut = cut.max(r.len());
+            }
+        }
+        // never cut into a whole value: its rest would no longer match
+        while let Some(end) = self.exact.iter().find_map(|v| {
+            s.match_indices(v.as_str())
+                .map(|(i, _)| (i, i + v.len()))
+                .take_while(|(i, _)| *i < cut)
+                .find(|(_, e)| *e > cut)
+                .map(|(_, e)| e)
+        }) {
+            cut = end;
+        }
+        cut
+    }
+
     /// `v` with every string (and object key) masked.
     pub fn json(&self, v: &Value) -> Value {
         match v {
@@ -135,6 +184,22 @@ fn pem(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The length of a private-key block's rest at the start of `s`: up to its
+/// END line, when no BEGIN comes before that.
+fn pem_rest(s: &str) -> usize {
+    const END: &str = "-----END ";
+    for (i, _) in s.match_indices(END) {
+        let label = &s[i + END.len()..];
+        let Some(j) = label.find("-----") else { break };
+        let l = &label[..j];
+        if l.ends_with("PRIVATE KEY") || l.ends_with("PRIVATE KEY BLOCK") {
+            let begun = pem(&s[..i]) != s[..i];
+            return if begun { 0 } else { i + END.len() + j + 5 };
+        }
+    }
+    0
 }
 
 fn word_char(c: char) -> bool {
@@ -254,6 +319,22 @@ mod tests {
         assert_eq!(m.trim_partial_tail("ok swordfi"), "ok ");
         assert_eq!(m.trim_partial_tail("nothing here"), "nothing here");
         assert_eq!(m.trim_partial_tail("ends in s"), "ends in ");
+    }
+
+    #[test]
+    fn a_secret_cut_off_at_the_start_is_dropped() {
+        let m = Masker::new(["swordfish-0123456789".to_owned(), "9-lives-cat".to_owned()]);
+        assert_eq!(m.text_cut_at_start("456789 a\nok\n", 100), "ok\n");
+        // no line ends nearby: the rest of the value goes, and two words
+        assert_eq!(m.text_cut_at_start("456789 a b c", 100), "b c");
+        // a whole value that starts where another could end stays masked
+        assert_eq!(m.text_cut_at_start("9-lives-cat x", 100), " x");
+        // the end of a private key whose BEGIN line was cut off
+        let k = "QUJD\nREVG\n-----END OPENSSH PRIVATE KEY-----\nafter\n";
+        assert_eq!(m.text_cut_at_start(k, 100), "after\n");
+        // a whole key later on is masked as ever
+        let k = "x\n-----BEGIN RSA PRIVATE KEY-----\nQUJD\n-----END RSA PRIVATE KEY-----\nafter\n";
+        assert_eq!(m.text_cut_at_start(k, 100), "[masked]\nafter\n");
     }
 
     #[test]

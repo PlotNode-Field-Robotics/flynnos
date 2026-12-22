@@ -489,19 +489,22 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
-        self.s.plan(actor, false, presented, ops)
+        self.s.plan(actor, false, presented, ops, 0)
     }
 
     /// [`ItemReader::plan`] for a caller TRON verified as the owner
     /// (`owner`), or not; the planner refuses owner-only ops otherwise.
+    /// `comments` is how many comments will be committed with the plan: they
+    /// count against the size of the batch (FT-1503).
     pub fn plan_as(
         &self,
         actor: &Actor,
         owner: bool,
         presented: Option<&Presented>,
         ops: &Value,
+        comments: usize,
     ) -> Result<Planned, Refused> {
-        self.s.plan(actor, owner, presented, ops)
+        self.s.plan(actor, owner, presented, ops, comments)
     }
 
     /// Whether `other` reads the same store as this reader.
@@ -920,14 +923,15 @@ where
         ))
     }
 
-    /// Validate a batch of item operations against the current state. Changes
-    /// nothing.
+    /// Validate a batch of item operations against the current state, and that
+    /// it fits in one ledger batch with `comments` comments. Changes nothing.
     pub fn plan(
         &self,
         actor: &Actor,
         owner: bool,
         presented: Option<&Presented>,
         ops: &Value,
+        comments: usize,
     ) -> Result<Planned, Refused> {
         // Only a `where` needs the live state to parse; everything else is
         // parsed and expanded before the lock is taken. Shape problems do not
@@ -944,7 +948,7 @@ where
             Some(p) => p,
             None => plan::parse_ops_partial(&*self.schema, Some((&g.view, now)), ops),
         };
-        plan::plan_partial(
+        let planned = plan::plan_partial(
             &*self.schema,
             &g.view,
             now,
@@ -953,7 +957,10 @@ where
             presented,
             ops,
             parsed,
-        )
+        )?;
+        crate::size::check(&*self.schema, &g.view, &planned, comments, ops)
+            .map_err(Refused::one)?;
+        Ok(planned)
     }
 
     /// Commit a planned batch. The batch is checked again against the live
@@ -1967,13 +1974,15 @@ where
             &mut ver,
             &mut drafts,
         );
-        if drafts.len() > 255 {
-            // `Ctx::steps` is a u8; the plan limits keep real batches far below this
+        if drafts.len() > crate::size::MAX_BATCH_RECORDS {
+            // a plan this big is refused when it is made (`size::check`); this
+            // is the last guard, for a batch that came another way
             return Err(Failure::new(
-                "internal_error",
+                "too_many",
                 format!(
-                    "a batch of {} records is over the 255-record limit; nothing was written",
-                    drafts.len()
+                    "a batch of {} records is over the {}-record limit; nothing was written. Split it into smaller batches",
+                    drafts.len(),
+                    crate::size::MAX_BATCH_RECORDS
                 ),
             ));
         }
@@ -1996,8 +2005,16 @@ where
             use disc::StoreFault::*;
             let why = format!("{e:?}");
             // The in-memory ledger now holds a batch the store may not. Stop
-            // writing; a restart replays what the store really has.
+            // writing; a restart replays what the store really has. Until
+            // then readers get the chain as last stored: a checkpoint signed
+            // over the lost batch would make `verify` report tampering
+            // (FT-1501). If the batch did reach the store, the shorter chain
+            // is still a true prefix of it.
             g.poisoned = Some(why.clone());
+            let stored = g.state.records()[..first_seq as usize].to_vec();
+            // these records replayed before; if they ever did not, an empty
+            // chain gives a checkpoint nothing to sign
+            g.state = disc::replay_owned(stored, &Sha256Digest).unwrap_or_default();
             return Err(match e {
                 OutOfStep | Diverged | Format(_) | Verify(_) => Failure::new(
                     "internal_error",

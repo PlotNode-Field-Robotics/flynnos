@@ -1260,6 +1260,89 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The real store file, whose appends fail on demand.
+    struct Flaky {
+        inner: FileStore,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl disc::Store for Flaky {
+        type Error = disc_store_file::StoreError;
+        fn len(&self) -> Result<u64, Self::Error> {
+            self.inner.len()
+        }
+        fn read(&self, seq: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+            self.inner.read(seq)
+        }
+        fn append_batch(&mut self, batch: &[Vec<u8>]) -> Result<(), Self::Error> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(disc_store_file::StoreError::Io("no space left".into()));
+            }
+            self.inner.append_batch(batch)
+        }
+        fn sync(&mut self) -> Result<(), Self::Error> {
+            self.inner.sync()
+        }
+    }
+
+    /// FT-1501: a write the disk refused is never signed. The daily
+    /// checkpoint after it covers what is stored, and `verify` stays quiet.
+    #[test]
+    fn a_failed_write_is_not_in_the_next_checkpoint() {
+        use flynnos_items::store::{CounterRng, ItemStore, ManualClock};
+        let dir = tmpdir("custody-failed-write");
+        fs::create_dir_all(&dir).unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = Flaky {
+            inner: FileStore::open(&store_path(&dir), SyncPolicy::Always, Recovery::Refuse)
+                .unwrap(),
+            fail: Arc::clone(&fail),
+        };
+        let (reader, items) = ItemStore::open_for_tests(
+            store,
+            Arc::new(flynnos_items::TestSchema::default()),
+            Arc::new(ManualClock::new(1_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let add = || {
+            let who = flynnos_items::Actor {
+                agent: "a".into(),
+                session: "s".into(),
+            };
+            let ops = serde_json::json!([{"op":"create","kind":"task",
+                "fields":{"title":"t","description":"d"}}]);
+            let p = items.plan(&who, None, &ops).unwrap();
+            let stamp = flynnos_items::Stamp::AI_GUESS;
+            items
+                .commit(&who, &stamp, None, &p, serde_json::json!({}))
+                .map(drop)
+                .map_err(|f| f.unknown)
+        };
+        add().unwrap();
+        let stored_len = reader.read_chain(|_, s| s.len() as u64);
+        let t0 = 1_796_800_000_000;
+        let mut w = writer(&dir, 1000);
+        let look = |w: &mut Writer, now: i64| {
+            reader
+                .read_chain(|_, s| w.observe(s, now, || SKILLS.into()))
+                .unwrap()
+        };
+        let p = look(&mut w, t0).unwrap();
+        w.write(&p).unwrap();
+
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(add(), Err(true));
+        let p = look(&mut w, t0 + DAY_MS).unwrap();
+        assert_eq!((p.why, p.cp.size), (Due::Daily, stored_len));
+        w.write(&p).unwrap();
+        drop((reader, items));
+
+        let r = verify(&dir, &ws(&dir));
+        assert!(r.ok(), "{}", r.render());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn stored_checkpoints_verify_against_the_chain() {
         let dir = tmpdir("custody-verify-ok");

@@ -163,8 +163,9 @@ const SENSORS: &[Sensor] = &[
 pub struct DeviceInfo<'a> {
     pub name: &'a str,
     pub slug: &'a str,
-    /// Stable id for unique_id and the HA device: the inverter's serial number
-    /// when it could be read, else the slug. Local only; it is never logged.
+    /// Stable id for unique_id and the HA device: the inverter's serial number,
+    /// or the slug for an inverter that answers that it has none. A failed read
+    /// never picks it. Local only; it is never logged.
     pub id: &'a str,
 }
 
@@ -346,11 +347,13 @@ pub fn messages(dev: &DeviceInfo<'_>, opts: &Options<'_>) -> Vec<(String, String
                     p.insert("options".into(), json!(labels));
                 }
                 ("switch", Kind::Enum(_)) => {
+                    // Anything but the two known texts, a register that was
+                    // not read included, is unknown: never a made-up OFF.
                     p.insert("state_topic".into(), json!(topics.state));
                     p.insert(
                         "value_template".into(),
                         json!(format!(
-                            "{{{{ 'ON' if value_json.{skey} == 'Remote turn-on' else 'OFF' }}}}"
+                            "{{{{ 'ON' if value_json.{skey} == 'Remote turn-on' else 'OFF' if value_json.{skey} == 'Remote shutdown' else 'None' }}}}"
                         )),
                     );
                     p.insert("command_topic".into(), json!(topics.command(reg.key)));
@@ -662,6 +665,51 @@ mod tests {
         for (_, v) in &only {
             assert!(v.is_null() || v.get("command_topic").is_none());
         }
+    }
+
+    /// Work out a template of the form `{{ 'A' if value_json.k == 'X' else 'B' }}`
+    /// (any number of conditions) for one state, as Home Assistant would.
+    fn render(template: &str, state: &Value) -> String {
+        let body = template
+            .strip_prefix("{{ ")
+            .and_then(|t| t.strip_suffix(" }}"))
+            .unwrap();
+        for part in body.split(" else ") {
+            let Some((out, cond)) = part.split_once(" if ") else {
+                return part.trim_matches('\'').to_string();
+            };
+            let (var, want) = cond.split_once(" == ").unwrap();
+            let key = var.strip_prefix("value_json.").unwrap();
+            if state.get(key).and_then(Value::as_str) == Some(want.trim_matches('\'')) {
+                return out.trim_matches('\'').to_string();
+            }
+        }
+        panic!("no final else in {template}");
+    }
+
+    #[test]
+    fn the_remote_switch_is_unknown_until_its_register_is_read() {
+        let m = msgs(Policy {
+            allow_writes: true,
+            allow_power_control: true,
+        });
+        let sw = find(
+            &m,
+            "homeassistant/switch/eg4_inverter_1/cfg_remote_switch/config",
+        );
+        let t = sw["value_template"].as_str().unwrap();
+        assert_eq!(render(t, &json!({"battery_voltage": 53.8})), "None");
+        // What the state really says for each register value, known or not.
+        let shown = |raw: u16| {
+            let snap = crate::decode::Snapshot {
+                settings: [(420, raw)].into(),
+                ..Default::default()
+            };
+            render(t, &snap.to_json())
+        };
+        assert_eq!(shown(1), "ON");
+        assert_eq!(shown(0), "OFF");
+        assert_eq!(shown(7), "None");
     }
 
     #[test]

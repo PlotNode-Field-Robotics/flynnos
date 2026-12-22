@@ -975,6 +975,7 @@ where
                 who.role() == Role::Owner,
                 presented.as_ref(),
                 &expanded,
+                comments.len(),
             )
             .map_err(|r| match &paths {
                 Some(m) => crate::undo::remap_refused(r, m),
@@ -1643,6 +1644,7 @@ where
                 who.role() == Role::Owner,
                 presented.as_ref(),
                 &expanded,
+                comments.len(),
             )
             .map_err(|r| ApplyErr::Refused(back(r)))?;
         if let Some(m) = &paths {

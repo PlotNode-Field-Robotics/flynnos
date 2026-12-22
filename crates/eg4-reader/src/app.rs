@@ -3,7 +3,8 @@
 use crate::cli::{self, Args};
 use crate::config::{Config, DeviceCfg};
 use crate::decode::{self, Snapshot};
-use crate::device::{Poller, Sink, refuse_command};
+use crate::device::{Poller, Sink, publish_down, refuse_command};
+use crate::discovery::Topics;
 use crate::log;
 use crate::modbus::{Client, ClientOptions, Error, Transport};
 use crate::mqtt::{self, Command};
@@ -331,6 +332,22 @@ fn open_port<T>(
     }
 }
 
+/// [`open_port`], saying before every try that the inverter is not being read:
+/// a port that never opens must not leave the last run's values shown as live.
+fn open_port_offline<T, S: Sink>(
+    dev: &DeviceCfg,
+    rx: &Receiver<Command>,
+    retry: Duration,
+    sink: &mut S,
+    mut open: impl FnMut(&str) -> Result<T, Error>,
+) -> T {
+    let topics = Topics::new(&dev.slug);
+    open_port(dev, rx, retry, |port| {
+        publish_down(sink, &topics);
+        open(port)
+    })
+}
+
 /// A dead cable keeps failing: try a fresh handle every ~6 failed polls.
 /// Commands that came in while the old handle was dead do not run on the new one.
 fn reopen_if_failing<T: Transport, S: Sink>(
@@ -392,20 +409,20 @@ fn serve(cfg: Config, policy: Policy) -> Result<(), String> {
     let mut routes = Vec::new();
     for dev in &cfg.devices {
         let (tx, rx) = mpsc::channel();
-        routes.push((crate::discovery::Topics::new(&dev.slug), tx));
+        routes.push((Topics::new(&dev.slug), tx));
         channels.push(rx);
     }
     let (base_sink, generation) = mqtt::connect(&mqtt_cfg, routes, policy.allow_writes);
 
     let mut handles = Vec::new();
     for (dev, rx) in cfg.devices.iter().cloned().zip(channels) {
-        let sink = base_sink.clone();
+        let mut sink = base_sink.clone();
         let generation = generation.clone();
         let (poll, slow) = (cfg.poll_interval, cfg.slow_interval);
         let opts = client_opts(&cfg, &dev, policy);
         let prefix = mqtt_cfg.discovery_prefix.clone();
         handles.push(std::thread::spawn(move || {
-            let port = open_port(&dev, &rx, OPEN_RETRY, Serial::open);
+            let port = open_port_offline(&dev, &rx, OPEN_RETRY, &mut sink, Serial::open);
             let mut poller = Poller::new(
                 dev.clone(),
                 Client::new(port, opts),
@@ -514,6 +531,35 @@ mod tests {
         let written = p.into_transport().written;
         assert_eq!(written.len(), 3, "read, write, read back");
         assert_eq!(written[1], write);
+    }
+
+    #[test]
+    fn a_port_that_does_not_open_marks_the_inverter_offline() {
+        #[derive(Default)]
+        struct Collect(Vec<(String, String, bool)>);
+        impl Sink for Collect {
+            fn publish(&mut self, t: &str, p: &str, r: bool) {
+                self.0.push((t.into(), p.into(), r));
+            }
+        }
+        let (_tx, rx) = mpsc::channel();
+        let mut sink = Collect::default();
+        let mut tries = 0;
+        open_port_offline(&dev(), &rx, Duration::from_millis(5), &mut sink, |_| {
+            tries += 1;
+            if tries < 3 {
+                Err(Error::Io("open: no such device".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let on = |topic: &str| -> Vec<_> { sink.0.iter().filter(|m| m.0 == topic).collect() };
+        let avail = on("eg4_reader/inverter_1/availability");
+        assert_eq!(avail.len(), 3, "said again on every try");
+        assert!(avail.iter().all(|m| m.1 == "offline" && m.2), "retained");
+        let health = on("eg4_reader/inverter_1/health");
+        assert_eq!(health.len(), 3);
+        assert!(health.iter().all(|m| m.1.contains(r#""up":"OFF""#)));
     }
 
     #[test]

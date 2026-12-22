@@ -13,7 +13,7 @@
 //!   per device: the first contact is remembered, a changed identity is
 //!   refused in plain words.
 
-use crate::mask::Masker;
+use crate::mask::{MASK, Masker};
 use crate::plugin::{Credentials, NoCredentials};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -37,6 +37,13 @@ pub const MAX_COMMAND: usize = 64 * 1024;
 /// How much of each output stream one answer carries, from its end.
 pub const OUTPUT_DEFAULT: usize = 12_000;
 pub const OUTPUT_MAX: usize = 100_000;
+/// How much more than asked for the device sends from before the cut, so a
+/// secret the cut falls into arrives whole and is masked before the text is
+/// cut to size (FT-1608). Longer than any private key in use.
+const LOOK_BACK: usize = 16 * 1024;
+/// How large one output file of a job may grow on the device, in bytes,
+/// before the job is ended (FT-1610).
+pub const OUTPUT_FILE_MAX: u64 = 200_000_000;
 /// The most one `ssh` may answer: a screen's pictures are the biggest.
 pub(crate) const ANSWER_MAX: usize = 2_000_000;
 /// How many calls reach devices at once.
@@ -45,11 +52,25 @@ const IN_FLIGHT_MAX: usize = 8;
 const CONNECT: Duration = Duration::from_secs(3);
 
 /// The device side. It holds no single quote, so it can sit inside one pair.
-/// `$1` verb, `$2` job, `$3` wait seconds, `$4` limit seconds, `$5` bytes.
+/// `$1` verb, `$2` job, `$3` wait seconds, `$4` limit seconds, `$5` bytes,
+/// `$6` (start only) the most bytes one output file may hold.
+///
+/// - `same`: a boot marker that can move while the device runs (the boot time
+///   of a Mac, which older jobs hold) or is missing proves nothing; `mine`
+///   then decides alone (FT-1606).
+/// - `check` and `stop` write nothing they depend on, and the reasons a job
+///   can end for are written before it starts and only renamed later: all of
+///   it works on a full disk (FT-1610).
+/// - `start` runs nothing unless the whole job could be written down
+///   (FT-1609).
 const SCRIPT: &str = r#"umask 077
-J="$HOME/.hydrap0id/jobs"; D="$J/$2"; W=$3; L=$4; M=$5
-boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null; }
-alive() { P=$(cat "$D/pid" 2>/dev/null) && [ -n "$P" ] && [ "$(cat "$D/boot" 2>/dev/null)" = "$(boot)" ] && mine; }
+J="$HOME/.hydrap0id/jobs"; D="$J/$2"; W=$3; L=$4; M=$5; WHY=
+boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null; }
+same() {
+  B=$(cat "$D/boot" 2>/dev/null); case "$B" in ""|*"sec ="*) return 0 ;; esac
+  N=$(boot); [ -z "$N" ] || [ "$B" = "$N" ]
+}
+alive() { P=$(cat "$D/pid" 2>/dev/null) && [ -n "$P" ] && same && mine; }
 mine() {
   if [ -r "/proc/$P/cmdline" ]; then A=$(tr "\0" " " < "/proc/$P/cmdline"); else A=$(ps -o args= -p "$P" 2>/dev/null); fi
   case "$A" in *"$D/run"*) return 0 ;; esac
@@ -61,24 +82,39 @@ hold() {
   while [ ! -f "$D/exit" ] && alive && [ "$(date +%s)" -lt "$E" ]; do sleep 0.2 2>/dev/null || sleep 1; done
 }
 size() { echo $(( $(wc -c < "$1") )); }
+kept() { if [ "$1" -lt "$M" ]; then echo "$1"; else echo "$M"; fi; }
+last() { [ "$3" -eq 0 ] || tail -c "+$(($2 - $3 + 1))" "$1" | head -c "$3"; }
+none() { cat > /dev/null; rm -rf "$D" 2>/dev/null; echo "hydrap0id nohome"; exit 0; }
 report() {
   C=-
   if [ ! -f "$D/exit" ] && alive; then S=running
   elif [ -f "$D/exit" ]; then S=done; C=$(cat "$D/exit")
   elif [ -f "$D/why" ]; then S=$(cat "$D/why")
-  else S=lost; fi
-  tail -c "$M" "$D/out" > "$D/o.$$"; tail -c "$M" "$D/err" > "$D/e.$$"
-  echo "hydrap0id $S $C $(size "$D/out") $(size "$D/o.$$") $(size "$D/err") $(size "$D/e.$$")"
-  cat "$D/o.$$" "$D/e.$$"
-  rm -f "$D/o.$$" "$D/e.$$"
+  else S=${WHY:-lost}; fi
+  O=$(size "$D/out"); Q=$(kept "$O"); R=$(size "$D/err"); U=$(kept "$R")
+  echo "hydrap0id $S $C $O $Q $R $U"
+  last "$D/out" "$O" "$Q"; last "$D/err" "$R" "$U"
 }
 case "$1" in
 start)
-  mkdir -p "$D" || { echo "hydrap0id nohome"; exit 0; }
   find "$J" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null
-  cat > "$D/cmd"; boot > "$D/boot"; : > "$D/out"; : > "$D/err"
-  cat > "$D/run" <<\HYDRAEND
-D=$1; L=$2
+  mkdir -p "$D" || none
+  cat > "$D/cmd" && true > "$D/out" && true > "$D/err" || none
+  for X in timeout stopped output_limit; do echo "$X" > "$D/why.$X" || none; done
+  boot > "$D/boot"
+  cat > "$D/run" <<\HYDRAEND || none
+D=$1; L=$2; MAX=$3
+N=0
+while [ ! -s "$D/pid" ]; do
+  [ "$N" -lt 100 ] || exit 1
+  sleep 0.1 2>/dev/null || sleep 1; N=$((N + 1))
+done
+end() {
+  mv -f "$D/why.$1" "$D/why"
+  kill -s TERM -- "-$$"; sudo -n kill -s TERM -- "-$$"
+  sleep "$2"
+  sudo -n kill -s KILL -- "-$$"; kill -s KILL -- "-$$"
+}
 cd "$HOME" 2>/dev/null
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin:$HOME/.local/bin"
 DEBIAN_FRONTEND=noninteractive; GIT_TERMINAL_PROMPT=0; PAGER=cat; GIT_PAGER=cat; SYSTEMD_PAGER=
@@ -88,10 +124,14 @@ export PATH DEBIAN_FRONTEND GIT_TERMINAL_PROMPT PAGER GIT_PAGER SYSTEMD_PAGER
   sleep "$L" & echo $! > "$D/wd.t"; mv "$D/wd.t" "$D/wd"
   wait
   [ -f "$D/exit" ] && exit 0
-  echo timeout > "$D/why"
-  kill -s TERM -- "-$$"; sudo -n kill -s TERM -- "-$$"
-  sleep 5
-  sudo -n kill -s KILL -- "-$$"; kill -s KILL -- "-$$"
+  end timeout 5
+) >/dev/null 2>&1 &
+(
+  trap "" TERM
+  while [ -d "$D" ] && [ ! -f "$D/exit" ]; do
+    [ -z "$(find "$D/out" "$D/err" -size "+${MAX}c")" ] || end output_limit 1
+    sleep 1
+  done
 ) >/dev/null 2>&1 &
 while [ ! -f "$D/wd" ]; do sleep 0.1 2>/dev/null || sleep 1; done
 X=$(command -v bash || echo sh)
@@ -100,11 +140,11 @@ echo $? > "$D/exit.t"; mv "$D/exit.t" "$D/exit"
 kill -s KILL "$(cat "$D/wd")" 2>/dev/null
 HYDRAEND
   if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$D/run" "$D" "$L" </dev/null >"$D/out" 2>"$D/err" &
+    setsid sh "$D/run" "$D" "$L" "$6" </dev/null >"$D/out" 2>"$D/err" &
   else
-    perl -e "use POSIX; POSIX::setsid(); exec @ARGV" sh "$D/run" "$D" "$L" </dev/null >"$D/out" 2>"$D/err" &
+    perl -e "use POSIX; POSIX::setsid(); exec @ARGV" sh "$D/run" "$D" "$L" "$6" </dev/null >"$D/out" 2>"$D/err" &
   fi
-  echo $! > "$D/pid"
+  echo $! > "$D/pid" || { kill -s KILL $!; none; }
   N=0
   while [ ! -f "$D/wd" ] && [ ! -f "$D/exit" ] && [ "$N" -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; N=$((N + 1)); done
   hold "$W"; report ;;
@@ -114,7 +154,9 @@ check)
 stop)
   [ -d "$D" ] || { echo "hydrap0id gone"; exit 0; }
   if [ ! -f "$D/exit" ] && alive; then
-    echo stopped > "$D/why"; hit TERM; sleep 2; hit KILL; hold 2
+    WHY=stopped
+    { mv -f "$D/why.stopped" "$D/why" || echo stopped > "$D/why"; } 2>/dev/null
+    hit TERM; sleep 2; hit KILL; hold 2
   fi
   report ;;
 esac
@@ -160,6 +202,9 @@ pub enum JobState {
     Done,
     /// It ran into its time limit and was ended.
     Timeout,
+    /// It printed more than the device keeps and was ended; the end of its
+    /// output is there.
+    OutputLimit,
     /// Somebody stopped it.
     Stopped,
     /// It is gone without a result: the device restarted, or it was killed.
@@ -172,6 +217,7 @@ impl JobState {
             JobState::Running => "running",
             JobState::Done => "done",
             JobState::Timeout => "timeout",
+            JobState::OutputLimit => "output_limit",
             JobState::Stopped => "stopped",
             JobState::Lost => "lost",
         }
@@ -207,7 +253,8 @@ pub enum Trouble {
     Broke,
     /// The job is not on the device.
     NoSuchJob,
-    /// Too many calls at once, or this box is not set up for it.
+    /// Nothing was started: too many calls at once, this box is not set up
+    /// for it, or the device has no room to keep a job.
     NotNow,
 }
 
@@ -323,6 +370,8 @@ pub struct Reach {
     secrets: Arc<dyn Credentials>,
     seen: Mutex<BTreeMap<String, Seen>>,
     in_flight: Mutex<usize>,
+    /// The most bytes one output file of a job may hold.
+    file_max: u64,
     /// Who works which screen, and the pictures their points belong to.
     pub screens: crate::screen::Screens,
 }
@@ -369,6 +418,7 @@ impl Reach {
             secrets: Arc::new(NoCredentials),
             seen: Mutex::default(),
             in_flight: Mutex::new(0),
+            file_max: OUTPUT_FILE_MAX,
             screens: Default::default(),
         }
     }
@@ -639,6 +689,7 @@ impl Reach {
         verb: &[String],
         stdin: &[u8],
         wait_s: u32,
+        bytes: usize,
     ) -> Result<JobReport, Failed> {
         let out = self.send(
             m,
@@ -650,8 +701,24 @@ impl Reach {
         match parse(&out.stdout) {
             Some(Ok(mut r)) => {
                 let hide = self.masker();
-                r.stdout = hide.text(&r.stdout);
-                r.stderr = hide.text(&r.stderr);
+                let ended = r.state == JobState::Done;
+                let want = bytes.min(OUTPUT_MAX);
+                (r.stdout, r.stdout_shown) = to_show(
+                    &hide,
+                    &r.stdout,
+                    r.stdout_bytes,
+                    r.stdout_shown,
+                    want,
+                    ended,
+                );
+                (r.stderr, r.stderr_shown) = to_show(
+                    &hide,
+                    &r.stderr,
+                    r.stderr_bytes,
+                    r.stderr_shown,
+                    want,
+                    ended,
+                );
                 Ok(r)
             }
             Some(Err(w)) if w == "gone" => failed(
@@ -661,12 +728,16 @@ impl Reach {
                     m.name
                 ),
             ),
-            Some(Err(_)) => failed(
-                Trouble::Broke,
+            Some(Err(w)) if w == "nohome" => failed(
+                Trouble::NotNow,
                 format!(
-                    "{} has no place to keep the job: its disk may be full or read-only",
+                    "{} has no place to keep the job, so nothing was started: its disk may be full or read-only",
                     m.name
                 ),
+            ),
+            Some(Err(_)) => failed(
+                Trouble::Broke,
+                format!("{} gave an answer FlynnOS does not know", m.name),
             ),
             None => Err(self.said(m, &out)),
         }
@@ -685,13 +756,9 @@ impl Reach {
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let wait = wait_s.min(WAIT_MAX_S);
-        self.call(
-            m,
-            now_ms,
-            &verb("start", job, wait, limit_s, bytes),
-            command.as_bytes(),
-            wait,
-        )
+        let mut words = verb("start", job, wait, limit_s, bytes);
+        words.push(self.file_max.to_string());
+        self.call(m, now_ms, &words, command.as_bytes(), wait, bytes)
     }
 
     /// How job `job` stands, after waiting up to `wait_s` for its end.
@@ -704,7 +771,8 @@ impl Reach {
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let wait = wait_s.min(WAIT_MAX_S);
-        self.call(m, now_ms, &verb("check", job, wait, 0, bytes), b"", wait)
+        let words = verb("check", job, wait, 0, bytes);
+        self.call(m, now_ms, &words, b"", wait, bytes)
     }
 
     /// End job `job` and everything it started.
@@ -715,7 +783,8 @@ impl Reach {
         job: &str,
         bytes: usize,
     ) -> Result<JobReport, Failed> {
-        self.call(m, now_ms, &verb("stop", job, 0, 0, bytes), b"", 10)
+        let words = verb("stop", job, 0, 0, bytes);
+        self.call(m, now_ms, &words, b"", 10, bytes)
     }
 }
 
@@ -731,8 +800,47 @@ fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> 
         job.into(),
         wait.to_string(),
         limit.to_string(),
-        bytes.min(OUTPUT_MAX).to_string(),
+        (bytes.min(OUTPUT_MAX) + LOOK_BACK).to_string(),
     ]
+}
+
+/// What a report shows of one output, and how many bytes that is. `sent` of
+/// its `total` bytes came as `raw`; the last `want` are shown. Everything is
+/// masked first and cut after, and nothing next to a cut is trusted: what
+/// may be the rest of a secret goes (FT-1608). `ended`: no more will come,
+/// so its last word is whole.
+fn to_show(
+    hide: &Masker,
+    raw: &str,
+    total: usize,
+    sent: usize,
+    want: usize,
+    ended: bool,
+) -> (String, usize) {
+    let mut text = if total > sent {
+        hide.text_cut_at_start(raw, LOOK_BACK)
+    } else {
+        hide.text(raw)
+    };
+    if !ended {
+        text = hide.trim_partial_tail(&text);
+    }
+    if total <= want {
+        return (text, sent);
+    }
+    let mut at = text.len().saturating_sub(want);
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    // a mask is shown whole or not at all, and never more than `want`
+    if let Some(back) =
+        (1..MASK.len().min(at + 1)).find(|b| text.as_bytes()[at - b..].starts_with(MASK.as_bytes()))
+    {
+        at += MASK.len() - back;
+    }
+    let text = text.split_off(at);
+    let n = text.len();
+    (text, n)
 }
 
 /// Never half there: another call may be reading it.
@@ -773,6 +881,7 @@ fn parse(out: &[u8]) -> Option<Result<JobReport, String>> {
         "running" => JobState::Running,
         "done" => JobState::Done,
         "timeout" => JobState::Timeout,
+        "output_limit" => JobState::OutputLimit,
         "stopped" => JobState::Stopped,
         _ => JobState::Lost,
     };
@@ -856,16 +965,34 @@ mod tests {
     /// Runs the real script with the local `sh`, as a device would.
     struct Here {
         home: PathBuf,
+        /// Answer for `sysctl` as a Mac whose clock is corrected all the time.
+        mac: bool,
     }
+
+    /// The boot time moves with every look, the boot session does not.
+    const MAC_SYSCTL: &str = r#"sysctl() {
+  echo x >> "$HOME/looks"
+  case "$2" in
+  kern.boottime) echo "{ sec = $(($(wc -l < "$HOME/looks"))), usec = 0 } Thu Jan 1" ;;
+  kern.bootsessionuuid) echo 00000000-0000-4000-8000-000000000001 ;;
+  esac
+}
+boot() {"#;
 
     impl Carry for Here {
         fn answers(&self, host: &str, _: u16) -> bool {
             host == "bench-old.example"
         }
         fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
+            let mut line = args.last().unwrap().clone();
+            if self.mac {
+                line = line
+                    .replace("/proc/sys/kernel/random/boot_id", "/nowhere/boot_id")
+                    .replacen("boot() {", MAC_SYSCTL, 1);
+            }
             let mut c = Command::new("sh")
                 .arg("-c")
-                .arg(args.last().unwrap())
+                .arg(line)
                 .env("HOME", &self.home)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -883,10 +1010,20 @@ mod tests {
     }
 
     fn here(name: &str) -> Reach {
+        here_as(name, false)
+    }
+
+    fn here_as(name: &str, mac: bool) -> Reach {
         let home = std::env::temp_dir().join(format!("hydrap0id-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        Reach::with_carry(&home, Arc::new(Here { home: home.clone() }))
+        Reach::with_carry(
+            &home,
+            Arc::new(Here {
+                home: home.clone(),
+                mac,
+            }),
+        )
     }
 
     #[test]
@@ -981,6 +1118,178 @@ mod tests {
         assert_eq!(r.stop(&m, 0, "J-1", 10).unwrap().state, JobState::Lost);
         std::fs::write(dir.join("pid"), pid).unwrap();
         assert_eq!(r.stop(&m, 0, "J-1", 10).unwrap().state, JobState::Stopped);
+    }
+
+    #[test]
+    fn a_corrected_clock_on_a_mac_does_not_lose_a_running_job() {
+        let r = here_as("clock", true);
+        let m = machine();
+        let o = r.start(&m, 0, "J-1", "sleep 100", 0, 600, 10).unwrap();
+        assert_eq!(o.state, JobState::Running);
+        assert_eq!(
+            r.check(&m, 0, "J-1", 0, 10).unwrap().state,
+            JobState::Running
+        );
+        assert_eq!(r.stop(&m, 0, "J-1", 10).unwrap().state, JobState::Stopped);
+    }
+
+    #[test]
+    fn a_job_that_holds_only_the_old_boot_time_can_still_be_checked_and_stopped() {
+        let r = here_as("oldboot", true);
+        let m = machine();
+        r.start(&m, 0, "J-1", "sleep 100", 0, 600, 10).unwrap();
+        let boot = r.dir.join(".hydrap0id/jobs/J-1/boot");
+        std::fs::write(&boot, "{ sec = 7, usec = 0 } Thu Jan 1\n").unwrap();
+        assert_eq!(
+            r.check(&m, 0, "J-1", 0, 10).unwrap().state,
+            JobState::Running
+        );
+        // another boot session is a restart, whatever runs now
+        std::fs::write(&boot, "00000000-0000-4000-8000-000000000002\n").unwrap();
+        assert_eq!(r.check(&m, 0, "J-1", 0, 10).unwrap().state, JobState::Lost);
+        std::fs::write(&boot, "").unwrap();
+        assert_eq!(r.stop(&m, 0, "J-1", 10).unwrap().state, JobState::Stopped);
+    }
+
+    #[test]
+    fn a_job_the_device_has_no_room_for_is_not_started_and_says_so() {
+        let m = machine();
+        // the jobs folder cannot be made
+        let r = here("nohome");
+        std::fs::write(r.dir.join(".hydrap0id"), "in the way").unwrap();
+        let e = r
+            .start(&m, 0, "J-1", "echo x > \"$HOME/ran\"", 5, 60, 10)
+            .unwrap_err();
+        assert_eq!(e.trouble, Trouble::NotNow, "{}", e.message);
+        assert!(e.message.contains("nothing was started"), "{}", e.message);
+        assert!(!r.dir.join("ran").exists());
+        // the folder is there, but the command cannot be written into it
+        let r = here("nocmd");
+        std::fs::create_dir_all(r.dir.join(".hydrap0id/jobs/J-1/cmd")).unwrap();
+        let e = r
+            .start(&m, 0, "J-1", "echo x > \"$HOME/ran\"", 5, 60, 10)
+            .unwrap_err();
+        assert_eq!(e.trouble, Trouble::NotNow, "{}", e.message);
+        assert!(!r.dir.join("ran").exists());
+    }
+
+    #[test]
+    fn a_job_that_prints_too_much_is_ended_and_keeps_the_end_of_its_output() {
+        let mut r = here("flood");
+        r.file_max = 50_000;
+        let m = machine();
+        let cmd = "i=0; while :; do i=$((i+1)); echo \"line $i\"; done";
+        let o = r.start(&m, 0, "J-1", cmd, 30, 600, 1000).unwrap();
+        assert_eq!((o.state, o.exit), (JobState::OutputLimit, None));
+        let o = r.check(&m, 0, "J-1", 0, 1000).unwrap();
+        assert_eq!(o.state, JobState::OutputLimit);
+        assert!(o.stdout_bytes > 50_000 && o.stdout_shown == 1000);
+        let all = std::fs::read_to_string(r.dir.join(".hydrap0id/jobs/J-1/out")).unwrap();
+        assert!(all.ends_with(&o.stdout) && !o.stdout.is_empty());
+    }
+
+    #[test]
+    fn a_job_can_be_checked_and_stopped_when_the_device_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = here("full");
+        let m = machine();
+        r.start(&m, 0, "J-1", "echo hi; sleep 100", 1, 600, 100)
+            .unwrap();
+        let dir = r.dir.join(".hydrap0id/jobs/J-1");
+        let mode = |n| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(n)).unwrap();
+        mode(0o500);
+        let seen = r.check(&m, 0, "J-1", 0, 100);
+        let ended = r.stop(&m, 0, "J-1", 100);
+        mode(0o700);
+        let (seen, ended) = (seen.unwrap(), ended.unwrap());
+        assert_eq!(
+            (seen.state, seen.stdout.as_str()),
+            (JobState::Running, "hi\n")
+        );
+        assert_eq!(
+            (ended.state, ended.stdout.as_str()),
+            (JobState::Stopped, "hi\n")
+        );
+    }
+
+    /// A made-up value a store could hold.
+    const SECRET: &str = "swordfish-0123456789";
+
+    struct Holds;
+
+    impl Credentials for Holds {
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+        fn get(&self, _: &str) -> Option<crate::plugin::Secret> {
+            None
+        }
+        fn secret_values(&self) -> Vec<String> {
+            vec![SECRET.to_owned()]
+        }
+    }
+
+    #[test]
+    fn a_secret_the_cut_falls_into_is_masked_on_a_device() {
+        let r = here("cutsecret").with_secrets(Arc::new(Holds));
+        // far more than one answer carries, and the cut is inside the value
+        let cmd = format!("seq 1 9000; printf 'pw={SECRET} end\\n'");
+        let o = r.start(&machine(), 0, "J-1", &cmd, 20, 60, 13).unwrap();
+        assert_eq!(o.state, JobState::Done);
+        assert_eq!(o.stdout, "[masked] end\n");
+        assert!(o.stdout_bytes > o.stdout_shown);
+    }
+
+    /// What `to_show` makes of `out` when `want` bytes are asked for and
+    /// the device sends `sent` at most.
+    fn shows(out: &str, want: usize, sent: usize, ended: bool) -> String {
+        let hide = Masker::new([SECRET.to_owned()]);
+        let raw = &out[out.len().saturating_sub(sent)..];
+        to_show(&hide, raw, out.len(), raw.len(), want, ended).0
+    }
+
+    #[test]
+    fn no_cut_at_any_byte_shows_a_part_of_a_secret() {
+        let key = format!(
+            "-----BEGIN {k}-----\nQUJDREVG\nR0hJSktM\n-----END {k}-----",
+            k = "OPENSSH PRIVATE KEY"
+        );
+        let bearer = "Authorization: Bearer tuvw0123tuvw0123";
+        let out = format!("one\npw={SECRET} two\n{key}\n{bearer}\nthe end\n");
+        let parts = [
+            "fish", "sword", "456", "789", "QUJD", "SktM", "0123", "tuvw",
+        ];
+        for want in 0..=out.len() {
+            // the look back reaches the start, or only a little further
+            for sent in [out.len(), want, want + 5] {
+                let s = shows(&out, want, sent, true);
+                assert!(s.len() <= want, "want {want}, sent {sent}: {s:?}");
+                for p in parts {
+                    assert!(!s.contains(p), "want {want}, sent {sent}: {s:?}");
+                }
+                assert!(
+                    want < 8 || sent == want || s.ends_with("the end\n"),
+                    "{s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_still_being_printed_is_not_shown_in_part() {
+        let half = format!("login\npw={}", &SECRET[..12]);
+        assert_eq!(shows(&half, 100, 100, false), "login\npw=");
+        assert_eq!(shows("all\nof it\n", 100, 100, false), "all\nof it\n");
+    }
+
+    #[test]
+    fn one_very_long_line_keeps_its_end() {
+        let out = format!("{}THE-END", "ab ".repeat(20_000));
+        let s = shows(&out, 50, 50 + LOOK_BACK, true);
+        assert!(s.len() == 50 && s.ends_with("ab THE-END"), "{s}");
+        let out = format!("{}THE-END", "a".repeat(60_000));
+        let s = shows(&out, 50, 50 + LOOK_BACK, true);
+        assert!(s.len() == 50 && s.ends_with("aaTHE-END"), "{s}");
     }
 
     struct Says(&'static str);

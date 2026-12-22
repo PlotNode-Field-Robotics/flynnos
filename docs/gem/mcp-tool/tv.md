@@ -49,7 +49,7 @@ For `status`: `answers` (it answered), `app_in_front` (the FlynnOS app is in fro
 - `not_found`: no ready screen is called that, or there are several and `screen` was left out. The error lists the ready and the waiting ones.
 - `invalid_argument`: more than one of `text`, `item`, `url`, `youtube` and `file`; an address that is not whole; a YouTube link the TV app would refuse; a `width` out of range; a file that is neither a picture nor a PDF, or over 20 MB; `page` for a picture; no `why`; for `pair`, an address off the home network.
 - `not_found` for `file`: no stored file has that id.
-- `illegal_state`: the screen has no address on the list (pair it again), or ARCADE itself is not on the list.
+- `illegal_state`: the screen has no address on the list (pair it again), or ARCADE itself is not on the list. For `pair` also: it is not certain which device Home Assistant's key is for, see [home_assistant](../mcp-tool/home_assistant.md).
 - `unavailable`: ARCADE could not prepare the picture (too big, too slow or broken; then nothing is sent), could not read the PDF or draw that page (it needs poppler-utils; the error says when a PDF has fewer pages), ran out of time before sending, the TV did not answer even after Home Assistant woke it (it may be off at the wall), the certificate at that address is not the one on the list (pair it again, or look who answers there), or ARCADE holds no key for it (pair it again). After "stopped answering" it may have been shown: look before sending it again.
 - `not_permitted`: this connection lacks the `devices:write` scope (`devices:read` for `list`).
 
