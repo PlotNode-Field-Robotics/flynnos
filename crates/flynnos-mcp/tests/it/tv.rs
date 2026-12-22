@@ -743,12 +743,14 @@ fn pairing_a_tv_that_moved_or_was_retired_leaves_a_record_to_approve() {
             flynnos_items::ids::display(it.id)
         })
     };
-    // moved again before the yes: one waiting record, with the newest address
+    // moved again before the yes: the first waiting record stays, a second
+    // one names it
     r.ok("tv", pair("10.255.0.10"));
     assert_eq!(
         listed(&r),
         [
             (json!("hall tv"), json!("ready"), json!(["192.0.2.60"])),
+            (json!("hall tv"), json!("waiting"), json!(["10.255.0.9"])),
             (json!("hall tv"), json!("waiting"), json!(["10.255.0.10"]))
         ]
     );
@@ -777,6 +779,7 @@ fn pairing_a_tv_that_moved_or_was_retired_leaves_a_record_to_approve() {
         listed(&r),
         [
             (json!("hall tv"), json!("retired"), at.clone()),
+            (json!("hall tv"), json!("waiting"), json!(["10.255.0.9"])),
             (json!("den tv"), json!("waiting"), at)
         ]
     );

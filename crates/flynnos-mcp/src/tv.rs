@@ -649,7 +649,7 @@ where
         // the same TV paired again: ARCADE holds its new key. A record that
         // already says this stays; one that says something else is never
         // changed here, a new one waits for Flynn's yes (RC-040)
-        let (current, ready, kept, stale) = self.store.read(|v, _| {
+        let (current, ready, others) = self.store.read(|v, _| {
             let same: Vec<&ItemState> = v
                 .items
                 .values()
@@ -677,55 +677,49 @@ where
                 .iter()
                 .find(|it| text(it, "state") == "ready")
                 .map(|it| (machine(it).id, text(it, "name").to_owned()));
-            let open = |it: &&&ItemState| !matches!(text(it, "state"), "ready" | "retired");
-            // a waiting record somebody changed since it was made stays
-            let kept = same
+            // waiting records that say something else stay; the new one
+            // names them
+            let others: Vec<String> = same
                 .iter()
-                .find(|it| open(it) && it.version > 1)
-                .map(|it| (machine(it).id, text(it, "state").to_owned()));
-            let stale: Vec<(String, String)> = same
-                .iter()
-                .filter(|it| open(it) && it.version == 1)
-                .map(|it| {
-                    let ver = flynnos_items::engine::version_token(it.version);
-                    (machine(it).id, ver)
-                })
+                .filter(|it| !matches!(text(it, "state"), "ready" | "retired"))
+                .map(|it| machine(it).id)
                 .collect();
-            (current, ready, kept, stale)
+            (current, ready, others)
         });
         if let Some((id, state)) = current {
             return read_ok(json!({"paired": name, "again": id, "state": state,
                 "next": "it was on the list already: ARCADE now holds its new key, and its record is unchanged"}));
         }
-        if let (None, Some((id, state))) = (&ready, kept) {
-            return read_ok(json!({"paired": name, "again": id, "state": state,
-                "next": "it is on the list with another address or player, and its record is unchanged: set the new ones on it (anyone may while it waits)"}));
-        }
         let mut fields = json!({"name": name, "reach": "screen", "job": "a screen for the tv tool",
             "addresses": [host], "port": tv::PORT, "screen_pin": pin, "ha_entity": entity});
-        if let Some((id, old_name)) = &ready {
+        if let Some((_, old_name)) = &ready {
             // the same name, so the Portal offers it as that screen set up
             // again; no job, so that screen keeps its own
             fields["name"] = json!(old_name);
             if let Some(f) = fields.as_object_mut() {
                 f.remove("job");
             }
-            fields["notes"] = json!(format!(
-                "{id} has this screen's certificate, with another address or player. The same screen: approve this one as {id} set up again."
+        }
+        let mut notes = Vec::new();
+        if !others.is_empty() {
+            notes.push(format!(
+                "{} also waits with this screen's certificate, but another address or player. Check the address before approving.",
+                others.join(", ")
             ));
         }
-        let mut ops: Vec<Value> = stale
-            .iter()
-            .map(|(id, ver)| {
-                json!({"op": "void", "id": id, "expected_version": ver,
-                    "reason": "the screen was paired again with other details"})
-            })
-            .collect();
-        ops.push(json!({"op": "create", "kind": "device", "fields": fields}));
+        if let Some((id, _)) = &ready {
+            notes.push(format!(
+                "{id} has this screen's certificate, with another address or player. Check the address before approving; the same screen: approve this one as {id} set up again."
+            ));
+        }
+        if !notes.is_empty() {
+            fields["notes"] = json!(notes.join(" "));
+        }
+        let op = json!({"op": "create", "kind": "device", "fields": fields});
         let p = self.principal(actor);
         let made = self
             .tron
-            .plan(&p, &Value::Array(ops), None)
+            .plan(&p, &json!([op]), None)
             .map_err(|r| {
                 r.problems
                     .first()

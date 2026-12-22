@@ -20,7 +20,7 @@ FlynnOS sends from ARCADE. It talks to the TV over TLS and trusts only the certi
   - `rest`: the page (`url`) the TV shows as its screensaver, with the same `width`, `bare` and `fit`. Needs `why`.
   - `status`: whether the TV answers, and what it shows.
   - `list`: the ready screens, and those waiting for Flynn. Needs only `devices:read`.
-  - `pair`: puts a new TV on the list as waiting. Needs `name`, `entity` and `address`. A TV already on the list gets a new key. If its address and player are the ones on the list, its record stays as it is; if they differ, or it was retired, a new waiting record is made for Flynn to approve (a waiting record somebody changed stays as it is, and the answer says to set the new details on it).
+  - `pair`: puts a new TV on the list as waiting. Needs `name`, `entity` and `address`. A TV already on the list gets a new key. If its address and player are the ones on the list, its record stays as it is; if they differ, or it was retired, a new waiting record is made for Flynn to approve (a waiting record already there stays as it is, and the new one's notes name it).
 - `screen`: which TV, by name or id (`DV-12`). Left out: the only ready one.
 - `text`: plain text, up to 1 MB.
 - `item`: an item id (`FT-12`). The TV shows its id, title and body.

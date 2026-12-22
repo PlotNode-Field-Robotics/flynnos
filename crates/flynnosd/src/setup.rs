@@ -173,7 +173,7 @@ where
                     })
                 })
         };
-        let (current, ready, kept, stale, twin, waiting) = self.tron.reader().read(|v, _| {
+        let (current, ready, others, twin, waiting) = self.tron.reader().read(|v, _| {
             let list: Vec<&ItemState> = v
                 .items
                 .values()
@@ -205,30 +205,22 @@ where
                 .iter()
                 .find(is_ready)
                 .map(|it| (id(it), field(it, "name").to_owned()));
-            // waiting records that say something older: the new one takes
-            // their place, so a yes given to them cannot carry over. One that
-            // was changed since it was made holds somebody's words: it stays
-            let kept = same
+            // waiting records that say something else. This join has no
+            // sign-in, so it never voids or changes them: it adds beside them
+            let others: Vec<String> = same
                 .iter()
-                .find(|it| !is_ready(it) && it.version > 1)
-                .map(|it| id(it));
-            let stale: Vec<(String, String)> = same
-                .iter()
-                .filter(|it| !is_ready(it) && it.version == 1)
-                .map(|it| (id(it), flynnos_items::engine::version_token(it.version)))
+                .filter(|it| !is_ready(it))
+                .map(|it| id(it))
                 .collect();
             let twin = list
                 .iter()
-                .find(|it| {
-                    field(it, "name").eq_ignore_ascii_case(name)
-                        && !stale.iter().any(|(s, _)| *s == id(it))
-                })
+                .find(|it| field(it, "name").eq_ignore_ascii_case(name))
                 .map(|it| id(it));
             let waiting = list
                 .iter()
                 .filter(|it| field(it, "state") == "waiting")
                 .count();
-            (current, ready, kept, stale, twin, waiting)
+            (current, ready, others, twin, waiting)
         });
         match current {
             Some((id, true)) => {
@@ -239,13 +231,7 @@ where
             Some((id, false)) => return Ok(waits(name, &id)),
             None => {}
         }
-        if let (None, Some(k)) = (&ready, &kept) {
-            return Ok(format!(
-                "{name} is on FlynnOS's list ({k}) with another address or login, and nothing was changed.\n\
-                 Ask Claude in any chat to set the new details on {k}, or to retire it and run this line again.\n"
-            ));
-        }
-        if stale.is_empty() && waiting >= WAITING_MAX {
+        if waiting >= WAITING_MAX {
             return Err(format!(
                 "{waiting} devices are waiting for Flynn's yes already; answer those first"
             ));
@@ -260,27 +246,33 @@ where
                 fields[k] = json!(v);
             }
         }
-        if let Some((r, _)) = &ready {
-            fields["notes"] = json!(format!(
-                "{r} has this identity, with another address or login. The same device: accept this one with replaces {r}."
+        let mut notes = Vec::new();
+        if !others.is_empty() {
+            notes.push(format!(
+                "{} also waits with the same host key, but another address or login. Check the address before accepting.",
+                others.join(", ")
             ));
-        } else if let Some(t) = twin {
-            fields["notes"] = json!(format!(
+        }
+        if let Some((r, _)) = &ready {
+            notes.push(format!(
+                "{r} has this identity, with another address or login. Check the address before accepting; the same device: accept this one with replaces {r}."
+            ));
+        } else if let Some(t) = twin.filter(|t| !others.contains(t)) {
+            notes.push(format!(
                 "{t} has the same name. Is this the same device, set up again?"
             ));
         }
-        let mut ops: Vec<Value> = stale
-            .iter()
-            .map(|(id, ver)| {
-                json!({"op": "void", "id": id, "expected_version": ver,
-                    "reason": "the setup line ran again with other details"})
-            })
-            .collect();
-        ops.push(json!({"op": "create", "kind": DEVICE, "fields": fields}));
+        if !notes.is_empty() {
+            fields["notes"] = json!(notes.join(" "));
+        }
         let who = Principal::connector("device-setup", "setup-line");
         let plan = self
             .tron
-            .plan(&who, &Value::Array(ops), None)
+            .plan(
+                &who,
+                &json!([{"op": "create", "kind": DEVICE, "fields": fields}]),
+                None,
+            )
             .map_err(|r| match r.problems.first() {
                 Some(p) => format!("FlynnOS refused the device: {}", p.message),
                 None => "FlynnOS refused the device".into(),
@@ -302,6 +294,11 @@ where
             Some((r, _)) => format!(
                 "{name} is {r} on FlynnOS's list, with another address or login.\n\
                  {id} waits for Flynn's yes. Say it to Claude in any chat: \"yes, {id} is {r} set up again\".\n"
+            ),
+            None if !others.is_empty() => format!(
+                "{name} is on FlynnOS's list ({id}) and waits for Flynn's yes.\n\
+                 {} waits with the same identity and other details: check the address before saying yes.\n",
+                others.join(", ")
             ),
             None => waits(name, id),
         })
@@ -397,56 +394,66 @@ mod tests {
         assert!(d.join(&form("more", "ssh-ed25519 AAAA99")).is_err());
     }
 
-    #[test]
-    fn a_new_address_waits_for_a_yes_instead_of_being_dropped() {
-        let d = desk("moved");
-        let key =
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
-        let at = |a: &str| {
-            let mut f = form("bench", key);
-            f.push(("address".into(), a.into()));
-            f
-        };
-        let devices = |d: &Desk<MemStore>| {
-            d.tron.reader().read(|v, _| {
-                v.items
-                    .values()
-                    .filter(|i| i.kind == DEVICE && !i.voided)
-                    .map(|i| {
-                        (
-                            flynnos_items::ids::display(i.id),
-                            field(i, "state").to_owned(),
-                            i.fields["addresses"].clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-        };
-        d.join(&at("192.0.2.1")).unwrap();
-        // still waiting and moved: the older record gives way to a new one
-        let says = d.join(&at("192.0.2.2")).unwrap();
-        assert!(says.contains("(DV-2) and waits"), "{says}");
-        assert_eq!(
-            devices(&d),
-            [(
-                "DV-2".to_owned(),
-                "waiting".to_owned(),
-                json!(["bench.local", "192.0.2.2"])
-            )]
-        );
+    const REAL_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
+
+    /// The bench's join, saying it is also at `a`.
+    fn at(a: &str) -> Vec<(String, String)> {
+        let mut f = form("bench", REAL_KEY);
+        f.push(("address".into(), a.into()));
+        f
+    }
+
+    /// Id, state and addresses of every device not voided.
+    fn devices(d: &Desk<MemStore>) -> Vec<(String, String, Value)> {
+        d.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .filter(|i| i.kind == DEVICE && !i.voided)
+                .map(|i| {
+                    (
+                        flynnos_items::ids::display(i.id),
+                        field(i, "state").to_owned(),
+                        i.fields["addresses"].clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn notes(d: &Desk<MemStore>) -> Vec<String> {
+        d.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .filter(|i| i.kind == DEVICE)
+                .map(|i| field(i, "notes").to_owned())
+                .collect()
+        })
+    }
+
+    fn accept(d: &Desk<MemStore>, id: &str, replaces: Option<&str>) {
         let ops = d
             .tron
             .reader()
-            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "DV-2", None))
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, id, replaces))
             .unwrap()
             .1;
         let me = Principal::web_owner("flynn", "portal:1", "pk-synthetic");
         let plan = d.tron.plan(&me, &ops, None).unwrap();
-        d.tron.apply(&me, plan.n, "k-synthetic-accept").unwrap();
+        d.tron
+            .apply(&me, plan.n, &format!("k-synthetic-accept-{id}"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_new_address_waits_for_a_yes_instead_of_being_dropped() {
+        let d = desk("moved");
+        d.join(&at("192.0.2.2")).unwrap();
+        accept(&d, "DV-1", None);
         // ready and moved: the ready record keeps its address until a yes
         let says = d.join(&at("192.0.2.3")).unwrap();
-        assert!(says.contains("DV-3 waits"), "{says}");
-        assert!(says.contains("DV-2 set up again"), "{says}");
+        assert!(says.contains("DV-2 waits"), "{says}");
+        assert!(says.contains("DV-1 set up again"), "{says}");
         let l = devices(&d);
         assert_eq!(l.len(), 2, "{l:?}");
         assert_eq!(l[0].1, "ready");
@@ -455,37 +462,75 @@ mod tests {
         assert_eq!(l[1].2, json!(["bench.local", "192.0.2.3"]));
         // the same line again adds nothing
         let says = d.join(&at("192.0.2.3")).unwrap();
-        assert!(says.contains("DV-3"), "{says}");
+        assert!(says.contains("DV-2"), "{says}");
         assert_eq!(devices(&d), l);
         // and the yes is the accept with replaces
-        let ops = d
-            .tron
-            .reader()
-            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "DV-3", Some("DV-2")));
-        assert!(ops.is_ok(), "{ops:?}");
+        accept(&d, "DV-2", Some("DV-1"));
+        assert_eq!(devices(&d)[0].2, json!(["bench.local", "192.0.2.3"]));
     }
 
     #[test]
     fn a_waiting_record_somebody_changed_is_not_replaced() {
         let d = desk("kept");
-        d.join(&form("bench", "ssh-ed25519 AAAA1")).unwrap();
+        d.join(&at("192.0.2.1")).unwrap();
         let who = Principal::connector("device-setup", "setup-line");
         let ops = json!([{"op": "update", "id": "DV-1", "expected_version": "v:1",
             "set": {"notes": "synthetic"}, "reason": "synthetic check"}]);
         let plan = d.tron.plan(&who, &ops, None).unwrap();
         d.tron.apply(&who, plan.n, "k-synthetic-note").unwrap();
-        let mut f = form("bench", "ssh-ed25519 AAAA1");
-        f.push(("address".into(), "192.0.2.2".into()));
-        let says = d.join(&f).unwrap();
-        assert!(
-            says.contains("DV-1") && says.contains("nothing was changed"),
-            "{says}"
+        let says = d.join(&at("192.0.2.2")).unwrap();
+        assert!(says.contains("(DV-2)") && says.contains("DV-1"), "{says}");
+        assert_eq!(notes(&d)[0], "synthetic");
+        assert_eq!(devices(&d)[0].2, json!(["bench.local", "192.0.2.1"]));
+    }
+
+    #[test]
+    fn a_second_join_with_the_same_key_never_voids_the_first_waiting_record() {
+        let d = desk("second");
+        d.join(&at("192.0.2.1")).unwrap();
+        d.join(&at("192.0.2.66")).unwrap();
+        let waiting = |id: &str, a: &str| {
+            (
+                id.to_owned(),
+                "waiting".to_owned(),
+                json!(["bench.local", a]),
+            )
+        };
+        assert_eq!(
+            devices(&d),
+            [waiting("DV-1", "192.0.2.1"), waiting("DV-2", "192.0.2.66")]
         );
-        d.tron.reader().read(|v, _| {
-            let l: Vec<&ItemState> = v.items.values().filter(|i| i.kind == DEVICE).collect();
-            assert_eq!(l.len(), 1);
-            assert!(!l[0].voided);
-        });
+        let n = notes(&d);
+        assert!(
+            n[1].contains("DV-1 also waits with the same host key")
+                && n[1].contains("Check the address before accepting"),
+            "{n:?}"
+        );
+        // a yes by name does not pick one of them
+        let e = d
+            .tron
+            .reader()
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "bench", None))
+            .unwrap_err();
+        assert!(e.0 == "conflict" && e.1.contains("give the id"), "{e:?}");
+    }
+
+    #[test]
+    fn a_flood_of_new_addresses_stops_at_the_waiting_limit() {
+        let d = desk("flood");
+        d.join(&at("192.0.2.1")).unwrap();
+        accept(&d, "DV-1", None);
+        for n in 0..WAITING_MAX {
+            d.join(&at(&format!("192.0.2.{}", n + 2))).unwrap();
+        }
+        let full = devices(&d);
+        assert_eq!(full.len(), WAITING_MAX + 1);
+        for n in 100..103 {
+            assert!(d.join(&at(&format!("192.0.2.{n}"))).is_err());
+        }
+        // one that is listed already is still answered, and writes nothing
+        d.join(&at("192.0.2.2")).unwrap();
+        assert_eq!(devices(&d), full);
     }
 
     #[test]
