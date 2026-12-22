@@ -803,6 +803,7 @@ fn a_budget_of_800_holds_with_a_busy_fixture() {
     // 17 kora, 4 needs_flynn; bound 1050 (the safety rules and the card are
     // never cut)
     assert!(rest_tokens(&small) <= 1050, "{small}");
+    assert_total_is_capped(&small, 1050);
     // the safety rule is whole
     let rules = small["rules"].as_array().unwrap();
     assert!(
@@ -831,7 +832,37 @@ fn rest_tokens(b: &Value) -> usize {
     for k in ["retractions", "retractions_note", "over_budget"] {
         m.remove(k);
     }
+    tokens(&b)
+}
+
+/// The service's own estimate (2.19 characters a token).
+fn tokens(b: &Value) -> usize {
     (b.to_string().len() as f64 / 2.19).ceil() as usize
+}
+
+// FT-1661: the whole answer, retractions included, has a ceiling too, summed
+// from the caps in the code:
+//   `rest`  what the caller allows beside the retractions (1050 or 1000)
+// + ROWS    10 rows (the fixtures' number; the code's cap is 20) of 205 at
+//           most: every field at its longest for these fixtures, `was` and
+//           `is` at their 120-character clip, one changed field
+// + NOTE    89 for `retractions_note`, a fixed sentence of 171 characters
+// + OVER    96 for `over_budget`: a sentence of about 80 characters, four
+//           section names with their sizes, and its keys
+// = `rest` + 2235.
+fn assert_total_is_capped(b: &Value, rest: usize) {
+    const ROWS: usize = 10;
+    const NOTE: usize = 89;
+    const OVER: usize = 96;
+    let longest = json!({"id": "r:99999:FT-99", "class": "informational", "item": "FT-99",
+        "seen_v": "v:9", "seen_at": "m:99999", "now_v": "v:9", "changed": ["subject"],
+        "was": "x".repeat(120), "is": "x".repeat(120), "by": "desk-b", "seq": 99999,
+        "ack": false, "state": "shown_once"});
+    let ceiling = rest + ROWS * tokens(&longest) + NOTE + OVER;
+    assert_eq!(ceiling, rest + 2235, "the sum above is stale");
+    let said = b["over_budget"]["tokens_est"].as_u64().unwrap() as usize;
+    assert!(said <= ceiling, "{said} > {ceiling}: {b}");
+    assert!(tokens(b) <= ceiling, "{} > {ceiling}: {b}", tokens(b));
 }
 
 /// FT-1661: the ten retractions of the busy fixtures are all there as full
@@ -1018,6 +1049,7 @@ fn a_budget_of_800_fits_a_ledger_of_270_items() {
         json!({"budget": 800, "session": sess}),
     );
     assert!(rest_tokens(&small) <= 1000, "{small}");
+    assert_total_is_capped(&small, 1000);
     // the safety rule is whole, what waits on Flynn stays
     assert!(
         small["rules"]
@@ -1195,4 +1227,67 @@ fn a_comment_in_changes_is_labelled_by_its_writers_role() {
     assert_eq!(label("note 0"), "outside");
     assert_eq!(label("note 1"), "flynn");
     assert_eq!(label("note 2"), "agent");
+}
+
+/// FT-1661: a brief lists 20 retractions. With more waiting, `cut_read` gives
+/// the call that brings the next ones: a plain brief when shown-once rows made
+/// room, one that acks the rows just read when all 20 wait for an ack.
+#[test]
+fn more_retractions_than_one_brief_lists_come_with_the_call_for_the_rest() {
+    for safety in [false, true] {
+        let w = world();
+        let c = &w.core;
+        let b = who("desk-b", Door::Local);
+        let tags = if safety { json!(["safety"]) } else { json!([]) };
+        let ops: Vec<Value> = (0..23)
+            .map(|i| {
+                json!({"op":"create","kind":"task",
+                "fields":{"subject":format!("shared {i}"),"tags":tags}})
+            })
+            .collect();
+        let made = apply(c, &b, json!(ops), "k-ft1661-mk");
+        let ids: BTreeSet<String> = made["data"]["created_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect();
+        let sess = ok(c, &a(), "brief", json!({}))["session"].clone();
+        let all = json!({"ids": ids, "session": sess, "max_bytes": 200_000});
+        ok(c, &a(), "get", all);
+        let ops: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({"op":"update","id":id,"expected_version":"v:1",
+                "set":{"subject":format!("{id} changed")}})
+            })
+            .collect();
+        apply(c, &b, json!(ops), "k-ft1661-up");
+
+        let items = |b: &Value| -> Vec<String> {
+            b["retractions"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no retractions: {b}"))
+                .iter()
+                .map(|r| r["item"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let one = ok(c, &a(), "brief", json!({"budget": 800, "session": sess}));
+        assert_eq!(one["retractions_total"], 23, "{one}");
+        let mut seen = items(&one);
+        assert_eq!(seen.len(), 20, "{one}");
+        let read = &one["cut_read"]["retractions"];
+        assert_eq!(read["tool"], "brief", "{one}");
+        assert_eq!(read["arguments"]["session"], sess, "{one}");
+        assert_eq!(
+            read["arguments"].get("reconcile").is_some(),
+            safety,
+            "{read}"
+        );
+        let two = ok(c, &a(), "brief", read["arguments"].clone());
+        assert_eq!(items(&two).len(), 3, "{two}");
+        assert!(two["cut_read"].get("retractions").is_none(), "{two}");
+        seen.extend(items(&two));
+        assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), ids);
+    }
 }

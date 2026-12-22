@@ -49,6 +49,9 @@ pub const BUDGET_MAX: usize = 50_000;
 pub const MODEL_HEADROOM: usize = 300;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
+/// Field names in one retraction row's `changed`; the rest are a count, so a
+/// row that no budget cuts (FT-1661) still has a size limit.
+const RETRACTION_CHANGED: usize = 8;
 pub const LIST_ROWS: usize = 20;
 /// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
 /// `outdated` (a well-formed older version), `unknown` (a well-formed
@@ -932,7 +935,7 @@ where
                 let mut row = json!({
                     "id": r.id, "class": r.class.as_str(), "item": name,
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
-                    "now_v": vtok(r.now_v), "changed": r.changed,
+                    "now_v": vtok(r.now_v), "changed": changed_labels(&r.changed),
                     "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
                     "ack": r.class.ack_required(),
                     "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
@@ -1478,6 +1481,13 @@ where
             }
             reads = serde_json::Map::new();
             reads.insert("all".into(), all);
+        }
+        // FT-1661: more retractions than one brief lists: the call that
+        // brings the next ones
+        if open.len() > rows.len()
+            && let Some(sid) = &sid
+        {
+            reads.insert("retractions".into(), retractions_read(sid, &rows));
         }
         if !reads.is_empty() {
             o.push("cut_read", Value::Object(reads));
@@ -2759,6 +2769,28 @@ fn compact_sections(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool, cut: &mut 
     }
 }
 
+/// The changed labels of one retraction row, at most [`RETRACTION_CHANGED`]
+/// and then how many more there are.
+fn changed_labels(all: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = all.iter().take(RETRACTION_CHANGED).cloned().collect();
+    if all.len() > out.len() {
+        out.push(format!("+{} more", all.len() - out.len()));
+    }
+    out
+}
+
+/// The `brief` call that lists the retractions after `rows`. The shown-once
+/// rows are closed already, so the next brief moves on by itself; when every
+/// row waits for an ack, only acking them makes room.
+fn retractions_read(sid: &str, rows: &[Retraction]) -> Value {
+    let mut args = json!({"session": sid, "budget": BUDGET_MIN});
+    if rows.iter().all(|r| r.class.ack_required()) {
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        args["reconcile"] = json!({"ack": ids});
+    }
+    json!({"tool": "brief", "arguments": args})
+}
+
 /// The `history` call that reads the changes after `from`.
 fn changes_read(from: &str) -> Value {
     if from == "m:none" {
@@ -2976,6 +3008,17 @@ mod tests {
         // rows of another playbook are not tickets
         let other = json!({"total": 1, "would_haves": [{"id": "x", "playbook": "restart"}]});
         assert!(kora_would_tickets(&other).is_none());
+    }
+
+    /// FT-1661: a retraction row is never cut, so its list of changed fields
+    /// has a cap of its own.
+    #[test]
+    fn a_retraction_row_names_eight_changed_fields_and_counts_the_rest() {
+        let all: Vec<String> = (0..11).map(|i| format!("f{i}")).collect();
+        assert_eq!(changed_labels(&all[..8]), all[..8]);
+        let capped = changed_labels(&all);
+        assert_eq!(capped[..8], all[..8]);
+        assert_eq!(capped[8..], ["+3 more"]);
     }
 
     /// FT-1157: Bosun's `check_live` rows are cut like the other lists, the
