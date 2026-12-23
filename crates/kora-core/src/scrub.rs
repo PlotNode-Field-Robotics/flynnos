@@ -643,10 +643,14 @@ impl Front {
             return true;
         }
         // A blank line of the body: the front and nothing after it.
+        // Glued text may be closed after it (`{"log":""}`).
         let bare = if self.glued.is_empty() {
             total == self.words
         } else {
-            total == self.words + 1 && last == self.glued
+            total == self.words + 1
+                && last
+                    .strip_prefix(self.glued.as_str())
+                    .is_some_and(|rest| rest.trim_matches(AROUND).is_empty())
         };
         if bare && shape(part.split_whitespace().take(self.words)) == self.shape {
             return true;

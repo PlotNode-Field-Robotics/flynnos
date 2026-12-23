@@ -398,3 +398,12 @@ fn words_of_other_writers_stay_and_tokens_go() {
     let long = "q".repeat(40);
     assert_eq!(s.scrub_stream("other", &long).text, "<private-key>");
 }
+
+#[test]
+fn a_blank_key_line_in_a_wrapping_log_is_hidden() {
+    let wrap = |line: &str| ["{\"log\":\"", line, "\"}"].concat();
+    let mut s = Scrubber::new();
+    s.scrub_stream("app", &wrap(&marker("BEGIN")));
+    assert_eq!(s.scrub_stream("app", &wrap("")).text, "<private-key>");
+    assert_eq!(s.scrub_stream("app", &wrap("Ab1=")).text, "<private-key>");
+}
