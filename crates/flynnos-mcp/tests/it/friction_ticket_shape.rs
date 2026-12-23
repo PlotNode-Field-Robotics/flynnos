@@ -866,6 +866,62 @@ fn assert_total_is_capped(b: &Value, rest: usize) {
     assert!(tokens(b) <= ceiling, "{} > {ceiling}: {b}", tokens(b));
 }
 
+/// FT-1771: a title an outside source wrote into an owner's ticket is
+/// labelled on every row that shows it, until someone writes other words.
+#[test]
+fn a_title_written_from_outside_is_labelled_on_every_row() {
+    let w = world();
+    let c = &w.core;
+    let flynn = flynnos_tron::Principal::web_human("flynn", "portal:test");
+    let write = |p: &flynnos_tron::Principal, ops: Value, key: &str| {
+        let plan = c.tron.plan(p, &ops, None).expect("plan");
+        c.tron.apply(p, plan.n, key).expect("apply");
+    };
+    write(
+        &flynn,
+        json!([{"op":"create","kind":"task",
+            "fields":{"subject":"synthetic owner title","status":"doing"}}]),
+        "k-ft1771-mk",
+    );
+    c.tron
+        .apply_inline(
+            &flynn,
+            &json!([{"op":"capture","subject":"synthetic note","parent":"FT-1","tags":["handoff"]}]),
+            "k-ft1771-hand",
+        )
+        .expect("the hand-off");
+    let retitle = |p: &flynnos_tron::Principal, title: &str, key: &str| {
+        let ops = json!([{"op":"update","id":"FT-1","expected_version":v_of(c, "FT-1"),
+            "set":{"subject":title}}]);
+        write(p, ops, key);
+    };
+    fn titled(b: &Value) -> Vec<&Value> {
+        let mut rows = Vec::new();
+        rows_naming(b, &["FT-1".to_owned()], &mut rows);
+        rows.retain(|r| r.get("title").is_some());
+        rows
+    }
+    let outside = flynnos_tron::Principal::connector("conn:synthetic", "c1");
+    retitle(&outside, "synthetic outside words", "k-ft1771-out");
+    let b = ok(c, &a(), "brief", json!({"focus":"FT-1"}));
+    let rows = titled(&b);
+    // `working_on` and `focus` at least
+    assert!(rows.len() >= 2, "{b}");
+    for r in &rows {
+        assert_eq!(r["prov"], "outside", "{r} in {b}");
+    }
+    assert_eq!(b["handed"][0]["about_prov"], "outside", "{b}");
+
+    retitle(&flynn, "synthetic owner words again", "k-ft1771-back");
+    let b = ok(c, &a(), "brief", json!({"focus":"FT-1"}));
+    let rows = titled(&b);
+    assert!(!rows.is_empty(), "{b}");
+    for r in &rows {
+        assert!(r.get("prov").is_none(), "{r} in {b}");
+    }
+    assert!(b["handed"][0].get("about_prov").is_none(), "{b}");
+}
+
 /// FT-1661: the ten retractions of the busy fixtures are all there as full
 /// rows (the two safety ones wait for an ack, the other eight are shown this
 /// once), none is named in `cut`, and the overrun they cause is reported.
