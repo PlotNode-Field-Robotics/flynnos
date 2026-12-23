@@ -1,0 +1,186 @@
+//! Audit fixes: short password names (FT-1560), one writer's private key
+//! block and another writer's lines (FT-1561), and passwords with
+//! punctuation (FT-1568). Synthetic data only; fake secrets are built at run
+//! time from parts.
+
+use kora_core::scrub::{MAX_PEM_GAP, MAX_STREAMS, Scrubber};
+
+fn clean(line: &str) -> String {
+    Scrubber::new().clean(line)
+}
+
+/// The two halves of a fake password; neither may be left.
+const A: &str = "Qm7x";
+const B: &str = "Lp2z";
+
+fn gone(line: &str) -> String {
+    let out = clean(line);
+    assert!(!out.contains(A) && !out.contains(B), "{line} -> {out}");
+    out
+}
+
+#[test]
+fn short_password_names_hide_their_values() {
+    let v = [A, B].concat();
+    for key in [
+        "DB_PASS", "db_pass", "dbPass", "DBPASS", "pass", "PASS", "pw", "PW", "psk", "wifi_psk",
+        "wifi-psk", "passcode", "PASSCODE",
+    ] {
+        gone(&format!("{key}={v}"));
+        gone(&format!("start {key}: {v} done"));
+        gone(&format!("{{\"{key}\":\"{v}\",\"user\":\"bob\"}}"));
+    }
+    for flag in ["--pass", "--db-pass", "--psk", "--pw", "--passcode"] {
+        let out = gone(&format!("tool {flag} {v} --verbose"));
+        assert!(out.ends_with(" --verbose"), "{out}");
+    }
+    // A number is a password unless the name is just `pass`.
+    for key in ["db_pass", "passcode", "psk", "pw"] {
+        let out = clean(&format!("{key}=48151623"));
+        assert!(!out.contains("48151623"), "{out}");
+    }
+}
+
+#[test]
+fn ordinary_words_with_pass_stay() {
+    for line in [
+        "bypass: enabled",
+        "bypass=true",
+        "passed=3 failed=0",
+        "compass: north",
+        "first pass: ok",
+        "second pass: done.",
+        "pass=12 fail=0",
+        "tests: pass: 12, fail: 0",
+        "results pass=12/12",
+        "{\"pass\":12,\"fail\":0}",
+        "--- PASS: TestThing (0.00s)",
+        "ffmpeg -pass 2 -i in.mp4",
+        "all tests passed: 14",
+    ] {
+        assert_eq!(clean(line), line);
+    }
+}
+
+#[test]
+fn a_password_with_punctuation_leaves_no_tail() {
+    for c in [",", ";", "&", "}", ",;&}"] {
+        let v = format!("{A}{c}{B}");
+        for key in ["password", "db_pass", "client_secret", "PGPASSWORD", "psk"] {
+            gone(&format!("{key}={v}"));
+            gone(&format!("{key}: {v}"));
+            gone(&format!("login {key}={v} failed"));
+            // one that opens with the punctuation
+            gone(&format!("{key}={c}{A}{B} next"));
+        }
+    }
+    assert_eq!(
+        clean(&format!("password={A},{B} user=bob")),
+        "password=<secret> user=bob"
+    );
+}
+
+#[test]
+fn json_and_url_queries_keep_the_next_field() {
+    let v = format!("{A},;}}{B}");
+    let out = gone(&format!("{{\"password\": \"{v}\", \"user\": \"bob\"}}"));
+    assert!(out.ends_with("\"user\": \"bob\"}"), "{out}");
+    let out = clean("{\"password\":48151623,\"user\":\"bob\"}");
+    assert!(!out.contains("48151623"), "{out}");
+    assert!(out.ends_with(",\"user\":\"bob\"}"), "{out}");
+    // a pair inside a JSON string ends with the string
+    let out = gone(&format!(
+        "{{\"msg\":\"login password={v}\",\"user\":\"bob\"}}"
+    ));
+    assert!(out.ends_with("\",\"user\":\"bob\"}"), "{out}");
+    let out = gone(&format!(
+        "GET /login?user=a&password={A};{B},x&next=home HTTP/1.1"
+    ));
+    assert!(out.ends_with("&next=home HTTP/1.1"), "{out}");
+}
+
+#[test]
+fn cookie_headers_go_whole() {
+    for line in [
+        format!("Cookie: theme={A}; sid={B}"),
+        format!("Set-Cookie: sid={A}; Path=/{B}; HttpOnly"),
+        format!("> cookie: a={A}, b={B}"),
+        format!("headers: {{ 'set-cookie': [ 'a={A}; Path=/', 'b={B}' ] }}"),
+    ] {
+        gone(&line);
+    }
+    let out = gone(&format!(
+        "curl -H \"Cookie: a={A}; b={B}\" http://web.example/x"
+    ));
+    assert!(out.ends_with("\" http://web.example/x"), "{out}");
+    assert_eq!(
+        clean("loading cookie: not found"),
+        clean(&clean("loading cookie: not found"))
+    );
+}
+
+/// The marker line of a key block, built from parts.
+fn marker(which: &str) -> String {
+    ["-----", which, " PRIV", "ATE KEY-----"].concat()
+}
+
+/// Key body lines that no other rule would take: only the block hides them.
+fn body() -> [String; 3] {
+    ["q".repeat(12), "Zz".repeat(20), ["Ab", "1="].concat()]
+}
+
+const FAILED: &str = "worker.service: Failed with result 'exit-code'.";
+
+#[test]
+fn another_writers_lines_stay_and_a_split_key_stays_hidden() {
+    let mut s = Scrubber::new();
+    assert_eq!(s.scrub_stream("a", &marker("BEGIN")).text, "<private-key>");
+    for line in body() {
+        assert_eq!(s.scrub_stream("b", FAILED).text, FAILED);
+        assert_eq!(s.scrub_stream("a", &line).text, "<private-key>", "{line}");
+        // a field of the line neither sees nor ends the block
+        assert_eq!(s.scrub_field("a", "bash").text, "bash");
+    }
+    assert_eq!(s.scrub_stream("a", &marker("END")).text, "<private-key>");
+    assert_eq!(s.scrub_stream("a", "restarted").text, "restarted");
+}
+
+#[test]
+fn ordinary_lines_are_kept_and_end_the_block() {
+    let mut s = Scrubber::new();
+    s.scrub(&marker("BEGIN"));
+    // one ordinary line does not end it: the body is still hidden after it
+    assert_eq!(s.clean(FAILED), FAILED);
+    assert_eq!(s.clean(&body()[0]), "<private-key>");
+    for _ in 0..MAX_PEM_GAP {
+        assert!(s.in_private_key());
+        assert_eq!(s.clean(FAILED), FAILED);
+    }
+    assert!(!s.in_private_key());
+    assert_eq!(s.clean("restarted"), "restarted");
+}
+
+#[test]
+fn address_numbers_are_shared_by_writers() {
+    let mut s = Scrubber::new();
+    assert_eq!(s.scrub_stream("a", "from 192.0.2.1").text, "from <ip4:1>");
+    assert_eq!(s.scrub_stream("b", "from 192.0.2.2").text, "from <ip4:2>");
+    assert_eq!(s.scrub_stream("b", "from 192.0.2.1").text, "from <ip4:1>");
+}
+
+#[test]
+fn a_forgotten_writer_does_not_leak_the_rest_of_its_key() {
+    let mut s = Scrubber::new();
+    for i in 0..=MAX_STREAMS {
+        s.scrub_stream(&format!("unit-{i}"), &marker("BEGIN"));
+    }
+    // unit-0 was heard longest ago and has been forgotten.
+    for line in body() {
+        assert_eq!(
+            s.scrub_stream("unit-0", &line).text,
+            "<private-key>",
+            "{line}"
+        );
+    }
+    assert_eq!(s.scrub_stream("unit-0", FAILED).text, FAILED);
+}

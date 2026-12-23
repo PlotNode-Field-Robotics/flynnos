@@ -18,7 +18,11 @@
 //!    to the end of the text when the block is cut off). The scrubber
 //!    remembers an open block across calls, so a caller that scrubs **line
 //!    by line** gets the BEGIN line, every body line and the END line
-//!    redacted (see [`Scrubber`]);
+//!    redacted (see [`Scrubber`]). Inside an open block only lines shaped
+//!    like key body are redacted; other lines are scrubbed as usual, and
+//!    [`MAX_PEM_GAP`] of them in a row end the block (FT-1561). A caller
+//!    with several writers names each one ([`Scrubber::scrub_stream`]), so
+//!    that one writer's open block or split secret is not another's;
 //! 3. credentials in URLs (`scheme://user:pass@`, `scheme://:pass@`; the
 //!    password may hold `/`, but `host:8443/path@x` is a port and path),
 //!    `user:pass@host.domain` with no scheme (pip, cargo and scp style), and
@@ -58,6 +62,12 @@
 //!    in this group or in 5 removed, of 12 or more characters, goes from the
 //!    rest of the line too: `"secret":"X"` and then `"header":"X"`, or
 //!    `WebSocket X ... session token X` (FT-1340, FT-1352);
+//!    A password-type key (`password`, `secret`, `pass`, `pw`, `psk`,
+//!    `passcode` and names ending in them) loses a bare value up to the next
+//!    white space, so `,;&}` inside it leave no tail; a quoted key (JSON)
+//!    and a URL query keep the next field (FT-1568). A `Cookie:` or
+//!    `Set-Cookie:` value goes whole. A key that is exactly `pass` keeps a
+//!    counter or a status word (`pass=12`, `first pass: ok`) (FT-1560);
 //! 7. e-mail addresses;
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
@@ -169,6 +179,18 @@ impl Default for ScrubConfig {
 /// lines; past this the block is taken as lost and normal scrubbing
 /// resumes (the body lines still go through every other rule).
 pub const MAX_PEM_LINES: u32 = 512;
+
+/// Lines in a row that are not shaped like key body after which an
+/// unterminated private key block is taken as over.
+pub const MAX_PEM_GAP: u8 = 8;
+
+/// Most writers whose state is kept at once ([`Scrubber::scrub_stream`]).
+/// Only a writer with something open (a key block, a split secret) takes a
+/// slot.
+pub const MAX_STREAMS: usize = 64;
+
+/// Most bytes of a writer's name that are kept.
+const MAX_STREAM_NAME: usize = 256;
 
 /// How deep decoding nests: a run is decoded (percent, base64, hex, JSON
 /// escapes, look-alikes) and the result scrubbed, which may decode again,
@@ -285,6 +307,8 @@ struct Patterns {
     authorization: Regex,
     auth_header: Regex,
     key_value: Regex,
+    led_value: Regex,
+    cookie: Regex,
     flag_value: Regex,
     prose: Regex,
     run: Regex,
@@ -403,6 +427,15 @@ fn patterns() -> &'static Patterns {
             key_value: r(&format!(
                 r#"(?i)([a-z0-9_][a-z0-9_.\-]{{0,127}})(\\*["']?[ \t]*[:=][ \t]*){value}"#
             )),
+            // A value that opens with a delimiter (`password=;x`), which
+            // `value` above cannot start at.
+            led_value: r(
+                r#"(?i)([a-z0-9_][a-z0-9_.\-]{0,127})(\\*["']?[ \t]*[:=][ \t]*)([,;&}][^\s"']{1,256})"#,
+            ),
+            // `Cookie:` and `Set-Cookie:`, up to the value.
+            cookie: r(
+                r#"(?i)(?:^|[^a-z0-9_.\-])(?:set-)?cookie(\\*["']?[ \t]*:[ \t]*)"#,
+            ),
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
@@ -483,21 +516,103 @@ fn patterns() -> &'static Patterns {
 /// (`<private-key>`) up to and including the `-----END ...-----` line, so a
 /// caller that scrubs a log line by line never leaks the body of a key.
 /// The state ends at the END marker, or after [`MAX_PEM_LINES`] calls as a
-/// guard against a block that never ends. Use one `Scrubber` per log
-/// stream, so a key opened in one stream cannot swallow lines of another.
+/// guard against a block that never ends, and only lines shaped like key
+/// body are redacted meanwhile. Name each log stream
+/// ([`Scrubber::scrub_stream`]) or use one `Scrubber` for each, so a key
+/// opened in one stream cannot swallow lines of another.
 #[derive(Debug, Clone, Default)]
 pub struct Scrubber {
     config: ScrubConfig,
     v4: BTreeMap<String, usize>,
     v6: BTreeMap<String, usize>,
-    /// Lines scrubbed since an unterminated private key block opened;
-    /// `None` when outside one.
-    pem: Option<u32>,
+    /// The unterminated private key block, `None` when outside one.
+    pem: Option<Pem>,
     /// The last line ended inside a secret; the next line's start is
     /// its rest (see the module docs).
     carry: Option<Carry>,
     /// Token ends carried between lines (see [`Join`]).
     join: Join,
+    /// The state of named writers, and when each was last heard.
+    streams: BTreeMap<String, (u64, Stream)>,
+    tick: u64,
+    /// A writer was forgotten while its key block was open: from then on a
+    /// writer with no state starts inside a block, so the rest of that key
+    /// is still hidden.
+    lost_pem: bool,
+}
+
+/// An unterminated private key block.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pem {
+    /// Lines since it opened.
+    lines: u32,
+    /// Lines in a row that were not shaped like key body.
+    gap: u8,
+}
+
+/// What is carried from one line of a writer to its next.
+#[derive(Debug, Clone, Default)]
+struct Stream {
+    pem: Option<Pem>,
+    carry: Option<Carry>,
+    join: Join,
+}
+
+impl Stream {
+    /// Is there anything worth remembering?
+    fn open(&self) -> bool {
+        self.pem.is_some()
+            || self.carry.is_some()
+            || !self.join.tail.is_empty()
+            || self.join.aws > 0
+    }
+}
+
+/// The name of a writer, cut to [`MAX_STREAM_NAME`] bytes.
+fn stream_name(name: &str) -> &str {
+    let mut end = name.len().min(MAX_STREAM_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// Could this line be part of a private key's PEM or armor body? Used only
+/// inside an open block, so it leans towards yes.
+fn key_body_line(line: &str) -> bool {
+    const HEADERS: &[&str] = &[
+        "Proc-Type:",
+        "DEK-Info:",
+        "Version:",
+        "Comment:",
+        "MessageID:",
+        "Hash:",
+        "Charset:",
+    ];
+    let line = line.replace("\\n", " ").replace("\\r", " ");
+    let line = line.trim();
+    if line.is_empty() || HEADERS.iter().any(|h| line.starts_with(h)) {
+        return true;
+    }
+    let base64 = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+    if line.split(|c| !base64(c)).any(|run| run.len() >= 32) {
+        return true;
+    }
+    // A short last line, bare or behind a prefix.
+    let mut words = line.split_whitespace().rev();
+    let last = words
+        .next()
+        .unwrap_or("")
+        .trim_matches(['"', '\'', '`', ',', '|']);
+    if last.is_empty() || !last.chars().all(base64) {
+        return false;
+    }
+    words.next().is_none()
+        || last.ends_with('=')
+        || last.len() >= 16
+        || last.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+        || (last.bytes().any(|b| b.is_ascii_digit())
+            && last.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 /// What the scrubber remembers of the lines before, to catch a bare token
@@ -631,6 +746,71 @@ impl Scrubber {
             pem: None,
             carry: None,
             join: Join::default(),
+            streams: BTreeMap::new(),
+            tick: 0,
+            lost_pem: false,
+        }
+    }
+
+    /// Scrub the next line of the writer `name` (a unit, a container). Its
+    /// open key block and split secrets are its own; address numbers are
+    /// shared by all writers. At most [`MAX_STREAMS`] writers with something
+    /// open are remembered; past that the one heard longest ago is
+    /// forgotten, one with no key block open first. When every slot holds a
+    /// block, forgetting one makes every writer with no state start inside a
+    /// block, so the rest of that key stays hidden.
+    pub fn scrub_stream(&mut self, name: &str, input: &str) -> Scrubbed {
+        let name = stream_name(name);
+        let mut state = match self.streams.remove(name) {
+            Some((_, state)) => state,
+            None => Stream {
+                pem: self.lost_pem.then(Pem::default),
+                ..Stream::default()
+            },
+        };
+        self.swap_stream(&mut state);
+        let out = self.scrub(input);
+        self.swap_stream(&mut state);
+        if state.open() {
+            if self.streams.len() >= MAX_STREAMS {
+                self.forget_one();
+            }
+            self.tick += 1;
+            self.streams.insert(name.to_string(), (self.tick, state));
+        }
+        out
+    }
+
+    /// Scrub a value that belongs to a line of the writer `name` but is not
+    /// one of its lines (a structured field): it neither continues nor
+    /// changes what the writer has open.
+    pub fn scrub_field(&mut self, name: &str, input: &str) -> Scrubbed {
+        let mut state = Stream::default();
+        if let Some((_, s)) = self.streams.get(stream_name(name)) {
+            state.join.aws = s.join.aws;
+        }
+        self.swap_stream(&mut state);
+        let out = self.scrub(input);
+        self.swap_stream(&mut state);
+        out
+    }
+
+    fn swap_stream(&mut self, state: &mut Stream) {
+        std::mem::swap(&mut self.pem, &mut state.pem);
+        std::mem::swap(&mut self.carry, &mut state.carry);
+        std::mem::swap(&mut self.join, &mut state.join);
+    }
+
+    fn forget_one(&mut self) {
+        let oldest = self
+            .streams
+            .iter()
+            .min_by_key(|(_, (tick, s))| (s.pem.is_some(), *tick))
+            .map(|(name, _)| name.clone());
+        if let Some(name) = oldest
+            && let Some((_, state)) = self.streams.remove(&name)
+        {
+            self.lost_pem |= state.pem.is_some();
         }
     }
 
@@ -701,6 +881,9 @@ impl Scrubber {
                 .collect();
         }
 
+        // Judged before a carried secret changes the line.
+        let body_shaped = self.pem.is_some() && key_body_line(&s);
+
         // The rest of a secret cut at the end of the line before.
         match self.carry.take() {
             Some(Carry::Value) => {
@@ -764,6 +947,9 @@ impl Scrubber {
                 pem: None,
                 carry: None,
                 join: Join::default(),
+                streams: BTreeMap::new(),
+                tick: 0,
+                lost_pem: false,
             };
             // The whole line folded first: a look-alike secret may span
             // spaces (`-----BEGIN PRIVАTE KEY-----`).
@@ -816,19 +1002,25 @@ impl Scrubber {
 
         // 2. private key blocks: the rest of one opened on an earlier call,
         // then closed blocks, then one cut off (which stays open).
-        if let Some(lines) = self.pem {
+        if let Some(mut pem) = self.pem {
             match p.private_key_end.find(&s) {
                 Some(end) => {
                     s = format!("<private-key>{}", &s[end.end()..]);
                     self.pem = None;
+                    red.add("private_key", 1);
                 }
                 None => {
-                    s = "<private-key>".to_string();
-                    let lines = lines.saturating_add(1);
-                    self.pem = (lines < MAX_PEM_LINES).then_some(lines);
+                    pem.lines = pem.lines.saturating_add(1);
+                    if body_shaped {
+                        s = "<private-key>".to_string();
+                        pem.gap = 0;
+                        red.add("private_key", 1);
+                    } else {
+                        pem.gap = pem.gap.saturating_add(1);
+                    }
+                    self.pem = (pem.lines < MAX_PEM_LINES && pem.gap < MAX_PEM_GAP).then_some(pem);
                 }
             }
-            red.add("private_key", 1);
         }
         s = replace_count(&p.private_key, &s, "<private-key>", "private_key", &mut red);
         if p.private_key_open.is_match(&s) {
@@ -839,10 +1031,10 @@ impl Scrubber {
                 "private_key",
                 &mut red,
             );
-            self.pem = Some(0);
+            self.pem = Some(Pem::default());
         }
         if fold_opened_pem {
-            self.pem = Some(0);
+            self.pem = Some(Pem::default());
         }
 
         // Values removed by a secret rule on this line, so the same text
@@ -1074,8 +1266,10 @@ impl Scrubber {
             .into_owned();
         red.add("auth_header", n + n2);
 
-        // 6. secret key = value pairs (keep the key), then `--flag value`.
+        // 6. whole cookie headers, then secret key = value pairs (keep the
+        // key), then `--flag value`.
         let mut n = 0u32;
+        s = cut_cookies(p, &s, &mut n);
         s = scan(&p.key_value, &s, |c| {
             let (Some(m), Some(key), Some(sep), Some(val)) =
                 (c.get(0), c.get(1), c.get(2), c.get(3))
@@ -1114,7 +1308,19 @@ impl Scrubber {
             let secret = secret_name(key.as_str())
                 || (flag_key && flag_secret(key.as_str()))
                 || env_key_value(key.as_str(), val.as_str());
-            if !secret || is_placeholder(unquote(val.as_str())) {
+            // A password's bare value goes up to white space.
+            let bare = quote_lead(val.as_str()).is_none();
+            let whole_end = (secret && bare && password_name(key.as_str()))
+                .then(|| password_end(&s, key.start(), sep.as_str(), val.start()))
+                .flatten()
+                .map_or(val.end(), |end| end.max(val.end()));
+            let whole = &s[val.start()..whole_end];
+            let done = if whole_end > val.end() {
+                is_placeholder(whole.trim_end_matches([',', ';', '.', ')', ']', '}']))
+            } else {
+                is_placeholder(unquote(val.as_str()))
+            };
+            if !secret || done || plain_pass(&s[..key.start()], key.as_str(), whole) {
                 // Not a secret. The value may itself start a pair
                 // (`msg: password=...`), so look again from it when it
                 // holds a separator; otherwise skip past it.
@@ -1148,7 +1354,7 @@ impl Scrubber {
             // `token='abc = x`: a quote that is never closed takes the rest
             // of the line. What follows is part of the secret, never the
             // name of the next pair (FT-1292).
-            remember(&mut seen, unquote(val.as_str()));
+            remember(&mut seen, unquote(whole));
             if let Some(end) = unclosed_quote_end(&s, val.as_str(), val.end()) {
                 return Scan::ReplaceTo(
                     format!(
@@ -1164,7 +1370,10 @@ impl Scrubber {
             // ends the pattern's value; the quoted value goes with it
             // (FT-1231).
             if let Some(end) = nested_end(&s, val.as_str(), val.end()) {
-                return Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end);
+                return Scan::ReplaceTo(
+                    format!("{}{}<secret>", key.as_str(), sep.as_str()),
+                    end.max(whole_end),
+                );
             }
             Scan::ReplaceTo(
                 format!(
@@ -1173,9 +1382,10 @@ impl Scrubber {
                     sep.as_str(),
                     redact_value(val.as_str())
                 ),
-                value_end(&s, val.end(), val.as_str()),
+                value_end(&s, val.end(), val.as_str()).max(whole_end),
             )
         });
+        s = cut_led(p, &s, &mut n, &mut seen);
         s = cut_flags(p, &s, &mut n, &mut seen);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
@@ -1400,7 +1610,7 @@ impl Scrubber {
         // Does the line end inside a secret? Only for a caller's line, and
         // not when the input was cut (the rest of it is gone, not on the
         // next line).
-        self.carry = if depth == 0 && truncated_bytes == 0 && self.pem.is_none() {
+        self.carry = if depth == 0 && truncated_bytes == 0 {
             ends_in_secret(&s)
         } else {
             None
@@ -1568,6 +1778,172 @@ fn is_placeholder(s: &str) -> bool {
     patterns().placeholder.is_match(s)
 }
 
+/// Where a password's bare value starting at `at` ends: at white space.
+/// `None` after a quoted key (`"password":123,`), where the next JSON field
+/// stays. In a URL query it ends at `&` or `#`, and inside a quoted string
+/// at the quote that closes the string.
+fn password_end(s: &str, key_start: usize, sep: &str, at: usize) -> Option<usize> {
+    if sep.trim_start_matches('\\').starts_with(['"', '\'']) && sep.contains(':') {
+        return None;
+    }
+    let before = &s[..key_start];
+    let query = before.ends_with(['?', '&']);
+    Some(line_end(s, before, at, |c| {
+        c.is_whitespace() || (query && "&#\"'".contains(c))
+    }))
+}
+
+/// The first place at or after `at` where `stop` holds, a line ends, or a
+/// quoted string opened in `before` closes.
+fn line_end(s: &str, before: &str, at: usize, stop: impl Fn(char) -> bool) -> usize {
+    let open = |q: char| before.matches(q).count() % 2 == 1;
+    let (double, single) = (open('"'), open('\''));
+    let boundary = |c: char| c.is_whitespace() || ",}]):;|&>".contains(c);
+    let rest = &s[at..];
+    let mut slashes = None;
+    for (i, c) in rest.char_indices() {
+        if c == '\n' || c == '\r' || stop(c) {
+            return at + i;
+        }
+        if ((c == '"' && double) || (c == '\'' && single))
+            && rest[i + 1..].chars().next().is_none_or(boundary)
+        {
+            return at + slashes.unwrap_or(i);
+        }
+        slashes = (c == '\\').then(|| slashes.unwrap_or(i));
+    }
+    s.len()
+}
+
+/// A password-type value that opens with `,`, `;`, `&` or `}`.
+fn cut_led(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+    scan(&p.led_value, s, |c| {
+        let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
+        else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        // `?password=&user=x` is an empty value in a query.
+        let next_field = val.as_str().starts_with('&') && s[..key.start()].ends_with(['?', '&']);
+        if next_field || !password_name(key.as_str()) {
+            return Scan::Resume(val.start().max(m.start() + 1));
+        }
+        let Some(end) = password_end(s, key.start(), sep.as_str(), val.start()) else {
+            return Scan::Resume(val.start());
+        };
+        *n += 1;
+        remember(seen, &s[val.start()..end]);
+        Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end)
+    })
+}
+
+/// The whole value of a `Cookie:` or `Set-Cookie:` header: every pair and
+/// attribute, to the end of the line or of the quoted string the header is
+/// in. A quoted value is left to the key/value rule, which takes it whole.
+fn cut_cookies(p: &Patterns, s: &str, n: &mut u32) -> String {
+    scan(&p.cookie, s, |c| {
+        let (Some(m), Some(sep)) = (c.get(0), c.get(1)) else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        let at = m.end();
+        let rest = &s[at..];
+        let head = &s[m.start()..at];
+        // A list of cookies, as a header map prints it.
+        if rest.starts_with('[') {
+            let line = &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())];
+            let close = line.rfind(']');
+            let inner = &line[1..close.unwrap_or(line.len())];
+            if !inner.contains('=') {
+                return Scan::Resume(at);
+            }
+            *n += 1;
+            return Scan::ReplaceTo(format!("{head}[<secret>"), at + close.unwrap_or(line.len()));
+        }
+        let json = sep
+            .as_str()
+            .trim_start_matches('\\')
+            .starts_with(['"', '\'']);
+        if json || rest.starts_with(['"', '\'', '\\']) {
+            return Scan::Resume(at);
+        }
+        let end = line_end(s, &s[..sep.start()], at, |_| false);
+        // A cookie is `name=value`; `cookie: not found` is prose.
+        if !s[at..end].contains('=') {
+            return Scan::Resume(at);
+        }
+        *n += 1;
+        Scan::ReplaceTo(format!("{head}<secret>"), end)
+    })
+}
+
+/// Is the value of a key named just `pass` a counter or a status word
+/// (`pass=12`, `first pass: ok`, `--- PASS: TestName`)? Only the bare name:
+/// `db_pass=12` is a password.
+fn plain_pass(before: &str, name: &str, val: &str) -> bool {
+    if !name.eq_ignore_ascii_case("pass") {
+        return false;
+    }
+    if name == "PASS" && before.ends_with("--- ") {
+        return true;
+    }
+    let v = unquote(val).trim_end_matches([',', ';', '.', ':', ')', ']', '}', '%']);
+    let count = |n: &str| (1..=6).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    let (a, b) = v.split_once('/').unwrap_or((v, "0"));
+    (count(a) && count(b))
+        || [
+            "ok",
+            "okay",
+            "done",
+            "true",
+            "false",
+            "yes",
+            "no",
+            "none",
+            "null",
+            "fail",
+            "failed",
+            "passed",
+            "skipped",
+            "success",
+            "error",
+            "running",
+            "complete",
+            "completed",
+        ]
+        .iter()
+        .any(|w| v.eq_ignore_ascii_case(w))
+}
+
+/// Does the key name say its value is a password or a shared secret, which
+/// may hold any punctuation?
+fn password_name(name: &str) -> bool {
+    const WORDS: &[&str] = &["password", "passwd", "passphrase", "passcode", "secret"];
+    let parts = name_parts(name);
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    SHORT_PASSWORDS.contains(&last.as_str())
+        || WORDS.iter().any(|w| last.ends_with(w))
+        || (last == "key" && parts.len() >= 2 && parts[parts.len() - 2] == "secret")
+        || last.ends_with("secretkey")
+}
+
+/// Short password names, matched only as a whole name part (`db_pass`, not
+/// `bypass` or `compass`), and the usual run-together ones.
+const SHORT_PASSWORDS: &[&str] = &[
+    "pwd",
+    "pass",
+    "pw",
+    "psk",
+    "dbpass",
+    "dbpw",
+    "rootpass",
+    "userpass",
+    "adminpass",
+    "smtppass",
+    "wifipass",
+    "wifipsk",
+];
+
 /// `--password x`, `--auth-token x`: the value of a secret flag goes, the
 /// flag stays. Run twice: once in front of the other rules (a rule that
 /// takes the flag name for a value, like `Basic --auth-token`, would
@@ -1602,7 +1978,10 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
         let short = dash.as_str() == "-"
             && name.as_str() == "p"
             && spaced_at.is_some_and(|at| at < m.start());
-        if !(short || flag_secret(name.as_str())) || is_placeholder(unquote(val.as_str())) {
+        if !(short || flag_secret(name.as_str()))
+            || is_placeholder(unquote(val.as_str()))
+            || plain_pass(&s[..name.start()], name.as_str(), val.as_str())
+        {
             return Scan::Resume(dash.start().max(m.start() + 1));
         }
         *n += 1;
@@ -1939,6 +2318,7 @@ const SECRET_PARTS: &[&str] = &[
     "accesskey",
     "secretkey",
     "clientsecret",
+    "passcode",
 ];
 
 /// Two last name parts that together mark a secret (`api_key`, `clientSecret`).
@@ -1964,6 +2344,7 @@ const SECRET_SUFFIXES: &[&str] = &[
     "privatekey",
     "secretkey",
     "sessionid",
+    "passcode",
 ];
 
 /// Split a key name into lower-case parts at `_`, `-`, `.` and camelCase
@@ -2002,7 +2383,7 @@ fn secret_name(name: &str) -> bool {
     let Some(last) = parts.last() else {
         return false;
     };
-    if SECRET_PARTS.contains(&last.as_str()) {
+    if SECRET_PARTS.contains(&last.as_str()) || SHORT_PASSWORDS.contains(&last.as_str()) {
         return true;
     }
     if parts.len() >= 2 {
