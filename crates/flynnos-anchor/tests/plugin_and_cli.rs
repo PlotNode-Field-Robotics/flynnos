@@ -170,7 +170,10 @@ fn missing_binary_is_said_out_loud_and_never_blocks() {
 fn run_script_hands_the_event_to_the_binary_in_the_plugin_bin_folder() {
     let dir = std::env::temp_dir().join(format!("flynnos-anchor-root-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    std::fs::copy(BIN, dir.join("bin/flynnos-anchor")).unwrap();
+    // A link, never a copy: while a copy is open for writing, a child forked
+    // by another test thread holds that handle too, and running the copy then
+    // fails with "Text file busy".
+    std::os::unix::fs::symlink(BIN, dir.join("bin/flynnos-anchor")).unwrap();
     let script = format!(
         "{}/../../plugins/flynnos-anchor/hooks/run.sh",
         env!("CARGO_MANIFEST_DIR")
