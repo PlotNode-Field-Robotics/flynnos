@@ -238,6 +238,14 @@ if [ "$pikvm" -eq 1 ]; then
   install -m 0644 "$sysusers_src" /etc/sysusers.d/tentacle.conf
 fi
 
+# FT-1377: a hand-made SMART drop-in left 0600 makes systemd warn "marked
+# world-inaccessible" at every reload. It holds only groups and capabilities
+# (tentacle-smart.conf), no secret: systemd's usual mode.
+smart_dropin=$UNIT_DIR/tentacle.service.d/smart.conf
+if [ -f "$smart_dropin" ] && [ ! -L "$smart_dropin" ]; then
+  chmod 0644 "$smart_dropin"
+fi
+
 # ---- 4. The tentacle user. ----
 if ! id tentacle > /dev/null 2>&1; then
   if [ "$pikvm" -eq 1 ]; then

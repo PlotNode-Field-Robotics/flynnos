@@ -30,9 +30,23 @@
 //! [`level_word`]) and, with no level, as info. The line that is forwarded
 //! keeps its own severity; only the drop decision looks at the real level.
 //! Real warnings and errors, and anything in [`NEVER_DROP`], still pass.
+//!
+//! A few routine shapes are not in the lists (FT-1377), and are on in the
+//! agent's filter ([`Quiet::with_routine_shapes`]): "Consumed ... CPU time",
+//! the "Starting" line of a `systemd-run` unit (its "Started" line stays, it
+//! names the command), a user manager's start-up and shutdown lines, and
+//! "x: Deactivated successfully." of a unit that is meant to end: a scope, a
+//! `run-p*-i*` unit, a oneshot or a job a timer starts. For any other
+//! service that line may be the only record that it stopped, so it stays,
+//! and so does everything about the fleet updater, which Kora reads.
+
+use std::sync::Arc;
 
 use super::journal::level_word;
+use super::systemd::UnitInventory;
+use crate::update_quiet::TimerJobs;
 use kora_core::glob::matches;
+use kora_core::planner::{FLEET_UNIT, transient_unit};
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 
@@ -132,6 +146,49 @@ pub fn default_lines() -> Vec<QuietLine> {
         QuietLine::new("sshd*", "Disconnected from user *"),
         QuietLine::new("sshd*", "pam_unix(sshd:session): session opened for user *"),
         QuietLine::new("sshd*", "pam_unix(sshd:session): session closed for user *"),
+        // sudo to root: the COMMAND= line of the same call says what ran.
+        QuietLine::new(
+            "sudo",
+            "pam_unix(sudo:session): session opened for user root(uid=0) by *",
+        ),
+        QuietLine::new(
+            "sudo",
+            "pam_unix(sudo:session): session opened for user root by *",
+        ),
+        QuietLine::new(
+            "sudo",
+            "pam_unix(sudo:session): session closed for user root",
+        ),
+        // The session of a user's own systemd manager, one per login.
+        QuietLine::new(
+            "(systemd)",
+            "pam_unix(systemd-user:session): session opened for user *",
+        ),
+        QuietLine::new(
+            "systemd",
+            "pam_unix(systemd-user:session): session opened for user *",
+        ),
+        QuietLine::new(
+            "(sd-pam)",
+            "pam_unix(systemd-user:session): session closed for user *",
+        ),
+        QuietLine::new(
+            "systemd",
+            "pam_unix(systemd-user:session): session closed for user *",
+        ),
+        // cron's session around a job: the CMD line says what ran.
+        QuietLine::new("CRON", "pam_unix(cron:session): session opened for user *"),
+        QuietLine::new("CRON", "pam_unix(cron:session): session closed for user *"),
+        // BlueZ's media proxy, started at every login: what it found and
+        // lost. Its errors are other texts and stay.
+        QuietLine::new("mpris-proxy", "Bluetooth * found"),
+        QuietLine::new("mpris-proxy", "Bluetooth * removed"),
+        QuietLine::new("mpris-proxy", "Bluetooth * ignored"),
+        QuietLine::new("mpris-proxy", "org.bluez appeared"),
+        QuietLine::new("mpris-proxy", "org.bluez disappeared"),
+        QuietLine::new("mpris-proxy", "player * at * found"),
+        QuietLine::new("mpris-proxy", "player * at * disappear"),
+        QuietLine::new("mpris-proxy", "Player * created"),
     ]
 }
 
@@ -144,6 +201,9 @@ pub struct Quiet {
     ssh_sources: Vec<String>,
     warn_only_apps: Vec<String>,
     ha_app: bool,
+    routine_shapes: bool,
+    timer_jobs: Option<Arc<TimerJobs>>,
+    inventory: Option<UnitInventory>,
 }
 
 /// Routine Home Assistant Supervisor lines (identifier `hassio_supervisor`),
@@ -231,6 +291,97 @@ fn ssh_ended_from(msg: &str, src: &str) -> bool {
     })
 }
 
+/// `msg` without the `unit: ` systemd puts in front of it.
+fn after_unit<'a>(msg: &'a str, unit: &str) -> &'a str {
+    msg.strip_prefix(unit)
+        .and_then(|m| m.strip_prefix(": "))
+        .unwrap_or(msg)
+}
+
+/// A unit `systemd-run` made: `run-p<pid>-i<id>.service`.
+fn is_run_unit(unit: &str) -> bool {
+    unit.starts_with("run-p")
+        && unit.contains("-i")
+        && unit.ends_with(".service")
+        && transient_unit(unit)
+}
+
+/// A routine lifecycle line of a unit (FT-1377): what CPU it used, the
+/// "Starting" of a `systemd-run` unit, and the clean end of a unit that is
+/// `meant_to_end`. A failed unit, a failed result and a restart loop are
+/// other texts. The fleet updater's lines stay: Kora closes its incidents on
+/// them.
+fn is_routine_unit_line(unit: &str, msg: &str, meant_to_end: bool) -> bool {
+    if unit == FLEET_UNIT {
+        return false;
+    }
+    let msg = after_unit(msg, unit);
+    let service_or_scope = unit.ends_with(".service") || unit.ends_with(".scope");
+    (service_or_scope && msg.starts_with("Consumed ") && msg.contains(" CPU time"))
+        || (meant_to_end && msg == "Deactivated successfully.")
+        || (is_run_unit(unit) && msg.starts_with("Starting "))
+}
+
+/// What a user's own systemd manager says around every login and logout
+/// (FT-1377). Its start-up lines carry no `USER_UNIT`, so they arrive as
+/// lines of `user@<uid>.service`.
+fn is_user_manager_routine(e: &Event, msg: &str) -> bool {
+    let field = |k: &str| e.fields.get(k).map(String::as_str);
+    if field("identifier") != Some("systemd") || field("pid").is_none_or(|p| p == "1") {
+        return false;
+    }
+    let unit = e.unit.as_deref().unwrap_or("");
+    let user_manager = match e.source {
+        Source::Systemd => field("unit_scope").is_some_and(|s| s.starts_with("user:")),
+        Source::Journal => unit.starts_with("user@") && unit.ends_with(".service"),
+        _ => false,
+    };
+    if !user_manager {
+        return false;
+    }
+    let msg = after_unit(msg, unit);
+    matches!(
+        msg,
+        "Queued start job for default target default.target."
+            | "Activating special unit exit.target..."
+            | "Created slice session.slice - User Core Session Slice."
+            | "Removed slice session.slice - User Core Session Slice."
+            | "Created slice User Core Session Slice."
+            | "Removed slice User Core Session Slice."
+    ) || msg
+        .strip_prefix("Startup finished in ")
+        .and_then(|r| r.strip_suffix('.'))
+        .is_some_and(|t| !t.is_empty() && !t.contains([':', ';']))
+}
+
+/// A line a Home Assistant app container wrote that names itself routine,
+/// whatever stream level Docker gave it (FT-1432): the SSH add-on's accepted
+/// logins and clean disconnects, and s6-overlay's `s6-rc: info:` lines. A
+/// failed or refused login and s6's warnings are other texts.
+pub fn ha_line_is_info(identifier: &str, message: &str) -> bool {
+    let plain = super::journal::strip_ansi(message);
+    let msg = plain.trim_end_matches(TRAILING);
+    if msg.starts_with("s6-rc: info: ") {
+        return HA_CONTAINER_IDENTIFIERS
+            .iter()
+            .any(|g| matches(g, identifier));
+    }
+    if !HA_SSH_IDENTIFIERS.contains(&identifier) {
+        return false;
+    }
+    let disconnected_user = matches("Disconnected from user * port *", msg)
+        && msg.ends_with(|c: char| c.is_ascii_digit());
+    disconnected_user
+        || [
+            "Accepted publickey for * from * port * ssh2*",
+            "Accepted password for * from * port * ssh2",
+            "Accepted keyboard-interactive/pam for * from * port * ssh2",
+            "Received disconnect from * port *:11: disconnected by user",
+        ]
+        .iter()
+        .any(|g| matches(g, msg))
+}
+
 impl Quiet {
     /// The filter the agent runs: the journal section's lists, its quiet
     /// options, and the HA app rules when the platform is `ha_app`. The
@@ -252,6 +403,7 @@ impl Quiet {
         .with_ha_app(ha_app)
         .with_ssh_sources(j.quiet_ssh_sources.clone())
         .with_warn_only_apps(j.warn_only_apps.clone())
+        .with_routine_shapes(true)
     }
 
     /// One line for the startup log: whether the HA app rules are on and
@@ -274,7 +426,40 @@ impl Quiet {
             ssh_sources: Vec::new(),
             warn_only_apps: Vec::new(),
             ha_app: false,
+            routine_shapes: false,
+            timer_jobs: None,
+            inventory: None,
         }
+    }
+
+    /// Learn which services a timer starts, from the unit files.
+    pub fn with_timer_jobs(mut self, jobs: TimerJobs) -> Quiet {
+        self.timer_jobs = Some(Arc::new(jobs));
+        self
+    }
+
+    /// Learn which services are oneshot, from the systemd collector.
+    pub fn with_inventory(mut self, inventory: UnitInventory) -> Quiet {
+        self.inventory = Some(inventory);
+        self
+    }
+
+    /// Is `unit` one that is meant to end? Unknown is no.
+    fn is_meant_to_end(&self, e: &Event, unit: &str) -> bool {
+        if unit.ends_with(".scope") || is_run_unit(unit) {
+            return true;
+        }
+        // the timers and oneshots known are the system's, not a user's
+        e.fields.get("unit_scope").map(String::as_str) == Some("system")
+            && unit.ends_with(".service")
+            && (self.timer_jobs.as_ref().is_some_and(|j| j.is_job(unit))
+                || self.inventory.as_ref().is_some_and(|i| i.is_oneshot(unit)))
+    }
+
+    /// Also drop the fixed routine shapes of the module text (FT-1377).
+    pub fn with_routine_shapes(mut self, on: bool) -> Quiet {
+        self.routine_shapes = on;
+        self
     }
 
     /// Forward only warnings and worse from these apps (globs on the
@@ -401,6 +586,9 @@ impl Quiet {
             || (self.is_warn_only_app(e) && !e.fields.contains_key("level_guess"))
             || Self::is_ha_supervisor_routine(e, msg)
             || self.is_own_app_routine(e, msg)
+            // before the never-drop words: the session slice is called
+            // "User Core Session Slice"
+            || (self.routine_shapes && self.user_managers && is_user_manager_routine(e, msg))
         {
             return true;
         }
@@ -411,6 +599,13 @@ impl Quiet {
         let user_manager = self.user_managers
             && e.fields.get("identifier").map(String::as_str) == Some("systemd")
             && e.fields.get("pid").is_some_and(|p| p != "1");
+        if self.routine_shapes
+            && e.source == Source::Systemd
+            && let Some(unit) = e.unit.as_deref()
+            && is_routine_unit_line(unit, msg, self.is_meant_to_end(e, unit))
+        {
+            return true;
+        }
         if e.source == Source::Systemd
             && let Some(unit) = e.unit.as_deref()
             && (user_manager || self.units.iter().any(|g| matches(g, unit)))

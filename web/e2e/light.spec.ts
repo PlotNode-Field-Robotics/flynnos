@@ -82,7 +82,7 @@ test('the count is the real count: questions waiting plus machines that need a l
   await mockApi(page, state);
   await page.goto('/');
   await expect(page).toHaveTitle('(2) FlynnOS');
-  await expect(page.getByTestId('the-line')).toContainText('1 device is down.');
+  await expect(page.getByTestId('the-line')).toContainText('1 watched address is down: Synthetic router.');
   // what waits on Flynn is under Notifications, not in the Line (FT-541 audit 2)
   await expect(page.getByTestId('the-line')).not.toContainText('waiting on you');
 });

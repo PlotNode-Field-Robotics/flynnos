@@ -522,8 +522,9 @@ pub const SHOW_BUDGET: usize = 1024 * 1024;
 /// not UTF-8 text of at most 1 MiB is marked refused, never passed over),
 /// the front matter checked against the procedure's name, and every
 /// front-matter key, `allowed-tools` flagged. With `path`, that one file's
-/// text in full and the others listed. Shown whatever the state, so a
-/// proposal can be read.
+/// text in full and the others listed, still read and checked, so a hidden
+/// character in any of them is flagged (FT-1797). Shown whatever the state,
+/// so a proposal can be read.
 pub fn show_procedure(
     view: &flynnos_items::model::View,
     schema: &dyn flynnos_items::Schema,
@@ -567,8 +568,6 @@ pub fn show_procedure(
         if x.size > cap {
             row["kind"] = json!("refused");
             row["problem"] = json!(format!("it is {} bytes; a file is at most {cap}", x.size));
-        } else if !wanted && !skill {
-            row["kind"] = json!("listed");
         } else {
             match crate::blobs::read_stored(blob_dir, &x.sha256, cap) {
                 Err(e) => {
@@ -586,14 +585,20 @@ pub fn show_procedure(
                             if skill {
                                 front = front_matter(t, &m.name);
                             }
-                            row["kind"] = json!("text");
                             if let Err(e) = checked {
                                 row["problem"] = json!(e);
                             }
-                            if wanted && t.len() <= left {
+                            // said on the row: its text may not be in the reply
+                            if procedure::text_ok(t).is_err() {
+                                row["hidden"] = json!(true);
+                            }
+                            if !wanted {
+                                row["kind"] = json!("listed");
+                            } else if t.len() <= left {
                                 left -= t.len();
+                                row["kind"] = json!("text");
                                 row["text"] = json!(t);
-                            } else if wanted {
+                            } else {
                                 row["kind"] = json!("not_shown");
                             }
                         }

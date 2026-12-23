@@ -235,6 +235,24 @@ fn started_line(cfg: &Config, names: &[&str]) -> String {
     )
 }
 
+/// The journal filter: on a Linux system it also learns which units are
+/// meant to end. A Home Assistant app sees only its container's unit files,
+/// not the host's, so there they stay unknown.
+fn journal_quiet(cfg: &Config, units: Option<UnitInventory>) -> collectors::quiet::Quiet {
+    let ha_app = cfg.platform == crate::config::Platform::HaApp;
+    let mut q = collectors::quiet::Quiet::from_config(&cfg.collectors.journal, ha_app);
+    if !ha_app {
+        q = q.with_timer_jobs(crate::update_quiet::TimerJobs::new(
+            crate::update_quiet::default_unit_dirs(),
+            Duration::from_secs(60),
+        ));
+        if let Some(inv) = units {
+            q = q.with_inventory(inv);
+        }
+    }
+    q
+}
+
 fn build_collectors(
     cfg: &Config,
     state_dir: &Path,
@@ -268,10 +286,7 @@ fn build_collectors(
                     journal_cursor,
                     Arc::clone(&kmsg_live),
                 )
-                .with_quiet(collectors::quiet::Quiet::from_config(
-                    &c.journal,
-                    cfg.platform == crate::config::Platform::HaApp,
-                ))
+                .with_quiet(journal_quiet(cfg, units.clone()))
                 .with_rollup(collectors::rollup::Rollup::new(
                     c.journal.rollup_lines.clone(),
                     c.journal.rollup_tracebacks,

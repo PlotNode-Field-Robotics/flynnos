@@ -226,6 +226,8 @@ const quiet = (w) => !w || ['none', 'unknown', 'unavailable', 'ok', 'normal', ''
 
 /* ---------- notices: derived from real entities only ---------- */
 /* HA ids of the status export start arcade_flynnos_; reader entities start flynnos_. */
+/* the eero reader's WAN entity, named by Home Assistant from its device "eero Network" + "WAN up" */
+const WAN_ID = 'binary_sensor.eero_network_wan_up';
 const FLYNNOS_ID = /^(binary_sensor|sensor)\.(arcade_)?flynnos_/;
 /* the export's (and readers') own problem flags: on = problem, off = fine, anything else = not known */
 const flynnosProblems = (h) => Object.keys(h.states).filter((k) => k.startsWith('binary_sensor.') && FLYNNOS_ID.test(k) && (h.states[k].attributes || {}).device_class === 'problem');
@@ -266,8 +268,8 @@ function notices(h, cfg) {
   if (dead.length) out.push({ lvl: 'warn', t: 'FlynnOS status not reporting', s: `Unavailable: ${dead.map((k) => flynnosName(h, k)).join(', ')}`, cat: 'system' });
   const unk = fo.filter((k) => h.states[k].state !== 'on' && h.states[k].state !== 'off' && h.states[k].state !== 'unavailable');
   if (unk.length) out.push({ lvl: 'warn', t: 'FlynnOS status partly unknown', s: `Unknown: ${unk.map((k) => flynnosName(h, k)).join(', ')}`, cat: 'system' });
-  const w = S(h, 'binary_sensor.eero_wan_status'); if (w && w.state === 'off') out.push({ lvl: 'bad', t: 'Internet (eero WAN) is down', s: 'The house runs offline until it returns', cat: 'network' });
-  if (w && gone(w)) out.push({ lvl: 'warn', t: 'Internet (eero WAN) status unknown', s: 'The eero WAN sensor is not reporting', cat: 'network' });
+  const w = S(h, WAN_ID); if (w && w.state === 'off') out.push({ lvl: 'bad', t: 'Internet (eero WAN) is down', s: 'The house runs offline until it returns', cat: 'network' });
+  if (gone(w)) out.push({ lvl: 'warn', t: 'Internet (eero WAN) status unknown', s: w ? 'The eero WAN sensor is not reporting' : 'There is no eero WAN sensor', cat: 'network' });
   const eh = eeroHealth(h); if (eh) eh.bad.forEach((n) => out.push({ lvl: 'warn', t: `eero ${n.name} is ${n.tag.toLowerCase()}`, s: `${eh.online} of ${eh.total} eeros online; its devices show as last seen`, cat: 'network' }));
   const rank = { bad: 0, warn: 1, info: 2 };
   return out.sort((a, c) => rank[a.lvl] - rank[c.lvl]);
@@ -930,7 +932,7 @@ reg('flynnos-history', HistoryCard, 'History chart: battery power + SOC, or line
 /* ================= flynnos-notices / header ================= */
 class NoticesCard extends FO {
   static defaults = { code: 'AT·02', title: 'Needs attention', limit: 8, categories: null };
-  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat(bankIds(h, c)).concat([1, 2].flatMap((n) => [INV(n).up, INV(n).pre + 'warning', INV(n).pre + 'fault', INV(n).pre + 'pv_power', INV(n).pre + 'output_power']), ['binary_sensor.eero_wan_status', 'sensor.arcade_cpu_usage', 'sensor.arcade_disk_usage'], Object.keys(h.states).filter((k) => k.startsWith('update.') || FLYNNOS_ID.test(k))); }
+  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat(bankIds(h, c)).concat([1, 2].flatMap((n) => [INV(n).up, INV(n).pre + 'warning', INV(n).pre + 'fault', INV(n).pre + 'pv_power', INV(n).pre + 'output_power']), [WAN_ID, 'sensor.arcade_cpu_usage', 'sensor.arcade_disk_usage'], Object.keys(h.states).filter((k) => k.startsWith('update.') || FLYNNOS_ID.test(k))); }
   sigx(h, c) { return netSig(h, c); }
   static css = `.nl{display:grid;gap:8px}.n{display:grid;grid-template-columns:auto 1fr;gap:12px;padding:11px 12px;border:1px solid var(--line-2);border-left:2px solid var(--dim);background:rgba(163,181,191,.03)}
 .n.warn{border-left-color:var(--amber);background:rgba(255,194,71,.04)}.n.warn .ico{color:var(--amber)}.n.bad{border-left-color:var(--danger);background:rgba(255,77,77,.05)}.n.bad .ico{color:var(--danger)}.n.info .ico{color:var(--dim)}
@@ -960,9 +962,9 @@ class HeaderCard extends FO {
     const bits = []; if (b.soc != null) bits.push(`Bank ${b.w > 20 ? 'charging' : b.w < -20 ? 'discharging' : 'idle'} at ${f(b.soc)}%`); if (b.full) bits.push(`full by ${whenAt(b.full.at, b.full.hrs)}`); else if (b.lasts) bits.push(b.lasts.hrs > LONG_H ? 'lasts > 7 days' : `lasts until ${whenAt(b.lasts.at, b.lasts.hrs)} (${inDur(b.lasts.hrs)})`);
     bits.push(`${warn + bad} notice${warn + bad === 1 ? '' : 's'}${info ? `, ${info} info` : ''}`);
     const mode = [1, 2].map((n) => (S(h, INV(n).pre + 'working_mode') || {}).state).find((x) => x && !gone({ state: x }));
-    const wan = S(h, 'binary_sensor.eero_wan_status'); const eh = eeroHealth(h);
+    const wan = S(h, WAN_ID); const eh = eeroHealth(h);
     return `<div class="row"><div><h1>${g}${name ? ', ' + esc(name) : ''}. <span class="${head[0]}">${head[1]}</span></h1><p>${esc(bits.join(' · '))}</p></div>
-<div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${wan ? (gone(wan) ? '<span class="chip warn">WAN UNKNOWN</span>' : wan.state === 'on' && eh && eh.bad.length ? `<span class="chip warn">DEGRADED · ${eh.online}/${eh.total} EEROS</span>` : `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>`) : ''}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
+<div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${gone(wan) ? '<span class="chip warn">WAN UNKNOWN</span>' : wan.state === 'on' && eh && eh.bad.length ? `<span class="chip warn">DEGRADED · ${eh.online}/${eh.total} EEROS</span>` : `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>`}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
   }
   getGridOptions() { return { columns: 'full' }; }
 }
@@ -1135,7 +1137,7 @@ class VitalsCard extends FO {
   static defaults = { code: 'SYS·01', title: 'ARCADE vitals', name: 'ARCADE', sub: 'FlynnOS hub',
     cpu: 'sensor.arcade_cpu_usage', temp: 'sensor.arcade_cpu_thermal_0_temperature', mem: 'sensor.arcade_memory_usage', disk: 'sensor.arcade_disk_usage',
     uptime: 'sensor.arcade_uptime', load: 'sensor.arcade_cpu_load', rx: 'sensor.arcade_eth0_rx', tx: 'sensor.arcade_eth0_tx', mem_use: 'sensor.arcade_memory_use', mem_free: 'sensor.arcade_memory_free', disk_used: 'sensor.arcade_disk_used', disk_size: 'sensor.arcade_disk_size' };
-  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat([c.cpu, c.temp, c.mem, c.disk, c.uptime, c.load, c.rx, c.tx, c.mem_use, c.mem_free, c.disk_used, c.disk_size, 'binary_sensor.eero_wan_status', INV(1).up, INV(2).up].concat(Object.keys(h.states).filter((k) => FLYNNOS_ID.test(k)), packIds(h, c).map((p) => pkId(p, 'soc')))); }
+  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat([c.cpu, c.temp, c.mem, c.disk, c.uptime, c.load, c.rx, c.tx, c.mem_use, c.mem_free, c.disk_used, c.disk_size, WAN_ID, INV(1).up, INV(2).up].concat(Object.keys(h.states).filter((k) => FLYNNOS_ID.test(k)), packIds(h, c).map((p) => pkId(p, 'soc')))); }
   sigx(h, c) { return netSig(h, c); }
   static css = GAUGE_CSS + `.v{display:grid;grid-template-columns:200px repeat(4,minmax(0,1fr)) 230px;gap:18px;align-items:center}.who h2{font:600 clamp(26px,3.4cqw,40px)/1 var(--display);letter-spacing:.14em;margin:8px 0 10px;text-shadow:0 0 16px rgba(57,230,240,.35)}.who .sub{display:block;line-height:1.7}
 .svc{border-left:1px solid var(--line-2);padding-left:18px;display:grid;gap:7px;font:500 12px var(--mono)}.svc div{display:flex;align-items:center;gap:8px}.svc span:last-child{margin-left:auto;color:var(--mute);font-size:10.5px}
@@ -1148,7 +1150,7 @@ class VitalsCard extends FO {
     const svc = [['Home Assistant', true], ['Glances (ARCADE)', !gone(S(h, c.cpu))], ['EG4 reader', [1, 2].some((n) => (S(h, INV(n).up) || {}).state === 'on')], ['Bank reader (batmon)', packIds(h, c).some((p) => pk(h, p, 'soc') != null)]];
     for (const k of flynnosProblems(h)) { const s = h.states[k].state; svc.push([flynnosName(h, k).replace(/ problem$/i, ''), s === 'off', s === 'on' ? 'problem' : 'unknown']); }
     for (const k of Object.keys(h.states)) if (FLYNNOS_ID.test(k) && /_reader_status$/.test(k)) { const s = h.states[k]; svc.push([flynnosName(h, k), s.state === 'ok', gone(s) ? 'unknown' : s.state]); }
-    const eero = S(h, 'binary_sensor.eero_wan_status'); if (eero) svc.push(['eero WAN', eero.state === 'on', gone(eero) ? 'unknown' : 'down']);
+    const eero = S(h, WAN_ID); svc.push(['eero WAN', !gone(eero) && eero.state === 'on', gone(eero) ? 'unknown' : 'down']);
     const eh = eeroHealth(h); if (eh) svc.push([`eero mesh ${eh.online}/${eh.total}`, eh.bad.length === 0, eh.bad.length < eh.total ? 'degraded' : 'down']);
     return this.frame(`<div class="v"><div class="who"><span class="lbl sm">${esc(c.sub)}</span><h2>${esc(c.name)}</h2><span class="sub">load ${f(N(h, c.load), 2)}<br>net ↓ ${f(N(h, c.rx), 1)} ↑ ${f(N(h, c.tx), 1)} Mb/s</span></div>
 ${g(c.cpu, 'CPU', { unit: '%', sub: 'Glances' })}${g(c.temp, 'TEMP', { kind: 'temp', min: 20, max: 100, warn: 70, crit: 90, sub: 'cpu thermal' })}${g(c.mem, 'MEMORY', { unit: '%', sub: mu != null && mf != null ? `${(mu / 1024).toFixed(1)} / ${((mu + mf) / 1024).toFixed(1)} GiB` : '' })}${g(c.disk, 'DISK', { unit: '%', sub: du != null && ds != null ? `${du.toFixed(1)} / ${ds.toFixed(0)} GiB` : '' })}
@@ -1205,7 +1207,7 @@ reg('flynnos-status-tile', StatusTile, 'Up / Degraded / Updating / Down tile wit
 /* ================= flynnos-stat ================= */
 class StatCard extends FO {
   static defaults = { accent: 'cyan' };
-  ids(h, c) { return (c.stats || [c]).flatMap((t) => [t.entity, t.sub_entity].filter(Boolean)).concat((c.stats || [c]).some((t) => t.source) ? Object.keys(h.states).filter((k) => k.startsWith('device_tracker.') || /topology$/.test(k) || k === 'binary_sensor.eero_wan_status') : []); }
+  ids(h, c) { return (c.stats || [c]).flatMap((t) => [t.entity, t.sub_entity].filter(Boolean)).concat((c.stats || [c]).some((t) => t.source) ? Object.keys(h.states).filter((k) => k.startsWith('device_tracker.') || /topology$/.test(k) || k === WAN_ID) : []); }
   static css = `.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px}.st{padding:16px 18px;position:relative;border:1px solid var(--line);background:linear-gradient(180deg,rgba(13,19,25,.94),rgba(9,13,17,.94))}.st::before,.st::after{content:"";position:absolute;width:10px;height:10px;border:1px solid var(--cyan)}.st::before{top:-1px;left:-1px;border-right:0;border-bottom:0}.st::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
 .st.amber{border-color:rgba(255,194,71,.22)}.st.amber::before,.st.amber::after{border-color:var(--amber)}.st.ghost{border-style:dashed;border-color:var(--faint)}.st.ghost::before,.st.ghost::after{display:none}.st .num{font-size:34px;margin:12px 0 8px;display:block}.st .num small{font:500 12px var(--mono);color:var(--dim);margin-left:4px}.st .sub{text-transform:uppercase;letter-spacing:.12em}`;
   sigx(h, c) { return (c.stats || [c]).some((t) => t.source) ? netSig(h, c) : ''; }
@@ -1214,7 +1216,7 @@ class StatCard extends FO {
     let val = null; let unit = c.unit || ''; let sub = c.sub || ''; let wait = false;
     if (c.source) {
       const m = netModel(h, c);
-      if (c.source === 'wan') { const w = S(h, 'binary_sensor.eero_wan_status'); const e = eeroHealth(h); val = gone(w) ? null : w.state === 'on' ? (e && e.bad.length ? 'Degraded' : 'Online') : 'Down'; sub = w ? (w.state === 'on' && e && e.bad.length ? `WAN up · ${e.bad.length} eero node${e.bad.length > 1 ? 's' : ''} not online` : gone(w) ? 'eero WAN sensor not reporting' : 'eero gateway WAN status') : 'no WAN entity'; }
+      if (c.source === 'wan') { const w = S(h, WAN_ID); const e = eeroHealth(h); val = gone(w) ? null : w.state === 'on' ? (e && e.bad.length ? 'Degraded' : 'Online') : 'Down'; sub = w ? (w.state === 'on' && e && e.bad.length ? `WAN up · ${e.bad.length} eero node${e.bad.length > 1 ? 's' : ''} not online` : gone(w) ? 'eero WAN sensor not reporting' : 'eero gateway WAN status') : 'no WAN entity'; }
       else if (!m.live) { wait = true; sub = 'eero reader not running yet'; }
       else if (c.source === 'clients') { const nb = new Set(m.nodes.filter((n) => !n.ok).map((n) => n.id)); const on = m.clients.filter((x) => !nb.has(x.hub)).length; val = on; unit = `/ ${m.clients.length}`; sub = nb.size ? `${m.clients.length - on} last seen on offline eeros` : `${m.nodes.length} eero nodes`; }
       else if (c.source === 'weak') { const w = m.clients.filter((x) => x.sig != null && x.sig <= -70); val = w.length; sub = '≤ −70 dBm'; }
@@ -1293,7 +1295,7 @@ const pulseL = (x1, y1, x2, y2, c, dur, dl, w) => { const len = Math.hypot(x2 - 
 class NetworkMap extends FO {
   static defaults = { code: 'NET·01', title: 'Live network map', gateway_name: 'eero · gateway',
     known: [{ name: 'ARCADE', icon: 'server', entity: 'sensor.arcade_cpu_usage' }, { name: 'Home Assistant', icon: 'ha', entity: 'sensor.sun_next_dawn' }, { name: 'Solar Pi', icon: 'chip', note: 'no entity yet' }] };
-  ids(h, c) { return ['binary_sensor.eero_wan_status'].concat(c.known.map((k) => k.entity).filter(Boolean), packIds(h, c).map((p) => pkId(p, 'soc')), Object.keys(h.states).filter((k) => /topology$/.test(k) || k.startsWith('device_tracker.'))); }
+  ids(h, c) { return [WAN_ID].concat(c.known.map((k) => k.entity).filter(Boolean), packIds(h, c).map((p) => pkId(p, 'soc')), Object.keys(h.states).filter((k) => /topology$/.test(k) || k.startsWith('device_tracker.'))); }
   static css = `.map{display:block;width:100%;height:auto}.map.portrait{display:none}.map text{font-family:var(--mono)}
 @container (max-width:700px){.map.land{display:none}.map.portrait{display:block}}
 .float{animation:float var(--fd,7s) ease-in-out infinite alternate;animation-delay:var(--dl,0s)}@keyframes float{from{transform:translate(0,0)}to{transform:translate(var(--fx,2px),var(--fy,-3px))}}
@@ -1309,7 +1311,7 @@ class NetworkMap extends FO {
   layers() { return this._layers || { wifi: true, ble: true }; }
   afterPaint() { this.shadowRoot.querySelectorAll('.tg').forEach((b) => b.addEventListener('click', () => { const l = { ...this.layers() }; l[b.dataset.l] = !l[b.dataset.l]; this._layers = l; this.repaint(JSON.stringify(l)); })); }
   model(h, c) {
-    const m = netModel(h, c); const wan = S(h, 'binary_sensor.eero_wan_status');
+    const m = netModel(h, c); const wan = S(h, WAN_ID);
     if (m.live) {
       const hubs = {}; m.nodes.forEach((n) => { hubs[n.id] = { n: n.name, gw: n.gw, cnt: m.clients.filter((x) => x.hub === n.id).length, bh: n.bh, ok: n.ok, tag: n.tag, inf: n.inf }; });
       const gw = m.nodes.find((n) => n.gw) || m.nodes[0];
@@ -1327,7 +1329,7 @@ class NetworkMap extends FO {
     let s = `<svg class="map ${opt.p ? 'portrait' : 'land'}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Network map"><defs><filter id="g${sfx}" filterUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><radialGradient id="rg${sfx}"><stop offset="0" stop-color="#39e6f0" stop-opacity=".18"/><stop offset="1" stop-color="#39e6f0" stop-opacity="0"/></radialGradient></defs>`;
     [120, 240, 360, 480].forEach((r, i) => { s += `<circle cx="${net[0]}" cy="${net[1]}" r="${r}" fill="none" stroke="#1e2c36" stroke-opacity="${0.9 - i * 0.15}" stroke-dasharray="${i % 2 ? '2 6' : 'none'}"/>`; });
     s += `<circle cx="${net[0]}" cy="${net[1]}" r="160" fill="url(#rg${sfx})"/>`;
-    const wanUp = m.wan ? m.wan.state === 'on' : null; const wcol = wanUp === false ? COL.danger : COL.bone;
+    const wanUp = gone(m.wan) ? null : m.wan.state === 'on'; const wcol = wanUp === false ? COL.danger : COL.bone;
     s += `<line x1="${net[0]}" y1="${net[1]}" x2="${gw[0]}" y2="${gw[1]}" stroke="${wcol}" stroke-width="3" stroke-opacity=".7" ${wanUp == null ? 'stroke-dasharray="6 6"' : ''}/>`;
     if (wanUp && m.measured) s += pulseL(gw[0], gw[1], net[0], net[1], COL.bone, 1.4, 0, 4);
     let pul = ''; let lines = '';

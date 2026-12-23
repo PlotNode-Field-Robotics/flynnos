@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 2d415e040023199c
+spec_hash: b35d660c728801cc
 ---
 
 # plan
@@ -20,7 +20,9 @@ Checks a batch of changes without making any and shows what they would do. If th
 
 Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 200 ops, of which at most 50 creates and 100 links (the description says so too); `capture` ops count only against the 200. Every size refusal names all three limits, so a big import learns its batch size from the first one.
 
-`create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`.
+`create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`. A `priority` or `severity` of `medium` is taken as `normal` and shown the same way. Each field's type, limits and enum values are in `get @kinds`.
+
+To link things made in one plan, name a create with `as` (`"$a"`: a `$`, a letter, then letters, digits or `_`). That handle is then a child's `parent` or a link's `from` or `to`: `{"op":"create","kind":"epic","as":"$e","subject":"..."}`, `{"op":"create","kind":"task","parent":"$e","as":"$t","subject":"..."}`, `{"op":"link","from":"$t","type":"relates","to":"FT-5"}`.
 
 A device op, `{"op":"device",...}`, goes alone in its plan, see [device](../plan-op/device.md).
 

@@ -191,12 +191,15 @@ fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes:
     planned.effects.is_empty() && comments == 0 && plugin_ops == 0 && undoes == 0
 }
 
-/// The owner's confirm of a rule or instruction, judged again under the
-/// writer lock: the record must still be at the version the confirm op names
-/// (the one the owner typed), not the one the planner read, which may already
-/// be newer. The planner and the re-plan here merge a change to a field confirm does not write, and
-/// `goes_live` is not in the content hash either, so the owner would confirm a
-/// start time he did not read (FT-1786). It only ever refuses.
+/// The owner's confirm of a rule, instruction or procedure, judged again
+/// under the writer lock: the record must still be at the version the confirm
+/// op names, not the one the planner read, which may already be newer. For a
+/// rule or instruction that is the version the owner typed; for a procedure
+/// it is the one read together with the digest check. The planner and the
+/// re-plan here merge a change to a field confirm does not write, and not
+/// every field is in the content hash (`goes_live`) or in a procedure's
+/// digest (`tags`), so the owner would confirm a record he did not read
+/// (FT-1786, FT-1797). It only ever refuses.
 fn confirm_still_as_read(view: &View, planned: &Planned, plugin_ops: &ByOp) -> Result<(), Failure> {
     for (i, _) in plugin_ops.iter().filter(|(_, name)| *name == "confirm") {
         let src = format!("/ops/{i}");
@@ -207,7 +210,8 @@ fn confirm_still_as_read(view: &View, planned: &Planned, plugin_ops: &ByOp) -> R
             let Some(it) = view.items.get(id) else {
                 continue;
             };
-            if !["rule", "instruction"].contains(&it.kind.as_str()) || *expected == Some(it.version)
+            if !["rule", "instruction", "procedure"].contains(&it.kind.as_str())
+                || *expected == Some(it.version)
             {
                 continue;
             }

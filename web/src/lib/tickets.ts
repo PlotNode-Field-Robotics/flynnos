@@ -86,7 +86,8 @@ export function passes(i: IndexItem, f: TicketFilter): boolean {
   if (f.priority !== '' && (i.priority ?? 'none') !== f.priority) return false;
   if (f.category !== '' && i.category !== f.category) return false;
   if (f.kind !== '' && i.kind !== f.kind) return false;
-  if (f.hideFlynnos && isFlynnos(i.category)) return false;
+  // the switch never hides what waits on Flynn (FT-1674): Needs you and its count stay whole
+  if (f.hideFlynnos && isFlynnos(i.category) && needsYou(i) !== true) return false;
   return true;
 }
 
