@@ -131,8 +131,10 @@ fn marker(which: &str) -> String {
 }
 
 /// Key body lines that no other rule would take: only the block hides them.
+/// Each has a digit or mixed case, as base64 does; a run of letters like a
+/// word is left readable for other writers.
 fn body() -> [String; 3] {
-    ["q".repeat(12), "Zz".repeat(20), ["Ab", "1="].concat()]
+    ["q7".repeat(6), "Zz".repeat(20), ["Ab", "1="].concat()]
 }
 
 const FAILED: &str = "worker.service: Failed with result 'exit-code'.";
@@ -237,8 +239,8 @@ fn a_silent_writers_open_block_expires() {
     for _ in 0..5000 {
         s.scrub_stream("busy", "request served");
     }
-    // nothing is open any more
-    assert_eq!(s.scrub_stream("other", "restarted").text, "restarted");
+    // nothing is open any more: a bare token reads again
+    assert_eq!(s.scrub_stream("other", "Restart2").text, "Restart2");
 }
 
 #[test]
@@ -250,7 +252,7 @@ fn the_fallback_after_an_eviction_expires() {
     for _ in 0..10_000 {
         s.scrub_stream("busy", "request served");
     }
-    assert_eq!(s.scrub_stream("other", "restarted").text, "restarted");
+    assert_eq!(s.scrub_stream("other", "Restart2").text, "Restart2");
 }
 
 #[test]
@@ -335,4 +337,64 @@ fn connection_strings_keep_the_next_pair() {
     );
     assert_eq!(clean("pass=12,fail=0"), "pass=12,fail=0");
     assert_eq!(clean("pass=12,fail=0,skip=1"), "pass=12,fail=0,skip=1");
+}
+
+/// A key as a wrapping log writes it: `front(i)` before each line.
+fn logged(front: impl Fn(usize) -> String) -> Vec<String> {
+    let mut lines = vec![
+        marker("BEGIN"),
+        ["Proc-", "Type: 4,ENCRYPTED"].concat(),
+        String::new(),
+        ["Qm7xLp2z"; 8].concat(),
+        ["Zz9Kv3Tn"; 8].concat(),
+        ["Wx4R", "b8=="].concat(),
+        marker("END"),
+    ];
+    for (i, line) in lines.iter_mut().enumerate() {
+        *line = format!("{}{line}", front(i)).trim_end().to_string();
+    }
+    lines
+}
+
+#[test]
+fn a_key_logged_with_text_in_front_is_hidden() {
+    let fronts: [fn(usize) -> String; 4] = [
+        |_| "key: ".to_string(),
+        |_| "tool wrote line ".to_string(),
+        |i| format!("12:00:{i:02} app[{}]: ", 700 + i),
+        |_| "key=".to_string(),
+    ];
+    for front in fronts {
+        let mut s = Scrubber::new();
+        for (i, line) in logged(front).iter().enumerate() {
+            let out = s.scrub_stream("app", line).text;
+            for part in ["Qm7x", "Zz9K", "Wx4R", "b8==", "ENCRYPTED"] {
+                assert!(!out.contains(part), "{line} -> {out}");
+            }
+            // an ordinary line of the same writer in between
+            if i < 6 {
+                assert_eq!(s.scrub_stream("app", FAILED).text, FAILED, "{line}");
+                detector_reads(&mut s, "app", DETECTOR_LINES[i % 3]);
+            }
+        }
+        assert_eq!(s.scrub_stream("app", "restarted now").text, "restarted now");
+    }
+}
+
+#[test]
+fn words_of_other_writers_stay_and_tokens_go() {
+    let mut s = Scrubber::new();
+    s.scrub_stream("app", &marker("BEGIN"));
+    for word in ["restarted", "Done", "ok", "connected"] {
+        assert_eq!(s.scrub_stream("other", word).text, word);
+    }
+    for token in ["Restart2", "doNe", "DONE", "Ab1=", "abc+def", "q7q7"] {
+        assert_eq!(
+            s.scrub_stream("other", token).text,
+            "<private-key>",
+            "{token}"
+        );
+    }
+    let long = "q".repeat(40);
+    assert_eq!(s.scrub_stream("other", &long).text, "<private-key>");
 }

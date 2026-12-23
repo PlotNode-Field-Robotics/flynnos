@@ -59,11 +59,15 @@ through the whole pipeline to keep it that way.
   `Scrubber` per stream.
 - **What an open key block hides.** After a `-----BEGIN ... PRIVATE
   KEY-----` line, only key body lines are redacted: one token of base64, the
-  `Proc-Type:` and `DEK-Info:` headers, a blank line. Other lines are
+  `Proc-Type:` and `DEK-Info:` headers, a blank line. The writer that
+  logged the marker may put text in front: a token of 40 characters or
+  more counts behind any front, a shorter line, a header or a blank one
+  behind as many words as the marker had. Other lines are
   scrubbed as usual and stay readable. The block ends at the END line, after
   `scrub::MAX_PEM_GAP` other lines in a row, or after `scrub::MAX_PEM_LINES`
   lines. While any writer's block is open, a bare base64 line is redacted
-  whoever writes it. At most `scrub::MAX_STREAMS` writers with something
+  whoever writes it, unless it is one ordinary word; other one-token lines
+  (`OK`, `Restart2`, a path of letters and `/`) are lost for that while. At most `scrub::MAX_STREAMS` writers with something
   open are remembered, and silent ones are dropped.
 - **Redacted key lines are not silence.** Skip lines equal to
   `<private-key>` in rarity, silence and rate detectors; never count them as

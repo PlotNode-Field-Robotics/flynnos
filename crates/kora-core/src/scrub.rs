@@ -20,11 +20,13 @@
 //!    by line** gets the BEGIN line, every body line and the END line
 //!    redacted (see [`Scrubber`]). Inside an open block only key body lines
 //!    are redacted (one token of base64, the header lines of an encrypted
-//!    key, a blank line); other lines are scrubbed as usual, and
+//!    key, a blank line, also behind text like what stood in front of the
+//!    marker); other lines are scrubbed as usual, and
 //!    [`MAX_PEM_GAP`] of them in a row end the block (FT-1561). A caller
 //!    with several writers names each one ([`Scrubber::scrub_stream`]), so
 //!    that one writer's open block or split secret is not another's; only a
-//!    bare key body line is hidden for every writer while any block is open;
+//!    bare key body line is hidden for every writer while any block is open,
+//!    unless it reads as one ordinary word;
 //! 3. credentials in URLs (`scheme://user:pass@`, `scheme://:pass@`; the
 //!    password may hold `/`, but `host:8443/path@x` is a port and path),
 //!    `user:pass@host.domain` with no scheme (pip, cargo and scp style), and
@@ -556,12 +558,103 @@ pub struct Scrubber {
 }
 
 /// An unterminated private key block.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Pem {
+    /// What stood in front of the marker on its line.
+    front: Front,
     /// Lines since it opened.
     lines: u32,
     /// Lines in a row that were not shaped like key body.
     gap: u8,
+}
+
+/// What a writer put in front of its BEGIN marker: a log that wraps every
+/// line of a key puts much the same in front of the body lines.
+#[derive(Debug, Clone, Default)]
+struct Front {
+    /// Whole words.
+    words: usize,
+    /// Those words without their digits (times and counters change).
+    shape: String,
+    /// Text glued to the marker (`key=`), cut to [`MAX_FRONT`] bytes or
+    /// dropped when longer.
+    glued: String,
+}
+
+/// Most bytes kept of the text in front of a marker.
+const MAX_FRONT: usize = 128;
+
+/// Longest run of letters taken for a word rather than key body.
+const MAX_WORD: usize = 24;
+
+/// What may stand around a body token: quotes and list punctuation.
+const AROUND: [char; 7] = ['"', '\'', '`', ',', '|', '\\', '}'];
+
+/// The words of a line without their digits.
+fn shape<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for c in words.flat_map(|w| w.chars().chain([' '])) {
+        if out.len() >= MAX_FRONT {
+            break;
+        }
+        if !c.is_ascii_digit() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl Front {
+    /// The front of the first marker in `s`.
+    fn of(s: &str, marker: usize) -> Front {
+        let before = &s[..marker];
+        let before = before.rsplit('\n').next().unwrap_or(before);
+        let before = before.rsplit("\\n").next().unwrap_or(before);
+        let cut = before
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let (words, glued) = before.split_at(cut);
+        Front {
+            words: words.split_whitespace().count(),
+            shape: shape(words.split_whitespace()),
+            glued: if glued.len() <= MAX_FRONT {
+                glued.to_string()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    /// Is this a key body line, or a header or blank line of one, behind the
+    /// same front? A token of 40 base64 characters or more counts behind any
+    /// front, a shorter one behind as many words as the marker had.
+    fn covers(&self, part: &str) -> bool {
+        let total = part.split_whitespace().count();
+        let Some(last) = part.split_whitespace().next_back() else {
+            return false;
+        };
+        let mut rest = part.split_whitespace().skip(self.words);
+        if rest.next().is_some_and(|w| {
+            let w = w.strip_prefix(self.glued.as_str()).unwrap_or(w);
+            let w = w.trim_start_matches(AROUND);
+            w.starts_with("Proc-Type:") || w.starts_with("DEK-Info:")
+        }) {
+            return true;
+        }
+        // A blank line of the body: the front and nothing after it.
+        let bare = if self.glued.is_empty() {
+            total == self.words
+        } else {
+            total == self.words + 1 && last == self.glued
+        };
+        if bare && shape(part.split_whitespace().take(self.words)) == self.shape {
+            return true;
+        }
+        let token = last.strip_prefix(self.glued.as_str()).unwrap_or(last);
+        let token = token.trim_matches(AROUND);
+        base64_token(token) && (token.len() >= 40 || total == self.words + 1)
+    }
 }
 
 /// What is carried from one line of a writer to its next.
@@ -591,32 +684,43 @@ fn stream_name(name: &str) -> &str {
     &name[..end]
 }
 
-/// Is this a line of a private key's body: one token of base64, a header of
-/// an encrypted key, or a blank line? A sentence is not, whatever its words
-/// look like, so the lines detectors read stay. Lines joined by a literal
-/// `\n` are each judged.
-fn key_body_line(line: &str) -> bool {
-    let base64 = |t: &str| {
-        // `=XXXX` is the checksum line of an armor block.
-        let core = match t.strip_prefix('=') {
-            Some(sum) if sum.len() == 4 => sum,
-            _ => t.trim_end_matches('='),
-        };
-        !core.is_empty()
-            && core
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+/// One token of base64.
+fn base64_token(t: &str) -> bool {
+    // `=XXXX` is the checksum line of an armor block.
+    let core = match t.strip_prefix('=') {
+        Some(sum) if sum.len() == 4 => sum,
+        _ => t.trim_end_matches('='),
     };
+    !core.is_empty()
+        && core
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+/// Is every part of a line (literal `\n` joins them) a line of a private
+/// key's body: one token of base64, a header of an encrypted key, a blank
+/// line, or what `front` covers?
+fn key_body_line(line: &str, front: Option<&Front>) -> bool {
     line.replace("\\r", "\\n")
         .split("\\n")
         .flat_map(str::lines)
         .all(|part| {
-            let t = part
-                .trim()
-                .trim_matches(['"', '\'', '`', ',', '|', '\\'])
-                .trim();
-            t.is_empty() || t.starts_with("Proc-Type:") || t.starts_with("DEK-Info:") || base64(t)
+            let t = part.trim().trim_matches(AROUND).trim();
+            t.is_empty()
+                || t.starts_with("Proc-Type:")
+                || t.starts_with("DEK-Info:")
+                || base64_token(t)
+                || front.is_some_and(|f| f.covers(part))
         })
+}
+
+/// Is a line one ordinary word (`restarted`, `Done`)? Base64 of that length
+/// nearly always mixes cases or has digits.
+fn plain_word(line: &str) -> bool {
+    let t = line.trim().trim_matches(AROUND).trim().as_bytes();
+    (1..=MAX_WORD).contains(&t.len())
+        && t[0].is_ascii_alphabetic()
+        && t[1..].iter().all(u8::is_ascii_lowercase)
 }
 
 /// What the scrubber remembers of the lines before, to catch a bare token
@@ -765,7 +869,9 @@ impl Scrubber {
     /// open key block and split secrets are its own; address numbers are
     /// shared by all writers. While any writer's key block is open, a bare
     /// key body line is hidden for every writer (a key's lines may not all
-    /// carry one name). At most [`MAX_STREAMS`] writers with something open
+    /// carry one name). One ordinary word (`restarted`, `Done`) stays; other
+    /// one-token lines (`OK`, `Restart2`) are hidden with the key, so a
+    /// little useful text can be lost. At most [`MAX_STREAMS`] writers with something open
     /// are remembered; past that the one heard longest ago is forgotten, one
     /// with no key block open first, and if it had one, bare key body lines
     /// stay hidden for a while. A writer silent for long is dropped.
@@ -896,9 +1002,18 @@ impl Scrubber {
         }
 
         // Judged before a carried secret changes the line.
-        let body_shaped = (self.pem.is_some()
-            || (self.elsewhere && depth == 0 && !s.trim().is_empty()))
-            && key_body_line(&s);
+        // In the writer's own block the front of its marker counts too. A
+        // line of another writer must be a bare token that is no plain word.
+        let body_shaped = match &self.pem {
+            Some(pem) => key_body_line(&s, Some(&pem.front)),
+            None => {
+                self.elsewhere
+                    && depth == 0
+                    && !s.trim().is_empty()
+                    && !plain_word(&s)
+                    && key_body_line(&s, None)
+            }
+        };
 
         // The rest of a secret cut at the end of the line before.
         let mut late_carry = None;
@@ -956,7 +1071,7 @@ impl Scrubber {
         // scrub the result on its own, and keep it (scrubbed) only when a
         // secret rule fired. Address placeholders are shared with this
         // scrubber so they stay stable.
-        let mut fold_opened_pem = false;
+        let mut fold_opened_pem = None;
         if depth < MAX_DEPTH && needs_decode(&s) {
             let mut inner = Scrubber {
                 config: self.config.clone(),
@@ -980,7 +1095,7 @@ impl Scrubber {
                     if out.redactions.hides_something() {
                         folded_hid = true;
                         red.merge(&out.redactions);
-                        fold_opened_pem = inner.pem.is_some();
+                        fold_opened_pem = inner.pem.take();
                         s = out.text;
                     }
                     inner.pem = None;
@@ -1021,11 +1136,10 @@ impl Scrubber {
 
         // 2. private key blocks: the rest of one opened on an earlier call,
         // then closed blocks, then one cut off (which stays open).
-        if let Some(mut pem) = self.pem {
+        if let Some(mut pem) = self.pem.take() {
             match p.private_key_end.find(&s) {
                 Some(end) => {
                     s = format!("<private-key>{}", &s[end.end()..]);
-                    self.pem = None;
                     red.add("private_key", 1);
                 }
                 None => {
@@ -1045,7 +1159,8 @@ impl Scrubber {
             red.add("private_key", 1);
         }
         s = replace_count(&p.private_key, &s, "<private-key>", "private_key", &mut red);
-        if p.private_key_open.is_match(&s) {
+        if let Some(open) = p.private_key_open.find(&s) {
+            let front = Front::of(&s, open.start());
             s = replace_count(
                 &p.private_key_open,
                 &s,
@@ -1053,10 +1168,13 @@ impl Scrubber {
                 "private_key",
                 &mut red,
             );
-            self.pem = Some(Pem::default());
+            self.pem = Some(Pem {
+                front,
+                ..Pem::default()
+            });
         }
-        if fold_opened_pem {
-            self.pem = Some(Pem::default());
+        if fold_opened_pem.is_some() {
+            self.pem = fold_opened_pem;
         }
 
         // Values removed by a secret rule on this line, so the same text
