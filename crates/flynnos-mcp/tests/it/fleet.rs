@@ -3637,7 +3637,9 @@ fn a_run_where_everything_is_current_or_off_writes_no_window() {
 fn an_ha_app_with_nothing_to_update_writes_no_window() {
     let mut fx = ha_no_app_update("0.3.22");
     let (cfg, st, clk) = setup("windows-ha-current");
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let mut gh = Gh::good();
+    gh.app_ver = "0.1.7";
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
     assert_eq!(out(&r, "HA"), Outcome::Current, "{}", r.line());
     assert!(said(&fx, "DV-9").is_empty(), "{:?}", fx.windows);
 }
@@ -4221,10 +4223,11 @@ fn a_switch_that_made_no_generation_rolls_nothing_back() {
     let (cfg, st, clk) = setup("nix-nogen");
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(
-        matches!(out(&r, "Falcon"), Outcome::Failed(w) if w.contains("nothing was rolled back")),
+        matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("nothing was changed")),
         "{}",
         r.line()
     );
+    assert!(!r.halted && st.pending("DV-14").is_none());
     assert!(!fx.touched("Falcon", "--switch-generation"));
     assert!(!fx.touched("Falcon", "--rollback"));
     assert!(fx.touched("Falcon", "checkout -- tentacle-pin.json"));
@@ -4664,6 +4667,7 @@ fn an_app_behind_its_pair_is_not_current() {
     // the store offers nothing, but the release pairs with a newer app
     let mut fx = with_ha();
     fx.nodes[1].ha_latest = "0.1.7";
+    fx.nodes[1].hb_tentacle = "0.3.22";
     let (cfg, st, clk) = setup("app-behind");
     for _ in 0..2 {
         let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
