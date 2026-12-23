@@ -217,6 +217,8 @@ pub struct Core<S: disc::Store> {
     /// `recall`'s index (FT-854), rebuilt when the ledger moves; shared by
     /// every client of this kernel.
     pub(crate) recall: crate::recall::Cache,
+    /// Refused plans kept for `fix_draft` (FT-1643); shared like `recall`.
+    pub(crate) drafts: crate::drafts::Drafts,
 }
 
 /// Counts one call in flight until dropped.
@@ -359,6 +361,7 @@ where
             procedure_loads: Arc::new(crate::loads::Loads::memory()),
             show: None,
             recall: Default::default(),
+            drafts: Default::default(),
         }
     }
 
@@ -397,6 +400,7 @@ where
             procedure_loads: Arc::clone(&self.procedure_loads),
             show: self.show.clone(),
             recall: Arc::clone(&self.recall),
+            drafts: Arc::clone(&self.drafts),
         }
     }
 
@@ -598,7 +602,7 @@ where
     fn dispatch_inner(
         &self,
         name: &str,
-        args: Option<Map<String, Value>>,
+        mut args: Option<Map<String, Value>>,
         who: &Ident,
         note: &mut crate::gate::CallNote,
     ) -> CallToolResult {
@@ -611,6 +615,16 @@ where
                 &[],
             );
         };
+        // FT-1643: a `fix_draft` becomes its full ops here, before any
+        // check reads them
+        match self.expand_draft(name, &mut args, who) {
+            Err(refusal) => return refusal,
+            Ok(Some(id)) => {
+                note.draft = Some(id);
+                note.expanded = args.as_ref().map(crate::activity::planned_ops);
+            }
+            Ok(None) => {}
+        }
         // a narrow door (FT-452): refused here, before any handler or TRON;
         // `dispatch` logs the refusal like any other
         if let Some(a) = &self.door_allow
@@ -742,6 +756,11 @@ where
             "tv" => self.tv(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
+        if let Some(id) = &note.draft
+            && r.is_error != Some(true)
+        {
+            self.drop_draft(id);
+        }
         if let Some(a) = &self.door_allow {
             a.note(
                 name,

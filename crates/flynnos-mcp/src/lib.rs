@@ -21,6 +21,7 @@ pub mod cli;
 mod copy;
 pub mod core;
 pub mod devices;
+pub mod drafts;
 pub mod fleet;
 pub mod forms;
 pub mod gate;

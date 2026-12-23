@@ -61,6 +61,7 @@ mod friction_kind_as_op;
 mod friction_link_unlink;
 mod friction_locked_plan;
 mod friction_move_handle;
+mod friction_plan_draft;
 mod friction_plan_hints;
 mod friction_plan_keys;
 mod friction_plan_limits;
