@@ -54,6 +54,7 @@ impl DeviceDirectory for Dir {
             "DV-13" => ("media box", true),
             "DV-4" => ("bench", true),
             "DV-6" => ("hub", true),
+            "DV-12" => ("desk", true),
             "DV-99" => ("new thing", false),
             _ => return None,
         };
@@ -271,10 +272,21 @@ fn a_device_off_on_purpose_raises_nothing_and_counts_again_when_on() {
     assert_eq!(rows(&kora).len(), before);
     let row = health(&kora, "DV-4", at + DAY);
     assert_eq!(row["state"], "off_on_purpose", "{row}");
-    assert_eq!(row["note"], "off on purpose");
-    // switched on: a device like any other
+    let note = row["note"].as_str().unwrap_or_default();
+    let heard = format!(
+        "listed as off on purpose, last heard at {}",
+        kora::utc_time(T0)
+    );
+    assert!(note.starts_with(&heard), "{note}");
+    // switched on: its events count, and the row says both
     let on = at + 2 * DAY;
     beat(&kora, &k, "DV-4", on);
+    let note = health(&kora, "DV-4", on)["note"].to_string();
+    assert!(
+        note.contains("listed as off on purpose (it is on now)")
+            && note.contains(&kora::utc_time(on)),
+        "{note}"
+    );
     send(&kora, &k, "DV-4", vec![failed("DV-4", on, "exit-code")], on);
     assert_eq!(open_incidents(&kora), 1);
     assert_eq!(health(&kora, "DV-4", on)["state"], "trouble");
@@ -529,8 +541,9 @@ fn a_restarted_agent_saying_it_all_again_makes_no_new_plan() {
         "{:?}",
         rows(&kora)
     );
-    // the daily samples end them
-    let at = T0 + 24 * HOUR;
+    // the daily samples end them (the update list is older than a day and a
+    // half by then)
+    let at = T0 + 60 * HOUR;
     let on = mac("DV-4", at, Severity::Info, "security posture sample")
         .with_field("check", "posture")
         .with_field("sample", "posture")
@@ -608,4 +621,153 @@ fn a_playbooks_longer_window_holds_its_incident_and_takes_the_follow_on() {
     assert_eq!(all, [2], "one incident for the port");
     kora.with_real_mut(|e| e.close_stale(at + 61 * MIN));
     assert_eq!(open_incidents(&kora), 0);
+}
+
+// ---- review of the first version ----
+
+fn unit_failed(device: &str, unit: &str, at: i64) -> Event {
+    let msg = format!("{unit}: Failed with result 'exit-code'.");
+    Event::new(device, Source::Systemd, at, Severity::Error, msg).with_unit(unit)
+}
+
+fn fail(kora: &Kora, k: &Ed25519KeyPair, device: &str, unit: &str, at: i64) {
+    send(kora, k, device, vec![unit_failed(device, unit, at)], at);
+}
+
+fn disk_error(device: &str, sev: Severity, at: i64) -> Event {
+    let msg = "I/O error, dev sda, sector 2048 op 0x0";
+    Event::new(device, Source::Kmsg, at, sev, msg).with_field("device_path", "/dev/sda")
+}
+
+#[test]
+fn other_units_on_other_devices_are_another_problem() {
+    let t = Tmp::new("crosssets");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    let c = enrol(&kora, "DV-6", T0);
+    let d = enrol(&kora, "DV-12", T0);
+    fail(&kora, &a, "DV-4", "a.service", T0);
+    fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    let next = T0 + 2 * DAY;
+    kora.tick(next - HOUR, None);
+    fail(&kora, &c, "DV-6", "b.service", next);
+    fail(&kora, &d, "DV-12", "b.service", next + MIN);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    // the first set again is a repeat
+    let again = T0 + 4 * DAY;
+    kora.tick(again - HOUR, None);
+    fail(&kora, &a, "DV-4", "a.service", again);
+    fail(&kora, &b, "DV-13", "a.service", again + MIN);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    // one of the second set with another device: that set is new, also when
+    // its first member is itself a repeat
+    let other = T0 + 6 * DAY;
+    kora.tick(other - HOUR, None);
+    fail(&kora, &c, "DV-6", "b.service", other);
+    fail(&kora, &a, "DV-4", "b.service", other + MIN);
+    assert_eq!(rows(&kora).len(), 3, "{:?}", rows(&kora));
+}
+
+#[test]
+fn a_unit_that_shared_one_incident_later_gets_its_own_row() {
+    let t = Tmp::new("ownrow");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    fail(&kora, &a, "DV-4", "a.service", T0);
+    fail(&kora, &b, "DV-13", "b.service", T0 + MIN);
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    let next = T0 + 2 * DAY;
+    kora.tick(next - HOUR, None);
+    fail(&kora, &a, "DV-4", "a.service", next);
+    assert_eq!(rows(&kora).len(), 1, "a counts on its row");
+    fail(&kora, &b, "DV-13", "b.service", next + HOUR);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+}
+
+#[test]
+fn a_users_unit_is_not_the_system_unit_of_the_same_name() {
+    let t = Tmp::new("unitscope");
+    let kora = open(t.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let crashed = |scope: &str, at: i64| {
+        let msg = "supervise-daemon: x.service crashed";
+        Event::new("DV-4", Source::Journal, at, Severity::Error, msg)
+            .with_unit("x.service")
+            .with_field("unit_scope", scope)
+    };
+    send(&kora, &k, "DV-4", vec![crashed("system", T0)], T0);
+    let next = T0 + DAY;
+    kora.tick(next - HOUR, None);
+    send(&kora, &k, "DV-4", vec![crashed("user:1000", next)], next);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+}
+
+#[test]
+fn a_member_held_open_speaks_for_itself_once_the_cross_incident_closed() {
+    let t = Tmp::new("heldcross");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    let say = |k: &Ed25519KeyPair, device: &str, sev: Severity, at: i64| {
+        send(&kora, k, device, vec![disk_error(device, sev, at)], at);
+    };
+    say(&a, "DV-4", Severity::Error, T0);
+    say(&b, "DV-13", Severity::Error, T0 + MIN);
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    // the cross incident closes, the members are held for an hour
+    kora.with_real_mut(|e| e.close_stale(T0 + 45 * MIN));
+    assert_eq!(open_incidents(&kora), 2);
+    say(&b, "DV-13", Severity::Critical, T0 + 46 * MIN);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+}
+
+#[test]
+fn an_incident_held_open_keeps_its_highest_severity() {
+    let t = Tmp::new("heldseverity");
+    let kora = open(t.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let e = disk_error("DV-4", Severity::Critical, T0);
+    send(&kora, &k, "DV-4", vec![e], T0);
+    kora.with_real_mut(|e| e.close_stale(T0 + 45 * MIN));
+    let at = T0 + 46 * MIN;
+    let e = disk_error("DV-4", Severity::Error, at);
+    send(&kora, &k, "DV-4", vec![e], at);
+    let all = kora.with_real(|e| e.incidents().map(|r| r.severity).collect::<Vec<_>>());
+    assert_eq!(all, [Severity::Critical]);
+}
+
+#[test]
+fn an_updates_line_the_list_showed_is_not_closed_by_a_count_of_none() {
+    let t = Tmp::new("listed");
+    let kora = open(t.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let list = updates("DV-4", "1 macOS update(s) waiting: A", T0);
+    send(&kora, &k, "DV-4", vec![list], T0);
+    // the preferences have no count, which the agent sends as 0
+    let none = |at: i64| {
+        mac("DV-4", at, Severity::Info, "software update sample")
+            .with_field("check", "softwareupdate")
+            .with_field("sample", "softwareupdate")
+            .with_field("available", "0")
+    };
+    send(&kora, &k, "DV-4", vec![none(T0 + HOUR)], T0 + HOUR);
+    assert_eq!(open_incidents(&kora), 1);
+    let later = T0 + 40 * HOUR;
+    send(&kora, &k, "DV-4", vec![none(later)], later);
+    assert_eq!(open_incidents(&kora), 0);
+}
+
+#[test]
+fn a_server_clock_behind_at_the_start_leaves_stored_times_alone() {
+    let t = Tmp::new("behind");
+    let kora = open(t.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    fail(&kora, &k, "DV-4", "a.service", T0);
+    drop(kora);
+    let kora = open(t.path(), |_| {}, T0 - HOUR);
+    let last = kora.with_real(|e| e.incidents().map(|r| r.last_ms).collect::<Vec<_>>());
+    assert_eq!(last, [T0]);
 }

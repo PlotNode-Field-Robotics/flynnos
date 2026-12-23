@@ -660,7 +660,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.off_on_purpose",
-        "list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says off on purpose; when it is on its events count as normal (what a watcher says about such a device is kept raw and makes no incident)",
+        "list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says it is listed as off on purpose; while it is on its events count, its silence does not (a watcher saying only that it is unreachable is kept raw and makes no incident)",
     ),
     (
         "kora.accepted_settings",

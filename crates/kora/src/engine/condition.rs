@@ -25,6 +25,13 @@ const UNHEARD_MS: i64 = 36 * 3600 * 1000;
 const BEAT_GAP_MS: i64 = 15 * 60 * 1000;
 /// Back within this long of clearing, it is the same trouble flapping.
 const SETTLED_MS: i64 = 24 * 3600 * 1000;
+/// A standing line said again sooner than this is the same saying: the
+/// daily sample, its line and the agent's summary of the lines.
+const SAME_SAYING_MS: i64 = 3600 * 1000;
+/// The update list said something waits this recently: a preferences sample
+/// that counts none (or has no count) does not close the line. The list is
+/// read once a day.
+const LISTED_MS: i64 = 36 * 3600 * 1000;
 
 /// The playbooks for what a Mac says again for as long as it holds (and
 /// again whenever its agent starts): kept like conditions.
@@ -43,7 +50,48 @@ pub(super) fn standing_of(e: &Event) -> Option<(&'static str, &str)> {
     }
 }
 
+/// The daily posture sample of a Mac.
+pub(super) fn is_posture_sample(e: &Event) -> bool {
+    e.source == Source::Packages
+        && e.field("os") == Some("macos")
+        && e.field("sample") == Some("posture")
+}
+
+/// The updates line as `softwareupdate --list` words it, with the names.
+pub(super) fn is_update_list(e: &Event) -> bool {
+    e.message.contains("update(s) waiting") && e.message.contains(": ")
+}
+
 impl Engine {
+    /// The posture sample carries all four settings, so it, not the lines,
+    /// decides what is open: the Tentacle folds the "is off" lines of one
+    /// minute into one. Each setting that is off (and not accepted) is raised
+    /// as its own condition, each that is on closes.
+    pub(super) fn posture_sample(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        self.standing_cleared(e, now_ms);
+        let mut out = Outcome::default();
+        for name in crate::config::POSTURE_SETTINGS {
+            if e.field(name) != Some("off") || self.is_accepted(&e.device, name) {
+                continue;
+            }
+            let line = Event::new(
+                &e.device,
+                Source::Packages,
+                e.time_ms,
+                Severity::Warning,
+                format!("macOS security setting {name} is off"),
+            )
+            .with_field("os", "macos")
+            .with_field("check", "posture")
+            .with_field("state", "off")
+            .with_field("setting", *name);
+            let one = self.condition(&line, POSTURE, name, now_ms);
+            out.plans.extend(one.plans);
+            out.touched.extend(one.touched);
+        }
+        out
+    }
+
     /// The daily sample says a standing line no longer holds: close it.
     pub(super) fn standing_cleared(&mut self, e: &Event, now_ms: i64) {
         if e.source != Source::Packages || e.field("os") != Some("macos") {
@@ -56,7 +104,13 @@ impl Engine {
                 .filter(|(_, v)| v.as_str() == "on")
                 .map(|(name, _)| format!("{PREFIX}{}:{POSTURE}:{name}", e.device))
                 .collect(),
-            Some("softwareupdate") if e.field("available") == Some("0") => {
+            Some("softwareupdate")
+                if e.field("available") == Some("0")
+                    && self
+                        .listed
+                        .get(&e.device)
+                        .is_none_or(|t| now_ms.saturating_sub(*t) > LISTED_MS) =>
+            {
                 vec![format!("{PREFIX}{}:{UPDATES}:macos", e.device)]
             }
             _ => return,
@@ -154,17 +208,23 @@ impl Engine {
         }
         let standing = standing_of(e).is_some();
         if let Some(id) = open {
+            let mut again = false;
             if let Some(r) = self.incidents.get_mut(&id) {
                 if standing {
                     r.title = format!("{}: {}", e.device, clean(&e.message, 120));
                 }
+                again = !standing || e.time_ms.saturating_sub(r.last_ms) >= SAME_SAYING_MS;
                 r.last_ms = r.last_ms.max(e.time_ms);
-                r.count = r.count.saturating_add(1);
+                if again {
+                    r.count = r.count.saturating_add(1);
+                }
                 r.severity = r.severity.max(e.severity);
                 r.cause.message = clean(&e.message, 300);
                 r.unheard = Unheard::default();
             }
-            self.count_repeat(&id, now_ms);
+            if again {
+                self.count_repeat(&id, now_ms);
+            }
             self.dirty.insert(id);
             return out;
         }

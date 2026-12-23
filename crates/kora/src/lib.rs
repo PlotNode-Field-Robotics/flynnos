@@ -933,10 +933,18 @@ impl Kora {
         }
         let mut touched: Vec<String> = Vec::new();
         let mut plans = 0usize;
-        for e in &b.events {
-            // a watcher cannot tell Kora that a device marked off on purpose
-            // is on: what it says about one is stored raw and goes no further
-            if e.device != b.device && self.cfg.off_on_purpose.contains(&e.device) {
+        // a posture sample after the lines of its batch: a line's own plan
+        // pairs with the agent's copy, the sample raises what was folded away
+        let mut events: Vec<&kora_core::Event> = b.events.iter().collect();
+        events.sort_by_key(|e| e.field("sample") == Some("posture"));
+        for e in events {
+            // a watcher saying that a device marked off on purpose cannot be
+            // reached is not news: stored raw, goes no further. What else it
+            // says about the device counts.
+            if e.device != b.device
+                && self.cfg.off_on_purpose.contains(&e.device)
+                && says_unreachable(e)
+            {
                 continue;
             }
             let out = g.real.process(e, now_ms);
@@ -1011,7 +1019,7 @@ impl Kora {
         };
         // a device incident that is part of a cross-device one is spoken
         // for by that one
-        if rec.kind == IncidentKind::Events && rec.cross.is_some() {
+        if g.real.spoken_for(&rec) {
             return;
         }
         let notable = match rec.kind {
@@ -1888,6 +1896,22 @@ pub fn enrol_safe(s: &str, max: usize) -> String {
     t.trim_start_matches(['#', '>', '-', '*', '|', '`'])
         .trim()
         .to_string()
+}
+
+/// Does a watcher's report say only that the device cannot be reached? A
+/// network probe is about reachability; any other report when it says so.
+fn says_unreachable(e: &kora_core::Event) -> bool {
+    const WORDS: &[&str] = &[
+        "unreachable",
+        "not reachable",
+        "not answering",
+        "does not answer",
+        "no answer",
+        "offline",
+        "unavailable",
+    ];
+    let m = e.message.to_ascii_lowercase();
+    e.source == kora_core::Source::Network || WORDS.iter().any(|w| m.contains(w))
 }
 
 /// `YYYY-MM-DD HH:MM` in UTC.

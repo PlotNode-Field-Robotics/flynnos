@@ -1109,10 +1109,10 @@ fn the_http_listener_routes_the_grant_path() {
     );
 }
 
-/// FT-1437: a watched device marked off on purpose. A watcher cannot say it
-/// is on, so what it says about it makes no incident; the row says why.
+/// FT-1437: a watched device marked off on purpose. A watcher saying it
+/// cannot be reached is not news; anything else it says about it counts.
 #[test]
-fn a_watcher_raises_nothing_about_a_device_off_on_purpose() {
+fn a_watcher_saying_a_device_off_on_purpose_is_unreachable_raises_nothing() {
     let t = Tmp::new("offwatched");
     let log: kora::Log = Arc::new(|_: Level, _: &str| {});
     let kora = Kora::open(
@@ -1133,10 +1133,17 @@ fn a_watcher_raises_nothing_about_a_device_off_on_purpose() {
     off.severity = Severity::Critical;
     let mut on = about("DV-11", Source::App, T0);
     on.severity = Severity::Critical;
+    let other = Event::new(
+        "DV-10",
+        Source::App,
+        T0,
+        Severity::Critical,
+        "the player app keeps crashing",
+    );
     let r = post(
         &kora,
         &k,
-        &batch_of(W, "b-1", vec![off, on], vec![], T0),
+        &batch_of(W, "b-1", vec![off, on, other], vec![], T0),
         T0,
     );
     assert_eq!(r.status, 200, "{r:?}");
@@ -1147,7 +1154,13 @@ fn a_watcher_raises_nothing_about_a_device_off_on_purpose() {
         .iter()
         .filter_map(|d| d["device"].as_str())
         .collect();
-    assert_eq!(devices, ["DV-11"], "{v}");
+    assert!(
+        devices.contains(&"DV-11") && devices.contains(&"DV-10"),
+        "{v}"
+    );
+    let text = v.to_string();
+    assert!(text.contains("keeps crashing"), "{v}");
+    assert_eq!(text.matches("not answering").count(), 1, "{v}");
     let h = kora.health_view(T0);
     let row = h["devices"]
         .as_array()
@@ -1157,5 +1170,8 @@ fn a_watcher_raises_nothing_about_a_device_off_on_purpose() {
         .unwrap()
         .clone();
     assert_eq!(row["state"], "off_on_purpose", "{row}");
-    assert_eq!(row["note"], "off on purpose");
+    assert_eq!(
+        row["note"],
+        "listed as off on purpose, no heartbeat from it"
+    );
 }

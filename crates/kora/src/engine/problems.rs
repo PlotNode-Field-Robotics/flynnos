@@ -1,11 +1,17 @@
 //! One `open_ticket` suggestion per problem, not per incident (FT-1436).
 //!
-//! A problem is named by its keys: the incident's fingerprint and, for each
-//! of its plans, the device with the unit or container (for the playbooks
-//! about one unit's health) or the device with the playbook and its plan
-//! key. The same problem again counts on the open suggestion (how often,
-//! last seen) and makes no new row, in warn and act mode alike; in act mode
-//! the repeat goes to the problem's ticket.
+//! A problem is the incident's **own** problem: the device with the unit,
+//! disk, container or setting and the playbook (the playbooks about one
+//! unit's health share one problem per unit), or, when there is none, the
+//! incident's fingerprint. A cross-device incident's problem is the class
+//! with that set of devices and their own problems: the same set again is a
+//! repeat, another set is a new problem. What else an incident happens to
+//! touch never becomes part of its row.
+//!
+//! The same problem again counts on the open suggestion (how often, last
+//! seen) and makes no new row, in warn and act mode alike; in act mode the
+//! repeat goes to the problem's ticket. A row that was scored (right, wrong
+//! or noise) goes on counting too: the owner has judged that problem.
 //!
 //! A new suggestion only comes when the urgency went up, or the earlier
 //! problem was really over: in act mode the ticket sink sees to that (it
@@ -38,8 +44,12 @@ const UNIT_PLAYBOOKS: &[&str] = &[
 /// One open suggestion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Problem {
-    keys: BTreeSet<String>,
-    incidents: BTreeSet<String>,
+    /// The problems it stands for, oldest first.
+    keys: Vec<String>,
+    /// Its incidents, oldest first.
+    incidents: Vec<String>,
+    /// The incident that started it.
+    born: String,
     /// Its `open_ticket` would-have (none when act mode started it).
     #[serde(default)]
     wh: Option<String>,
@@ -50,50 +60,132 @@ pub struct Problem {
     urgency: Urgency,
 }
 
-fn bounded(set: &mut BTreeSet<String>) {
-    while set.len() > MAX_PARTS {
-        set.pop_first();
+/// Add `item` as the newest, dropping the oldest past the cap.
+fn push_bounded(list: &mut Vec<String>, item: String) {
+    list.retain(|x| *x != item);
+    list.push(item);
+    if list.len() > MAX_PARTS {
+        list.drain(..list.len() - MAX_PARTS);
     }
 }
 
+/// "This unit (or container) of this device", with the scope of a unit that
+/// is not the system's: `x.service` of a user is another unit.
+fn unit_key(
+    device: &str,
+    unit: Option<&str>,
+    scope: Option<&str>,
+    container: Option<&str>,
+) -> Option<String> {
+    let scope = scope.filter(|s| !s.is_empty() && *s != "system");
+    match (unit, scope, container) {
+        (Some(u), Some(s), _) => Some(format!("{device}|unit:{s}:{u}")),
+        (Some(u), None, _) => Some(format!("{device}|unit:{u}")),
+        (None, _, Some(c)) => Some(format!("{device}|container:{c}")),
+        _ => None,
+    }
+}
+
+/// The problem one plan is about.
+fn plan_problem(p: &WouldHave, scope: Option<&str>) -> String {
+    let unit = UNIT_PLAYBOOKS
+        .contains(&p.playbook.as_str())
+        .then(|| {
+            let t = &p.trigger;
+            unit_key(&p.device, t.unit.as_deref(), scope, t.container.as_deref())
+        })
+        .flatten();
+    unit.unwrap_or_else(|| format!("{}|{}|{}", p.device, p.playbook, p.key))
+}
+
 impl Engine {
-    fn problem_keys(&self, rec: &IncidentRecord) -> BTreeSet<String> {
-        let mut keys = BTreeSet::from([rec.fingerprint.clone()]);
-        let add = |r: &IncidentRecord, keys: &mut BTreeSet<String>| {
-            for w in r.would_haves.iter().filter_map(|id| self.would_have(id)) {
-                let p = &w.plan;
-                let unit = UNIT_PLAYBOOKS
-                    .contains(&p.playbook.as_str())
-                    .then(|| {
-                        let u = p.trigger.unit.as_ref().map(|u| format!("unit:{u}"));
-                        u.or_else(|| {
-                            p.trigger
-                                .container
-                                .as_ref()
-                                .map(|c| format!("container:{c}"))
-                        })
-                    })
-                    .flatten();
-                keys.insert(match unit {
-                    Some(u) => format!("{}|{u}", p.device),
-                    // the list of waiting updates changes; the problem does not
-                    None if p.playbook == condition::UPDATES => {
-                        format!("{}|{}", p.device, p.playbook)
-                    }
-                    None => format!("{}|{}|{}", p.device, p.playbook, p.key),
-                });
-            }
-        };
-        add(rec, &mut keys);
+    /// Write down, once, what an incident made from `e` is about.
+    pub(super) fn note_own(
+        &mut self,
+        id: &str,
+        e: &Event,
+        matching: &[String],
+        planned: &[WouldHave],
+    ) {
+        if self.own.contains_key(id) {
+            return;
+        }
+        let unit = matching
+            .iter()
+            .any(|m| UNIT_PLAYBOOKS.contains(&m.as_str()))
+            .then(|| {
+                unit_key(
+                    &e.device,
+                    e.unit.as_deref(),
+                    e.field("unit_scope"),
+                    e.container.as_deref(),
+                )
+            })
+            .flatten();
+        let own = unit.or_else(|| {
+            planned
+                .first()
+                .map(|p| plan_problem(p, e.field("unit_scope")))
+        });
+        if let Some(own) = own {
+            self.own.insert(id.to_string(), own);
+        }
+    }
+
+    /// The incident's own problem.
+    pub(super) fn own_problem(&self, r: &IncidentRecord) -> String {
+        // a condition, a silence: the fingerprint says all of it
+        if r.kind != IncidentKind::Events || r.fingerprint.starts_with(condition::PREFIX) {
+            return r.fingerprint.clone();
+        }
+        if let Some(own) = self.own.get(&r.id) {
+            return own.clone();
+        }
+        // a record from before this version
+        r.would_haves
+            .iter()
+            .find_map(|id| self.would_have(id))
+            .map_or_else(|| r.fingerprint.clone(), |w| plan_problem(&w.plan, None))
+    }
+
+    /// The problems a cross-device class and its members add up to.
+    pub(super) fn set_problem(&self, class: &str, members: &[&IncidentRecord]) -> String {
+        let set: BTreeSet<String> = members.iter().map(|r| self.own_problem(r)).collect();
+        let set: Vec<String> = set.into_iter().collect();
+        format!("cross|{class}|{}", set.join(" + "))
+    }
+
+    fn members(&self, cross: &str) -> Vec<&IncidentRecord> {
+        self.incidents
+            .values()
+            .filter(|r| r.cross.as_deref() == Some(cross))
+            .collect()
+    }
+
+    fn problem_keys(&self, rec: &IncidentRecord) -> Vec<String> {
         if rec.kind == IncidentKind::Cross {
-            for r in self.incidents.values() {
-                if r.cross.as_deref() == Some(rec.id.as_str()) {
-                    keys.insert(r.fingerprint.clone());
-                    add(r, &mut keys);
-                }
-            }
+            let class = rec.playbooks.first().map_or("", String::as_str);
+            return vec![self.set_problem(class, &self.members(&rec.id))];
+        }
+        let own = self.own_problem(rec);
+        let mut keys = vec![rec.fingerprint.clone()];
+        if own != rec.fingerprint {
+            keys.push(own);
         }
         keys
+    }
+
+    /// Is this suggestion about `rec`: the same incident, the same problem,
+    /// or (for a cross-device incident) the row its first member has just
+    /// started for this same trouble?
+    fn is_about(&self, p: &Problem, rec: &IncidentRecord, keys: &[String]) -> bool {
+        p.incidents.contains(&rec.id)
+            || p.keys.iter().any(|k| keys.contains(k))
+            || (rec.kind == IncidentKind::Cross
+                && self
+                    .incidents
+                    .get(&p.born)
+                    .is_some_and(|b| b.is_open() && b.cross.as_deref() == Some(rec.id.as_str())))
     }
 
     /// Is `rec` a repeat of an open suggestion? Then count it there and give
@@ -105,13 +197,13 @@ impl Engine {
         act: bool,
         now_ms: i64,
     ) -> Option<String> {
-        let mut keys = self.problem_keys(rec);
+        let keys = self.problem_keys(rec);
         let (i, p) = self
             .problems
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.keys.is_disjoint(&keys))
-            .max_by_key(|(_, p)| p.last_ms)?;
+            .filter(|(_, p)| self.is_about(p, rec, &keys))
+            .max_by_key(|(_, p)| (p.incidents.contains(&rec.id), p.last_ms))?;
         if rec.urgency > p.urgency {
             return None;
         }
@@ -130,30 +222,45 @@ impl Engine {
         let p = &mut self.problems[i];
         p.count = p.count.saturating_add(1);
         p.last_ms = now_ms;
-        p.keys.append(&mut keys);
-        p.incidents.insert(rec.id.clone());
-        bounded(&mut p.keys);
-        bounded(&mut p.incidents);
+        for k in keys {
+            push_bounded(&mut p.keys, k);
+        }
+        push_bounded(&mut p.incidents, rec.id.clone());
         Some(p.fingerprint.clone())
     }
 
     /// A new suggestion for `rec`'s problem, in place of any older one.
     pub(crate) fn start_problem(&mut self, rec: &IncidentRecord, wh: Option<String>, now_ms: i64) {
-        let mut keys = self.problem_keys(rec);
-        let mut incidents = BTreeSet::from([rec.id.clone()]);
-        let old: Vec<Problem>;
-        (old, self.problems) = std::mem::take(&mut self.problems)
-            .into_iter()
-            .partition(|p| !p.keys.is_disjoint(&keys));
-        for mut p in old {
-            keys.append(&mut p.keys);
-            incidents.append(&mut p.incidents);
+        let new_keys = self.problem_keys(rec);
+        let about: Vec<bool> = self
+            .problems
+            .iter()
+            .map(|p| self.is_about(p, rec, &new_keys))
+            .collect();
+        let mut keys = Vec::new();
+        let mut incidents = Vec::new();
+        let mut kept = Vec::new();
+        for (p, about) in std::mem::take(&mut self.problems).into_iter().zip(about) {
+            if about {
+                for k in p.keys {
+                    push_bounded(&mut keys, k);
+                }
+                for i in p.incidents {
+                    push_bounded(&mut incidents, i);
+                }
+            } else {
+                kept.push(p);
+            }
         }
-        bounded(&mut keys);
-        bounded(&mut incidents);
+        for k in new_keys {
+            push_bounded(&mut keys, k);
+        }
+        push_bounded(&mut incidents, rec.id.clone());
+        self.problems = kept;
         self.problems.push(Problem {
             keys,
             incidents,
+            born: rec.id.clone(),
             wh,
             fingerprint: rec.fingerprint.clone(),
             count: 1,
@@ -171,7 +278,7 @@ impl Engine {
     /// An incident that only counts (no output of its own) was said again.
     pub(super) fn count_repeat(&mut self, incident: &str, now_ms: i64) {
         for p in &mut self.problems {
-            if p.incidents.contains(incident) {
+            if p.incidents.iter().any(|i| i == incident) {
                 p.count = p.count.saturating_add(1);
                 p.last_ms = now_ms;
             }
@@ -205,5 +312,22 @@ impl Engine {
             let at_ms = at_ms.max(rec.last_ms);
             self.start_problem(&rec, Some(wh), at_ms);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_drops_the_oldest_entry() {
+        let mut list = Vec::new();
+        // names that sort the other way round from their age
+        for n in (0..=MAX_PARTS).rev() {
+            push_bounded(&mut list, format!("{n:03}"));
+        }
+        assert_eq!(list.len(), MAX_PARTS);
+        assert_eq!(list.first().map(String::as_str), Some("063"));
+        assert_eq!(list.last().map(String::as_str), Some("000"));
     }
 }

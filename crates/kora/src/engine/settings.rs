@@ -7,6 +7,9 @@ use super::*;
 /// A device clock further ahead than this is not believed (FT-1569).
 const AHEAD_MS: i64 = 5 * 60 * 1000;
 const POSTURE: &str = condition::POSTURE;
+/// A stored time is only pulled back when it is further ahead than this: a
+/// server whose clock is behind at the start must not rewrite good times.
+const STORED_AHEAD_MS: i64 = 24 * 3600 * 1000;
 
 /// An event time from a clock that runs ahead becomes the receive time.
 pub(super) fn not_ahead(t: i64, now_ms: i64) -> i64 {
@@ -37,7 +40,7 @@ impl Engine {
         self.held_silence.retain(|d, _| !off.contains(d));
         let mut close: Vec<(String, &'static str)> = Vec::new();
         for r in self.incidents.values_mut().filter(|r| r.is_open()) {
-            if not_ahead(r.last_ms, now_ms) != r.last_ms {
+            if r.last_ms > now_ms.saturating_add(STORED_AHEAD_MS) {
                 r.last_ms = now_ms;
                 r.opened_ms = r.opened_ms.min(now_ms);
                 self.dirty.insert(r.id.clone());

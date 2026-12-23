@@ -7,7 +7,7 @@ spec_hash: ddb87c3576e58932
 
 # flynnosd.kora
 
-The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. It alerts your phone when something is urgent or when a Tentacle goes quiet, and keeps one ticket per problem: a problem that comes back counts on the ticket it has, and in warn mode on the one suggestion, until it has been over for eight days or it gets more urgent.
+The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. It alerts your phone when something is urgent or when a Tentacle goes quiet, and keeps one ticket per problem: a problem that comes back counts on the ticket it has, and in warn mode on the one suggestion, until it has been over for eight days or it gets more urgent. Scoring a row does not stop the count: a row marked right, wrong or noise goes on counting its repeats, because you have judged that problem. A problem across several devices is that set of devices with what each of them had; another set is a new problem.
 
 Everything runs in warn mode. Kora never changes anything on a device; it only records its plan, with the evidence, so you can mark each one Agreed, Missed, Wrong or Noise. Those marks become the scorecard for the review.
 
@@ -103,11 +103,11 @@ sleepy_devices = ["DV-7", "DV-9"]
 ```
 
 ### kora.off_on_purpose
-<!-- gem: config-key/flynnosd.kora.off_on_purpose | 2dd4e9cb8f7d4642 -->
+<!-- gem: config-key/flynnosd.kora.off_on_purpose | 7b8d1436eed2a9c6 -->
 
-Value: list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says off on purpose; when it is on its events count as normal (what a watcher says about such a device is kept raw and makes no incident)
+Value: list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says it is listed as off on purpose; while it is on its events count, its silence does not (a watcher saying only that it is unreachable is kept raw and makes no incident)
 
-Name a device you have switched off on purpose, so Kora does not call its silence a problem. While it is off she opens no silence incident, sends no alert and records no ticket for it, and its health row says "off on purpose". Switch it on and it is watched like any other. Take it off the list when it is back for good. A device id with no record is reported in the health view (`config_errors`).
+Name a device you have switched off on purpose, so Kora does not call its silence a problem. While it is off she opens no silence incident, sends no alert and records no ticket for it, and its health row says it is listed as off on purpose, and when it was last heard. Switch it on and its events count, but its silence does not: the health row then says it is listed as off on purpose, that it is on, and when it was last heard. For a device only another one watches, a report that just says it cannot be reached is dropped; other reports about it count. Take it off the list when it is back for good. A device id with no record is reported in the health view (`config_errors`).
 
 ```toml
 [kora]

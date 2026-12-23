@@ -99,6 +99,12 @@ struct Saved {
     /// before they were kept.
     #[serde(default)]
     problems: Option<Vec<Problem>>,
+    /// What each incident is about, by incident id.
+    #[serde(default)]
+    own: BTreeMap<String, String>,
+    /// When each device's update list last said something waits.
+    #[serde(default)]
+    listed: BTreeMap<String, i64>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -172,6 +178,10 @@ pub struct Engine {
     accepted: BTreeMap<String, BTreeSet<String>>,
     /// The open ticket suggestions.
     problems: Vec<Problem>,
+    /// What each incident is about, by incident id.
+    own: BTreeMap<String, String>,
+    /// When each device's update list last said something waits.
+    listed: BTreeMap<String, i64>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -245,6 +255,15 @@ pub fn cross_urgency(class: &str, own: Urgency) -> Urgency {
     }
 }
 
+/// Is this incident one of those a cross-device incident of `class` over
+/// `devices` takes in?
+fn joins_cross(r: &IncidentRecord, class: &str, devices: &[String]) -> bool {
+    r.kind == IncidentKind::Events
+        && r.is_open()
+        && r.playbooks.iter().any(|p| p == class)
+        && r.devices.iter().any(|d| devices.contains(d))
+}
+
 /// The title of a cross-device incident for a playbook class.
 pub fn cross_title(class: &str, n: usize) -> (String, Option<String>) {
     match class {
@@ -276,6 +295,8 @@ impl Engine {
         let mut held_silence = BTreeMap::new();
         let mut updater = BTreeMap::new();
         let mut problems = None;
+        let mut own = BTreeMap::new();
+        let mut listed = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -284,6 +305,8 @@ impl Engine {
             held_silence = saved.held_silence;
             updater = saved.updater;
             problems = saved.problems;
+            own = saved.own;
+            listed = saved.listed;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -321,6 +344,8 @@ impl Engine {
         let mut engine = Engine {
             accepted: BTreeMap::new(),
             problems: problems.unwrap_or_default(),
+            own,
+            listed,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -593,6 +618,16 @@ impl Engine {
         })
     }
 
+    /// Is this incident spoken for by a cross-device one? Only while that
+    /// one is open: a member held open longer speaks for itself again.
+    pub fn spoken_for(&self, r: &IncidentRecord) -> bool {
+        r.kind == IncidentKind::Events
+            && r.cross
+                .as_deref()
+                .and_then(|x| self.incidents.get(x))
+                .is_some_and(IncidentRecord::is_open)
+    }
+
     /// Warn mode: record that Kora WOULD have opened a ticket, once per
     /// problem (FT-1436), as an `open_ticket` would-have with the subject she
     /// would have used. Nothing is written to FlynnOS.
@@ -752,9 +787,15 @@ impl Engine {
             };
             &held
         };
+        if condition::is_posture_sample(e) {
+            return self.posture_sample(e, now_ms);
+        }
         if let Some((playbook, subject)) = condition::standing_of(e) {
             if playbook == condition::POSTURE && self.is_accepted(&e.device, subject) {
                 return Outcome::default();
+            }
+            if playbook == condition::UPDATES && condition::is_update_list(e) {
+                self.listed.insert(e.device.clone(), now_ms);
             }
             return self.condition(e, playbook, subject, now_ms);
         }
@@ -914,7 +955,13 @@ impl Engine {
         };
         rec.last_ms = core.last_ms;
         rec.count = base_count.saturating_add(core.count);
-        rec.severity = core.severity;
+        // an incident held open keeps the worst it had; one that came back
+        // starts with the weight of this occurrence
+        rec.severity = if reopened {
+            core.severity
+        } else {
+            rec.severity.max(core.severity)
+        };
         rec.cause = core.cause.clone();
         let mut events = core.events.clone();
         for old in base_events {
@@ -948,6 +995,7 @@ impl Engine {
         }
         out.touched.push(id.clone());
         self.dirty.insert(id.clone());
+        self.note_own(&id, e, &matching, &planned.plans);
         for plan in planned.plans {
             out.plans.push(plan.id.clone());
             let w = StoredWouldHave {
@@ -1242,10 +1290,18 @@ impl Engine {
         if n < min {
             return None;
         }
+        // (`track` is looked up again below: the members are read in between)
         let first = track.devices.values().copied().min().unwrap_or(t);
         let id = hash::id("xinc-", &[class, &first.to_string()]);
         let (title, suspect) = cross_title(class, n);
-        let fp = format!("cross:{class}");
+        // one ticket for each set of devices and problems, not one per class
+        let members: Vec<&IncidentRecord> = self
+            .incidents
+            .values()
+            .filter(|r| joins_cross(r, class, &devices))
+            .collect();
+        let set = self.set_problem(class, &members);
+        let fp = format!("cross:{class}:{}", hash::id("", &[&set]));
         let rec = IncidentRecord {
             id: id.clone(),
             fingerprint: fp.clone(),
@@ -1273,14 +1329,10 @@ impl Engine {
             reopens: 0,
             unheard: Default::default(),
         };
-        track.open = Some(id.clone());
+        self.cross.entry(class.to_string()).or_default().open = Some(id.clone());
         // the per-device incidents of this class join it
         for r in self.incidents.values_mut() {
-            if r.kind == IncidentKind::Events
-                && r.is_open()
-                && r.playbooks.iter().any(|p| p == class)
-                && r.devices.iter().any(|d| devices.contains(d))
-            {
+            if joins_cross(r, class, &devices) {
                 r.cross = Some(id.clone());
                 self.dirty.insert(r.id.clone());
             }
@@ -1716,6 +1768,13 @@ impl Engine {
             held_silence: self.held_silence.clone(),
             updater: self.updater.clone(),
             problems: Some(self.problems.clone()),
+            own: self
+                .own
+                .iter()
+                .filter(|(id, _)| self.incidents.contains_key(*id))
+                .map(|(id, own)| (id.clone(), own.clone()))
+                .collect(),
+            listed: self.listed.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

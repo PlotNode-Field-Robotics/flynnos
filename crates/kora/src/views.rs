@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::grants::GrantState;
-use crate::model::{IncidentKind, IncidentRecord, LAB, REAL, StoredWouldHave};
+use crate::model::{IncidentRecord, LAB, REAL, StoredWouldHave};
 use crate::{Kora, lock, utc_time};
 
 /// The words every view carries about device text.
@@ -219,7 +219,7 @@ impl Kora {
                     "watched_by": watched_by,
                     "sleepy": sleepy,
                     "off_on_purpose": off_on_purpose,
-                    "note": is_off.then_some("off on purpose"),
+                    "note": off_on_purpose.then(|| off_note(is_off, hb.map(|h| h.last_ms))),
                     "accepted_settings": self.cfg.accepted_settings.get(d),
                     "key_fingerprint": enrolled.map(|e| e.fingerprint.clone()),
                     "keys_waiting": waiting,
@@ -567,7 +567,7 @@ impl Kora {
         let mut open: Vec<&IncidentRecord> = g
             .real
             .incidents()
-            .filter(|r| r.is_open() && !(r.kind == IncidentKind::Events && r.cross.is_some()))
+            .filter(|r| r.is_open() && !g.real.spoken_for(r))
             .collect();
         open.sort_by(|a, b| b.urgency.cmp(&a.urgency).then(b.last_ms.cmp(&a.last_ms)));
         let top: Vec<String> = open
@@ -646,5 +646,17 @@ impl Kora {
             "src": "device logs (outside data)",
             "more": "get @kora; get @kora/unexplained; Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",
         })
+    }
+}
+
+/// What the health row of a device listed as off on purpose says.
+fn off_note(is_off: bool, last_ms: Option<i64>) -> String {
+    let now = if is_off { "" } else { " (it is on now)" };
+    match last_ms {
+        Some(t) => format!(
+            "listed as off on purpose{now}, last heard at {} UTC",
+            crate::utc_time(t)
+        ),
+        None => format!("listed as off on purpose{now}, no heartbeat from it"),
     }
 }
