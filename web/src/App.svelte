@@ -46,7 +46,7 @@
   const late = import.meta.glob<Component>(['./views/Help.svelte', './views/Guides.svelte'], { import: 'default' });
   let lateLoaded = $state<Record<string, Component>>({});
   let lateFailed = $state<Record<string, boolean>>({});
-  /** The change stream gave up (a restart, a 502) and is being tried again. */
+  /** The change stream is not answering (a restart, a dead connection) and is being tried again. */
   let reconnecting = $state(false);
   /** The build "Update ready" was put aside for; a newer one shows the row again. */
   let putAside = $state<string | null>(null);
@@ -230,6 +230,8 @@
       closed: () => {
         boot.stream = 'closed';
         reconnecting = true;
+        // not reachable until something answers (the check below may)
+        status.reach = 'down';
         // a real 401 goes to sign-in; anything else keeps the app as it is
         void checkSession();
       },

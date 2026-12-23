@@ -27,6 +27,7 @@ You open Home on the phone at 7 in the morning. It greets you with "Good morning
 ## When something goes wrong
 
 - **Offline or the server is down:** a part that cannot load says so, "Cannot load what changed" or "Cannot read health right now", and tries again by itself every 30 seconds. If it had an answer, the last one stays and says it could not be refreshed. Tiles go grey and say when they were last heard.
+- **The live stream stops answering:** every screen shows "Reconnecting to the server" until it is back. A stream that has been quiet for a minute is opened again to check it, so a dead one is noticed even when nothing changes.
 - **Mark caught up fails:** the page shows the reason and the marker stays where it was.
 
 ## See also
