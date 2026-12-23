@@ -3,7 +3,7 @@
 //! `log stream` refuses users outside the `admin` group, and the Tentacle
 //! runs as the unprivileged `_tentacle`. So a separate root launchd job
 //! (`dist/macos/org.flynnos.tentacle-oslog.plist`) runs only Apple's own
-//! `/usr/bin/log` ([`argv`], with the fixed [`PREDICATE`]) and appends its
+//! programs: `newsyslog` once at its start, then `/usr/bin/log` ([`argv`], with the fixed [`PREDICATE`]) and appends its
 //! stdout to a file in a **root-owned** folder (`/var/db/tentacle-oslog`,
 //! root:_tentacle 0750; the file 0640). The Tentacle's user can read the
 //! file but can neither replace it nor put a link in its place, so root
@@ -69,7 +69,7 @@ pub const DEFAULT_PATH: &str = "/var/db/tentacle-oslog/oslog.ndjson";
 /// here and the job's next start rotates the file.
 pub const DEFAULT_CAP: u64 = 64 * 1024 * 1024;
 
-/// What newsyslog renames the file to (`count` 1: one old file).
+/// What newsyslog renames the file to (the newest old file).
 pub const ROTATED_SUFFIX: &str = ".0";
 
 /// How long the path must name a new file before the old one is read to

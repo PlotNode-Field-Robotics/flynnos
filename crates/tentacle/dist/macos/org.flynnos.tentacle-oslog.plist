@@ -5,8 +5,9 @@
   /Library/LaunchDaemons/, root:wheel 0644.
 
   The only job that runs as root, and it runs only Apple's own /bin/sh,
-  /usr/sbin/newsyslog and /usr/bin/log with fixed argument lists: `log stream` refuses users
-  outside the admin group, and no FlynnOS code runs as root.
+  /usr/sbin/newsyslog and /usr/bin/log with fixed argument lists: `log
+  stream` refuses users outside the admin group, and no FlynnOS code runs
+  as root.
 
   - Root writes only in root-owned places: the file in
     /var/db/tentacle-oslog (root:_tentacle 0750; the file takes the
