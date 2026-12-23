@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import { expect, openShell, test } from './fixtures';
-import type { MockItem, MockState } from './mockapi';
+import { expect, openShell, pickByEnter, test } from './fixtures';
+import { mockApi, newState, type MockItem, type MockState } from './mockapi';
 
 // FT-691: a ticket an open ticket blocks says Blocked, worked out by the
 // server from the links, in every layout and on its own page; Status has
@@ -227,8 +227,7 @@ test('adding and removing a "Blocked by" link changes the mark without a reload'
   await area.getByRole('tab', { name: /^Links/ }).click();
   await area.getByTestId('add-link').click();
   const form = area.getByTestId('link-form');
-  await form.getByRole('searchbox').fill('slab');
-  await page.keyboard.press('Enter');
+  await pickByEnter(form.getByRole('searchbox'), 'slab');
   await form.getByRole('combobox').selectOption({ label: 'Blocked by' });
   await form.getByRole('button', { name: 'Save link' }).click();
   await expect(page.getByTestId('save-note')).toHaveText('Link added.');
@@ -361,8 +360,7 @@ test('a picked blocker that was closed meanwhile is explained, nothing is writte
   const state = await open(page, '/views?kind=task&new=1');
   const { form, by, find } = await newForm(page);
   for (const id of ['ft-31', 'ft-35']) {
-    await find.fill(id);
-    await page.keyboard.press('Enter');
+    await pickByEnter(find, id);
   }
   // closed from somewhere else; this device has not heard yet
   Object.assign(state.detail['FT-31'] as object, { closed: { t: T, by: 'flynn' } });
@@ -389,8 +387,7 @@ test('a pick alone counts as unsaved: leaving asks first', async ({ page }) => {
   if (!wide(page)) return;
   const form = page.locator('[data-new-ticket]');
   const by = form.getByRole('group', { name: 'Blocked by' });
-  await by.getByRole('searchbox').fill('ft-31');
-  await page.keyboard.press('Enter');
+  await pickByEnter(by.getByRole('searchbox'), 'ft-31');
   await expect(by.locator('[data-blocker="FT-31"]')).toBeVisible();
   let asked = 0;
   page.once('dialog', (d) => {
@@ -407,11 +404,28 @@ test('a pick alone counts as unsaved: leaving asks first', async ({ page }) => {
   expect(asked).toBe(1);
 });
 
+test('a pick made while the list of items is still on its way waits for the match (FT-1818)', async ({ page }) => {
+  const items = rows();
+  await mockApi(page, newState({ signedIn: true, items, detail: details(items), head: 200 }));
+  let arrive = () => {};
+  const held = new Promise<void>((r) => (arrive = r));
+  await page.route('**/api/v1/index**', async (r) => {
+    await held;
+    await r.fallback();
+  });
+  await page.goto('/views?kind=task&new=1');
+  const { by, find } = await newForm(page);
+  await find.fill('ft-31');
+  await expect(by.getByRole('status')).toHaveText('Getting the list of items');
+  setTimeout(arrive, 500);
+  await pickByEnter(find, 'ft-31');
+  await expect(by.locator('[data-blocker="FT-31"]')).toBeVisible();
+});
+
 test('Blocked by has finger-sized controls on a phone, scrolls nothing sideways and passes axe', async ({ page }) => {
   await open(page, '/views?kind=task&new=1');
   const { by, find } = await newForm(page);
-  await find.fill('ft-31');
-  await page.keyboard.press('Enter');
+  await pickByEnter(find, 'ft-31');
   await find.fill('synthetic');
   await expect(by.getByRole('list', { name: 'Matches' })).toBeVisible();
   if (!wide(page)) {
