@@ -1139,16 +1139,51 @@ fn since_when_and_the_count_are_those_of_the_present_run() {
     let dir = Tmp::new("repeat-run");
     let kora = open(dir.path(), |_| {}, T0);
     let k = enrol(&kora, "DV-6", T0);
-    // one error a day for three weeks, then it fails every hour
-    for day in 0..21 {
-        let at = T0 + day * DAY + HOUR;
-        send(&kora, &k, "DV-6", one_error(at), at);
+    // one error every 23 hours for three weeks, then it fails every hour
+    for n in 0..22 {
+        let at = T0 + HOUR + n * 23 * HOUR;
+        let line = if n == 0 {
+            vec![app_line(at, "t-old", "17:15:32 ERROR [main] old trouble")]
+        } else {
+            one_error(at)
+        };
+        send(&kora, &k, "DV-6", line, at);
     }
     let start = 21 * 24;
     replay(&kora, &k, start..start + 20, one_error);
     let (since, lines) = open_repeat(&kora).expect("open");
     assert!(since >= T0 + 20 * DAY, "not three weeks back: {since}");
     assert!(lines <= 4 * 20 + 1, "{lines}");
+    let old = kora.with_real(|e| {
+        e.incidents()
+            .filter(|r| r.is_open())
+            .flat_map(|r| r.events.iter())
+            .any(|ev| ev.message.contains("old trouble"))
+    });
+    assert!(!old, "an example from a run that is over");
+}
+
+#[test]
+fn a_run_that_never_thinned_is_reported_from_the_window() {
+    let dir = Tmp::new("repeat-thrice");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    // three times a day for 30 days, then every hour
+    let start = 30 * 24;
+    for h in (1..start).step_by(8) {
+        let at = T0 + h * HOUR;
+        send(&kora, &k, "DV-6", one_error(at), at);
+    }
+    assert!(repeat_rows(&kora).is_empty());
+    replay(&kora, &k, start..start + 20, one_error);
+    let (since, lines) = open_repeat(&kora).expect("open");
+    assert!(since >= T0 + (start - 24) * HOUR, "{since}");
+    assert!(lines <= 4 * 20 + 2, "{lines}");
+    let rows = repeat_rows(&kora);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, lines, "the row counts the same lines");
+    let words = format!("in most hours at {} UTC", kora::utc_time(since));
+    assert!(rows[0].0.contains(&words), "{rows:?}");
 }
 
 #[test]
@@ -1159,8 +1194,9 @@ fn a_stray_line_a_day_cannot_hold_it_open_and_a_return_counts_on_the_row() {
     replay(&kora, &k, 1..20, one_error);
     assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
     let first = repeat_rows(&kora);
+    // one line every 23 hours is never 24 quiet hours
     for day in 1..5 {
-        let at = T0 + 20 * HOUR + day * DAY;
+        let at = T0 + 19 * HOUR + day * 23 * HOUR;
         send(&kora, &k, "DV-6", one_error(at), at);
         kora.tick(at + MIN, None);
         assert_eq!(open_with_prefix(&kora, "repeat:"), 0, "day {day}");

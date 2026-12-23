@@ -103,7 +103,12 @@ impl AppErrors {
 fn level_of(word: &str) -> Option<bool> {
     let bare = word.trim_matches(['[', ']', '(', ')', ':']);
     // `ERROR:logger:text`
-    let level = bare.split(':').next().unwrap_or(bare);
+    let (level, rest) = bare.split_once(':').unwrap_or((bare, ""));
+    // `ERROR:0` counts errors, it does not say one
+    let number = rest.trim_end_matches([',', ';']);
+    if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
     let bracketed = word.starts_with('[');
     match level {
         "ERROR" | "ERR" | "CRITICAL" | "FATAL" | "FTL" => Some(true),
@@ -135,7 +140,7 @@ fn says_error(message: &str) -> bool {
     let mut inside = None;
     for (i, word) in words.iter().enumerate() {
         if let Some(close) = inside {
-            if word.ends_with(close) {
+            if word.trim_end_matches(':').ends_with(close) {
                 inside = None;
             }
             continue;
@@ -283,6 +288,8 @@ impl Engine {
         if a.hours.len() < RAISE_HOURS {
             return None;
         }
+        // a run that never thinned may be weeks old: say what the window holds
+        a.start_over();
         let fingerprint = format!("{PREFIX}{key}");
         let id = hash::id("rinc-", &[&fingerprint, &now_ms.to_string()]);
         // the row keeps these words: nothing in them may go stale
@@ -413,6 +420,7 @@ mod tests {
             // bracketed names before the level
             "[10:00:00] [main] ERROR x",
             "[10:00:00] [Server thread] ERROR x",
+            "[12:00:00] [Server thread]: ERROR x",
             // logfmt, any case
             "level=ERROR msg=x",
             "ts=2026-01-02T03:04:05Z Level=Error msg=x",
@@ -434,6 +442,8 @@ mod tests {
             "2026-01-02 10:00:00,123 - myapp - fetch ERROR",
             "[10:00:00] [main] INFO ERROR x",
             "[10:00:00] [main] ran ERROR x",
+            "ERROR:0 WARN:0",
+            "[10:00:00] ERROR:12, WARN:3",
             "level=info msg=\"level=error\"",
             "level=warn msg=x",
             "INFO retrying, level=error was seen",
