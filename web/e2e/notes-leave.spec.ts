@@ -120,3 +120,21 @@ test('coming back to the tab reads the note again, never over the draft', async 
   await expect(pane).toContainText('written elsewhere');
   await expect(box).toHaveValue('my synthetic words');
 });
+
+for (const [status, words] of [
+  [404, 'no longer exists on the server'],
+  [500, 'could not be read again'],
+] as const) {
+  test(`a re-read answered ${status} leaves the draft in the editor`, async ({ page }) => {
+    await openShell(page, '/notes?id=NT-4', { notes: [note('NT-4', 'Synthetic fence plan')] });
+    const { pane, box } = parts(page);
+    await pane.getByRole('button', { name: 'Edit', exact: true }).click();
+    await box.fill('my synthetic words');
+    await page.route('**/api/v1/notes/NT-4', (r) => r.fulfill({ status, json: { error: 'synthetic' } }));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(pane).toContainText(words);
+    await expect(box).toHaveValue('my synthetic words');
+    await expect(pane.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+    await expect(pane.getByRole('button', { name: 'Cancel', exact: true })).toBeEnabled();
+  });
+}

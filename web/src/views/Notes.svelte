@@ -51,6 +51,8 @@
   let one = $state<Note | null>(null);
   let oneState = $state<'none' | 'loading' | 'ok' | 'missing' | 'failed'>('none');
   let oneReload = $state(0);
+  /** Why the note on screen could not be read again. */
+  let stale = $state('');
 
   /** What the person is doing on the right: reading, editing, or writing a new note. */
   let mode = $state<'read' | 'edit' | 'new'>('read');
@@ -110,12 +112,18 @@
       (n) => {
         one = n;
         oneState = 'ok';
+        stale = '';
       },
       (e: unknown) => {
         if (ctl.signal.aborted) return;
-        if (e instanceof ApiFailure && e.status === 404) oneState = 'missing';
-        // a failed re-read keeps the note already on screen, and any draft of it
-        else oneState = one?.id === id ? 'ok' : 'failed';
+        const gone = e instanceof ApiFailure && e.status === 404;
+        const onScreen = one?.id === id;
+        // a re-read never takes a held draft off the screen, not even for a deleted note
+        if (gone && !(onScreen && dirty)) oneState = 'missing';
+        else if (onScreen) {
+          oneState = 'ok';
+          stale = gone ? 'This note no longer exists on the server. Copy any text you want to keep.' : 'This note could not be read again just now.';
+        } else oneState = 'failed';
       },
     );
     return () => ctl.abort();
@@ -147,6 +155,7 @@
     said = '';
     problem = '';
     unsaved = '';
+    stale = '';
   });
 
   const sameTags = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
@@ -684,6 +693,7 @@
             <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => setFlag(n, 'archived', !n.archived)}>{n.archived ? 'Unarchive' : 'Archive'}</button>
           </div>
         {/if}
+        {#if stale}<p class="problem" role="status">{stale}</p>{/if}
         {#if said}<p class="said" role="status">{said}</p>{/if}
         {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
       {/if}
