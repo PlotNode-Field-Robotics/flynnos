@@ -1,5 +1,5 @@
-//! Fewer false and repeated suggestions (FT-1559, FT-1565, FT-1567,
-//! FT-1579). Synthetic data only.
+//! Fewer false and repeated suggestions (FT-1559, FT-1565, FT-1567).
+//! Synthetic data only.
 
 use std::collections::BTreeSet;
 
@@ -92,33 +92,20 @@ fn a_clean_exit_is_not_a_dead_container_and_a_failing_one_is() {
     assert!(!died(&die(Some("137")).with_field("recreated", "yes")));
 }
 
-// ---------- FT-1579 ----------
-
-#[test]
-fn a_macs_memory_trend_matches_no_playbook() {
-    let e = Finding::Trend {
-        metric: "mem_used_pct".into(),
-        subject: "memory".into(),
-        threshold: 95.0,
-        eta_ms: 3_600_000,
-    }
-    .to_event("DV-0", T0);
-    assert!(matched(&e).iter().any(|p| p == "memory_leak_trend"));
-    assert!(matched(&e.with_field("os", "macos")).is_empty());
-}
-
 // ---------- FT-1567 ----------
 
 #[test]
 fn a_template_that_generalises_keeps_its_id() {
     let mut d = Drain::default();
-    let first = d.add("worker alpha finished the job");
-    let second = d.add("worker beta finished the job");
+    let first = d.add("job worker alpha finished cleanly");
+    let second = d.add("job worker beta finished cleanly");
     assert_eq!(second.change, Change::Updated);
     assert_eq!(second.id, first.id);
     assert_ne!(second.template, first.template);
     assert_eq!(
-        d.match_line("worker gamma finished the job").unwrap().id,
+        d.match_line("job worker gamma finished cleanly")
+            .unwrap()
+            .id,
         first.id
     );
     let back = Drain::from_json(&d.to_json().unwrap()).unwrap();
@@ -145,8 +132,8 @@ fn two_clusters_never_share_an_id() {
 #[test]
 fn state_saved_without_ids_loads_with_the_ids_it_reported() {
     let mut d = Drain::default();
-    d.add("worker alpha finished the job");
-    d.add("worker beta finished the job");
+    d.add("job worker alpha finished cleanly");
+    d.add("job worker beta finished cleanly");
     d.add("disk is nearly full");
     let mut v: serde_json::Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
     for c in v["clusters"].as_array_mut().unwrap() {

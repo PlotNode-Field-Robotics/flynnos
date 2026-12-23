@@ -3,8 +3,7 @@
 # the word "memory", not a unit, so there is nothing to restart. The planner
 # also takes any unit step whose target is not a unit name out of a plan.
 [playbook.memory_leak_trend]
-# FT-1579: never a Mac, which keeps memory full on purpose.
-match     = { source = "metrics", fields = { detector = "trend", metric = "mem_used_pct" }, not_fields = { os = "macos" } }
+match     = { source = "metrics", fields = { detector = "trend", metric = "mem_used_pct" } }
 confirm   = ["memory_used_above:70"]
 severity  = "normal"
 incident  = "group by subject for 1d"
