@@ -25,7 +25,10 @@
 #      update, so a machine where it cannot run never blames a build for it.
 #      A build that fails ONLY the MCP or side-unit check is rolled back and
 #      listed "soft-fail:": it gets 3 tries in all, then it is refused
-#   6. prints the version now running
+#   6. prints the version now running, and one line for each hand-installed file
+#      (this script, flynnos-update.service and .timer, the Caddyfile) that
+#      differs from the copy in the build's host/ folder, if it has one. A report
+#      only: nothing is installed or restarted, and the run does not fail
 #
 # The Portal web app (web/ in the tarball) is part of the same release, so the
 # UI and the API switch together:
@@ -114,6 +117,8 @@
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
 #   RESTART_TIMEOUT=180   (seconds a restart may take: the unit itself has no limit)
 #   FLYNNOS_DATA=/var/lib/flynnos/disc.seg   MCP_TIMEOUT=5   (the MCP check)
+#   UPDATER_PATH=/usr/local/sbin/flynnos-arcade-update   UNIT_DIR=/etc/systemd/system
+#   CADDYFILE=/etc/caddy/Caddyfile   (the hand-installed files compared, step 6)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 #   AUTO=0 (1: the unattended mode above)
 #   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
@@ -137,6 +142,9 @@ AUTO=${AUTO:-0}
 PORTAL_URL=${PORTAL_URL:-}
 FLYNNOS_DATA=${FLYNNOS_DATA:-/var/lib/flynnos/disc.seg}
 MCP_TIMEOUT=${MCP_TIMEOUT:-5}
+UPDATER_PATH=${UPDATER_PATH:-/usr/local/sbin/flynnos-arcade-update}
+UNIT_DIR=${UNIT_DIR:-/etc/systemd/system}
+CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
 FAILED="$STATE_DIR/arcade-failed"
 PENDING="$STATE_DIR/arcade-pending"
 LOCK="$STATE_DIR/arcade-update.lock"
@@ -415,6 +423,30 @@ net_down() { # $1 = why. Unattended: count it, and only fail after NET_FAIL_MAX 
   # not journal(): that would keep this run's output as $LOG and overwrite the last real one
   printf 'flynnos-update: network unreachable (%s), will try next timer run (%s of %s before an alert)\n' "$1" "$n" "$NET_FAIL_MAX" >&3
   exit 0
+}
+
+# The updater, its units and the Caddyfile are installed by hand, so a merged
+# change to one is not live until somebody copies it. Say which ones differ from
+# the copies in the verified build (FT-1620). Only says so. A file the build does
+# not carry, or that is not installed here, is passed over.
+report_drift() { # $1 = the unpacked build
+  local pair new old a b
+  for pair in "arcade-update.sh:$UPDATER_PATH" \
+    "flynnos-update.service:$UNIT_DIR/flynnos-update.service" \
+    "flynnos-update.timer:$UNIT_DIR/flynnos-update.timer" \
+    "Caddyfile.template:$CADDYFILE"; do
+    new="$1/host/${pair%%:*}"
+    old=${pair#*:}
+    [ -f "$new" ] && [ -f "$old" ] || continue
+    a=$(sha256sum < "$new") || continue
+    if ! b=$(sha256sum < "$old"); then
+      err "note: cannot read $old, so it is not compared with build $build_sha"
+      continue
+    fi
+    [ "$a" != "$b" ] || continue
+    err "installed $old differs from build $build_sha: install it by hand, see deploy/arcade-update/README.md"
+    journal "installed $old differs from build $build_sha: install it by hand, see deploy/arcade-update/README.md"
+  done
 }
 
 wait_for() { # $@ = a command that succeeds when the service is right
@@ -906,8 +938,9 @@ if [ "$WEB" = 1 ]; then
 fi
 
 # libpdfium: the pinned build only, whatever the tarball's own file says
+# (a moved pin usually means this script is old: say what differs before refusing)
 [ "$(sha256sum "$src/libpdfium.so" | cut -d' ' -f1)" = "$PDFIUM_SO_SHA256" ] \
-  || bad_build "$build_sha" "libpdfium.so in the tarball is not the pinned build"
+  || { report_drift "$src" || true; bad_build "$build_sha" "libpdfium.so in the tarball is not the pinned build"; }
 (cd "$src" && sha256sum -c PDFIUM.sha256 > /dev/null) || bad_build "$build_sha" "PDFIUM.sha256 does not match libpdfium.so"
 
 # Run the new binary before touching BIN_DIR.
@@ -1098,6 +1131,7 @@ fi
 [ "$WEB" != 1 ] || say "Portal web build now served: $web_id (previous kept for rollback)"
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
 journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}$([ "$sick" = 0 ] || echo "; the install before it was NOT healthy")$([ "$mcp_skipped" = 0 ] || echo "; MCP NOT checked (the check did not work before the update)")"
+report_drift "$src" || true
 # The TV app (FT-773): a new build may carry a new TV app. The TV updater is its
 # own unit (it runs as the user that keeps the signing key); starting it is
 # best effort and never part of this update's result.
