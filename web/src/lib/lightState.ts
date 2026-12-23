@@ -28,6 +28,8 @@ export interface Light {
   waiting: number;
   /** Devices that are down or whose key failed. */
   devicesDown: number;
+  /** Their names, as the watch list has them. */
+  downNames: string[];
   /** ARCADE itself says it needs a look. */
   arcadeNeeds: boolean;
   /** The answers are not fresh: the last ask failed, or the last good one is over OLD_MS old. */
@@ -41,10 +43,11 @@ export function deriveLight(i: LightInput): Light {
   const waiting = i.digest?.needs_flynn.total ?? 0;
   const arcadeNeeds = i.health?.arcade.state === 'needs';
   const devices = i.health?.devices.targets ?? [];
-  const devicesDown = devices.filter((d) => DEVICE_DOWN.has(d.state)).length;
+  const downNames = devices.filter((d) => DEVICE_DOWN.has(d.state)).map((d) => d.name);
+  const devicesDown = downNames.length;
   const count = waiting + (arcadeNeeds ? 1 : 0) + devicesDown;
   const old = i.failed || (i.okAt !== null && i.now - i.okAt > OLD_MS);
-  const base = { count, waiting, devicesDown, arcadeNeeds, old };
+  const base = { count, waiting, devicesDown, downNames, arcadeNeeds, old };
 
   if (!i.health && !i.digest) return { ...base, state: 'unknown', count: 0 };
   // a real thing that needs a look outranks "old": it stays amber, and the

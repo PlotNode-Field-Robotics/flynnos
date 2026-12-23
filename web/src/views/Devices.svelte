@@ -14,7 +14,7 @@
   import NotesAbout from '../lib/NotesAbout.svelte';
   import { ApiFailure, Unconfirmed } from '../lib/api';
   import { PlanDiffers, sayError } from '../lib/auth';
-  import { approveDevice, deviceKind, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
+  import { approveDevice, deviceKind, devicesSummary, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
   import { ago } from '../lib/greeting';
   import { itemHref, navigateHref, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -204,7 +204,6 @@
   const screens = $derived(ready.filter((d) => d.reach === 'screen'));
   const upCount = $derived(machines.filter((d) => how(d).key === 'up').length);
   const offCount = $derived(machines.filter((d) => how(d).key === 'off').length);
-  const notKnown = $derived(machines.length - upCount - offCount);
   const shownMachines = $derived(show === 'all' ? machines : show === 'up' || show === 'off' ? machines.filter((d) => how(d).key === show) : []);
   const filters = $derived<{ key: Show; word: string; n: number }[]>([
     { key: 'all', word: 'All', n: data?.devices.length ?? 0 },
@@ -212,17 +211,7 @@
     { key: 'off', word: 'Off', n: offCount },
     { key: 'screens', word: 'Screens', n: screens.length },
   ]);
-  const summary = $derived(
-    [
-      `${upCount} up`,
-      `${offCount} off`,
-      notKnown ? `${notKnown} not known yet` : '',
-      `${screens.length} screen${screens.length === 1 ? '' : 's'}`,
-      waiting.length ? `${waiting.length} waiting` : '',
-    ]
-      .filter(Boolean)
-      .join(', '),
-  );
+  const summary = $derived(devicesSummary(data?.devices ?? []));
 
   /** What a waiting device says it is, in one line; none of it checked. */
   function says(w: WaitingDevice): string {

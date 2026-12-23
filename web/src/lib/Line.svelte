@@ -13,6 +13,9 @@
     target: string;
   }
 
+  /** The most down watches named; the rest are counted. */
+  const NAMED = 3;
+
   const phrases = $derived.by((): Phrase[] => {
     const l = lightNow();
     const out: Phrase[] = [];
@@ -26,8 +29,13 @@
 
     // the machines, only when the server said so
     if (l.arcadeNeeds) add('arcade', 'ARCADE needs a look.', 'h-health');
+    // the watch list, not the Devices screen's records, so the words say which
+    // and Home, which draws no tile for them, names them (FT-1670)
     if (l.devicesDown > 0) {
-      add('devices', l.devicesDown === 1 ? '1 device is down.' : `${l.devicesDown} devices are down.`, 'h-health');
+      const what = l.devicesDown === 1 ? 'watched address is' : 'watched addresses are';
+      const names = l.downNames.slice(0, NAMED).join(', ');
+      const more = l.devicesDown > NAMED ? `, and ${l.devicesDown - NAMED} more` : '';
+      add('devices', `${l.devicesDown} ${what} down: ${names}${more}.`, 'h-health');
     }
 
     // power: exactly one fresh Home Assistant entity that is clearly a battery
