@@ -40,6 +40,8 @@
   // ticket at /i/FT-n without leaving this screen, so the list keeps its
   // scroll, filters and open groups; App.svelte draws this screen for a
   // ticket's address on a wide window. Narrower, a row opens the ticket page.
+  // Table, Timeline and Board take the whole width until a ticket or the New
+  // form is open (FT-1676).
   //
   // Phone (FT-659): narrower than 1100 px the four filter chips and More fold
   // into one "Filters · N" chip that opens a bottom sheet (lib/Sheet.svelte, a
@@ -490,6 +492,8 @@
   const setCount = $derived([tFilter.status, tFilter.priority, tFilter.kind, tFilter.category].filter((v) => v !== '').length);
   /** The ticket open in the right pane (its row is marked). */
   const openId = $derived(route.view === 'item' && isTicketId(route.id) ? route.id : null);
+  /** Table, Timeline and Board take the whole width until a ticket or the New form opens (FT-1676). */
+  const full = $derived(split && layout !== 'list' && !openId && !composing);
 
   function setFilter(name: string, value: string) {
     filters[name] = value;
@@ -1096,7 +1100,7 @@
 {/if}
 
 {#snippet ticketsScreen()}
-  <div class="tickets" class:split class:solo={composing && narrow} class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
+  <div class="tickets" class:split class:full class:solo={composing && narrow} class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
     <!-- the capture only guards a row click while the pane's form holds something (FT-670) -->
     <section class="list" id="tickets-list" aria-labelledby="tickets-h" data-ticket-list onclickcapture={guardRow}>
       <div class="lhead">
@@ -1338,7 +1342,7 @@
       </Sheet>
     {/if}
 
-    {#if split}
+    {#if split && !full}
       <!-- the line between the list and the pane drags, and moves with the arrow keys (FT-669):
            a focusable separator is a widget in WAI-ARIA (the window splitter pattern), which the lint does not know -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -1366,7 +1370,7 @@
       </div>
     {/if}
     <!-- one block for both widths, so narrowing never makes a second form (FT-1522) -->
-    {#if split || composing}
+    {#if (split && !full) || composing}
       <section class="detail" aria-label={composing && !openId ? 'New ticket' : 'Open ticket'} data-ticket-pane>
         {#if composing && !openId}
           <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} bind:maybeMade oncancel={cancelNew} oncreated={created} />
@@ -1569,6 +1573,11 @@
     height: calc(100dvh - var(--safe-t) - var(--top-h));
     min-height: 480px;
     overflow: hidden;
+  }
+
+  /* a wide layout with no ticket open: no line and no pane, the list has it all (FT-1676) */
+  .tickets.split.full {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .list {
