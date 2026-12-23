@@ -675,7 +675,8 @@ fn binding_the_approval_device_never_waits_for_auth_under_the_store_lock() {
     std::thread::sleep(Duration::from_secs(1));
     let waiting = !bind.is_finished();
     let store_lock = std::fs::File::open(rig.auth_dir.path().join(LOCK)).unwrap();
-    let store_free = store_lock.try_lock().is_ok();
+    // shared: a slow bind may still be reading; an update would refuse this
+    let store_free = store_lock.try_lock_shared().is_ok();
     drop(store_lock);
 
     release.send(()).unwrap();
