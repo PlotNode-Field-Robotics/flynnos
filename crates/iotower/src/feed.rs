@@ -31,6 +31,10 @@ pub struct Config {
     /// be retired when `max_sources` is reached; its counts go to
     /// `iotower.retired`.
     pub idle_ms: i64,
+    /// Ring places a source may hold, by exact source name (FT-1713): past
+    /// its share it loses its own oldest entry, so a source that strangers
+    /// can write to never scrolls the others out.
+    pub source_caps: BTreeMap<String, usize>,
 }
 
 impl Default for Config {
@@ -48,6 +52,7 @@ impl Default for Config {
             max_field_bytes: 512,
             max_bytes: 8 << 20,
             idle_ms: 3_600_000,
+            source_caps: BTreeMap::new(),
         }
     }
 }
@@ -409,21 +414,51 @@ impl Feed {
         self.next_seq += 1;
         e.touched = self.bump();
         self.ring_bytes += esize(&e);
+        let source = e.source.clone();
         self.ring.push_back(e);
+        self.hold_to_cap(&source);
         while self.ring.len() > self.cfg.capacity.max(1)
             || (self.ring_bytes > self.cfg.max_bytes && self.ring.len() > 1)
         {
             let Some(old) = self.ring.pop_front() else {
                 break;
             };
-            self.ring_bytes = self.ring_bytes.saturating_sub(esize(&old));
-            self.evicted += 1;
-            if old.unacked() {
-                self.kept.push_back(old);
-                while self.kept.len() > self.cfg.pinned_capacity {
-                    self.kept.pop_front();
-                    self.pins_lost += 1;
-                }
+            self.retire(old);
+        }
+    }
+
+    /// Drop the source's own oldest ring entry when it is over its share.
+    fn hold_to_cap(&mut self, source: &Source) {
+        let Some(&cap) = self.cfg.source_caps.get(source.as_str()) else {
+            return;
+        };
+        let mut held = self
+            .ring
+            .iter()
+            .enumerate()
+            .filter(|x| x.1.source == *source);
+        let Some((oldest, _)) = held.next() else {
+            return;
+        };
+        if held.count() >= cap.max(1)
+            && let Some(old) = self.ring.remove(oldest)
+        {
+            self.retire(old);
+        }
+    }
+
+    /// Account for an entry that left the ring; an unacked pin is kept.
+    fn retire(&mut self, old: Entry) {
+        self.ring_bytes = self.ring_bytes.saturating_sub(esize(&old));
+        self.evicted += 1;
+        if old.unacked() {
+            // `kept` stays in arrival order: a capped source's entry can
+            // leave before an older one of another source
+            let at = self.kept.partition_point(|k| k.seq < old.seq);
+            self.kept.insert(at, old);
+            while self.kept.len() > self.cfg.pinned_capacity {
+                self.kept.pop_front();
+                self.pins_lost += 1;
             }
         }
     }
@@ -1200,6 +1235,31 @@ mod tests {
         // b's unacked error is still counted
         assert_eq!(s.unacked, 1);
         assert_eq!(s.lines.iter().sum::<u64>(), 4);
+    }
+
+    #[test]
+    fn a_capped_source_loses_only_its_own_oldest_and_kept_stays_in_order() {
+        let mut f = Feed::new(Config {
+            capacity: 6,
+            rate_per_sec: 1000,
+            burst: 1000,
+            source_caps: [("noisy".to_string(), 2)].into(),
+            ..Config::default()
+        });
+        f.ingest(rec("tron", Level::Error, "old"), 0);
+        for i in 0..4 {
+            f.ingest(rec("noisy", Level::Error, &format!("n{i}")), 0);
+        }
+        for i in 0..5 {
+            f.ingest(rec("usb", Level::Info, &format!("u{i}")), 0);
+        }
+        // noisy errors left the ring before the older one did: every unacked
+        // error is still there, in arrival order, and found by its number
+        let t = f.tail(&Filter::default(), None, 100);
+        let seqs: Vec<u64> = t.entries.iter().map(|e| e.seq).collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        assert!(seqs.iter().all(|s| f.get(*s).is_some()));
+        assert_eq!(f.summary().unacked, 5);
     }
 
     #[test]

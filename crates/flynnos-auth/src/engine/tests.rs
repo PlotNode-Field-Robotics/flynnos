@@ -507,6 +507,42 @@ fn a_blocked_source_drops_nobody_when_all_slots_are_taken() {
 }
 
 #[test]
+fn a_flood_cannot_drop_a_request_while_its_pin_is_checked() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    let owner = "203.0.113.7";
+    let first = e.open_consent(&mut st, &c, owner, 0, &r).unwrap();
+    e.open_consent(&mut st, &c, owner, 0, &r).unwrap();
+    let begun = e.begin_confirm(
+        &mut st,
+        true,
+        &first.id,
+        &first.cookie,
+        &approve(ScopeSet::read_only(), "main"),
+        owner,
+        1,
+        &r,
+    );
+    let Begin::VerifyPin { scopes, label } = begun else {
+        panic!("{begun:?}")
+    };
+    // 32 other addresses open two each while the check runs
+    for n in 0..32 {
+        let src = format!("192.0.2.{n}");
+        e.open_consent(&mut st, &c, &src, 2, &r).unwrap();
+        e.open_consent(&mut st, &c, &src, 2, &r).unwrap();
+    }
+    assert_eq!(st.consents.len(), MAX_OPEN_CONSENTS);
+    let got = e.finish_confirm(&mut st, &first.id, scopes, label, true, owner, 3, &r);
+    assert!(
+        matches!(got, Confirmed::Redirect { approved: true, .. }),
+        "{got:?}"
+    );
+}
+
+#[test]
 fn wrong_pins_lock_and_only_unlock_opens() {
     let e = eng();
     let r = CounterRng::default();

@@ -344,7 +344,10 @@ fn network(source: &str) -> String {
 /// its own limit loses its own oldest. When all slots are taken, the busiest
 /// network loses its oldest; on a tie the asking network pays before a
 /// stranger does, so nobody pushes others out by asking again. A request the
-/// owner approved from the shell is never dropped.
+/// owner approved from the shell is never dropped. A request whose PIN has
+/// been tried (its check may still be running) goes only when no untried one
+/// is left (FT-1716); each such try counts towards the PIN lock, so strangers
+/// cannot hold many places this way.
 fn make_room(st: &mut State, source: &str) {
     let waiting: Vec<usize> = (0..st.consents.len())
         .filter(|&i| st.consents[i].local_approval.is_none())
@@ -363,7 +366,9 @@ fn make_room(st: &mut State, source: &str) {
             .iter()
             .map(|&i| (i, network(&st.consents[i].source)))
             .collect();
+        let untried = nets.iter().any(|(i, _)| st.consents[*i].tries == 0);
         nets.iter()
+            .filter(|(i, _)| !untried || st.consents[*i].tries == 0)
             .max_by_key(|(i, n)| {
                 let open = nets.iter().filter(|(_, m)| m == n).count();
                 (open, *n == mine, std::cmp::Reverse(*i))
