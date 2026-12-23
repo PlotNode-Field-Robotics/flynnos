@@ -133,7 +133,7 @@ run SVC_UP=1 || no "listed after a bad checksum: exit $?"
 [ ! -s "$w/out" ] || no "listed after a bad checksum: wrote to the journal"
 
 # network errors: exit 0 with one line, counted; the Nth in a row fails; a real
-# HTTP error (404) fails at once; a good fetch resets the count
+# HTTP error (403) fails at once; a good fetch resets the count
 (cd "$w/rel" && sha256sum "flynnos-aarch64-linux-$sha.tar.gz" > SHA256SUMS)
 echo "0000000 1600000000" > "$w/state/arcade-build"
 rm -f "$w/state/arcade-netfail"
@@ -145,8 +145,58 @@ run CURL_RC=35 NET_FAIL_MAX=6 && no "network down: the 6th run in a row did not 
 grep -q 'flynnos-update: failed: network unreachable for 6 runs' "$w/out" || no "6th: no failed line: $(cat "$w/out")"
 run CURL_RC=22 CURL_CODE=503 NET_FAIL_MAX=9 || no "HTTP 503: exit $?"
 grep -q 'network unreachable (HTTP 503)' "$w/out" || no "HTTP 503 not treated as network"
-run CURL_RC=22 CURL_CODE=404 && no "HTTP 404 did not fail"
-grep -q 'flynnos-update: failed: download failed' "$w/out" || no "404: no failed line"
+run CURL_RC=22 CURL_CODE=403 && no "HTTP 403 did not fail"
+grep -q 'flynnos-update: failed: download failed' "$w/out" || no "403: no failed line"
+
+# FT-1870: a file that is gone (404) is publishing in progress: exit 0, and a
+# failure only once that has lasted PUBLISH_WAIT with no good run between
+tb="flynnos-aarch64-linux-$sha.tar.gz"
+rm -f "$w/state/arcade-publishing" "$w/state/arcade-failed"
+for f in SHA256SUMS "$tb"; do
+  run SVC_UP=1 CURL_RC=22 CURL_CODE=404 CURL_ONLY="$f" || no "404 on $f: exit $? $(cat "$w/out" "$w/err")"
+  grep -qx "flynnos-update: publishing in progress ($f is not in the release (HTTP 404)), will try next timer run" "$w/out" \
+    || no "404 on $f: line: $(cat "$w/out")"
+  [ -s "$w/state/arcade-publishing" ] || no "404 on $f: the start was not noted"
+done
+[ ! -e "$w/state/arcade-failed" ] || no "404: the build was listed"
+[ ! -e "$w/state/arcade-netfail" ] || no "404: counted as a network failure"
+# $1 = seconds since the first such result, $2 = since the last one
+marker() { local t; t=$(date +%s); echo "$((t - $1)) $((t - $2))" > "$w/state/arcade-publishing"; }
+gone() { run SVC_UP=1 CURL_RC=22 CURL_CODE=404 CURL_ONLY="$tb"; }
+started_again() { # $1 = label: a plain wait, counted from now
+  gone || no "$1: exit $? $(cat "$w/out")"
+  grep -q 'publishing in progress' "$w/out" || no "$1: line: $(cat "$w/out")"
+  read -r first _ < "$w/state/arcade-publishing"
+  [ $(($(date +%s) - first)) -lt 60 ] || no "$1: the wait did not start again"
+}
+marker 840 60
+gone || no "404 for 14 minutes: exit $?"
+marker 960 60
+gone && no "404 for 16 minutes did not fail"
+grep -q '^flynnos-update: failed: publishing is stuck for 16 minutes: .*HTTP 404' "$w/out" || no "404 stuck: line: $(cat "$w/out")"
+# told once: the runs after it say so and do not fail
+gone || no "404 after it was told: exit $? $(cat "$w/out")"
+grep -q 'publishing still stuck .*already reported' "$w/out" || no "404 after it was told: line: $(cat "$w/out")"
+# a marker left from days ago, a clock that went back, a broken marker
+marker 259200 259200
+started_again "404 days after the last one"
+marker -7200 -7200
+started_again "404 after the clock went back"
+echo 1700000000 > "$w/state/arcade-publishing"
+started_again "404 with a marker of one number"
+# a run that finds something else ends the wait, a failure too
+marker 960 60
+run SVC_UP=1 CURL_RC=22 CURL_CODE=403 && no "403 while waiting did not fail"
+[ ! -e "$w/state/arcade-publishing" ] || no "a failed run did not end the publishing wait"
+# the network says nothing about the release: the wait goes on
+marker 600 60
+run SVC_UP=1 CURL_RC=6 || no "network failure while waiting: exit $?"
+[ -s "$w/state/arcade-publishing" ] || no "a network failure ended the publishing wait"
+rm -f "$w/state/arcade-netfail"
+echo "$sha 1700000000" > "$w/state/arcade-build"
+run || no "404, then up to date: exit $?"
+[ ! -e "$w/state/arcade-publishing" ] || no "a good run did not end the publishing wait"
+echo "0000000 1600000000" > "$w/state/arcade-build"
 # the tarball keeps failing while SHA256SUMS works: the count must still reach the alert
 rm -f "$w/state/arcade-netfail" "$w/state/arcade-failed"
 cp "$w/state/arcade-update.log" "$w/log.before"
@@ -263,7 +313,9 @@ case "$url" in
       build) printf '{"server":"%s","web":"%s"}\n' "$("$BOX/running" version)" "$(basename "$(readlink "$WEB_ROOT/current")")" ;;
       build.json) if [ -n "${BAD_WEB:-}" ] && [[ $(readlink "$WEB_ROOT/current") = *bbbbbbb* ]]; then exit 7; fi; cat "$WEB_ROOT/current/build.json" ;;
     esac ;;
-  *) cp "$BOX/rel/$name" "$out" ;;
+  *)
+    [ -f "$BOX/rel/$name" ] || { printf 404; exit 22; }
+    cp "$BOX/rel/$name" "$out" ;;
 esac
 EOF
 # KILL_AT_RESTART: the updater gets this signal as the restart begins; a build
@@ -412,7 +464,7 @@ case "\$1" in
 esac
 EOF
 }
-release() { # $1 = sha, $2 = version, $3 = ok, sick or HANG: the newest build
+release() { # $1 = sha, $2 = version, $3 = ok, sick or HANG, $4 = commit time: the newest build
   local t=flynnos-aarch64-linux-$1 b
   rm -rf "${x:?}/rel" "${x:?}/pkg/$t"
   mkdir -p "$x/rel" "$x/pkg/$t/web"
@@ -422,7 +474,7 @@ release() { # $1 = sha, $2 = version, $3 = ok, sick or HANG: the newest build
   chmod +x "$x/pkg/$t/flynnos-mcp"
   cp "$x/pkg/libpdfium.so" "$x/pkg/$t/"
   (cd "$x/pkg/$t" && sha256sum libpdfium.so > PDFIUM.sha256)
-  echo "$1 1700000000" > "$x/pkg/$t/VERSION"
+  echo "$1 ${4:-1700000000}" > "$x/pkg/$t/VERSION"
   echo web > "$x/pkg/$t/web/index.html"
   printf '{"build_id":"%s00000"}\n' "$1" > "$x/pkg/$t/web/build.json"
   tar -czf "$x/rel/$t.tar.gz" -C "$x/pkg" "$t"
@@ -484,6 +536,56 @@ box ok
 up || no "good build: exit $? $(cat "$x/out" "$x/err")"
 is_new "good build"
 grep -q 'flynnosd 1' "$x/bin/flynnosd.prev" || no "good build: .prev is not the old one"
+
+# FT-1870: a list from a cache that names an older build installs nothing and
+# lists nothing, is not downloaded twice, and fails only when it lasts
+release bbbbbbb 2 ok
+box ok
+rm -f "$x/state/arcade-failed"
+up || no "before the stale list: exit $? $(cat "$x/out" "$x/err")"
+release 0000001 0 ok 1500000000
+# an older build with another libpdfium pin must not be refused for good
+echo "another library" > "$x/pkg/flynnos-aarch64-linux-0000001/libpdfium.so"
+(cd "$x/rel" && tar -czf flynnos-aarch64-linux-0000001.tar.gz -C "$x/pkg" flynnos-aarch64-linux-0000001 \
+  && sha256sum flynnos-aarch64-linux-0000001.tar.gz > SHA256SUMS)
+for t in 1 2; do
+  up || no "older build, run $t: exit $? $(cat "$x/out" "$x/err")"
+  says "older build, run $t" 'publishing in progress (the release names build 0000001, older than the installed bbbbbbb)'
+  is_new "older build, run $t"
+  grep -q 'restart flynnosd' "$x/log" && no "older build, run $t: restarted"
+  [ ! -e "$x/state/arcade-failed" ] || no "older build, run $t: listed"
+done
+grep -q 'flynnos-aarch64-linux' "$x/log" && no "older build: downloaded again"
+echo "$(($(date +%s) - 960)) $(($(date +%s) - 60))" > "$x/state/arcade-publishing"
+up && no "older build for 16 minutes did not fail"
+says "older build, stuck" 'publishing is stuck for 16 minutes: the release names build 0000001'
+is_new "older build, stuck"
+# the list names a tarball that is gone
+rm "$x/rel/flynnos-aarch64-linux-0000001.tar.gz" "$x/state/arcade-older" "$x/state/arcade-publishing"
+up || no "tarball gone: exit $? $(cat "$x/out" "$x/err")"
+says "tarball gone" 'publishing in progress (flynnos-aarch64-linux-0000001.tar.gz is not in the release'
+is_new "tarball gone"
+# the publish finishes: the newer build goes in and the wait is over
+release ccccccc 3 ok 1800000000
+up || no "publish finished: exit $? $(cat "$x/out" "$x/err")"
+grep -q 'flynnosd 3' "$x/running" || no "publish finished: the newer build is not running"
+[ ! -e "$x/state/arcade-publishing" ] || no "publish finished: the wait was not ended"
+
+# FT-1870: by hand an older build is refused but not listed, and FORCE=1 still
+# goes back to it; the build left behind is then not taken for an older one
+release bbbbbbb 2 ok
+box ok
+up || no "before the rollback by hand: exit $?"
+release 0000001 0 ok 1500000000
+up || no "stale before the rollback by hand: exit $?"
+up AUTO=0 && no "by hand, older build without FORCE: exit 0"
+grep -q 'refusing a downgrade' "$x/err" || no "by hand, older build: not said: $(cat "$x/err")"
+[ ! -e "$x/state/arcade-failed" ] || no "by hand, older build: listed"
+up AUTO=0 FORCE=1 || no "rollback by hand: exit $? $(cat "$x/out" "$x/err")"
+grep -q 'flynnosd 0' "$x/running" || no "rollback by hand: the older build is not running"
+release bbbbbbb 2 ok
+up || no "after the rollback by hand: exit $? $(cat "$x/out" "$x/err")"
+is_new "after the rollback by hand"
 
 # FT-1614: a build that hangs before it is ready is given up on and rolled back
 release bbbbbbb 2 HANG

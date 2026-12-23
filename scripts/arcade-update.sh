@@ -56,6 +56,17 @@
 # Every run, by hand or by the timer, takes one lock (flock on
 # STATE_DIR/arcade-update.lock), so two runs never overlap.
 #
+# The release is replaced file by file, and GitHub's cache can serve the old
+# SHA256SUMS for a while after. A list that names a file that is gone (HTTP
+# 404), or a build older than the installed one (by the commit time in its
+# attested VERSION file, never the list alone), is publishing in progress:
+# unattended, the run says so and exits 0, and the next run tries again. When
+# run after run has found that for PUBLISH_WAIT (15 minutes), one run fails;
+# the ones after it say so and exit 0. The wait starts again after any run that
+# found something else (a network failure aside), a pause of more than
+# PUBLISH_GAP (5 minutes, so also the nightly quiet window) or a clock that
+# went back. An older build is never installed without FORCE=1.
+#
 # An attestation that could not be checked (GitHub or Sigstore down, no
 # attestation yet) installs nothing and lists nothing: the next run tries again.
 # A build that was refused (bad checksum or attestation, a bad tarball, a
@@ -121,6 +132,8 @@
 #   FLYNNOS_DATA=/var/lib/flynnos/disc.seg   MCP_TIMEOUT=5   (the MCP check)
 #   UPDATER_PATH=/usr/local/sbin/flynnos-arcade-update   UNIT_DIR=/etc/systemd/system
 #   (the hand-installed files compared, step 6)
+#   PUBLISH_WAIT=900   (AUTO=1: seconds "publishing in progress" may last)
+#   PUBLISH_GAP=300    (AUTO=1: a longer pause between such runs starts it again)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 #   AUTO=0 (1: the unattended mode above)
 #   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
@@ -150,6 +163,9 @@ FAILED="$STATE_DIR/arcade-failed"
 PENDING="$STATE_DIR/arcade-pending"
 LOCK="$STATE_DIR/arcade-update.lock"
 LOG="$STATE_DIR/arcade-update.log"
+# "<first> <last> [told]": the run of "publishing in progress" results (see the top)
+PUBLISHING="$STATE_DIR/arcade-publishing"
+keep_publishing=0 # 1: this run says nothing against that one
 BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos tentacle-fleet"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
@@ -227,6 +243,8 @@ work=$(mktemp -d)
 installing=0 # 1 while $PENDING is there because of this run
 cleanup() {
   rc=$?
+  # any other result, a failure too, ends the run of "publishing" results
+  [ "$keep_publishing" = 1 ] || [ ! -e "$PUBLISHING" ] || sudo rm -f "$PUBLISHING" || true
   # an error or a stop signal while the files were being replaced
   [ "$installing" != 1 ] || undo_update "interrupted: the update stopped half way (exit $rc)"
   rm -rf "$work"
@@ -392,12 +410,43 @@ link_gem() {
 
 # A download retries inside the run (3 tries, backoff, 60 s at most) on any
 # error, then tells a network failure (curl: DNS, connect, TLS, timeout, reset;
-# HTTP 5xx or 429) from a real one (a 404, say). Unattended, a network failure
+# HTTP 5xx or 429) from a real one (a 403, say; a 404 is publishing in progress,
+# below). Unattended, a network failure
 # is not a failed run: it writes one journal line and exits 0, and the next
 # timer run tries again; only NET_FAIL_MAX in a row (6 = about half an hour)
 # fail the unit, so the owner hears about a network that stays down.
 NET_FAIL_MAX=${NET_FAIL_MAX:-30}
 NET_FAILS="$STATE_DIR/arcade-netfail"
+# Publishing in progress (see the top; the marker is $PUBLISHING).
+PUBLISH_WAIT=${PUBLISH_WAIT:-900}
+PUBLISH_GAP=${PUBLISH_GAP:-300}
+OLDER="$STATE_DIR/arcade-older" # "<sha> <commit time>": the last build seen to be older
+publishing() { # $1 = what was seen. Unattended only; ends the run.
+  keep_publishing=1
+  net_ok # GitHub answered
+  ! read_only || fail_again "$READ_ONLY"
+  now=$(date +%s)
+  first="" last="" told=""
+  if [ -r "$PUBLISHING" ]; then read -r first last told < "$PUBLISHING" || true; fi
+  case "$first" in '' | *[!0-9]*) first="" ;; esac
+  case "$last" in '' | *[!0-9]*) first="" ;; esac
+  # not the same run of results: a long pause, or a clock that went back
+  if [ -z "$first" ] || [ "$last" -gt "$now" ] || [ "$first" -gt "$last" ] || [ $((now - last)) -gt "$PUBLISH_GAP" ]; then
+    first=$now told=""
+  fi
+  tell=0
+  if [ "$told" != told ] && [ $((now - first)) -ge "$PUBLISH_WAIT" ]; then tell=1 told=told; fi
+  printf '%s %s %s\n' "$first" "$now" "$told" | sudo tee "$PUBLISHING" > /dev/null || die "cannot write $PUBLISHING"
+  [ "$tell" != 1 ] \
+    || fail_again "publishing is stuck for $(((now - first) / 60)) minutes: $1. Nothing is installed; check the publish job of the arcade-build workflow on main"
+  # not journal(): see net_down
+  if [ "$told" = told ]; then
+    printf 'flynnos-update: publishing still stuck (%s), already reported, will try next timer run\n' "$1" >&3
+  else
+    printf 'flynnos-update: publishing in progress (%s), will try next timer run\n' "$1" >&3
+  fi
+  exit 0
+}
 fetch() {
   code=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
     --connect-timeout 15 --max-time 300 --retry 3 --retry-all-errors --retry-max-time 60 \
@@ -406,13 +455,18 @@ fetch() {
   code=${code:-000}
   case "$rc" in
     6 | 7 | 18 | 28 | 35 | 52 | 55 | 56) net_down "curl exit $rc" ;;
-    22) case "$code" in 429 | 5??) net_down "HTTP $code" ;; esac ;;
+    22)
+      case "$code" in
+        429 | 5??) net_down "HTTP $code" ;;
+        404) [ "$AUTO" != 1 ] || publishing "${2##*/} is not in the release (HTTP 404)" ;;
+      esac ;;
   esac
   die "download failed (curl exit $rc, HTTP $code): $2"
 }
 net_ok() { [ ! -e "$NET_FAILS" ] || sudo rm -f "$NET_FAILS"; } # the run got as far as it needed to
 net_down() { # $1 = why. Unattended: count it, and only fail after NET_FAIL_MAX in a row.
   [ "$AUTO" = 1 ] || die "network unreachable ($1)"
+  keep_publishing=1
   n=0
   if [ -r "$NET_FAILS" ]; then read -r n < "$NET_FAILS" || true; fi
   case "$n" in '' | *[!0-9]*) n=0 ;; esac
@@ -814,6 +868,16 @@ if [ "$FORCE" != 1 ]; then
   fi
 fi
 
+# A build an earlier run downloaded and found older: not downloaded again. The
+# times are compared, so after a rollback by hand it no longer counts as older.
+if [ "$AUTO" = 1 ] && [ -r "$OLDER" ]; then
+  o_sha="" o_epoch=""
+  read -r o_sha o_epoch < "$OLDER" || true
+  case "$o_epoch" in '' | *[!0-9]*) o_sha="" ;; esac
+  [ "$o_sha" != "$build_sha" ] || [ "$o_epoch" -ge "$old_epoch" ] \
+    || publishing "the release names build $build_sha, older than the installed $old_sha"
+fi
+
 # Unattended: is the install healthy now, through Caddy too? If not, a newer build
 # still goes in (a fix can only arrive that way), but never quietly, and a
 # rollback then does not blame that build for good.
@@ -857,7 +921,10 @@ if ! (cd "$work" && sha256sum -c SHA256SUMS); then
   # again once before calling the build bad
   sleep 30
   fetch "$work/SHA256SUMS" "$BASE/SHA256SUMS"
-  [ "$(awk 'NF==2 {print $2}' "$work/SHA256SUMS")" = "$tarball" ] || die "the release changed during the download; try again"
+  if [ "$(awk 'NF==2 {print $2}' "$work/SHA256SUMS")" != "$tarball" ]; then
+    [ "$AUTO" != 1 ] || publishing "the release changed during the download"
+    die "the release changed during the download; try again"
+  fi
   fetch "$work/$tarball" "$BASE/$tarball"
   (cd "$work" && sha256sum -c SHA256SUMS) || bad_build "$build_sha" "checksum mismatch"
 fi
@@ -916,6 +983,16 @@ mkdir "$work/x"
 tar -xzf "$work/$tarball" -C "$work/x" --no-same-owner
 src="$work/x/$topdir"
 [ -d "$src" ] && [ ! -L "$src" ] || bad_build "$build_sha" "unexpected tarball layout"
+# Never go back in time without FORCE=1. Asked first: an older build may fail a
+# newer check (a moved pin), and that is no reason to refuse it for good.
+new_sha="" new_epoch=""
+if [ -f "$src/VERSION" ]; then read -r new_sha new_epoch < "$src/VERSION" || true; fi
+case "$new_epoch" in '' | *[!0-9]*) new_epoch="" ;; esac
+if [ "$FORCE" != 1 ] && [ "$new_sha" = "$build_sha" ] && [ -n "$new_epoch" ] && [ "$new_epoch" -lt "$old_epoch" ]; then
+  [ "$AUTO" = 1 ] || die "refusing a downgrade (installed build $old_sha is newer than $build_sha); FORCE=1 overrides"
+  printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$OLDER" > /dev/null || die "cannot write $OLDER"
+  publishing "the release names build $build_sha, older than the installed $old_sha"
+fi
 # a build older than the offline resolver does not ship it: leave it out of
 # every list below (check, .prev copy, install, rollback) and carry on
 for b in flynnos-resolver tentacle-fleet; do
@@ -976,7 +1053,6 @@ case "$new_epoch" in '' | *[!0-9]*) bad_build "$build_sha" "bad VERSION file in 
 
 if [ "$FORCE" != 1 ]; then
   [ "$new_sha" != "$old_sha" ] || { say "Already up to date ($new_sha, flynnosd $new_ver). FORCE=1 reinstalls."; exit 0; }
-  [ "$new_epoch" -ge "$old_epoch" ] || bad_build "$build_sha" "refusing a downgrade (installed build $old_sha is newer than $new_sha); FORCE=1 overrides"
 fi
 
 # The web build: copy it to its own folder first (nothing uses it yet). A build
