@@ -40,6 +40,20 @@ pub(super) const UPDATES: &str = "mac_updates_waiting";
 
 /// The playbook and subject of a standing Mac line.
 pub(super) fn standing_of(e: &Event) -> Option<(&'static str, &str)> {
+    // what a Linux Tentacle keeps standing (FT-1455, FT-1392, FT-1438):
+    // only its own collectors' sources, never a log line
+    if let Some(kind) = e.field("standing") {
+        let (playbook, subject) = match (e.source, kind) {
+            (Source::Packages, "security") => ("security_updates_waiting", "security"),
+            (Source::Packages, "held") => ("held_packages", "held"),
+            (Source::Packages, "reboot") => ("reboot_needed", "reboot"),
+            (Source::Packages, "dpkg") => ("dpkg_interrupted", "dpkg"),
+            (Source::Smart, "smartctl") => ("smart_unreadable", "smartctl"),
+            _ => return None,
+        };
+        return matches!(e.field("state"), Some("waiting" | "cleared"))
+            .then_some((playbook, subject));
+    }
     if e.source != Source::Packages || e.field("os") != Some("macos") {
         return None;
     }

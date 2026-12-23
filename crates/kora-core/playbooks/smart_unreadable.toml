@@ -1,0 +1,13 @@
+# Playbook: smart_unreadable (Storage). FT-1438. The SMART collector says smartctl did not work on two polls in a
+# row (it could not start, or could not open a drive: permissions, a missing program). Restarting the collector
+# cannot fix that, so it is not a stall. Report only; the collector takes it back when smartctl works again.
+[playbook.smart_unreadable]
+match     = { source = "smart", fields = { standing = "smartctl", state = "waiting" } }
+severity  = "normal"
+explain   = "Drive health is not being checked: {message}. Kora only reports this."
+remedy    = ["record:smart_unreadable"]
+expect    = "Flynn fixes smartctl's access to the drives, or turns the SMART collector off"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

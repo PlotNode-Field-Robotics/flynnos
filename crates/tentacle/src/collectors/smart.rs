@@ -14,7 +14,8 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 use serde::{Deserialize, Serialize};
 
-use super::{Poll, cut};
+use super::standing::{self, Standing};
+use super::{Poll, cut, not_present};
 use crate::util::run_cmd;
 
 /// The ATA attributes whose raw value is a counter worth watching.
@@ -190,6 +191,34 @@ pub fn parse_report(json: &[u8]) -> Result<Reading, String> {
         );
     }
     Ok(out)
+}
+
+/// Did smartctl fail to open the drive (bit 1 of its exit status) and so
+/// learn nothing about its health? Then its own words for why.
+pub fn open_failure(json: &[u8], r: &Reading) -> Option<String> {
+    #[derive(Deserialize, Default)]
+    struct Said {
+        #[serde(default)]
+        string: String,
+    }
+    #[derive(Deserialize, Default)]
+    struct Tool {
+        #[serde(default)]
+        exit_status: u64,
+        #[serde(default)]
+        messages: Vec<Said>,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        smartctl: Tool,
+    }
+    let tool = serde_json::from_slice::<Reply>(json).ok()?.smartctl;
+    let blind = r.passed.is_none() && r.counters.is_empty() && r.nvme_critical.is_none();
+    (tool.exit_status & 2 != 0 && blind).then(|| {
+        let why = tool.messages.first().map(|m| m.string.as_str());
+        cut(why.unwrap_or("the drive could not be opened"), 160).to_string()
+    })
 }
 
 /// Parse `smartctl --scan -j`: (device, type) pairs.
@@ -380,6 +409,11 @@ pub struct Smart {
     memory: Option<PathBuf>,
     kept: BTreeMap<String, Kept>,
     written: BTreeMap<String, Kept>,
+    /// Whether the tool is reported as not working (FT-1438), and the polls
+    /// in a row that said so.
+    standing: Standing,
+    failed_polls: u32,
+    degraded: Option<String>,
 }
 
 impl Smart {
@@ -393,6 +427,9 @@ impl Smart {
             memory: None,
             kept: BTreeMap::new(),
             written: BTreeMap::new(),
+            standing: Standing::default(),
+            failed_polls: 0,
+            degraded: None,
         }
     }
 
@@ -406,8 +443,53 @@ impl Smart {
             self.kept = serde_json::from_slice(&text).unwrap_or_default();
             self.written.clone_from(&self.kept);
         }
+        self.standing = Standing::load(path.with_file_name("smart.tool.json"));
         self.memory = Some(path);
         self
+    }
+
+    /// A poll's outcome: a tool that did not work twice in a row is reported
+    /// as that, not as a stalled collector, and taken back when it works.
+    fn outcome(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+        errors: &[String],
+        out: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        self.degraded = None;
+        if errors.is_empty() {
+            self.failed_polls = 0;
+            self.standing
+                .ended(standing::SMARTCTL, device, Source::Smart, now_ms, out);
+            self.standing.save();
+            return Ok(());
+        }
+        let why = errors.join("; ");
+        // never installed here: nothing to report (FT-1385)
+        let never = self.devices.is_empty()
+            && self.kept.is_empty()
+            && self.last.is_empty()
+            && !self.standing.is_open(standing::SMARTCTL);
+        if never && not_present(&why) {
+            return Err(why);
+        }
+        self.failed_polls = self.failed_polls.saturating_add(1);
+        // once may be chance: the early retry asks again
+        if self.failed_polls < 2 && !self.standing.is_open(standing::SMARTCTL) {
+            return Err(why);
+        }
+        let line = Event::new(
+            device,
+            Source::Smart,
+            now_ms,
+            Severity::Warning,
+            format!("smartctl cannot check the drives: {}", cut(&why, 200)),
+        );
+        self.standing.holds(standing::SMARTCTL, line, out);
+        self.standing.save();
+        self.degraded = Some(why);
+        Ok(())
     }
 
     fn remember(&mut self) {
@@ -430,11 +512,19 @@ impl Poll for Smart {
         self.interval
     }
 
+    fn degraded(&self) -> Option<String> {
+        self.degraded.clone()
+    }
+
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
         let t = Duration::from_secs(60);
         let targets: Vec<(String, String)> = if self.devices.is_empty() {
-            let o = run_cmd(&[self.smartctl.clone(), "--scan".into(), "-j".into()], t)?;
-            parse_scan(&o.stdout)?
+            let scan = run_cmd(&[self.smartctl.clone(), "--scan".into(), "-j".into()], t)
+                .and_then(|o| parse_scan(&o.stdout));
+            match scan {
+                Ok(t) => t,
+                Err(e) => return self.outcome(device, now_ms, &[e], out),
+            }
         } else {
             self.devices
                 .iter()
@@ -459,7 +549,15 @@ impl Poll for Smart {
             argv.push(dev.clone());
             // smartctl's exit code is a bit mask that is non-zero for
             // disk problems too; the JSON is what counts.
-            let mut res = run_cmd(&argv, t).and_then(|o| parse_report(&o.stdout));
+            let ask = |argv: &[String]| {
+                let o = run_cmd(argv, t)?;
+                let r = parse_report(&o.stdout)?;
+                match open_failure(&o.stdout, &r) {
+                    Some(why) => Err(why),
+                    None => Ok(r),
+                }
+            };
+            let mut res = ask(&argv);
             // A SATA disk behind a USB bridge or an HBA is scanned as
             // `scsi` and then answers with no health data: ask it again
             // as `-d sat`.
@@ -472,7 +570,7 @@ impl Poll for Smart {
                 if let Some(i) = sat.iter().position(|a| a == "scsi") {
                     sat[i] = "sat".into();
                 }
-                if let Ok(r) = run_cmd(&sat, t).and_then(|o| parse_report(&o.stdout))
+                if let Ok(r) = ask(&sat)
                     && (r.passed.is_some() || r.model.is_some())
                 {
                     res = Ok(r);
@@ -505,10 +603,6 @@ impl Poll for Smart {
             }
         }
         self.remember();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
+        self.outcome(device, now_ms, &errors, out)
     }
 }

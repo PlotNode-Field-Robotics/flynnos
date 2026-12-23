@@ -141,6 +141,15 @@ case!(
     .to_event(DEV, T0)
 );
 case!(
+    smart_unreadable,
+    ev(
+        Source::Smart,
+        "smartctl cannot check the drives: /dev/sdb: Permission denied"
+    )
+    .with_field("standing", "smartctl")
+    .with_field("state", "waiting")
+);
+case!(
     smart_worsening,
     ev(
         Source::Smart,
@@ -1084,6 +1093,7 @@ const CASES: &[&str] = &[
     "fs_readonly",
     "disk_filling_trend",
     "smart_worsening",
+    "smart_unreadable",
     "ext4_errors",
     "mount_missing",
     "disk_io_errors",
@@ -1851,6 +1861,11 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
             smart_worsening::roles(),
         ),
         ("ext4_errors", ext4_errors::event(), ext4_errors::roles()),
+        (
+            "smart_unreadable",
+            smart_unreadable::event(),
+            smart_unreadable::roles(),
+        ),
         (
             "mount_missing",
             mount_missing::event(),
@@ -3390,4 +3405,24 @@ fn no_starter_playbook_or_flow_can_plan_an_upgrade_or_a_reboot() {
             }
         }
     }
+}
+
+// ---------- FT-1863: the DNS text says only what is known ----------
+
+#[test]
+fn dns_failing_names_the_gateway_only_when_it_answered() {
+    let explain = |gateway: Option<&str>| {
+        let mut e = ev(Source::Network, "dns probe failed for portal.example");
+        if let Some(g) = gateway {
+            e = e.with_field("gateway_ok", g);
+        }
+        let mut p = Planner::starter().unwrap();
+        let out = p.plan(&e, &ctx_at(T0, &[]));
+        let w = out.plans.iter().find(|w| w.playbook == "dns_failing");
+        w.expect("dns_failing").explain.clone()
+    };
+    assert!(explain(Some("true")).starts_with("DNS lookups fail while the gateway answers: "));
+    // a Mac asks no gateway
+    assert!(explain(None).starts_with("DNS lookups fail: "));
+    assert!(explain(Some("false")).starts_with("DNS lookups fail: "));
 }

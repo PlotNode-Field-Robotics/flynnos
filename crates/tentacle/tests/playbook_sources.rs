@@ -411,6 +411,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("segfault_burst", &[Kmsg]),
         ("service_order_cycle", &[Journal, Systemd]),
         ("smart_worsening", &[Smart]),
+        ("smart_unreadable", &[Smart]),
         ("spool_near_full", &[App]),
         // No producer yet.
         ("stream_stutter_io", &[App]),

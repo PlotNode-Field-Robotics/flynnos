@@ -25,6 +25,7 @@ pub mod pi;
 pub mod quiet;
 pub mod rollup;
 pub mod smart;
+pub mod standing;
 pub mod supervisor;
 pub mod systemd;
 pub mod udev;

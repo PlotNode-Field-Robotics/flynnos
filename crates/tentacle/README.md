@@ -89,7 +89,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.53
+v=0.3.55
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -316,6 +316,28 @@ In the Home Assistant app Docker logs every container line at error. An
 `Accepted` SSH login, a clean disconnect and `s6-rc: info:` are stored as
 info. A failed login keeps its level.
 
+## Waiting updates, a stuck dpkg, a drive tool that does not run
+
+All report only: nothing is installed, restarted or repaired.
+
+- The reports name the packages: security updates and the others apart, held
+  or kept back ones, and what a waiting reboot is for. A list that changes
+  from day to day stays one report; it is taken back when nothing waits.
+- With automatic security updates on (apt: `unattended-upgrade`, its timer
+  and `APT::Periodic::Unattended-Upgrade`; dnf: a `dnf-automatic` timer that
+  applies), a security update is reported only after it has waited 36 hours of
+  polls. If that cannot be read, they count as off.
+- What each manager can tell: apt names security, other and held packages and
+  the reboot's packages (`/run/reboot-required.pkgs`); dnf names security and
+  other updates and what `needs-restarting` lists, not holds; pacman names
+  waiting and `[ignored]` packages but not which are security fixes; apk is
+  not collected.
+- On apt the reboot flag and `/var/lib/dpkg/updates` are looked at every three
+  minutes. A dpkg run holding its lock is in progress; the file left with no
+  lock for ten minutes is reported.
+- `smartctl` that cannot start or cannot open a drive on two polls in a row is
+  reported as that, not as a stalled collector.
+
 ## PiKVM
 
 The PiKVM runs the normal Tentacle with a PiKVM profile. Its root file system is
@@ -383,12 +405,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.53-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.55-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.53-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.55-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 
