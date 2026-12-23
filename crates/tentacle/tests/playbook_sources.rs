@@ -368,6 +368,8 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("ext4_errors", &[Kmsg]),
         ("failed_login_burst", &[Journal]),
         ("fs_readonly", &[Kmsg]),
+        // Kora makes this line herself, from the supervisor sample.
+        ("ha_supervisor_issue", &[App]),
         ("heartbeat_missing", &[App]),
         ("held_package_block", &[Journal]),
         ("held_packages", &[Packages]),
