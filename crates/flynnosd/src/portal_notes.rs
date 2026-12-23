@@ -220,6 +220,7 @@ fn row(v: &View, schema: &dyn Schema, it: &ItemState) -> Value {
     let photos = attachments_of(v, it.id)
         .iter()
         .filter(|a| a["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
+        .filter(|a| a["forgotten"].is_null())
         .count();
     let mine = flynnos_records::note_by_flynn(v, it);
     json!({

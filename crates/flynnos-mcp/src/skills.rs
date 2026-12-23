@@ -565,7 +565,13 @@ pub fn show_procedure(
         };
         // a file that cannot be shown is refused (it would be refused when
         // served too), never labelled and passed over
-        if x.size > cap {
+        if let Some(t) = view.forgotten_at(&x.sha256) {
+            row["kind"] = json!("refused");
+            row["problem"] = json!(format!(
+                "forgotten by Flynn on {} (UTC)",
+                flynnos_items::model::utc_date(t)
+            ));
+        } else if x.size > cap {
             row["kind"] = json!("refused");
             row["problem"] = json!(format!("it is {} bytes; a file is at most {cap}", x.size));
         } else {

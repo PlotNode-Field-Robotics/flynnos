@@ -88,6 +88,7 @@ where
 
 fn store_refusal(e: &StoreErr) -> CommandReply {
     match e {
+        StoreErr::Forgotten(m) => refused(StatusCode::CONFLICT, "forgotten", m.clone()),
         StoreErr::Blob(BlobError::FileTooLarge { .. }) => refused(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",

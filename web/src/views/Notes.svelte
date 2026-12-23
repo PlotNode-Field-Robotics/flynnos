@@ -39,6 +39,7 @@
   import { guardLeave, hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
   import { beforeSignedOut, status } from '../lib/status.svelte';
   import { failText, tagsOf } from '../lib/ticketEdit';
+  import { forgottenText } from '../lib/item';
   import { addAll, pick } from '../lib/upload';
 
   let who = $state<Who>('all');
@@ -677,7 +678,9 @@
         {#if n.attachments.length > 0}
           <div class="files">
             {#each n.attachments as f (f.link)}
-              {#if f.inline && IMAGE.test(f.mime)}
+              {#if f.forgotten}
+                <span class="file">{f.filename}. {forgottenText(f.forgotten.at)}</span>
+              {:else if f.inline && IMAGE.test(f.mime)}
                 <a href={`/api/v1/blob/${f.hash}`} target="_blank" rel="noopener"><img src={`/api/v1/blob/${f.hash}`} alt={f.caption ?? f.filename} loading="lazy" /></a>
               {:else}
                 <a class="file" href={`/api/v1/blob/${f.hash}`} target="_blank" rel="noopener">{f.filename}</a>

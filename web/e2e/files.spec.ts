@@ -256,3 +256,27 @@ test('leaving the form while its files upload moves nobody later; the files stil
   await page.waitForTimeout(500);
   await expect(page).toHaveURL(/\/settings$/);
 });
+
+test('a forgotten file is listed by name, with no link and nothing to read', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const detail = state.detail as Record<string, { attachments?: object[] }>;
+  detail['FT-2']!.attachments = [
+    {
+      link: 'LK-40',
+      hash: 'f'.repeat(64),
+      filename: 'synthetic scan.pdf',
+      caption: null,
+      size: 2048,
+      mime: 'application/pdf',
+      inline: false,
+      forgotten: { at: Date.UTC(2027, 0, 15, 12) },
+    },
+  ];
+  await page.goto('/i/FT-2');
+  await page.getByRole('tab', { name: 'Files 1' }).click();
+  const row = page.getByTestId('attachments').locator('li');
+  await expect(row).toContainText('synthetic scan.pdf');
+  await expect(row.getByTestId('attachment-forgotten')).toContainText('Forgotten by Flynn on');
+  await expect(row.getByRole('link')).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Read this for me' })).toHaveCount(0);
+});

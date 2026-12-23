@@ -55,7 +55,7 @@ export function filesByName(files: readonly ArticleFile[]): Map<string, ArticleF
 /** The attached file a picture line names, if it is an attached picture. */
 export function findPicture(byName: Map<string, ArticleFile>, name: string): ArticleFile | null {
   const f = byName.get(key(name));
-  return f && isPicture(f) && hexOf(f.blob) ? f : null;
+  return f && !f.forgotten && isPicture(f) && hexOf(f.blob) ? f : null;
 }
 
 /**
@@ -76,7 +76,7 @@ export function pagePictures(
   const add = (file: ArticleFile) => {
     const k = key(file.name);
     const hex = hexOf(file.blob);
-    if (seen.has(k) || !hex || !isPicture(file)) return;
+    if (seen.has(k) || !hex || file.forgotten || !isPicture(file)) return;
     seen.add(k);
     all.push({ name: file.name, hex, file, caption: captions.get(k) ?? file.caption ?? null });
   };
@@ -86,7 +86,7 @@ export function pagePictures(
     if (!rank.has(key(n))) rank.set(key(n), i);
   });
   const attached = files
-    .filter(isPicture)
+    .filter((f) => isPicture(f) && !f.forgotten)
     .map((f, i) => ({ f, r: rank.get(key(f.name)) ?? attachOrder.length + i }))
     .sort((a, b) => a.r - b.r)
     .map((x) => x.f);

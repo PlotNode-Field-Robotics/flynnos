@@ -38,8 +38,12 @@ pub mod kinds {
     pub const BLOB_RECORDED: u16 = 32;
     /// A void taken back (FT-1003): the item is visible again.
     pub const UNVOIDED: u16 = 33;
-    pub const ALL: [u16; 18] = [
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+    /// A stored file the owner had forgotten (FT-1554, F-103). Read only for
+    /// now: no production code writes it, so that every build an updater can
+    /// roll back to reads a ledger that holds one.
+    pub const BLOB_FORGOTTEN: u16 = 34;
+    pub const ALL: [u16; 19] = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
     ];
 
     /// The payload version events of `kind` are written at now. `Created`
@@ -289,6 +293,13 @@ pub enum Event {
         /// sniffed from the bytes, never from a file name
         mime: String,
     },
+    /// The owner had the file with this SHA-256 forgotten (F-103). The
+    /// record's own stamp says who and when. Its bytes are expected to be
+    /// gone; its name, links and history stay.
+    BlobForgotten {
+        /// 64 lowercase hex digits
+        hash: String,
+    },
 }
 
 /// A blob record as the read model keeps it.
@@ -376,6 +387,7 @@ impl Event {
             Event::Journal { .. } => JOURNAL,
             Event::DeviceAction { .. } => DEVICE_ACTION,
             Event::BlobRecorded { .. } => BLOB_RECORDED,
+            Event::BlobForgotten { .. } => BLOB_FORGOTTEN,
         }
     }
 
@@ -446,6 +458,7 @@ impl Event {
             Event::Journal { .. } => "journal",
             Event::DeviceAction { .. } => "device",
             Event::BlobRecorded { .. } => "upload",
+            Event::BlobForgotten { .. } => "forget",
         }
     }
 }
@@ -590,6 +603,10 @@ pub struct View {
     pub blobs: BTreeMap<String, BlobState>,
     /// The next blob record number.
     pub next_blob: u64,
+    /// Forgotten file hashes, each with who and when (the first record wins).
+    /// A hash may be here that no blob record names; that does nothing but
+    /// keep it from being uploaded.
+    pub forgotten: BTreeMap<String, Meta>,
     /// prefix code -> the next number to hand out (never lowered)
     pub next_num: BTreeMap<u64, u64>,
     pub next_claim: u64,
@@ -611,6 +628,22 @@ impl View {
         } else {
             None
         }
+    }
+
+    /// When the file with this hash was forgotten, if it was.
+    pub fn forgotten_at(&self, hash: &str) -> Option<i64> {
+        self.forgotten.get(hash).map(|m| m.t)
+    }
+
+    /// What a write that names a forgotten file is told. The date is UTC:
+    /// this crate has no time zone.
+    pub(crate) fn forgotten_refusal(&self, hash: &str) -> Option<String> {
+        self.forgotten_at(hash).map(|t| {
+            format!(
+                "blob:sha256:{hash} was forgotten on {} (UTC); it cannot be uploaded or attached again",
+                utc_date(t)
+            )
+        })
     }
 
     /// Every item under `id`, at any depth, each once and never `id` itself.
@@ -657,6 +690,20 @@ impl View {
             })
             .unwrap_or_default()
     }
+}
+
+/// `YYYY-MM-DD` of a Unix time in milliseconds, UTC.
+pub fn utc_date(t_ms: i64) -> String {
+    let z = t_ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02}")
 }
 
 /// The link end for an internal item id (`FT-7`), if the id is an item's.
@@ -1308,6 +1355,11 @@ impl Projection for ItemsProjection {
                 });
                 v.next_blob = v.next_blob.max(no + 1);
             }
+            // the first record wins, so the date never moves; a hash no blob
+            // record names is kept too, and only refuses its upload
+            Event::BlobForgotten { hash } => {
+                v.forgotten.entry(hash.clone()).or_insert(m);
+            }
         }
     }
 }
@@ -1316,6 +1368,32 @@ impl Projection for ItemsProjection {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_forget_record_folds_once_and_keeps_its_first_date() {
+        let mut v = ItemsProjection::empty();
+        let hash = "ab".repeat(32);
+        // 2026-12-23 23:30 UTC, then a day later
+        for (seq, t) in [(0, 1_798_068_600_000_i64), (1, 1_798_155_000_000)] {
+            let payload = json!({"m": {"rc": 1, "t": t, "agent": "owner", "session": "s"},
+                "e": "blob_forgotten", "hash": hash});
+            ItemsProjection::apply(
+                &mut v,
+                &Entry {
+                    seq,
+                    stream: BLOB_BASE + 1,
+                    kind: kinds::BLOB_FORGOTTEN,
+                    sv: 1,
+                    payload: serde_json::to_vec(&payload).unwrap(),
+                },
+            );
+        }
+        assert!(v.bad.is_empty());
+        assert_eq!(v.forgotten_at(&hash), Some(1_798_068_600_000));
+        assert_eq!(v.forgotten_at(&"cd".repeat(32)), None);
+        assert_eq!(utc_date(1_798_068_600_000), "2026-12-23");
+        assert_eq!(utc_date(951_782_400_000), "2000-02-29");
+    }
     use trail::Projection;
 
     fn entry(seq: u64, stream: u64, payload: Value) -> Entry {

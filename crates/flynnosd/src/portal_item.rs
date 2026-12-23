@@ -350,6 +350,9 @@ pub struct VisibleBlob {
     /// shown item is markup. The item page's `inline` flag and the route's
     /// headers both come from this, so they cannot disagree.
     pub show: bool,
+    /// When the file was forgotten: the page still lists it, and the route
+    /// answers 404 whether or not its bytes are gone.
+    pub forgotten: Option<i64>,
 }
 
 /// The rule for `GET /api/v1/blob/<hash>`: the blob is recorded, at least one
@@ -386,6 +389,7 @@ pub fn visible_blob(v: &View, hash: &str) -> Option<VisibleBlob> {
         size: blob.size,
         filename: first?,
         show,
+        forgotten: v.forgotten_at(hash),
     })
 }
 
@@ -400,15 +404,19 @@ pub(crate) fn attachments_of(v: &View, n: u64) -> Vec<Value> {
             let vis = visible_blob(v, &hash)?;
             let filename = meta_text(r.meta.as_ref(), "filename", MAX_FILENAME)
                 .unwrap_or_else(|| "file".to_string());
-            Some(json!({
+            let mut row = json!({
                 "link": r.display(),
                 "hash": hash,
                 "filename": filename,
                 "caption": meta_text(r.meta.as_ref(), "caption", MAX_CAPTION),
                 "size": vis.size,
                 "mime": vis.mime,
-                "inline": served_type(&vis.mime).1 && vis.show,
-            }))
+                "inline": served_type(&vis.mime).1 && vis.show && vis.forgotten.is_none(),
+            });
+            if let Some(t) = vis.forgotten {
+                row["forgotten"] = json!({"at": t});
+            }
+            Some(row)
         })
         .take(MAX_ATTACHMENTS)
         .collect()
@@ -1202,19 +1210,20 @@ fn article_of(
         // grouped by the raw name; scrubbed only for display (below)
         let name = clip(name, 200);
         let b = v.blobs.get(h);
-        by_name.entry(name).or_default().push((
-            l.no,
-            json!({
-                "blob": format!("blob:sha256:{h}"),
-                "size": b.map_or(0, |b| b.size),
-                "mime": b.map(|b| clip(&b.mime, 100)).unwrap_or_default(),
-                "at": l.at,
-                "by": l.by,
-                "caption": l.meta.as_ref().and_then(|m| m.get("caption"))
-                    .and_then(Value::as_str)
-                    .map(|c| scrub(&clip(c, MAX_SHORT), &hidden)),
-            }),
-        ));
+        let mut version = json!({
+            "blob": format!("blob:sha256:{h}"),
+            "size": b.map_or(0, |b| b.size),
+            "mime": b.map(|b| clip(&b.mime, 100)).unwrap_or_default(),
+            "at": l.at,
+            "by": l.by,
+            "caption": l.meta.as_ref().and_then(|m| m.get("caption"))
+                .and_then(Value::as_str)
+                .map(|c| scrub(&clip(c, MAX_SHORT), &hidden)),
+        });
+        if let Some(t) = v.forgotten_at(h) {
+            version["forgotten"] = json!({"at": t});
+        }
+        by_name.entry(name).or_default().push((l.no, version));
     }
     let files: Vec<Value> = by_name
         .into_iter()
@@ -2240,6 +2249,31 @@ mod tests {
         assert_eq!(row["inline"], false);
         // a png under a plain name is still shown
         assert!(visible_blob(&v, H_OK).unwrap().show);
+    }
+
+    #[test]
+    fn a_forgotten_file_is_listed_as_forgotten_and_is_not_shown() {
+        let mut v = view_with_blobs();
+        v.forgotten.insert(
+            H_OK.into(),
+            flynnos_items::model::Meta {
+                rc: 1,
+                t: 7_000,
+                agent: "owner".into(),
+                session: "s".into(),
+                wv: 1,
+            },
+        );
+        assert_eq!(visible_blob(&v, H_OK).unwrap().forgotten, Some(7_000));
+        let n = *v
+            .items
+            .keys()
+            .find(|n| attachments_of(&v, **n).iter().any(|a| a["hash"] == H_OK))
+            .unwrap();
+        let rows = attachments_of(&v, n);
+        let row = rows.iter().find(|a| a["hash"] == H_OK).unwrap();
+        assert_eq!(row["forgotten"]["at"], 7_000);
+        assert_eq!(row["inline"], false);
     }
 
     #[test]

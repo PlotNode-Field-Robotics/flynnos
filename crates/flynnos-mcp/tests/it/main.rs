@@ -37,6 +37,7 @@ mod find_unseen;
 mod find_who_wrote;
 mod fleet;
 mod fleet_real_door;
+mod forgotten;
 mod forms;
 mod friction_b6_finish;
 mod friction_b8;

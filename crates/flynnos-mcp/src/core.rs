@@ -982,12 +982,16 @@ where
                     Value::Null
                 };
                 // the blob store against its quota: a sum over the ledger's
-                // records (no directory walk); null without a store. Nothing
-                // is cleaned up or erased yet (FT-1554)
+                // records (no directory walk) less the forgotten ones; null
+                // without a store. Nothing is cleaned up or erased yet (FT-1554)
                 snap["blobs"] = self.uploads.as_ref().map_or(Value::Null, |u| {
-                    let used: u64 = self
-                        .store
-                        .read(|v, _| v.blobs.values().map(|b| b.size).sum());
+                    let used: u64 = self.store.read(|v, _| {
+                        v.blobs
+                            .values()
+                            .filter(|b| v.forgotten_at(&b.hash).is_none())
+                            .map(|b| b.size)
+                            .sum()
+                    });
                     json!({"used_bytes": used, "limit_bytes": u.max_total,
                         "pct": (used as f64 / u.max_total.max(1) as f64 * 1000.0).round() / 10.0})
                 });

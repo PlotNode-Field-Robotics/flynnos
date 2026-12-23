@@ -176,6 +176,10 @@ where
             &flynnos_blobs::BlobId,
         ) -> Outcome,
     ) -> Outcome {
+        // text and page pictures alike, cached ones too
+        if let Some(reason) = self.forgotten_note(hex) {
+            return Outcome::Failed { reason };
+        }
         let Some(viewer) = self.viewer.as_ref() else {
             return Outcome::Failed {
                 reason: "this server has no viewer (no blob store)".into(),
@@ -208,6 +212,14 @@ where
                 "fields": {"view": {"kind": "error", "reason": FORM}}}));
         };
         let (size, media, on) = self.view_record(&hex)?;
+        if let Some(note) = self.forgotten_note(&hex) {
+            let at = self.store.read(|v, _| v.forgotten_at(&hex));
+            return Some(json!({"id": id, "kind": "registry", "fields": {
+                "blob": format!("blob:sha256:{hex}"),
+                "forgotten": {"at": at},
+                "view": {"kind": "error", "reason": note},
+            }}));
+        }
         let filename = on.iter().find_map(|a| a.filename.clone());
         let format = format_of(&media, filename.as_deref());
         let mut f = json!({

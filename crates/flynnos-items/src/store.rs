@@ -1671,6 +1671,9 @@ where
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut evs = Vec::new();
         for b in blobs {
+            if let Some(m) = g.view.forgotten_refusal(&b.hash) {
+                return Err(Failure::new("invalid_argument", m));
+            }
             let had = g.view.blobs.contains_key(&b.hash) || seen.contains(b.hash.as_str());
             existed.push(had);
             if !had {
@@ -1953,6 +1956,16 @@ where
                     "the store stopped after an earlier storage failure ({why}); restart the server to replay the ledger"
                 ),
             ));
+        }
+        // no write links to a forgotten file again, whichever door it took
+        // (plan refuses it earlier; an undo of a detach comes here too)
+        for (_, ev) in &evs {
+            if let Event::LinkAdded { link } = ev
+                && let Some(hash) = link.to.strip_prefix("blob:sha256:")
+                && let Some(m) = g.view.forgotten_refusal(hash)
+            {
+                return Err(Failure::new("invalid_argument", m));
+            }
         }
         let no = g.view.next_jn;
         let first_seq = g.state.records().len() as u64;

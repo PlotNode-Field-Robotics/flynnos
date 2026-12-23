@@ -5,7 +5,8 @@
 //! The rule is [`visible_blob`](crate::portal_item::visible_blob): the blob is
 //! recorded and some live attachment to it sits on an item the item page may
 //! show. A hash that nobody stored, one attached to nothing, and one attached
-//! only to voided items or people records are all the same `NotFound`.
+//! only to voided items or people records are all the same `NotFound`, and so
+//! is a forgotten one, even while its bytes are still on disk.
 //!
 //! The bytes are read from the blob store's own files
 //! (`<data>/blobs/blobs/sha256/ab/<hex>`) by path, without taking the store's
@@ -111,7 +112,7 @@ where
         let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
             return Drawn::NotFound;
         };
-        if !may(&vis) {
+        if vis.forgotten.is_some() || !may(&vis) {
             return Drawn::NotFound;
         }
         let Some(viewer) = self.viewer.as_deref() else {
@@ -168,6 +169,9 @@ fn has_variants(vis: &VisibleBlob) -> bool {
 
 /// Open the stored file for a blob the ledger says may be served.
 fn open_visible(root: &Path, hex: &str, vis: VisibleBlob) -> BlobAnswer {
+    if vis.forgotten.is_some() {
+        return BlobAnswer::NotFound;
+    }
     let Ok(id) = format!("sha256:{hex}").parse::<BlobId>() else {
         return BlobAnswer::NotFound;
     };
@@ -248,6 +252,7 @@ mod tests {
             size,
             filename: "note.txt".into(),
             show: true,
+            forgotten: None,
         }
     }
 
@@ -258,12 +263,31 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_file_is_not_served_even_while_its_bytes_are_there() {
+        let root = scratch("forgot");
+        let hex = "cd".repeat(32);
+        std::fs::write(place(&root, &hex), b"synthetic").unwrap();
+        assert!(matches!(
+            open_visible(&root, &hex, vis(9)),
+            BlobAnswer::Found(_)
+        ));
+        let mut gone = vis(9);
+        gone.forgotten = Some(7_000);
+        assert!(matches!(
+            open_visible(&root, &hex, gone),
+            BlobAnswer::NotFound
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn only_pictures_shown_inline_have_variants() {
         let v = |mime: &str, show: bool| VisibleBlob {
             mime: mime.into(),
             size: 1,
             filename: "x".into(),
             show,
+            forgotten: None,
         };
         for m in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
             assert!(has_variants(&v(m, true)), "{m}");
@@ -288,6 +312,7 @@ mod tests {
             size: 1,
             filename: name.into(),
             show: !name.ends_with(".html"),
+            forgotten: None,
         };
         assert!(is_pdf(&v("application/pdf", "manual.pdf")));
         // drawn as a PNG, so a markup name does not matter

@@ -8,7 +8,8 @@
 //! 2. **Blobs.** Every `BlobRecorded` record in the chain names a hash; the
 //!    bytes must be in `<data>/blobs`, be a plain file of the recorded size,
 //!    and hash to the name. Read without taking the blob store's lock, so it
-//!    runs beside the service.
+//!    runs beside the service. A forgotten hash (`BlobForgotten`) is the
+//!    other way round: its bytes must be gone ("purge incomplete" if not).
 //! 3. **Witnesses.** The chain head is compared with every witness's latest
 //!    head, and a witness may check more against the whole chain
 //!    ([`Witness::audit`]). The first is the signed checkpoints under
@@ -267,10 +268,54 @@ fn referenced_blobs(state: &State, r: &mut Report) -> BTreeMap<String, (u64, u64
     out
 }
 
+/// The forgotten hashes, as `hash -> seq` of the first record that says so.
+fn forgotten_blobs(state: &State, r: &mut Report) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for rec in state.records_of_kind(kinds::BLOB_FORGOTTEN) {
+        let seq = rec.header.seq;
+        match serde_json::from_slice::<Payload>(&rec.payload) {
+            Ok(Payload {
+                ev: Event::BlobForgotten { hash },
+                ..
+            }) => {
+                out.entry(hash).or_insert(seq);
+            }
+            _ => r.problems.push(format!(
+                "blobs: record seq {seq} is not a readable forget record"
+            )),
+        }
+    }
+    out
+}
+
+/// Are the bytes of a forgotten hash still in the store? Anything at its
+/// path counts, and so does a path that cannot be looked at.
+fn check_gone(root: &Path, hash: &str) -> Result<(), String> {
+    let Ok(id) = format!("sha256:{hash}").parse::<BlobId>() else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(BlobStore::path_in(root, &id)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "purge incomplete: forgotten, but its path cannot be read: {e}"
+        )),
+        Ok(_) => Err("purge incomplete: forgotten, but the bytes are still there".into()),
+    }
+}
+
 fn check_blobs(data_dir: &Path, state: &State, r: &mut Report) {
-    let refs = referenced_blobs(state, r);
+    let mut refs = referenced_blobs(state, r);
     let root = data_dir.join("blobs");
     let mut good = 0;
+    let mut left_behind = 0;
+    for (hash, seq) in forgotten_blobs(state, r) {
+        refs.remove(&hash);
+        if let Err(why) = check_gone(&root, &hash) {
+            left_behind += 1;
+            r.problems
+                .push(format!("blobs: sha256:{hash} (record seq {seq}): {why}"));
+        }
+    }
     for (hash, (seq, size)) in &refs {
         match check_one_blob(&root, hash, *size) {
             Ok(()) => good += 1,
@@ -279,7 +324,7 @@ fn check_blobs(data_dir: &Path, state: &State, r: &mut Report) {
                 .push(format!("blobs: sha256:{hash} (record seq {seq}): {why}")),
         }
     }
-    r.blobs = Some((refs.len(), good));
+    r.blobs = Some((refs.len() + left_behind, good));
 }
 
 fn check_one_blob(root: &Path, hash: &str, size: u64) -> Result<(), String> {
@@ -587,6 +632,76 @@ mod tests {
         assert!(!text.contains(&format!("sha256:{fine}")), "{text}");
         // the chain itself is fine
         assert!(text.contains("chain: ok"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The record step 2 of FT-1554 will write; only tests write it now.
+    fn forget_blob(dir: &Path, hash: &str, stream: u64) {
+        let mut store = FileStore::open(
+            &store_path(dir),
+            disc_store_file::SyncPolicy::Always,
+            disc_store_file::Recovery::Refuse,
+        )
+        .unwrap();
+        let state = disc::load(&store, &Sha256Digest).unwrap();
+        let draft = Draft {
+            kind: kinds::BLOB_FORGOTTEN,
+            sv: 1,
+            stream,
+            sver: u32::try_from(state.stream_seqs(stream).len()).unwrap() + 1,
+            label: 1,
+            credential: false,
+            basis: None,
+            payload: serde_json::to_vec(&json!({
+                "m": {"rc": 1, "t": 1000, "agent": "owner", "session": "s"},
+                "e": "blob_forgotten", "hash": hash,
+            }))
+            .unwrap(),
+        };
+        let ctx = AppendCtx {
+            t_src: 5_000,
+            tsrc: 1,
+            ceiling: 4,
+            rules: [0; 32],
+            steps: 1,
+            signer: 0,
+        };
+        let next = append(&state, &[draft], &ctx, &Sha256Digest).unwrap();
+        disc::persist(&mut store, &state, &next).unwrap();
+    }
+
+    #[test]
+    fn a_forgotten_blob_must_be_gone_and_travels_with_an_export() {
+        let dir = tmpdir("verify-forgot");
+        fill(&dir, 1);
+        let hash = add_blob(&dir, b"synthetic blob to forget");
+        add_blob(&dir, b"synthetic blob to keep");
+        forget_blob(&dir, &hash, 900_001);
+        // a hash nothing ever stored is no problem
+        forget_blob(&dir, &"0".repeat(64), 900_002);
+
+        let r = verify(&dir, &[]);
+        assert_eq!(r.exit_code(), 1);
+        assert_eq!(r.blobs, Some((2, 1)));
+        assert!(r.render().contains("purge incomplete"), "{}", r.render());
+
+        fs::remove_file(blob_path(&dir, &hash)).unwrap();
+        let r = verify(&dir, &[]);
+        assert!(r.ok(), "{}", r.render());
+        assert_eq!(r.blobs, Some((1, 1)));
+
+        // export, then import: the record is in the copy, so the missing
+        // bytes are still expected there
+        let out = tmpdir("verify-forgot-out");
+        let file = out.join("copy.fex");
+        crate::archive::export(&dir, &file).unwrap();
+        let back = out.join("back");
+        fs::create_dir_all(&back).unwrap();
+        crate::archive::extract(&file, &back).unwrap();
+        let r = verify(&back, &[]);
+        assert!(r.ok(), "{}", r.render());
+        assert_eq!(r.blobs, Some((1, 1)));
+        fs::remove_dir_all(&out).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

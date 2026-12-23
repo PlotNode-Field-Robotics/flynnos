@@ -59,6 +59,7 @@ export interface NoteFile {
   size: number;
   mime: string;
   inline: boolean;
+  forgotten?: { at: number };
 }
 
 export interface Note extends NoteRow {
