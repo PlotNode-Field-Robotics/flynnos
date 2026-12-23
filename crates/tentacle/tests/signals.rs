@@ -409,6 +409,13 @@ fn signals() -> Vec<Signal> {
             Playbook("smart_worsening"),
         ),
         s(
+            Smart,
+            Warning,
+            "smartctl cannot check the drives: /dev/sda: Permission denied",
+            Playbook("smart_unreadable"),
+        )
+        .with(&[("standing", "smartctl"), ("state", "waiting")]),
+        s(
             Packages,
             Warning,
             "2 security updates pending",
@@ -516,7 +523,7 @@ const LEVELS: &[(&str, usize)] = &[
     ("collectors/pi.rs", 2),
     ("collectors/quiet.rs", 2),
     ("collectors/rollup.rs", 2),
-    ("collectors/smart.rs", 3),
+    ("collectors/smart.rs", 4),
     ("collectors/supervisor.rs", 4),
     ("collectors/systemd.rs", 2),
     ("collectors/udev.rs", 1),
