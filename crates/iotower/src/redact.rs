@@ -83,9 +83,6 @@ const PLAIN_WORDS: &[&str] = &[
     "credentials",
     "auth",
     "pass",
-    "pw",
-    "psk",
-    "passcode",
     "bearer",
     "jwt",
 ];
@@ -160,9 +157,11 @@ fn norm_key(k: &str) -> String {
 
 /// Does a field or key of this name hold a secret?
 pub fn is_secret_key(k: &str) -> bool {
-    if short_password_name(k) {
-        return true;
-    }
+    short_password_name(k) || long_secret_key(k)
+}
+
+/// A secret key by every rule but the short password names.
+fn long_secret_key(k: &str) -> bool {
     let k = norm_key(k);
     if k.is_empty() {
         return false;
@@ -357,7 +356,8 @@ fn pairs(line: &str) -> Cow<'_, str> {
         } else if j == i && k2 > j && k2 < b.len() {
             // no separator: a tab, or a space after an unambiguous key
             let gap = &line[j..k2];
-            let plain = PLAIN_WORDS.contains(&norm_key(key).as_str()) || short_password_name(key);
+            // a short name alone does not make `db_pass value` a pair
+            let plain = PLAIN_WORDS.contains(&norm_key(key).as_str()) || !long_secret_key(key);
             if gap.contains('\t') || !plain {
                 k2
             } else {
@@ -460,7 +460,9 @@ fn pairs(line: &str) -> Cow<'_, str> {
         let val = &line[v..end];
         let count =
             !val.is_empty() && val.bytes().all(|c| c.is_ascii_digit()) && counts_numbers(key);
-        let status = pass_status(&line[..ks], key, val);
+        // `db_pass: Bearer x`: the word rules take what follows the scheme
+        let status = pass_status(&line[..ks], key, val)
+            || (short_password_name(key) && matches!(norm_key(val).as_str(), "bearer" | "basic"));
         if val.is_empty() || val == MASK || is_block_indicator(val) || count || status {
             out.push_str(val);
         } else {
@@ -873,6 +875,10 @@ mod tests {
             assert_eq!(redact_message(&line), format!("{k}={MASK} next"));
         }
         assert_eq!(redact_message("db_pass=4815"), format!("db_pass={MASK}"));
+        // a space still pairs `pw`, and a scheme word does not stand in for
+        // the token after it
+        assert!(!redact_message(&format!("pw {v}")).contains(&v));
+        assert!(!redact_message(&format!("db_pass: Bearer {v}")).contains(&v));
         for line in [
             "bypass: enabled",
             "passed=3",
@@ -881,6 +887,7 @@ mod tests {
             "pass=12 fail=0",
             "--- PASS: TestThing (0.00s)",
             "the db_pass value was read",
+            "the passcode screen is shown",
         ] {
             assert_eq!(redact_message(line), line);
         }

@@ -51,18 +51,23 @@ through the whole pipeline to keep it that way.
   `jellyfin[1234]: ` or `systemd[1]: `; feed Drain the message after that
   prefix (keep the unit and pid as event fields), or one service's lines
   split into a template per pid and every template looks new.
-- **Scrub line by line with one `Scrubber` per stream.** The scrubber keeps
-  state across calls: address placeholders, and whether a private key block
-  is open (`Scrubber::in_private_key`). Lines that follow a `-----BEGIN ...
-  PRIVATE KEY-----` are redacted whole until the END line (or
-  `scrub::MAX_PEM_LINES` lines). Do not share one scrubber across
-  interleaved streams.
-- **Redacted key lines are not silence.** While a stream is inside a key
-  block every line becomes `<private-key>`, so detection that runs on
-  scrubbed text sees a blind window. Check `Scrubber::in_private_key()`
-  (or a line equal to `<private-key>`) and skip those lines in rarity,
-  silence and rate detectors; never count the window as a template going
-  quiet.
+- **Scrub line by line, and name each writer.** The scrubber keeps state
+  across calls: address placeholders, whether a private key block is open,
+  and a secret split over lines. Call `Scrubber::scrub_stream` with the unit
+  or container so each writer has its own state while address numbers stay
+  shared (`scrub_field` for a value that is not a line), or use one
+  `Scrubber` per stream.
+- **What an open key block hides.** After a `-----BEGIN ... PRIVATE
+  KEY-----` line, only key body lines are redacted: one token of base64, the
+  `Proc-Type:` and `DEK-Info:` headers, a blank line. Other lines are
+  scrubbed as usual and stay readable. The block ends at the END line, after
+  `scrub::MAX_PEM_GAP` other lines in a row, or after `scrub::MAX_PEM_LINES`
+  lines. While any writer's block is open, a bare base64 line is redacted
+  whoever writes it. At most `scrub::MAX_STREAMS` writers with something
+  open are remembered, and silent ones are dropped.
+- **Redacted key lines are not silence.** Skip lines equal to
+  `<private-key>` in rarity, silence and rate detectors; never count them as
+  a template going quiet.
 - **Planner state can fill up.** A new key is refused with
   `SuppressReason::StateFull` when `MAX_TRACKS` keys are live; surface it
   as a warning (something is flooding distinct keys).
