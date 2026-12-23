@@ -219,6 +219,15 @@ impl Enrolments {
             .collect()
     }
 
+    /// When the key (64 hex) was enrolled for `device`, if it is the
+    /// enrolled one now. Accepting a key again moves this.
+    pub fn enrolled_since(&self, device: &str, key_hex: &str) -> Option<i64> {
+        self.entries
+            .iter()
+            .find(|e| e.device == device && e.key == key_hex && e.state == EnrolState::Enrolled)
+            .map(|e| e.decided_ms.unwrap_or(0))
+    }
+
     /// Is `key` the enrolled key of `device`? Read only: nothing is
     /// recorded.
     pub fn is_enrolled(&self, device: &str, key: &[u8; 32]) -> bool {

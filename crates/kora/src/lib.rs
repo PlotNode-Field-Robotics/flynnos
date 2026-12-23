@@ -48,6 +48,8 @@ pub mod lab;
 pub mod model;
 pub mod orders;
 pub mod plan_text;
+#[cfg(test)]
+mod revival_tests;
 pub mod score;
 mod seen;
 pub mod store;
@@ -267,8 +269,9 @@ pub struct DayCount {
 struct Inner {
     enrol: Enrolments,
     grants: grants::Grants,
-    /// Grant requests per watcher: (minute, count). Memory only.
-    grant_rate: BTreeMap<String, (i64, u32)>,
+    /// Per watcher, when its grant requests of the last 60 seconds were
+    /// taken (at most [`grants::REQUESTS_PER_MIN`]). Memory only.
+    grant_rate: BTreeMap<String, Vec<i64>>,
     real: Engine,
     lab: Engine,
     hb: BTreeMap<String, HbState>,
@@ -444,7 +447,19 @@ impl Kora {
         windows::ensure(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = orders::KoraKey::load_or_create(dir)?;
         let enrol = Enrolments::load(dir)?;
-        let grants = grants::Grants::load(dir)?;
+        let mut grants = grants::Grants::load(dir)?;
+        // FT-831: an ending that never reached the disk is made again here
+        match grants.end_stale(|w, k| enrol.enrolled_since(w, k), now_ms) {
+            Ok(0) => {}
+            Ok(n) => log(
+                Level::Info,
+                &format!("kora: {n} watcher grant(s) of an earlier key ended on load"),
+            ),
+            Err(e) => log(
+                Level::Error,
+                &format!("kora: watcher grants of an earlier key not marked ended: {e}"),
+            ),
+        }
         let window_ms = i64::from(cfg.incident_window_min).saturating_mul(60_000);
         let raw_cap = u64::from(cfg.raw_mb_per_day) << 20;
         let cross = cfg.cross_min_devices as usize;
@@ -1655,8 +1670,8 @@ impl Kora {
     }
 
     /// After a key change: log the grants that ended with the old key, or
-    /// say plainly that they could not be written. Either way they no
-    /// longer apply, since a grant only works with the key it was made with.
+    /// say plainly that they could not be written. Either way they have
+    /// ended and no longer apply.
     fn grants_ended(
         &self,
         device: &str,
@@ -1678,7 +1693,7 @@ impl Kora {
                     &format!("kora: watcher grants of {device} not marked ended: {e}"),
                 );
                 Err(format!(
-                    "key {fp} for {device} is changed, but its watcher grants could not be marked ended ({e}); they no longer apply, because a grant only works with the key it was made with"
+                    "key {fp} for {device} is changed, but its watcher grants could not be marked ended ({e}); they no longer apply, and are ended again when Kora starts"
                 ))
             }
         }
@@ -1733,27 +1748,24 @@ impl Kora {
         if !enrolled(&g) {
             return forbidden();
         }
-        // a few requests per watcher per minute
-        let minute = now_ms.div_euclid(60_000);
-        let w = g
-            .grant_rate
-            .entry(req.watcher.clone())
-            .or_insert((minute, 0));
-        if w.0 != minute {
-            *w = (minute, 0);
-        }
-        if w.1 >= grants::REQUESTS_PER_MIN {
-            let wait = 60 - (now_ms.rem_euclid(60_000) / 1000);
+        // a few requests per watcher in any 60 seconds: a sliding window,
+        // so no burst gets through across a minute boundary
+        let taken = g.grant_rate.entry(req.watcher.clone()).or_default();
+        taken.retain(|t| now_ms.abs_diff(*t) < 60_000);
+        if taken.len() >= grants::REQUESTS_PER_MIN as usize {
+            let oldest = taken.iter().copied().min().unwrap_or(now_ms);
+            let wait_ms = oldest.saturating_add(60_000).saturating_sub(now_ms);
             return Reply::new(
                 429,
-                json!({"error": "rate_limited", "retry_after_s": wait.max(1)}),
+                json!({"error": "rate_limited", "retry_after_s": (wait_ms.saturating_add(999) / 1000).max(1)}),
             );
         }
-        w.1 += 1;
+        taken.push(now_ms);
         if let Err(m) = subjects_ok(&g, &req, &ready) {
             return bad(m);
         }
-        match g.grants.request(&req, &key, now_ms) {
+        let since = g.enrol.enrolled_since(&req.watcher, &batch::hex(&key));
+        match g.grants.request(&req, &key, since, now_ms) {
             Ok(grants::Requested::Active(fp)) => {
                 Reply::new(200, json!({"state": "active", "fingerprint": fp}))
             }

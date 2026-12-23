@@ -14,6 +14,9 @@
 //! * A grant is bound to the watcher's key: when that key is replaced or
 //!   revoked, the grant ends with it ([`Grants::end_for_watcher`]), and an
 //!   active grant is only ever used with the key it was made with.
+//! * It is bound to that key's **time** too (`key_since_ms`, when Flynn
+//!   enrolled it): a key accepted again starts with no grants, even one
+//!   whose ending never reached the disk ([`Grants::end_stale`]).
 //! * A subject must be a ready device record with **no enrolled key of its
 //!   own**, and in **at most one** active grant. A subject that later
 //!   enrols its own key drops out of the grant at once (Kora filters it at
@@ -22,8 +25,9 @@
 //!   stays until the new one is accepted, which replaces it.
 //!
 //! The file is `<data>/kora/grants.json`, 0600, written through on every
-//! change, and memory changes only after the write succeeds (it fails
-//! closed). The subjects used at ingest come from here only, never from a
+//! change. It fails closed: what widens or records a grant changes memory
+//! only after the write succeeds, and a grant ending with its key ends in
+//! memory whether or not the write does. The subjects used at ingest come from here only, never from a
 //! posted body.
 
 use std::path::{Path, PathBuf};
@@ -45,7 +49,7 @@ pub const MAX_ENTRIES: usize = 256;
 /// can never be taken and is refused for good (400); a watcher splits its
 /// sends to stay under it.
 pub const SUBJECT_EVENTS_PER_MIN: u32 = 60;
-/// Grant requests taken per watcher per minute; more get 429.
+/// Grant requests taken per watcher in any 60 seconds; more get 429.
 pub const REQUESTS_PER_MIN: u32 = 6;
 
 /// Where a grant stands.
@@ -95,6 +99,11 @@ pub struct GrantRecord {
     pub key: String,
     /// That key's short fingerprint ([`crate::batch::key_fingerprint`]).
     pub key_fingerprint: String,
+    /// When that key was enrolled for the watcher, as it stood when the
+    /// grant was asked for. Accepting the key again changes it. A record
+    /// from before this field has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_since_ms: Option<i64>,
     pub state: GrantState,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
@@ -106,6 +115,24 @@ pub struct GrantRecord {
 struct File {
     v: u32,
     entries: Vec<GrantRecord>,
+}
+
+impl GrantRecord {
+    /// Does this record belong to the enrolment of its key that began at
+    /// `since`? A record without the time (an older file) does when it was
+    /// decided (active) or first asked for (waiting) no earlier than that.
+    fn is_of(&self, since: i64) -> bool {
+        match self.key_since_ms {
+            Some(t) => t == since,
+            None => {
+                let made = match self.state {
+                    GrantState::Active => self.decided_ms.unwrap_or(self.first_seen_ms),
+                    _ => self.first_seen_ms,
+                };
+                made >= since
+            }
+        }
+    }
 }
 
 /// What a request did.
@@ -176,7 +203,8 @@ impl Grants {
     }
 
     /// Write `entries`, then make them the registry. A failed write
-    /// changes nothing in memory either: persistence fails closed.
+    /// changes nothing in memory either: persistence fails closed (only
+    /// [`Grants::end_where`] changes memory first).
     fn commit(&mut self, entries: Vec<GrantRecord>) -> Result<(), String> {
         let f = File { v: 1, entries };
         let bytes = serde_json::to_vec_pretty(&f).map_err(|e| e.to_string())?;
@@ -206,13 +234,14 @@ impl Grants {
             .map(|r| r.grant.watcher.as_str())
     }
 
-    /// Record a checked request from `key` (enrolled for `grant.watcher`;
-    /// the caller checked that and the subjects). Asking again for a grant
+    /// Record a checked request from `key` (enrolled for `grant.watcher`
+    /// since `key_since_ms`; the caller checked that and the subjects). Asking again for a grant
     /// that is waiting or active changes nothing on disk.
     pub fn request(
         &mut self,
         grant: &Grant,
         key: &[u8; 32],
+        key_since_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<Requested, String> {
         let k = hex(key);
@@ -262,6 +291,7 @@ impl Grants {
             fingerprint: fp.clone(),
             key: k,
             key_fingerprint: crate::batch::key_fingerprint(key),
+            key_since_ms,
             state: GrantState::Waiting,
             first_seen_ms: now_ms,
             last_seen_ms: now_ms,
@@ -354,20 +384,44 @@ impl Grants {
     }
 
     /// The watcher's key was replaced or revoked: its waiting and active
-    /// grants end. Returns how many ended; a failed write is an error and
-    /// changes nothing in memory.
+    /// grants end. Returns how many ended. They end in memory even when the
+    /// write fails (an error then).
     pub fn end_for_watcher(&mut self, watcher: &str, now_ms: i64) -> Result<usize, String> {
-        let mut next = self.entries.clone();
+        self.end_where(now_ms, |r| r.grant.watcher == watcher)
+    }
+
+    /// End every waiting or active grant that no longer belongs to an
+    /// enrolled key (run on load: an ending whose write failed is still on
+    /// disk). `enrolled_since` is when the record's key was enrolled for its
+    /// watcher, `None` when it is not the enrolled key now. As
+    /// [`Grants::end_for_watcher`] on a failed write.
+    pub fn end_stale(
+        &mut self,
+        enrolled_since: impl Fn(&str, &str) -> Option<i64>,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        self.end_where(now_ms, |r| {
+            !enrolled_since(&r.grant.watcher, &r.key).is_some_and(|since| r.is_of(since))
+        })
+    }
+
+    /// End the undecided records `ends` picks: in memory first, so a failed
+    /// write leaves nothing honoured; the next write that works records it.
+    fn end_where(
+        &mut self,
+        now_ms: i64,
+        ends: impl Fn(&GrantRecord) -> bool,
+    ) -> Result<usize, String> {
         let mut n = 0;
-        for r in next.iter_mut() {
-            if r.grant.watcher == watcher && !r.state.decided() {
+        for r in self.entries.iter_mut() {
+            if !r.state.decided() && ends(r) {
                 r.state = GrantState::Ended;
                 r.decided_ms = Some(now_ms);
                 n += 1;
             }
         }
         if n > 0 {
-            self.commit(next)?;
+            self.commit(self.entries.clone())?;
         }
         Ok(n)
     }

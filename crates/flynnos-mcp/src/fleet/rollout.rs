@@ -2588,6 +2588,16 @@ fn ha_succeeded(cx: &mut Ctx, d: &Dev, slug: &str, p: &HaPending) -> Outcome {
     Outcome::Updated(p.from.clone())
 }
 
+/// What every text about a restore of the app says (FT-1401). The app's
+/// `device.key` is kept out of backups on purpose (`backup_exclude`), so a
+/// restored app has a new key that waits in Kora, and Kora refuses the
+/// device's logs until the owner accepts it.
+fn ha_key_advice(dev: &str) -> String {
+    format!(
+        "A restore gives the app a new device key (backups leave it out), and Kora refuses this device's logs until the key is accepted: take the fingerprint from the app's log and run `sudo flynnosd owner kora accept {dev} <fingerprint>` on ARCADE."
+    )
+}
+
 /// The app's state could not be learned (the device or Kora did not answer).
 /// That is not a failure: nothing is restored and nothing is marked bad. The
 /// update stays pending and is looked at again next run; after
@@ -2596,6 +2606,9 @@ fn ha_succeeded(cx: &mut Ctx, d: &Dev, slug: &str, p: &HaPending) -> Outcome {
 fn ha_unknown(cx: &mut Ctx, d: &Dev, mut p: HaPending, why: &str) -> Outcome {
     cx.unsure = true;
     p.checks += 1;
+    // a restore that was started: the app very likely waits for its new key
+    let restoring = p.stage == HaStage::Restoring;
+    let advice = ha_key_advice(&d.id);
     if p.checks >= MAX_UNKNOWN_RUNS {
         let marked = cx.state.set_ha_bad(
             &d.id,
@@ -2606,8 +2619,28 @@ fn ha_unknown(cx: &mut Ctx, d: &Dev, mut p: HaPending, why: &str) -> Outcome {
             &format!("HA Tentacle app {} on {}: health unknown", p.to, d.name),
             80,
         );
+        let left = if restoring {
+            format!(
+                "The update had not worked out ({}), and a restore of the app from backup {} was started; whether it worked is not known. Nothing more was tried. {advice} The updater has let go of it",
+                clean(&p.why, 200),
+                p.backup
+            )
+        } else {
+            "Nothing was restored and the app was left exactly as it is. The updater has let go of it"
+                .to_owned()
+        };
+        let by_hand = if restoring {
+            "Look at the app by hand once the key is accepted; if it is still broken"
+        } else {
+            "Look at the app by hand; if it is broken"
+        };
+        let after = if restoring {
+            String::new()
+        } else {
+            format!(" {advice}")
+        };
         let body = format!(
-            "tentacle-fleet started the update of the Tentacle app on {name} from {from} to {to} (backup {backup} made first) and in {n} runs in a row could not tell whether the app is healthy.\n\nLast reason: {why}\n\nNothing was restored and the app was left exactly as it is. The updater has let go of it and **will not start this update again by itself**: {to} is recorded as not to be tried (ha-bad-{id}-{to} in the updater's state folder; delete that file, or a newer app version, lets it try again). Look at the app by hand; if it is broken, `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only. Parent: {epic}.",
+            "tentacle-fleet started the update of the Tentacle app on {name} from {from} to {to} (backup {backup} made first) and in {n} runs in a row could not tell whether the app is healthy.\n\nLast reason: {why}\n\n{left} and **will not start this update again by itself**: {to} is recorded as not to be tried (ha-bad-{id}-{to} in the updater's state folder; delete that file, or a newer app version, lets it try again). {by_hand}, `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only.{after} Parent: {epic}.",
             name = d.name,
             from = p.from,
             to = p.to,
@@ -2631,18 +2664,30 @@ fn ha_unknown(cx: &mut Ctx, d: &Dev, mut p: HaPending, why: &str) -> Outcome {
         }
         cx.state.clear_ha_pending(&d.id);
         cx.state.clear_ha_attempt(&d.id, &p.to);
+        let left = if restoring {
+            format!("a restore was started. {advice}")
+        } else {
+            "app left as it is".to_owned()
+        };
         return Outcome::Unreachable(format!(
-            "could not tell if the app is healthy in {} runs; one ticket filed, app left as it is, {} is not started again by itself: {}",
+            "could not tell if the app is healthy in {} runs; one ticket filed, {left}, {} is not started again by itself: {}",
             p.checks,
             p.to,
             clean(why, 100)
         ));
     }
     let _ = cx.state.set_ha_pending(&d.id, &p);
-    Outcome::Unreachable(format!(
-        "cannot tell yet whether the app is healthy ({}); not restored, not marked bad; looked at again next run",
-        clean(why, 100)
-    ))
+    Outcome::Unreachable(if restoring {
+        format!(
+            "a restore of the app was started and cannot be confirmed yet ({}); looked at again next run. {advice}",
+            clean(why, 100)
+        )
+    } else {
+        format!(
+            "cannot tell yet whether the app is healthy ({}); not restored, not marked bad; looked at again next run",
+            clean(why, 100)
+        )
+    })
 }
 
 /// Settle an update that was begun in an earlier run. `None`: nothing to
@@ -2708,13 +2753,14 @@ fn ha_odd_version(cx: &mut Ctx, d: &Dev, slug: &str, p: &HaPending, ver: &str) -
         80,
     );
     let body = format!(
-        "tentacle-fleet began updating the Tentacle app on {name} from {from} to {to} (backup {backup} made first). When it looked again the app was on {ver}, which is neither: someone or something else changed it. **Nothing was restored**, so a good app is not overwritten with an old backup; the updater let go of this update.\n\nIf the app is not fine, `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only (to {from}). Parent: {epic}.",
+        "tentacle-fleet began updating the Tentacle app on {name} from {from} to {to} (backup {backup} made first). When it looked again the app was on {ver}, which is neither: someone or something else changed it. **Nothing was restored**, so a good app is not overwritten with an old backup; the updater let go of this update.\n\nIf the app is not fine, `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only (to {from}). {advice} Parent: {epic}.",
         name = d.name,
         from = p.from,
         to = p.to,
         backup = p.backup,
         app = p.app,
         ver = clean(ver, 30),
+        advice = ha_key_advice(&d.id),
         epic = cx.cfg.epic,
     );
     let key = format!("tentacle-update-odd-ha-{}-{}", p.to, d.id);
@@ -3154,6 +3200,7 @@ fn ha_restore_and_ticket(
     } else {
         ""
     };
+    let advice = ha_key_advice(&d.id);
     // 1. look at the app now: a restore never goes over a good app
     let seen = match ha_app_info(
         cx,
@@ -3180,7 +3227,7 @@ fn ha_restore_and_ticket(
         match ha_healthy(cx, d, slug, &p.from, 0, hb_after) {
             Ok(()) => {
                 note = Some(format!(
-                    "this app was restored from backup {} (or never changed): it is on {} and healthy, so nothing was restored again; {} will not be tried again.{skipped}",
+                    "this app was restored from backup {} (or never changed): it is on {} and healthy, so nothing was restored again; {} will not be tried again. {advice}{skipped}",
                     p.backup, p.from, p.to
                 ));
             }
@@ -3249,12 +3296,12 @@ fn ha_restore_and_ticket(
             .and_then(|_| ha_healthy(cx, d, slug, &p.from, began, hb_after));
             match restored {
                 Ok(()) => format!(
-                    "this app was restored from backup {}; it is on {} and healthy again; {} will not be tried again.{skipped}",
+                    "this app was restored from backup {}; it is on {} and healthy again; {} will not be tried again. {advice}{skipped}",
                     p.backup, p.from, p.to
                 ),
                 Err(StepErr::Unknown(w)) => return ha_unknown(cx, d, p, &w),
                 Err(StepErr::Failed(e)) => format!(
-                    "THE RESTORE ALSO FAILED ({e}). The app may be down or half updated. Nothing more was tried. Backup {} is still on the device",
+                    "THE RESTORE ALSO FAILED ({e}). The app may be down or half updated. Nothing more was tried. Backup {} is still on the device. {advice}",
                     p.backup
                 ),
             }
@@ -3472,12 +3519,13 @@ fn ticket_ha_failed(cx: &mut Ctx, d: &Dev, why: &str, note: &str, p: &HaPending)
         80,
     );
     let body = format!(
-        "tentacle-fleet updated the Tentacle app on {name} to {to} by itself (no question; Flynn's decision of 12-21, FT-1317) after a partial backup of that app, and it did not work out.\n\nWhy: {why}\nWhat was done: {note}\n\nThe app version {to} is marked bad and is not tried again; a newer app version is. To try it again anyway, delete ha-bad-{id}-{to} in the updater's state folder.\nBy hand, if it is needed: `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only.\n\nHome Assistant itself was not restarted. {halt} Parent: {epic}.",
+        "tentacle-fleet updated the Tentacle app on {name} to {to} by itself (no question; Flynn's decision of 12-21, FT-1317) after a partial backup of that app, and it did not work out.\n\nWhy: {why}\nWhat was done: {note}\n\nThe app version {to} is marked bad and is not tried again; a newer app version is. To try it again anyway, delete ha-bad-{id}-{to} in the updater's state folder.\nBy hand, if it is needed: `ha backups restore {backup} --app {app} --homeassistant=false` restores this app only. {advice}\n\nHome Assistant itself was not restarted. {halt} Parent: {epic}.",
         name = d.name,
         to = p.to,
         id = d.id,
         backup = p.backup,
         app = p.app,
+        advice = ha_key_advice(&d.id),
         halt = if cx.v.version == Version(0, 0, 0) {
             "**The rollout stays halted even if the restore worked**: when a release is being rolled out, no other device is updated until its halted-<version> file is deleted in the updater's state folder; a newer release is tried by itself.".to_owned()
         } else {
