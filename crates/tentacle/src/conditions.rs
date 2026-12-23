@@ -207,6 +207,9 @@ pub struct DiskSample<'a> {
     pub partial: bool,
     /// Figures of a whole ZFS pool.
     pub pool: bool,
+    /// The mount is still full by its own figures: these do not end an open
+    /// report.
+    pub held: bool,
 }
 
 impl Conditions {
@@ -259,6 +262,7 @@ impl Conditions {
             read_only,
             partial,
             pool,
+            held,
         } = d;
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
@@ -284,8 +288,8 @@ impl Conditions {
         l.pooled |= pool;
         // a disk that turned read-only is left as it was: its errors have
         // their own playbook
-        if !watched || !used_pct.is_finite() || (partial && l.pooled && l.over && used_pct < limit)
-        {
+        let kept = (partial && l.pooled) || held;
+        if !watched || !used_pct.is_finite() || (kept && l.over && used_pct < limit) {
             return;
         }
         let severity = if used_pct >= 98.0 {
@@ -356,6 +360,7 @@ impl Conditions {
             read_only: false,
             partial: false,
             pool: false,
+            held: false,
         };
         self.disk(device, t, d, limit, out);
     }

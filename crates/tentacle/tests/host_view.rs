@@ -367,6 +367,7 @@ fn a_report_from_dataset_figures_is_closed_by_them() {
             read_only: false,
             partial: true,
             pool: false,
+            held: false,
         };
         c.disk("DV-0", T0 + n * MIN5, d, 90.0, &mut out);
         out.len()
@@ -390,6 +391,7 @@ fn per_dataset_figures_never_close_a_full_pool() {
                 read_only: false,
                 partial,
                 pool: !partial,
+                held: false,
             },
             90.0,
             &mut out,
@@ -939,4 +941,204 @@ fn a_report_past_the_lists_end_is_not_closed_as_unmounted() {
         run(&mut m, n, &mut said);
     }
     assert!(said[1].contains("back under"), "{said:?}");
+}
+
+static ROOT_QUOTA_FREE: AtomicU64 = AtomicU64::new(0);
+
+/// `quota=800G` on the root of a 1 TB pool: nothing in it has room.
+fn root_quota(p: &Path) -> Result<FsStat, String> {
+    let avail = ROOT_QUOTA_FREE.load(Ordering::Relaxed);
+    let used = if p.ends_with("data") { 800 } else { 1 };
+    Ok(FsStat {
+        total: used + avail,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+/// What the pipeline says about disks in these rounds.
+fn disk_reports(m: &mut Metrics, p: &mut Pipeline, rounds: std::ops::Range<i64>) -> Vec<String> {
+    let mut said = Vec::new();
+    for n in rounds {
+        let mut out = Vec::new();
+        m.poll("DV-0", T0 + n * MIN5, &mut out).unwrap();
+        for e in out {
+            for o in p.process(e, T0 + n * MIN5) {
+                if let Out::Event(e) = o
+                    && e.message.starts_with("disk ")
+                    && !e.message.starts_with("disk sample")
+                {
+                    said.push(e.message);
+                }
+            }
+        }
+    }
+    said
+}
+
+fn pipeline_at_90() -> Pipeline {
+    let mut s = Settings::new("DV-0");
+    s.disk_full_pct = 90.0;
+    Pipeline::new(s, 0).unwrap()
+}
+
+const TANK_AND_DATA: &str =
+    "40 1 0:50 / /tank rw - zfs tank rw\n41 1 0:51 / /tank/data rw - zfs tank/data rw\n";
+
+#[test]
+fn a_quota_over_the_whole_pool_is_reported_once_and_closed_when_room_is_back() {
+    let d = tmp("root-quota");
+    put(&d, "proc/self/mountinfo", TANK_AND_DATA);
+    let mut m = metrics(&d, || Ok("tank\t1000\t800\t200\n".into()))
+        .with_statvfs(root_quota)
+        .with_disk_limit(90.0);
+    let mut p = pipeline_at_90();
+    let said = disk_reports(&mut m, &mut p, 0..4);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank nearly full"), "{said:?}");
+    ROOT_QUOTA_FREE.store(800, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 4..10);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank is back under"), "{said:?}");
+}
+
+/// A reservation holds the pool's room: the pool's own dataset is all but
+/// empty, the other one is nearly full with what it was left.
+fn reserved(p: &Path) -> Result<FsStat, String> {
+    let used = if p.ends_with("data") { 190 } else { 1 };
+    Ok(FsStat {
+        total: used + 10,
+        avail: 10,
+        free: 10,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn a_reservation_that_leaves_no_room_is_reported_on_the_pool() {
+    let d = tmp("reserved");
+    put(&d, "proc/self/mountinfo", TANK_AND_DATA);
+    let mut m = metrics(&d, || Ok("tank\t1000\t200\t800\n".into())).with_statvfs(reserved);
+    let (disks, _) = round(&mut m, 0);
+    assert_eq!(disks.len(), 1, "{disks:?}");
+    assert_eq!(field(&disks[0], "mount"), "/tank");
+    assert_eq!(field(&disks[0], "used_pct"), "95");
+    assert_eq!(field(&disks[0], "free_bytes"), "10");
+    assert_eq!(field(&disks[0], "zfs"), "dataset");
+}
+
+static SIBLING_FREE: AtomicU64 = AtomicU64::new(900);
+static FULL_ROOT_FREE: AtomicU64 = AtomicU64::new(80);
+
+/// The pool's own dataset is at its quota; its neighbour's room varies.
+fn full_root(p: &Path) -> Result<FsStat, String> {
+    let (used, avail) = if p.ends_with("data") {
+        (10, SIBLING_FREE.load(Ordering::Relaxed))
+    } else {
+        (950, FULL_ROOT_FREE.load(Ordering::Relaxed))
+    };
+    Ok(FsStat {
+        total: used + avail,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn a_full_root_dataset_stays_reported_while_its_neighbours_run_short() {
+    let d = tmp("root-held");
+    put(&d, "proc/self/mountinfo", TANK_AND_DATA);
+    // A third of the pool's 200 free less its 31 slop is 56. The root has
+    // 80, so it is never that far off; beside a neighbour with 100 or with
+    // nothing it is not clearly short either. It stays 92% full.
+    let mut m = metrics(&d, || Ok("tank\t1000\t800\t200\n".into()))
+        .with_statvfs(full_root)
+        .with_disk_limit(90.0);
+    let mut p = pipeline_at_90();
+    let said = disk_reports(&mut m, &mut p, 0..3);
+    assert_eq!(said.len(), 1, "{said:?}");
+    for (n, free) in [(3, 100), (9, 0)] {
+        SIBLING_FREE.store(free, Ordering::Relaxed);
+        let said = disk_reports(&mut m, &mut p, n..n + 6);
+        assert!(
+            !said.iter().any(|s| s.contains("is back under")),
+            "{said:?}"
+        );
+    }
+    // room of its own again
+    FULL_ROOT_FREE.store(950, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 15..21);
+    assert!(
+        said.iter().any(|s| s.contains("/tank is back under")),
+        "{said:?}"
+    );
+}
+
+/// Raidz1 over three disks: a dataset has two thirds of what the pool counts
+/// as free, less slop.
+fn raidz(p: &Path) -> Result<FsStat, String> {
+    let used = if p.ends_with("data") { 1800 } else { 1 };
+    Ok(FsStat {
+        total: used + 169,
+        avail: 169,
+        free: 169,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn raidz_parity_alone_gives_no_report() {
+    for table in [
+        TANK_AND_DATA,
+        "41 1 0:51 / /tank/data rw - zfs tank/data rw\n",
+    ] {
+        let d = tmp("raidz");
+        put(&d, "proc/self/mountinfo", table);
+        let mut m = metrics(&d, || Ok("tank\t3000\t2700\t300\n".into())).with_statvfs(raidz);
+        let (disks, _) = round(&mut m, 0);
+        assert_eq!(disks.len(), 1, "{disks:?}");
+        assert_eq!(field(&disks[0], "used_pct"), "90");
+        assert_eq!(field(&disks[0], "zfs"), "pool");
+    }
+}
+
+#[test]
+fn a_check_says_yes_when_the_whole_pool_is_out_of_room() {
+    let d = tmp("probe-root-quota");
+    put(&d, "proc/self/mountinfo", TANK_AND_DATA);
+    script(&d.join("zpool"), "printf 'tank\\t1000\\t800\\t200\\n'");
+    script(
+        &d.join("df"),
+        "echo head; shift; for m in \"$@\"; do echo \"x 800 800 0 100% $m\"; done",
+    );
+    let p = prober(&d)
+        .with_zpool(d.join("zpool").to_str().unwrap())
+        .with_df(d.join("df").to_str().unwrap());
+    for mount in ["/tank", "/tank/data"] {
+        assert_eq!(
+            p.answer(&format!("disk_used_above:{mount}:90"), T0),
+            Some(true)
+        );
+    }
+}
+
+#[test]
+fn a_neighbour_df_cannot_read_leaves_the_check_answered() {
+    for (readable, want) in [("/tank", Some(true)), ("/tank/data", None)] {
+        let d = tmp("probe-unreadable");
+        put(&d, "proc/self/mountinfo", TANK_AND_DATA);
+        script(&d.join("zpool"), "printf 'tank\\t100\\t10\\t90\\n'");
+        script(
+            &d.join("df"),
+            &format!(
+                "echo head; shift; for m in \"$@\"; do [ $m = {readable} ] && echo \"x 100 100 0 100% $m\"; done; exit 1"
+            ),
+        );
+        let p = prober(&d)
+            .with_zpool(d.join("zpool").to_str().unwrap())
+            .with_df(d.join("df").to_str().unwrap());
+        assert_eq!(p.answer("disk_used_above:/tank:90", T0), want);
+    }
 }

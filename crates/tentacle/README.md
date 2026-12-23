@@ -227,7 +227,10 @@ are both left unanswered.
 when something ZFS is mounted), at `/`, else the root dataset's mount point,
 else the shortest one. A dataset that is nearly full by its own figures,
 fuller than its pool and clearly shorter of room than the pool's other
-datasets (a quota; ZFS slop alone is not one) gets its own sample too. The ARC above its floor counts as available memory. If `zpool`
+datasets (a quota; ZFS slop alone is not one) gets its own sample too. When
+every mounted dataset has less than a third of the pool's free less slop (a
+quota over all of them, big reservations; a third leaves room for raidz
+parity), the pool's sample says the fullest dataset's fill instead. The ARC above its floor counts as available memory. If `zpool`
 is missing or keeps failing, an event says so once and the figures are per
 dataset (marked `zfs=per_dataset`), which cannot close a report that pool
 figures had a part in.
