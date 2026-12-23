@@ -1070,6 +1070,23 @@ impl Kora {
                 }
             }
         }
+        // the preview shows 5 rows of a `where`: this get lists all of them
+        let list_all = o.get("where").and_then(Value::as_object).map(|w| {
+            let mut id = String::from("@kora/would-haves?");
+            for k in ["playbook", "device", "day"] {
+                if let Some(v) = w.get(k).and_then(Value::as_str) {
+                    id.push_str(&format!("{k}={v}&"));
+                }
+            }
+            if w.get("include_scored").and_then(Value::as_bool) != Some(true) {
+                id.push_str("unscored&");
+            }
+            if ns == crate::model::LAB {
+                id.push_str("ns=lab&");
+            }
+            id.pop();
+            format!("get {{\"ids\":[\"{id}\"]}}")
+        });
         let n = rows.len() + incident_targets.len();
         if n == 0 {
             return Err(Refusal {
@@ -1163,6 +1180,10 @@ impl Kora {
             "sample": sample,
             "planned_at": utc_time(now_ms),
         });
+        let mut preview = preview;
+        if let Some(l) = list_all {
+            preview["list_all"] = json!(l);
+        }
         Ok((
             Planned::Score {
                 ns,

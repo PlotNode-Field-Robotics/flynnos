@@ -198,6 +198,8 @@ pub fn open(
         return None;
     }
     let zone = zone.clone();
+    let home = zone.clone();
+    let offset: kora::OffsetFn = Arc::new(move |ms| home.offset_seconds(ms));
     let day: kora::DayFn = Arc::new(move |ms| zone.date(ms));
     let log: kora::Log = Arc::new(|l, m| match l {
         kora::Level::Info => logging::info(m, &[]),
@@ -209,6 +211,7 @@ pub fn open(
     });
     match kora::Kora::open(cfg.clone(), &data.join("kora"), dir, day, log, now_ms()) {
         Ok(k) => {
+            k.set_home_offset(offset);
             logging::info(
                 "kora up (warn mode)",
                 &[
@@ -423,6 +426,7 @@ impl flynnos_portal_api::KoraSource for PortalKora {
                 playbook: p.get("playbook").cloned(),
                 unscored: p.get("unscored").is_some_and(|v| v != "0"),
                 limit: Some(num(p, "limit", 100, kora::views::MAX_ROWS)),
+                ..kora::views::WouldHaveQuery::default()
             }),
             "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
             "grants" => self.0.grants_view(now),

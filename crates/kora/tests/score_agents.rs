@@ -262,6 +262,12 @@ fn a_group_plan_says_how_many_rows_before_anything_is_written() {
     assert_eq!(plan["rows"], expected);
     assert_eq!(plan["ops"][0]["by_playbook"][&pb], expected);
     assert_eq!(plan["ops"][0]["by_device"]["DV-13"], expected);
+    // the sample is 5 rows at most: the get that lists all of them is named
+    let listing = format!(
+        "get {{\"ids\":[\"@kora/would-haves?playbook={pb}&device=DV-13&day={}&unscored\"]}}",
+        kora::store::utc_day(T0)
+    );
+    assert_eq!(plan["ops"][0]["list_all"], listing);
     assert!(
         kora.with_real(|e| e.marks().is_empty()),
         "the plan wrote nothing"

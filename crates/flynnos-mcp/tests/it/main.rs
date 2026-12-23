@@ -92,6 +92,7 @@ mod hidden_chars;
 mod history_paging;
 mod hub;
 mod human;
+mod kora_list;
 mod kora_score_ops;
 mod logs;
 mod mcp_reads;
