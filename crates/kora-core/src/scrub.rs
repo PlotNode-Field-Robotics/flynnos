@@ -2882,13 +2882,13 @@ fn cut_logins(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Str
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
         // Combined short flags (`-sIu`, `-4u`, `-U`) are curl's; a registry
-        // login has `-u`.
+        // login has `-u` (also glued to the user) and the long flags.
         let login = changes
             .partition_point(|(from, _)| *from <= flag.start())
             .checked_sub(1)
             .and_then(|i| changes[i].1)
             .is_some_and(|curl| {
-                curl || (flag.as_str() == "--user" || flag.as_str().starts_with("-u"))
+                curl || (flag.as_str().starts_with("--") || flag.as_str().starts_with("-u"))
             });
         // `--username:` is another flag, not `--user` with a glued value.
         let long = flag.as_str().starts_with("--") && gap.as_str().is_empty();
