@@ -429,6 +429,13 @@ fn what_slips_past_plan_is_shown_loudly_and_never_served() {
         notes["problem"].as_str().unwrap().contains("<U+2066>"),
         "{s}"
     );
+    // showing another file alone still flags it, without printing it
+    let one = t.show_one(&p, "SKILL.md").unwrap();
+    let notes = &one["files"][1];
+    assert_eq!(notes["kind"], "listed", "{one}");
+    assert_eq!(notes["hidden"], true, "{one}");
+    assert!(notes["text"].is_null(), "{one}");
+    assert!(one["files"][0]["hidden"].is_null(), "{one}");
     t.confirm(&p);
     let f = t.skill("@skill/work-ticket");
     assert_eq!(f["served"], false, "{f}");
