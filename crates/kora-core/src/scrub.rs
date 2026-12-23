@@ -644,6 +644,10 @@ enum Carry {
     /// In a redacted value: the next line's first word goes when it looks
     /// like token text.
     Tail,
+    /// The same two, for what only the last pass hides: it is applied after
+    /// every other rule has read the next line.
+    LateValue,
+    LateTail,
 }
 
 /// What a scan callback decides about one match.
@@ -897,7 +901,9 @@ impl Scrubber {
             && key_body_line(&s);
 
         // The rest of a secret cut at the end of the line before.
+        let mut late_carry = None;
         match self.carry.take() {
+            Some(c @ (Carry::LateValue | Carry::LateTail)) => late_carry = Some(c),
             Some(Carry::Value) => {
                 if let Some(c) = p.carry_head.captures(&s)
                     && let (Some(lead), Some(head)) = (c.get(1), c.get(2))
@@ -1056,6 +1062,7 @@ impl Scrubber {
         // Values removed by a secret rule on this line, so the same text
         // standing anywhere else on the line goes too (FT-1340, FT-1352).
         let mut seen: Vec<String> = Vec::new();
+        let mut extra: Vec<String> = Vec::new();
 
         // The value of a secret flag first, before a rule that takes the
         // flag's name for a value (`Basic --auth-token x`) hides it
@@ -1330,8 +1337,13 @@ impl Scrubber {
             // of the line. What follows is part of the secret, never the
             // name of the next pair (FT-1292).
             remember(&mut seen, unquote(val.as_str()));
-            // and without the punctuation that came with it
-            remember(&mut seen, unquote(val.as_str()).trim_end_matches(PUNCT));
+            // For the last pass: a copy without the punctuation that came
+            // with it.
+            let bare = unquote(val.as_str());
+            let trimmed = bare.trim_end_matches(PUNCT);
+            if trimmed.len() < bare.len() {
+                remember(&mut extra, trimmed);
+            }
             if let Some(end) = unclosed_quote_end(&s, val.as_str(), val.end()) {
                 return Scan::ReplaceTo(
                     format!(
@@ -1550,12 +1562,6 @@ impl Scrubber {
         });
         red.add("high_entropy", n);
 
-        // 12. what the rules above leave of passwords and cookies. They
-        // have all run, so this only ever removes more.
-        let mut n = 0u32;
-        s = cut_rest(p, s, &mut n);
-        red.add("key_value", n);
-
         // Half a token at the end of a caller's line: the rest may follow on
         // the next line, so an end that reads as the start of a secret goes
         // (an AWS key id cut short, a random run of 8 to 19 characters).
@@ -1594,6 +1600,19 @@ impl Scrubber {
         } else {
             None
         };
+
+        // 12. what the rules above leave of passwords and cookies. They
+        // have all run, and so has what they carry to the next line, so this
+        // only ever removes more.
+        if depth == 0 {
+            let mut n = 0u32;
+            s = cut_carried(s, late_carry, &mut n);
+            s = cut_rest(p, s, extra, &mut n);
+            red.add("key_value", n);
+            if self.carry.is_none() && truncated_bytes == 0 {
+                self.carry = ends_in_password(&s);
+            }
+        }
 
         if truncated_bytes > 0 {
             s.push_str(&format!(" [truncated {truncated_bytes} bytes]"));
@@ -1715,7 +1734,7 @@ fn placeholder(kind: &str, addr: &str, map: &mut BTreeMap<String, usize>, max: u
 const SEEN_MIN: usize = 12;
 
 /// Most values remembered on one line, so the second pass stays cheap.
-const SEEN_MAX: usize = 192;
+const SEEN_MAX: usize = 64;
 
 /// Remember a value a secret rule removed from this line (see
 /// [`forget_seen`]). A placeholder, a value with white space and one shorter
@@ -1788,15 +1807,74 @@ fn resume_after(s: &str, start: usize, end: usize, val: regex::Match) -> usize {
 /// Punctuation that may stand after a value without being part of it.
 const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'', '\\'];
 
-/// The last pass: what the other rules leave of a password or a cookie.
-fn cut_rest(p: &Patterns, s: String, n: &mut u32) -> String {
-    let mut seen = Vec::new();
-    let s = cut_pairs(p, &s, n, &mut seen);
-    let s = cut_led(p, &s, n, &mut seen);
-    let s = cut_short_flags(p, &s, n, &mut seen);
-    let mut s = cut_cookies(p, &s, n);
+/// The last pass: what the other rules leave of a password or a cookie. An
+/// encoded run that holds one when decoded goes whole.
+fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> String {
+    let mut s = cut_plain(p, s, &mut seen, n);
+    if needs_decode(&s) {
+        s = scan(&p.run, &s, |c| {
+            let Some(m) = c.get(0) else {
+                return Scan::Resume(0);
+            };
+            let mut found = 0u32;
+            if let Some(decoded) = decode_run(m.as_str()) {
+                cut_plain(p, decoded, &mut Vec::new(), &mut found);
+            }
+            if found == 0 {
+                return Scan::Resume(m.end());
+            }
+            *n += 1;
+            Scan::Replace("<secret>".to_string())
+        });
+    }
     *n += forget_seen(&mut s, &mut seen);
     s
+}
+
+fn cut_plain(p: &Patterns, s: String, seen: &mut Vec<String>, n: &mut u32) -> String {
+    let s = cut_pairs(p, &s, n, seen);
+    let s = cut_led(p, &s, n, seen);
+    let s = cut_short_flags(p, &s, n, seen);
+    cut_cookies(p, &s, n)
+}
+
+/// The start of a line that continues what the last pass hid on the line
+/// before.
+fn cut_carried(s: String, carry: Option<Carry>, n: &mut u32) -> String {
+    let cut = match carry {
+        Some(Carry::LateValue) => patterns().carry_head.captures(&s).and_then(|c| {
+            let (lead, head) = (c.get(1)?, c.get(2)?);
+            Some(format!("{}<secret>{}", lead.as_str(), &s[head.end()..]))
+        }),
+        Some(Carry::LateTail) => {
+            let head = token_head(&s);
+            token_tail(head).then(|| format!("<secret>{}", &s[head.len()..]))
+        }
+        _ => None,
+    };
+    match cut {
+        Some(cut) => {
+            *n += 1;
+            cut
+        }
+        None => s,
+    }
+}
+
+/// Does a line, after the last pass, end inside a password: in its redacted
+/// value, or in a short password name with no value yet?
+fn ends_in_password(s: &str) -> Option<Carry> {
+    let short = |s: &str| {
+        patterns()
+            .dangling
+            .captures(s)
+            .and_then(|c| c.get(1))
+            .is_some_and(|k| short_name(k.as_str()))
+    };
+    match s.strip_suffix("<secret>") {
+        Some(rest) => (dangling_key(rest) || short(rest)).then_some(Carry::LateTail),
+        None => short(s).then_some(Carry::LateValue),
+    }
 }
 
 /// Remember a removed password in every form a copy of it may take: bare,
@@ -1806,6 +1884,7 @@ fn remember_forms(seen: &mut Vec<String>, bare: &str, whole: &str) {
     let end = whole.trim_end_matches(PUNCT);
     for form in [whole, end, end.trim_start_matches(PUNCT)] {
         if form.len() >= SEEN_MIN
+            && !seen.iter().any(|v| v == form)
             && seen.len() < SEEN_MAX
             && !is_placeholder(form)
             && !form.contains(char::is_whitespace)
@@ -1828,7 +1907,9 @@ fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
         let v = val.as_str();
-        if !password_name(key.as_str()) {
+        // For a name the rules above know, they have judged the value; only
+        // what is glued to its placeholder is left to take.
+        if !password_name(key.as_str()) || (secret_name(key.as_str()) && !v.starts_with('<')) {
             return Scan::Resume(resume_after(s, m.start(), m.end(), val));
         }
         let bare = quote_lead(v).is_none() && !v.starts_with(['"', '\'']);
@@ -2381,7 +2462,7 @@ fn value_end(s: &str, end: usize, val: &str) -> usize {
 fn flag_takes_secret(s: &str, val: &str, end: usize) -> Option<usize> {
     let name = val.trim_start_matches('-');
     let dashes = val.len() - name.len();
-    if !(1..=2).contains(&dashes) || !(flag_secret(name) || short_name(name)) {
+    if !(1..=2).contains(&dashes) || !flag_secret(name) {
         return None;
     }
     let rest = s.get(end..).unwrap_or("");
@@ -2459,7 +2540,7 @@ fn nested_end(s: &str, val: &str, end: usize) -> Option<usize> {
     // `credentials: access_key: X`: the value is itself a secret key and
     // its own bare value follows after white space (FT-1324, FT-1325).
     let inner = core.strip_suffix([':', '='])?;
-    if !(secret_name(inner) || short_name(inner)) {
+    if !secret_name(inner) {
         return None;
     }
     let m = patterns().nested_bare.find(rest)?;
@@ -3837,7 +3918,7 @@ fn dangling_key(s: &str) -> bool {
     match c.get(1) {
         Some(k) => {
             let k = k.as_str();
-            secret_name(k) || short_name(k) || k.to_ascii_lowercase().ends_with("authorization")
+            secret_name(k) || k.to_ascii_lowercase().ends_with("authorization")
         }
         None => true,
     }

@@ -37,6 +37,11 @@ pub fn compare(line: &str, was: &str, now: &str, all: bool) {
         .any(|(w, n)| n > old.get(&w).copied().unwrap_or(0));
     let tag = if shown { "SHOWN" } else { "MOVED" };
     if all || shown {
-        println!("{tag}\t{line:?}\t{was:?}\t{now:?}");
+        let p = |t: &str| {
+            format!("{t:?}")
+                .replace('=', "\u{2261}")
+                .replace(':', "\u{A789}")
+        };
+        println!("{tag}\t{}\t{}\t{}", p(line), p(was), p(now));
     }
 }

@@ -5,37 +5,8 @@ mod compare;
 #[path = "tmp_old/scrub_old.rs"]
 mod old;
 
-#[allow(warnings, clippy::all)]
-#[path = "tmp_old/scrub_e4.rs"]
-mod e4;
-
-/// The corrected copy and inner-pair tests against the head under review.
-fn prove_on_e4() {
-    let long = "Qm7xVb2nKd9w";
-    let mut lines = Vec::new();
-    for tail in [",", ";", "&", "}", "\"", ",\"", ".)", ",Lp2z", ";Lp2z"] {
-        for key in ["password", "db_pass"] {
-            lines.push(format!("{key}={long}{tail} got {long} from them"));
-            lines.push(format!("{key}={long}{tail} got {long}{tail} from them"));
-        }
-    }
-    lines.push(format!("password=;{long}, got {long} from them"));
-    lines.push(format!("password=Qm7x,token: {long} end"));
-    lines.push(format!("password=Qm7x,secret {long} end"));
-    lines.push(format!("db_pass: token {long} end"));
-    lines.push(format!("psk: password {long} end"));
-    for line in &lines {
-        let out = e4::Scrubber::new().clean(line);
-        if out.contains(long) || out.contains("Lp2z") {
-            println!("E4LEAK\t{line:?}\t{out:?}");
-        }
-    }
-    println!("E4 checked {}", lines.len());
-}
-
 #[test]
 fn generated_lines() {
-    prove_on_e4();
     let parts = [
         "password=",
         "db_pass=",
