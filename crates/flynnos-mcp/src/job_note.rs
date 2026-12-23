@@ -489,6 +489,9 @@ mod tests {
             ["a", "b.service", "c", "d"]
         );
         assert!(package("apt-get update && apt-get install -y x"));
+        // the install runs; the restart behind the pipe may not
+        let piped = "apt-get install -y x | grep -q new && systemctl restart alpha";
+        assert!(package(piped) && units(piped).is_empty());
         let both = work_of("apt-get update; apt-get -y install x && systemctl restart x").unwrap();
         assert!(both.package);
         assert_eq!(both.units.len(), 1);
@@ -543,7 +546,6 @@ mod tests {
             "grep -q k f &&\n systemctl restart alpha",
             "systemctl is-active alpha && systemctl restart alpha",
             "test -e f && cd /x && systemctl restart alpha",
-            "apt-get install -y x | grep -q new && systemctl restart alpha",
             "exit 0; systemctl restart alpha",
             "systemctl restart 'unterminated",
             "apt-get -s upgrade",
