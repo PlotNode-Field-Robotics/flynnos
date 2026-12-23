@@ -85,7 +85,7 @@ pub fn parse_utc_stamp(s: &str) -> Option<i64> {
     Some((days_from_civil(y, m, day) * 86_400 + h * 3600 + min * 60 + sec) * 1000)
 }
 
-/// Parse `systemctl show -p Id,ActiveState,UnitFileState,Unit,LastTriggerUSec`
+/// Parse `systemctl show -p Id,ActiveState,UnitFileState,Unit,LastTriggerUSec,...`
 /// for timers: blocks of `Key=value` lines separated by blank lines.
 pub fn parse_timers(text: &str) -> Vec<TimerState> {
     let mut out = Vec::new();
