@@ -64,6 +64,8 @@ The address and port of the health page, such as `127.0.0.1:7870`, which is the 
 
 Keep it on `127.0.0.1`. If you give an address that is not on this machine, the service still starts but logs a warning, because anyone who can reach it can read it. If the address is already in use or not valid, the service does not start. `/system` on the same port shows the machine's status, and answers only when both the listener and the caller are on this machine.
 
+A caller on this machine must also ask for it by a local name: `localhost`, or a loopback address such as `127.0.0.1` or `[::1]`, with any port. Any other name is refused (421), so a web page cannot point its own name at this machine and read it. A request that names no host is answered. If your own script calls the page by the machine's name over loopback, change it to `localhost`.
+
 ```toml
 [health]
 listen = "127.0.0.1:7870"

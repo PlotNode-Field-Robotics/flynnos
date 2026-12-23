@@ -6,12 +6,17 @@
 //! (the System panel's data, with sparkline history) once it is attached.
 //! It is served to loopback peers on a loopback listener only (404
 //! otherwise), and it only reads the last published snapshot.
+//!
+//! A loopback connection must name this machine in `Host` (`localhost` or a
+//! loopback address, any port), so a web page that rebinds its own name to
+//! 127.0.0.1 reads nothing (421). A request with no `Host` at all is answered:
+//! browsers always send one.
 
 use flynnos_items::store::LedgerHealth;
 use flynnos_platform::Shutdown;
 use recognizer::SystemStatus;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -206,20 +211,97 @@ pub fn serve(listener: TcpListener, status: Arc<Status>, shutdown: Shutdown) -> 
 
 fn handle(mut conn: TcpStream, status: &Status) -> std::io::Result<()> {
     conn.set_nonblocking(false)?;
-    conn.set_read_timeout(Some(Duration::from_secs(1)))?;
     conn.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let mut buf = [0u8; 2048];
-    let n = conn.read(&mut buf)?;
+    let mut buf = [0u8; 8192];
+    let n = read_head(&mut conn, &mut buf)?;
     let head = String::from_utf8_lossy(&buf[..n]);
     let line = head.lines().next().unwrap_or("");
     let local = conn.local_addr()?.ip();
     let peer = conn.peer_addr()?.ip();
-    let (code, reason, body) = respond(line, status, local, peer);
+    let (code, reason, body) = if host_ok(&head, local) {
+        respond(line, status, local, peer)
+    } else {
+        (
+            421,
+            "Misdirected Request",
+            "{\"error\":\"wrong_host\"}".to_string(),
+        )
+    };
     write!(
         conn,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// Read until the blank line that ends the headers, `buf` is full, the peer
+/// stops, or a second has passed in all.
+fn read_head(conn: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut n = 0;
+    while n < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        conn.set_read_timeout(Some(left))?;
+        match conn.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if n == 0 => return Err(e),
+            Err(_) => break,
+        }
+        if buf[..n].windows(2).any(|w| w == b"\n\n") || buf[..n].windows(3).any(|w| w == b"\n\r\n")
+        {
+            break;
+        }
+    }
+    Ok(n)
+}
+
+/// May a request with these headers, arriving on `local`, be answered? Off
+/// loopback, yes: anyone who can reach the port may read `/health`, and
+/// `/system` is refused there anyway. On loopback every `Host` must name this
+/// machine, and the headers must have arrived whole, so that none is hidden.
+fn host_ok(head: &str, local: IpAddr) -> bool {
+    if !local.to_canonical().is_loopback() {
+        return true;
+    }
+    for line in head.split_inclusive('\n').skip(1) {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            return true;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+            && !loopback_host(value.trim())
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Is this `Host` value `localhost` or a loopback address? Any port: a port
+/// does not help a rebinding page, and an SSH forward changes it.
+fn loopback_host(value: &str) -> bool {
+    let port_ok = |p: &str| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok();
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(ip, after)| {
+            ip.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+                && (after.is_empty() || after.strip_prefix(':').is_some_and(port_ok))
+        });
+    }
+    let (name, port) = match value.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (value, None),
+    };
+    port.is_none_or(port_ok)
+        && (name.eq_ignore_ascii_case("localhost")
+            || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// `/system` is served only over loopback: both the listener and the peer
@@ -530,6 +612,111 @@ mod tests {
         assert_eq!(respond(get, &status, lan6, lan6).0, 404);
         // /health is unchanged for anyone.
         assert_eq!(respond("GET /health HTTP/1.1", &status, lan, lan).0, 200);
+    }
+
+    /// One raw request, sent in the given pieces; the whole response.
+    fn send(addr: SocketAddr, pieces: &[&str]) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        for (i, p) in pieces.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            s.write_all(p.as_bytes()).unwrap();
+        }
+        let mut r = String::new();
+        s.read_to_string(&mut r).unwrap();
+        r
+    }
+
+    /// A running endpoint with `/system` attached.
+    fn served() -> (SocketAddr, Shutdown, JoinHandle<()>) {
+        use recognizer::schedule::Schedule;
+        let l = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = l.local_addr().unwrap();
+        let status = Status::new();
+        status.set_ready(true);
+        let sys = Arc::new(SystemStatus::new(
+            Box::new(recognizer::FakeSource::arcade()),
+            Schedule::default(),
+            Arc::new(|| 1_800_000_000_000),
+        ));
+        sys.refresh();
+        status.attach_system(sys);
+        let sd = Shutdown::new();
+        let h = serve(l, status, sd.clone());
+        (addr, sd, h)
+    }
+
+    /// FT-1472: a page that rebinds its own name to 127.0.0.1 reads nothing.
+    #[test]
+    fn a_rebinding_host_is_refused() {
+        let (addr, sd, h) = served();
+        for path in ["/system", "/health", "/healthz", "/nope"] {
+            for host in [
+                "evil.example",
+                "evil.example:7870",
+                "localhost.evil.example",
+                "127.0.0.1.evil.example:7870",
+                "localhost:7870@evil.example",
+                "[2001:db8::10]:7870",
+                "192.0.2.10",
+                "",
+                "localhost\r\nHost: evil.example",
+            ] {
+                let r = send(
+                    addr,
+                    &[&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n")],
+                );
+                assert!(r.starts_with("HTTP/1.1 421"), "{path} {host:?}: {r}");
+                assert!(r.ends_with("{\"error\":\"wrong_host\"}"), "{r}");
+            }
+        }
+        // The name in a later piece is still read.
+        let r = send(
+            addr,
+            &["GET /system HTTP/1.1\r\n", "Host: evil.example\r\n", "\r\n"],
+        );
+        assert!(r.starts_with("HTTP/1.1 421"), "{r}");
+        // Headers that never end could hide the name.
+        let r = send(addr, &["GET /system HTTP/1.1\r\nX-Pad: 1\r\n"]);
+        assert!(r.starts_with("HTTP/1.1 421"), "{r}");
+        sd.request();
+        h.join().unwrap();
+    }
+
+    /// Every caller of this port keeps working: `flynnosd status` (and so the
+    /// updater), a local curl, a probe with no `Host`.
+    #[test]
+    fn every_local_callers_host_passes() {
+        let (addr, sd, h) = served();
+        for path in ["/system", "/health"] {
+            assert!(get(addr, path).is_ok(), "{path}");
+            for host in [
+                "Host: localhost\r\n",
+                "host: LocalHost:7870\r\n",
+                "Host: 127.0.0.1\r\n",
+                "Host: 127.0.0.1:7870\r\n",
+                "Host: 127.0.0.2:7870\r\n",
+                "Host: [::1]\r\n",
+                "Host: [::1]:7870\r\n",
+                "",
+            ] {
+                let r = send(addr, &[&format!("GET {path} HTTP/1.1\r\n{host}\r\n")]);
+                assert!(r.starts_with("HTTP/1.1 200"), "{path} {host:?}: {r}");
+            }
+        }
+        sd.request();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn the_host_check_is_for_loopback_connections() {
+        let head = "GET /health HTTP/1.1\r\nHost: box.example\r\n\r\n";
+        // Documentation range (RFC 5737), never a real host.
+        assert!(host_ok(head, "192.0.2.10".parse().unwrap()));
+        for local in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(!host_ok(head, local.parse().unwrap()), "{local}");
+        }
     }
 
     #[test]
