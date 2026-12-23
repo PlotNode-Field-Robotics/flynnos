@@ -14,6 +14,7 @@ GEM is the manual for FlynnOS, read here in the Portal. Open it when you want to
 ## What you can do
 
 - **Press the ?** at the top of any screen. It opens the page about that screen. If you typed something that is not saved, it asks first.
+- **Go to the screen.** A page about a screen has an Open link under its summary.
 - **Start at the front page.** Choose GEM in the menu. It has a big search box, your starred pages, a card for each section and the pages you opened last on this device. Press a card to open that section in the list. On a phone the list is the front page, with the last three pages above it.
 - **Open a section.** The list has four: Portal screens, Records, Terminal and For agents. Each shows its number of pages. Press the arrow to open or close it. Big sections hold smaller groups that fold the same way.
 - **See where you are.** Opening a page opens its section. That section is lit, and its name stays at the top while the list scrolls.

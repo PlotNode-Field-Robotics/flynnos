@@ -172,3 +172,8 @@ test('the SAW 9 guides open and walk', async ({ page }) => {
   await page.locator('[data-spot="barrel"]').click();
   await expect(page.getByTestId('info')).toContainText('centre pin must be +');
 });
+
+test('a guide with one test says "1 test" (FT-1677)', async ({ page }) => {
+  await openShell(page, '/guides');
+  await expect(page.locator('[data-guide="saw9-bench"]')).toContainText('1 test: Bench setup');
+});

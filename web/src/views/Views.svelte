@@ -467,7 +467,14 @@
       ? [[tFilter.status, statusWord(tFilter.status)] as [string, string]]
       : []),
   ]);
-  const areaWords = $derived(withLabels(areaLabels(taskItems), categories.list));
+  const areaWords = $derived.by(() => {
+    const words = withLabels(areaLabels(taskItems), categories.list);
+    // what a count on Categories links to (FT-1677)
+    const c = tFilter.category;
+    if (c.endsWith('.*')) words.set(c, `${words.get(c.slice(0, -2)) ?? c.slice(0, -2)}, with sub-categories`);
+    else if (c === 'unsorted') words.set(c, 'Unsorted');
+    return words;
+  });
   /**
    * The codes the Area filter offers: every category not hidden, and any the
    * tickets here are in (a hidden one too, so its tickets can be found). With

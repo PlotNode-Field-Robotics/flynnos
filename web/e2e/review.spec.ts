@@ -243,3 +243,11 @@ test('every control of the screen is visible, 44px, named and uncovered', async 
   await openReview(page, [card(1)]);
   expect(await touchProblems(page)).toEqual([]);
 });
+
+test("the card's id opens its record (FT-1677)", async ({ page }) => {
+  await openReview(page, [card(1)]);
+  const id = page.locator('[data-card]').getByRole('link', { name: 'AS-1' });
+  await expect(id).toHaveAttribute('href', '/i/AS-1');
+  await id.click();
+  await expect(page).toHaveURL(/\/i\/AS-1$/);
+});

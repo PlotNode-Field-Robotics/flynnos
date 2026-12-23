@@ -17,7 +17,7 @@ The item page shows one record at an address that never changes, so you can keep
 - **Change the title.** Click it and type. The title is at most 80 characters and cannot be empty.
 - **Change a field.** Click the value. The fields you can change are status, priority, category, tags, due, start, planned, waiting on and the description. Kind is changeable too, among the ticket kinds. Other fields of a kind, such as a bug's repro, are shown but not editable here. Add field lists those that are not set yet. A list value saves as soon as you pick it.
 - **Close or reopen.** Close finishes the ticket in the kind's own done status. Reopen brings it back to an open status.
-- **Read the connections.** Under the title, a ticket says what blocks it, and which parent it is part of.
+- **Read the connections.** Under the title, a ticket says what blocks it, and which parent it is part of. In the long text of a decision, status update or open loop, ticket ids, decision ids and web addresses are links.
 - **Use the tabs.** Activity has the comments and the changes to status, priority, tags, kind and description, oldest first. Links shows the parent, the children and the links, with Add link and Set parent epic or Change parent epic; a closed ticket can only drop links. Files has Add file (or drop files on the page, up to 25 MB each), Read and Remove. History is every change and comment, newest first.
 - **Comment.** The box at the bottom takes a note and sends it with Comment. Comments are never edited later.
 - **Open the more menu** (the three dots). Copy link copies the address. Hand to Claude, on an open ticket that is not an idea, sends Claude a note about it; the next brief lists it as waiting.

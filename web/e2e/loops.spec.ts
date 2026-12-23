@@ -119,3 +119,17 @@ test('signed out, the screen goes to sign-in and shows nothing', async ({ page }
   await expect(page).toHaveURL(/\/signin$/);
   await expect(page.getByText('Synthetic shed')).toHaveCount(0);
 });
+
+test('ids and addresses in a loop are links of their own, and the rest of the row opens the loop (FT-1677)', async ({ page }) => {
+  const loops = newLoops() as { no_project: { loops: { rows: { text: string }[] } } };
+  loops.no_project.loops.rows[0]!.text = 'Finish FT-2 per https://example.test/plan';
+  await openShell(page, '/loops', { loops });
+  const row = page.locator('[data-loop="OL-4"]');
+  await expect(row.getByRole('link', { name: 'FT-2' })).toHaveAttribute('href', '/i/FT-2');
+  await expect(row.getByRole('link', { name: 'https://example.test/plan' })).toHaveAttribute('href', 'https://example.test/plan');
+  await row.getByRole('link', { name: 'FT-2' }).click();
+  await expect(page).toHaveURL(/\/i\/FT-2$/);
+  await page.goBack();
+  await row.getByText('Open 2 days').click({ force: true });
+  await expect(page).toHaveURL(/\/i\/OL-4$/);
+});

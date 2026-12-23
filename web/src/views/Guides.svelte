@@ -201,7 +201,7 @@
           <a class="tile" href={`/guides?g=${g.id}`} onclick={(e) => open(e, g.id)} data-guide={g.id}>
             <img src={pictureUrl(Object.values(g.sides)[0]?.image ?? '')} alt="" />
             <span class="name">{g.instrument}</span>
-            <span class="hint">{g.tests.length} tests: {g.tests.map((t) => t.name).join(', ')}</span>
+            <span class="hint">{g.tests.length} {g.tests.length === 1 ? 'test' : 'tests'}: {g.tests.map((t) => t.name).join(', ')}</span>
           </a>
         </li>
       {/each}

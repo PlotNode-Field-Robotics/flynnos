@@ -10,6 +10,7 @@
   import { registerActions } from '../lib/actions.svelte';
   import { ApiFailure } from '../lib/api';
   import Empty from '../lib/Empty.svelte';
+  import { itemHref, openItem } from '../lib/router.svelte';
   import { UNDO_MS, decide, getStack, undo, type Decision, type ReviewCard } from '../lib/review';
   import { status } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
@@ -247,7 +248,7 @@
           <span class="chip">{card.kind}</span>
           <span class="chip guess">Not confirmed</span>
           {#if card.asked}<span class="chip asked">Asked, waiting for an answer</span>{/if}
-          <span class="id">{card.id}</span>
+          <a class="id" href={itemHref(card.id)} onclick={(e) => openItem(e, card.id)}>{card.id}</a>
         </header>
         <h2 id="card-title">{card.title}</h2>
         {#if card.facts.length}
@@ -376,10 +377,14 @@
   }
 
   .id {
+    display: inline-flex;
+    align-items: center;
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: flex-end;
     margin-left: auto;
     font-family: var(--font-mono);
     font-size: 12px;
-    color: var(--text-faint);
   }
 
   dl {

@@ -333,3 +333,16 @@ test('with none yet it says what they are for, and the raw list is closed and un
   await expect(page.getByTestId('change')).toHaveCount(3);
   await expect(page.getByTestId('undo').first()).toBeVisible();
 });
+
+test('ids and addresses in a status update are links, and markup stays text (FT-1677)', async ({ page }) => {
+  const log = updates(1);
+  Object.assign(log[0]!, { body: 'Closed FT-2 under **F-058**: https://example.test/run <i>x</i> `FT-9`' });
+  await openLog(page, log);
+  const u = page.getByTestId('status-update');
+  await expect(u.getByRole('link', { name: 'FT-2' })).toHaveAttribute('href', '/i/FT-2');
+  await expect(u.getByRole('link', { name: 'F-058' })).toHaveAttribute('href', '/i/F-058');
+  await expect(u.getByRole('link', { name: 'https://example.test/run' })).toHaveAttribute('href', 'https://example.test/run');
+  // code and markup are left as they are
+  await expect(u.getByRole('link', { name: 'FT-9' })).toHaveCount(0);
+  await expect(u.locator('i')).toHaveCount(0);
+});

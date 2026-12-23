@@ -8,6 +8,7 @@
 // word typed must match somewhere.
 
 import type { IndexItem } from './localIndex.svelte';
+import { homeDay } from './zone';
 
 export type Scope = 'all' | 'commands' | 'tickets' | 'notes';
 
@@ -66,10 +67,7 @@ export function searchItems(items: IndexItem[], parsed: Parsed, limit = 12): Ind
   return hits.slice(0, limit).map((h) => h[1]);
 }
 
-/** `2026-12-09`, the day on this device's clock (not UTC's, FT-1526), or null. */
+/** `2026-12-09`, the day in the home zone (not UTC's, FT-1526, nor the device's, FT-1781), or null. */
 export function day(ms: number | null): string | null {
-  if (ms === null) return null;
-  const d = new Date(ms);
-  const two = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  return ms === null ? null : homeDay(ms);
 }
