@@ -9,20 +9,21 @@ const scrolled = (page: Page) => page.evaluate(() => Math.round(scrollY));
 
 test('a new screen starts at the top, and Back keeps the old position', async ({ page }) => {
   await page.setViewportSize({ width: page.viewportSize()!.width, height: 320 });
-  await openShell(page, '/index');
-  const link = page.getByRole('main').locator('a[href="/search"]');
-  await expect(link).toBeVisible();
+  await openShell(page, '/more');
+  // All screens' rows are buttons; Recent changes moves no focus, so only the router moves the page
+  const row = page.getByRole('main').locator('button[data-screen="changes"]');
+  await expect(row).toBeVisible();
   // keep every screen tall (main stays mounted), so a kept position would show
   await page.evaluate(() => (document.getElementById('main')!.style.minHeight = '3000px'));
   await page.evaluate(() => scrollTo(0, 600));
-  const before = await scrolled(page);
-  expect(before).toBeGreaterThan(0);
-  await link.dispatchEvent('click', { button: 0 });
-  await expect(page).toHaveURL(/\/search$/);
+  await expect.poll(() => scrolled(page)).toBe(600);
+  // dispatched: a real click would first scroll the row into view
+  await row.dispatchEvent('click');
+  await expect(page).toHaveURL(/\/changes$/);
   await expect.poll(() => scrolled(page)).toBe(0);
   await page.goBack();
-  await expect(page).toHaveURL(/\/index$/);
-  await expect.poll(() => scrolled(page)).toBe(before);
+  await expect(page).toHaveURL(/\/more$/);
+  await expect.poll(() => scrolled(page)).toBe(600);
 });
 
 test('"Update ready" takes its own row and can be put aside', async ({ page }) => {
