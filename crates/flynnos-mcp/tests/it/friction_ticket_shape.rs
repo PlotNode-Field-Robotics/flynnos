@@ -892,7 +892,7 @@ fn a_title_written_from_outside_is_labelled_on_every_row() {
         .expect("the hand-off");
     let retitle = |p: &flynnos_tron::Principal, title: &str, key: &str| {
         let ops = json!([{"op":"update","id":"FT-1","expected_version":v_of(c, "FT-1"),
-            "set":{"subject":title}}]);
+            "set":{"subject":title},"reason":"synthetic retitle"}]);
         write(p, ops, key);
     };
     fn titled(b: &Value) -> Vec<&Value> {
