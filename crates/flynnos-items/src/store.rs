@@ -2005,6 +2005,11 @@ where
                     *at += 1;
                 }
                 prev.insert(stream, ev.clone());
+            } else if is_link && let Some(from) = crate::model::link_source(&ev) {
+                // as the projection folds it: the link is now the last thing
+                // in its source's history, so a close after it is its own
+                // version
+                prev.insert(from, ev.clone());
             }
             push(stream, ev, &mut ver, &mut drafts);
             if is_item {

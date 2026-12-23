@@ -389,7 +389,8 @@ pub fn after_delta(
             && last
                 .get(&stream)
                 .is_some_and(|p| crate::model::rides_with(p, &ev));
-        last.insert(stream, ev.clone());
+        // a link record is listed in its source's history, as the fold does
+        last.insert(crate::model::link_source(&ev).unwrap_or(stream), ev.clone());
         match ev {
             Event::Created {
                 kind,
@@ -1075,8 +1076,8 @@ pub struct CycleError {
 ///
 /// The planner's cycle checks walk edges of items they never record as
 /// reads, so a version compare alone cannot see a concurrent writer closing
-/// a loop between plan and commit. The commit runs this under the store lock
-/// instead, over the records it is about to write. The link half is the pure
+/// a loop between plan and commit, unless the commit checks again over the
+/// records it is about to write (see [`check_live`]). The link half is the pure
 /// check of `flynnos-links` (`check_cycles`) over the live link view and the
 /// batch's link changes; the rules layer (K-2) takes it over from here.
 pub fn check_acyclic(
@@ -1092,9 +1093,9 @@ pub fn check_acyclic(
 
 /// The whole batch check of `recs` against the live `view`: parent loops,
 /// then `flynnos_links::check::check_batch` (loops in acyclic link types and
-/// the before/after cardinality of each type). The commit runs this under
-/// the writer lock, so a concurrent writer that closed a loop or filled a
-/// limit since the plan is seen.
+/// the before/after cardinality of each type). Its caller is the `mws`
+/// journal's commit, under the writer lock; the item store's own commit does
+/// not call it (it plans again under the lock instead).
 pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[WriteRec]) -> LiveCheck {
     use flynnos_links::Change;
     let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();

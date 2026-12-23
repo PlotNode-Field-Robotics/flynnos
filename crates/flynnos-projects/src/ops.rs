@@ -15,7 +15,7 @@
 //! works in every argument here.
 
 use crate::kinds::{NEEDS, PROJECT_PREFIX, STAGE, STAGE_PREFIX, STEP, STEP_PREFIX, TRACKS};
-use flynnos_items::ids::make_id;
+use flynnos_items::plan::parse_id;
 use flynnos_items::schema::Problem;
 use flynnos_tron::{OpCtx, OpSpec, Role};
 use serde_json::{Map, Value, json};
@@ -57,12 +57,10 @@ fn check_end(ctx: &OpCtx<'_>, s: &str, prefix: &str, kind: &str, at: String) -> 
     if s.is_empty() || s.starts_with('$') {
         return None;
     }
-    let live = s
-        .strip_prefix(prefix)
-        .and_then(|r| r.strip_prefix('-'))
-        .filter(|n| !n.starts_with('0'))
-        .and_then(|n| n.parse::<u64>().ok())
-        .and_then(|n| make_id(prefix, n))
+    // the id as typed, as everywhere (FT-940); the kind check below settles
+    // the prefix
+    let live = parse_id(ctx.schema, s)
+        .ok()
         .and_then(|id| ctx.view.items.get(&id))
         .is_some_and(|i| !i.voided && i.kind == kind);
     (!live).then(|| {

@@ -1327,3 +1327,28 @@ fn the_meters_registry_gives_the_shape_of_each_asset_op() {
     }
     assert!(m["shapes"]["note"].as_str().unwrap().contains("$handle"));
 }
+
+/// FT-1594: asset ops read an id as typed, and the reading stores it in its
+/// canonical form (FT-940).
+#[test]
+fn asset_ops_take_ids_as_typed() {
+    let t = boot();
+    let a = t.kia();
+    let typed = format!(" {} ", a.to_lowercase());
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"add_meter","id":typed,"name":"runtime","unit":"h","kind":"counter"}]),
+    );
+    let c = t.run(
+        &o,
+        json!([{"op":"record_meter","asset":typed,"meter":"odometer","value":12}]),
+    );
+    let r = t.created(&c);
+    assert_eq!(t.item(&r).fields["asset"], json!(a));
+    let c = t.run(
+        &o,
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":10,"corrects":r.to_lowercase()}]),
+    );
+    assert_eq!(t.item(&t.created(&c)).fields["corrects"], json!(r));
+}

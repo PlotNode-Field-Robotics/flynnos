@@ -3,8 +3,8 @@
 //! Keys are sorted by UTF-16 code units, strings use the minimal JSON
 //! escapes, integers print as decimal. Floats use serde_json's shortest
 //! round-trip form, which matches the ES6 number form for the values this
-//! server accepts (no schema field is a float; a float in a request is
-//! refused by the argument checks before it is hashed).
+//! server accepts: a `Number` field takes a fraction only between 1e-5 and
+//! 1e15 in size, where the two forms print the same text.
 
 use serde_json::Value;
 

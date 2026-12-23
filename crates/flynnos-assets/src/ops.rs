@@ -26,6 +26,7 @@ use crate::kinds::{
 };
 use flynnos_items::ids::display;
 use flynnos_items::model::ItemState;
+use flynnos_items::plan::parse_id;
 use flynnos_items::schema::Problem;
 use flynnos_tron::{OpCtx, OpSpec, Role};
 use serde_json::{Map, Value, json};
@@ -194,6 +195,23 @@ fn pending(ctx: &OpCtx<'_>, s: &str, kind: &str) -> Option<Vec<Value>> {
     Some(after_updates(ctx, s, defs))
 }
 
+/// The op with the item ids under `keys` in their canonical form, so an id
+/// as typed (` as-7 `) reads as `AS-7` here as everywhere (FT-940): the
+/// reading stores what the handler was given. A `$handle`, and anything that
+/// is not an id, stays as sent.
+fn typed_ids(ctx: &OpCtx<'_>, mut op: Value, keys: &[&str]) -> Value {
+    if let Some(o) = op.as_object_mut() {
+        for k in keys {
+            if let Some(Value::String(s)) = o.get_mut(*k)
+                && let Ok(id) = parse_id(ctx.schema, s)
+            {
+                *s = display(id);
+            }
+        }
+    }
+    op
+}
+
 /// Like [`live`], and also the `$handle` of an item of `kind` made earlier
 /// in this batch.
 fn named<'v>(
@@ -244,7 +262,7 @@ fn update(o: &Map<String, Value>, it: &ItemState, set: Value) -> Value {
 }
 
 fn add_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
-    let op = &alias_asset(op, true);
+    let op = &typed_ids(ctx, alias_asset(op, true), &["id"]);
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
@@ -418,7 +436,7 @@ fn last_reading(
 
 fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = alias_to_asset(op, true)
+    let o = typed_ids(ctx, alias_to_asset(op, true), &["asset", "corrects"])
         .as_object()
         .cloned()
         .unwrap_or_default();
@@ -563,10 +581,14 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 
 fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = alias_to_asset(op, false)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let o = typed_ids(
+        ctx,
+        alias_to_asset(op, false),
+        &["asset", "place", "corrects"],
+    )
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[
@@ -620,10 +642,14 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 
 fn record_location(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = alias_to_asset(op, false)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let o = typed_ids(
+        ctx,
+        alias_to_asset(op, false),
+        &["asset", "place", "corrects"],
+    )
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[
@@ -694,7 +720,7 @@ fn asset_of<'v>(ctx: &OpCtx<'v>, o: &Map<String, Value>) -> Result<&'v ItemState
 }
 
 fn assess(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
-    let op = &alias_asset(op, false);
+    let op = &typed_ids(ctx, alias_asset(op, false), &["id"]);
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
@@ -731,7 +757,7 @@ fn assess(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 }
 
 fn set_confirm(ctx: &OpCtx<'_>, op: &Value, to: &str) -> Result<Value, Vec<Problem>> {
-    let op = &alias_asset(op, false);
+    let op = &typed_ids(ctx, alias_asset(op, false), &["id"]);
     let o = op.as_object().cloned().unwrap_or_default();
     let errs = only_keys(&o, &["op", "kind", "id", "expected_version"], ctx.path);
     if !errs.is_empty() {

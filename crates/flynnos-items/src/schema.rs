@@ -1497,9 +1497,23 @@ pub fn validate_fields(
                     );
                     continue;
                 }
+                // FT-982: nor anywhere inside a list or an object
+                if let Some(at) = find_nul(v, &p) {
+                    out.push(
+                        Problem::new(
+                            at,
+                            "invalid_argument",
+                            format!(
+                                "{k} holds the hidden character U+0000; a text takes no NUL character"
+                            ),
+                        )
+                        .fix("remove the character and send the text again"),
+                    );
+                    continue;
+                }
                 // FT-588: a one-line field takes no line break or tab. Only
                 // values being written are looked at, never stored ones.
-                if k == "subject"
+                if one_line
                     && matches!(spec.ty, FieldType::Text { .. })
                     && let Some(s) = v.as_str()
                     && s.contains(['\n', '\r', '\t'])
@@ -1508,9 +1522,11 @@ pub fn validate_fields(
                         Problem::new(
                             p,
                             "invalid_argument",
-                            "subject must be one line: no line break or tab",
+                            format!("{k} must be one line: no line break or tab"),
                         )
-                        .fix("put the detail in body and keep the subject a short single line"),
+                        .fix(format!(
+                            "put the detail in body and keep the {k} a short single line"
+                        )),
                     );
                 }
             }
@@ -1545,6 +1561,22 @@ pub fn validate_fields(
         }
     }
     out
+}
+
+/// The first string in `v` (itself, or inside its lists and objects) that
+/// holds a NUL, with its pointer.
+fn find_nul(v: &Value, path: &str) -> Option<String> {
+    match v {
+        Value::String(s) => s.contains('\0').then(|| path.to_owned()),
+        Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .find_map(|(i, x)| find_nul(x, &format!("{path}/{i}"))),
+        Value::Object(o) => o
+            .iter()
+            .find_map(|(k, x)| find_nul(x, &format!("{path}/{k}"))),
+        _ => None,
+    }
 }
 
 /// "a" or "an" before a kind name.
@@ -1694,18 +1726,27 @@ impl Schema for TestSchema {
 
 /// Word-set similarity of two texts in 0..=1 (Jaccard over lower-case words).
 pub fn similarity(a: &str, b: &str) -> f64 {
-    let words = |s: &str| -> std::collections::BTreeSet<String> {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let (x, y) = (words(a), words(b));
+    overlap(&words(a), &words(b))
+}
+
+/// The lower-case words of a text, as [`similarity`] compares them.
+pub(crate) fn words(s: &str) -> std::collections::BTreeSet<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// [`similarity`] of two texts already split into [`words`].
+pub(crate) fn overlap(
+    x: &std::collections::BTreeSet<String>,
+    y: &std::collections::BTreeSet<String>,
+) -> f64 {
     if x.is_empty() || y.is_empty() {
         return 0.0;
     }
-    let inter = x.intersection(&y).count() as f64;
-    let union = x.union(&y).count() as f64;
+    let inter = x.intersection(y).count() as f64;
+    let union = x.union(y).count() as f64;
     inter / union
 }
 
@@ -2195,5 +2236,22 @@ mod tests {
         let b = s.kind("epic").unwrap();
         assert_eq!(s.map_status(a, b, "doing").as_deref(), Some("doing"));
         assert_eq!(s.map_status(a, b, "gone").as_deref(), Some("todo"));
+    }
+
+    /// FT-1594: NUL is refused at any depth, and a title is one line.
+    #[test]
+    fn nul_and_line_breaks_are_refused_wherever_they_hide() {
+        let s = TestSchema::default();
+        let k = s.kind("task").unwrap();
+        let at = |f: Value| -> Vec<String> {
+            validate_fields(&s, k, f.as_object().unwrap(), "/f", false)
+                .into_iter()
+                .map(|p| p.path)
+                .collect()
+        };
+        assert_eq!(at(serde_json::json!({"tags":["ok","a\0b"]})), ["/f/tags/1"]);
+        assert_eq!(at(serde_json::json!({"title":"a\nb"})), ["/f/title"]);
+        assert_eq!(at(serde_json::json!({"title":"a\tb"})), ["/f/title"]);
+        assert!(at(serde_json::json!({"description":"a\nb","tags":["ok"]})).is_empty());
     }
 }
