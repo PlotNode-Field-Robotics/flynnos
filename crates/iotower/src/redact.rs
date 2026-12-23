@@ -87,6 +87,69 @@ const PLAIN_WORDS: &[&str] = &[
     "jwt",
 ];
 
+/// Short password names, matched only as the last whole part of a key name
+/// (`db_pass`, `wifiPsk`, not `bypass` or `compass`).
+const SHORT_PASSWORDS: &[&str] = &[
+    "pass",
+    "pw",
+    "psk",
+    "passcode",
+    "dbpass",
+    "dbpw",
+    "rootpass",
+    "userpass",
+    "adminpass",
+    "smtppass",
+    "wifipass",
+    "wifipsk",
+];
+
+/// Is the last part of a key name (split at `_ - .` and camelCase) a short
+/// password name?
+fn short_password_name(k: &str) -> bool {
+    let k = k.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let k = k.rsplit(['_', '-', '.']).next().unwrap_or("");
+    let camel = k
+        .as_bytes()
+        .windows(2)
+        .rposition(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+        .map_or(k, |i| &k[i + 1..]);
+    [k, camel]
+        .iter()
+        .any(|p| SHORT_PASSWORDS.iter().any(|w| p.eq_ignore_ascii_case(w)))
+}
+
+/// A status word after a key that is just `pass` (`first pass: ok`), or a
+/// test name in `--- PASS: TestName`.
+fn pass_status(before: &str, key: &str, val: &str) -> bool {
+    if !key.eq_ignore_ascii_case("pass") {
+        return false;
+    }
+    (key == "PASS" && before.ends_with("--- "))
+        || [
+            "ok",
+            "okay",
+            "done",
+            "true",
+            "false",
+            "yes",
+            "no",
+            "none",
+            "null",
+            "fail",
+            "failed",
+            "passed",
+            "skipped",
+            "success",
+            "error",
+            "running",
+            "complete",
+            "completed",
+        ]
+        .iter()
+        .any(|w| val.trim_end_matches(['.', ':']).eq_ignore_ascii_case(w))
+}
+
 fn norm_key(k: &str) -> String {
     k.trim_matches(|c: char| !c.is_ascii_alphanumeric())
         .to_ascii_lowercase()
@@ -94,6 +157,11 @@ fn norm_key(k: &str) -> String {
 
 /// Does a field or key of this name hold a secret?
 pub fn is_secret_key(k: &str) -> bool {
+    short_password_name(k) || long_secret_key(k)
+}
+
+/// A secret key by every rule but the short password names.
+fn long_secret_key(k: &str) -> bool {
     let k = norm_key(k);
     if k.is_empty() {
         return false;
@@ -288,7 +356,9 @@ fn pairs(line: &str) -> Cow<'_, str> {
         } else if j == i && k2 > j && k2 < b.len() {
             // no separator: a tab, or a space after an unambiguous key
             let gap = &line[j..k2];
-            if gap.contains('\t') || !PLAIN_WORDS.contains(&norm_key(key).as_str()) {
+            // a short name alone does not make `db_pass value` a pair
+            let plain = PLAIN_WORDS.contains(&norm_key(key).as_str()) || !long_secret_key(key);
+            if gap.contains('\t') || !plain {
                 k2
             } else {
                 out.push_str(key);
@@ -390,7 +460,10 @@ fn pairs(line: &str) -> Cow<'_, str> {
         let val = &line[v..end];
         let count =
             !val.is_empty() && val.bytes().all(|c| c.is_ascii_digit()) && counts_numbers(key);
-        if val.is_empty() || val == MASK || is_block_indicator(val) || count {
+        // `db_pass: Bearer x`: the word rules take what follows the scheme
+        let status = pass_status(&line[..ks], key, val)
+            || (short_password_name(key) && matches!(norm_key(val).as_str(), "bearer" | "basic"));
+        if val.is_empty() || val == MASK || is_block_indicator(val) || count || status {
             out.push_str(val);
         } else {
             out.push_str(MASK);
@@ -791,6 +864,34 @@ pub fn redact_message(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_password_names_are_whole_parts() {
+        let v = ["Qm7x", "Lp2z"].concat();
+        for k in [
+            "db_pass", "DB_PASS", "dbPass", "psk", "wifi-psk", "pw", "passcode",
+        ] {
+            let line = format!("{k}={v} next");
+            assert_eq!(redact_message(&line), format!("{k}={MASK} next"));
+        }
+        assert_eq!(redact_message("db_pass=4815"), format!("db_pass={MASK}"));
+        // a space still pairs `pw`, and a scheme word does not stand in for
+        // the token after it
+        assert!(!redact_message(&format!("pw {v}")).contains(&v));
+        assert!(!redact_message(&format!("db_pass: Bearer {v}")).contains(&v));
+        for line in [
+            "bypass: enabled",
+            "passed=3",
+            "compass: north",
+            "first pass: ok",
+            "pass=12 fail=0",
+            "--- PASS: TestThing (0.00s)",
+            "the db_pass value was read",
+            "the passcode screen is shown",
+        ] {
+            assert_eq!(redact_message(line), line);
+        }
+    }
 
     #[test]
     fn secret_keys() {
