@@ -11,7 +11,11 @@
 //!
 //! The device must be an existing device record on the list (the caller
 //! checks that against the ledger at accept time); Kora never makes device
-//! records. The file is `<data>/kora/enrol.json`, 0600.
+//! records. The file is `<data>/kora/enrol.json`, 0600. An accept or a
+//! refuse is written before it counts: a failed write is an error and
+//! changes nothing. A revoke takes trust away, so it holds at once whether
+//! or not it can be written; a failed write is reported, and running it
+//! again writes it.
 
 use std::path::{Path, PathBuf};
 
@@ -160,6 +164,9 @@ pub struct Enrolments {
     /// When each waiting key was last written, by `device/key`; the file's
     /// `last_seen_ms` may lag behind memory by up to [`WRITE_EVERY_MS`].
     written_ms: std::collections::HashMap<String, i64>,
+    /// Revokes that hold in memory and are not on disk yet: device to the
+    /// revoked key's fingerprint. Any write that works clears it.
+    unwritten_revokes: std::collections::BTreeMap<String, String>,
 }
 
 impl Enrolments {
@@ -185,16 +192,33 @@ impl Enrolments {
             entries,
             bucket: None,
             written_ms,
+            unwritten_revokes: Default::default(),
         })
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
         let f = File {
             v: 1,
             entries: self.entries.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&f).map_err(|e| e.to_string())?;
-        files::write_atomic(&self.path, &bytes).map_err(|e| format!("{}: {e}", self.path.display()))
+        files::write_atomic(&self.path, &bytes)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.unwritten_revokes.clear();
+        Ok(())
+    }
+
+    /// Make `entries` the registry only if they can be written: an accept
+    /// or refuse that is not on disk would be undone by a restart, so a
+    /// failed write leaves everything as it was and says so.
+    fn commit(&mut self, entries: Vec<Enrolment>) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.entries, entries);
+        self.save().map_err(|e| {
+            self.entries = old;
+            format!(
+                "not written, so nothing changed, now or after a restart: the keys are as they were; run it again once the disk can be written ({e})"
+            )
+        })
     }
 
     /// Every entry.
@@ -217,6 +241,15 @@ impl Enrolments {
             .filter(|e| e.state == EnrolState::Enrolled)
             .map(|e| e.device.clone())
             .collect()
+    }
+
+    /// When the key (64 hex) was enrolled for `device`, if it is the
+    /// enrolled one now. Accepting a key again moves this.
+    pub fn enrolled_since(&self, device: &str, key_hex: &str) -> Option<i64> {
+        self.entries
+            .iter()
+            .find(|e| e.device == device && e.key == key_hex && e.state == EnrolState::Enrolled)
+            .map(|e| e.decided_ms.unwrap_or(0))
     }
 
     /// Is `key` the enrolled key of `device`? Read only: nothing is
@@ -401,42 +434,62 @@ impl Enrolments {
     /// is replaced. Returns the fingerprint accepted.
     pub fn accept(&mut self, device: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
         let i = self.pick(device, prefix, EnrolState::Waiting)?;
-        for e in self.entries.iter_mut() {
+        let mut next = self.entries.clone();
+        for e in next.iter_mut() {
             if e.device == device && e.state == EnrolState::Enrolled {
                 e.state = EnrolState::Replaced;
                 e.decided_ms = Some(now_ms);
             }
         }
-        let e = &mut self.entries[i];
+        let e = &mut next[i];
         e.state = EnrolState::Enrolled;
         e.decided_ms = Some(now_ms);
         let fp = e.fingerprint.clone();
-        self.save()?;
+        self.commit(next)?;
         Ok(fp)
     }
 
     /// Flynn turns a waiting key away.
     pub fn refuse(&mut self, device: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
         let i = self.pick(device, prefix, EnrolState::Waiting)?;
-        let e = &mut self.entries[i];
+        let mut next = self.entries.clone();
+        let e = &mut next[i];
         e.state = EnrolState::Refused;
         e.decided_ms = Some(now_ms);
         let fp = e.fingerprint.clone();
-        self.save()?;
+        self.commit(next)?;
         Ok(fp)
     }
 
-    /// Flynn ends a device's enrolled key.
-    pub fn revoke(&mut self, device: &str, now_ms: i64) -> Result<String, String> {
-        let e = self
+    /// Flynn ends a device's enrolled key. It stops being trusted at once;
+    /// returns its fingerprint and whether that could be written. After a
+    /// failed write, revoking again writes it.
+    pub fn revoke(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+    ) -> Result<(String, Result<(), String>), String> {
+        let enrolled = self
             .entries
             .iter_mut()
-            .find(|e| e.device == device && e.state == EnrolState::Enrolled)
-            .ok_or_else(|| format!("{device} has no enrolled Tentacle key"))?;
-        e.state = EnrolState::Revoked;
-        e.decided_ms = Some(now_ms);
-        let fp = e.fingerprint.clone();
-        self.save()?;
-        Ok(fp)
+            .find(|e| e.device == device && e.state == EnrolState::Enrolled);
+        let fp = match enrolled {
+            Some(e) => {
+                e.state = EnrolState::Revoked;
+                e.decided_ms = Some(now_ms);
+                e.fingerprint.clone()
+            }
+            None => self
+                .unwritten_revokes
+                .get(device)
+                .cloned()
+                .ok_or_else(|| format!("{device} has no enrolled Tentacle key"))?,
+        };
+        let written = self.save();
+        if written.is_err() {
+            self.unwritten_revokes
+                .insert(device.to_string(), fp.clone());
+        }
+        Ok((fp, written))
     }
 }

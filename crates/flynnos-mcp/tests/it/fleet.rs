@@ -460,7 +460,13 @@ impl Flynn for Fx {
         };
         Ok(Some(Hb {
             version: shown,
-            age_s: if n.hb_age_s > 0 { n.hb_age_s } else { 5 },
+            age_s: if n.hb_mode == "stale_after_restore" && *n.restored.borrow() {
+                1_000
+            } else if n.hb_age_s > 0 {
+                n.hb_age_s
+            } else {
+                5
+            },
         }))
     }
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
@@ -1328,6 +1334,13 @@ fn a_failed_update_that_changed_nothing_is_ticketed_and_not_tried_again() {
     assert_core_untouched(&fx);
 }
 
+/// The command that accepts a restored app's new key (FT-1401).
+const NEW_KEY: &str = "`sudo flynnosd owner kora accept DV-9 <fingerprint>`";
+/// Said when a restore was begun and may not have run.
+const IF_WAITING: &str = "Accept a new key only if one is waiting";
+/// And the one for the watcher grant that the new key ends.
+const GRANT_AGAIN: &str = "`sudo flynnosd owner kora grant accept DV-9 <fingerprint>`";
+
 #[test]
 fn when_health_fails_this_app_is_restored_from_its_backup() {
     let mut fx = with_ha();
@@ -1349,6 +1362,11 @@ fn when_health_fails_this_app_is_restored_from_its_backup() {
     assert!(rs.contains(&format!("'{slug}'")), "{rs}");
     assert!(ha_pos(&fx, "ha addons restart") < ha_pos(&fx, "ha backups restore"));
     assert_eq!(ha_count(&fx, "ha backups restore"), 1);
+    // FT-1401: the restored app has a new key, and every text says so
+    assert!(w.contains(NEW_KEY), "{w}");
+    assert!(fx.tickets[0].1.contains(NEW_KEY), "{}", fx.tickets[0].1);
+    assert!(w.contains(GRANT_AGAIN), "{w}");
+    assert!(fx.tickets[0].1.contains(GRANT_AGAIN), "{}", fx.tickets[0].1);
     // it is healthy on the old version again, ticketed, and that version is bad
     assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.7");
     assert_eq!(fx.tickets.len(), 1);
@@ -1384,6 +1402,8 @@ fn when_the_restore_fails_too_the_ticket_says_so_and_nothing_more_is_tried() {
             panic!("{}", r.line())
         };
         assert!(w.contains("RESTORE ALSO FAILED"), "{noop}: {w}");
+        assert!(w.contains(NEW_KEY), "{noop}: {w}");
+        assert!(w.contains(IF_WAITING), "{noop}: {w}");
         assert_eq!(fx.tickets.len(), 1);
         assert!(fx.tickets[0].1.contains("RESTORE ALSO FAILED"), "{noop}");
         assert!(
@@ -2559,10 +2579,46 @@ fn a_restoring_marker_over_a_third_version_restores_nothing() {
     ha_node(&fx).now.replace("0.1.9".into());
     later(&clk, 1);
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert!(matches!(out(&r, "HA"), Outcome::Waiting(_)), "{}", r.line());
+    let Outcome::Waiting(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    // a restore was begun: "nothing was restored" is not known
+    assert!(
+        w.contains("may not have run") && w.contains(IF_WAITING),
+        "{w}"
+    );
+    assert!(!w.contains("nothing restored"), "{w}");
+    let body = &fx.tickets.last().unwrap().1;
+    assert!(body.contains("may not have run"), "{body}");
+    assert!(!body.contains("Nothing was restored"), "{body}");
     assert_eq!(ha_node(&fx).now.borrow().as_str(), "0.1.9");
     assert!(!*ha_node(&fx).restored.borrow());
     assert!(st.ha_pending("DV-9").is_none());
+}
+
+#[test]
+fn a_bad_backup_after_a_restore_was_begun_does_not_say_the_app_was_left_alone() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    fx.cut = Some(("ha backups restore", false));
+    let (cfg, st, clk) = setup("ha-recheck-restoring");
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    fx.dead = false;
+    fx.cut = None;
+    fx.backups[0].typ = "full";
+    later(&clk, 1);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(w) = out(&r, "HA") else {
+        panic!("{}", r.line())
+    };
+    assert!(w.contains("NOT RESTORED this time"), "{w}");
+    assert!(
+        w.contains("may not have run") && w.contains(IF_WAITING),
+        "{w}"
+    );
+    assert!(!w.contains("left as it is"), "{w}");
+    let body = &fx.tickets.last().unwrap().1;
+    assert!(!body.contains("left as it is"), "{body}");
 }
 
 #[test]
@@ -5052,4 +5108,38 @@ fn an_unreadable_record_on_the_canary_stops_the_rollout_and_says_so() {
         "{:?}",
         fx.tickets
     );
+}
+
+/// FT-1401: after a restore Kora refuses the app's new key, so it hears no
+/// heartbeat. That is never a failed update or restore: the texts say a
+/// restore was started and how to accept the key.
+#[test]
+fn a_restored_app_whose_new_key_kora_refuses_is_not_a_failure() {
+    let mut fx = with_ha();
+    fx.nodes[1].new_unhealthy = true;
+    // once restored, Kora only has the heartbeat from before
+    fx.nodes[1].hb_mode = "stale_after_restore";
+    let (cfg, st, clk) = setup("ha-new-key");
+    let mut runs = 0;
+    while fx.tickets.is_empty() && runs < 10 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Unreachable(w) = out(&r, "HA") else {
+            panic!("run {runs}: {}", r.line())
+        };
+        assert!(w.contains(NEW_KEY), "{w}");
+        assert!(w.contains("restore"), "{w}");
+        assert!(!w.contains("not restored"), "{w}");
+        assert!(w.contains("may not have run"), "{w}");
+        assert!(w.contains(IF_WAITING), "{w}");
+        later(&clk, 1);
+        runs += 1;
+    }
+    assert_eq!(ha_count(&fx, "ha backups restore"), 1);
+    assert_eq!(fx.tickets.len(), 1);
+    let body = &fx.tickets[0].1;
+    assert!(body.contains(NEW_KEY), "{body}");
+    assert!(!body.contains("Nothing was restored"), "{body}");
+    assert!(!body.contains("RESTORE ALSO FAILED"), "{body}");
+    assert!(body.contains("may not have run"), "{body}");
+    assert!(body.contains(IF_WAITING), "{body}");
 }
