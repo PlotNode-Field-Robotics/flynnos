@@ -218,6 +218,7 @@ struct Node {
     build_fails: bool,
     build_stderr: &'static str, // what a failing build prints ("": a hash mismatch)
     switch_sleeps: bool,        // the machine goes to sleep during the switch, which lands
+    switch_errors: bool,        // the switch fails and makes no generation
     kora_down_on_new: bool,     // Kora cannot be read once the new version is on
     asleep: RefCell<bool>,
     ha_latest: &'static str,
@@ -279,6 +280,7 @@ impl Node {
             build_fails: false,
             build_stderr: "",
             switch_sleeps: false,
+            switch_errors: false,
             kora_down_on_new: false,
             asleep: RefCell::new(false),
             ha_latest: "",
@@ -659,6 +661,9 @@ impl Fx {
         }
         if cmd.contains("nixos-rebuild switch --flake") {
             let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
+            if n.switch_errors {
+                return fail(1, "error: the configuration could not be activated");
+            }
             if n.switch_lost != Some(false) {
                 node.now.replace("0.3.22".into());
                 *node.generation.borrow_mut() += 1;
@@ -4262,6 +4267,7 @@ fn a_device_removed_mid_install_is_parked_with_one_ticket() {
             pikvm: false,
             mac: false,
             generation: None,
+            made: None,
         },
     )
     .unwrap();
@@ -4697,4 +4703,210 @@ fn the_heartbeat_shortcut_for_the_app_lasts_a_day() {
         !fx.cmds("HA").is_empty(),
         "a day later it is looked at again"
     );
+}
+
+// ---------- second review of #983 ----------
+
+/// An open NixOS record for `target`: switched from generation 41.
+fn open_switch(st: &State, target: u32, made: Option<u64>) {
+    st.set_pending(
+        "DV-14",
+        &flynnos_mcp::fleet::state::Pending {
+            target: v(target),
+            prev: v(20),
+            pikvm: false,
+            mac: false,
+            generation: Some(41),
+            made,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_bad_old_release_settled_late_does_not_halt_the_new_one() {
+    let mut fx = nix_fleet(|n| {
+        // generation 42 runs, unhealthy, from a switch to an older release
+        *n.generation.borrow_mut() = 42;
+    });
+    let (cfg, st, clk) = setup("old-release");
+    st.set_pending(
+        "DV-14",
+        &flynnos_mcp::fleet::state::Pending {
+            target: v(19),
+            prev: v(18),
+            pikvm: false,
+            mac: false,
+            generation: Some(41),
+            made: Some(42),
+        },
+    )
+    .unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert!(fx.touched("Falcon", "--switch-generation 41 "));
+    assert!(st.halted(v(19)).is_some(), "the old one is halted");
+    assert!(st.halted(v(22)).is_none() && !r.halted, "{}", r.line());
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+}
+
+#[test]
+fn a_rebuild_made_by_hand_is_never_undone() {
+    let mut fx = nix_fleet(|n| *n.generation.borrow_mut() = 45);
+    let (cfg, st, clk) = setup("by-hand");
+    open_switch(&st, 22, Some(42));
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("not made by the updater")),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+    assert!(!fx.touched("Falcon", "checkout --"));
+    assert!(st.pending("DV-14").is_none() && st.halted(v(22)).is_none());
+    assert_eq!(fx.tickets.len(), 1);
+}
+
+#[test]
+fn a_switch_that_never_landed_waits_and_halts_nothing() {
+    // still on generation 41, with the old version and the service down
+    let mut fx = nix_fleet(|n| n.now.replace(String::new()).clear());
+    let (cfg, st, clk) = setup("never-landed");
+    open_switch(&st, 22, None);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("did not take")),
+        "{}",
+        r.line()
+    );
+    assert!(!r.halted && st.halted(v(22)).is_none());
+    assert!(st.pending("DV-14").is_none());
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+}
+
+#[test]
+fn a_switch_that_never_ends_is_ticketed_once_and_stays_behind() {
+    let mut fx = nix_fleet(|n| {
+        n.switch_lost = Some(true);
+        n.install_busy = true;
+    });
+    let (cfg, st, clk) = setup("never-ends");
+    for (run, filed) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(fx.tickets.len(), filed, "run {run}: {}", r.line());
+        // the new version is heard, but the record is open
+        assert!(r.behind.iter().any(|b| b.name == "Falcon"), "{}", r.line());
+    }
+}
+
+#[test]
+fn a_switch_that_errors_without_a_new_generation_fails_and_halts() {
+    let mut fx = nix_fleet(|n| n.switch_errors = true);
+    let (cfg, st, clk) = setup("switch-errors");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Failed(w) if w.contains("nothing was rolled back")),
+        "{}",
+        r.line()
+    );
+    assert!(r.halted && st.halted(v(22)).is_some());
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+}
+
+#[test]
+fn a_mac_whose_result_was_lost_but_is_healthy_is_not_restored() {
+    let mut fx = with_mac(|m| m.lose_poll = true);
+    let (cfg, st, clk) = setup("mac-lost-ok");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("MAC", "kickstart -k"));
+    assert!(st.pending("DV-7").is_none() && st.halted_mac(v(22)).is_none());
+}
+
+#[test]
+fn a_mac_left_half_done_is_settled_after_a_restart() {
+    for (tag, kora_down) in [("mac-settle", false), ("mac-settle-blind", true)] {
+        let mut fx = with_mac(|m| {
+            m.now.replace("0.3.22".into());
+            m.kora_down_on_new = kora_down;
+        });
+        let (cfg, st, clk) = setup(tag);
+        st.set_pending(
+            "DV-7",
+            &flynnos_mcp::fleet::state::Pending {
+                target: v(22),
+                prev: v(2),
+                pikvm: false,
+                mac: true,
+                generation: None,
+                made: None,
+            },
+        )
+        .unwrap();
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(
+            st.pending("DV-7").is_some(),
+            kora_down,
+            "{tag}: {}",
+            r.line()
+        );
+        assert_eq!(
+            out(&r, "MAC") == Outcome::Current,
+            !kora_down,
+            "{tag}: {}",
+            r.line()
+        );
+        assert!(!fx.touched("MAC", "kickstart -k"), "{tag}");
+        assert!(st.halted_mac(v(22)).is_none(), "{tag}");
+    }
+}
+
+#[test]
+fn a_held_mac_gets_no_behind_ticket_in_a_halted_run() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("held-halted");
+    std::fs::write(state_file("held-halted", "hold-mac"), "synthetic").unwrap();
+    // one normal run, then the release is halted
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    st.halt(v(22), "synthetic").unwrap();
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            r.behind
+                .iter()
+                .any(|b| b.name == "MAC" && b.state == "held"),
+            "{:?}",
+            r.behind
+        );
+        later(&clk, 8 * 24);
+    }
+    assert!(
+        !fx.tickets.iter().any(|t| t.1.contains("MAC")),
+        "{:?}",
+        fx.tickets
+    );
+}
+
+#[test]
+fn a_mac_download_ticket_that_failed_to_file_is_filed_later() {
+    let mut fx = with_mac(|m| m.install_exit = 22);
+    fx.file_fails = 1;
+    let (cfg, st, clk) = setup("mac-ticket-later");
+    for (run, filed) in [(1, 0), (2, 0), (3, 0), (4, 1), (5, 1)] {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(fx.tickets.len(), filed, "run {run}");
+    }
 }

@@ -16,6 +16,9 @@ pub struct Pending {
     /// NixOS: the system generation that was current before the switch, the
     /// only one a settle may go back to.
     pub generation: Option<u64>,
+    /// NixOS: the generation the switch made, once that is known. Going back
+    /// is allowed from this one; any other was made by someone else.
+    pub made: Option<u64>,
 }
 
 const MAC_HOLD: &str = "hold-mac";
@@ -188,10 +191,14 @@ impl State {
 
     /// Forget every repeat counter of a device (after a good install).
     pub fn repeat_reset(&self, dev: &str) {
-        let prefix = format!("repeat-{dev}-");
+        let prefixes = [format!("repeat-{dev}-"), format!("told-mac-{dev}-")];
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let name = e.file_name();
+                if prefixes
+                    .iter()
+                    .any(|p| name.to_string_lossy().starts_with(p))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -239,7 +246,10 @@ impl State {
     pub fn set_pending(&self, dev: &str, p: &Pending) -> Result<(), String> {
         let f = self.dev_file("installing", dev)?;
         let kind = match p.generation {
-            Some(n) => format!("nixos {n}"),
+            Some(n) => match p.made {
+                Some(m) => format!("nixos {n} {m}"),
+                None => format!("nixos {n}"),
+            },
             None if p.mac => "mac".into(),
             None if p.pikvm => "pikvm".into(),
             None => "linux".into(),
@@ -260,7 +270,12 @@ impl State {
             "nixos" => Some(it.next()?.parse().ok()?),
             _ => None,
         };
+        let made = match generation {
+            Some(_) => it.next().and_then(|m| m.parse().ok()),
+            None => None,
+        };
         Some(Pending {
+            made,
             target,
             prev,
             pikvm: kind == "pikvm",
@@ -378,6 +393,32 @@ impl State {
 
     pub fn clear_behind(&self, dev: &str) {
         if let Ok(f) = self.dev_file("behind", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Count one more run in a row in which something was seen (`count-<key>`).
+    pub fn bump(&self, key: &str) -> u32 {
+        let Ok(f) = self.dev_file("count", key) else {
+            return 0;
+        };
+        let n = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(f, n.to_string());
+        n
+    }
+
+    pub fn unbump(&self, key: &str) {
+        if let Ok(f) = self.dev_file("count", key) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    pub fn forget_told(&self, key: &str) {
+        if let Ok(f) = self.dev_file("told", key) {
             let _ = std::fs::remove_file(f);
         }
     }
@@ -819,6 +860,7 @@ mod tests {
             pikvm: true,
             mac: false,
             generation: None,
+            made: None,
         };
         assert!(s.pending("DV-5").is_none());
         s.set_pending("DV-5", &p).unwrap();

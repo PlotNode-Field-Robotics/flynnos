@@ -26,6 +26,11 @@
 //! nothing is put back. A run that stops early (a halt, a half-done install)
 //! still tracks who is behind and writes a status update.
 //!
+//! Going back to an older version of the updater on the server while a NixOS
+//! record is open needs that record (`installing-<id>`, its text says
+//! `nixos`) removed first: an older one reads it as a plain Linux install and
+//! would put `tentacle.prev` over a NixOS system.
+//!
 //! Nothing here starts a process or opens a socket: devices, FlynnOS, GitHub
 //! and the clock come in through traits, and the tests use fakes.
 
@@ -408,6 +413,7 @@ pub fn run_once(
             }
         }
         let mut blocked = false;
+        let mut failed_now = false;
         // NixOS records still open: their row stands and the main loop leaves
         // the device alone
         let mut kept: Vec<(String, Row)> = Vec::new();
@@ -426,17 +432,20 @@ pub fn run_once(
                 }
                 continue;
             };
-            let (is_mac, is_nix) = state
-                .pending(&id)
-                .map_or((false, false), |p| (p.mac, p.generation.is_some()));
+            let Some(p) = state.pending(&id) else {
+                continue;
+            };
+            let (is_mac, is_nix) = (p.mac, p.generation.is_some());
             let outcome = recover(cfg, flynn, clock, state, d);
             // a laptop (a Mac, a NixOS one) that is asleep, away, or could not
             // be put back waits and holds nobody back; a Mac's failure halts
             // the Macs only, a NixOS one the release. The canary always holds.
             let may_wait = (is_mac || is_nix) && !d.name.eq_ignore_ascii_case(&cfg.canary);
             let settled_now = matches!(outcome, Outcome::Current);
-            if matches!(outcome, Outcome::Failed(_)) && !is_mac {
-                rep.halted = true;
+            // (settling halted the release it was installing; an older one
+            // failing says nothing against this one)
+            if matches!(outcome, Outcome::Failed(_)) && !is_mac && p.target == v {
+                failed_now = true;
             }
             blocked |= !settled_now && !may_wait;
             let row = Row {
@@ -449,6 +458,7 @@ pub fn run_once(
             rep.rows.push(row);
         }
         if blocked {
+            rep.halted |= failed_now;
             rep.refused = Some(format!(
                 "a device was left mid-install and is not settled; no other device is touched ({})",
                 clean(&rep.line_rows(), 300)
@@ -457,10 +467,7 @@ pub fn run_once(
             return rep;
         }
         rep.rows.truncate(base);
-        rep.halted = halt_now
-            || kept
-                .iter()
-                .any(|(_, r)| matches!(r.outcome, Outcome::Failed(_)));
+        rep.halted = halt_now || failed_now;
         rep.rows.extend(kept.iter().map(|(_, r)| r.clone()));
         left_alone = kept.into_iter().map(|(id, _)| id).collect();
     }
@@ -631,8 +638,13 @@ fn not_looked_at(cfg: &Config, flynn: &mut dyn Flynn, state: &State, d: &Dev) ->
     if state.has_device_hold(&d.id) {
         return format!("held (hold-mac-{})", d.id);
     }
-    if state.kind(&d.id).as_deref() == Some("mac") && state.mac_hold().is_some() {
-        return "Macs held".into();
+    if state.mac_hold().is_some() {
+        match state.kind(&d.id).as_deref() {
+            Some("mac") => return "Macs held".into(),
+            // not looked at yet, so it may be a held Mac: no ticket for it
+            None => return "held (hold-mac, if it is a Mac: not looked at yet)".into(),
+            Some(_) => {}
+        }
     }
     match flynn.heartbeat(&d.id) {
         Ok(Some(hb)) if hb.age_s > cfg.hb_max_age_s => {
@@ -704,11 +716,13 @@ fn track_behind(
         let Some(d) = devs.iter().find(|d| d.name == row.name) else {
             continue;
         };
+        let open = state.pending(&d.id).is_some();
         let reason = match &row.outcome {
-            Outcome::Updated(_) | Outcome::Current => {
+            Outcome::Updated(_) | Outcome::Current if !open => {
                 current(&d.id);
                 continue;
             }
+            Outcome::Updated(_) | Outcome::Current => "an install is still open".to_owned(),
             Outcome::Waiting(w)
             | Outcome::Skipped(w)
             | Outcome::Unreachable(w)
@@ -728,7 +742,7 @@ fn track_behind(
         // the app of Home Assistant can be behind with its Tentacle current
         let app_behind = reason.starts_with("the app is at ");
         match version {
-            Some(have) if have >= v && !broken && !app_behind => {
+            Some(have) if have >= v && !broken && !app_behind && !open => {
                 // a run that did not look does not end an episode by itself
                 if !matches!(row.outcome, Outcome::NotTried(_)) {
                     current(&d.id);
@@ -1056,6 +1070,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
             pikvm,
             mac: false,
             generation: None,
+            made: None,
         },
     ) {
         return Outcome::Unreachable(format!("cannot record the install start: {e}"));
@@ -1075,6 +1090,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         pikvm,
         mac: false,
         generation: None,
+        made: None,
     };
     // (why it failed, whether tentacle.prev now holds `have`)
     let (why, prev_saved) = match res {
@@ -1165,7 +1181,7 @@ pub(super) fn result_unknown(cx: &mut Ctx, why: &str) -> Outcome {
 /// ticket (filed until it works, then never again for this version).
 fn disk_full(cx: &mut Ctx, d: &Dev, why: &str) -> Outcome {
     let told = format!("disk-{}-{}", cx.v.version, d.id);
-    if !cx.state.told(&told) {
+    {
         let subject = clean(
             &format!("{}: no room to download Tentacle {}", d.name, cx.v.version),
             80,
@@ -1179,9 +1195,7 @@ fn disk_full(cx: &mut Ctx, d: &Dev, why: &str) -> Outcome {
             epic = cx.cfg.epic,
         );
         let key = format!("tentacle-update-disk-{}-{}", cx.v.version, d.id);
-        if cx.flynn.file_ticket(&key, &subject, &body).is_ok() {
-            cx.state.set_told(&told);
-        }
+        ticket_once(cx, &told, &key, &subject, &body);
     }
     Outcome::Waiting(format!(
         "{}; nothing was changed; tried again next run",
@@ -1251,6 +1265,14 @@ fn unknown_install(cx: &mut Ctx, d: &Dev, p: &Pending, started: i64, why: &str) 
     }
 }
 
+/// File a ticket unless it was already filed (`told`): tried again each time
+/// this is reached until the filing works, then never again.
+pub(super) fn ticket_once(cx: &mut Ctx, told: &str, key: &str, subject: &str, body: &str) {
+    if !cx.cfg.dry_run && !cx.state.told(told) && cx.flynn.file_ticket(key, subject, body).is_ok() {
+        cx.state.set_told(told);
+    }
+}
+
 /// Runs in a row in which a change did not go through, with nothing changed,
 /// before a ticket says so.
 const NET_FAILS_BEFORE_TICKET: u32 = 3;
@@ -1260,7 +1282,7 @@ const NET_FAILS_BEFORE_TICKET: u32 = 3;
 fn net_wait(cx: &mut Ctx, d: &Dev, why: &str) -> Outcome {
     let n = cx.state.note_net_fail(&d.id, cx.v.version);
     let told = format!("download-{}-{}", cx.v.version, d.id);
-    if n >= NET_FAILS_BEFORE_TICKET && !cx.state.told(&told) {
+    if n >= NET_FAILS_BEFORE_TICKET {
         let subject = clean(
             &format!(
                 "{}: Tentacle {} did not get through {n} runs in a row",
@@ -1277,9 +1299,7 @@ fn net_wait(cx: &mut Ctx, d: &Dev, why: &str) -> Outcome {
             epic = cx.cfg.epic,
         );
         let key = format!("tentacle-update-download-{}-{}", cx.v.version, d.id);
-        if cx.flynn.file_ticket(&key, &subject, &body).is_ok() {
-            cx.state.set_told(&told);
-        }
+        ticket_once(cx, &told, &key, &subject, &body);
     }
     Outcome::Waiting(format!(
         "{}; nothing was changed; tried again next run",
@@ -1673,6 +1693,7 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         pikvm: false,
         mac: false,
         generation: Some(good),
+        made: None,
     };
     if let Err(e) = cx.state.set_pending(&d.id, &pending) {
         nix_put_pin_back(cx, d);
@@ -1714,9 +1735,15 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
             8,
         ) {
             Ok(o) if o.ok() && !o.stdout.contains(script::BUSY) => {}
-            Ok(_) => return result_unknown(cx, "the switch is still running"),
+            Ok(_) => return still_switching(cx, d),
             Err(_) => return result_unknown(cx, why.as_deref().unwrap_or("the switch")),
         }
+    }
+    // the generation this switch made, kept before anything can cut the run off
+    let made = nix_current(cx, d).filter(|now| *now != good);
+    let pending = Pending { made, ..pending };
+    if made.is_some() {
+        let _ = cx.state.set_pending(&d.id, &pending);
     }
     if why.is_none() || lost {
         match check_health(cx, d, Some(started), false) {
@@ -1730,7 +1757,7 @@ fn nix_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
     }
     match why {
         None => nix_succeeded(cx, d, have),
-        Some(why) => nix_give_up(cx, d, good, why, lost, network),
+        Some(why) => nix_give_up(cx, d, &pending, why, lost, network),
     }
 }
 
@@ -1784,11 +1811,14 @@ fn nix_succeeded(cx: &mut Ctx, d: &Dev, have: Version) -> Outcome {
 fn nix_give_up(
     cx: &mut Ctx,
     d: &Dev,
-    good: u64,
+    p: &Pending,
     why: String,
     lost: bool,
     network: bool,
 ) -> Outcome {
+    let Some(good) = p.generation else {
+        return result_unknown(cx, &why);
+    };
     let (rb, rb_ok) = match nix_current(cx, d) {
         Some(now) if now == good => {
             nix_put_pin_back(cx, d);
@@ -1802,6 +1832,11 @@ fn nix_give_up(
                 "no new system generation was made, so nothing was rolled back; the pin was restored with git checkout".to_owned(),
                 true,
             )
+        }
+        // never undo a rebuild made by hand: go back only from the generation
+        // this switch made, or while the release it installed is running
+        Some(now) if p.made != Some(now) && !runs_target(cx, d, p.target) => {
+            return changed_by_hand(cx, d, p, now);
         }
         Some(_) => {
             announce(cx, d, "rollback");
@@ -1866,6 +1901,62 @@ fn nix_give_up(
     Outcome::Failed(format!("{why}; {rb}"))
 }
 
+/// Does the device say it has `target` installed now? Unknown is no.
+fn runs_target(cx: &mut Ctx, d: &Dev, target: Version) -> bool {
+    matches!(
+        run(cx, d, &script::health(), "tentacle update: which version runs", 2),
+        Ok(o) if o.ok() && script::parse_health(&o.stdout).version == Some(target)
+    )
+}
+
+/// The system is on a generation the updater did not make and does not run
+/// the release: someone rebuilt it. It is left as it is; the record goes once
+/// a ticket says so.
+fn changed_by_hand(cx: &mut Ctx, d: &Dev, p: &Pending, now: u64) -> Outcome {
+    cx.unsure = false;
+    let subject = clean(
+        &format!("{}: rebuilt by hand during a Tentacle update", d.name),
+        80,
+    );
+    let body = format!(
+        "tentacle-fleet switched {name} to tentacle {v} from system generation {good}, and it is now on generation {now}, which the updater did not make, without tentacle {v}. Nothing was rolled back and nothing was changed. Check `git -C /etc/nixos status` for tentacle-pin.json. Parent: {epic}.",
+        name = d.name,
+        v = p.target,
+        good = p.generation.unwrap_or(0),
+        epic = cx.cfg.epic,
+    );
+    let key = format!("tentacle-update-nix-by-hand-{}-{}", p.target, d.id);
+    let told = format!("byhand-{}-{}-{now}", p.target, d.id);
+    ticket_once(cx, &told, &key, &subject, &body);
+    if cx.state.told(&told) {
+        cx.state.clear_pending(&d.id);
+    }
+    Outcome::Waiting(format!(
+        "system generation {now} was not made by the updater; left as it is"
+    ))
+}
+
+/// Runs that found a switch still running before a ticket says so.
+const BUSY_RUNS_BEFORE_TICKET: u32 = 3;
+
+/// The switch is still at work: wait, and ticket one that does not end.
+fn still_switching(cx: &mut Ctx, d: &Dev) -> Outcome {
+    cx.unsure = true;
+    let what = format!("{}-{}", cx.v.version, d.id);
+    if !cx.cfg.dry_run && cx.state.bump(&format!("busy-{what}")) >= BUSY_RUNS_BEFORE_TICKET {
+        let subject = clean(&format!("{}: the NixOS switch does not end", d.name), 80);
+        let body = format!(
+            "tentacle-fleet switched {name} to tentacle {v} and in {BUSY_RUNS_BEFORE_TICKET} runs or more the switch was still running. Nothing was rolled back. Look at the machine. Parent: {epic}.",
+            name = d.name,
+            v = cx.v.version,
+            epic = cx.cfg.epic,
+        );
+        let key = format!("tentacle-update-nix-busy-{what}");
+        ticket_once(cx, &format!("busy-{what}"), &key, &subject, &body);
+    }
+    Outcome::Waiting("the switch is still running; looked at again at the next run".into())
+}
+
 /// A switch whose end an earlier run did not see (FT-1597): healthy on the
 /// new release, the pin is committed; still running or not known, wait;
 /// otherwise back to the noted generation if another one is current.
@@ -1877,12 +1968,10 @@ fn settle_nix(cx: &mut Ctx, d: &Dev, p: &Pending, good: u64) -> Outcome {
         "tentacle update: wait for a running switch",
         8,
     ) {
-        Ok(o) if o.ok() && !o.stdout.contains(script::BUSY) => {}
-        Ok(_) => {
-            return Outcome::Waiting(
-                "the switch is still running; looked at again at the next run".into(),
-            );
+        Ok(o) if o.ok() && !o.stdout.contains(script::BUSY) => {
+            cx.state.unbump(&format!("busy-{}-{}", cx.v.version, d.id));
         }
+        Ok(_) => return still_switching(cx, d),
         Err(RunErr::Off(m)) => {
             return Outcome::Waiting(format!(
                 "still off after a switch was started ({})",
@@ -1915,8 +2004,17 @@ fn settle_nix(cx: &mut Ctx, d: &Dev, p: &Pending, good: u64) -> Outcome {
         Ok(()) => nix_succeeded(cx, d, p.prev),
         Err(e) if cx.blind => result_unknown(cx, &e),
         Err(e) => {
+            // a switch that never landed is no fault of the release
+            if nix_current(cx, d) == Some(good) {
+                nix_put_pin_back(cx, d);
+                cx.state.clear_pending(&d.id);
+                return Outcome::Waiting(format!(
+                    "the switch to {} did not take: still on system generation {good}; nothing was rolled back",
+                    p.target
+                ));
+            }
             let why = format!("the switch to {} was left half done: {e}", p.target);
-            let outcome = nix_give_up(cx, d, good, why, false, false);
+            let outcome = nix_give_up(cx, d, p, why, false, false);
             if let Outcome::Failed(w) = &outcome {
                 let _ = cx.state.halt(p.target, &format!("{}: {w}", d.name));
             }
@@ -2348,7 +2446,22 @@ fn ha_wait(cx: &mut Ctx, d: &Dev, cause: &str, msg: &str) -> Outcome {
         Err(_) => return Outcome::Waiting(msg.to_owned()),
     };
     let since = utc_stamp(first);
-    if runs == MAX_WAIT_RUNS {
+    let cause_key: String = cause
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let told = format!("hawait-{cause_key}-{}", d.id);
+    if runs == 1 {
+        // a new spell of waiting
+        cx.state.forget_told(&told);
+    }
+    if runs >= MAX_WAIT_RUNS {
         let subject = clean(
             &format!("HA Tentacle app on {}: still waiting ({cause})", d.name),
             80,
@@ -2358,18 +2471,8 @@ fn ha_wait(cx: &mut Ctx, d: &Dev, cause: &str, msg: &str) -> Outcome {
             name = d.name,
             epic = cx.cfg.epic,
         );
-        let cause_key: String = cause
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
         let key = format!("tentacle-update-ha-wait-{cause_key}-{}", d.id);
-        let _ = cx.flynn.file_ticket(&key, &subject, &body);
+        ticket_once(cx, &told, &key, &subject, &body);
     }
     Outcome::Waiting(format!("{msg} (since {since}, run {runs})"))
 }

@@ -252,24 +252,42 @@ pub fn parse_generation(out: &str) -> Option<u64> {
         .ok()
 }
 
-/// The final error of a `nix` run: from the last `error:` line that is not
-/// just "so what depends on it failed too". Warnings and retry notes are not
-/// errors.
+/// The final error of a `nix` run: the last `error:` block that is not just
+/// "so what depends on it failed too". Warnings and retry notes are not
+/// errors. A newer Nix writes such a wrapper as `Cannot build '...'.` with
+/// `Reason: 1 dependency failed.` below it; that wording is from Nix's own
+/// output and has not been checked on the NixOS device here.
 fn final_error(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
+    let mut blocks: Vec<Vec<&str>> = vec![];
+    for l in stderr
         .lines()
         .filter(|l| !l.trim_start().starts_with("warning:") && !l.contains("retrying"))
-        .collect();
-    let start = lines
+    {
+        match blocks.last_mut() {
+            Some(b) if !l.starts_with("error:") => b.push(l),
+            _ => blocks.push(vec![l]),
+        }
+    }
+    let wrapper = |b: &[&str]| {
+        b[0].contains("build of ")
+            || b.iter().take(3).any(|l| {
+                [
+                    "dependencies of derivation",
+                    "dependency of derivation",
+                    "dependency failed",
+                    "dependencies failed",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
+            })
+    };
+    blocks
         .iter()
-        .rposition(|l| {
-            l.starts_with("error:")
-                && !l.contains("dependencies of derivation")
-                && !l.contains("dependency of derivation")
-                && !l.contains("build of ")
-        })
-        .unwrap_or(lines.len().saturating_sub(3));
-    lines[start..].join("\n")
+        .rev()
+        .find(|b| b[0].starts_with("error:") && !wrapper(b))
+        .or(blocks.last())
+        .map(|b| b.join("\n"))
+        .unwrap_or_default()
 }
 
 /// Did a `nixos-rebuild` fail only for want of the network? Only its final
@@ -806,6 +824,21 @@ mod tests {
             "error: builder for 'y.drv' failed; last log lines:\n  > error: cannot download x from any mirror\nerror: 1 dependencies of derivation 'z' failed to build"
         ));
         assert!(install(&inst(), false).contains("exit 76"));
+        // the same with a newer Nix's wrapper, and the older one
+        let cause = "error: Cannot build '/nix/store/x-src.drv'.\n       Reason: builder failed with exit code 1.\n       > curl: (6) Could not resolve host: example.invalid\n       > error: cannot download x from any mirror\n";
+        for wrap in [
+            "error: Cannot build '/nix/store/y.drv'.\n       Reason: 1 dependency failed.\n       Output paths:\n         /nix/store/y",
+            "error: Cannot build '/nix/store/y.drv'. Reason: 2 dependencies failed.",
+            "error: 1 dependencies of derivation '/nix/store/y.drv' failed to build",
+        ] {
+            assert!(nix_network_failure(&format!("{cause}{wrap}")), "{wrap}");
+            assert!(
+                !nix_network_failure(&format!(
+                    "error: Cannot build '/nix/store/x.drv'.\n       Reason: builder failed with exit code 2.\n{wrap}"
+                )),
+                "{wrap}"
+            );
+        }
         assert!(!nix_network_failure("hash mismatch; unable to download"));
         assert!(!nix_network_failure("error: syntax error"));
     }
