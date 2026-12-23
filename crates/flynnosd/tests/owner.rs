@@ -352,3 +352,51 @@ fn portal_enrol_link_is_refused_to_a_peer_that_is_not_root() {
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o).contains("not_permitted"), "{}", text(&o));
 }
+
+#[test]
+fn a_rule_is_confirmed_only_at_the_version_the_owner_read() {
+    let mut b = Box_::new("pin");
+    b.start(Some(&uid()));
+    let apply = |ops: &str| {
+        let f = b.root.join("ops.json");
+        fs::write(&f, ops).unwrap();
+        b.owner(&["apply", f.to_str().unwrap()], Some(&uid()))
+    };
+    let o = apply(
+        r#"[{"op":"create","kind":"rule","fields":{"code":"RULE-S-01","group":"S",
+            "text":"first words","strength":"safety","scope":"all","decisions":["F-069.3"]}}]"#,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("RL-1"), "{}", text(&o));
+
+    // the id alone shows the text and confirms nothing
+    let o = b.owner(&["confirm", "RL-1"], Some(&uid()));
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("first words"), "{out}");
+    assert!(out.contains("owner confirm RL-1 v:1"), "{out}");
+    assert!(!out.contains("changed since confirmed"), "{out}");
+    // nor does an ops file that does not say which version
+    let o = apply(r#"[{"op":"confirm","id":"RL-1"}]"#);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("expected_version"), "{}", text(&o));
+
+    // the text changes after the owner read it: the old version is refused
+    let o = apply(
+        r#"[{"op":"update","id":"RL-1","expected_version":"v:1","set":{"text":"other words"}}]"#,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let o = b.owner(&["confirm", "RL-1", "v:1"], Some(&uid()));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+
+    let o = b.owner(&["confirm", "RL-1", "v:2"], Some(&uid()));
+    assert!(o.status.success(), "{}", text(&o));
+    // an edit that sends it back to proposed reads as changed
+    let o = apply(
+        r#"[{"op":"update","id":"RL-1","expected_version":"v:3",
+            "set":{"text":"third words","state":"proposed"}}]"#,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let o = b.owner(&["show", "RL-1"], Some(&uid()));
+    assert!(text(&o).contains("changed since confirmed"), "{}", text(&o));
+}

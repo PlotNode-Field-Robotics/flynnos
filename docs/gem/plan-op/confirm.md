@@ -12,7 +12,7 @@ Confirms a thing that was only suggested. Two plugins register this name, so wha
 ## What it needs
 
 - `id`: the record, like `AS-12`, `RL-12` or `PRC-3`.
-- `expected_version`: optional; the current version is used when left out.
+- `expected_version`: optional; the current version is used when left out. From `flynnosd owner` (its `apply` file) a rule or instruction needs it: the version you read.
 - `note`: optional, 1 to 500 characters. Only for a rule, instruction or procedure.
 - `digest`: only for a procedure, and then required: the digest you read, from `sudo flynnosd owner show PRC-3`.
 
