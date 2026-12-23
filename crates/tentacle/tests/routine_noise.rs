@@ -408,7 +408,6 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
     ] {
         let e = container(ident, msg);
         assert_eq!(e.severity, Severity::Info, "{msg}");
-        assert!(!e.fields.contains_key("level_guess"), "{msg}");
     }
     // The same without the fields that name the container.
     let e = parse(json!({

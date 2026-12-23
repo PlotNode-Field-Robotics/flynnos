@@ -436,7 +436,8 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
         guessed = true;
     }
     // FT-1432: a Home Assistant app's routine line that Docker logged at
-    // error. `_SYSTEMD_UNIT` is journald's own, so only the Docker daemon's
+    // error and that did not come through as a named container's line (the
+    // guess above already makes those info, and marks them). `_SYSTEMD_UNIT` is journald's own, so only the Docker daemon's
     // entries count.
     if severity >= Severity::Warning
         && source == Source::Journal
@@ -446,7 +447,6 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
             .is_some_and(|i| ha_line_is_info(i, &message))
     {
         severity = Severity::Info;
-        guessed = false;
     }
     let mut e = Event::new(
         device,
