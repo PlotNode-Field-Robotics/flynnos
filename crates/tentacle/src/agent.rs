@@ -14,7 +14,9 @@ use kora_core::wire::{CollectorState, HEARTBEAT_V, Mode, Urgency};
 use kora_core::{DependencyMap, Event, Heartbeat, Severity, Source};
 
 use crate::collectors::systemd::UnitInventory;
-use crate::collectors::{self, Collector, Cursor, Polled, Raw, Sink, States};
+use crate::collectors::{
+    self, Collector, CollectorChange, CollectorWatch, Cursor, Polled, Raw, Sink, States,
+};
 use crate::config::{Act, Config};
 use crate::keys::DeviceKey;
 use crate::out::{Jsonl, Line};
@@ -309,6 +311,7 @@ fn build_collectors(
                     c.systemd.restart_threshold,
                     Duration::from_secs(c.systemd.restart_window_s.max(60)),
                 );
+                let sd = sd.with_facts(facts.clone());
                 match units {
                     Some(inv) => sd.with_inventory(inv),
                     None => sd,
@@ -817,7 +820,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     let queue_full = Arc::new(AtomicU64::new(0));
     let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units, facts);
     let mut names = Vec::new();
+    let mut held = Vec::new();
     for (c, budget) in list {
+        held.extend(c.on_stop());
         let name = c.name();
         names.push(name);
         let sink = Sink::new(
@@ -876,7 +881,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         last_state_save_ms: now_ms(),
         last_state_hash: 0,
         last_watchdog_ms: 0,
-        prev_ok: BTreeMap::new(),
+        watch: CollectorWatch::default(),
         spool_edge: Edge::default(),
         last_queue_full: 0,
         last_dropped_hard: 0,
@@ -950,6 +955,12 @@ pub fn run(opts: Options) -> Result<(), String> {
     if !lp.drain_now(&rx, &mut pipeline, &mut sinks, SHUTDOWN_DRAIN) {
         log("stop: events still queued; they are read again on the next start");
     }
+    // FT-1565: a die held back for a recreate is sent now, not lost.
+    for e in held.iter().flat_map(|take| take()) {
+        for o in pipeline.process(e, now_ms()) {
+            sinks.put(&o);
+        }
+    }
     for o in pipeline.flush(now_ms()) {
         sinks.put(&o);
     }
@@ -1002,7 +1013,7 @@ struct Loop {
     /// Hash of the pipeline state last written.
     last_state_hash: u64,
     last_watchdog_ms: i64,
-    prev_ok: BTreeMap<String, bool>,
+    watch: CollectorWatch,
     spool_edge: Edge,
     last_queue_full: u64,
     last_dropped_hard: u64,
@@ -1097,31 +1108,18 @@ impl Loop {
     ) -> Vec<Event> {
         let mut out = Vec::new();
         let snapshot = states.lock().map(|m| m.clone()).unwrap_or_default();
-        for (name, st) in &snapshot {
-            if name == "push" {
-                continue;
-            }
-            let was = self.prev_ok.insert(name.clone(), st.ok).unwrap_or(true);
-            if was && !st.ok {
-                let why = st.error.clone().unwrap_or_default();
-                out.push(
-                    self_event(
-                        &self.device,
-                        Severity::Error,
-                        format!("collector {name} stalled: {why}"),
-                    )
-                    .with_field("collector", name.clone()),
-                );
-            } else if !was && st.ok {
-                out.push(
-                    self_event(
-                        &self.device,
-                        Severity::Notice,
-                        format!("collector {name} running again"),
-                    )
-                    .with_field("collector", name.clone()),
-                );
-            }
+        for change in self.watch.look(&snapshot, now) {
+            let (severity, name, message) = match change {
+                CollectorChange::Stalled { name, why } => {
+                    let m = format!("collector {name} stalled: {why}");
+                    (Severity::Error, name, m)
+                }
+                CollectorChange::Running { name } => {
+                    let m = format!("collector {name} running again");
+                    (Severity::Notice, name, m)
+                }
+            };
+            out.push(self_event(&self.device, severity, message).with_field("collector", name));
         }
         let (_, _, pct) = sinks.spool_stats();
         if pct >= 80 {

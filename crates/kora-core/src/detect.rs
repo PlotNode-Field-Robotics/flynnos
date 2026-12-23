@@ -692,6 +692,13 @@ pub enum Finding {
     },
 }
 
+/// The fixed template of a detector event (FT-1559): what it is about, never
+/// the numbers in its message, so a new ETA or percentage is the same thing
+/// again. `parts` name the detector and its subject.
+pub fn detector_template(parts: &[&str]) -> String {
+    crate::hash::id("d-", parts)
+}
+
 fn human_ms(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     if s >= 86_400 {
@@ -718,7 +725,8 @@ impl Finding {
                 format!("new template {template}: {}", crate::wire::trunc(text, 512)),
             )
             .with_field("detector", "new_template")
-            .with_field("template_id", template.clone()),
+            .with_field("template_id", template.clone())
+            .with_template(detector_template(&["new_template", template])),
             Finding::Rate {
                 template,
                 verdict,
@@ -741,6 +749,7 @@ impl Finding {
                 .with_field("detector", "rate")
                 .with_field("kind", kind)
                 .with_field("template_id", template.clone())
+                .with_template(detector_template(&["rate", kind, template]))
             }
             Finding::Silent { quiet, unit } => {
                 let mut e = Event::new(
@@ -756,7 +765,8 @@ impl Finding {
                     ),
                 )
                 .with_field("detector", "silence")
-                .with_field("template_id", quiet.template.clone());
+                .with_field("template_id", quiet.template.clone())
+                .with_template(detector_template(&["silence", &quiet.template]));
                 if let Some(u) = unit {
                     e = e.with_unit(u.clone());
                 }
@@ -780,7 +790,8 @@ impl Finding {
             .with_field("detector", "trend")
             .with_field("metric", metric.clone())
             .with_field("subject", subject.clone())
-            .with_field("eta_s", (eta_ms / 1000).to_string()),
+            .with_field("eta_s", (eta_ms / 1000).to_string())
+            .with_template(detector_template(&["trend", metric, subject])),
             Finding::Change {
                 metric,
                 subject,
@@ -804,6 +815,7 @@ impl Finding {
                 .with_field("metric", metric.clone())
                 .with_field("subject", subject.clone())
                 .with_field("direction", dir)
+                .with_template(detector_template(&["change", metric, subject, dir]))
             }
         }
     }

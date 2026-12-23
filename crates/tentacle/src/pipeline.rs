@@ -30,7 +30,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_threshold};
+use kora_core::detect::{
+    Finding, Rarity, RarityVerdict, TrendVerdict, detector_template, time_to_threshold,
+};
 use kora_core::drain::Change;
 use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, Window};
 use kora_core::planner::{
@@ -861,6 +863,11 @@ impl Pipeline {
             && let Some(c) = e.field("collector")
         {
             let c = c.to_string();
+            self.planner.resolved(
+                "collector_stalled",
+                &self.s.device,
+                &format!("collector={c}"),
+            );
             self.deferred.retain(|d| {
                 !(d.event.unit.is_none() && d.event.field("collector") == Some(c.as_str()))
             });
@@ -1034,6 +1041,11 @@ impl Pipeline {
             },
             _ => return,
         };
+        // FT-1579: a Mac keeps memory full on purpose, so its use rising is
+        // no leak; its own pressure reading says when it is short.
+        if metric == "mem_used_pct" && self.s.os.as_deref() == Some("macos") {
+            return;
+        }
         let key = format!("{metric}|{subject}");
         let threshold = self.s.trend_threshold;
         let horizon = self.s.trend_horizon_ms;
@@ -1072,7 +1084,8 @@ impl Pipeline {
             )
             .with_field("detector", "trend_history")
             .with_field("metric", metric.to_string())
-            .with_field("subject", subject.clone());
+            .with_field("subject", subject.clone())
+            .with_template(detector_template(&["trend_history", metric, &subject]));
             outs.push(Out::Event(note));
         }
         series.points.push_back((e.time_ms, value));
