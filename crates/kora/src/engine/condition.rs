@@ -174,7 +174,9 @@ impl Engine {
         if e.source != Source::Metrics {
             return None;
         }
-        Some((e.field("condition")?, e.field("subject")?))
+        // Kora's own conditions are not a device's to say
+        let condition = e.field("condition").filter(|c| *c != clock::CONDITION)?;
+        Some((condition, e.field("subject")?))
     }
 
     /// Run one condition event. It never goes into the grouper, the digest
@@ -243,7 +245,7 @@ impl Engine {
             .map(str::to_string)
             .collect();
         // a condition this Kora has no playbook for says nothing
-        if matching.is_empty() {
+        if matching.is_empty() && condition != clock::CONDITION {
             return out;
         }
         // the same trouble coming back reopens its incident (FT-1360); one

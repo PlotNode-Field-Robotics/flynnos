@@ -73,6 +73,13 @@ pub(super) struct NetWatch {
     /// Failure lines waiting, by name.
     #[serde(default)]
     held: BTreeMap<String, Event>,
+    /// Held lines whose outage ended: still planned for if another device
+    /// turns out to have failed at the same time.
+    #[serde(default)]
+    ended: Vec<Event>,
+    /// When DNS was last seen failing here.
+    #[serde(default)]
+    failing_ms: i64,
     /// The device's own suggestions for those lines.
     #[serde(default)]
     copies: Vec<WouldHave>,
@@ -87,7 +94,29 @@ impl NetWatch {
     }
 
     fn holds(&self, fingerprint: &str) -> bool {
-        self.held.values().any(|e| e.fingerprint == fingerprint)
+        self.held
+            .values()
+            .chain(&self.ended)
+            .any(|e| e.fingerprint == fingerprint)
+    }
+
+    /// The outage of a held line is over.
+    fn end(&mut self, line: Event) {
+        self.ended.push(line);
+        let over = self.ended.len().saturating_sub(MAX_HELD);
+        self.ended.drain(..over);
+    }
+
+    fn end_all(&mut self) {
+        for line in std::mem::take(&mut self.held).into_values() {
+            self.end(line);
+        }
+    }
+
+    fn pass(&mut self, line: (String, i64)) {
+        self.released.push(line);
+        let over = self.released.len().saturating_sub(MAX_HELD);
+        self.released.drain(..over);
     }
 }
 
@@ -127,6 +156,9 @@ impl Engine {
 
     /// The outcome of a line the probes answer for. `None`: plan it as usual.
     pub(super) fn probe_gate(&mut self, e: &Event, now_ms: i64) -> Option<Outcome> {
+        if self.passing {
+            return None;
+        }
         if self.just_booted(&e.device, e.time_ms)
             && self.planner.matching(e, &PlanContext::default()) == [CLOCK_PLAYBOOK]
         {
@@ -143,8 +175,7 @@ impl Engine {
             if let Some(n) = self.net.get_mut(&e.device)
                 && let Some(old) = n.held.remove(name)
             {
-                n.copies
-                    .retain(|c| c.trigger.fingerprint != old.fingerprint);
+                n.end(old);
             }
             return None;
         }
@@ -153,17 +184,21 @@ impl Engine {
         }
         let others = self.failing_elsewhere(&e.device, e.time_ms);
         let n = self.net.entry(e.device.clone()).or_default();
+        n.failing_ms = n.failing_ms.max(e.time_ms);
         if n.blamed() {
             n.raised_ms = e.time_ms;
+            // the device's own suggestion for it comes after the batch's lines
+            n.pass((e.fingerprint.clone(), e.time_ms));
             return None;
         }
         if !others.is_empty() && others.len() + 1 >= self.cfg.cross_min_devices.max(2) {
             // not one device's blip: the router or the resolver, for all
             n.raised_ms = e.time_ms;
             let mut out = Outcome::default();
-            self.release(&e.device, now_ms, &mut out);
+            let t = Some(e.time_ms);
+            self.release(&e.device, t, now_ms, &mut out);
             for device in others {
-                self.release(&device, now_ms, &mut out);
+                self.release(&device, t, now_ms, &mut out);
             }
             let one = self.process(e, now_ms);
             out.plans.extend(one.plans);
@@ -191,9 +226,12 @@ impl Engine {
             return false;
         };
         if n.holds(&p.trigger.fingerprint) {
-            if n.copies.len() < MAX_HELD {
-                n.copies.push(p.clone());
-            }
+            // the newest for each line, the newest lines
+            n.copies
+                .retain(|c| c.trigger.fingerprint != p.trigger.fingerprint);
+            n.copies.push(p.clone());
+            let over = n.copies.len().saturating_sub(MAX_HELD);
+            n.copies.drain(..over);
             return true;
         }
         let released = n
@@ -203,6 +241,20 @@ impl Engine {
         !n.blamed() && !released
     }
 
+    /// The batch about to be taken: which devices resolve again by its end.
+    pub fn note_batch(&mut self, events: &[Event]) {
+        self.recovered.clear();
+        for e in events {
+            if e.source == Source::Network
+                && e.field("sample") == Some("network")
+                && e.field("dns_ok") == Some("true")
+            {
+                let at = self.recovered.entry(e.device.clone()).or_insert(e.time_ms);
+                *at = (*at).max(e.time_ms);
+            }
+        }
+    }
+
     /// The other devices whose DNS failed within the grouping window of `t`.
     fn failing_elsewhere(&self, device: &str, t: i64) -> BTreeSet<String> {
         let window = self.cfg.window_ms;
@@ -210,7 +262,10 @@ impl Engine {
         let held = self
             .net
             .iter()
-            .filter(|(_, n)| n.held.values().any(|e| near(e.time_ms)))
+            .filter(|(_, n)| {
+                (!n.held.is_empty() && near(n.failing_ms))
+                    || n.ended.iter().any(|e| near(e.time_ms))
+            })
             .map(|(d, _)| d);
         let said = self
             .cross
@@ -222,23 +277,55 @@ impl Engine {
         held.chain(said).filter(|d| *d != device).cloned().collect()
     }
 
-    /// Plan for a device's held lines and take its held suggestions.
-    fn release(&mut self, device: &str, now_ms: i64, out: &mut Outcome) {
+    /// Plan for a device's held lines and take its held suggestions. With
+    /// `shared`, also those of an outage of its own that ended around then:
+    /// another device failed at the same time.
+    fn release(&mut self, device: &str, shared: Option<i64>, now_ms: i64, out: &mut Outcome) {
+        let window = self.cfg.window_ms;
         let Some(n) = self.net.get_mut(device) else {
             return;
         };
-        if n.held.is_empty() {
+        // an outage that ended is planned for as it was, and blames nothing on
+        // the device now
+        let mut lines = Vec::new();
+        if let Some(t) = shared {
+            let near = |e: &Event| t.saturating_sub(e.time_ms).saturating_abs() <= window;
+            (lines, n.ended) = std::mem::take(&mut n.ended).into_iter().partition(near);
+        }
+        // one still going on counts from when it was last seen
+        let failing_ms = n.failing_ms;
+        let mut moved = Vec::new();
+        if !n.held.is_empty() {
+            n.raised_ms = failing_ms.max(1);
+            for mut line in std::mem::take(&mut n.held).into_values() {
+                if line.time_ms < failing_ms {
+                    moved.push((line.fingerprint.clone(), line.time_ms));
+                    line.time_ms = failing_ms;
+                }
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
             return;
         }
-        n.raised_ms = n.held.values().map(|h| h.time_ms).max().unwrap_or(n.at_ms);
-        let held: Vec<Event> = std::mem::take(&mut n.held).into_values().collect();
-        let copies = std::mem::take(&mut n.copies);
-        n.released
-            .extend(held.iter().map(|h| (h.fingerprint.clone(), h.time_ms)));
-        let over = n.released.len().saturating_sub(MAX_HELD);
-        n.released.drain(..over);
-        for line in held {
+        let mut copies = std::mem::take(&mut n.copies);
+        // the device's suggestion moves with its line, so the two still pair
+        for c in &mut copies {
+            let t = &mut c.trigger;
+            if moved
+                .iter()
+                .any(|(f, at)| *f == t.fingerprint && *at == t.time_ms)
+            {
+                t.time_ms = failing_ms;
+            }
+        }
+        for h in &lines {
+            n.pass((h.fingerprint.clone(), h.time_ms));
+        }
+        for line in lines {
+            self.passing = true;
             let one = self.process(&line, now_ms);
+            self.passing = false;
             out.plans.extend(one.plans);
             out.touched.extend(one.touched);
         }
@@ -270,8 +357,7 @@ impl Engine {
             n.fails = 0;
             n.down = 0;
             n.raised_ms = 0;
-            n.held.clear();
-            n.copies.clear();
+            n.end_all();
             for r in self.incidents.values_mut() {
                 if r.is_open() && r.fingerprint == fingerprint {
                     r.closed_ms = Some(now_ms);
@@ -287,6 +373,7 @@ impl Engine {
             return out;
         }
         n.probed |= gateway.is_some();
+        n.failing_ms = n.failing_ms.max(e.time_ms);
         n.gateway_down = (n.down == 0 || n.gateway_down) && gateway == Some("false");
         n.down = n.down.saturating_add(1);
         if gateway == Some("false") {
@@ -295,7 +382,7 @@ impl Engine {
             n.fails = n.fails.saturating_add(1);
         }
         if n.blamed() {
-            self.release(&e.device, now_ms, &mut out);
+            self.release(&e.device, None, now_ms, &mut out);
         }
         out.touched.extend(self.no_names(&fingerprint, e, now_ms));
         out
@@ -313,6 +400,13 @@ impl Engine {
             r.last_ms = r.last_ms.max(e.time_ms);
             r.count = r.count.saturating_add(1);
             self.dirty.insert(r.id.clone());
+            return None;
+        }
+        if self
+            .recovered
+            .get(&e.device)
+            .is_some_and(|t| *t >= e.time_ms)
+        {
             return None;
         }
         let n = self.net.get(&e.device)?;

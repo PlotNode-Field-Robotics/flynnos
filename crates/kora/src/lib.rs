@@ -714,6 +714,13 @@ impl Kora {
             }
             let message = "sent_ms is too far from Kora's clock";
             let reply = if understands_clock_skew(user_agent) {
+                // it stamps the send time anew each time: a reading
+                for id in g.real.note_refused_clock(&b.device, b.sent_ms, now_ms) {
+                    self.consider(&mut g, &id, now_ms);
+                }
+                if let Err(e) = g.real.flush() {
+                    self.log(Level::Warn, &e);
+                }
                 Reply::new(
                     409,
                     json!({"error": "clock_skew", "message": message, "kora_ms": now_ms}),
@@ -940,6 +947,7 @@ impl Kora {
         let mut plans = 0usize;
         // a posture sample after the lines of its batch: a line's own plan
         // pairs with the agent's copy, the sample raises what was folded away
+        g.real.note_batch(&b.events);
         let mut events: Vec<&kora_core::Event> = b.events.iter().collect();
         events.sort_by_key(|e| e.field("sample") == Some("posture"));
         for e in events {
@@ -963,6 +971,12 @@ impl Kora {
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
         }
+        // after the lines: what chrony said in this batch counts
+        let clocks = g
+            .real
+            .note_clock(&b.device, b.sent_ms, &b.heartbeats, &b.events, now_ms);
+        touched.extend(clocks);
+        g.real.note_batch(&[]);
         for id in &touched {
             self.consider(&mut g, id, now_ms);
         }
@@ -1033,6 +1047,7 @@ impl Kora {
             IncidentKind::Cross => rec.urgency >= Urgency::Normal,
             IncidentKind::Events => {
                 Engine::is_repeating(&rec)
+                    || Engine::is_clock(&rec)
                     || (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
                     || rec.severity == kora_core::Severity::Critical
             }

@@ -468,6 +468,136 @@ fn a_router_outage_is_still_one_urgent_incident_for_all_the_devices() {
     assert_eq!(kora.take_alerts(), 1);
 }
 
+/// A line of another name than [`dns_line`]'s.
+fn dns_line_for(device: &str, at: i64, name: &str) -> Event {
+    let message = format!("dns probe failed for {name}");
+    Event::new(device, Source::Network, at, Severity::Error, message).with_field("name", name)
+}
+
+fn down_sample(device: &str, at: i64) -> Event {
+    Event::new(
+        device,
+        Source::Network,
+        at,
+        Severity::Info,
+        "network sample",
+    )
+    .with_field("sample", "network")
+    .with_field("gateway_ok", "false")
+    .with_field("dns_ok", "false")
+}
+
+fn cross_incidents(kora: &Kora, now: i64) -> usize {
+    kora.incidents_view(true, REAL, 20, now)["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "cross")
+        .count()
+}
+
+#[test]
+fn a_second_device_failing_much_later_in_one_outage_still_makes_it_shared() {
+    let t = Tmp::new("longrouter");
+    let kora = open_at(&t, T0);
+    let ka = enrol(&kora, "DV-4", T0);
+    let kb = enrol(&kora, "DV-6", T0);
+    let first = vec![
+        dns_line_for("DV-4", T0, "example.org"),
+        down_sample("DV-4", T0),
+    ];
+    send(&kora, &ka, "DV-4", first, T0);
+    for n in 1..5 {
+        let at = T0 + n * 10 * MIN;
+        send(&kora, &ka, "DV-4", vec![down_sample("DV-4", at)], at);
+    }
+    let at = T0 + 42 * MIN;
+    let second = vec![
+        dns_line_for("DV-6", at, "example.org"),
+        down_sample("DV-6", at),
+    ];
+    send(&kora, &kb, "DV-6", second, at);
+    assert_eq!(cross_incidents(&kora, at), 1);
+}
+
+#[test]
+fn a_router_outage_delivered_after_it_ended_is_still_shared() {
+    let t = Tmp::new("laterouter");
+    let kora = open_at(&t, T0);
+    let ka = enrol(&kora, "DV-4", T0);
+    let kb = enrol(&kora, "DV-6", T0);
+    let now = T0 + HOUR;
+    for (i, (device, k)) in [("DV-4", &ka), ("DV-6", &kb)].into_iter().enumerate() {
+        let back = Event::new(
+            device,
+            Source::Network,
+            T0 + 4 * MIN,
+            Severity::Info,
+            "network sample",
+        )
+        .with_field("sample", "network")
+        .with_field("gateway_ok", "true")
+        .with_field("dns_ok", "true");
+        let events = vec![
+            dns_line_for(device, T0, "example.org"),
+            down_sample(device, T0),
+            down_sample(device, T0 + 2 * MIN),
+            back,
+        ];
+        send(&kora, k, device, events, now + i as i64 * 30_000);
+    }
+    assert_eq!(cross_incidents(&kora, now + MIN), 1);
+}
+
+#[test]
+fn an_outage_over_by_the_end_of_the_batch_opens_nothing() {
+    let t = Tmp::new("spoolend");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let now = T0 + 14 * MIN;
+    let mut events: Vec<Event> = (0..6)
+        .map(|n| net_sample(T0 + n * 2 * MIN, false, false))
+        .collect();
+    events.push(net_sample(now, true, true));
+    send(&kora, &k, "DV-4", events, now);
+    assert_eq!(kora.with_real(|e| e.incidents().count()), 0);
+    assert!(listed(&kora, "open_ticket").is_empty());
+}
+
+#[test]
+fn a_line_let_through_keeps_its_device_copy_when_the_batch_ends_well() {
+    let t = Tmp::new("passcopy");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let dns = dns_line(T0);
+    let mut b = batch_of(
+        "DV-4",
+        "b-first",
+        vec![dns.clone(), net_sample(T0, true, false)],
+        vec![],
+        T0,
+    );
+    b.would_haves = own_copy(&dns);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    samples(&kora, &k, T0 + 10 * MIN, &[(true, false)]);
+    samples(&kora, &k, T0 + 20 * MIN, &[(true, false)]);
+    // past the playbook's cooldown, so Kora plans for this line too
+    let at = T0 + 30 * MIN;
+    let line = dns_line_for("DV-4", at, "example.net");
+    let mut b = batch_of(
+        "DV-4",
+        "b-last",
+        vec![line.clone(), net_sample(at, true, true)],
+        vec![],
+        at,
+    );
+    b.would_haves = own_copy(&line);
+    assert_eq!(post(&kora, &k, &b, at).status, 200);
+    let rows = listed(&kora, "dns_failing");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r["copies"] == 2), "{rows:?}");
+}
+
 // ---- 3: one unit failing again and again ----
 
 const UPDATER: &str = "flynnos-tentacle-fleet.service";
@@ -683,8 +813,9 @@ fn an_open_row_follows_the_error_failing_now_until_it_is_scored() {
     hourly(25, 7 * 24, "bravo");
     let rows = listed(&kora, "open_ticket");
     assert_eq!(rows.len(), 1, "{rows:?}");
+    // the error failing now comes first
     assert!(
-        rows[0]["evidence"].to_string().contains("trouble bravo"),
+        rows[0]["evidence"][0].to_string().contains("trouble bravo"),
         "{rows:?}"
     );
     let id = rows[0]["id"].as_str().unwrap().to_string();
