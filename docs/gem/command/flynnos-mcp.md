@@ -44,9 +44,9 @@ flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope
 ```
 
 ### --human
-<!-- gem: cli/flynnos-mcp --human | 91a9c95d5a5f2303 -->
+<!-- gem: cli/flynnos-mcp --human | 068e294b005fa63c -->
 
-Use: `--human` flynn: this connection is the owner as a person (the Mac app): writes are stamped flynn with role human, never owner
+Use: `--human` flynn: this connection is the owner as a person: writes are stamped flynn with role human, never owner
 
 Says this connection is Flynn himself, using a trusted app, so what it writes is marked as a person's work and not an agent's.
 
@@ -55,7 +55,7 @@ The only value is `flynn`. Every write is stamped `flynn` with the role `human`,
 Only the command line can set it, so give it only in the forced command of the key you trust. It cannot be combined with `--agent`, `--http` or `--hub`, and `FLYNNOS_AGENT` cannot make a human. The name `flynn` is refused as an `--agent` name. Limit: the shared service trusts its local socket to say who a client is, so anyone who can already run code as the service user could start `flynnos-mcp --human flynn` and write as him. They can never become the owner.
 
 ```
-restrict,command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --human flynn --session mac-app --read-only false" ssh-ed25519 AAAA... portal
+restrict,command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --human flynn --read-only false" ssh-ed25519 AAAA... flynn
 ```
 
 ### --session
