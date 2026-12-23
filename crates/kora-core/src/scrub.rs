@@ -513,12 +513,12 @@ fn patterns() -> &'static Patterns {
                 r"\A<(?:secret|private-key|cred|jwt|github-token|aws-key|slack-token|api-key|email|user|mac|ip[46]:(?:\d+|many))>\z",
             ),
             email: r(r"\b[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b"),
-            // What the e-mail rule leaves of a local part (FT-1445): text
-            // in front of what it took (over 64 characters, or a leading
-            // `+` or `-`), and a local part it could not take at all.
-            email_front: r(r"([A-Za-z0-9._%+\-]+)<email>"),
+            // What the e-mail and token rules leave of a local part
+            // (FT-1445): text in front of an `<email>`, and what still stands
+            // in front of `@host.domain`, around a token that was cut.
+            email_front: r(r"(?:[A-Za-z0-9._%+\-]|<secret>)*[A-Za-z0-9._%+\-]<email>"),
             email_long: r(
-                r"[A-Za-z0-9._%+\-]{65,}(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
+                r"((?:[A-Za-z0-9._%+\-]|<secret>)+)(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
             ),
             // `scheme://<userinfo>@host.domain`, whatever the user part
             // holds; judged in code (only what the e-mail rule cannot take
@@ -1827,15 +1827,23 @@ impl Scrubber {
         s = p
             .email_front
             .replace_all(&s, |c: &Captures| {
-                fronts += u32::from(c[1].len() >= 20);
+                fronts += u32::from(c[0].len() - "<email>".len() >= 20);
                 "<email>"
             })
             .into_owned();
         s = p
             .email_long
             .replace_all(&s, |c: &Captures| {
+                // A short local part with nothing cut in it was judged by
+                // the e-mail rule; a placeholder alone shows nothing.
+                let local = &c[1];
+                let cut = local.contains("<secret>");
+                let shown = !local.replace("<secret>", "").is_empty();
+                if !shown || (!cut && local.len() <= 64) {
+                    return c[0].to_string();
+                }
                 long += 1;
-                format!("<secret>{}", &c[1])
+                format!("<secret>{}", &c[2])
             })
             .into_owned();
         red.add("high_entropy", fronts + long);
