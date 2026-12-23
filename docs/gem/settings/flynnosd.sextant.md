@@ -69,7 +69,7 @@ stale_after_events = 100
 
 Value: 1..1000000, default 20: the drift count the footer stays quiet below
 
-How many changes by others a session may have missed before the footer starts to say so. Below this number the footer stays quiet; at or above it the footer names the items you read that changed (`changed:FT-4`) or shows `drift:N(none read)`, and `brief` includes a `drift` block with who changed things. Default 20, from 1 to 1000000. It only changes what is shown, never what is allowed.
+How many changes by others a session may have missed before the footer starts to say so. Below this number the footer stays quiet; at or above it the footer names what you read that changed (`changed:FT-4`) or shows `drift:N`, and `brief` includes a `drift` block with who changed things. Default 20, from 1 to 1000000. It only changes what is shown, never what is allowed.
 
 ```toml
 [sextant]

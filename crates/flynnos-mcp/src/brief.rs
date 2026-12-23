@@ -17,7 +17,7 @@ use crate::result::error;
 use crate::sessions::READ_LOG_CAP;
 use crate::validate::ArgError;
 use flynnos_items::canon::sha256_hex;
-use flynnos_items::model::{ItemState, View};
+use flynnos_items::model::{Event, ItemState, View};
 use flynnos_items::plan::parse_id;
 use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe};
 use flynnos_sextant::footer::Safe;
@@ -361,37 +361,73 @@ pub fn check_live_block(
 }
 
 /// Whether a ticket's last comment tells whoever reads it to stop or wait
-/// (FT-1668): a `WAKE:` condition, or a sentence that opens with a stop or
-/// wait word, or says to stop "for now".
+/// (FT-1668): a `WAKE:` condition, or the comment or one of its sentences
+/// (or relayed quotes) opens with a stop or wait instruction.
 fn says_wait(text: &str) -> bool {
-    const OPENERS: [&str; 10] = [
+    const ORDERS: [&str; 6] = [
         "stop",
         "wait",
-        "waiting",
         "hold",
         "pause",
-        "paused",
-        "parked",
-        "on hold",
         "do not restart",
         "don't restart",
     ];
     if text.contains("WAKE:") {
         return true;
     }
-    text.to_lowercase()
-        .split(['.', '!', '?', ';', ':', '\n', '"', '“', '”', '—'])
-        .map(|s| s.trim_start_matches([' ', '-', '*', '>', '\'']).trim_end())
-        .any(|s| {
-            let opens = OPENERS.iter().any(|w| {
-                s.strip_prefix(w)
-                    .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
-            });
-            let for_now = s.contains("for now")
-                && s.split(|c: char| !c.is_alphanumeric())
-                    .any(|w| matches!(w, "stop" | "pause" | "park" | "hold"));
-            opens || for_now
+    let lower = text.to_lowercase();
+    let lower = lower.replace(": \"", "\n").replace(": “", "\n");
+    lower.split(['.', '!', '?', '\n']).any(|s| {
+        let s = s.trim_start_matches([' ', '-', '*', '>', '"', '\'', '“']);
+        let s = s.strip_prefix("please ").unwrap_or(s);
+        ORDERS.iter().any(|w| {
+            s.strip_prefix(w).is_some_and(|r| {
+                !r.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
+            })
         })
+    })
+}
+
+/// Whether the item is told to stop or wait (FT-1668). Its last comment
+/// decides, so a later comment un-parks it. A `WAKE:` line in its own text
+/// counts only while no comment is newer than the write of that line.
+fn parked(v: &View, id: u64) -> bool {
+    let wake = |x: &Value| {
+        x.as_str()
+            .is_some_and(|s| s.lines().any(|l| l.trim_start().starts_with("WAKE:")))
+    };
+    let last = v
+        .comments
+        .get(&id)
+        .and_then(|l| l.iter().max_by_key(|c| c.seq));
+    let wake_at = v
+        .items
+        .get(&id)
+        .filter(|i| i.fields.values().any(wake))
+        .and_then(|i| {
+            let wrote = i.history.iter().filter(|h| match &h.ev {
+                Event::Created { fields, .. } => fields.values().any(wake),
+                Event::Patched { set, .. } | Event::KindChanged { set, .. } => {
+                    set.values().any(wake)
+                }
+                _ => false,
+            });
+            wrote.map(|h| h.seq).max()
+        });
+    match (last, wake_at) {
+        (Some(c), Some(at)) if c.seq <= at => true,
+        (None, Some(_)) => true,
+        (last, _) => last.is_some_and(|c| says_wait(&c.body)),
+    }
+}
+
+/// The `next_action` when every ready ticket listed is parked: no claim.
+fn nothing_ready() -> Value {
+    json!({
+        "kind": "wait",
+        "why": "nothing is ready: every ready ticket in next is told to stop or wait",
+        "steps": ["claim nothing from next; read a ticket's last comment to see what it waits for"],
+    })
 }
 
 /// Bosun's `next_action` (FT-1132): the one thing this session does next, with
@@ -729,30 +765,15 @@ where
 
     /// The `brief` tool. `handle` is the `session` argument the dispatcher
     /// took off the call.
-    /// `rows` without the items whose last comment, or a `WAKE:` line in
-    /// their own text, says to stop or wait (FT-1668).
+    /// `rows` without the items told to stop or wait ([`parked`]).
     fn unparked(&self, rows: &[Value]) -> Vec<Value> {
         let schema = self.store.schema();
         self.store.read(|v, _| {
-            let parked = |id: u64| {
-                let last = v
-                    .comments
-                    .get(&id)
-                    .and_then(|l| l.iter().max_by_key(|c| c.seq));
-                let wake = |x: &Value| {
-                    x.as_str()
-                        .is_some_and(|s| s.lines().any(|l| l.trim_start().starts_with("WAKE:")))
-                };
-                last.is_some_and(|c| says_wait(&c.body))
-                    || v.items
-                        .get(&id)
-                        .is_some_and(|i| i.fields.values().any(wake))
-            };
             rows.iter()
                 .filter(|r| {
                     let id = r["id"].as_str();
                     !id.and_then(|s| parse_id(&**schema, s).ok())
-                        .is_some_and(parked)
+                        .is_some_and(|id| parked(v, id))
                 })
                 .cloned()
                 .collect()
@@ -1374,8 +1395,15 @@ where
         let stalled = g.needs.iter().find(|(k, _)| k == "stalled");
         let stalled = stalled.and_then(|(_, x)| x.as_array());
         let stalled = json!(self.unparked(stalled.map_or(&[][..], Vec::as_slice)));
-        let next = self.unparked(&g.next);
-        if let Some(n) = next_action(&g.you, Some(&stalled), check_live.as_ref(), &next) {
+        let mut next = self.unparked(&g.next);
+        // never fall from parked ready work to work that is not ready
+        let ready = |rows: &[Value]| rows.iter().any(|r| r["ready"] != false);
+        let all_parked = ready(&g.next) && !ready(&next);
+        if all_parked {
+            next.clear();
+        }
+        let action = next_action(&g.you, Some(&stalled), check_live.as_ref(), &next);
+        if let Some(n) = action.or_else(|| all_parked.then(nothing_ready)) {
             o.push("next_action", n);
         }
         // Kora (FT-793): open incidents, quiet devices, today's would-haves
@@ -3285,15 +3313,17 @@ mod tests {
             "Parked. WAKE: the part arrives -> fit it",
             "Please hold this for now",
             "Done so far. Wait for the owner's yes.",
-            "- on hold until the quote is in",
+            "- do not restart until the quote is in",
         ] {
             assert!(says_wait(yes), "{yes}");
         }
         for no in [
+            "Fix: stop the leak",
+            "We should stop using the old path",
             "Stopped at step 3; resume with the tests",
-            "The stop-gate is fixed",
-            "waits are shorter now",
+            "Stop-gate is fixed",
             "Holding up well, carry on",
+            "go ahead",
         ] {
             assert!(!says_wait(no), "{no}");
         }

@@ -236,3 +236,47 @@ fn with_rules_and_a_session_the_bytes_before_goal_repeat() {
     assert!(full.contains("Prefer short names."), "{full}");
     assert_eq!(head(json!({"session": sess})), full);
 }
+
+/// FT-1668: with every ready ticket parked, a backlog idea is not proposed in
+/// its place; a later comment un-parks, also a `WAKE:` line in the text.
+#[test]
+fn parked_ready_work_never_falls_through_to_work_not_ready() {
+    let c = core();
+    let who = Ident {
+        actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let call = |name: &str, args: Value| {
+        let r = c.call(name, args.as_object().cloned(), &who);
+        assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+        r.structured_content.unwrap()
+    };
+    let p = call(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"task","subject":"synthetic task",
+             "body":"WAKE: the part arrives -> fit it"},
+            {"op":"create","kind":"idea","subject":"synthetic idea"}]}),
+    );
+    call(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-park-0001"}),
+    );
+    let parked = brief(&c, json!({}));
+    let task = parked["next"][0]["id"].clone();
+    assert_eq!(parked["next"][1]["ready"], json!(false), "{parked}");
+    assert_eq!(parked["next_action"]["kind"], "wait", "{parked}");
+    assert!(parked["next_action"].get("item").is_none(), "{parked}");
+
+    call(
+        "apply",
+        json!({"idempotency_key": "k-park-0002",
+               "ops":[{"op":"comment","id":task,"body":"go ahead"}]}),
+    );
+    let free = brief(&c, json!({}));
+    assert_eq!(free["next_action"]["item"], task, "{free}");
+}
