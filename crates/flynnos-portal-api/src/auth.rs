@@ -6,8 +6,9 @@
 //! HTTP layer: a place to keep a fresh re-check between the request that made
 //! it and the request that uses it.
 //!
-//! Every method is blocking and quick (a small JSON file under the auth dir's
-//! lock, no network). The routes call them inline.
+//! Every method that reads or writes a store is blocking (a small JSON file
+//! under the auth dir's lock, a write with fsync, no network). An async caller
+//! runs it on the blocking pool, never on an async worker thread.
 //!
 //! Things a reviewer should check:
 //!

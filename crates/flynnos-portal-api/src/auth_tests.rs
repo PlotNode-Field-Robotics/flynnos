@@ -1332,3 +1332,106 @@ async fn revoking_your_own_session_clears_the_cookie() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+/// FT-1476: sign-in work waits for the auth dir's lock off the async threads,
+/// so a held lock (a slow card, the owner CLI) does not stall everything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_auth_lock_does_not_stall_the_server() {
+    use std::sync::mpsc::channel;
+
+    let rig = Rig::new();
+    let app = rig.app();
+    let token_body = json!({
+        "grant_type": "authorization_code",
+        "code": "synthetic",
+        "code_verifier": "synthetic",
+        "redirect_uri": "synthetic",
+        "client_id": "synthetic",
+    });
+    let signin = || post("/api/v1/auth/signin/begin", &json!({}), None);
+    // the extension's token route, as the extension calls it: no Origin
+    let token = || {
+        http::Request::builder()
+            .method("POST")
+            .uri("/api/ext/v1/token")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .extension(PeerAddr(IpAddr::from([127, 0, 0, 1])))
+            .body(Body::from(token_body.to_string()))
+            .unwrap()
+    };
+    // two of each: as many as there are workers
+    for reqs in [[signin(), signin()], [token(), token()]] {
+        let (held_tx, held_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let dir = rig.auth_dir.clone();
+        let holder = std::thread::spawn(move || {
+            dir.update_file("held.json", |_| {
+                held_tx.send(()).unwrap();
+                // lets go by itself, so a failure cannot hang the test
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                Ok(((), None))
+            })
+            .unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let waiting = reqs.map(|r| {
+            let app = app.clone();
+            tokio::spawn(async move { send(&app, r).await.status })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (ok_tx, ok_rx) = channel();
+        let a = app.clone();
+        tokio::spawn(async move {
+            let _ = ok_tx.send(send(&a, get("/api/v1/health", None)).await.status);
+        });
+        // a std wait: it does not depend on a free worker to run its timer
+        let health = ok_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(health, Ok(StatusCode::OK), "the workers were stalled");
+        for w in waiting {
+            let status = tokio::time::timeout(Duration::from_secs(10), w)
+                .await
+                .expect("no deadlock")
+                .unwrap();
+            assert!(
+                status == StatusCode::OK || status == StatusCode::BAD_REQUEST,
+                "{status}"
+            );
+        }
+    }
+}
+
+/// The burn of a sign-in challenge stays one step when the calls run side by
+/// side on the blocking pool: one answer sent eight times signs in once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_answer_sent_many_times_at_once_signs_in_once() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut key = phone();
+    rig.first_session(&app, &key).await;
+    let body = rig.signin_body(&app, &mut key).await;
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let (app, body) = (app.clone(), body.clone());
+            tokio::spawn(async move {
+                send(&app, post("/api/v1/auth/signin/finish", &body, None))
+                    .await
+                    .status
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for c in calls {
+        let status = tokio::time::timeout(Duration::from_secs(20), c)
+            .await
+            .expect("no deadlock")
+            .unwrap();
+        match status {
+            StatusCode::OK => ok += 1,
+            s => assert_eq!(s, StatusCode::UNAUTHORIZED),
+        }
+    }
+    assert_eq!(ok, 1);
+}

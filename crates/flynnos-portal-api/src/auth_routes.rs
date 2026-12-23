@@ -43,6 +43,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 /// The largest body an auth route reads.
 pub const MAX_AUTH_BYTES: usize = 16 * 1024;
@@ -283,6 +284,27 @@ fn ok() -> Response {
     reply(StatusCode::OK, json!({"ok": true}))
 }
 
+// ---------------------------------------------------- off the async threads
+
+/// Run a [`PortalAuth`] call on the blocking pool: it waits for the auth dir's
+/// lock and writes with fsync, and the runtime has few workers (FT-1476). The
+/// whole call moves, so every lock it takes is still taken and let go inside
+/// it. `Err` is the answer when the call did not finish (it panicked).
+pub(crate) async fn off_thread<T: Send + 'static>(
+    auth: &Arc<PortalAuth>,
+    f: impl FnOnce(&PortalAuth) -> T + Send + 'static,
+) -> Result<T, Response> {
+    let auth = Arc::clone(auth);
+    tokio::task::spawn_blocking(move || f(&auth))
+        .await
+        .map_err(|_| {
+            reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "internal"}),
+            )
+        })
+}
+
 // ---------------------------------------------------------- the dispatch
 
 /// Which signed-in route a request is (so an unknown path or method is the
@@ -360,7 +382,7 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
         };
         let addr = addr_key(&parts.headers, parts.extensions.get::<PeerAddr>().copied());
         return match rest.as_str() {
-            "signin/begin" => signin_begin(&auth, &addr),
+            "signin/begin" => signin_begin(&auth, &addr).await,
             "signin/finish" => signin_finish(&auth, &parts.headers, body, &addr).await,
             "enrol/begin" => enrol_begin(&auth, &parts.headers, body, &addr).await,
             "ext/authorize/begin" => {
@@ -389,14 +411,16 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
     authed(&auth, route, &access, &parts.headers, body, &addr).await
 }
 
-fn signin_begin(auth: &PortalAuth, addr: &str) -> Response {
-    match auth.signin_begin(addr) {
-        Ok(st) => reply(StatusCode::OK, request_options(auth, &st, false)),
-        Err(e) => fail(e, false),
+async fn signin_begin(auth: &Arc<PortalAuth>, addr: &str) -> Response {
+    let addr = addr.to_string();
+    match off_thread(auth, move |a| a.signin_begin(&addr)).await {
+        Ok(Ok(st)) => reply(StatusCode::OK, request_options(auth, &st, false)),
+        Ok(Err(e)) => fail(e, false),
+        Err(r) => r,
     }
 }
 
-async fn signin_finish(auth: &PortalAuth, h: &HeaderMap, body: Body, addr: &str) -> Response {
+async fn signin_finish(auth: &Arc<PortalAuth>, h: &HeaderMap, body: Body, addr: &str) -> Response {
     let b: AssertionBody = match read_json(h, body).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -411,31 +435,38 @@ async fn signin_finish(auth: &PortalAuth, h: &HeaderMap, body: Body, addr: &str)
         _ => return bad("bad_request"),
     };
     let old = old_cookie(h);
-    let answer = AssertionAnswer {
-        challenge_id: &b.challenge_id,
-        credential_id: &cid,
-        authenticator_data: &ad,
-        client_data_json: &cd,
-        signature: &sig,
-    };
-    match auth.signin_finish(&answer, old.as_deref(), addr) {
-        Ok(s) => signed_in(&s),
-        Err(e) => fail(e, false),
+    let addr = addr.to_string();
+    let done = off_thread(auth, move |a| {
+        let answer = AssertionAnswer {
+            challenge_id: &b.challenge_id,
+            credential_id: &cid,
+            authenticator_data: &ad,
+            client_data_json: &cd,
+            signature: &sig,
+        };
+        a.signin_finish(&answer, old.as_deref(), &addr)
+    });
+    match done.await {
+        Ok(Ok(s)) => signed_in(&s),
+        Ok(Err(e)) => fail(e, false),
+        Err(r) => r,
     }
 }
 
-async fn enrol_begin(auth: &PortalAuth, h: &HeaderMap, body: Body, addr: &str) -> Response {
+async fn enrol_begin(auth: &Arc<PortalAuth>, h: &HeaderMap, body: Body, addr: &str) -> Response {
     let b: EnrolBegin = match read_json(h, body).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    match auth.enrol_begin(&b.link, addr) {
-        Ok(st) => reply(StatusCode::OK, creation_options(auth, &st)),
-        Err(e) => fail(e, true),
+    let addr = addr.to_string();
+    match off_thread(auth, move |a| a.enrol_begin(&b.link, &addr)).await {
+        Ok(Ok(st)) => reply(StatusCode::OK, creation_options(auth, &st)),
+        Ok(Err(e)) => fail(e, true),
+        Err(r) => r,
     }
 }
 
-async fn enrol_finish(auth: &PortalAuth, h: &HeaderMap, body: Body, addr: &str) -> Response {
+async fn enrol_finish(auth: &Arc<PortalAuth>, h: &HeaderMap, body: Body, addr: &str) -> Response {
     let b: EnrolFinish = match read_json(h, body).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -444,30 +475,37 @@ async fn enrol_finish(auth: &PortalAuth, h: &HeaderMap, body: Body, addr: &str) 
         (Ok(a), Ok(b)) => (a, b),
         _ => return bad("bad_request"),
     };
-    let answer = RegistrationAnswer {
-        challenge_id: &b.challenge_id,
-        client_data_json: &cd,
-        attestation_object: &ao,
-    };
-    match auth.enrol_finish(&b.link, &answer, &b.label, addr) {
-        Ok(s) => signed_in(&s),
-        Err(e) => fail(e, true),
+    let addr = addr.to_string();
+    let done = off_thread(auth, move |a| {
+        let answer = RegistrationAnswer {
+            challenge_id: &b.challenge_id,
+            client_data_json: &cd,
+            attestation_object: &ao,
+        };
+        a.enrol_finish(&b.link, &answer, &b.label, &addr)
+    });
+    match done.await {
+        Ok(Ok(s)) => signed_in(&s),
+        Ok(Err(e)) => fail(e, true),
+        Err(r) => r,
     }
 }
 
 async fn authed(
-    auth: &PortalAuth,
+    auth: &Arc<PortalAuth>,
     route: Authed,
     access: &Access,
     h: &HeaderMap,
     body: Body,
     addr: &str,
 ) -> Response {
-    let who = &access.principal;
+    let who = access.principal.clone();
+    let addr = addr.to_string();
     let r = match route {
-        Authed::ReauthBegin => match auth.reauth_begin(who, addr) {
-            Ok(st) => reply(StatusCode::OK, request_options(auth, &st, true)),
-            Err(e) => fail(e, false),
+        Authed::ReauthBegin => match off_thread(auth, move |a| a.reauth_begin(&who, &addr)).await {
+            Ok(Ok(st)) => reply(StatusCode::OK, request_options(auth, &st, true)),
+            Ok(Err(e)) => fail(e, false),
+            Err(r) => r,
         },
         Authed::ReauthFinish => {
             let b: AssertionBody = match read_json(h, body).await {
@@ -483,24 +521,29 @@ async fn authed(
                 (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
                 _ => return bad("bad_request"),
             };
-            let answer = AssertionAnswer {
-                challenge_id: &b.challenge_id,
-                credential_id: &cid,
-                authenticator_data: &ad,
-                client_data_json: &cd,
-                signature: &sig,
-            };
-            match auth.reauth_finish(who, &answer, addr) {
-                Ok(()) => reply(
+            let done = off_thread(auth, move |a| {
+                let answer = AssertionAnswer {
+                    challenge_id: &b.challenge_id,
+                    credential_id: &cid,
+                    authenticator_data: &ad,
+                    client_data_json: &cd,
+                    signature: &sig,
+                };
+                a.reauth_finish(&who, &answer, &addr)
+            });
+            match done.await {
+                Ok(Ok(())) => reply(
                     StatusCode::OK,
                     json!({"ok": true, "fresh_for_s": flynnos_auth::portal_session::REAUTH_FRESH_MS / 1000}),
                 ),
-                Err(e) => fail(e, false),
+                Ok(Err(e)) => fail(e, false),
+                Err(r) => r,
             }
         }
-        Authed::AddBegin => match auth.add_begin(who, addr) {
-            Ok(st) => reply(StatusCode::OK, creation_options(auth, &st)),
-            Err(e) => fail(e, true),
+        Authed::AddBegin => match off_thread(auth, move |a| a.add_begin(&who, &addr)).await {
+            Ok(Ok(st)) => reply(StatusCode::OK, creation_options(auth, &st)),
+            Ok(Err(e)) => fail(e, true),
+            Err(r) => r,
         },
         Authed::AddFinish => {
             let b: RegistrationBody = match read_json(h, body).await {
@@ -511,14 +554,18 @@ async fn authed(
                 (Ok(a), Ok(b)) => (a, b),
                 _ => return bad("bad_request"),
             };
-            let answer = RegistrationAnswer {
-                challenge_id: &b.challenge_id,
-                client_data_json: &cd,
-                attestation_object: &ao,
-            };
-            match auth.add_finish(who, &answer, &b.label, addr) {
-                Ok(id) => reply(StatusCode::OK, json!({"ok": true, "passkey_id": id})),
-                Err(e) => fail(e, true),
+            let done = off_thread(auth, move |a| {
+                let answer = RegistrationAnswer {
+                    challenge_id: &b.challenge_id,
+                    client_data_json: &cd,
+                    attestation_object: &ao,
+                };
+                a.add_finish(&who, &answer, &b.label, &addr)
+            });
+            match done.await {
+                Ok(Ok(id)) => reply(StatusCode::OK, json!({"ok": true, "passkey_id": id})),
+                Ok(Err(e)) => fail(e, true),
+                Err(r) => r,
             }
         }
         Authed::RevokePasskey | Authed::RevokeToken | Authed::RevokeSession => {
@@ -531,15 +578,16 @@ async fn authed(
             }
             // ending the session this request came on also ends its cookie
             let own = matches!(route, Authed::RevokeSession) && b.id == who.session_id();
-            let r = match route {
-                Authed::RevokePasskey => auth.revoke_passkey(who, &b.id),
-                Authed::RevokeToken => auth.revoke_token(who, &b.id),
-                _ => auth.revoke_session(&b.id),
-            };
-            match r {
-                Ok(()) if own => return cleared(json!({"ok": true})),
-                Ok(()) => ok(),
-                Err(e) => fail(e, false),
+            let done = off_thread(auth, move |a| match route {
+                Authed::RevokePasskey => a.revoke_passkey(&who, &b.id),
+                Authed::RevokeToken => a.revoke_token(&who, &b.id),
+                _ => a.revoke_session(&b.id),
+            });
+            match done.await {
+                Ok(Ok(())) if own => return cleared(json!({"ok": true})),
+                Ok(Ok(())) => ok(),
+                Ok(Err(e)) => fail(e, false),
+                Err(r) => r,
             }
         }
         Authed::ExtRevoke => {
@@ -550,22 +598,29 @@ async fn authed(
             if b.id.is_empty() || b.id.len() > 64 {
                 return bad("bad_request");
             }
-            crate::ext_routes::revoked(auth.ext_revoke(&b.id))
+            match off_thread(auth, move |a| a.ext_revoke(&b.id)).await {
+                Ok(done) => crate::ext_routes::revoked(done),
+                Err(r) => r,
+            }
         }
-        Authed::ExtRevokeAll => match auth.ext_revoke_all() {
-            Ok(n) => reply(StatusCode::OK, json!({"ok": true, "revoked": n})),
-            Err(e) => fail(e, false),
+        Authed::ExtRevokeAll => match off_thread(auth, PortalAuth::ext_revoke_all).await {
+            Ok(Ok(n)) => reply(StatusCode::OK, json!({"ok": true, "revoked": n})),
+            Ok(Err(e)) => fail(e, false),
+            Err(r) => r,
         },
         Authed::SignOut => {
-            return match auth.sign_out(&access.cookie, who) {
-                Ok(()) => cleared(json!({"ok": true})),
-                Err(e) => fail(e, false),
+            let cookie = access.cookie.clone();
+            return match off_thread(auth, move |a| a.sign_out(&cookie, &who)).await {
+                Ok(Ok(())) => cleared(json!({"ok": true})),
+                Ok(Err(e)) => fail(e, false),
+                Err(r) => r,
             };
         }
         Authed::SignOutEverywhere => {
-            return match auth.sign_out_everywhere() {
-                Ok(n) => cleared(json!({"ok": true, "ended": n})),
-                Err(e) => fail(e, false),
+            return match off_thread(auth, PortalAuth::sign_out_everywhere).await {
+                Ok(Ok(n)) => cleared(json!({"ok": true, "ended": n})),
+                Ok(Err(e)) => fail(e, false),
+                Err(r) => r,
             };
         }
         Authed::Passkeys
@@ -573,8 +628,8 @@ async fn authed(
         | Authed::Tokens
         | Authed::Security
         | Authed::ExtTokens => {
-            match auth.page(who) {
-                Ok(p) => {
+            match off_thread(auth, move |a| a.page(&who)).await {
+                Ok(Ok(p)) => {
                     let mut v = match route {
                         Authed::Passkeys => json!({"passkeys": p.passkeys}),
                         Authed::Sessions => json!({"sessions": p.sessions}),
@@ -591,7 +646,8 @@ async fn authed(
                     }
                     reply(StatusCode::OK, v)
                 }
-                Err(e) => fail(e, false),
+                Ok(Err(e)) => fail(e, false),
+                Err(r) => r,
             }
         }
     };
