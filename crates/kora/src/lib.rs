@@ -86,6 +86,9 @@ pub type Log = Arc<dyn Fn(Level, &str) + Send + Sync>;
 /// The home time zone's date of an instant, `YYYY-MM-DD`.
 pub type DayFn = Arc<dyn Fn(i64) -> String + Send + Sync>;
 
+/// The home zone's offset from UTC in seconds at an instant (unix ms).
+pub type OffsetFn = Arc<dyn Fn(i64) -> i32 + Send + Sync>;
+
 /// A device record as Kora needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -311,6 +314,8 @@ pub struct Kora {
     inner: Mutex<Inner>,
     log: Log,
     day: DayFn,
+    /// The home zone's offset from UTC; UTC until [`Kora::set_home_offset`].
+    home_offset: std::sync::OnceLock<OffsetFn>,
     directory: Arc<dyn DeviceDirectory>,
     /// Lab chunks replayed (each under one hold of the lock), for tests and
     /// the health view.
@@ -562,6 +567,7 @@ impl Kora {
             key,
             log,
             day,
+            home_offset: std::sync::OnceLock::new(),
             directory,
             inner: Mutex::new(Inner {
                 enrol,
@@ -1175,6 +1181,12 @@ impl Kora {
     /// Is Kora in act mode (may she open tickets)? Warn mode is the default.
     pub fn act_mode(&self) -> bool {
         self.act_mode.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The home zone `since` is read in (FT-1439), the one `day` is of. Set
+    /// once, at start.
+    pub fn set_home_offset(&self, offset: OffsetFn) {
+        let _ = self.home_offset.set(offset);
     }
 
     /// Switch act mode (the owner's promotion, and tests).

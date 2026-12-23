@@ -685,37 +685,104 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
     any
 }
 
-/// Bytes kept back for what [`go_on_after_cut`] says.
-const PAGE_NOTE: usize = 300;
+/// What a row of a cut page keeps when its long texts alone are not enough.
+const ROW_CORE: &[&str] = &[
+    "id",
+    "cursor",
+    "device",
+    "playbook",
+    "urgency",
+    "received",
+    "received_ms",
+    "escalated",
+    "seen_count",
+    "issue",
+    "score",
+    "shortened",
+];
 
-/// A page of `@kora/would-haves` the byte budget cut (FT-1439): its
-/// `next_cursor` becomes the one after the last row still shown, so the cut
-/// rows come with the next page.
-fn go_on_after_cut(j: &mut Value, asked: &str) {
-    if j["cut"]["would_haves"].is_null() {
-        return;
+/// Shorten the texts of a row to `cap` bytes and its lists to `items`. The
+/// id and the cursor stay whole. Returns whether anything was cut.
+fn shorten_row(x: &mut Value, cap: usize, items: usize) -> bool {
+    let mut any = false;
+    match x {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                if !matches!(k.as_str(), "id" | "cursor" | "shortened") {
+                    any |= shorten_row(v, cap, items);
+                }
+            }
+        }
+        Value::Array(a) => {
+            if a.len() > items {
+                a.truncate(items);
+                any = true;
+            }
+            for v in a {
+                any |= shorten_row(v, cap, items);
+            }
+        }
+        Value::String(t) if t.len() > cap => {
+            let mut keep = cap;
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            t.truncate(keep);
+            t.push('\u{2026}');
+            any = true;
+        }
+        _ => {}
     }
-    let shown = j["fields"]["would_haves"].as_array().map_or(0, Vec::len);
-    let next = j["fields"]["would_haves"]
-        .as_array()
-        .and_then(|a| a.last())
-        .map(|r| r["cursor"].clone())
-        // no row fits: the same page again, with more room
-        .or_else(|| {
-            asked
-                .split(['?', '&'])
-                .find_map(|p| p.strip_prefix("cursor="))
-                .map(|c| json!(c))
-        });
-    let note = if shown == 0 {
-        "max_bytes is too small for one row: raise it".to_string()
-    } else {
-        format!(
-            "max_bytes cut this page after {shown} rows: add cursor=<next_cursor> to the id for the rest"
-        )
-    };
-    j["fields"]["next_cursor"] = next.unwrap_or(Value::Null);
-    j["fields"]["page_cut"] = json!(note);
+    any
+}
+
+/// Cut a page of `@kora/would-haves` to `room` bytes (FT-1439): rows come off
+/// the end, then the last one left has its texts shortened. One row always
+/// stays, even past `room`, and `next_cursor` is after the last row shown, so
+/// a walk always moves on. Without a `next_cursor` there are no more rows.
+fn fit_page(j: &mut Value, room: usize) -> bool {
+    let total = j["fields"]["would_haves"].as_array().map_or(0, Vec::len);
+    if total == 0 || size_of(j) <= room {
+        return false;
+    }
+    j["fields"]["page_cut"] =
+        json!("cut to fit max_bytes: add cursor=<next_cursor> to the id for the next rows");
+    let mut shown = total;
+    while shown > 1 && size_of(j) > room {
+        if let Some(rows) = j["fields"]["would_haves"].as_array_mut() {
+            rows.pop();
+            shown = rows.len();
+            let next = rows.last().map(|r| r["cursor"].clone());
+            j["fields"]["next_cursor"] = next.unwrap_or(Value::Null);
+        }
+        j["cut"]["would_haves"] = json!({"shown": shown, "total": total});
+    }
+    // how to ask and what this is are said elsewhere too: the row comes first
+    if size_of(j) > room
+        && let Some(f) = j["fields"].as_object_mut()
+    {
+        f.remove("more");
+        f.remove("note");
+    }
+    for (cap, items) in [(2000, 20), (400, 8), (120, 3), (40, 1)] {
+        if size_of(j) <= room {
+            break;
+        }
+        if shorten_row(&mut j["fields"]["would_haves"][0], cap, items) {
+            j["fields"]["would_haves"][0]["shortened"] =
+                json!("long texts cut: ask again with a larger max_bytes");
+        }
+    }
+    if size_of(j) > room
+        && let Some(row) = j["fields"]["would_haves"][0].as_object_mut()
+    {
+        row.retain(|k, _| ROW_CORE.contains(&k.as_str()));
+        row.insert(
+            "shortened".into(),
+            json!("long texts cut: ask again with a larger max_bytes"),
+        );
+    }
+    true
 }
 
 /// The Codex's article kind.
@@ -2394,19 +2461,21 @@ where
                         continue;
                     }
                     let mut small = j.clone();
-                    let mut fit = share.max(MIN_FIT).min(room.max(MIN_FIT));
-                    // a cut page says where it goes on: room for that
-                    if small["fields"]["would_haves"].is_array() {
-                        fit = fit.saturating_sub(PAGE_NOTE);
-                    }
-                    if fit_item(&mut small, fit) {
+                    let fit = share.max(MIN_FIT).min(room.max(MIN_FIT));
+                    // a page of rows is cut its own way: it never loses its
+                    // place (FT-1439)
+                    let cut_one = if small["fields"]["would_haves"].is_array() {
+                        fit_page(&mut small, fit)
+                    } else {
+                        fit_item(&mut small, fit)
+                    };
+                    if cut_one {
                         if !items.is_empty() && size_of(&small) + 1 > room {
                             // nothing more to cut and still too big
                             cut = true;
                             omitted.push(json!(label));
                             continue;
                         }
-                        go_on_after_cut(&mut small, &label);
                         j = small;
                         cut = true;
                         partial.push(json!(label));

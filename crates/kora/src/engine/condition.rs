@@ -374,6 +374,7 @@ impl Engine {
                 origin: Origin::Kora,
                 received_ms: now_ms,
                 before_ms: None,
+                before_at_ms: None,
                 incident: Some(id.clone()),
                 evidence: evidence.clone(),
                 plan,

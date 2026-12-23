@@ -18,6 +18,8 @@ pub const PROVENANCE: &str =
 
 /// Most rows a list view gives.
 pub const MAX_ROWS: usize = 500;
+/// The most stored playbook names, beyond the pack's, an error lists.
+const MAX_ECHOED_NAMES: usize = 20;
 /// Most rows one device shows in the unexplained-errors view.
 const MAX_DIGEST_ROWS: usize = 40;
 
@@ -460,13 +462,19 @@ impl Kora {
     /// and paged. A query that cannot be answered comes back as `bad_query`,
     /// which the MCP refuses the id with.
     fn would_haves_listing(&self, query: &str) -> Value {
-        let q = match listing::parse(query).and_then(|q| self.known(q)) {
+        let offset = |ms| self.home_offset.get().map_or(0, |f| f(ms));
+        let (q, since_read) = match listing::parse(query, &offset)
+            .and_then(|(q, read)| self.known(q).map(|q| (q, read)))
+        {
             Ok(q) => q,
             Err(why) => return json!({"bad_query": why}),
         };
         let mut out = self.would_haves_view(&q);
+        if let Some(read) = since_read {
+            out["since_read"] = json!(read);
+        }
         out["more"] = json!(
-            "filter and page in the id: get @kora/would-haves?playbook=&device=&day=YYYY-MM-DD&since=YYYY-MM-DDTHH:MM&unscored (or scored)&limit=&cursor=<next_cursor>; ns=lab is the Proving Ground"
+            "filter and page in the id: get @kora/would-haves?playbook=&device=&day=YYYY-MM-DD&since=YYYY-MM-DDTHH:MM (home time, or add Z)&unscored (or scored)&limit=&cursor=<next_cursor>; ns=lab is the Proving Ground"
         );
         out
     }
@@ -484,8 +492,24 @@ impl Kora {
                 .iter()
                 .map(|(f, _)| f.trim_end_matches(".toml"))
                 .collect();
-            all.extend(eng.would_haves().map(|w| w.plan.playbook.as_str()));
-            if !all.contains(p) {
+            let stored: BTreeSet<&str> = eng
+                .would_haves()
+                .map(|w| w.plan.playbook.as_str())
+                .collect();
+            if !all.contains(p) && !stored.contains(p) {
+                // a device writes the names it sends: only name-shaped ones
+                // are said back, and only so many
+                let named = |s: &&str| {
+                    s.len() <= 40
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                };
+                let more: Vec<&str> = stored
+                    .into_iter()
+                    .filter(|s| !all.contains(s) && named(s))
+                    .take(MAX_ECHOED_NAMES)
+                    .collect();
+                all.extend(more);
                 let all: Vec<&str> = all.into_iter().collect();
                 return Err(format!(
                     "unknown playbook {p:.40}; the playbooks are {}",
@@ -533,15 +557,14 @@ impl Kora {
         let mut matching: Vec<(Place, &crate::score::Group<'_>)> = Vec::new();
         for grp in &groups {
             let w = grp.head;
-            let Some(place) = listing::place(grp, &by_id, as_of) else {
+            // the row's place and event time as of the walk's first page
+            let Some((place, at_ms)) = listing::place(grp, &by_id, as_of) else {
                 continue;
             };
             let scored = crate::score::verdict_of(eng, grp).is_some();
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
-                || q.day
-                    .as_deref()
-                    .is_some_and(|d| d != (self.day)(w.plan.at_ms))
+                || q.day.as_deref().is_some_and(|d| d != (self.day)(at_ms))
                 || q.since_ms.is_some_and(|s| place.0 < s)
                 || (q.unscored && scored)
                 || (q.scored && !scored)
@@ -560,7 +583,8 @@ impl Kora {
             let w = grp.head;
             let mut row = would_have_row(w, crate::score::verdict_of(eng, grp));
             row["received_ms"] = json!(w.received_ms);
-            row["received"] = json!(utc_time(w.received_ms));
+            // with its zone, so that `since` reads it back as this instant
+            row["received"] = json!(format!("{}Z", utc_time(w.received_ms).replace(' ', "T")));
             row["copies"] = json!(grp.ids.len());
             // FT-1436, FT-1864: the repeats of one problem count here
             row["seen_count"] = json!(w.plan.trigger.count);

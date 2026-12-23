@@ -331,6 +331,7 @@ impl Engine {
             self.replace_would_have(w);
             return;
         }
+        w.before_at_ms = Some(w.plan.at_ms);
         w.plan.at_ms = plan.at_ms;
         w.plan.urgency = w.plan.urgency.max(plan.urgency);
         w.before_ms = Some(w.received_ms);

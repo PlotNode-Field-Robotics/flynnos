@@ -119,6 +119,9 @@ pub struct StoredWouldHave {
     /// (that happens once). A walk of the list keeps its old place by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_ms: Option<i64>,
+    /// The event time it had then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_at_ms: Option<i64>,
     /// The incident it belongs to, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incident: Option<String>,

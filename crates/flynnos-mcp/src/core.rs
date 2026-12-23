@@ -1226,8 +1226,14 @@ where
             _ if id == "@kora" || id.starts_with("@kora/") => {
                 let read = self.brief_cfg.kora_read.as_ref()?;
                 let mut f = read(id.strip_prefix("@kora/").unwrap_or(""), now_ms())?;
-                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
-                    m.retain(|k, _| l.iter().any(|x| x == k));
+                // a refused query (FT-1439) is kept whole whatever `fields`
+                // says; the outside-data label and where a page goes on
+                // always come with the rest
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut())
+                    && !m.contains_key("bad_query")
+                {
+                    let kept = ["provenance", "next_cursor", "since_read"];
+                    m.retain(|k, _| kept.contains(&k.as_str()) || l.iter().any(|x| x == k));
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
