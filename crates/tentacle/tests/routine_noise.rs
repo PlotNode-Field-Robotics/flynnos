@@ -8,7 +8,7 @@ use kora_core::{Event, Severity, Source};
 use serde_json::{Value, json};
 use tentacle::collectors::quiet::Quiet;
 use tentacle::collectors::rollup::Rollup;
-use tentacle::collectors::systemd::{UnitInventory, parse_oneshots};
+use tentacle::collectors::systemd::{TimerState, UnitInventory, parse_oneshots};
 use tentacle::collectors::{journal, oslog};
 use tentacle::config::{Config, Platform};
 use tentacle::update_quiet::TimerJobs;
@@ -677,21 +677,43 @@ fn the_installer_fixes_the_smart_drop_ins_mode() {
     assert!(s.contains("chmod 0644 \"$smart_dropin\""));
 }
 
-/// FT-1870: a quiet unit's next good end after a failed run is sent.
+/// FT-1870: after a failed run of a short timer's job, its next good end is
+/// sent even when the unit is quiet. Nothing else becomes louder.
 #[test]
-fn the_good_run_after_a_failed_one_is_sent_for_a_quiet_unit() {
-    let q = Quiet::new(vec!["fetch.service".into()], Vec::new());
-    let at = |t: i64, sev: Severity, msg: &str| {
-        Event::new("DV-0", Source::Systemd, t, sev, msg).with_unit("fetch.service")
+fn only_a_short_timer_job_that_failed_says_its_next_good_run() {
+    let inventory = UnitInventory::new(60_000);
+    let timer = |starts: &str, every_s| TimerState {
+        unit: starts.replace(".service", ".timer"),
+        starts: starts.into(),
+        last_run_ms: None,
+        watched: true,
+        running: true,
+        every_s,
     };
-    let done = |t| at(t, Severity::Info, "Finished fetch.service - Fetch a file.");
-    assert!(q.drops(&done(0)));
-    let failed = at(
-        1000,
-        Severity::Warning,
-        "fetch.service: Failed with result 'exit-code'.",
+    inventory.set_timers(
+        vec![
+            timer("fetch.service", Some(60)),
+            timer("nightly.service", None),
+        ],
+        0,
     );
-    assert!(!q.drops(&failed));
-    assert!(!q.drops(&done(61_000)), "the first good run is sent");
-    assert!(q.drops(&done(121_000)), "the ones after are quiet again");
+    let units = ["fetch.service", "nightly.service", "session-1.scope"];
+    let q = Quiet::new(units.map(String::from).to_vec(), Vec::new()).with_inventory(inventory);
+    for (unit, sent) in units.into_iter().zip([true, false, false]) {
+        let at = |t: i64, sev: Severity, msg: String| {
+            Event::new("DV-0", Source::Systemd, t, sev, msg).with_unit(unit)
+        };
+        let done = |t| {
+            at(
+                t,
+                Severity::Info,
+                format!("{unit}: Deactivated successfully."),
+            )
+        };
+        assert!(q.drops(&done(0)), "{unit}");
+        let failed = format!("{unit}: Failed with result 'exit-code'.");
+        assert!(!q.drops(&at(1000, Severity::Warning, failed)), "{unit}");
+        assert_eq!(!q.drops(&done(61_000)), sent, "{unit}");
+        assert!(q.drops(&done(121_000)), "quiet again: {unit}");
+    }
 }

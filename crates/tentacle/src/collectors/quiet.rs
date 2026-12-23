@@ -16,9 +16,11 @@
 //! - `quiet_lines`: an identifier glob (`SYSLOG_IDENTIFIER`) and a
 //!   message glob; a matching line at notice or below is dropped.
 //!
-//! After a unit's "Failed with result" line, its next "Finished" or
-//! "Deactivated successfully" line within an hour is sent even for a quiet
-//! unit: it is how Kora knows the next run worked (FT-1870).
+//! After the "Failed with result" line of a system service that a short
+//! timer starts, its next "Finished" or "Deactivated successfully" line
+//! within an hour is sent even for a quiet unit: it is how Kora knows the
+//! next run worked (FT-1870). At most one more line per failed run; every
+//! other unit is as quiet as before.
 //!
 //! `extra_quiet_units` and `extra_quiet_lines` add to the defaults, so a
 //! device's config names only its own chatty units.
@@ -481,6 +483,15 @@ impl Quiet {
         let (Source::Systemd, Some(unit)) = (e.source, e.unit.as_deref()) else {
             return false;
         };
+        let short_timer_service = unit.ends_with(".service")
+            && e.fields.get("unit_scope").is_none_or(|s| s == "system")
+            && self
+                .inventory
+                .as_ref()
+                .is_some_and(|i| i.timer_every_s(unit).is_some());
+        if !short_timer_service {
+            return false;
+        }
         let msg = after_unit(e.message.trim_end_matches(TRAILING), unit);
         let Ok(mut failed) = self.failed.lock() else {
             return false;
