@@ -11,8 +11,10 @@
 //
 // A stream can be dead and still say it is open (FT-1710). The server's
 // heartbeat is an SSE comment, which EventSource never hands to the page, so a
-// quiet stream is checked by replacing it: the new one must open. Whenever no
-// stream opens in time, `closed` is reported.
+// quiet stream is checked by replacing it: the new one must open. A refused
+// replacement is tried again before anything is said, because the server counts
+// the old stream against the session's limit for a while after it is closed.
+// Whenever no stream opens in time, `closed` is reported.
 
 import { parseShow } from './followAllowed';
 import type { ChangedNotice, ResyncNotice, ShowNotice } from './types';
@@ -46,6 +48,10 @@ const RETRY_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 const ANSWER_MS = 10_000;
 /** A stream that has said nothing for this long is replaced, to see that the server still answers. */
 const QUIET_MS = 60_000;
+/** How long a check of a quiet stream may take in all: longer than the server holds a closed stream's place (about 20 s). */
+const CHECK_MS = 30_000;
+/** The wait before a refused check is tried again. */
+const CHECK_RETRY_MS = 5_000;
 
 function parse<T>(data: string): T | null {
   try {
@@ -70,6 +76,8 @@ export function connectEvents(h: EventHandlers): () => void {
   let heard = 0;
   /** `closed` was reported and no stream has opened since. */
   let lost = false;
+  /** A quiet stream is being checked: opening it reloads nothing. */
+  let checking = false;
 
   const retry = () => {
     clearTimeout(timer);
@@ -81,27 +89,33 @@ export function connectEvents(h: EventHandlers): () => void {
   };
   const giveUp = () => {
     answered();
+    checking = false;
     lost = true;
     retry();
     h.closed();
   };
   // one deadline per outage: the browser's further tries do not move it
   const awaitAnswer = () => {
-    due ??= setTimeout(giveUp, ANSWER_MS);
+    due ??= setTimeout(giveUp, checking ? CHECK_MS : ANSWER_MS);
+  };
+  const check = () => {
+    checking = true;
+    open();
   };
   const alive = () => {
     heard = Date.now();
     clearTimeout(quiet);
     // a hidden tab is not checked: wake() does it when the tab is shown
     quiet = setTimeout(() => {
-      if (document.visibilityState === 'visible') open(true);
+      if (document.visibilityState === 'visible') check();
     }, QUIET_MS);
   };
 
-  /** `check`: it only replaces a quiet stream, so opening it reloads nothing. */
-  const open = (check = false) => {
+  const open = () => {
     clearTimeout(timer);
     clearTimeout(quiet);
+    // a new stream gets its whole time; the tries of one check share theirs
+    if (!checking) answered();
     const again = src !== null;
     src?.close();
     const s = new EventSource(`/events?after=${encodeURIComponent(lastId || '0')}`, {
@@ -132,14 +146,16 @@ export function connectEvents(h: EventHandlers): () => void {
       clearTimeout(timer);
       answered();
       alive();
-      h.opened?.(lost || (again && !check));
+      h.opened?.(lost || (again && !checking));
       lost = false;
+      checking = false;
     });
     s.addEventListener('error', () => {
       if (stopped) return;
       clearTimeout(quiet);
       // CONNECTING: the browser is retrying by itself. CLOSED: it gave up.
       if (s.readyState !== EventSource.CLOSED) awaitAnswer();
+      else if (checking) timer = setTimeout(open, CHECK_RETRY_MS);
       else giveUp();
     });
     awaitAnswer();
@@ -148,7 +164,7 @@ export function connectEvents(h: EventHandlers): () => void {
   const wake = () => {
     if (document.visibilityState !== 'visible' || stopped) return;
     if (!src || src.readyState !== EventSource.OPEN) open();
-    else if (Date.now() - heard >= ANSWER_MS) open(true);
+    else if (Date.now() - heard >= ANSWER_MS) check();
   };
 
   open();

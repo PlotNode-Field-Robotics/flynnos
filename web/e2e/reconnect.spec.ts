@@ -66,8 +66,9 @@ test('a screen whose code cannot be loaded says so and offers Reload', async ({ 
  */
 async function silentStreams(page: Page) {
   await page.addInitScript(() => {
-    const w = window as unknown as { __dead: boolean; __streams: { url: string; readyState: number }[] };
+    const w = window as unknown as { __dead: boolean; __refuse: number; __streams: { url: string; readyState: number }[] };
     w.__dead = false;
+    w.__refuse = 0;
     w.__streams = [];
     class SilentStream extends EventTarget {
       static readonly CONNECTING = 0;
@@ -77,7 +78,14 @@ async function silentStreams(page: Page) {
       constructor(readonly url: string) {
         super();
         w.__streams.push(this);
-        if (!w.__dead) {
+        if (w.__refuse > 0) {
+          // an answer that is not a stream (429): the browser gives up on it
+          w.__refuse -= 1;
+          queueMicrotask(() => {
+            this.readyState = 2;
+            this.dispatchEvent(new Event('error'));
+          });
+        } else if (!w.__dead) {
           queueMicrotask(() => {
             this.readyState = 1;
             this.dispatchEvent(new Event('open'));
@@ -120,10 +128,34 @@ test('a stream that is dead but still open shows the banner, and Home stops sayi
   await page.route(isSession, () => {});
   await page.clock.fastForward(61_000);
   await expect.poll(async () => (await streams(page)).length).toBe(2);
-  await page.clock.fastForward(11_000);
+  await page.clock.fastForward(31_000);
   await expect(banner(page)).toBeVisible();
   await expect(page.getByText('Not reachable', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('Answering', { exact: true })).toHaveCount(0);
+});
+
+test('a check that is refused once is tried again without any notice', async ({ page }) => {
+  await page.clock.install();
+  await silentStreams(page);
+  await openShell(page, '/');
+  await expect.poll(() => streams(page)).toEqual([1]);
+  await expect(page.getByText('Answering', { exact: true })).toBeVisible();
+  // remembers a notice that showed even for a moment
+  await page.evaluate(() => {
+    const w = window as unknown as { __refuse: number; __warned: boolean };
+    w.__warned = false;
+    new MutationObserver(() => {
+      if (/Reconnecting to the server|Not reachable/.test(document.body.textContent ?? '')) w.__warned = true;
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    w.__refuse = 1;
+  });
+  await page.clock.fastForward(61_000);
+  await expect.poll(() => streams(page)).toEqual([2, 2]);
+  await page.clock.fastForward(6_000);
+  await expect.poll(() => streams(page)).toEqual([2, 2, 1]);
+  await page.clock.fastForward(31_000);
+  expect(await page.evaluate(() => (window as unknown as { __warned: boolean }).__warned)).toBe(false);
+  await expect(page.getByText('Answering', { exact: true })).toBeVisible();
 });
 
 test('coming back to the app checks a stream that says it is open', async ({ page }) => {
@@ -135,7 +167,7 @@ test('coming back to the app checks a stream that says it is open', async ({ pag
   await page.clock.fastForward(11_000);
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await expect.poll(async () => (await streams(page)).length).toBe(2);
-  await page.clock.fastForward(11_000);
+  await page.clock.fastForward(31_000);
   await expect(banner(page)).toBeVisible();
 });
 
