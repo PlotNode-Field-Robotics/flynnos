@@ -86,7 +86,7 @@ const MAX_PROOFS: usize = 64;
 pub(crate) const MAX_SIGNED_OUT_CALLS: usize = 16;
 
 /// How long a signed-out call waits for a slot before it is answered 503.
-const SIGNED_OUT_WAIT_MS: u64 = 5000;
+const SIGNED_OUT_WAIT_MS: u64 = 25_000;
 
 #[derive(Debug)]
 pub enum AuthError {
