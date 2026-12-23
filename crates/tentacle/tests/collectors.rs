@@ -1222,6 +1222,245 @@ fn the_unified_log_tailer_resumes_in_the_rotated_file_after_a_restart() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Two rotations before the end of a file was reached (a flood, FT-1852):
+/// the file in between is in `.0` and is read before the current one.
+#[test]
+fn the_unified_log_tailer_reads_a_file_rotated_twice_past() {
+    use std::time::Duration;
+    for restart in [false, true] {
+        let d = tail_dir(if restart { "twice-down" } else { "twice" });
+        let f = d.join("oslog.ndjson");
+        let f0 = d.join("oslog.ndjson.0");
+        let cur = d.join("oslog.cursor");
+        let open = || oslog::Tailer::new(f.clone(), Some(cur.clone())).with_settle(Duration::ZERO);
+        let mut t = open();
+        append(&f, b"one\n");
+        assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
+        t.commit();
+        for line in [b"two\n".as_slice(), b"three\n"] {
+            std::fs::rename(&f, &f0).unwrap();
+            append(&f, line);
+        }
+        if restart {
+            t = open();
+        }
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.extend(t.pass().unwrap().lines);
+            t.commit();
+        }
+        assert_eq!(got, [b"two".to_vec(), b"three".to_vec()], "{restart}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A file that was removed, not rotated: an older `.0` is not read again.
+#[test]
+fn the_unified_log_tailer_never_reads_an_older_rotated_file() {
+    use std::time::Duration;
+    let d = tail_dir("older0");
+    let f = d.join("oslog.ndjson");
+    append(&d.join("oslog.ndjson.0"), b"old\n");
+    std::thread::sleep(Duration::from_millis(100));
+    let mut t =
+        oslog::Tailer::new(f.clone(), Some(d.join("oslog.cursor"))).with_settle(Duration::ZERO);
+    append(&f, b"one\n");
+    assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
+    t.commit();
+    std::fs::remove_file(&f).unwrap();
+    append(&f, b"new\n");
+    let mut got = Vec::new();
+    for _ in 0..5 {
+        got.extend(t.pass().unwrap().lines);
+        t.commit();
+    }
+    assert_eq!(got, [b"new".to_vec()]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---------- the predicate (FT-1852) ----------
+
+/// A log line as the predicate sees it: process, type, subsystem, message.
+type Line<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+/// The three kernel lines that filled the file (synthetic numbers), in both
+/// forms `log` gives the first one, then lines that must stay.
+fn predicate_lines() -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    const SID: &str = "SID: 0x0 task: <decode: mismatch for [%p] got [SCALAR private sz:0]> buffer: 0x0  buffer->fClientTask = 0x0 not found";
+    const SID_PRIVATE: &str =
+        "SID: 0x1f task: <private> buffer: 0x2a  buffer->fClientTask = 0x0 not found";
+    const QUIC: &str = "necp_request_quic_netstats: req quic stats, necp_client flow_registration flow_stats missing for pid 12 example curproc 13 other";
+    const SKYWALK: &str = "progress_indicators_for_interface - nstat get ifflags and progressdigest resulted in Skywalk error, ifflags=4";
+    let k = |m| ("kernel", "Error", "", m);
+    let dropped = vec![k(SID), k(SID_PRIVATE), k(QUIC), k(SKYWALK)];
+    let kept = vec![
+        // the same text at another level
+        ("kernel", "Fault", "", SID),
+        ("kernel", "Fault", "", QUIC),
+        // close to the shapes, but not them
+        k("SID: 0x0 task: <private> buffer: 0x0 is corrupt"),
+        k("SID: 0x0 I/O error on buffer->fClientTask = 0x0 not found"),
+        k("necp_request_quic_netstats: req quic stats failed"),
+        k("progress_indicators_for_interface - nstat get ifflags failed"),
+        k("disk0s2: I/O error."),
+        k("apfs_vfsop_sync: transaction failed, error 5"),
+        ("kernel", "Fault", "", "example driver fault"),
+        ("kernel", "Default", "", "panic(cpu 0 caller 0x0): example"),
+        ("fsck", "Default", "", "read: I/O error"),
+        ("kernel", "Error", "com.apple.apfs", "object map is damaged"),
+    ];
+    (dropped, kept)
+}
+
+/// `*` matches any run of characters; the whole text must match.
+fn like(text: &str, pattern: &str) -> bool {
+    match pattern.split_once('*') {
+        None => text == pattern,
+        Some((head, rest)) => text.strip_prefix(head).is_some_and(|t| {
+            (0..=t.len())
+                .filter(|&i| t.is_char_boundary(i))
+                .any(|i| like(&t[i..], rest))
+        }),
+    }
+}
+
+/// The part of NSPredicate the fixed predicate uses, so that what it takes
+/// is checked on any system (the Mac test below asks NSPredicate itself).
+struct Eval<'a> {
+    words: &'a [String],
+    at: usize,
+    line: Line<'a>,
+}
+
+impl Eval<'_> {
+    fn next(&mut self) -> String {
+        let w = self.words.get(self.at).cloned().unwrap_or_default();
+        self.at += 1;
+        w
+    }
+
+    fn peek(&self) -> &str {
+        self.words.get(self.at).map_or("", String::as_str)
+    }
+
+    fn or(&mut self) -> bool {
+        let mut v = self.and();
+        while self.peek() == "OR" {
+            self.next();
+            v |= self.and();
+        }
+        v
+    }
+
+    fn and(&mut self) -> bool {
+        let mut v = self.not();
+        while self.peek() == "AND" {
+            self.next();
+            v &= self.not();
+        }
+        v
+    }
+
+    fn not(&mut self) -> bool {
+        match self.next().as_str() {
+            "NOT" => !self.not(),
+            "(" => {
+                let v = self.or();
+                assert_eq!(self.next(), ")");
+                v
+            }
+            key => {
+                let (process, kind, subsystem, message) = self.line;
+                let have = match key {
+                    "process" => process,
+                    "messageType" => kind,
+                    "subsystem" => subsystem,
+                    "eventMessage" => message,
+                    other => panic!("unknown key {other}"),
+                };
+                let op = self.next();
+                let want = self.next();
+                let want = want.trim_matches('"');
+                match op.as_str() {
+                    "==" if key == "messageType" => have.eq_ignore_ascii_case(want),
+                    "==" => have == want,
+                    "CONTAINS[c]" => have.to_lowercase().contains(&want.to_lowercase()),
+                    "LIKE" => like(have, want),
+                    other => panic!("unknown operator {other}"),
+                }
+            }
+        }
+    }
+}
+
+fn takes(line: Line<'_>) -> bool {
+    let mut words = Vec::new();
+    let mut rest = oslog::PREDICATE.trim_start();
+    while !rest.is_empty() {
+        let end = match rest.as_bytes()[0] {
+            b'(' | b')' => 1,
+            b'"' => 2 + rest[1..].find('"').expect("a closed string"),
+            _ => rest.find([' ', ')']).unwrap_or(rest.len()),
+        };
+        words.push(rest[..end].to_string());
+        rest = rest[end..].trim_start();
+    }
+    let mut e = Eval {
+        words: &words,
+        at: 0,
+        line,
+    };
+    let v = e.or();
+    assert_eq!(e.at, words.len(), "the whole predicate was read");
+    v
+}
+
+#[test]
+fn the_predicate_leaves_out_the_three_flood_lines_and_keeps_real_errors() {
+    let (dropped, kept) = predicate_lines();
+    for l in dropped {
+        assert!(!takes(l), "{l:?}");
+    }
+    for l in kept {
+        assert!(takes(l), "{l:?}");
+    }
+}
+
+/// On a Mac: the same lines through Apple's own NSPredicate (by `osascript`,
+/// which every Mac has).
+#[cfg(target_os = "macos")]
+#[test]
+fn nspredicate_leaves_out_the_three_flood_lines_and_keeps_real_errors() {
+    const JS: &str = "ObjC.import('Foundation'); function run(a) { \
+        var p = $.NSPredicate.predicateWithFormatArgumentArray(a[0], $([])); \
+        return JSON.parse(a[1]).map(r => p.evaluateWithObject($(r)) ? '1' : '0').join(''); }";
+    let (dropped, kept) = predicate_lines();
+    let want = "0".repeat(dropped.len()) + &"1".repeat(kept.len());
+    // `log` reads a bare `error` as the level; NSPredicate alone reads a
+    // key, so each row holds those keys too.
+    let rows: Vec<_> = dropped
+        .iter()
+        .chain(&kept)
+        .map(|(process, kind, subsystem, message)| {
+            serde_json::json!({
+                "process": process, "messageType": kind, "subsystem": subsystem,
+                "eventMessage": message, "error": "Error", "fault": "Fault",
+            })
+        })
+        .collect();
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", JS, oslog::PREDICATE])
+        .arg(serde_json::Value::from(rows).to_string())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_unified_log_tailer_refuses_unsafe_paths() {

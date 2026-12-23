@@ -15,7 +15,7 @@ use crate::util::run_cmd;
 use kora_core::{Event, Severity, Source};
 
 use super::{Poll, cut};
-use crate::conditions::FIELD_MOUNT_KEY;
+use crate::conditions::{DISK_CLEAR_MARGIN_PCT, FIELD_MOUNT_KEY};
 use crate::util::Edge;
 
 /// One PSI line's averages.
@@ -525,6 +525,9 @@ pub const FIELD_ZFS_QUIET: &str = "tentacle.zfs_quiet";
 /// was cut short: a disk that is not in it may still be there. Taken off by
 /// the pipeline, never sent.
 pub const FIELD_LIST_CUT: &str = "tentacle.list_cut";
+/// The field on a pool's sample that must end no report: a read-only dataset
+/// is still nearly full. Taken off by the pipeline, never sent.
+pub const FIELD_DISK_HOLD: &str = "tentacle.disk_hold";
 /// Most datasets listed there.
 const QUIET_MAX: usize = 256;
 
@@ -540,6 +543,9 @@ enum Figures {
         pool: Zpool,
         /// Its datasets that are not sampled.
         quiet: String,
+        /// A read-only dataset left out of `fullest` is still at or over
+        /// the fill that ends a report: this sample ends none (FT-1857).
+        hold: bool,
         /// `(fill, free, mount point)` of the fullest of those and of the
         /// mount itself, when that is fuller than the pool.
         fullest: Option<(f64, u64, String)>,
@@ -656,11 +662,16 @@ impl Metrics {
             };
             // what a reader of the pool's report must still be told of
             let mut fullest: Option<(f64, u64, String)> = None;
+            let mut hold = false;
+            let close_below = self.disk_limit - DISK_CLEAR_MARGIN_PCT;
             let mut see = |i: usize, m: &Mount| {
-                if let Some((fill, avail)) = own[i]
-                    && !m.read_only
-                    && fill > fullest.as_ref().map_or(pool.used_pct(), |f| f.0)
-                {
+                let Some((fill, avail)) = own[i] else {
+                    return;
+                };
+                if m.read_only {
+                    // not reported, but not emptied either
+                    hold |= fill >= close_below && fill > pool.used_pct();
+                } else if fill > fullest.as_ref().map_or(pool.used_pct(), |f| f.0) {
                     fullest = Some((fill, avail, m.target.clone()));
                 }
             };
@@ -687,6 +698,7 @@ impl Metrics {
             let figures = Figures::Pool {
                 pool: pool.clone(),
                 quiet: quiet.join("\0"),
+                hold,
                 fullest,
             };
             all.push((first, figures));
@@ -735,8 +747,16 @@ impl Metrics {
             match figures {
                 Figures::Fs => {}
                 Figures::Quota => e = e.with_field("zfs", "dataset"),
-                Figures::Pool { quiet, fullest, .. } => {
+                Figures::Pool {
+                    quiet,
+                    hold,
+                    fullest,
+                    ..
+                } => {
                     e = e.with_field("zfs", "pool");
+                    if hold {
+                        e = e.with_field(FIELD_DISK_HOLD, "yes");
+                    }
                     if let Some((_, _, at)) = fullest.filter(|f| f.2 != m.target) {
                         e = e.with_field("fullest", cut(&at, 200));
                     }

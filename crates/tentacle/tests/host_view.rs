@@ -1126,6 +1126,63 @@ fn the_pools_report_follows_its_fullest_dataset_without_reopening() {
     assert!(said[0].contains("/tank is back under"), "{said:?}");
 }
 
+/// `quota=100G` on a pool's root, in a 1000G pool that is 40% full: the
+/// pool's own dataset holds nothing, `data` has used 98 of the 100.
+static HELD_USED: AtomicU64 = AtomicU64::new(98);
+
+fn quota_over_two(p: &Path) -> Result<FsStat, String> {
+    let data = HELD_USED.load(Ordering::Relaxed);
+    let used = if p.ends_with("data") { data } else { 0 };
+    let avail = 100 - data;
+    Ok(FsStat {
+        total: used + avail,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+/// `data` is the file system's own options (after ` - `), which is where
+/// read-only is read from.
+fn tank_and_data(data: &str) -> String {
+    format!(
+        "40 1 0:50 / /tank rw - zfs tank rw\n\
+         41 1 0:51 / /tank/data rw - zfs tank/data {data}\n"
+    )
+}
+
+#[test]
+fn a_full_dataset_set_read_only_keeps_the_report_open() {
+    let d = tmp("ro-later");
+    put(&d, "proc/self/mountinfo", &tank_and_data("rw"));
+    let mut m = metrics(&d, || Ok("tank\t1000\t400\t600\n".into()))
+        .with_statvfs(quota_over_two)
+        .with_disk_limit(90.0);
+    let mut p = pipeline_at_90();
+    let said = disk_reports(&mut m, &mut p, 0..4);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank nearly full: 98% used"), "{said:?}");
+    put(&d, "proc/self/mountinfo", &tank_and_data("ro"));
+    let (disks, _) = round(&mut m, 4);
+    assert_eq!(field(&disks[0], "used_pct"), "40", "{disks:?}");
+    let said = disk_reports(&mut m, &mut p, 4..12);
+    assert!(said.is_empty(), "{said:?}");
+    // room again, still read-only: now it ends
+    HELD_USED.store(10, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 12..16);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank is back under"), "{said:?}");
+    // full and read-only from the start: never reported
+    HELD_USED.store(98, Ordering::Relaxed);
+    let d = tmp("ro-start");
+    put(&d, "proc/self/mountinfo", &tank_and_data("ro"));
+    let mut m = metrics(&d, || Ok("tank\t1000\t400\t600\n".into()))
+        .with_statvfs(quota_over_two)
+        .with_disk_limit(90.0);
+    let said = disk_reports(&mut m, &mut pipeline_at_90(), 0..6);
+    assert!(said.is_empty(), "{said:?}");
+}
+
 #[test]
 fn a_check_is_not_answered_no_when_df_of_the_siblings_did_not_run() {
     let d = tmp("probe-hang");

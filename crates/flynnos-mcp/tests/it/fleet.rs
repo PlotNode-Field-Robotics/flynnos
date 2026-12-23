@@ -206,6 +206,7 @@ struct Node {
     off: bool,
     broken: bool,          // the new version never becomes healthy
     install_fails: bool,   // stops before tentacle.prev is refreshed
+    rw_fails: bool,        // a PiKVM that cannot make its root writable
     fail_after_prev: bool, // stops after tentacle.prev holds the old version
     drop_on_install: bool, // the binary is replaced, then the device goes off
     break_conn: bool,      // the connection breaks, nothing is changed
@@ -267,6 +268,7 @@ impl Node {
             off: false,
             broken: false,
             install_fails: false,
+            rw_fails: false,
             fail_after_prev: false,
             drop_on_install: false,
             break_conn: false,
@@ -596,6 +598,12 @@ impl Fx {
             let node = self.nodes.iter_mut().find(|x| x.id == dev.id).unwrap();
             if n.break_conn {
                 return Err(RunErr::Other("the connection broke".into()));
+            }
+            if n.rw_fails {
+                return fail(
+                    78,
+                    "rw failed (mount: /: must be superuser): the root was not made writable, nothing was changed",
+                );
             }
             if n.install_fails {
                 return fail(1, "curl: could not fetch");
@@ -1024,6 +1032,56 @@ fn a_broken_canary_is_rolled_back_ticketed_and_stops_the_rollout() {
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(r.refused.unwrap().contains("halted"));
     assert!(fx.log.is_empty());
+}
+
+/// FT-1860: one PiKVM that cannot switch its root does not block the rest,
+/// except as the canary.
+#[test]
+fn a_pikvm_that_cannot_go_rw_fails_alone() {
+    let mut nodes = fleet();
+    nodes[0].kind = "pikvm"; // NUC: not the canary, and others come after it
+    nodes[0].rw_fails = true;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("rw-fails");
+    for run in 0..2 {
+        fx.log.clear();
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let Outcome::Failed(why) = out(&r, "NUC") else {
+            panic!("{run}: {}", r.line())
+        };
+        assert!(why.contains("nothing was changed"), "{why}");
+        assert!(
+            matches!(out(&r, "KVM"), Outcome::Updated(_) | Outcome::Current),
+            "{run}: {}",
+            r.line()
+        );
+        assert!(!r.halted && r.failed() == 1 && r.exit_code() == 1);
+        assert!(st.halted(v(22)).is_none());
+        assert!(!rolled_back(&fx, "NUC"), "a rollback was sent");
+        let id = fx.nodes.iter().find(|n| n.name == "NUC").unwrap().id;
+        assert!(st.pending(id).is_none());
+    }
+    assert_eq!(fx.tickets.len(), 1, "one ticket for both runs");
+    assert!(fx.tickets[0].1.contains("goes on to the other devices"));
+}
+
+#[test]
+fn a_canary_that_cannot_go_rw_still_halts() {
+    let mut nodes = fleet();
+    nodes[1].kind = "pikvm"; // ARCADE, the canary
+    nodes[1].rw_fails = true;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("rw-canary");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert!(r.halted);
+    for n in ["NUC", "KVM"] {
+        assert!(matches!(out(&r, n), Outcome::NotTried(_)), "{}", r.line());
+    }
 }
 
 #[test]

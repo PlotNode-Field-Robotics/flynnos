@@ -2115,12 +2115,19 @@ fn mac_log_job_runs_only_apples_log_with_the_fixed_predicate_and_cap() {
     // writing only in root-owned folders.
     assert!(!s.contains("<key>UserName</key>"));
     assert!(DEFAULT_PATH.starts_with("/var/db/tentacle-oslog/"));
+    // newsyslog first, on the data file only and without a signal: a file
+    // that stopped `log` at the cap is rotated before the next one opens it
+    // (FT-1852).
     let cmd = format!(
-        "<string>umask 027; echo $$ &gt; {PID}; exec /usr/bin/log stream --style ndjson --level default --predicate \"$0\" &gt;&gt; {DEFAULT_PATH}</string>"
+        "<string>umask 027; /usr/sbin/newsyslog -s -f /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf {DEFAULT_PATH}; echo $$ &gt; {PID}; exec /usr/bin/log stream --style ndjson --level default --predicate \"$0\" &gt;&gt; {DEFAULT_PATH}</string>"
     );
     assert!(s.contains(&cmd), "the log command changed");
+    let xml = PREDICATE
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     assert!(
-        s.contains(&format!("<string>{PREDICATE}</string>")),
+        s.contains(&format!("<string>{xml}</string>")),
         "the plist's predicate is not collectors::oslog::PREDICATE"
     );
     assert!(s.contains(&format!(

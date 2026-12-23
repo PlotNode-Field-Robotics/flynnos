@@ -340,6 +340,9 @@ pub(super) struct Ctx<'a> {
     /// The last health check could not look (device or Kora did not answer):
     /// that says nothing about the device.
     pub(super) blind: bool,
+    /// This device failed with nothing changed on it, for a reason of its
+    /// own: the rollout goes on to the next one (never past the canary).
+    pub(super) goes_on: bool,
 }
 
 pub(super) fn clean(s: &str, max: usize) -> String {
@@ -543,6 +546,7 @@ pub fn run_once(
             window: false,
             unsure: false,
             blind: false,
+            goes_on: false,
         };
         // FT-1612: a device Kora just heard on the release is not contacted
         if current_by_heartbeat(&mut cx, d) {
@@ -556,7 +560,7 @@ pub fn run_once(
         work_over(&mut cx, d, &outcome);
         // a Mac that failed halts the Macs only (it wrote halted-mac itself)
         let is_mac = cx.mac;
-        let bad = matches!(outcome, Outcome::Failed(_)) && !is_mac;
+        let bad = matches!(outcome, Outcome::Failed(_)) && !is_mac && !cx.goes_on;
         let canary_blocked = i == 0 && !matches!(outcome, Outcome::Updated(_) | Outcome::Current);
         if bad {
             stop = Some(format!("{} failed; the rollout is halted", d.name));
@@ -878,6 +882,7 @@ fn settle_ha_pending(
             window: false,
             unsure: false,
             blind: false,
+            goes_on: false,
         };
         let outcome = ha_flow_with(&mut cx, d, true);
         work_over(&mut cx, d, &outcome);
@@ -1101,6 +1106,7 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         generation: None,
         made: None,
     };
+    let exit = res.as_ref().ok().map(|o| o.exit);
     // (why it failed, whether tentacle.prev now holds `have`)
     let (why, prev_saved) = match res {
         Err(RunErr::Off(m)) => {
@@ -1168,6 +1174,10 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         // so there is nothing to put back (and no old file to put over it)
         cx.state.clear_pending(&d.id);
         let note = "nothing was changed on the device; no rollback";
+        // a PiKVM that cannot make its root writable says nothing about the
+        // release (FT-1860); the canary still halts it
+        cx.goes_on =
+            exit == Some(script::RW_FAILED) && !d.name.eq_ignore_ascii_case(&cx.cfg.canary);
         ticket_failure(cx, d, &why, note);
         return Outcome::Failed(format!("{why}; {note}"));
     }
@@ -1426,6 +1436,7 @@ fn recover(
         window: false,
         unsure: false,
         blind: false,
+        goes_on: false,
     };
     let outcome = settle_pending(&mut cx, d, &p);
     work_over(&mut cx, d, &outcome);
@@ -1600,6 +1611,11 @@ pub(super) fn ticket_failure(cx: &mut Ctx, d: &Dev, why: &str, restore: &str) {
             "Only the Macs are halted on {v}: the Linux devices are not affected, and the updater will not try {v} on a Mac again by itself (delete halted-mac-{v} in its state folder to try again; a newer release is tried by itself).",
             v = cx.v.version
         )
+    } else if cx.goes_on {
+        format!(
+            "The rollout of {v} goes on to the other devices; this one is tried again each run. Check that `sudo -n rw` works on it.",
+            v = cx.v.version
+        )
     } else {
         format!(
             "The rollout of {v} is halted: no other device was changed after this one, and the updater will not try {v} again by itself (delete halted-{v} in its state folder to try again; a newer release is tried by itself).",
@@ -1620,7 +1636,12 @@ pub(super) fn ticket_failure(cx: &mut Ctx, d: &Dev, why: &str, restore: &str) {
         logs = clean(&logs, 3500).replace("```", "'''"),
     );
     let key = format!("tentacle-update-fail-{}-{}", cx.v.version, d.id);
-    let _ = cx.flynn.file_ticket(&key, &subject, &body);
+    if cx.goes_on {
+        // it fails again each run until it is mended: one ticket
+        ticket_once(cx, &key, &key, &subject, &body);
+    } else {
+        let _ = cx.flynn.file_ticket(&key, &subject, &body);
+    }
 }
 
 // ---- NixOS ----

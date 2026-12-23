@@ -89,7 +89,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.51
+v=0.3.52
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -383,12 +383,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.51-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.52-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.51-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.52-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 
@@ -520,6 +520,7 @@ existing `/etc/tentacle/tentacle.toml`, makes `/var/db/tentacle` (`_tentacle`,
 0700: key, spool, cursors) and loads two LaunchDaemons:
 
 - `org.flynnos.tentacle-oslog`, as root, runs only `/bin/sh -c 'umask 027;
+  /usr/sbin/newsyslog -s -f … oslog.ndjson;
   echo $$ > /var/db/tentacle-oslog/oslog.pid; exec /usr/bin/log stream
   … >> /var/db/tentacle-oslog/oslog.ndjson'`. Root writes only in root-owned
   places: `/var/db/tentacle-oslog` is root:_tentacle 0750 (the file
@@ -529,14 +530,25 @@ existing `/etc/tentacle/tentacle.toml`, makes `/var/db/tentacle` (`_tentacle`,
 - macOS's own newsyslog rotates it as root
   (`/etc/newsyslog.d/org.flynnos.tentacle-oslog.conf`): past 16 MiB it
   renames it to `oslog.ndjson.0`, makes a new file and stops `log` through
-  the pid file; launchd starts a new one. `SoftResourceLimits.FileSize`
-  (64 MiB) is a backstop until newsyslog runs (every 30 minutes).
+  the pid file; launchd starts a new one. macOS runs it only about once an
+  hour (26.5), so the job also runs it on the file at each start.
+- A flood can reach the job's `SoftResourceLimits.FileSize` (64 MiB) first.
+  `log` then stops, launchd starts the job again and it rotates the full
+  file, so new lines are read again within a minute. What was logged in
+  between is lost. If the file is rotated twice before the Tentacle reaches
+  its end, the Tentacle still reads `.0` before the new file; a third
+  rotation loses the middle one.
+- The predicate leaves out three kernel lines that filled the file within
+  minutes (FT-1852): `SID … fClientTask … not found`, the QUIC flow
+  statistics line and the Skywalk `ifflags` line. Other kernel errors,
+  faults, panics and I/O errors are kept.
 - `org.flynnos.tentacle`, as `_tentacle`, at background priority; its stderr
   is `/var/log/org.flynnos.tentacle.err`.
 
 It prints the device key's fingerprint to accept in Kora. Running it again
 with a new version upgrades (the key and config are kept; the log job is
-reloaded only if its plist changed). `sudo bash dist/macos/uninstall.sh`
+reloaded only if its plist changed; when the fleet updater goes back to the
+old program it also puts the old log job back). `sudo bash dist/macos/uninstall.sh`
 removes the jobs, the newsyslog entry and the binary and keeps the key;
 `--purge` also removes the config, key, spool, logs and the user. The
 `mac-install.yml` workflow (weekly and by hand) runs the whole install, the

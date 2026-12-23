@@ -116,6 +116,21 @@ pub struct Install<'a> {
     pub repo: &'a str,
 }
 
+/// PiKVM: make the root writable. `rw` and `ro` are plain scripts that
+/// remount, so they need root; the path is looked up here so that sudo's own
+/// PATH does not have to hold them. A failed switch stops the script, and
+/// [`PIKVM_RO`] says why.
+const PIKVM_RW: &str = r#"e=$(sudo -n "$(command -v rw)" 2>&1) || { rwfail=$(printf '%s\n' "$e" | { grep -v '^+' || true; } | tail -n 1); rwfail=${rwfail:-no reason given}; exit RW_EXIT; }"#;
+
+/// PiKVM: read-only again, on every exit (it goes in an EXIT trap). Its own
+/// output is dropped, and a failed `rw` is said after it, so that the reason
+/// is the last line the updater reads.
+const PIKVM_RO: &str = r#"sudo -n "$(command -v ro)" >/dev/null 2>&1 || { echo 'ro failed: run ro by hand' >&2; rofail='; ro failed too: run ro by hand'; }; [ -z "${rwfail-}" ] || echo "rw failed ($rwfail): the root was not made writable, nothing was changed${rofail-}" >&2"#;
+
+fn pikvm_rw() -> String {
+    PIKVM_RW.replace("RW_EXIT", &RW_FAILED.to_string())
+}
+
 fn fetch_and_check(i: &Install, ro_on_exit: bool) -> String {
     let v = i.version;
     let f = v.tarball(i.target);
@@ -127,11 +142,15 @@ fn fetch_and_check(i: &Install, ro_on_exit: bool) -> String {
         f
     );
     let cleanup = if ro_on_exit {
-        "rm -rf \"$W\" || true; ro || echo 'ro failed: run ro by hand' >&2"
+        format!("rm -rf \"$W\" || true; {PIKVM_RO}")
     } else {
-        "rm -rf \"$W\""
+        "rm -rf \"$W\"".to_owned()
     };
-    let rw = if ro_on_exit { "rw\n" } else { "" };
+    let rw = if ro_on_exit {
+        format!("{}\n", pikvm_rw())
+    } else {
+        String::new()
+    };
     format!(
         r#"set -euo pipefail
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -189,6 +208,10 @@ pub const PREV_SAVED: &str = "FLEET_PREV_SAVED";
 /// The install's own exit status for a download that did not go through (the
 /// network or the server, never a check of the file): nothing was changed.
 pub const DOWNLOAD_FAILED: i32 = 75;
+
+/// The install's (or rollback's) own exit status when a PiKVM's root could
+/// not be made writable: nothing was changed.
+pub const RW_FAILED: i32 = 78;
 
 /// Held by the install script for as long as it runs, so that a run that lost
 /// the connection can tell whether the install is over.
@@ -446,10 +469,14 @@ pub fn rollback(pikvm: bool, expect: Version) -> String {
 }
 
 fn rollback_in(root: &str, pikvm: bool, expect: Version) -> String {
-    let (rw, ro) = if pikvm {
-        ("rw\ntrap 'ro' EXIT\n", "")
+    // the trap first: `rw` may make one file system writable and then fail
+    let rw = if pikvm {
+        format!(
+            "ro_again() {{ {PIKVM_RO}; }}\ntrap ro_again EXIT\n{}\n",
+            pikvm_rw()
+        )
     } else {
-        ("", "")
+        String::new()
     };
     let planned = PLANNED_ROLLBACK;
     format!(
@@ -460,7 +487,7 @@ PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 {rw}{planned}{restore}sudo -n systemctl daemon-reload
 sudo -n systemctl reset-failed tentacle 2>/dev/null || true
 sudo -n systemctl restart tentacle
-{ro}"#,
+"#,
         restore = restore_previous(root, pikvm),
     )
 }
@@ -1034,13 +1061,13 @@ mod tests {
     fn pikvm_goes_rw_and_always_back_to_ro() {
         let s = install(&inst(), true);
         assert!(s.contains("trap cleanup EXIT"));
-        assert!(s.contains("ro || echo"));
+        assert!(s.contains("sudo -n \"$(command -v ro)\""));
         assert!(s.contains("--pikvm"));
-        let rw = s.find("\nrw\n").unwrap();
+        let rw = s.find(&pikvm_rw()).unwrap();
         let trap = s.find("trap cleanup EXIT").unwrap();
         assert!(trap < rw, "the ro trap is set before rw");
         let r = rollback(true, Version(0, 3, 21));
-        assert!(r.contains("rw\ntrap 'ro' EXIT"));
+        assert!(r.contains(&format!("trap ro_again EXIT\n{}\n", pikvm_rw())));
         assert!(!rollback(false, Version(0, 3, 21)).contains("rw"));
     }
 
@@ -1048,17 +1075,189 @@ mod tests {
     fn a_pikvm_goes_back_to_ro_even_when_cleaning_up_fails() {
         let s = install(&inst(), true);
         let cleanup = s.lines().find(|l| l.starts_with("cleanup() {")).unwrap();
+        let mark = std::env::temp_dir().join(format!("fleet-went-ro-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
         let run = format!(
-            "set -euo pipefail\nrm() {{ return 1; }}\nro() {{ echo went-ro; }}\nW=/nonexistent\n{cleanup}\ntrap cleanup EXIT\nfalse\n"
+            "set -euo pipefail\nsudo() {{ shift; \"$@\"; }}\nrm() {{ return 1; }}\nro() {{ : > '{}'; }}\nW=/nonexistent\n{cleanup}\ntrap cleanup EXIT\nfalse\n",
+            mark.display()
         );
         let o = std::process::Command::new("bash")
             .args(["-c", &run])
             .output()
             .unwrap();
-        assert!(
-            String::from_utf8_lossy(&o.stdout).contains("went-ro"),
-            "{o:?}"
+        assert!(mark.exists(), "{o:?}");
+        let _ = std::fs::remove_file(&mark);
+    }
+
+    /// A pretend PiKVM in a folder: `rw` and `ro` refuse unless they are run
+    /// through `sudo`, and `sudo` runs nothing else that is outside the
+    /// folder.
+    #[cfg(target_os = "linux")]
+    struct Pikvm(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Pikvm {
+        fn new(name: &str) -> Pikvm {
+            let d = std::env::temp_dir().join(format!("fleet-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            for p in [
+                "stubs",
+                "usr/local/bin",
+                "etc/tentacle",
+                "etc/systemd/system",
+            ] {
+                std::fs::create_dir_all(d.join(p)).unwrap();
+            }
+            let dir = d.to_string_lossy().into_owned();
+            let p = Pikvm(d);
+            p.stub(
+                "stubs/sudo",
+                &format!(
+                    r#"shift
+case "$1" in
+  */rw|*/ro) AS_ROOT=1 exec "$@" ;;
+  bash) echo installed >> '{dir}/log'; exit 0 ;;
+  systemctl) exit 0 ;;
+esac
+case "$*" in *'{dir}'*) exec "$@" ;; esac
+exit 0"#
+                ),
+            );
+            p.stub(
+                "stubs/rw",
+                &format!(
+                    r#"[ "${{AS_ROOT-}}" = 1 ] || {{ echo 'mount: /: must be superuser' >&2; exit 32; }}
+echo '+ mount -o remount,rw /' >&2
+[ ! -f '{dir}/rw-fails' ] || {{ echo 'mount: /: the disk says no' >&2; exit 32; }}
+echo rw > '{dir}/root-is'"#
+                ),
+            );
+            p.stub(
+                "stubs/ro",
+                &format!(
+                    r#"[ "${{AS_ROOT-}}" = 1 ] || {{ echo 'mount: /: must be superuser' >&2; exit 32; }}
+echo '+ mount -o remount,ro /' >&2
+echo ro > '{dir}/root-is'"#
+                ),
+            );
+            p.stub("stubs/curl", r#": > "$5""#);
+            p.stub(
+                "stubs/sha256sum",
+                &format!(r#"[ "$1" = -c ] || echo '{}  -'"#, inst().install_sh_sha),
+            );
+            p.stub(
+                "stubs/tar",
+                &format!(
+                    r#"mkdir -p "$2/tentacle-{}-{}/dist""#,
+                    inst().version,
+                    inst().target
+                ),
+            );
+            p
+        }
+
+        fn stub(&self, path: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let f = self.0.join(path);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.0.join(path)).unwrap_or_default()
+        }
+
+        fn run(&self, script: &str) -> std::process::Output {
+            let path = format!(
+                "{}:{}",
+                self.0.join("stubs").display(),
+                std::env::var("PATH").unwrap()
+            );
+            std::process::Command::new("bash")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env_remove("AS_ROOT")
+                .output()
+                .unwrap()
+        }
+
+        /// The install script, with the device's folders inside this one.
+        fn install(&self) -> std::process::Output {
+            let d = self.0.to_string_lossy();
+            std::fs::write(self.0.join("etc/tentacle/tentacle.toml"), "").unwrap();
+            let s = install(&inst(), true)
+                .replace("/etc/tentacle", &format!("{d}/etc/tentacle"))
+                .replace(
+                    "/usr/local/bin/tentacle",
+                    &format!("{d}/usr/local/bin/tentacle"),
+                )
+                .replace(INSTALL_LOCK, &format!("{d}/lock"));
+            self.run(&s)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn last_line(o: &std::process::Output) -> String {
+        String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    /// FT-1860: `rw` and `ro` need root on a PiKVM.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pikvm_install_switches_the_root_as_root_and_ends_read_only() {
+        let p = Pikvm::new("pikvm-install");
+        let o = p.install();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(p.read("log"), "installed\n");
+        assert_eq!(p.read("root-is"), "ro\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pikvm_whose_rw_fails_is_left_as_it_was_and_says_why() {
+        let p = Pikvm::new("pikvm-rw-fails");
+        p.stub("rw-fails", "");
+        let o = p.install();
+        assert_eq!(o.status.code(), Some(RW_FAILED), "{o:?}");
+        assert_eq!(p.read("log"), "", "nothing was installed");
+        assert!(!String::from_utf8_lossy(&o.stdout).contains(PREV_SAVED));
+        assert_eq!(p.read("root-is"), "ro\n");
+        assert_eq!(
+            last_line(&o),
+            "rw failed (mount: /: the disk says no): the root was not made writable, nothing was changed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pikvm_rollback_switches_the_root_as_root() {
+        for fails in [false, true] {
+            let p = Pikvm::new(&format!("pikvm-back-{fails}"));
+            p.stub("usr/local/bin/tentacle", "echo 'tentacle 0.3.22'");
+            p.stub("usr/local/bin/tentacle.prev", "echo 'tentacle 0.3.21'");
+            if fails {
+                p.stub("rw-fails", "");
+            }
+            let o = p.run(&rollback_in(
+                &p.0.to_string_lossy(),
+                true,
+                Version(0, 3, 21),
+            ));
+            assert_eq!(p.read("root-is"), "ro\n", "{o:?}");
+            let now = p.read("usr/local/bin/tentacle");
+            if fails {
+                assert_eq!(o.status.code(), Some(RW_FAILED), "{o:?}");
+                assert!(now.contains("0.3.22"), "{now}");
+                assert!(last_line(&o).contains("nothing was changed"), "{o:?}");
+            } else {
+                assert!(o.status.success(), "{o:?}");
+                assert!(now.contains("0.3.21"), "{now}");
+            }
+        }
     }
 
     #[test]
@@ -1081,7 +1280,7 @@ mod tests {
             assert!(r.contains("exit 6"));
             if pikvm {
                 assert!(
-                    guard < r.find("\nrw\n").unwrap(),
+                    guard < r.find(&pikvm_rw()).unwrap(),
                     "no rw for a refused rollback"
                 );
             }

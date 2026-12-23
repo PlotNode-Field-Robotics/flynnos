@@ -14,6 +14,8 @@
 //! - ARCADE is the canary first (the rollout order is unchanged);
 //! - a health check: the job is running, the program says the new version and
 //!   Kora has a fresh heartbeat from it;
+//! - the old log job file is kept as `tentacle-oslog.prev.plist`, and going
+//!   back puts it back and reloads that job (FT-1852);
 //! - the old program is kept as `tentacle.prev`. A failure is judged from the
 //!   Mac's real state (never from how far a script says it got): only when the
 //!   program really was switched, or the job is not running, is `tentacle.prev`
@@ -59,6 +61,8 @@ pub const EXIT_HASH: i32 = 69;
 /// The rollback script's refusals: no `tentacle.prev`, or not the expected one.
 pub const EXIT_NO_PREV: i32 = 70;
 pub const EXIT_PREV_WRONG: i32 = 71;
+/// The old program is back but the old log job did not load.
+pub const EXIT_LOG_JOB: i32 = 72;
 
 /// How long the Mac is held awake: the install (up to 20 minutes) plus the
 /// health wait, with room to spare.
@@ -270,6 +274,12 @@ if [ -x "$L/tentacle" ]; then
   sudo -n mv -f "$L/tentacle.prev.new" "$L/tentacle.prev"
   { echo FLEET_PREV_SAVED; } 2>/dev/null || true
 fi
+J=@DAEMONS@/org.flynnos.tentacle-oslog.plist
+if [ -f "$J" ]; then
+  sudo -n install -o root -g wheel -m 0644 "$J" "$L/tentacle-oslog.prev.plist"
+else
+  sudo -n rm -f "$L/tentacle-oslog.prev.plist"
+fi
 args=(--tarball "$S/$F" --sums "$S/SHA256SUMS" --attested-elsewhere --config "$ETC/tentacle.toml")
 [ ! -f "$ETC/kora.pub" ] || args+=(--kora-pub "$ETC/kora.pub")
 rc=0
@@ -291,6 +301,20 @@ if sudo -n launchctl print @JOB@ >/dev/null 2>&1; then
 else
   sudo -n launchctl enable @JOB@
   sudo -n launchctl bootstrap system @DAEMONS@/org.flynnos.tentacle.plist
+fi
+J=@DAEMONS@/org.flynnos.tentacle-oslog.plist
+P=$L/tentacle-oslog.prev.plist
+if [ -f "$P" ] && ! cmp -s "$P" "$J"; then
+  sudo -n install -o root -g wheel -m 0644 "$P" "$J" || refuse 72 'could not put the old log job back'
+  sudo -n launchctl bootout system/org.flynnos.tentacle-oslog >/dev/null 2>&1 || true
+  # bootout returns before the job is gone
+  n=0
+  while sudo -n launchctl print system/org.flynnos.tentacle-oslog >/dev/null 2>&1 && [ "$n" -lt 50 ]; do
+    sleep 0.2
+    n=$((n + 1))
+  done
+  sudo -n launchctl enable system/org.flynnos.tentacle-oslog || refuse 72 'could not enable the old log job'
+  sudo -n launchctl bootstrap system "$J" || refuse 72 'could not load the old log job'
 fi
 "#;
 
@@ -412,6 +436,7 @@ pub(super) fn restore(cx: &mut Ctx, d: &Dev, have: Version) -> String {
             let line = clean(o.stderr.lines().last().unwrap_or(""), 120);
             let why = match o.exit {
                 EXIT_NO_PREV | EXIT_PREV_WRONG => "nothing was overwritten",
+                EXIT_LOG_JOB => "the old program is back, the old log job is not",
                 _ => "the Mac may be left on the new program",
             };
             return format!("RESTORE FAILED (exit {}): {line}; {why}", o.exit);
@@ -1165,6 +1190,44 @@ exit 0
         let (rc, log) = run_sh(&w, &s, &[]);
         assert_eq!(rc, 0);
         assert_eq!(log.matches("pgrep").count(), 1);
+        done(w);
+    }
+
+    #[test]
+    fn the_old_log_job_is_saved_before_an_install_and_put_back_by_the_rollback() {
+        let w = world("logjob");
+        let job = w.root.join("daemons/org.flynnos.tentacle-oslog.plist");
+        let prev = w.root.join("lx/tentacle-oslog.prev.plist");
+        std::fs::write(&job, "old job").unwrap();
+        let (rc, log) = run_sh(&w, &install_with(&w.env, &inst()), &[]);
+        assert_eq!(rc, 0, "{log}");
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "old job");
+        // the installer put its own job there
+        std::fs::write(&job, "new job").unwrap();
+        let back = rollback_with(&w.env, Version(0, 3, 2));
+        let (rc, log) = run_sh(&w, &back, &[]);
+        assert_eq!(rc, 0, "{log}");
+        assert_eq!(std::fs::read_to_string(&job).unwrap(), "old job");
+        assert!(
+            log.contains("launchctl bootout system/org.flynnos.tentacle-oslog"),
+            "{log}"
+        );
+        assert!(log.contains("launchctl bootstrap system"), "{log}");
+        // the Tentacle's job is restarted before the log job is touched
+        let kick = log
+            .find("kickstart -k system/org.flynnos.tentacle")
+            .unwrap();
+        assert!(kick < log.find("bootout").unwrap(), "{log}");
+        // the same file: the log job is left running
+        let (rc, log) = run_sh(&w, &back, &[]);
+        assert_eq!(rc, 0, "{log}");
+        assert!(!log.contains("tentacle-oslog"), "{log}");
+        // no log job before an install: a stale copy is never put back
+        std::fs::remove_file(&job).unwrap();
+        let (rc, log) = run_sh(&w, &install_with(&w.env, &inst()), &[]);
+        assert_eq!(rc, 0, "{log}");
+        assert!(log.contains("rm -f") && log.contains("prev.plist"), "{log}");
+        assert!(!prev.exists(), "{log}");
         done(w);
     }
 

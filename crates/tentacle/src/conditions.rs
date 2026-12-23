@@ -202,8 +202,9 @@ pub struct DiskSample<'a> {
     /// Mounted read-only.
     pub read_only: bool,
     /// Figures that can show a disk is full but not that it has room: a ZFS
-    /// dataset whose pool could not be read. They only hold back the end of
-    /// a report that pool figures had a part in.
+    /// dataset whose pool could not be read, or a pool with a read-only
+    /// dataset that is still nearly full and is not in its figures. They only
+    /// hold back the end of a report that pool figures had a part in.
     pub partial: bool,
     /// Figures of a whole ZFS pool.
     pub pool: bool,
