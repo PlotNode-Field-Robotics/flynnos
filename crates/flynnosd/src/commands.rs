@@ -201,11 +201,13 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             Ok(0)
         }
         Command::Status => status(&context(cli)?),
-        Command::Export { file } => export(&context(cli)?, file),
+        Command::Export {
+            file,
+            despite_checkpoints,
+        } => export(&context(cli)?, file, *despite_checkpoints),
         Command::Import { file, sha256 } => import(&context(cli)?, file, sha256.as_deref()),
         Command::Grants(g) => crate::grants::run(&context(cli)?, g),
         Command::Secrets(s) => crate::secrets::run(&context(cli)?, s),
-        Command::Ca(c) => crate::secrets::run_ca(&context(cli)?, c),
         Command::Sextant(c) => crate::sextant::run(&context(cli)?, c),
         Command::Owner(o) => {
             crate::owner::run(&context_with_home(cli, crate::owner::sudo_home())?, o)
@@ -300,7 +302,11 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
             if let Some(w) = cert_warning(&body) {
                 println!("warning:  {w}");
             }
-            Ok(0)
+            let code = health_exit(&body);
+            if code == EXIT_READ_ONLY {
+                println!("warning:  the store is read-only: nothing can be saved");
+            }
+            Ok(code)
         }
         Err(e) => {
             println!(
@@ -309,6 +315,19 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
             );
             Ok(3)
         }
+    }
+}
+
+/// `status` exit code when the service answers but takes no writes.
+const EXIT_READ_ONLY: u8 = 4;
+
+/// The `status` exit code for a `/health` answer: read-only is not healthy
+/// (FT-1779); `ok` and `starting` are 0.
+fn health_exit(body: &str) -> u8 {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok();
+    match v.as_ref().and_then(|v| v.get("status")?.as_str()) {
+        Some("read_only") => EXIT_READ_ONLY,
+        _ => 0,
     }
 }
 
@@ -361,7 +380,17 @@ fn abs_parent_dir(p: &Path) -> &Path {
     p.parent().unwrap_or(Path::new("/"))
 }
 
-fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
+/// What to do when `export` refuses over the checkpoints.
+const CHECKPOINT_REMEDIES: &str = "\
+what to do:
+  - history or checkpoints damaged or deleted: restore the newest good backup
+  - new or just imported box: run `flynnosd sextant keygen` if it has no card key, move the
+    `checkpoints` folder out of the data dir (keep it), then restart the service: it signs a
+    new checkpoint within seconds
+  - to save what is here first: run export again with --despite-checkpoint-failure; that
+    archive is not vouched for, so keep it apart from the good ones";
+
+fn export(ctx: &Ctx, file: &Path, despite_checkpoints: bool) -> Result<u8, String> {
     logging::init(
         logging::Level::Info,
         logging::Format::Text,
@@ -391,7 +420,31 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
             data.display()
         ));
     }
-    match store::check(data).map_err(|e| e.to_string())? {
+    let checked = store::check(data).map_err(|e| e.to_string())?;
+    // A history cut short replays cleanly: only its checkpoints show it. With
+    // checkpoints but no store file at all, the whole history is gone.
+    if checked.is_some() || crate::custody::dir(data).exists() {
+        let ws = crate::verify::witnesses(data, &ctx.config.sextant.card_key);
+        let report = crate::verify::verify_history(data, &ws);
+        let problems = report.problems.join("\n  ");
+        // No flag gets past a history that is missing or does not replay.
+        if report.chain.is_none() {
+            return Err(format!(
+                "the history cannot be read, so nothing was exported:\n  {problems}"
+            ));
+        }
+        if !report.ok() {
+            if !despite_checkpoints {
+                return Err(format!(
+                    "the signed checkpoints do not vouch for this history, so nothing was exported:\n  {problems}\n{CHECKPOINT_REMEDIES}"
+                ));
+            }
+            eprintln!(
+                "WARNING: exporting despite checkpoint problems:\n  {problems}\nWARNING: this archive is NOT vouched for. Its history may be cut short or rewritten. Keep it apart from your good backups and do not replace one with it."
+            );
+        }
+    }
+    match checked {
         Some(s) => println!("store verified: {} records", s.records),
         None => println!("no DISC store file in the data dir yet"),
     }
@@ -542,6 +595,15 @@ mod tests {
     use super::*;
 
     const SYS: &str = "/etc/flynnos/flynnosd.toml";
+
+    /// FT-1779: a read-only store is not a healthy `status`.
+    #[test]
+    fn a_read_only_health_answer_fails_status() {
+        let body = r#"{"status":"read_only","reason":"a write failed","version":"1"}"#;
+        assert_eq!(health_exit(body), EXIT_READ_ONLY);
+        assert_eq!(health_exit(r#"{"status":"ok"}"#), 0);
+        assert_eq!(health_exit(r#"{"status":"starting"}"#), 0);
+    }
 
     #[test]
     fn cert_warning_speaks_only_when_something_is_wrong() {

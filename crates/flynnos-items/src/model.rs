@@ -125,6 +125,18 @@ pub fn rides_with(prev: &Event, next: &Event) -> bool {
     )
 }
 
+/// The item whose history a link record lands in: its source. A link record
+/// sits on its own stream, but the fold still lists it there, so it parts the
+/// two halves [`rides_with`] would otherwise join.
+pub(crate) fn link_source(ev: &Event) -> Option<u64> {
+    match ev {
+        Event::LinkAdded { link } | Event::LinkRemoved { link } => {
+            id_of_ref(&Ref::parse(link.from.as_deref()?).ok()?)
+        }
+        _ => None,
+    }
+}
+
 /// Stream number spaces, so an item's version counts only its own events.
 pub const CLAIM_BASE: u64 = 1 << 60;
 pub const COMMENT_BASE: u64 = 2 << 60;
@@ -599,6 +611,25 @@ impl View {
         } else {
             None
         }
+    }
+
+    /// Every item under `id`, at any depth, each once and never `id` itself.
+    /// It ends on a ledger that holds a parent loop too (FT-1583).
+    pub fn descendants(&self, id: u64) -> Vec<u64> {
+        let mut seen = BTreeSet::from([id]);
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(x) = stack.pop() {
+            if x != id {
+                out.push(x);
+            }
+            for c in self.children.get(&x).into_iter().flatten() {
+                if seen.insert(*c) {
+                    stack.push(*c);
+                }
+            }
+        }
+        out
     }
 
     /// The next number of `prefix` (1 for a prefix with no items yet).

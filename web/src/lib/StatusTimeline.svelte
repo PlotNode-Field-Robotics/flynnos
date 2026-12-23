@@ -4,6 +4,7 @@
   // draws what it is given; the page loads and refreshes the rows.
   import { sayWho } from './changes';
   import { ago } from './greeting';
+  import Linked from './Linked.svelte';
   import Markdown from './Markdown.svelte';
   import { itemHref, openItem } from './router.svelte';
   import { HEALTH_WORD, type StatusPage } from './statusUpdates';
@@ -21,8 +22,8 @@
         <span>{ago((page.now_ms - u.at_ms) / 1000)}</span>
         {#if u.health}<span class="health" data-health={u.health}>{HEALTH_WORD[u.health] ?? u.health}</span>{/if}
       </div>
-      <h3>{u.title ?? u.id}</h3>
-      {#if u.body}<Markdown source={u.body} />{/if}
+      <h3><Linked text={u.title ?? u.id} /></h3>
+      {#if u.body}<Markdown source={u.body} ids />{/if}
       {#if u.items.length}
         <ul class="about" aria-label="About">
           {#each u.items as i (i.id)}

@@ -16,6 +16,7 @@ Checkpoints and open loops shows where each project stands and what is still owe
 - **Read a checkpoint.** Each project shows its latest one: a summary, then Done, Decided, Next and Blocked lists for those that have lines. A line under it says its id, who wrote it, how long ago, and how many checkpoints the project has in all. A project with none says "No checkpoint has been written yet."
 - **Read the open loops.** Under "Open loops, oldest first", each shows its id, its text, "Open" and how long, and who owes it ("Owed by Flynn", "Owed by" an agent, or "No owner named"). A loop about a step or stage also has an "About" link to that item. If there are more than listed, it says "And N more, newer than these."
 - **Open a record.** The project name, the checkpoint id and every loop open that record's page.
+- **Follow what a loop names.** A ticket id, decision id or web address in a loop's text is a link of its own.
 - **Find the rest.** The last group, No project, holds the checkpoint and loops that name no project.
 - **Check how fresh it is.** A line says how many open loops there are and how long ago the page read them. It reads again every minute while you look, and when something changes.
 

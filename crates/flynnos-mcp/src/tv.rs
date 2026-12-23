@@ -11,7 +11,7 @@
 
 use crate::blobs::{ReadErr, base64_encode};
 use crate::core::{Core, Ident};
-use crate::reach::{is_screen, machine, ready_machines, system_of, text};
+use crate::reach::{is_screen, machine, ready_machines, text};
 use crate::result::{error, read_ok};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Machine;
@@ -156,24 +156,7 @@ where
                 &[],
             ));
         };
-        let Some(m) = self.store.read(|v, _| {
-            ready_machines(v).into_iter().find(|m| {
-                system_of(v, &m.id)
-                    .to_lowercase()
-                    .contains("home assistant")
-            })
-        }) else {
-            return Err(error(
-                "not_found",
-                "no ready device on the list runs Home Assistant (its system says so)",
-                json!({}),
-                &[],
-            ));
-        };
-        let open = match &self.ha_ports {
-            Some(ports) => Ha::open_on(&m.addresses, ports, key, limit),
-            None => Ha::open(&m.addresses, key, limit),
-        };
+        let (m, open) = self.ha_connect(key, limit)?;
         match open {
             Ok(h) => Ok((m, h)),
             Err(f) => Err(error(
@@ -663,25 +646,76 @@ where
                 &[],
             );
         }
-        // the same TV paired again: ARCADE holds its new key, its record stays
-        let listed = self.store.read(|v, _| {
-            v.items
+        // the same TV paired again: ARCADE holds its new key. A record that
+        // already says this stays; one that says something else is never
+        // changed here, a new one waits for Flynn's yes (RC-040)
+        let (current, ready, others) = self.store.read(|v, _| {
+            let same: Vec<&ItemState> = v
+                .items
                 .values()
-                .find(|it| {
+                .filter(|it| {
                     it.kind == flynnos_records::kinds::DEVICE
                         && it.closed.is_none()
                         && !it.voided
                         && text(it, "screen_pin") == pin
                 })
-                .map(|it| (machine(it).id, text(it, "state").to_owned()))
+                .collect();
+            let current = same
+                .iter()
+                .filter(|it| {
+                    let m = machine(it);
+                    text(it, "state") != "retired"
+                        && m.addresses
+                            .first()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(host))
+                        && m.port == tv::PORT
+                        && text(it, "ha_entity") == entity
+                })
+                .max_by_key(|it| text(it, "state") == "ready")
+                .map(|it| (machine(it).id, text(it, "state").to_owned()));
+            let ready = same
+                .iter()
+                .find(|it| text(it, "state") == "ready")
+                .map(|it| (machine(it).id, text(it, "name").to_owned()));
+            // waiting records that say something else stay; the new one
+            // names them
+            let others: Vec<String> = same
+                .iter()
+                .filter(|it| !matches!(text(it, "state"), "ready" | "retired"))
+                .map(|it| machine(it).id)
+                .collect();
+            (current, ready, others)
         });
-        if let Some((id, state)) = listed {
+        if let Some((id, state)) = current {
             return read_ok(json!({"paired": name, "again": id, "state": state,
                 "next": "it was on the list already: ARCADE now holds its new key, and its record is unchanged"}));
         }
-        let op = json!({"op": "create", "kind": "device", "fields": {
-            "name": name, "reach": "screen", "job": "a screen for the tv tool",
-            "addresses": [host], "port": tv::PORT, "screen_pin": pin, "ha_entity": entity}});
+        let mut fields = json!({"name": name, "reach": "screen", "job": "a screen for the tv tool",
+            "addresses": [host], "port": tv::PORT, "screen_pin": pin, "ha_entity": entity});
+        if let Some((_, old_name)) = &ready {
+            // the same name, so the Portal offers it as that screen set up
+            // again; no job, so that screen keeps its own
+            fields["name"] = json!(old_name);
+            if let Some(f) = fields.as_object_mut() {
+                f.remove("job");
+            }
+        }
+        let mut notes = Vec::new();
+        if !others.is_empty() {
+            notes.push(format!(
+                "{} also waits with this screen's certificate, but another address or player. Check the address before approving.",
+                others.join(", ")
+            ));
+        }
+        if let Some((id, _)) = &ready {
+            notes.push(format!(
+                "{id} has this screen's certificate, with another address or player. Check the address before approving; the same screen: approve this one as {id} set up again."
+            ));
+        }
+        if !notes.is_empty() {
+            fields["notes"] = json!(notes.join(" "));
+        }
+        let op = json!({"op": "create", "kind": "device", "fields": fields});
         let p = self.principal(actor);
         let made = self
             .tron
@@ -705,10 +739,15 @@ where
                 &[],
             );
         }
-        read_ok(
-            json!({"paired": name, "state": "waiting", "screen_pin": pin,
-            "next": "Flynn approves it on the Portal's Devices page; until then nothing is shown on it"}),
-        )
+        let mut o = json!({"paired": name, "state": "waiting", "screen_pin": pin,
+            "next": "Flynn approves it on the Portal's Devices page; until then nothing is shown on it"});
+        if let Some((id, _)) = &ready {
+            o["replaces"] = json!(id);
+            o["next"] = json!(format!(
+                "{id} is unchanged and a new record waits: Flynn approves it on the Portal's Devices page as {id} set up again"
+            ));
+        }
+        read_ok(o)
     }
 }
 

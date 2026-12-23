@@ -17,12 +17,13 @@ for i in $(seq 1 "$rounds"); do
   /opt/bin/soak run 600 "$D/run" "$i" >"$D/run.out" 2>&1 &
   pid=$!
   # 0.4 to 2.0 seconds: past start-up, inside the write loop.
-  sleep "0.$(( (RANDOM % 17) + 4 ))" 2>/dev/null || sleep 1
+  ms=$((RANDOM % 1601 + 400))
+  sleep "$((ms / 1000)).$(printf %03d $((ms % 1000)))"
   kill -9 "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   out=$(/opt/bin/soak verify "$D/run/soak.seg" 2>&1)
   rc=$?
-  echo "round $i: killed pid, verify rc=$rc: $out"
+  echo "round $i: killed after ${ms} ms, verify rc=$rc: $out"
   [ "$rc" -eq 0 ] || bad=$((bad + 1))
 done
 echo "kill9: $rounds rounds, $bad failed verifications"

@@ -2,6 +2,7 @@
 // starts "unknown" and changes only when the server (or the network) answers.
 
 import { ApiFailure, BUILD_ID, getBuild, getJson } from './api';
+import { clearHomeZone, setHomeZone } from './zone';
 
 export type Reach = 'unknown' | 'up' | 'down';
 export type Auth = 'checking' | 'signed_out' | 'signed_in' | 'unreachable';
@@ -41,19 +42,22 @@ export async function checkBuild() {
 /**
  * Is anyone signed in? The security page's list is the cheapest route that
  * needs a session: 200 signed in, 401 not. 401 is a normal answer; anything
- * else is not.
+ * else is not, and only a 401 ends a session: a signed-in app stays signed in
+ * (and mounted, with what was typed) while the server cannot be asked.
  */
 export async function checkSession() {
   try {
-    await getJson('/auth/security');
+    const s = await getJson<{ time_zone?: unknown }>('/auth/security');
+    setHomeZone(s?.time_zone);
     status.auth = 'signed_in';
     status.reach = 'up';
   } catch (e) {
     if (e instanceof ApiFailure && e.status === 401) {
       status.auth = 'signed_out';
       status.reach = 'up';
+      clearHomeZone();
     } else {
-      status.auth = 'unreachable';
+      if (status.auth !== 'signed_in') status.auth = 'unreachable';
       status.reach = 'down';
     }
   }

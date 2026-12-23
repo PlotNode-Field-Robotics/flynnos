@@ -168,7 +168,12 @@ impl Hub {
                 notices: r
                     .buf
                     .iter()
-                    .filter(|e| e.notice.seq > l)
+                    // an approval notice carries the head it was raised at,
+                    // not a new seq: a client already at that head may have
+                    // missed it, so it is sent again (FT-1476)
+                    .filter(|e| {
+                        e.notice.seq > l || (e.notice.seq == l && e.notice.kind == "approval")
+                    })
                     .map(|e| e.notice.clone())
                     .collect(),
             },
@@ -250,6 +255,18 @@ mod tests {
         // caught up: nothing to replay
         let (b, _rx, _) = h.subscribe(Some(15));
         assert_eq!(b, Backlog::default());
+    }
+
+    #[test]
+    fn an_approval_raised_at_the_clients_own_seq_is_replayed() {
+        let h = Hub::new(3);
+        h.publish("ledger", "", 5);
+        h.publish("approval", "", h.head());
+        // the client saw seq 5, then dropped before the approval notice
+        let (b, _rx, _) = h.subscribe(Some(5));
+        assert_eq!(b.resync, None);
+        let kinds: Vec<&str> = b.notices.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["approval"]);
     }
 
     #[test]

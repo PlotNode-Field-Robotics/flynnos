@@ -9,7 +9,7 @@
   // Nothing here rewrites anyone's words: the only change made without the
   // editor is a tick box, flipped by Flynn himself, and that changes only the
   // box (RL-18). Nothing is made up: an empty list says why (RL-16).
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import ItemSearch from '../lib/ItemSearch.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import { ApiFailure } from '../lib/api';
@@ -34,7 +34,8 @@
     type NoteRow,
     type Who,
   } from '../lib/notes';
-  import { hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
+  import { guardLeave, hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
+  import { status } from '../lib/status.svelte';
   import { failText, tagsOf } from '../lib/ticketEdit';
   import { addAll, pick } from '../lib/upload';
 
@@ -50,6 +51,8 @@
   let one = $state<Note | null>(null);
   let oneState = $state<'none' | 'loading' | 'ok' | 'missing' | 'failed'>('none');
   let oneReload = $state(0);
+  /** Why the note on screen could not be read again. */
+  let stale = $state('');
 
   /** What the person is doing on the right: reading, editing, or writing a new note. */
   let mode = $state<'read' | 'edit' | 'new'>('read');
@@ -58,6 +61,14 @@
   let busy = $state(false);
   let said = $state('');
   let problem = $state('');
+  /** Why the draft in the editor is not saved; stays until a save works or the draft is left. */
+  let unsaved = $state('');
+  /** The text and tags the editor started from: what a save is compared with. */
+  let base = $state<{ body: string; tags: string[] } | null>(null);
+  /** Counts the drafts started: a save that answers late touches only its own. */
+  let draftNo = 0;
+  /** The tags a new note's editor started with. */
+  let newTags = '';
   let linking = $state(false);
   /** The tick line being made into a ticket (FT-866), with the subject being typed. */
   let making = $state<{ note: string; line: number; raw: string; subject: string } | null>(null);
@@ -94,19 +105,43 @@
       oneState = 'none';
       return;
     }
-    if (one?.id !== id) oneState = 'loading';
+    // untracked: the answer below sets `one`, which must not ask again
+    if (untrack(() => one?.id) !== id) oneState = 'loading';
     const ctl = new AbortController();
     void getNote(id, ctl.signal).then(
       (n) => {
         one = n;
         oneState = 'ok';
+        stale = '';
       },
       (e: unknown) => {
         if (ctl.signal.aborted) return;
-        oneState = e instanceof ApiFailure && e.status === 404 ? 'missing' : 'failed';
+        const gone = e instanceof ApiFailure && e.status === 404;
+        const onScreen = one?.id === id;
+        // a re-read never takes a held draft off the screen, not even for a deleted note
+        if (gone && !(onScreen && dirty)) oneState = 'missing';
+        else if (onScreen) {
+          oneState = 'ok';
+          stale = gone ? 'This note no longer exists on the server. Copy any text you want to keep.' : 'This note could not be read again just now.';
+        } else oneState = 'failed';
       },
     );
     return () => ctl.abort();
+  });
+
+  // someone else may have changed the open note: read it again on a live change
+  // and when the tab comes back. Only `one` is read anew, never the draft; an
+  // editor whose note moved shows both texts (changedElsewhere).
+  function reread() {
+    // a save on its way reads it again itself
+    if (!busy && route.id) oneReload += 1;
+  }
+  let seenSeq = status.lastSeq;
+  $effect(() => {
+    const seq = status.lastSeq;
+    if (seq === seenSeq) return;
+    seenSeq = seq;
+    untrack(reread);
   });
 
   // a different note opened: leave the editor and the messages behind
@@ -119,7 +154,55 @@
     linking = false;
     said = '';
     problem = '';
+    unsaved = '';
+    stale = '';
   });
+
+  const sameTags = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
+
+  /** Something is typed that no save has kept. */
+  const dirty = $derived(
+    mode === 'new'
+      ? draftBody.trim() !== '' || draftTags !== newTags
+      : mode === 'edit' && base !== null && (draftBody !== base.body || !sameTags(tagsOf(draftTags), base.tags)),
+  );
+
+  // any way out of the screen (the router asks: Back, Search, the palette) and
+  // closing or reloading the tab (and the top bar's "?") ask first
+  $effect(() => {
+    if (!dirty) return;
+    // read again when asked: the draft may just have been given up
+    const onLeave = (e: BeforeUnloadEvent) => {
+      if (dirty) e.preventDefault();
+    };
+    addEventListener('beforeunload', onLeave);
+    const unguard = guardLeave(mayDrop);
+    return () => {
+      removeEventListener('beforeunload', onLeave);
+      unguard();
+    };
+  });
+
+  /** May the editor be left? Asks when that would lose something typed. */
+  function mayDrop(): boolean {
+    if (!dirty) return true;
+    if (!confirm('Discard what you typed? It is not saved.')) return false;
+    mode = 'read';
+    return true;
+  }
+
+  /** A link that leaves the draft (another note, a menu entry) asks before it is followed. */
+  function guardLinks(e: MouseEvent) {
+    if (!dirty || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>('a[href]') : null;
+    if (!a || a.target === '_blank' || a.origin !== location.origin) return;
+    // the note being edited, opened again, loses nothing
+    if (mode === 'edit' && a.pathname + a.search === location.pathname + location.search) return;
+    if (!mayDrop()) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
 
   // the Link to search reads the copy of the index on this device
   $effect(() => {
@@ -166,11 +249,12 @@
       refresh();
       return true;
     } catch (e) {
+      // with no answer there is nothing new to read, and a re-read would fail too
+      if (e instanceof ApiFailure) refresh();
       problem =
         e instanceof ApiFailure && e.code === 'conflict'
           ? 'This note was changed somewhere else. Nothing was saved. It is shown again as it is now.'
           : failText(e);
-      refresh();
       return false;
     } finally {
       busy = false;
@@ -178,11 +262,15 @@
   }
 
   function startNew() {
+    if (!mayDrop()) return;
     mode = 'new';
+    draftNo += 1;
     draftBody = '';
     draftTags = tag;
+    newTags = tag;
     said = '';
     problem = '';
+    unsaved = '';
     if (route.id) navigate('notes');
   }
 
@@ -192,34 +280,74 @@
       problem = 'Write something first.';
       return;
     }
+    const mine = draftNo;
+    const sent = { body: draftBody, tags: tagsOf(draftTags) };
+    const sentTags = draftTags;
     let made = '';
     const ok = await act(async () => {
-      made = await createNote(draftBody, tagsOf(draftTags), null);
+      made = await createNote(sent.body, sent.tags, null);
     }, 'Saved.');
-    if (ok && made) {
-      mode = 'read';
-      navigate('notes', null, made);
+    // left, or another draft begun, while the answer was on its way: not ours to touch
+    if (draftNo !== mine || mode !== 'new') return;
+    if (!ok || !made) return keepUnsaved();
+    const more = draftBody !== sent.body || draftTags !== sentTags;
+    mode = 'read';
+    unsaved = '';
+    // the draft goes on as an edit of the made note, so opening it keeps the editor
+    if (more) shownId = made;
+    navigate('notes', null, made);
+    if (more) {
+      mode = 'edit';
+      base = sent;
+      said = SAVED_SOME;
     }
   }
 
+  const SAVED_SOME = 'Saved. What you typed since is not saved yet.';
+
   function startEdit(n: Note) {
     mode = 'edit';
+    draftNo += 1;
     draftBody = n.body;
     draftTags = n.tags.join(', ');
+    base = { body: n.body, tags: [...n.tags] };
     said = '';
+    problem = '';
+    unsaved = '';
+  }
+
+  /** A failed save's words stay by the editor. */
+  function keepUnsaved() {
+    // left while the save was on its way: the words stay where they show
+    if (mode === 'read') return;
+    unsaved = problem;
     problem = '';
   }
 
+  /** The note is no longer what the editor started from: a save would write over the other change. */
+  const changedElsewhere = (n: Note) => base !== null && (n.body !== base.body || !sameTags(n.tags, base.tags));
+
+  /** After a change elsewhere: keep the draft (the next Save replaces the other), or take the other. */
+  function resolve(n: Note, keep: 'mine' | 'theirs') {
+    base = { body: n.body, tags: [...n.tags] };
+    if (keep === 'theirs') {
+      draftBody = n.body;
+      draftTags = n.tags.join(', ');
+    }
+    unsaved = '';
+  }
+
   async function saveEdit(n: Note) {
+    if (!base || changedElsewhere(n)) return;
     if (!draftBody.trim()) {
       problem = 'A note cannot be empty. Archive it instead.';
       return;
     }
     const set: Record<string, unknown> = {};
-    if (draftBody !== n.body) set.body = draftBody;
+    if (draftBody !== base.body) set.body = draftBody;
     const tags = tagsOf(draftTags);
     const unset: string[] = [];
-    if (JSON.stringify(tags) !== JSON.stringify(n.tags)) {
+    if (!sameTags(tags, base.tags)) {
       if (tags.length > 0) set.tags = tags;
       else unset.push('tags');
     }
@@ -227,11 +355,26 @@
       mode = 'read';
       return;
     }
-    if (await act(() => updateNote(n.id, n.v, set, unset), 'Saved.')) mode = 'read';
+    const mine = draftNo;
+    const sent = { body: draftBody, tags };
+    const sentTags = draftTags;
+    const ok = await act(() => updateNote(n.id, n.v, set, unset), 'Saved.');
+    // another note, or another draft, is on screen by now: not ours to touch
+    if (draftNo !== mine || route.id !== n.id) return;
+    if (!ok) return keepUnsaved();
+    unsaved = '';
+    if (draftBody === sent.body && draftTags === sentTags) mode = 'read';
+    else if (mode === 'edit') {
+      // typed since Save: the editor stays, now compared with what was saved
+      base = sent;
+      if (one?.v === n.v) one = { ...n, ...sent };
+      said = SAVED_SOME;
+    }
   }
 
-  function tick(n: Note, line: number) {
-    void act(() => updateNote(n.id, n.v, { body: flipTick(n.body, line) }), '');
+  async function tick(n: Note, line: number, box: HTMLInputElement) {
+    const before = !box.checked;
+    if (!(await act(() => updateNote(n.id, n.v, { body: flipTick(n.body, line) }), ''))) box.checked = before;
   }
 
   function startTicket(note: string, line: number, raw: string, text: string) {
@@ -292,6 +435,9 @@
 
   const IMAGE = /^image\/(png|jpeg|gif|webp)$/;
 </script>
+
+<svelte:window onclickcapture={guardLinks} />
+<svelte:document onvisibilitychange={() => document.visibilityState === 'visible' && reread()} />
 
 {#snippet who_chip(n: NoteRow)}
   <span class="by" class:agent={!n.mine}>{byWords(n)}</span>
@@ -368,7 +514,7 @@
 
   <section class="pane" aria-label="The open note">
     {#if mode === 'new'}
-      <button class="back btn btn-quiet" type="button" onclick={() => (mode = 'read')}>Back to the list</button>
+      <button class="back btn btn-quiet" type="button" onclick={() => mayDrop() && (mode = 'read')}>Back to the list</button>
       <h2 class="ntitle">New note</h2>
       <p class="dim">The first line is its title. Start a line with <code>- [ ]</code> for a tick box.</p>
       <label class="field">
@@ -384,6 +530,7 @@
         <button class="btn btn-primary" type="button" disabled={busy} onclick={saveNew}>Save</button>
         <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (mode = 'read')}>Cancel</button>
       </div>
+      {#if unsaved}<p class="problem" role="alert">{unsaved}</p>{/if}
       {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
     {:else if !route.id}
       <p class="dim hint">Pick a note to read it here, or start a new one.</p>
@@ -442,10 +589,23 @@
             <span>Tags, with commas between</span>
             <input type="text" bind:value={draftTags} maxlength="400" autocomplete="off" />
           </label>
+          {#if changedElsewhere(n)}
+            <section class="theirs" aria-labelledby="theirs-h">
+              <h3 id="theirs-h">The note as it is now</h3>
+              <pre>{n.body}</pre>
+              <p class="dim">Tags: {n.tags.join(', ') || 'none'}</p>
+              <p>Yours is in the box above. Keep mine, then Save, writes it over this one.</p>
+              <div class="actions">
+                <button class="btn" type="button" disabled={busy} onclick={() => resolve(n, 'mine')}>Keep mine</button>
+                <button class="btn" type="button" disabled={busy} onclick={() => resolve(n, 'theirs')}>Keep theirs</button>
+              </div>
+            </section>
+          {/if}
           <div class="actions">
-            <button class="btn btn-primary" type="button" disabled={busy} onclick={() => saveEdit(n)}>Save</button>
-            <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (mode = 'read')}>Cancel</button>
+            <button class="btn btn-primary" type="button" disabled={busy || changedElsewhere(n)} onclick={() => saveEdit(n)}>Save</button>
+            <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => ((mode = 'read'), (unsaved = ''))}>Cancel</button>
           </div>
+          {#if unsaved}<p class="problem" role="alert">{unsaved}</p>{/if}
         {:else}
           <div class="body" class:agentbody={!n.mine}>
             {#each pieces(n.body) as p, i (i)}
@@ -455,7 +615,7 @@
                 {@const made = sparkedFor(n.sparked, p.raw)}
                 <div class="tickline">
                   <label class="tick" class:done={p.done}>
-                    <input type="checkbox" checked={p.done} disabled={busy} onchange={() => tick(n, p.line)} />
+                    <input type="checkbox" checked={p.done} disabled={busy} onchange={(e) => tick(n, p.line, e.currentTarget)} />
                     <span>{p.text}</span>
                   </label>
                   {#if made}
@@ -533,6 +693,7 @@
             <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => setFlag(n, 'archived', !n.archived)}>{n.archived ? 'Unarchive' : 'Archive'}</button>
           </div>
         {/if}
+        {#if stale}<p class="problem" role="status">{stale}</p>{/if}
         {#if said}<p class="said" role="status">{said}</p>{/if}
         {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
       {/if}
@@ -991,6 +1152,23 @@
     border-radius: var(--radius);
     padding: var(--sp-5);
     color: var(--text-dim);
+  }
+
+  .theirs {
+    padding: var(--sp-3);
+    border: 1px dashed var(--down);
+    border-radius: var(--radius-s);
+  }
+
+  .theirs h3 {
+    margin: 0;
+    font-size: var(--fs-s);
+  }
+
+  .theirs pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: inherit;
   }
 
   .said {

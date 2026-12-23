@@ -16,7 +16,8 @@ use crate::canon::hash_value;
 use crate::model::{Actor, FieldMap, ItemState, Link, View, id_of_ref, ref_of_id};
 use crate::query::{State, Where};
 use crate::schema::{
-    FieldType, KindSpec, Problem, Schema, Warning, check_value, similarity, validate_fields,
+    FieldType, KindSpec, Problem, Schema, Warning, check_value, overlap, similarity,
+    validate_fields,
 };
 use flynnos_links::check::Extras;
 use flynnos_links::{Change, LinkExtra, LinkTable, Namespaces, Ref as LRef};
@@ -1474,24 +1475,16 @@ impl<'a> Parser<'a> {
         }
         if picked.len() > MAX_TARGETS {
             // FT-972: a where has no limit or cursor, so hand back the split
-            // itself: the same where with ids, one per op of at most 200
+            // itself: the same where with ids, one per op of at most 200 (a
+            // close or reopen may write two records an item, FT-1503)
+            let size = if ["close", "reopen"].contains(&name) {
+                crate::size::MAX_PLAN_RECORDS / 2
+            } else {
+                MAX_TARGETS
+            };
             let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
-                picked
-                    .chunks(MAX_TARGETS)
-                    .map(|c| {
-                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
-                        // the ids are the exact selection: a filter on id
-                        // beside them is refused, so it goes
-                        if let Some(Value::Object(f)) = w.get_mut("filter") {
-                            f.remove("id");
-                        }
-                        w.insert(
-                            "ids".into(),
-                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
-                        );
-                        Value::Object(w)
-                    })
-                    .collect()
+                let ids: Vec<String> = picked.iter().map(|p| p.1.clone()).collect();
+                crate::size::split_where(&o["where"], &ids, size)
             } else {
                 Vec::new()
             };
@@ -1499,7 +1492,7 @@ impl<'a> Parser<'a> {
                 "narrow the where, or split the work into several plans".to_owned()
             } else {
                 format!(
-                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {size}",
                     split.len()
                 )
             };
@@ -3331,6 +3324,16 @@ fn op_handle(op: &Op) -> Option<&str> {
 
 // ------------------------------------------------------------- simulation
 
+/// What a batch last wrote into an item's history, as far as the FT-1063
+/// pairing cares ([`crate::model::rides_with`], over effects).
+#[derive(Clone, Copy)]
+enum Half {
+    Patch,
+    Close,
+    Reopen,
+    Other,
+}
+
 struct Sim<'a> {
     schema: &'a dyn Schema,
     view: &'a View,
@@ -3378,6 +3381,12 @@ struct Sim<'a> {
     /// links removed by id, type and target so far (FT-971): the same one
     /// twice is one unlink with a warning, not a refusal
     unlinked_pairs: BTreeSet<(u64, String, u64)>,
+    /// for each link effect (by index), the existing item whose history gets
+    /// the record; a new item's is not kept (it has no version to hint)
+    link_src: BTreeMap<usize, u64>,
+    /// per kind, the open items' subjects as word sets, built at the first
+    /// create of that kind: the view does not change during a plan
+    open_words: BTreeMap<String, Vec<(u64, BTreeSet<String>)>>,
     /// stale ops planned again on the head
     replanned: Vec<Replanned>,
     /// the caller is the owner (TRON's verified principal, never the ops)
@@ -3583,7 +3592,18 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The parent as this plan leaves it so far. `cur` cannot hold a new
+    /// item as a parent, so a move made earlier in the plan answers first
+    /// (FT-1583).
     fn parent_of(&self, t: Tgt) -> Option<Tgt> {
+        if let Tgt::Item(id) = t
+            && let Some(to) = self.effects.iter().rev().find_map(|e| match e {
+                Effect::Move { id: x, to } if *x == id => Some(*to),
+                _ => None,
+            })
+        {
+            return to;
+        }
         match t {
             Tgt::Item(id) => self
                 .cur
@@ -4150,15 +4170,7 @@ impl<'a> Sim<'a> {
     }
 
     fn descendants(&self, id: u64) -> usize {
-        let mut n = 0;
-        let mut stack = vec![id];
-        while let Some(x) = stack.pop() {
-            if let Some(c) = self.view.children.get(&x) {
-                n += c.len();
-                stack.extend(c.iter().copied());
-            }
-        }
-        n
+        self.view.descendants(id).len()
     }
 
     fn add_count(&mut self, k: &'static str) {
@@ -4170,6 +4182,8 @@ impl<'a> Sim<'a> {
         // engine overlay included), for the batch checks at the end
         self.base_items = self.cur.clone();
         self.base_new = self.new.iter().map(|n| n.links.clone()).collect();
+        // what each item's history last got, for the FT-1063 pairing
+        let mut tail: BTreeMap<u64, Half> = BTreeMap::new();
         for (i, so) in ops.iter().enumerate() {
             let path = so.src.as_str();
             self.strict = so.bound.is_some();
@@ -4247,20 +4261,32 @@ impl<'a> Sim<'a> {
                 } => self.answer(i, path, *id, *expected, answer),
             }
             self.effect_op.resize(self.effects.len(), i);
-            // one version per write on an item this plan has guarded
-            for e in &self.effects[first_effect..] {
-                let id = match e {
-                    Effect::Patch { id, .. }
-                    | Effect::Move { id, .. }
-                    | Effect::Close { id, .. }
-                    | Effect::Reopen { id }
+            // one version per write on an item this plan has guarded, counted
+            // as the fold counts it: a status patch with its close or reopen
+            // is one, unless a link record of the item lies between
+            for (k, e) in self.effects.iter().enumerate().skip(first_effect) {
+                let (id, half) = match e {
+                    Effect::Patch { id, .. } => (*id, Half::Patch),
+                    Effect::Close { id, .. } => (*id, Half::Close),
+                    Effect::Reopen { id } => (*id, Half::Reopen),
+                    Effect::Move { id, .. }
                     | Effect::KindChange { id, .. }
                     | Effect::Tag { id, .. }
                     | Effect::Void { id }
-                    | Effect::Unvoid { id } => *id,
+                    | Effect::Unvoid { id } => (*id, Half::Other),
+                    Effect::Link { .. } | Effect::Unlink { .. } => {
+                        if let Some(src) = self.link_src.get(&k) {
+                            tail.insert(*src, Half::Other);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
-                if let Some(v) = self.inplan.get_mut(&id) {
+                let rides = matches!(
+                    (tail.insert(id, half), half),
+                    (Some(Half::Patch), Half::Close) | (Some(Half::Reopen), Half::Patch)
+                );
+                if !rides && let Some(v) = self.inplan.get_mut(&id) {
                     *v += 1;
                 }
             }
@@ -4405,9 +4431,9 @@ impl<'a> Sim<'a> {
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
-        // FT-798: a common status word becomes the kind's own
+        // FT-798, FT-1642: common words become the kind's own
         let mut fields_in = fields.clone();
-        let mapped = self.status_word(&ks, &mut fields_in);
+        let mapped = self.common_words(&ks, &mut fields_in);
         let fields = &fields_in;
         // the status the caller named, before the kind's defaults fill in
         let given_status = fields
@@ -4527,17 +4553,24 @@ impl<'a> Sim<'a> {
         // warnings: duplicates (against open items and earlier creates), schema notes
         if let Some(key) = self.schema.text_key(&ks, fields) {
             let mut best: Option<(f64, String)> = None;
-            for it in self
-                .view
-                .items
-                .values()
-                .filter(|x| x.kind == kind && x.closed.is_none() && !x.voided)
-            {
-                if let Some(k2) = self.schema.text_key(&ks, &it.fields) {
-                    let s = similarity(&key, &k2);
-                    if s >= DUPLICATE_THRESHOLD && best.as_ref().is_none_or(|b| s > b.0) {
-                        best = Some((s, self.id_s(it.id)));
-                    }
+            let words = crate::schema::words(&key);
+            if !self.open_words.contains_key(kind) {
+                let open = self
+                    .view
+                    .items
+                    .values()
+                    .filter(|x| x.kind == kind && x.closed.is_none() && !x.voided)
+                    .filter_map(|it| {
+                        let k2 = self.schema.text_key(&ks, &it.fields)?;
+                        Some((it.id, crate::schema::words(&k2)))
+                    })
+                    .collect();
+                self.open_words.insert(kind.to_owned(), open);
+            }
+            for (id, w2) in self.open_words.get(kind).into_iter().flatten() {
+                let s = overlap(&words, w2);
+                if s >= DUPLICATE_THRESHOLD && best.as_ref().is_none_or(|b| s > b.0) {
+                    best = Some((s, self.id_s(*id)));
                 }
             }
             for (j, n) in self.new.iter().enumerate() {
@@ -4669,8 +4702,8 @@ impl<'a> Sim<'a> {
         if let Some(res) = closed_as {
             row["closed"] = json!(res);
         }
-        if let Some(m) = mapped {
-            row["mapped"] = json!([m]);
+        if !mapped.is_empty() {
+            row["mapped"] = json!(mapped);
         }
         self.preview.push(row);
     }
@@ -4838,6 +4871,11 @@ impl<'a> Sim<'a> {
                     );
                     return;
                 }
+                let mut set = set.clone();
+                let mapped = self.common_words(&ks, &mut set);
+                // FT-1593: the short forms create takes, before the type check
+                crate::schema::canon_refs(&ks, &mut set);
+                let set = &set;
                 let n0 = self.r.problems.len();
                 let probs = validate_fields(self.schema, &ks, set, &format!("{path}/set"), false);
                 self.r.problems.extend(probs);
@@ -4899,8 +4937,11 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 if self.store_new_fields(path, idx, merged).is_some() {
-                    self.preview
-                        .push(json!({"i": i, "op": "update", "at": path, "id": handle, "changes": changes}));
+                    let mut row = json!({"i": i, "op": "update", "at": path, "id": handle, "changes": changes});
+                    if !mapped.is_empty() {
+                        row["mapped"] = json!(mapped);
+                    }
+                    self.preview.push(row);
                 }
             }
             NewAct::Tag {
@@ -5050,7 +5091,8 @@ impl<'a> Sim<'a> {
                     .cloned()
             {
                 let mut set = set.clone();
-                self.status_word(&ks, &mut set);
+                self.common_words(&ks, &mut set);
+                crate::schema::canon_refs(&ks, &mut set);
                 let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
                 self.r.problems.extend(probs);
             }
@@ -5092,7 +5134,9 @@ impl<'a> Sim<'a> {
                 return;
             }
         }
-        let mapped = self.status_word(&ks, &mut set);
+        let mapped = self.common_words(&ks, &mut set);
+        // FT-1593: the short forms create takes, before the type check
+        crate::schema::canon_refs(&ks, &mut set);
         let n0 = self.r.problems.len();
         // type-check only what is being set; required fields may not be unset
         let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
@@ -5121,9 +5165,21 @@ impl<'a> Sim<'a> {
             merged.remove(u);
         }
         self.schema.fill(&ks, Some(&it), &mut merged);
+        // moving off a waiting status ends the wait
         if kc.is_none() {
-            // moving off a waiting status ends the wait
             self.clear_stale_wait(&ks, &mut merged, &set, unset);
+        } else if let Some(to) = merged.get("status").cloned() {
+            // FT-1590: a kind change can move the status too
+            let was_waiting = it
+                .fields
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| self.schema.is_waiting_status(&old_ks, s));
+            if was_waiting || set.contains_key("status") {
+                let mut moved = set.clone();
+                moved.insert("status".into(), to);
+                self.clear_stale_wait(&ks, &mut merged, &moved, unset);
+            }
         }
         if kc.is_some() {
             for f in ks.fields.iter().filter(|f| f.required) {
@@ -5316,8 +5372,8 @@ impl<'a> Sim<'a> {
                 "status": p.status.as_ref().map(|(a, b)| json!({"from": a, "to": b})),
                 "changes": changes
             }));
-            if let (Some(m), Some(row)) = (&mapped, self.preview.last_mut()) {
-                row["mapped"] = json!([m]);
+            if let (false, Some(row)) = (mapped.is_empty(), self.preview.last_mut()) {
+                row["mapped"] = json!(mapped);
             }
             // FT-1018: the old status stays in extra on purpose; say why
             if let (Some((old_s, _)), Some(row)) = (&p.status, self.preview.last_mut()) {
@@ -5332,25 +5388,48 @@ impl<'a> Sim<'a> {
                 unset: eff_unset,
             });
             let mut row = json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes});
-            if let Some(m) = mapped {
-                row["mapped"] = json!([m]);
+            if !mapped.is_empty() {
+                row["mapped"] = json!(mapped);
             }
             self.preview.push(row);
         }
     }
 
-    /// FT-798: a common status word in `fields` (todo, doing, in_progress,
-    /// done, closed, blocked...) becomes the kind's own word. The note for
-    /// the preview, like "status doing → fixing for a bug".
-    fn status_word(&self, ks: &KindSpec, fields: &mut FieldMap) -> Option<String> {
-        let w = fields.get("status")?.as_str()?.to_owned();
-        let to = self.schema.status_word(ks, &w)?;
-        fields.insert("status".into(), json!(to));
-        Some(format!(
-            "status {w} → {to} for {} {}",
-            a_or_an(&ks.name),
-            ks.name
-        ))
+    /// Common words in `fields` become the kind's own: a status word (todo,
+    /// doing, done, blocked..., FT-798), and `medium` for the priority or
+    /// severity `normal` (FT-1642). Read here, after templates are expanded,
+    /// so every path takes them alike. The notes for the preview, like
+    /// "status doing → fixing for a bug".
+    fn common_words(&self, ks: &KindSpec, fields: &mut FieldMap) -> Vec<String> {
+        let mut notes = Vec::new();
+        let status = fields.get("status").and_then(Value::as_str);
+        if let Some(w) = status.map(str::to_owned)
+            && let Some(to) = self.schema.status_word(ks, &w)
+        {
+            fields.insert("status".into(), json!(to));
+            notes.push(format!(
+                "status {w} → {to} for {} {}",
+                a_or_an(&ks.name),
+                ks.name
+            ));
+        }
+        for name in ["priority", "severity"] {
+            let takes_normal = matches!(
+                ks.field(name).map(|f| &f.ty),
+                Some(FieldType::Enum(v))
+                    if v.iter().any(|x| x == "normal") && !v.iter().any(|x| x == "medium")
+            );
+            if takes_normal
+                && fields
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|w| w.trim().eq_ignore_ascii_case("medium"))
+            {
+                fields.insert(name.into(), json!("normal"));
+                notes.push(format!("{name} medium → normal"));
+            }
+        }
+        notes
     }
 
     /// Work out a kind change: which fields stay, which move to `extra`,
@@ -5668,13 +5747,37 @@ impl<'a> Sim<'a> {
         };
         // the note once per plan, on the first void row that needs it (FT-894)
         let said = self.preview[..at].iter().any(|r| r["note"] == note);
-        let row = &mut self.preview[at];
+        let mut row = self.preview[at].take();
+        // FT-1589: a voided question can no longer be answered
+        self.question_gone(path, id, &mut row);
         row["dangling"] = json!(dangling);
         if unlink {
             row["unlinked"] = json!(unlinked);
         }
         if !said {
             row["note"] = json!(note);
+        }
+        self.preview[at] = row;
+    }
+
+    /// When `id` is a question that is being closed or voided, end the waits
+    /// its `ask` set and say so in the op's preview `row`.
+    fn question_gone(&mut self, path: &str, id: u64, row: &mut Value) {
+        let Some(q) = self.schema.questions() else {
+            return;
+        };
+        if self.state(id).is_none_or(|it| it.kind != q.kind) {
+            return;
+        }
+        let (knock, still, kept) = self.end_waits(path, id, &q.kind);
+        for (key, rows) in [
+            ("knock_ons", knock),
+            ("still_waiting", still),
+            ("kept", kept),
+        ] {
+            if !rows.is_empty() {
+                row[key] = json!(rows);
+            }
         }
     }
 
@@ -5816,37 +5919,36 @@ impl<'a> Sim<'a> {
                 self.err(format!("{path}/parent"), "invalid_argument", msg);
                 return;
             }
-            if let Tgt::Item(pid) = t {
-                if pid == id || self.reaches_parent(pid, id) {
-                    self.err(
-                        format!("{path}/parent"),
-                        "cycle",
-                        format!(
-                            "moving {} under {} would make it its own ancestor",
-                            self.id_s(id),
-                            self.id_s(pid)
-                        ),
-                    );
-                    return;
-                }
-                if self.closed(pid) {
-                    // closed by this very plan: the read shows it open (FT-1064)
-                    let (msg, fix) = if self.closed_from.contains_key(&pid) {
-                        (
-                            format!("{} is closed earlier in this plan", self.id_s(pid)),
-                            "put the move before the close, or choose another parent",
-                        )
-                    } else {
-                        (
-                            format!("{} is closed", self.id_s(pid)),
-                            "reopen it or choose another parent",
-                        )
-                    };
-                    self.errp(
-                        Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix),
-                    );
-                    return;
-                }
+            // a parent made in this plan can sit under the item too (FT-1583)
+            if self.reaches_parent(t, id) {
+                self.err(
+                    format!("{path}/parent"),
+                    "cycle",
+                    format!(
+                        "moving {} under {} would make it its own ancestor",
+                        self.id_s(id),
+                        self.name_t(t)
+                    ),
+                );
+                return;
+            }
+            if let Tgt::Item(pid) = t
+                && self.closed(pid)
+            {
+                // closed by this very plan: the read shows it open (FT-1064)
+                let (msg, fix) = if self.closed_from.contains_key(&pid) {
+                    (
+                        format!("{} is closed earlier in this plan", self.id_s(pid)),
+                        "put the move before the close, or choose another parent",
+                    )
+                } else {
+                    (
+                        format!("{} is closed", self.id_s(pid)),
+                        "reopen it or choose another parent",
+                    )
+                };
+                self.errp(Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix));
+                return;
             }
             to = Some(t);
         }
@@ -5875,8 +5977,8 @@ impl<'a> Sim<'a> {
         }));
     }
 
-    fn reaches_parent(&self, start: u64, target: u64) -> bool {
-        let mut cur = Some(Tgt::Item(start));
+    fn reaches_parent(&self, start: Tgt, target: u64) -> bool {
+        let mut cur = Some(start);
         let mut guard = 0;
         while let Some(t) = cur {
             if t == Tgt::Item(target) {
@@ -5933,14 +6035,33 @@ impl<'a> Sim<'a> {
     /// A symmetric type counts both orders.
     fn link_exists(&self, f: Tgt, ty: &str, t: Tgt, ext: Option<&str>) -> bool {
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
-        let in_batch = self.effects.iter().any(|e| {
-            matches!(e, Effect::Link { from, ty: t2, to, extra }
+        // the batch's last word on this pair wins: a link added and then
+        // unlinked is not there, and can be linked again
+        let in_batch = self.effects.iter().rev().find_map(|e| match e {
+            Effect::Link {
+                from,
+                ty: t2,
+                to,
+                extra,
+            } if t2 == ty
+                && extra.to_ext.as_deref() == ext
+                && ((*from == f && *to == t)
+                    || (ext.is_none() && symmetric && *from == t && *to == f)) =>
+            {
+                Some(true)
+            }
+            Effect::Unlink { id, ty: t2, to, .. }
                 if t2 == ty
-                    && extra.to_ext.as_deref() == ext
-                    && ((*from == f && *to == t) || (ext.is_none() && symmetric && *from == t && *to == f)))
+                    && ext.is_none()
+                    && ((Tgt::Item(*id) == f && Tgt::Item(*to) == t)
+                        || (symmetric && Tgt::Item(*id) == t && Tgt::Item(*to) == f)) =>
+            {
+                Some(false)
+            }
+            _ => None,
         });
-        if in_batch {
-            return true;
+        if let Some(there) = in_batch {
+            return there;
         }
         let has = |id: u64, other: u64| {
             self.cur
@@ -6177,6 +6298,18 @@ impl<'a> Sim<'a> {
                 to: t,
             });
         }
+        // a symmetric link's record goes on the lower end (as above)
+        let symmetric = ext.is_none() && self.table.get(ty).is_some_and(|r| r.symmetric);
+        if let Tgt::Item(src) = if symmetric && to_ref < from_ref { t } else { f } {
+            self.link_src.insert(self.effects.len(), src);
+        }
+        // linked again: a later unlink of this pair is not a repeat
+        if let (Tgt::Item(fid), Tgt::Item(tid), None) = (f, t, ext) {
+            self.unlinked_pairs.remove(&(fid, ty.to_owned(), tid));
+            if symmetric {
+                self.unlinked_pairs.remove(&(tid, ty.to_owned(), fid));
+            }
+        }
         self.effects.push(Effect::Link {
             from: f,
             ty: ty.to_owned(),
@@ -6298,7 +6431,12 @@ impl<'a> Sim<'a> {
                 .links
                 .out_of(&r)
                 .into_iter()
-                .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
+                .find(|l| {
+                    l.live()
+                        && !self.unlinked.contains(&l.no)
+                        && l.ty == ty
+                        && id_of_ref(&l.to) == Some(dst)
+                })
                 .map(|l| (l.no, l.display()))
         });
         self.unlinked_pairs.insert((id, ty.to_owned(), to));
@@ -6306,6 +6444,7 @@ impl<'a> Sim<'a> {
             self.unlinked.insert(*no);
         }
         let lk = found.map(|(_, d)| d);
+        self.link_src.insert(self.effects.len(), src);
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
@@ -6564,6 +6703,7 @@ impl<'a> Sim<'a> {
                 to: Tgt::Item(tid),
             });
         }
+        self.link_src.insert(self.effects.len(), fid);
         self.effects.push(Effect::Unlink {
             id: fid,
             ty: rec.ty.clone(),
@@ -6811,6 +6951,8 @@ impl<'a> Sim<'a> {
         if let Some((from, to)) = status_set {
             row["status"] = json!({"from": from, "to": to});
         }
+        // FT-1589: a question closed any way ends the waits it set
+        self.question_gone(path, id, &mut row);
         self.preview.push(row);
     }
 
@@ -7163,6 +7305,31 @@ impl<'a> Sim<'a> {
             json!({"id": self.id_s(id), "status": {"from": from, "to": q.answered},
             "text": format!("{} {}→{}", self.id_s(id), from.as_str().unwrap_or("-"), q.answered)}),
         ];
+        let (after, still, kept) = self.end_waits(path, id, &q.kind);
+        knock.extend(after);
+        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)),
+            "answer": answer, "knock_ons": knock});
+        if !still.is_empty() {
+            row["still_waiting"] = json!(still);
+        }
+        if !kept.is_empty() {
+            row["kept"] = json!(kept);
+        }
+        self.preview.push(row);
+    }
+
+    /// The knock-on of question `id` ending (answered, closed by any path,
+    /// or voided): each ticket it was asked on that waits on the owner
+    /// because of an `ask` stops waiting, unless another open question still
+    /// blocks it. Returns the preview's rows: what changed, what still
+    /// waits, and what was set to wait by hand.
+    fn end_waits(
+        &mut self,
+        path: &str,
+        id: u64,
+        qkind: &str,
+    ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        let mut knock = Vec::new();
         let mut still = Vec::new();
         let mut kept = Vec::new();
         // the tickets this question was asked on: every `blocks` record from
@@ -7178,7 +7345,10 @@ impl<'a> Sim<'a> {
         blocked.sort();
         blocked.dedup();
         for t in blocked {
-            if !self.view.items.get(&t).is_some_and(|x| !x.voided) || self.closed(t) {
+            if !self.view.items.get(&t).is_some_and(|x| !x.voided)
+                || self.cur.get(&t).is_some_and(|x| x.voided)
+                || self.closed(t)
+            {
                 continue;
             }
             // the knock-on depends on the ticket as it is now
@@ -7188,7 +7358,9 @@ impl<'a> Sim<'a> {
                 .view
                 .open_blockers(t)
                 .into_iter()
-                .filter(|b| *b != id && !self.closed(*b))
+                .filter(|b| {
+                    *b != id && !self.closed(*b) && !self.cur.get(b).is_some_and(|x| x.voided)
+                })
                 .collect();
             let still_blocks = self.view.open_blockers(t).contains(&id);
             let waits_owner =
@@ -7201,7 +7373,7 @@ impl<'a> Sim<'a> {
             }
             let open_q: Vec<String> = others
                 .iter()
-                .filter(|b| self.kind_of(Tgt::Item(**b)) == q.kind)
+                .filter(|b| self.kind_of(Tgt::Item(**b)) == qkind)
                 .map(|b| self.id_s(*b))
                 .collect();
             if !open_q.is_empty() {
@@ -7209,7 +7381,7 @@ impl<'a> Sim<'a> {
                     "text": format!("{} stays waiting: still blocked by {}", self.id_s(t), open_q.join(", "))}));
                 continue;
             }
-            let Some(before) = self.ask_wait(t, &q.kind) else {
+            let Some(before) = self.ask_wait(t, qkind) else {
                 kept.push(json!({"id": self.id_s(t), "waiting_on": WAITING_OWNER,
                     "text": format!("{} waits on the owner by hand, not by a question; left as it is", self.id_s(t))}));
                 continue;
@@ -7289,15 +7461,7 @@ impl<'a> Sim<'a> {
                 knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
             }
         }
-        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)),
-            "answer": answer, "knock_ons": knock});
-        if !still.is_empty() {
-            row["still_waiting"] = json!(still);
-        }
-        if !kept.is_empty() {
-            row["kept"] = json!(kept);
-        }
-        self.preview.push(row);
+        (knock, still, kept)
     }
 
     /// Whether ticket `t` waits on the owner because of an `ask`: the last
@@ -7305,16 +7469,46 @@ impl<'a> Sim<'a> {
     /// created a question (`qkind`) with a `blocks` record to it (live or
     /// removed since). Then what the ask changed and what was there before
     /// (the ask patch's `before`); `None` when the wait was set by hand.
+    /// An undo that put the wait back stands for the write it restored.
     fn ask_wait(&self, t: u64, qkind: &str) -> Option<AskWait> {
         use crate::model::Event;
         let it = self.view.items.get(&t)?;
         let owner =
             |m: &FieldMap| m.get("waiting_on").and_then(Value::as_str) == Some(WAITING_OWNER);
-        let h = it.history.iter().rev().find(|h| match &h.ev {
-            Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
-            Event::Created { fields, .. } => owner(fields),
-            _ => false,
-        })?;
+        let name = crate::ids::display(t);
+        let mut until = u64::MAX;
+        let h = loop {
+            let h = it.history.iter().rev().find(|h| {
+                h.seq < until
+                    && match &h.ev {
+                        Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
+                        Event::Created { fields, .. } => owner(fields),
+                        _ => false,
+                    }
+            })?;
+            // the undo's engine record lists what it put back under
+            // `restored` as [item, pointer, receipt undone]: whoever set the
+            // wait did so before that receipt
+            let undone = self
+                .view
+                .journal
+                .get(&h.meta.rc)
+                .and_then(|j| j.blob.get("restored"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|r| {
+                    r.get(0).and_then(Value::as_str) == Some(name.as_str())
+                        && r.get(1).and_then(Value::as_str) == Some("/fields/waiting_on")
+                })
+                .and_then(|r| r.get(2))
+                .and_then(Value::as_u64)
+                .and_then(|rc| self.view.journal.get(&rc));
+            match undone {
+                Some(u) if u.first_seq < until => until = u.first_seq,
+                _ => break h,
+            }
+        };
         let Event::Patched { set, before, .. } = &h.ev else {
             return None;
         };
@@ -7708,6 +7902,8 @@ fn plan_inner(
         base_new: Vec::new(),
         unlinked: BTreeSet::new(),
         unlinked_pairs: BTreeSet::new(),
+        link_src: BTreeMap::new(),
+        open_words: BTreeMap::new(),
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),

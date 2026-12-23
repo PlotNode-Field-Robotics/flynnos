@@ -22,13 +22,16 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Tmp {
+        // tests start together, and a Mac's clock counts whole microseconds
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "kora-explain-{tag}-{}-{}",
+            "kora-explain-{tag}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         Tmp(p)
@@ -807,6 +810,7 @@ fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playb
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         for r in [
             rec("inc-note", &["new_template"], false),

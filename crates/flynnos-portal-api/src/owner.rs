@@ -217,7 +217,10 @@ pub(crate) async fn finish(State(s): State<ApiState>, req: Request) -> Response 
         };
         let commands = Arc::clone(&s.commands);
         let (plan_id, key) = (b.plan_id, b.idempotency_key);
-        match blocking(move || commands.owner_apply(&stamp, proof, &plan_id, &key)).await {
+        let a = Arc::clone(&auth);
+        match blocking(move || commands.owner_apply(&stamp, proof, &plan_id, &key, a.now_ms()))
+            .await
+        {
             Some(done) => reply(done.status, done.body),
             None => internal(),
         }

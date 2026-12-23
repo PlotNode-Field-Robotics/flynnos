@@ -13,6 +13,12 @@ pub struct Pending {
     pub pikvm: bool,
     /// A Mac (launchd, not systemd): settled and put back with the Mac scripts.
     pub mac: bool,
+    /// NixOS: the system generation that was current before the switch, the
+    /// only one a settle may go back to.
+    pub generation: Option<u64>,
+    /// NixOS: the generation the switch made, once that is known. Going back
+    /// is allowed from this one; any other was made by someone else.
+    pub made: Option<u64>,
 }
 
 const MAC_HOLD: &str = "hold-mac";
@@ -33,6 +39,18 @@ fn hold_reason(t: &str) -> String {
 
 pub struct State {
     dir: PathBuf,
+}
+
+/// The reason a hold file gives. Only a plain file is read: a FIFO or a
+/// device there would hang the run. Anything else gives no text (the caller
+/// still holds).
+fn file_reason(file: &std::path::Path) -> String {
+    std::fs::metadata(file)
+        .is_ok_and(|m| m.is_file())
+        .then(|| std::fs::read(file).ok())
+        .flatten()
+        .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
 }
 
 impl State {
@@ -73,11 +91,13 @@ impl State {
     /// per-version file carried counts too (so a dry run says the same).
     pub fn mac_hold(&self) -> Option<String> {
         let generic = "standing hold (hold-mac)";
-        // The file exists in any form (unreadable, not text, a folder): hold.
-        if std::fs::symlink_metadata(self.dir.join(MAC_HOLD)).is_ok() {
-            let why = std::fs::read(self.dir.join(MAC_HOLD))
-                .map(|b| hold_reason(&String::from_utf8_lossy(&b)))
-                .unwrap_or_default();
+        // The file exists in any form (unreadable, not text, a folder), or
+        // whether it exists cannot be told: hold. Only "not found" is no.
+        let file = self.dir.join(MAC_HOLD);
+        let missing = std::fs::symlink_metadata(&file)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !missing {
+            let why = file_reason(&file);
             return Some(if why.is_empty() { generic.into() } else { why });
         }
         // The old hold counts only before the migration has ever run; once
@@ -86,6 +106,30 @@ impl State {
             return None;
         }
         self.migration_candidate().map(|t| hold_reason(&t))
+    }
+
+    /// A standing hold on one Mac (FT-1380): while `hold-mac-<device id>`
+    /// exists, in any form, that Mac is updated to no version. Its text is the
+    /// reason. It is removed only by hand. `hold-mac` (all Macs) is separate.
+    pub fn mac_device_hold(&self, dev: &str) -> Option<String> {
+        // only `DV-<n>` names a hold file, so it can never be `hold-mac-migrated`
+        let file = kora_core::batch::valid_device(dev)
+            .then(|| self.dev_file(MAC_HOLD, dev).ok())
+            .flatten();
+        let Some(file) = file else {
+            return Some("its device id cannot name a hold file".into());
+        };
+        match std::fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        // only a plain file is read: a pipe there must not stop the run
+        let why = file_reason(&file);
+        Some(if why.is_empty() {
+            "standing hold".into()
+        } else {
+            why
+        })
     }
 
     /// The text of the newest `halted-mac-*` file when it is the FT-1380 hold
@@ -147,10 +191,14 @@ impl State {
 
     /// Forget every repeat counter of a device (after a good install).
     pub fn repeat_reset(&self, dev: &str) {
-        let prefix = format!("repeat-{dev}-");
+        let prefixes = [format!("repeat-{dev}-"), format!("told-mac-{dev}-")];
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let name = e.file_name();
+                if prefixes
+                    .iter()
+                    .any(|p| name.to_string_lossy().starts_with(p))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -197,22 +245,17 @@ impl State {
     /// it is not healthy. File `installing-<device>`: `target prev kind`.
     pub fn set_pending(&self, dev: &str, p: &Pending) -> Result<(), String> {
         let f = self.dev_file("installing", dev)?;
-        std::fs::write(
-            f,
-            format!(
-                "{} {} {}",
-                p.target,
-                p.prev,
-                if p.mac {
-                    "mac"
-                } else if p.pikvm {
-                    "pikvm"
-                } else {
-                    "linux"
-                }
-            ),
-        )
-        .map_err(|e| format!("pending file: {e}"))
+        let kind = match p.generation {
+            Some(n) => match p.made {
+                Some(m) => format!("nixos {n} {m}"),
+                None => format!("nixos {n}"),
+            },
+            None if p.mac => "mac".into(),
+            None if p.pikvm => "pikvm".into(),
+            None => "linux".into(),
+        };
+        std::fs::write(f, format!("{} {} {kind}", p.target, p.prev))
+            .map_err(|e| format!("pending file: {e}"))
     }
 
     pub fn pending(&self, dev: &str) -> Option<Pending> {
@@ -222,11 +265,22 @@ impl State {
         let target = Version::parse(it.next()?)?;
         let prev = Version::parse(it.next()?)?;
         let kind = it.next()?;
+        // a NixOS record without its generation is not one to act on
+        let generation = match kind {
+            "nixos" => Some(it.next()?.parse().ok()?),
+            _ => None,
+        };
+        let made = match generation {
+            Some(_) => it.next().and_then(|m| m.parse().ok()),
+            None => None,
+        };
         Some(Pending {
+            made,
             target,
             prev,
             pikvm: kind == "pikvm",
             mac: kind == "mac",
+            generation,
         })
     }
 
@@ -238,6 +292,15 @@ impl State {
 
     /// Device ids that have an install started and not finished.
     pub fn pending_devices(&self) -> Vec<String> {
+        self.ids("installing-")
+    }
+
+    /// Device ids whose half-done install is set aside.
+    pub fn parked_devices(&self) -> Vec<String> {
+        self.ids("parked-")
+    }
+
+    fn ids(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
@@ -245,12 +308,179 @@ impl State {
             .filter_map(|e| {
                 e.file_name()
                     .to_str()
-                    .and_then(|n| n.strip_prefix("installing-"))
+                    .and_then(|n| n.strip_prefix(prefix))
                     .map(str::to_owned)
             })
             .collect();
         v.sort();
         v
+    }
+
+    /// A device that left the list in the middle of an install: its record is
+    /// set aside (`parked-<device>`) so that it blocks nobody, and comes back
+    /// if the device is listed again.
+    pub fn park_pending(&self, dev: &str) {
+        if let (Ok(a), Ok(b)) = (
+            self.dev_file("installing", dev),
+            self.dev_file("parked", dev),
+        ) {
+            let _ = std::fs::rename(a, b);
+        }
+    }
+
+    pub fn unpark_pending(&self, dev: &str) {
+        if let (Ok(a), Ok(b)) = (
+            self.dev_file("parked", dev),
+            self.dev_file("installing", dev),
+        ) {
+            let _ = std::fs::rename(a, b);
+        }
+    }
+
+    /// One more run in a row in which a download for this version did not go
+    /// through on this device. Returns the count.
+    pub fn note_net_fail(&self, dev: &str, v: Version) -> u32 {
+        let Ok(f) = self.dev_file("netfail", dev) else {
+            return 0;
+        };
+        let n = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| {
+                let (ver, n) = t.trim().split_once(' ')?;
+                (ver == v.to_string()).then(|| n.parse::<u32>().ok())?
+            })
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(f, format!("{v} {n}"));
+        n
+    }
+
+    pub fn clear_net_fail(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("netfail", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// The last Tentacle version a device was seen with.
+    pub fn had(&self, dev: &str) -> Option<Version> {
+        let f = self.dev_file("had", dev).ok()?;
+        Version::parse(std::fs::read_to_string(f).ok()?.trim())
+    }
+
+    pub fn note_had(&self, dev: &str, v: Version) {
+        if self.had(dev) != Some(v)
+            && let Ok(f) = self.dev_file("had", dev)
+        {
+            let _ = std::fs::write(f, v.to_string());
+        }
+    }
+
+    /// Since when a device has been behind the newest release: the time of
+    /// the first run that saw it, kept until it is seen current.
+    pub fn behind_since(&self, dev: &str, now_ms: i64) -> i64 {
+        let Ok(f) = self.dev_file("behind", dev) else {
+            return now_ms;
+        };
+        if let Some(t) = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            return t;
+        }
+        let _ = std::fs::write(f, now_ms.to_string());
+        now_ms
+    }
+
+    pub fn clear_behind(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("behind", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Count one more run in a row in which something was seen (`count-<key>`).
+    pub fn bump(&self, key: &str) -> u32 {
+        let Ok(f) = self.dev_file("count", key) else {
+            return 0;
+        };
+        let n = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(f, n.to_string());
+        n
+    }
+
+    pub fn unbump(&self, key: &str) {
+        if let Ok(f) = self.dev_file("count", key) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    pub fn forget_told(&self, key: &str) {
+        if let Ok(f) = self.dev_file("told", key) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Was something already said once (a ticket filed)? Kept as
+    /// `told-<key>`.
+    pub fn told(&self, key: &str) -> bool {
+        self.dev_file("told", key).is_ok_and(|f| f.exists())
+    }
+
+    pub fn set_told(&self, key: &str) {
+        if let Ok(f) = self.dev_file("told", key) {
+            let _ = std::fs::write(f, "");
+        }
+    }
+
+    /// Was the ticket about this device being behind already filed, for this
+    /// kind (`off`, `broken`, `behind`) and release line (`0.3`)?
+    pub fn behind_told(&self, dev: &str, kind: &str, line: &str) -> bool {
+        self.dev_file("behind-told", &format!("{dev}-{kind}-{line}"))
+            .is_ok_and(|f| f.exists())
+    }
+
+    pub fn set_behind_told(&self, dev: &str, kind: &str, line: &str) {
+        if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{kind}-{line}")) {
+            let _ = std::fs::write(f, "");
+        }
+    }
+
+    /// The device is current again: a later problem is a new one. A device
+    /// that was only off keeps its mark, so that one that is often off is not
+    /// ticketed again and again.
+    pub fn clear_behind_told(&self, dev: &str) {
+        for kind in ["broken", "behind"] {
+            for line in self.ids(&format!("behind-told-{dev}-{kind}-")) {
+                if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{kind}-{line}")) {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+    }
+
+    /// What the last real look at a device found: `plain`, `mac`, or
+    /// `ha <app version> <ms>` for the Home Assistant app.
+    pub fn kind(&self, dev: &str) -> Option<String> {
+        let f = self.dev_file("kind", dev).ok()?;
+        std::fs::read_to_string(f).ok().map(|t| t.trim().to_owned())
+    }
+
+    pub fn note_kind(&self, dev: &str, kind: &str) {
+        if self.kind(dev).as_deref() != Some(kind)
+            && let Ok(f) = self.dev_file("kind", dev)
+        {
+            let _ = std::fs::write(f, kind);
+        }
+    }
+
+    /// Is there a hold file for this one device (FT-1380)?
+    pub fn has_device_hold(&self, dev: &str) -> bool {
+        self.dev_file(MAC_HOLD, dev).is_ok_and(|f| {
+            !std::fs::symlink_metadata(f).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
     }
 
     /// The question an earlier updater asked Flynn about a device and a
@@ -629,6 +859,8 @@ mod tests {
             prev: Version(0, 3, 21),
             pikvm: true,
             mac: false,
+            generation: None,
+            made: None,
         };
         assert!(s.pending("DV-5").is_none());
         s.set_pending("DV-5", &p).unwrap();

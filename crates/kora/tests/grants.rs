@@ -28,13 +28,16 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Tmp {
+        // tests start together, and a Mac's clock counts whole microseconds
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "kora-grants-{tag}-{}-{}",
+            "kora-grants-{tag}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         Tmp(p)
@@ -136,6 +139,8 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         uptime_s: 100,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: BTreeMap::new(),
         units: None,
     }

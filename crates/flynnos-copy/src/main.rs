@@ -20,6 +20,12 @@
 //! plugin folder (FT-173, [`flynnos_copy::plugin`]). Render only: the push to the
 //! private repo waits on FT-215.
 //!
+//! `flynnos-copy check [--config FILE] [--machine NAME] [--max-age-h N]`: is
+//! the last good copy (a write run that exited 0) younger than N hours
+//! (default 36), and did the latest write run succeed? Reads only the run
+//! records in `state_dir`. Prints `copy-check/1`. Exit codes: 0 yes, 1 no, 2
+//! usage or a config that does not parse.
+//!
 //! `flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]`:
 //! checks the `[copy]` settings and (unless `--parse-only`) the key, the pinned
 //! known_hosts, the state dir and git they point to. Reads no key bytes, opens
@@ -30,6 +36,7 @@ use flynnos_copy::convert::Zone;
 use flynnos_copy::door::LineRpc;
 use flynnos_copy::import::{ImportError, Opts, run};
 use flynnos_copy::source::load;
+use flynnos_copy::state::LAST_GOOD_FILE;
 use flynnos_copy::{check, config, copy, git};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,7 +44,7 @@ use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: flynnos-copy check-config|copy|verify|import|pin|pin-verify|plugin-render ...\n\
+        "usage: flynnos-copy check|check-config|copy|verify|import|pin|pin-verify|plugin-render ...\n\
          usage: flynnos-copy plugin-render --out DIR [--config FILE] [--machine NAME] [--name NAME]... [--timeout-s N] -- <door command...>\n\
          usage: flynnos-copy pin DIR [--name NAME]... [--timeout-s N] -- <door command...>\n\
          usage: flynnos-copy pin-verify DIR [--expect NAME=DIGEST]... [--timeout-s N] [-- <door command...>]\n\
@@ -55,6 +62,7 @@ fn main() -> ExitCode {
         Some("copy") => copy_main(&args, false),
         Some("verify") => copy_main(&args, true),
         Some("check-config") => check_main(&args),
+        Some("check") => age_main(&args),
         Some("pin") => pin_main(&args),
         Some("pin-verify") => pin_verify_main(&args),
         Some("plugin-render") => plugin_render_main(&args),
@@ -357,6 +365,52 @@ fn check_main(args: &[String]) -> ExitCode {
     }
 }
 
+/// `check [--config FILE] [--machine NAME] [--max-age-h N]`.
+fn age_main(args: &[String]) -> ExitCode {
+    let (mut config, mut machine, mut max_age) = (None, None, check::MAX_AGE_HOURS);
+    let mut i = 1;
+    while i < args.len() {
+        let Some(v) = args.get(i + 1).cloned() else {
+            return age_usage();
+        };
+        match args[i].as_str() {
+            "--config" => config = Some(PathBuf::from(v)),
+            "--machine" => machine = Some(v),
+            "--max-age-h" => match v.parse() {
+                Ok(n) => max_age = n,
+                Err(_) => return age_usage(),
+            },
+            _ => return age_usage(),
+        }
+        i += 2;
+    }
+    let cfg = match &config {
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|_| "cannot read the config file".to_string())
+            .and_then(|t| copy::config_from_text(&t, machine.as_deref()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("flynnos-copy: {e}");
+                return ExitCode::from(copy::exit::USAGE);
+            }
+        },
+        None => config::CopyConfig::default(),
+    };
+    let r = check::age(&cfg.state_dir, now_secs(), max_age);
+    println!("{}", r.summary_json());
+    if r.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(copy::exit::FAILED)
+    }
+}
+
+fn age_usage() -> ExitCode {
+    eprintln!("usage: flynnos-copy check [--config FILE] [--machine NAME] [--max-age-h N]");
+    ExitCode::from(copy::exit::USAGE)
+}
+
 fn check_usage() -> ExitCode {
     eprintln!("usage: flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]");
     ExitCode::from(copy::exit::USAGE)
@@ -533,6 +587,9 @@ fn copy_main(args: &[String], verify_only: bool) -> ExitCode {
     };
     if last.save(&last_path).is_err() {
         eprintln!("flynnos-copy: cannot write last.json");
+    }
+    if check::keep_last_good(&cfg.state_dir, &last, code).is_err() {
+        eprintln!("flynnos-copy: cannot write {LAST_GOOD_FILE}");
     }
     if code != copy::exit::OK
         && !cfg.sea_ticket.is_empty()

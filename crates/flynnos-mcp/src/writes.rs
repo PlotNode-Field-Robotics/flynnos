@@ -4,6 +4,7 @@ use crate::core::{Core, Ident, arg_refused, id_str, vtok};
 use crate::result::{CODES, error, write_done, write_refused};
 use flynnos_items::model::{Actor, Event};
 use flynnos_items::plan::{Conflict, Presented, Refused};
+use flynnos_items::query::{State, Where};
 use flynnos_items::store::{Committed, Failure};
 use flynnos_tron::{ApplyErr, Done, Principal};
 use rmcp::model::CallToolResult;
@@ -92,7 +93,7 @@ where
     }
 
     /// The same block for a replayed write, rebuilt from the ledger.
-    fn receipt_of(&self, rc: u64) -> Value {
+    pub(crate) fn receipt_of(&self, rc: u64) -> Value {
         self.store
             .receipt_for(rc)
             .map_or(Value::Null, |r| lean_receipt(r.to_json()))
@@ -846,7 +847,7 @@ where
                 Err(f) => self.failure(op, f, None, None),
             };
         }
-        if let Some(r) = self.open_pr_cap_refusal(&ids) {
+        if let Some(r) = self.open_pr_cap_refusal(&ids, &actor.agent) {
             return r;
         }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
@@ -931,8 +932,10 @@ where
     /// above zero, a new claim on a build ticket is refused while PERISCOPE
     /// sees more than N open pull requests, so work stops piling up
     /// unmerged. Off (0) by default, and off when PERISCOPE is not set up or
-    /// its state cannot be read. Claims on other kinds and renewals pass.
-    fn open_pr_cap_refusal(&self, ids: &[u64]) -> Option<CallToolResult> {
+    /// its state cannot be read. Claims on other kinds and renewals pass, and
+    /// so does a build `agent` already holds: it is not new work, and a retry
+    /// of the claim that took it must get its token back (FT-1466).
+    fn open_pr_cap_refusal(&self, ids: &[u64], agent: &str) -> Option<CallToolResult> {
         let cap = u64::from(self.brief_cfg.open_pr_cap);
         if cap == 0 {
             return None;
@@ -940,8 +943,11 @@ where
         let state = self.brief_cfg.periscope_state.as_deref()?;
         let (build, now) = self.store.read(|v, now| {
             (
-                ids.iter()
-                    .any(|i| v.items.get(i).is_some_and(|it| it.kind == "build")),
+                ids.iter().any(|i| {
+                    v.items.get(i).is_some_and(|it| it.kind == "build")
+                        && v.live_claim(*i, now)
+                            .is_none_or(|c| c.holder.agent != agent)
+                }),
                 now,
             )
         });
@@ -1283,6 +1289,10 @@ where
                 false,
             );
         }
+        // a device call can have failed: say what it came to (FT-1502)
+        if let Some(o) = self.tron.device_outcome(rc) {
+            return self.device_replayed(op, &o);
+        }
         // built before the read below: `receipt_of` takes the store lock
         // itself, and the lock is not re-entrant
         let receipt = self.receipt_of(rc);
@@ -1479,9 +1489,181 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
+    /// What a plan's `where` may not hold: the reader's own operators, and a
+    /// bound on a date field that find would refuse (FT-1586). The values are
+    /// left as sent, so the selection does not change.
+    fn where_refusals(&self, w: &Value, at: &str) -> Vec<crate::validate::ArgError> {
+        let Some(f) = w["filter"].as_object() else {
+            return Vec::new();
+        };
+        let kinds: Option<Vec<String>> = w["kinds"].as_array().map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+        let dates = self.when_keys(kinds.as_deref(), f);
+        let mut errs = Vec::new();
+        for (k, w) in f {
+            let message = if w
+                .as_object()
+                .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
+            {
+                Some(
+                    "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"
+                        .into(),
+                )
+            } else if dates.contains(k) {
+                crate::reads::norm_when(k, w, &self.cfg.time_zone).err()
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                errs.push(crate::validate::ArgError {
+                    argument: format!("{at}/{k}"),
+                    code: "invalid_argument",
+                    message,
+                });
+            }
+        }
+        errs
+    }
+
+    /// A `where` compares a date as find does not: the stored text, where
+    /// find compares instants. When the two would pick different items the
+    /// change is refused, never read one way or the other (FT-1586, F-092).
+    /// `w` is the `where` as the plan will read it; `raw_times` when its
+    /// `created` and `updated` were not turned into ms (a template's copy).
+    fn date_readings(
+        &self,
+        op: &Value,
+        w: &Value,
+        raw_times: bool,
+        at: &str,
+    ) -> Vec<crate::validate::ArgError> {
+        let Some(mut w) = w.as_object().cloned() else {
+            return Vec::new();
+        };
+        // `ids` narrows as the planner reads it: a filter on id
+        if let Some(ids) = w.remove("ids")
+            && let Some(f) = w
+                .entry("filter")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            f.insert("id".into(), json!({"in": ids}));
+        }
+        let default = if op == "reopen" {
+            State::Closed
+        } else {
+            State::Open
+        };
+        let schema = self.store.schema().clone();
+        // what does not parse is refused by the plan itself
+        let Ok(sel) = Where::parse(&*schema, &Value::Object(w), at, default) else {
+            return Vec::new();
+        };
+        let zone = &self.cfg.time_zone;
+        let is_time = |k: &str| matches!(k, "created" | "updated");
+        let mut keys = self.when_keys(sel.kinds.as_deref(), &sel.filter);
+        if raw_times {
+            keys.extend(sel.filter.keys().filter(|k| is_time(k)).cloned());
+        }
+        let mut errs = Vec::new();
+        // each date key with its condition as the plan and as find read it
+        let mut dates: Vec<(String, Value, Value)> = Vec::new();
+        let mut rest = sel.clone();
+        for k in keys {
+            let Some(cond) = rest.filter.remove(&k) else {
+                continue;
+            };
+            let found = if is_time(&k) {
+                crate::reads::norm_time(&k, &cond, zone)
+            } else {
+                crate::reads::norm_when(&k, &cond, zone)
+            };
+            match found {
+                Ok(n) => dates.push((k, cond, n)),
+                Err(message) => errs.push(crate::validate::ArgError {
+                    argument: format!("{at}/filter/{k}"),
+                    code: "invalid_argument",
+                    message,
+                }),
+            }
+        }
+        if !errs.is_empty() || dates.is_empty() {
+            return errs;
+        }
+        let holds =
+            |have: Option<&Value>, cond: &Value| Self::cond(have, cond, None, "", &mut Vec::new());
+        let (only_where, only_find, differing) = self.store.read(|v, now| {
+            let (mut only_where, mut only_find) = (Vec::new(), Vec::new());
+            let mut differing = std::collections::BTreeSet::new();
+            for it in v.items.values() {
+                if !rest.matches_in(Some(&*schema), v, it, now) {
+                    continue;
+                }
+                let (mut as_where, mut as_find) = (true, true);
+                let mut here = Vec::new();
+                for (k, cond, found) in &dates {
+                    let (text, instant) = if is_time(k) {
+                        let t = json!(if k == "created" {
+                            it.created.t
+                        } else {
+                            it.updated.t
+                        });
+                        (Some(t.clone()), Some(t))
+                    } else {
+                        let x = it.fields.get(k);
+                        (
+                            x.cloned(),
+                            x.and_then(|x| crate::reads::stored_when_ms(x, zone)),
+                        )
+                    };
+                    let a = holds(text.as_ref(), cond);
+                    let b = holds(instant.as_ref(), found);
+                    as_where &= a;
+                    as_find &= b;
+                    if a != b {
+                        here.push(k.clone());
+                    }
+                }
+                if as_where != as_find {
+                    differing.extend(here);
+                    if as_where {
+                        only_where.push(id_str(self, v, it.id));
+                    } else {
+                        only_find.push(id_str(self, v, it.id));
+                    }
+                }
+            }
+            (only_where, only_find, differing)
+        });
+        let list = |ids: &[String]| match ids.len() {
+            0 => "nothing more".to_owned(),
+            n if n > 5 => format!("{} and {} more", ids[..5].join(", "), n - 5),
+            _ => ids.join(", "),
+        };
+        for k in differing {
+            errs.push(crate::validate::ArgError {
+                argument: format!("{at}/filter/{k}"),
+                code: "invalid_argument",
+                message: format!(
+                    "{k} reads two ways and they pick different items. As a where reads it (the stored text) it also picks {}; as find reads it (instants, home zone {}) it also picks {}. Nothing was changed: run find with this filter and give the items you mean as targets (id to v) instead of where",
+                    list(&only_where),
+                    zone.name(),
+                    list(&only_find)
+                ),
+            });
+        }
+        errs
+    }
+
     /// A plan's `where` filters on `created` or `updated` as find does: a
     /// date or time becomes ms and a whole day the reader's own `_within`
-    /// (FT-890). `None` when no op filters on either.
+    /// (FT-890). `None` when no op filters on either. [`Self::where_refusals`]
+    /// and [`Self::date_readings`] are answered here too, for `for_each`
+    /// templates as well.
     fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
         let Some(ops) = args["ops"].as_array() else {
             return Ok(None);
@@ -1490,6 +1672,38 @@ where
         let mut changed = false;
         let mut errs = Vec::new();
         for (i, o) in ops.iter().enumerate() {
+            // a template's copies are checked as they will be expanded; only
+            // refused, never rewritten
+            if o["op"] == "for_each" {
+                let values = o["values"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                for (n, value) in values.iter().take(flynnos_items::plan::MAX_OPS).enumerate() {
+                    let value = value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned);
+                    let copy = flynnos_items::plan::subst_template(&o["template"], n + 1, &value);
+                    let at = format!("/ops/{i}/template/where/filter");
+                    let mut found = self.where_refusals(&copy["where"], &at);
+                    if found.is_empty() {
+                        let at = format!("/ops/{i}/template/where");
+                        found = self.date_readings(&copy["op"], &copy["where"], true, &at);
+                    }
+                    for e in found {
+                        if !errs
+                            .iter()
+                            .any(|x: &crate::validate::ArgError| x.argument == e.argument)
+                        {
+                            errs.push(e);
+                        }
+                    }
+                }
+                continue;
+            }
+            let refused = self.where_refusals(&o["where"], &format!("/ops/{i}/where/filter"));
+            let readable = refused.is_empty();
+            errs.extend(refused);
             let Some(f) = o
                 .get("where")
                 .and_then(|w| w.get("filter"))
@@ -1499,18 +1713,6 @@ where
             };
             for (k, w) in f {
                 let at = format!("/ops/{i}/where/filter/{k}");
-                if w.as_object()
-                    .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
-                {
-                    errs.push(crate::validate::ArgError {
-                        argument: at,
-                        code: "invalid_argument",
-                        message:
-                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains"
-                                .into(),
-                    });
-                    continue;
-                }
                 if !matches!(k.as_str(), "created" | "updated") {
                     continue;
                 }
@@ -1525,6 +1727,10 @@ where
                         message: m,
                     }),
                 }
+            }
+            if readable {
+                let at = format!("/ops/{i}/where");
+                errs.extend(self.date_readings(&o["op"], &out["ops"][i]["where"], false, &at));
             }
         }
         if !errs.is_empty() {
@@ -1575,6 +1781,17 @@ where
         if !bad.is_empty() {
             return arg_refused(self.def(op), &bad);
         }
+        // a where filter's `tag` is taken as `tags`
+        let respelled;
+        let args = match args.get("ops").and_then(crate::op_words::read) {
+            None => args,
+            Some(ops) => {
+                let mut a = args.clone();
+                a["ops"] = ops;
+                respelled = a;
+                &respelled
+            }
+        };
         // a where takes created and updated as find does (FT-890)
         let timed;
         let args = match self.where_times(args) {
@@ -1783,7 +2000,8 @@ where
     /// that guarded the plan, once the apply has gone through (FT-357): a
     /// claimed edit is plan (with claim) plus this one call. The release is
     /// its own ledger write under a key derived from the apply's, so a retry
-    /// of the apply with the same key finishes a release that did not land.
+    /// of the apply with the same key answers the release that landed
+    /// (FT-1462), and finishes one that did not when it names the claim.
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
         // "is this what you said?": a form to Flynn (FT-207), in its own call
         if crate::forms::is_confirm_call(args) {
@@ -1807,14 +2025,17 @@ where
             .pointer("/claim/id")
             .and_then(Value::as_str)
             .and_then(|c| parse_prefixed(c, "cl-"));
-        let (n, token) = match (named, from_plan) {
-            (Some(n), _) => (
+        let claim = match (named, from_plan) {
+            (Some(n), _) => Some((
                 n,
                 args.pointer("/claim/token")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-            ),
-            (None, Some((n, t))) => (n, Some(t)),
+            )),
+            (None, Some((n, t))) => Some((n, Some(t))),
+            // FT-1462: the plan is gone, so this may be a retry of an apply
+            // that landed: it can only replay or refuse, never write
+            (None, None) if self.plan_is_gone(args, who) => None,
             (None, None) => {
                 return arg_refused(
                     self.def("apply"),
@@ -1827,7 +2048,6 @@ where
                 );
             }
         };
-        let token = token.as_deref();
         let mut r = self.apply_inner(args, who);
         if r.is_error == Some(true) {
             return r;
@@ -1837,24 +2057,27 @@ where
         };
         let key = Self::key_of(args);
         let rel_key: String = format!("{}-rl", key.chars().take(124).collect::<String>());
-        let released = match self.tron.release(
-            &self.principal(&actor),
-            n,
-            token,
-            Some("released after apply"),
-            &rel_key,
-        ) {
-            Ok(Done::Applied(c)) => {
-                json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{}", c.no)})
-            }
-            Ok(Done::Replay { rc, .. }) => {
-                json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")})
-            }
-            Ok(Done::Reused { .. }) => {
-                json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
-            }
-            Err(f) => json!({"failed": {"code": code_of(f.code), "message": f.message,
+        let released = match claim {
+            Some((n, token)) => match self.tron.release(
+                &self.principal(&actor),
+                n,
+                token.as_deref(),
+                Some("released after apply"),
+                &rel_key,
+            ) {
+                Ok(Done::Applied(c)) => {
+                    json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{}", c.no)})
+                }
+                Ok(Done::Replay { rc, .. }) => {
+                    json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")})
+                }
+                Ok(Done::Reused { .. }) => {
+                    json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
+                }
+                Err(f) => json!({"failed": {"code": code_of(f.code), "message": f.message,
                 "next": {"tool": "release", "args": {"claim": format!("cl-{n}"), "token": "<your claim token>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
+            },
+            None => self.released_before(&actor.agent, &rel_key),
         };
         let Some(sc) = r.structured_content.clone() else {
             return r;
@@ -1871,6 +2094,42 @@ where
         }
         r.structured_content = Some(new);
         r
+    }
+
+    /// True for a `plan_id` call whose plan this session no longer holds
+    /// (applied, expired or never made): applying it cannot write.
+    fn plan_is_gone(&self, args: &Value, who: &Ident) -> bool {
+        let plan = args
+            .get("plan_id")
+            .and_then(Value::as_str)
+            .and_then(|p| parse_prefixed(p, "pl-"));
+        match (who.actor.as_ref(), plan) {
+            (Some(a), Some(n)) if args.get("ops").is_none() => {
+                !self.tron.is_device_plan(n)
+                    && self.tron.step_up_ops(&self.principal(a), n).is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// `data.released` for a retry that no longer knows the claim: the
+    /// release the first call wrote under `rel_key`, read from the ledger.
+    fn released_before(&self, agent: &str, rel_key: &str) -> Value {
+        let found = self.store.read(|v, _| {
+            v.journal
+                .values()
+                .rev()
+                .filter(|j| j.meta.agent == agent)
+                .filter(|j| j.blob.get("op") == Some(&json!("release")))
+                .filter(|j| j.blob.get("key") == Some(&json!(rel_key)))
+                .find_map(|j| Some((j.blob.get("claim")?.as_u64()?, j.no)))
+        });
+        match found {
+            Some((n, rc)) => json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")}),
+            None => json!({"failed": {"code": "claim_not_found",
+                "message": "the apply stands, but no release is recorded for it and the claim of its plan is no longer known; if you still hold that claim, release it",
+                "next": {"tool": "release", "args": {"claim": "<the claim the plan was made with>", "token": "<your claim token>", "disposition": "done", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
+        }
     }
 
     pub(crate) fn apply_inner(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -1892,7 +2151,8 @@ where
             Err(r) => return r,
         };
         let key = Self::key_of(args);
-        let inline = args.get("ops");
+        let worded = args.get("ops").and_then(crate::op_words::read);
+        let inline = worded.as_ref().or_else(|| args.get("ops"));
         if inline.is_some() == args.get("plan_id").is_some() {
             return arg_refused(
                 self.def(op),
@@ -1940,7 +2200,7 @@ where
                 }],
             );
         };
-        if inline.is_none() && self.tron.is_device_plan(n) {
+        if inline.is_none() && self.tron.is_device_apply(n) {
             return self.apply_device_ops(Ok(n), &key, who, &self.principal(&actor));
         }
         // one guarded update may carry the claim the caller holds (the same
@@ -1954,6 +2214,11 @@ where
                     token: c["token"].as_str().unwrap_or("").to_owned(),
                 })
             });
+        // FT-1653: the ops as sent, read before the apply spends the plan
+        let sent = match inline {
+            Some(_) => None,
+            None => self.tron.step_up_ops(&self.principal(&actor), n),
+        };
         let result = match inline {
             Some(ops) => self.tron.apply_inline_claimed(
                 &if form_answered {
@@ -2122,12 +2387,24 @@ where
                 // the link records it added or removed (a link or attach
                 // moves no item's version, FT-602): `LK-n`, the item ends,
                 // and the words for the answer
+                let table = self.store.schema().link_table();
                 let linked = self.store.read(|v, _| {
+                    let handles: Vec<(&str, String)> = c
+                        .handles
+                        .iter()
+                        .map(|(h, i)| (h.as_str(), id_str(self, v, *i)))
+                        .collect();
                     c.links
                         .iter()
                         .filter_map(|s| flynnos_items::ids::split_id(*s))
                         .filter_map(|(_, n)| v.links.get(n))
-                        .map(|r| link_written(r, c.first_seq, c.count))
+                        .map(|r| {
+                            let mut l = link_written(r, c.first_seq, c.count);
+                            if table.get(&r.ty).is_some_and(|t| t.symmetric) {
+                                l.words = two_way_words(r, l.gone, sent.as_ref(), &handles);
+                            }
+                            l
+                        })
                         .collect::<Vec<_>>()
                 });
                 // every op was a no-op (a tag already there): nothing was
@@ -2394,6 +2671,10 @@ where
 /// `where` (it reads as a find query), not with an empty query.
 fn too_many_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
     let p = problems.iter().find(|p| p.code == "too_many")?;
+    // FT-1503: too many records, not too many matches: plan it in parts
+    if p.extra.as_ref().is_some_and(|x| x["unit"] == "records") {
+        return Some(json!({"tool": "plan", "why": p.fix}));
+    }
     let at = p.path.strip_prefix("/ops/")?;
     let n: usize = at.split('/').next()?.parse().ok()?;
     let w = ops.get(n)?.get("where")?.as_object()?;
@@ -2815,12 +3096,7 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         .filter(|e| matches!(e, flynnos_links::Ref::Item { .. }))
         .map(ToString::to_string)
         .collect();
-    let words = format!(
-        "{} {} -> {} ({label})",
-        if gone { "unlinked" } else { "linked" },
-        r.from,
-        r.to
-    );
+    let words = link_words(r, gone, &r.from.to_string(), "->", &r.to.to_string());
     let file_on = (r.ty == flynnos_items::model::ATTACHMENT
         && matches!(r.from, flynnos_links::Ref::Item { .. }))
     .then(|| r.from.to_string());
@@ -2831,6 +3107,56 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         gone,
         file_on,
     }
+}
+
+/// "linked FT-1 -> FT-2 (LK-3) as blocks".
+fn link_words(
+    r: &flynnos_links::LinkRecord,
+    gone: bool,
+    from: &str,
+    arrow: &str,
+    to: &str,
+) -> String {
+    let verb = if gone { "unlinked" } else { "linked" };
+    format!("{verb} {from} {arrow} {to} (LK-{}) as {}", r.no, r.ty)
+}
+
+/// FT-1653: a two-way link is stored lower id first, so its record does not
+/// say which end the writer named first. Echo the order of the sent link or
+/// unlink op; when no such op names both ends (a link made by a `for_each`
+/// or in a create's `links`, an unlink by `LK-n`), claim no direction.
+fn two_way_words(
+    r: &flynnos_links::LinkRecord,
+    gone: bool,
+    sent: Option<&Value>,
+    handles: &[(&str, String)],
+) -> String {
+    let (low, high) = (r.from.to_string(), r.to.to_string());
+    let id = |v: &Value| -> Option<String> {
+        let s = v.as_str()?;
+        Some(match handles.iter().find(|(h, _)| *h == s) {
+            Some((_, id)) => id.clone(),
+            None => s.trim().to_ascii_uppercase(),
+        })
+    };
+    let ops = sent.and_then(Value::as_array).into_iter().flatten();
+    for op in ops {
+        if op["type"].as_str() != Some(r.ty.as_str()) {
+            continue;
+        }
+        let from = op.get("from").or_else(|| op.get("id")).and_then(id);
+        let to = op.get("to").and_then(id);
+        match (from, to) {
+            (Some(f), Some(t)) if f == low && t == high => {
+                return link_words(r, gone, &low, "->", &high);
+            }
+            (Some(f), Some(t)) if f == high && t == low => {
+                return link_words(r, gone, &high, "->", &low);
+            }
+            _ => {}
+        }
+    }
+    link_words(r, gone, &low, "<->", &high)
 }
 
 /// The link records a batch added or removed, in ledger order: a replay

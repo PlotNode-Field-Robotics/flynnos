@@ -253,7 +253,12 @@ fn sched_bad(
 
 /// A scheduled job well again: a comment on its open ticket, if it has one.
 fn sched_green(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -> Outcome {
-    let Write::SchedGreen { repo, workflow } = &p.write else {
+    let Write::SchedGreen {
+        repo,
+        workflow,
+        rerun,
+    } = &p.write
+    else {
         return Outcome::Done;
     };
     let key = crate::ledger::sched_key(repo, workflow);
@@ -262,7 +267,11 @@ fn sched_green(door: &mut dyn Door, session: &mut Option<String>, p: &Pending) -
             door,
             session,
             &f.id,
-            crate::ledger::SCHED_GREEN_COMMENT,
+            if *rerun {
+                crate::ledger::SCHED_RERUN_COMMENT
+            } else {
+                crate::ledger::SCHED_GREEN_COMMENT
+            },
             &p.key,
         )
         .map_or_else(|o| o, |()| Outcome::Done),
@@ -795,6 +804,7 @@ mod tests {
                     closes: vec![],
                     merge_sha: None,
                     trusted: true,
+                    titled: true,
                 }],
                 ..crate::RepoState::default()
             },
@@ -1056,6 +1066,7 @@ mod tests {
             write: Write::SchedGreen {
                 repo: "example/app".into(),
                 workflow: "nightly".into(),
+                rerun: false,
             },
             tries: 0,
             since_ms: 0,
@@ -1195,6 +1206,8 @@ mod tests {
             at_ms: 9,
             kind: crate::EventKind::SchedGreen {
                 workflow: "nightly".into(),
+                run: 0,
+                rerun: false,
             },
             ..red.clone()
         };

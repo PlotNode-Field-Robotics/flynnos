@@ -15,17 +15,20 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planned::Window;
+use kora_core::planner::{FLEET_EXIT_BAD_FILES, own_updater_failure};
 use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
-    Cause, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V,
-    WouldHave,
+    Cause, CheckOutcome, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency,
+    WOULD_HAVE_V, WouldHave,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{Digest, Notice};
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
+
+mod condition;
 
 /// Would-haves kept in memory (all are on disk).
 pub const RECENT_WOULD_HAVES: usize = 5000;
@@ -36,6 +39,27 @@ pub const EVIDENCE_LINES: usize = 12;
 /// The message of a silence event. Stable, so the fingerprint (and the
 /// planner's cooldown key) is the same every time a device goes quiet.
 pub const SILENCE_MESSAGE: &str = "heartbeat missing: the Tentacle stopped sending heartbeats";
+/// Failed runs of the fleet updater in a row before Kora speaks up: about
+/// 3 hours of its 30 minute timer.
+pub const UPDATER_FAILS: u32 = 6;
+
+/// Failed runs further apart than this are not "in a row". A run may take up
+/// to its 2 hour start timeout.
+const UPDATER_GAP_MS: i64 = 3 * 60 * 60 * 1000;
+
+/// What Kora keeps about one device's fleet updater.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UpdaterRuns {
+    #[serde(default)]
+    failed: u32,
+    #[serde(default)]
+    last_fail_ms: i64,
+    #[serde(default)]
+    told_failing: bool,
+    #[serde(default)]
+    told_refused: bool,
+}
+
 /// The device name on Kora's own incidents ([`Engine::open_self`]).
 pub const SELF_DEVICE: &str = "kora";
 /// The playbook a silence event plans with.
@@ -52,6 +76,11 @@ pub struct EngineCfg {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
+    /// The fleet updater's failed runs, by device (FT-1356). Kora counts
+    /// them herself (an updater that cannot reach FlynnOS files nothing), and
+    /// the count must outlast a restart: an update restarts her too.
+    #[serde(default)]
+    updater: BTreeMap<String, UpdaterRuns>,
     #[serde(default)]
     planner: Option<PlannerState>,
     /// The unit lists devices told her (FT-1367); they age by themselves.
@@ -129,6 +158,8 @@ pub struct Engine {
     /// Silence incidents whose plan a window kept quiet, to the end of
     /// that window: if the device is still silent then, the plan is made.
     held_silence: BTreeMap<String, (String, i64)>,
+    /// The fleet updater's failed runs in a row, by device.
+    updater: BTreeMap<String, UpdaterRuns>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -164,6 +195,15 @@ fn clean(s: &str, max: usize) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)
         .collect()
+}
+
+/// The collector the Tentacle's own "running again" line names.
+fn recovered_collector(e: &Event) -> Option<&str> {
+    if e.source != Source::App || e.unit.is_some() {
+        return None;
+    }
+    let c = e.field("collector")?;
+    (e.message == format!("collector {c} running again")).then_some(c)
 }
 
 /// Playbook classes that only record (observe mode): notes, not problems.
@@ -222,12 +262,14 @@ impl Engine {
         let mut planner = planner;
         let mut units = DeviceUnits::default();
         let mut held_silence = BTreeMap::new();
+        let mut updater = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
             }
             units = saved.units;
             held_silence = saved.held_silence;
+            updater = saved.updater;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -271,6 +313,7 @@ impl Engine {
             units,
             windows: Vec::new(),
             held_silence,
+            updater,
             incidents,
             cross: BTreeMap::new(),
             would_haves,
@@ -319,7 +362,9 @@ impl Engine {
         let due: Vec<(String, String)> = self
             .held_silence
             .iter()
-            .filter(|(_, (_, end))| *end <= now_ms)
+            // FT-1435: the updater ends its window when the work is over, so
+            // a hold also ends when nothing explains the silence any more
+            .filter(|(dev, (_, end))| *end <= now_ms || !self.silence_explained(dev, now_ms))
             .map(|(dev, (id, _))| (dev.clone(), id.clone()))
             .collect();
         let mut made = Vec::new();
@@ -369,6 +414,20 @@ impl Engine {
             made.push(id);
         }
         made
+    }
+
+    /// Does planned work in force at `now_ms` still explain this silence?
+    fn silence_explained(&self, device: &str, now_ms: i64) -> bool {
+        let e = Event::new(
+            device,
+            Source::App,
+            now_ms,
+            Severity::Critical,
+            SILENCE_MESSAGE,
+        );
+        self.windows
+            .iter()
+            .any(|w| w.device == device && w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
     }
 
     /// What Kora knows about a device's units.
@@ -513,6 +572,9 @@ impl Engine {
     /// incident, as an `open_ticket` would-have with the subject she would
     /// have used. Nothing is written to FlynnOS.
     pub fn record_open_ticket(&mut self, rec: &IncidentRecord, subject: &str, now_ms: i64) {
+        if !self.wants_ticket(rec) {
+            return;
+        }
         let id = hash::id("wh-ticket-", &[&rec.id]);
         if self.would_have(&id).is_some() {
             return;
@@ -560,6 +622,77 @@ impl Engine {
         self.keep_would_have(w);
     }
 
+    /// FT-1563: would Kora file a ticket for this incident? Warn mode
+    /// records what this says and act mode files by it. Always for silence
+    /// and for a Critical incident; else one of its plans (for a
+    /// cross-device incident, or one of its members') must count.
+    pub fn wants_ticket(&self, rec: &IncidentRecord) -> bool {
+        let wants = |r: &IncidentRecord| {
+            r.kind == IncidentKind::Silence
+                || r.severity == Severity::Critical
+                || r.would_haves.iter().any(|id| {
+                    self.would_have(id)
+                        .is_some_and(|w| self.plan_wants_ticket(&w.plan))
+                })
+        };
+        wants(rec)
+            || (rec.kind == IncidentKind::Cross
+                && self
+                    .incidents
+                    .values()
+                    .any(|r| r.cross.as_deref() == Some(rec.id.as_str()) && wants(r)))
+    }
+
+    /// A plan counts when its problem is still there (no check failed) and
+    /// its playbook escalates to a ticket. A record-only plan counts, and so
+    /// does a blocked one: that is when a person is needed.
+    fn plan_wants_ticket(&self, p: &WouldHave) -> bool {
+        !p.preconditions
+            .iter()
+            .any(|c| c.outcome == CheckOutcome::Failed)
+            && self
+                .planner
+                .playbooks()
+                .iter()
+                .any(|b| b.id == p.playbook && b.escalate.iter().any(|s| s.verb == "ticket"))
+    }
+
+    /// FT-1564: the Tentacle says a collector runs again. Its stall is over:
+    /// close the incident that holds nothing else and forget the plan's
+    /// cooldown and tries.
+    fn collector_recovered(&mut self, device: &str, collector: &str, now_ms: i64) {
+        let stalled = format!("collector {collector} stalled");
+        self.planner.resolved(
+            "collector_stalled",
+            device,
+            &format!("collector={collector}"),
+        );
+        let mut crosses = Vec::new();
+        for r in self.incidents.values_mut() {
+            if r.kind == IncidentKind::Events
+                && r.is_open()
+                && r.devices.iter().any(|d| d == device)
+                && !r.events.is_empty()
+                && r.events.iter().all(|e| e.message.starts_with(&stalled))
+            {
+                r.closed_ms = Some(now_ms);
+                crosses.extend(r.cross.clone());
+                self.dirty.insert(r.id.clone());
+            }
+        }
+        // a cross-device incident with no open member left is over too
+        for x in crosses {
+            let open = |r: &IncidentRecord| r.is_open() && r.cross.as_deref() == Some(x.as_str());
+            if self.incidents.values().any(open) {
+                continue;
+            }
+            if let Some(r) = self.incidents.get_mut(&x) {
+                r.closed_ms = Some(now_ms);
+                self.dirty.insert(x);
+            }
+        }
+    }
+
     fn evidence_of(rec: &IncidentRecord) -> Vec<String> {
         rec.events
             .iter()
@@ -582,6 +715,13 @@ impl Engine {
     /// is the planner's clock (receive time for real devices, the event's
     /// own time in a replay).
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        if let Some((condition, subject)) = Self::condition_of(e) {
+            return self.condition(e, condition, subject, now_ms);
+        }
+        if let Some(c) = recovered_collector(e) {
+            self.collector_recovered(&e.device, c, now_ms);
+            return Outcome::default();
+        }
         let mut out = Outcome::default();
         let map = self.maps.get(&e.device).unwrap_or(&self.empty);
         let ctx = PlanContext {
@@ -599,6 +739,24 @@ impl Engine {
             .map(str::to_string)
             .collect();
         let planned = self.planner.plan(e, &ctx);
+        // FT-1356: a failed run of our own updater is only a record. The
+        // count of runs in a row is what may raise an incident.
+        if own_updater_failure(e) {
+            self.note_updater_run(e, now_ms, &mut out);
+            for plan in planned.plans {
+                out.plans.push(plan.id.clone());
+                let w = StoredWouldHave {
+                    ns: self.cfg.ns.to_string(),
+                    origin: Origin::Kora,
+                    received_ms: now_ms,
+                    incident: None,
+                    evidence: Vec::new(),
+                    plan,
+                };
+                self.keep_would_have(w);
+            }
+            return out;
+        }
         // chatter is stored raw and goes no further
         if matching.is_empty() && e.severity < Severity::Error {
             return out;
@@ -705,6 +863,7 @@ impl Engine {
                 ticket: None,
                 alerted_ms: None,
                 reopens: 0,
+                unheard: Default::default(),
             });
         if reopened {
             // it starts again with the weight of this occurrence, not the
@@ -1009,6 +1168,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         track.open = Some(id.clone());
         // the per-device incidents of this class join it
@@ -1126,6 +1286,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         let evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
@@ -1188,6 +1349,129 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
+        };
+        self.incidents.insert(id.clone(), rec);
+        self.dirty.insert(id.clone());
+        Some(id)
+    }
+
+    /// Follow the fleet updater's runs by what systemd (PID 1) writes about
+    /// its unit: [`UPDATER_FAILS`] failed runs in a row raise one incident,
+    /// a release whose files do not check out raises one at once, and a run
+    /// that ends well closes them and starts the count again. The unit's own
+    /// output is in another journal namespace, so it is not used; neither is
+    /// the unit poll, which repeats the journal's line and sees "left the
+    /// failed state" as soon as the next run only starts.
+    fn note_updater_run(&mut self, e: &Event, now_ms: i64, out: &mut Outcome) {
+        if e.field("seen_by") == Some("systemctl")
+            || e.field("unit_scope").is_some_and(|s| s != "system")
+        {
+            return;
+        }
+        let msg = e.message.as_str();
+        let device = e.device.clone();
+        let failing = format!("updater:{device}");
+        let refused = format!("updater-refused:{device}");
+        if msg.contains("Deactivated successfully") || msg.starts_with("Finished ") {
+            self.updater.remove(&device);
+            for r in self.incidents.values_mut() {
+                if r.is_open() && (r.fingerprint == failing || r.fingerprint == refused) {
+                    r.closed_ms = Some(now_ms);
+                    r.last_ms = now_ms;
+                    self.dirty.insert(r.id.clone());
+                }
+            }
+            return;
+        }
+        let bad_files = msg.contains("Main process exited")
+            && msg.contains(&format!("status={FLEET_EXIT_BAD_FILES}/"));
+        let failed = msg.contains("Failed with result");
+        if !bad_files && !failed {
+            return;
+        }
+        let runs = self.updater.entry(device.clone()).or_default();
+        if bad_files {
+            if runs.told_refused {
+                return;
+            }
+            runs.told_refused = true;
+            out.touched.extend(self.open_updater(
+                &refused,
+                &format!(
+                    "{device}: the fleet updater refused a release, its files do not check out"
+                ),
+                e,
+                now_ms,
+            ));
+            return;
+        }
+        // runs far apart were not "in a row": a good run between them was
+        // not seen
+        if e.time_ms.saturating_sub(runs.last_fail_ms) > UPDATER_GAP_MS {
+            runs.failed = 0;
+        }
+        runs.failed = runs.failed.saturating_add(1);
+        runs.last_fail_ms = e.time_ms;
+        if runs.failed >= UPDATER_FAILS && !runs.told_failing && !runs.told_refused {
+            runs.told_failing = true;
+            out.touched.extend(self.open_updater(
+                &failing,
+                &format!(
+                    "{device}: the fleet updater keeps failing ({UPDATER_FAILS} runs in a row)"
+                ),
+                e,
+                now_ms,
+            ));
+        }
+    }
+
+    /// One updater incident: it gets a ticket (in warn mode, the would-be
+    /// one), no playbook and so no step, and stays open until a good run.
+    /// None when one is open already.
+    fn open_updater(
+        &mut self,
+        fingerprint: &str,
+        title: &str,
+        e: &Event,
+        now_ms: i64,
+    ) -> Option<String> {
+        if self
+            .incidents
+            .values()
+            .any(|r| r.fingerprint == fingerprint && r.is_open())
+        {
+            return None;
+        }
+        let id = hash::id("uinc-", &[fingerprint, &now_ms.to_string()]);
+        let rec = IncidentRecord {
+            id: id.clone(),
+            fingerprint: fingerprint.to_string(),
+            kind: IncidentKind::Events,
+            devices: vec![e.device.clone()],
+            title: title.to_string(),
+            urgency: Urgency::High,
+            severity: Severity::Critical,
+            opened_ms: now_ms,
+            last_ms: now_ms,
+            closed_ms: None,
+            count: 1,
+            cause: Cause {
+                fingerprint: fingerprint.to_string(),
+                node: None,
+                message: clean(&e.message, 300),
+                suspect: Some(
+                    "see journalctl --namespace=flynnos for flynnos-tentacle-fleet".into(),
+                ),
+            },
+            events: Vec::new(),
+            playbooks: Vec::new(),
+            would_haves: Vec::new(),
+            cross: None,
+            ticket: None,
+            alerted_ms: None,
+            reopens: 0,
+            unheard: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -1217,6 +1501,25 @@ impl Engine {
         Some(id)
     }
 
+    /// The problem of incident `id` is over: forget the planner's tries.
+    fn forget_tries(&mut self, id: &str) {
+        let keys: Vec<(String, String, String)> = self
+            .would_haves
+            .iter()
+            .filter(|w| w.incident.as_deref() == Some(id))
+            .map(|w| {
+                (
+                    w.plan.playbook.clone(),
+                    w.plan.device.clone(),
+                    w.plan.key.clone(),
+                )
+            })
+            .collect();
+        for (pb, device, key) in keys {
+            self.planner.resolved(&pb, &device, &key);
+        }
+    }
+
     /// Close incidents that have been quiet for a whole window, and forget
     /// the planner's tries for their keys. Returns the closed ids.
     pub fn close_stale(&mut self, now_ms: i64) -> Vec<String> {
@@ -1244,8 +1547,12 @@ impl Engine {
                 closed.push(r.id.clone());
             }
             // an events incident no grouper holds (after a restart) closes too
+            // (not an updater incident: only a good run closes that)
             if r.kind == IncidentKind::Events
                 && r.is_open()
+                // a condition ends when the device says so, not by quiet
+                && !r.fingerprint.starts_with(condition::PREFIX)
+                && !r.fingerprint.starts_with("updater")
                 && now_ms.saturating_sub(r.last_ms) > window
             {
                 r.closed_ms = Some(now_ms);
@@ -1255,21 +1562,7 @@ impl Engine {
         closed.sort();
         closed.dedup();
         for id in &closed {
-            let keys: Vec<(String, String, String)> = self
-                .would_haves
-                .iter()
-                .filter(|w| w.incident.as_deref() == Some(id.as_str()))
-                .map(|w| {
-                    (
-                        w.plan.playbook.clone(),
-                        w.plan.device.clone(),
-                        w.plan.key.clone(),
-                    )
-                })
-                .collect();
-            for (pb, device, key) in keys {
-                self.planner.resolved(&pb, &device, &key);
-            }
+            self.forget_tries(id);
             self.dirty.insert(id.clone());
         }
         // keep memory bounded: drop the oldest closed incidents
@@ -1307,6 +1600,7 @@ impl Engine {
             planner: Some(self.planner.state().clone()),
             units: self.units.clone(),
             held_silence: self.held_silence.clone(),
+            updater: self.updater.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

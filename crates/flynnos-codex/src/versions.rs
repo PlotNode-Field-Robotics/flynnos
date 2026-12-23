@@ -4,10 +4,12 @@
 
 use flynnos_items::model::{Event, FieldMap, ItemState, View};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 
 /// The history rows, oldest first: one per change that touched fields.
 pub fn list(view: &View, it: &ItemState) -> Value {
     let mut rows = Vec::new();
+    let states = states(it);
     for h in &it.history {
         let fields: Vec<String> = match &h.ev {
             Event::Created { fields, .. } => fields.keys().cloned().collect(),
@@ -29,7 +31,7 @@ pub fn list(view: &View, it: &ItemState) -> Value {
         }
         // a change that puts back what an earlier version said is named
         // (FT-996): the rollback op is an update, so it is read from the text
-        if let Some(w) = restores(it, h) {
+        if let Some(w) = restores(&states, h) {
             j["restores"] = json!(format!("v:{w}"));
         }
         rows.push(j);
@@ -37,20 +39,108 @@ pub fn list(view: &View, it: &ItemState) -> Value {
     json!({"id": flynnos_items::ids::display(it.id), "current": it.version, "versions": rows})
 }
 
+/// One version's fields, each value as a number: equal values, equal numbers.
+type State<'a> = BTreeMap<&'a str, u32>;
+
+/// Every version's fields, version 1 first, from one walk back through the
+/// history (FT-1556): comparing two versions never rebuilds or copies either.
+fn states(it: &ItemState) -> Vec<State<'_>> {
+    let mut seen: HashMap<Value, u32> = HashMap::new();
+    let mut number = |v: &Value| match seen.get(v) {
+        Some(n) => *n,
+        None => {
+            let n = seen.len() as u32;
+            seen.insert(v.clone(), n);
+            n
+        }
+    };
+    let mut f = it.fields.clone();
+    let mut cur: State<'_> = it
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), number(v)))
+        .collect();
+    let mut out = Vec::with_capacity(it.version as usize);
+    let mut later = it.history.iter().rev().peekable();
+    for v in (1..=it.version).rev() {
+        while let Some(h) = later.next_if(|h| h.version > v) {
+            undo(&mut f, &h.ev);
+            let touched: Vec<&str> = match &h.ev {
+                Event::Patched { set, unset, .. } => {
+                    set.keys().chain(unset).map(String::as_str).collect()
+                }
+                Event::Tagged { .. } => vec!["tags"],
+                _ => continue,
+            };
+            for k in touched {
+                match f.get(k) {
+                    Some(x) => {
+                        cur.insert(k, number(x));
+                    }
+                    None => {
+                        cur.remove(k);
+                    }
+                }
+            }
+        }
+        out.push(cur.clone());
+    }
+    out.reverse();
+    out
+}
+
 /// The newest earlier version (before the one just ahead of `h`) whose
 /// fields are the ones `h` leaves, on every field `h` touched.
-fn restores(it: &ItemState, h: &flynnos_items::model::HistEntry) -> Option<u32> {
+fn restores(states: &[State<'_>], h: &flynnos_items::model::HistEntry) -> Option<u32> {
     let Event::Patched { set, unset, .. } = &h.ev else {
         return None;
     };
     if h.version < 3 {
         return None;
     }
-    let now = fields_at(it, h.version)?;
-    let keys: Vec<&String> = set.keys().chain(unset.iter()).collect();
-    (1..h.version - 1).rev().find(|w| {
-        fields_at(it, *w).is_some_and(|then| keys.iter().all(|k| then.get(*k) == now.get(*k)))
-    })
+    let at = |v: u32| states.get(v as usize - 1);
+    let now = at(h.version)?;
+    let keys: Vec<&str> = set.keys().chain(unset).map(String::as_str).collect();
+    (1..h.version - 1)
+        .rev()
+        .find(|w| at(*w).is_some_and(|then| keys.iter().all(|k| then.get(k) == now.get(k))))
+}
+
+/// Take one change back off the fields.
+fn undo(f: &mut FieldMap, ev: &Event) {
+    #[cfg(test)]
+    tests::UNDONE.with(|n| n.set(n.get() + 1));
+    match ev {
+        Event::Patched { set, unset, before } => {
+            for k in set.keys().chain(unset.iter()) {
+                match before.get(k) {
+                    Some(b) => {
+                        f.insert(k.clone(), b.clone());
+                    }
+                    None => {
+                        f.remove(k);
+                    }
+                }
+            }
+        }
+        Event::Tagged { add, remove } => {
+            let mut t: Vec<Value> = f
+                .get("tags")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            t.retain(|x| !x.as_str().is_some_and(|s| add.iter().any(|a| a == s)));
+            for r in remove {
+                t.push(Value::String(r.clone()));
+            }
+            if t.is_empty() {
+                f.remove("tags");
+            } else {
+                f.insert("tags".into(), Value::Array(t));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The fields as they stood at version `v`: later changes undone, newest first.
@@ -60,37 +150,7 @@ pub fn fields_at(it: &ItemState, v: u32) -> Option<FieldMap> {
     }
     let mut f = it.fields.clone();
     for h in it.history.iter().rev().filter(|h| h.version > v) {
-        match &h.ev {
-            Event::Patched { set, unset, before } => {
-                for k in set.keys().chain(unset.iter()) {
-                    match before.get(k) {
-                        Some(b) => {
-                            f.insert(k.clone(), b.clone());
-                        }
-                        None => {
-                            f.remove(k);
-                        }
-                    }
-                }
-            }
-            Event::Tagged { add, remove } => {
-                let mut t: Vec<Value> = f
-                    .get("tags")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                t.retain(|x| !x.as_str().is_some_and(|s| add.iter().any(|a| a == s)));
-                for r in remove {
-                    t.push(Value::String(r.clone()));
-                }
-                if t.is_empty() {
-                    f.remove("tags");
-                } else {
-                    f.insert("tags".into(), Value::Array(t));
-                }
-            }
-            _ => {}
-        }
+        undo(&mut f, &h.ev);
     }
     Some(f)
 }
@@ -302,4 +362,132 @@ pub fn rollback_update(it: &ItemState, to: u32, expected: &str) -> Option<Value>
         op["unset"] = json!(unset);
     }
     Some(op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flynnos_items::model::{HistEntry, Meta};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// History entries taken back off a field map, on this thread.
+        pub(super) static UNDONE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// An article with `n` versions, made by going forward: edits that often
+    /// put an old value back, a field set and unset, and tags on and off.
+    fn article(n: u32) -> ItemState {
+        let meta = Meta {
+            rc: 1,
+            t: 0,
+            agent: "desk".into(),
+            session: "s".into(),
+            wv: 0,
+        };
+        let mut fields = FieldMap::new();
+        fields.insert("body".into(), json!("text 0"));
+        let mut history = vec![HistEntry {
+            version: 1,
+            seq: 1,
+            meta: meta.clone(),
+            ev: Event::Created {
+                kind: "article".into(),
+                prefix: "CDX".into(),
+                fields: fields.clone(),
+                parent: None,
+                links: Vec::new(),
+            },
+        }];
+        let mut tagged = false;
+        for v in 2..=n {
+            let ev = if v % 11 == 0 {
+                tagged = !tagged;
+                let tag = vec!["solar".to_string()];
+                if tagged {
+                    fields.insert("tags".into(), json!(["solar"]));
+                } else {
+                    fields.remove("tags");
+                }
+                let (add, remove) = if tagged {
+                    (tag, Vec::new())
+                } else {
+                    (Vec::new(), tag)
+                };
+                Event::Tagged { add, remove }
+            } else {
+                let key = if v % 3 == 0 { "why" } else { "body" };
+                let before: FieldMap = fields
+                    .get(key)
+                    .map(|x| (key.to_string(), x.clone()))
+                    .into_iter()
+                    .collect();
+                let (mut set, mut unset) = (FieldMap::new(), Vec::new());
+                if v % 21 == 0 && !before.is_empty() {
+                    fields.remove(key);
+                    unset.push(key.to_string());
+                } else {
+                    // a few values that come round again, and some that never do
+                    let x = if v % 5 == 0 { 1000 + v } else { v % 7 };
+                    set.insert(key.to_string(), json!(format!("text {x}")));
+                    fields.insert(key.to_string(), set[key].clone());
+                }
+                Event::Patched { set, unset, before }
+            };
+            history.push(HistEntry {
+                version: v,
+                seq: u64::from(v),
+                meta: meta.clone(),
+                ev,
+            });
+        }
+        ItemState {
+            id: 1,
+            kind: "article".into(),
+            fields,
+            parent: None,
+            links: Vec::new(),
+            closed: None,
+            voided: false,
+            version: n,
+            created: meta.clone(),
+            updated: meta,
+            history,
+        }
+    }
+
+    /// The answer worked out the slow way: each version rebuilt on its own.
+    fn slow(it: &ItemState, h: &HistEntry) -> Option<u32> {
+        let Event::Patched { set, unset, .. } = &h.ev else {
+            return None;
+        };
+        if h.version < 3 {
+            return None;
+        }
+        let now = fields_at(it, h.version)?;
+        (1..h.version - 1).rev().find(|w| {
+            fields_at(it, *w)
+                .is_some_and(|then| set.keys().chain(unset).all(|k| then.get(k) == now.get(k)))
+        })
+    }
+
+    /// FT-1556: the version list reads each history entry once, and names the
+    /// same restored versions as rebuilding every version would.
+    #[test]
+    fn the_version_list_walks_history_once() {
+        let n = 200;
+        let it = article(n);
+        UNDONE.with(|c| c.set(0));
+        let got = list(&View::default(), &it);
+        assert_eq!(UNDONE.with(Cell::get), n as usize - 1);
+        let rows = got["versions"].as_array().unwrap();
+        assert_eq!(rows.len(), n as usize);
+        let mut restored = 0;
+        for (row, h) in rows.iter().zip(&it.history) {
+            let want = slow(&it, h).map(|w| json!(format!("v:{w}")));
+            restored += usize::from(want.is_some());
+            assert_eq!(row.get("restores"), want.as_ref(), "v:{}", h.version);
+        }
+        assert!(restored > 20, "{restored}");
+    }
 }

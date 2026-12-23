@@ -37,6 +37,61 @@ with sync_playwright() as p:
             if sw > w + 1: errors.append(f'{name}-{tag}: horizontal overflow {sw} > {w}')
             pg.screenshot(path=os.path.join(out, f'{name}-{tag}.png'), full_page=True)
             ctx.close()
+    # What the cards must say when something is wrong or unknown (FT-1535, FT-1536).
+    def texts(view, flag, *selectors):
+        pg = b.new_page()
+        pg.on('pageerror', lambda e: errors.append(f'{view}&{flag}: pageerror: {e}'))
+        pg.goto(f'http://127.0.0.1:{port}/addons/flynnos-dashboards/test/harness.html?view={view}&{flag}')
+        pg.wait_for_function('window.__ready===true', timeout=15000)
+        pg.wait_for_timeout(500)
+        got = [' | '.join(pg.locator(s).all_text_contents()) for s in selectors]
+        pg.close()
+        return got
+    def expect(name, ok, got):
+        if not ok: errors.append(f'assert {name}: got {got!r}')
+    if not sys.argv[2:]:
+        # a new temperature under the same state "sunny" must be drawn (FT-1545)
+        pg = b.new_page()
+        pg.goto(f'http://127.0.0.1:{port}/addons/flynnos-dashboards/test/harness.html?view=overview')
+        pg.wait_for_function('window.__ready===true', timeout=15000)
+        pg.evaluate("""() => {
+          const hass = (t, at) => ({ config: { unit_system: { temperature: '°F' } }, locale: {}, callWS: async () => ({}),
+            states: { 'weather.home': { entity_id: 'weather.home', state: 'sunny', last_updated: at, attributes: { temperature: t, temperature_unit: '°F' } } } });
+          window.__wx = ['flynnos-weather', 'flynnos-solar-today'].map((tag) => {
+            const e = document.createElement(tag); e.setConfig({}); document.body.appendChild(e); e.hass = hass(61, '2030-01-01T00:00:00Z'); return e;
+          });
+          window.__wx.forEach((e) => { e.hass = hass(87, '2030-01-01T01:00:00Z'); });
+        }""")
+        pg.wait_for_timeout(2500)  # cards paint at most every 2 s
+        got = pg.evaluate("() => window.__wx.map((e) => e.shadowRoot.querySelector('.big .num, .wx .num').textContent)")
+        expect('weather attributes repaint', got == ['87', '87'], got)
+        pg.close()
+        head, = texts('overview', 'ok', 'flynnos-header h1')
+        expect('healthy house is all clear', 'Everything is running.' in head, head)
+        head, notes = texts('overview', 'eg4gone', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('dead EG4 reader is not all clear', 'Everything is running.' not in head, head)
+        expect('dead EG4 reader is reported', 'EG4 1 not reporting' in notes and 'EG4 2 not reporting' in notes, notes)
+        head, chips, notes = texts('overview', 'wangone', 'flynnos-header h1', 'flynnos-header .chips', 'flynnos-notices .n b')
+        expect('unavailable WAN is unknown', 'Everything is running.' not in head and 'WAN UNKNOWN' in chips and 'WAN DOWN' not in chips and 'status unknown' in notes, (head, chips, notes))
+        # the WAN sensor is the one the eero reader publishes; without it nothing is all clear (FT-1703)
+        head, chips = texts('overview', 'ok', 'flynnos-header h1', 'flynnos-header .chips')
+        expect('healthy WAN reads online', 'ONLINE' in chips, (head, chips))
+        head, chips, notes = texts('overview', 'wanmissing', 'flynnos-header h1', 'flynnos-header .chips', 'flynnos-notices .n b')
+        expect('missing WAN sensor is not all clear', 'Everything is running.' not in head and 'WAN UNKNOWN' in chips and 'status unknown' in notes, (head, chips, notes))
+        rows, = texts('systems', 'wanmissing', 'flynnos-vitals .svc div')
+        expect('vitals lists a missing WAN as unknown', 'eero WANunknown' in rows, rows)
+        for flag in ('wangone', 'wanmissing'):
+            drawn, = texts('network', flag, 'flynnos-network-map svg text')
+            expect(f'map draws {flag} as unknown', 'WAN UNKNOWN' in drawn and 'WAN DOWN' not in drawn, drawn)
+        head, notes = texts('overview', 'fo=stale', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('stale backup raises a notice', 'Everything is running.' not in head and 'sea backup stale' in notes, (head, notes))
+        expect('healthy problem flags raise none', 'flynnosd problem' not in notes and 'Something is down' not in notes, notes)
+        rows, = texts('systems', 'fo=stale', 'flynnos-vitals .svc div')
+        expect('vitals lists export problem flags', 'flynnosdok' in rows and 'sea backup staleproblem' in rows, rows)
+        head, notes = texts('overview', 'fo=dead', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('dead export is not all clear', 'Everything is running.' not in head and 'FlynnOS status not reporting' in notes, (head, notes))
+        head, notes = texts('overview', 'fo=unk', 'flynnos-header h1', 'flynnos-notices .n b')
+        expect('unknown problem flag is not all clear', 'Everything is running.' not in head and 'FlynnOS status partly unknown' in notes, (head, notes))
     b.close()
 if errors:
     print('\n'.join(sorted(set(errors)))); sys.exit(1)

@@ -13,10 +13,10 @@ Search finds a ticket or record from a few words or its id. It answers as you ty
 
 ## What you can do
 
-- **Open it.** Press the magnifying glass at the top right of any screen, or use the shortcut `g s`. It opens at `/search`.
-- **Search.** Type words or an id. Every word you type must match somewhere in the id, title, tags, kind or status. An id matches from its start: `ft-2` finds FT-2 and FT-21. A title matches words that begin with what you typed, or any text inside it. Kind and status match whole words, such as `bug` or `waiting`. The best match is first.
+- **Open it.** Press the magnifying glass at the top right of any screen, or use the shortcut `g s`. It opens at `/search`, with the cursor in the box.
+- **Search.** Type words or an id. Every word you type must match somewhere in the id, title, tags, kind or status. An id matches from its start: `ft-2` finds FT-2 and FT-21. A title matches words that begin with what you typed, or any text inside it. Kind and status match whole words, such as `bug` or `waiting`. The best match is first; Enter opens it.
 - **Narrow it.** Start with `t:` to look at tickets only, or `n:` for notes only. `t:pump` finds tickets about pumps.
-- **Read the best match.** It is shown as a card with the id, kind, status, last change date, version and tags. Press its id to open the item page. The other matches are rows below it, up to 12 in all. Press a row to move it to the card.
+- **Read the best match.** It is shown as a card with the id, kind, status, last change date, version and tags. Press its id, or Enter in the box, to open the item page. The other matches are rows below it, up to 12 in all. Press a row to open it.
 - **Capture.** If you typed words without a prefix, a Capture this card shows them. Capture it saves them as a new idea, one line of at most 80 characters. If you press it again for the same words, it says "Already captured". It needs a connection: when it cannot send, it says it may not have been sent. Trying again is safe and cannot file the thought twice.
 
 The line at the bottom says how many items the copy holds and when it was last updated. People records are never in it.
@@ -27,7 +27,8 @@ You type `pump ft-1`. Only tickets with a word starting `pump` and an id startin
 
 ## When something goes wrong
 
-- **Offline:** search still answers from the last copy, and the bottom line says "Offline. Searching the copy from" the date. If there is no copy yet, it says so, and nothing can be found until you are online once.
+- **Offline:** in an app that is already open, search still answers from the last copy, and the bottom line says "Offline. Searching the copy from" the date. If there is no copy yet, it says so, and nothing can be found until you are online once.
+- **Started or reloaded with no signal:** the app shows the sign-in page, and Search cannot be opened until the server answers and you press Try again.
 - **The copy is old:** the bottom line says when it was synced. Changes made elsewhere show up after it syncs again.
 - **A ticket is missing:** it may be new and not synced yet, or it is a person's record, which is never kept here.
 

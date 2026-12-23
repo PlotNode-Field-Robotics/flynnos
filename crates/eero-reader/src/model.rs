@@ -90,7 +90,8 @@ pub struct Client {
     pub ip: Option<String>,
     pub maker: Option<String>,
     pub device_type: Option<String>,
-    pub connected: bool,
+    /// `None` when eero does not say: not the same as away.
+    pub connected: Option<bool>,
     pub wireless: Option<bool>,
     /// `wired`, `wireless` or `unknown`.
     pub connection: String,
@@ -148,6 +149,10 @@ pub struct Network {
     pub clients_count: u32,
     pub nodes: Vec<Node>,
     pub clients: Vec<Client>,
+    /// The reply held the node list and the device list. A list that is
+    /// missing is not an empty one: nothing may be removed on its account.
+    pub has_nodes: bool,
+    pub has_clients: bool,
 }
 
 pub fn parse_node(v: &Value) -> Option<Node> {
@@ -241,7 +246,7 @@ pub fn parse_client(v: &Value) -> Option<Client> {
         ip: text(v, &["ip"]).or_else(|| text(v, &["ipv4"])),
         maker: text(v, &["manufacturer"]),
         device_type: text(v, &["device_type"]),
-        connected: flag(v, &["connected"]).unwrap_or(false),
+        connected: flag(v, &["connected"]),
         wireless,
         connection,
         source_url: text(v, &["source", "url"]),
@@ -281,15 +286,18 @@ pub fn parse_network(link: &str, net: &Value, eeros: Option<&Value>, devices: &V
     let node_list = eeros
         .and_then(Value::as_array)
         .or_else(|| at(net, &["eeros", "data"]).and_then(Value::as_array));
+    let has_nodes = node_list.is_some();
     let nodes: Vec<Node> = node_list
         .map(|l| l.iter().filter_map(parse_node).collect())
         .unwrap_or_default();
-    let clients: Vec<Client> = devices
+    let client_list = devices
         .as_array()
-        .or_else(|| devices.get("data").and_then(Value::as_array))
+        .or_else(|| devices.get("data").and_then(Value::as_array));
+    let has_clients = client_list.is_some();
+    let clients: Vec<Client> = client_list
         .map(|l| l.iter().filter_map(parse_client).collect())
         .unwrap_or_default();
-    let counted = clients.iter().filter(|c| c.connected).count() as u32;
+    let counted = clients.iter().filter(|c| c.connected == Some(true)).count() as u32;
     Network {
         id: id_from_link(link).unwrap_or_else(|| "net".into()),
         name: text(net, &["name"]).unwrap_or_else(|| "eero".into()),
@@ -302,6 +310,8 @@ pub fn parse_network(link: &str, net: &Value, eeros: Option<&Value>, devices: &V
         clients_count: counted,
         nodes,
         clients,
+        has_nodes,
+        has_clients,
     }
 }
 
@@ -447,7 +457,7 @@ mod tests {
     fn offline_client_has_no_ip_and_is_not_counted() {
         let n = network();
         let phone = &n.clients[3];
-        assert!(!phone.connected && phone.ip.is_none());
+        assert!(phone.connected == Some(false) && phone.ip.is_none());
     }
 
     #[test]

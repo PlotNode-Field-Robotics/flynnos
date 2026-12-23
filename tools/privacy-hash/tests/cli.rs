@@ -272,3 +272,85 @@ fn each_run_picks_a_new_salt() {
     let b = hash_list("zorblax\n");
     assert_ne!(a, b);
 }
+
+#[test]
+fn tag_messages_identities_and_ref_names_are_scanned_without_printing_them() {
+    let blob = hash_list("zorblax\nfakeworth\nquuxington\n");
+    let r = tmp("meta");
+    git(&r, &["init", "-q", "-b", "main"]);
+    fs::write(r.join("clean.txt"), "nothing to see\n").unwrap();
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-q", "-m", "first"]);
+    // The term only in an author's email.
+    git(
+        &r,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author=Test <zorblax@example.invalid>",
+            "-m",
+            "second",
+        ],
+    );
+    // Only in a tag message; only in a tag name; only in a branch name.
+    git(&r, &["tag", "-a", "v1", "-m", "notes\nfor Fakeworth"]);
+    git(&r, &["tag", "-a", "quuxington-v2", "-m", "clean"]);
+    git(&r, &["branch", "topic/zorblax"]);
+    let (o, report, status) = scan(&r, Some(&blob), &[]);
+    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{stderr}");
+    assert_eq!(status, "found");
+    for text in [&String::from_utf8_lossy(&o.stdout), &stderr[..], &report] {
+        assert_no_secrets(text);
+    }
+    assert!(report.contains("- author email: git object "), "{report}");
+    assert!(report.contains("- tag message: tag object "), "{report}");
+    assert!(report.contains(" line 2 (1 match(es))"), "{report}");
+    assert!(report.contains("- a tag name (withheld"), "{report}");
+    assert!(report.contains("- a branch name (withheld"), "{report}");
+    // A tag's name is not reported as a file name.
+    assert!(!report.contains("a file or directory name"), "{report}");
+    assert!(report.starts_with("4 match(es) in 4 place(s)"), "{report}");
+}
+
+#[test]
+fn the_repository_commit_identity_and_service_addresses_are_not_findings() {
+    let blob = hash_list("noreply\nquuxington\n");
+    let r = tmp("allowed");
+    git(&r, &["init", "-q", "-b", "main"]);
+    for author in [
+        "Quuxington <45343084+rafe-walker@users.noreply.github.com>",
+        "GitHub <noreply@github.com>",
+        "Claude <noreply@anthropic.com>",
+        "robot <1+robot[bot]@users.noreply.github.com>",
+    ] {
+        let author = format!("--author={author}");
+        git(&r, &["commit", "-q", "--allow-empty", &author, "-m", "x"]);
+    }
+    let (o, report, status) = scan(&r, Some(&blob), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "clean", "{report}");
+}
+
+#[test]
+fn utf16_files_and_release_records_are_scanned() {
+    let blob = hash_list("quuxington\n");
+    let r = tmp("utf16");
+    git(&r, &["init", "-q", "-b", "main"]);
+    let mut data = vec![0xFF, 0xFE];
+    data.extend("hi Quuxington".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(r.join("wide.txt"), data).unwrap();
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-q", "-m", "wide"]);
+    let rec = tmp("rel").join("records");
+    fs::write(&rec, b"release #5 title+body\0v1\nQuuxington\0").unwrap();
+    let (o, report, status) = scan(&r, Some(&blob), &["--records", rec.to_str().unwrap()]);
+    assert!(o.status.success());
+    assert_eq!(status, "found");
+    assert!(report.contains("` wide.txt ` line 1"), "{report}");
+    assert!(
+        report.contains("- release #5 title+body: line 2"),
+        "{report}"
+    );
+}

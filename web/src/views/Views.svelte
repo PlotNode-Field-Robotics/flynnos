@@ -25,7 +25,7 @@
   // An epic is its group's heading, also with no tickets to show (FT-689): the
   // number (FT-n) opens the epic, anywhere else on the heading folds the group.
   // Its More menu holds the layouts, the ticket smart filters and saved views.
-  // Other kinds (Codex) are unchanged.
+  // Other kinds are unchanged (Codex has its own screen).
   //
   // Layouts (FT-668): List (the grouped list, the default), Table (sortable
   // columns), Timeline (by date on weeks, with a Today line) and Board (one
@@ -40,6 +40,8 @@
   // ticket at /i/FT-n without leaving this screen, so the list keeps its
   // scroll, filters and open groups; App.svelte draws this screen for a
   // ticket's address on a wide window. Narrower, a row opens the ticket page.
+  // Table, Timeline and Board take the whole width until a ticket or the New
+  // form is open (FT-1676).
   //
   // Phone (FT-659): narrower than 1100 px the four filter chips and More fold
   // into one "Filters · N" chip that opens a bottom sheet (lib/Sheet.svelte, a
@@ -57,8 +59,10 @@
   // so a reload keeps it. Create opens the new ticket beside the list and
   // shows its row; Cancel or Escape goes back to the ticket shown before (or
   // the empty pane), asking first when something was typed. A phone keeps the
-  // sheet (lib/NewTicket.svelte), with the same form inside.
-  import { onMount, tick } from 'svelte';
+  // sheet (lib/NewTicket.svelte), with the same form inside. A window made
+  // narrow while something is typed keeps the pane's form, on its own in the
+  // screen: a fresh sheet would lose what was typed (FT-1522).
+  import { onMount, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import BlockedMark from '../lib/BlockedMark.svelte';
   import Board from '../lib/Board.svelte';
@@ -70,6 +74,7 @@
   import TicketForm from '../lib/TicketForm.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
   import Sheet from '../lib/Sheet.svelte';
+  import { Unconfirmed } from '../lib/api';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
   import { categories, liveCodes, loadCategories } from '../lib/categories.svelte';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
@@ -462,7 +467,14 @@
       ? [[tFilter.status, statusWord(tFilter.status)] as [string, string]]
       : []),
   ]);
-  const areaWords = $derived(withLabels(areaLabels(taskItems), categories.list));
+  const areaWords = $derived.by(() => {
+    const words = withLabels(areaLabels(taskItems), categories.list);
+    // what a count on Categories links to (FT-1677)
+    const c = tFilter.category;
+    if (c.endsWith('.*')) words.set(c, `${words.get(c.slice(0, -2)) ?? c.slice(0, -2)}, with sub-categories`);
+    else if (c === 'unsorted') words.set(c, 'Unsorted');
+    return words;
+  });
   /**
    * The codes the Area filter offers: every category not hidden, and any the
    * tickets here are in (a hidden one too, so its tickets can be found). With
@@ -487,6 +499,8 @@
   const setCount = $derived([tFilter.status, tFilter.priority, tFilter.kind, tFilter.category].filter((v) => v !== '').length);
   /** The ticket open in the right pane (its row is marked). */
   const openId = $derived(route.view === 'item' && isTicketId(route.id) ? route.id : null);
+  /** Table, Timeline and Board take the whole width until a ticket or the New form opens (FT-1676). */
+  const full = $derived(split && layout !== 'list' && !openId && !composing);
 
   function setFilter(name: string, value: string) {
     filters[name] = value;
@@ -620,9 +634,11 @@
     formDirty = false;
   });
 
-  // a phone (or a window made narrow) with new=1 gets the sheet instead
-  $effect(() => {
-    if (!composing || !narrow) return;
+  // a phone (or a window made narrow) with new=1 gets the sheet instead, but never
+  // once something is typed: the pane's form stays then (FT-1522). Before the DOM
+  // updates, so a phone never draws the pane's form first.
+  $effect.pre(() => {
+    if (!composing || !narrow || untrack(() => formDirty)) return;
     composing = false;
     composeFrom = null;
     creating = true;
@@ -844,6 +860,8 @@
       await refresh();
     } catch (e) {
       moveError = explain(e);
+      // it may have moved: show what the server has
+      if (e instanceof Unconfirmed) await refresh();
     } finally {
       moving.delete(item.id);
     }
@@ -1089,7 +1107,7 @@
 {/if}
 
 {#snippet ticketsScreen()}
-  <div class="tickets" class:split class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
+  <div class="tickets" class:split class:full class:solo={composing && narrow} class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
     <!-- the capture only guards a row click while the pane's form holds something (FT-670) -->
     <section class="list" id="tickets-list" aria-labelledby="tickets-h" data-ticket-list onclickcapture={guardRow}>
       <div class="lhead">
@@ -1317,19 +1335,21 @@
     </section>
 
     {#if narrow && tickets}
-      <button
-        class="fab"
-        type="button"
-        aria-label="New ticket"
-        data-new-ticket-open
-        onclick={startNew}><span aria-hidden="true">＋</span></button
-      >
+      {#if !composing}
+        <button
+          class="fab"
+          type="button"
+          aria-label="New ticket"
+          data-new-ticket-open
+          onclick={startNew}><span aria-hidden="true">＋</span></button
+        >
+      {/if}
       <Sheet open={sheetOpen} title="Filters" onclose={() => (sheetOpen = false)}>
         {#if sheetOpen}{@render filterSheet()}{/if}
       </Sheet>
     {/if}
 
-    {#if split}
+    {#if split && !full}
       <!-- the line between the list and the pane drags, and moves with the arrow keys (FT-669):
            a focusable separator is a widget in WAI-ARIA (the window splitter pattern), which the lint does not know -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -1355,6 +1375,9 @@
       >
         <span class="grip" aria-hidden="true"></span>
       </div>
+    {/if}
+    <!-- one block for both widths, so narrowing never makes a second form (FT-1522) -->
+    {#if (split && !full) || composing}
       <section class="detail" aria-label={composing && !openId ? 'New ticket' : 'Open ticket'} data-ticket-pane>
         {#if composing && !openId}
           <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} bind:maybeMade oncancel={cancelNew} oncreated={created} />
@@ -1559,6 +1582,11 @@
     overflow: hidden;
   }
 
+  /* a wide layout with no ticket open: no line and no pane, the list has it all (FT-1676) */
+  .tickets.split.full {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .list {
     display: flex;
     flex-direction: column;
@@ -1642,6 +1670,16 @@
     min-height: 0;
     overflow: hidden;
     padding: 18px 28px 0;
+  }
+
+  /* narrowed while a ticket was being typed: the form has the screen (FT-1522) */
+  .tickets.solo .list {
+    display: none;
+  }
+
+  .tickets.solo .detail {
+    overflow: visible;
+    padding: 0;
   }
 
   .pick-one {

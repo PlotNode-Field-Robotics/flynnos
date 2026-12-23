@@ -742,6 +742,73 @@ jobs:
     with:
       full: ${{ github.event_name != 'pull_request' }}
 
+  # Did the self-update scripts, their units or their tests change? Then
+  # `updater-test` runs. The list is what the guards step in arcade-build.yml
+  # reads, plus the two workflows that say what runs.
+  updater-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      updater: ${{ steps.diff.outputs.updater }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Which paths changed
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+        run: |
+          updater=true
+          if [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            if ! grep -qE '^(scripts/arcade-(update|tv-update|forge-morning)\.sh$|scripts/tests/|deploy/arcade-update/|crates/flynnos-mcp/src/fleet/real\.rs$|\.github/workflows/(arcade-build|ci)\.yml$)' <<< "$changed"; then
+              updater=false
+            fi
+          fi
+          echo "updater changed: $updater"
+          echo "updater=$updater" >> "$GITHUB_OUTPUT"
+
+  # FT-1807: the updater's tests and unit guards block a merge. arcade-build is
+  # not part of `ci`, so this runs its guards step here too: the script is read
+  # out of arcade-build.yml, so there is one copy. arm64 as there (the updater
+  # refuses any other machine).
+  updater-test:
+    needs: updater-changes
+    if: ${{ needs.updater-changes.outputs.updater == 'true' && github.event_name != 'push' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    # the forge-morning test needs UTF-8: do not rest on the runner's default
+    env:
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The self-update units keep their guards (the step in arcade-build.yml)
+        env:
+          STEP: The self-update units keep their guards
+        run: |
+          s="$RUNNER_TEMP/guards.sh"
+          # one step with that name, holding only name and run: any other key
+          # (env, if, shell, ...) would be dropped here without a word
+          python3 -I -c 'import os, sys, yaml
+          name = os.environ["STEP"]
+          steps = yaml.safe_load(open(".github/workflows/arcade-build.yml"))["jobs"]["build"]["steps"]
+          found = [x for x in steps if x.get("name") == name]
+          if len(found) != 1 or set(found[0]) != {"name", "run"}:
+              sys.exit(f"::error::arcade-build.yml needs one step {name!r} with only name and run: update the extraction in ci.yml")
+          sys.stdout.write(found[0]["run"])' > "$s"
+          # each test must still be a whole, uncommented line: an emptied or
+          # thinned step must not pass as "nothing to check"
+          for t in arcade-update arcade-tv-update arcade-forge-morning; do
+            grep -qE "^ *bash scripts/tests/$t-test\.sh$" "$s" \
+              || { echo "::error::step '$STEP' in arcade-build.yml no longer runs scripts/tests/$t-test.sh"; exit 1; }
+          done
+          bash -e "$s"
+
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
   # skipped: the web jobs when web-changes says nothing web changed or on a push
@@ -752,7 +819,8 @@ jobs:
   # changed, tentacle-macos on a pull request or in the merge queue (it runs
   # on main, FT-835), warm-cache on anything but a push to main, and
   # firetv when firetv-changes says the TV app did not change or on a push to
-  # main.
+  # main, and updater-test when updater-changes says nothing of the updater
+  # changed or on a push to main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
   # summary line); the check stays red because that job's tests did not run,
@@ -760,7 +828,7 @@ jobs:
   # merge queue ran the tests and a Mac queue stall is not a finding).
   ci:
     if: always()
-    needs: [clippy, checks, test, test-macos, tentacle-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv]
+    needs: [clippy, checks, test, test-macos, tentacle-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv, updater-changes, updater-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -773,9 +841,10 @@ jobs:
           # a skipped job is fine only where its gate says so (jq text, single quotes on purpose)
           # shellcheck disable=SC2016
           ok_skip='
-            def ok_skip($k; $web; $rust; $tentacle; $firetv; $ev):
+            def ok_skip($k; $web; $rust; $tentacle; $firetv; $updater; $ev):
               ($k == "web" and ($web == "false" or $ev == "push"))
               or ($k == "firetv" and ($firetv == "false" or $ev == "push"))
+              or ($k == "updater-test" and ($updater == "false" or $ev == "push"))
               or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"))
@@ -787,9 +856,10 @@ jobs:
               | .["rust-changes"].outputs.rust as $rust
               | .["rust-changes"].outputs.tentacle as $tentacle
               | .["firetv-changes"].outputs.firetv as $firetv
+              | .["updater-changes"].outputs.updater as $updater
               | all(to_entries[];
                   .value.result == "success"
-                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $tentacle; $firetv; $ev)))
+                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $tentacle; $firetv; $updater; $ev)))
             ' > /dev/null; then
             exit 0
           fi
@@ -798,9 +868,10 @@ jobs:
               | .["rust-changes"].outputs.rust as $rust
               | .["rust-changes"].outputs.tentacle as $tentacle
               | .["firetv-changes"].outputs.firetv as $firetv
+              | .["updater-changes"].outputs.updater as $updater
               | any(to_entries[];
                   .value.result == "failure"
-                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $tentacle; $firetv; $ev) | not)))
+                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $tentacle; $firetv; $updater; $ev) | not)))
             ' > /dev/null; then
             echo "::error::a job failed or was skipped"
             exit 1

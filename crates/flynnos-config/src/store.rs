@@ -3,7 +3,7 @@
 //! ```text
 //! <state dir>/
 //!   current                 the number of the current generation
-//!   generations/0001/       meta.toml, flynnos.toml, flynnosd.toml, portal.toml
+//!   generations/0001/       meta.toml, flynnos.toml, flynnosd.toml
 //!   saved/                  copies of a flynnos.toml a rollback replaced
 //!   pending-try.toml        a --try waiting for `flynnos keep`
 //!   apply.lock              held while a change is being made

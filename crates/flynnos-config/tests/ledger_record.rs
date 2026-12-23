@@ -81,11 +81,11 @@ runs = ["flynnosd"]
 
 fn env(t: &Tmp) -> Env {
     Env {
+        restart: |_| Ok(()),
         master: t.path("flynnos.toml"),
         state_dir: t.path("state"),
         targets: Targets {
             flynnosd: t.path("etc/flynnosd.toml"),
-            portal: t.path("portal.toml"),
         },
         machine: "arcade".into(),
         author: "tester".into(),
@@ -434,9 +434,7 @@ fn restart_only_names_flynnosd_and_only_if_its_file_was_written() {
         apply::units_to_restart(std::slice::from_ref(&e.targets.flynnosd), &e.targets),
         ["flynnosd.service"]
     );
-    assert!(
-        apply::units_to_restart(std::slice::from_ref(&e.targets.portal), &e.targets).is_empty()
-    );
+    assert!(apply::units_to_restart(std::slice::from_ref(&e.master), &e.targets).is_empty());
     assert!(apply::units_to_restart(&[], &e.targets).is_empty());
 }
 
@@ -503,11 +501,11 @@ fn migrate_round_trips_and_keeps_the_old_file() {
     drop(seen);
     // and the first apply over it changes nothing
     let e = Env {
+        restart: |_| Ok(()),
         master: master_path.clone(),
         state_dir: t.path("state"),
         targets: Targets {
             flynnosd: flynnosd.clone(),
-            portal: t.path("portal.toml"),
         },
         machine: "arcade".into(),
         author: "tester".into(),
@@ -530,11 +528,11 @@ fn migrate_undo_puts_everything_back() {
     migrate::install(&job(&flynnosd, &master_path, None, "")).unwrap();
     // apply a change so the live file is no longer the old bytes
     let e = Env {
+        restart: |_| Ok(()),
         master: master_path.clone(),
         state_dir: t.path("state"),
         targets: Targets {
             flynnosd: flynnosd.clone(),
-            portal: t.path("portal.toml"),
         },
         machine: "arcade".into(),
         author: "tester".into(),
@@ -592,7 +590,6 @@ fn migrate_for_a_machine_names_only_flynnosd() {
     let text = migrate::migrate_for(
         &Sources {
             flynnosd: Some(OLD.into()),
-            portal: None,
         },
         Some("arcade"),
     )
@@ -763,7 +760,7 @@ fn recording_is_required_as_root_or_under_etc_flynnos() {
     assert!(recording_required(true, &[home]));
     assert!(recording_required(
         false,
-        &[home, Path::new("/etc/flynnos/portal.toml")]
+        &[home, Path::new("/etc/flynnos/flynnosd.toml")]
     ));
 }
 

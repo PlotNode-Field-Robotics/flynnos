@@ -12,6 +12,7 @@ use crate::model::{
     SessionStatus, Shown,
 };
 use crate::orient::{EvKind, EventLog, WindowStats};
+use crate::retract::merge_open;
 use crate::store::{Line, MS_PER_DAY, OpStore, RDetail, RStep, SnapRec, day_of};
 use flynnos_items::store::{Clock, Rng};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -339,6 +340,16 @@ fn apply_line(st: &mut State, line: Line) {
     }
 }
 
+impl State {
+    /// Whether the session has an open retraction that needs its ack.
+    fn owes_ack(&self, session: &str) -> bool {
+        self.retractions.get(session).is_some_and(|m| {
+            m.values()
+                .any(|r| r.state.is_open() && r.class.ack_required())
+        })
+    }
+}
+
 fn find_retraction<'a>(st: &'a mut State, session: &str, id: &str) -> Option<&'a mut Retraction> {
     st.retractions
         .get_mut(session)?
@@ -390,7 +401,10 @@ impl Inner {
             .st
             .sessions
             .values()
-            .filter(|x| day_of(x.created_ms) < cutoff && now - x.last_call_ms < ENDED_MS)
+            .filter(|x| {
+                day_of(x.created_ms) < cutoff
+                    && (now - x.last_call_ms < ENDED_MS || self.st.owes_ack(&x.id))
+            })
             .map(|x| x.id.clone())
             .collect();
         let mut lines = Vec::new();
@@ -469,13 +483,20 @@ impl Inner {
         }
     }
 
-    /// One brief and no further call for 24 h: dropped from memory.
+    /// Dropped from memory: one brief and no further call for 24 h, unless a
+    /// retraction still waits for its ack; and any session idle for the whole
+    /// retention time.
     fn drop_stale(&mut self, now: i64) {
+        let retention_ms = i64::from(self.retention_days.max(1)) * MS_PER_DAY;
         let gone: Vec<String> = self
             .st
             .sessions
             .values()
-            .filter(|x| x.briefs <= 1 && now - x.last_call_ms >= ENDED_MS)
+            .filter(|x| {
+                let idle = now - x.last_call_ms;
+                idle >= retention_ms
+                    || x.briefs <= 1 && idle >= ENDED_MS && !self.st.owes_ack(&x.id)
+            })
             .map(|x| x.id.clone())
             .collect();
         for id in &gone {
@@ -774,6 +795,29 @@ impl Sextant {
         n
     }
 
+    /// Moves the read log past changes the session has now been told about
+    /// (or that do not matter to it). Unlike [`Sextant::record_shown`] the
+    /// marker moves even when the version did not: a link change is found by
+    /// its seq alone, and must not be found again (FT-1480).
+    pub fn advance_shown(&self, handle: &str, items: &[(u64, u32)], marker: Seq) {
+        let (mut g, _) = self.enter();
+        if !g.st.sessions.contains_key(handle) {
+            return;
+        }
+        for &(i, v) in items {
+            let old = g.st.shown.get(handle).and_then(|m| m.get(&i)).copied();
+            if old.is_some_and(|x| v <= x.v && marker <= x.m) {
+                continue;
+            }
+            g.commit(Line::Shown {
+                s: handle.to_string(),
+                i,
+                v: old.map_or(v, |x| x.v.max(v)),
+                m: old.map_or(marker, |x| x.m.max(marker)),
+            });
+        }
+    }
+
     pub fn shown(&self, handle: &str) -> BTreeMap<u64, Shown> {
         self.lock()
             .st
@@ -790,9 +834,10 @@ impl Sextant {
     // ------------------------------------------------------- retractions
 
     /// First delivery of a retraction (state becomes `Delivered`). If a
-    /// different open retraction exists for the same item it is marked
-    /// `Superseded` first. Re-delivering the same id is a no-op. Returns
-    /// false for an unknown session.
+    /// different open retraction exists for the same item the new one takes
+    /// over what it said ([`merge_open`], FT-1477) and it is then marked
+    /// `Superseded`. Re-delivering the same id is a no-op.
+    /// Returns false for an unknown session.
     pub fn deliver_retraction(&self, r: &Retraction) -> bool {
         let (mut g, now) = self.enter();
         if !g.st.sessions.contains_key(&r.session) {
@@ -803,18 +848,15 @@ impl Sextant {
                 .get(&r.session)
                 .and_then(|m| m.get(&r.item))
                 .cloned();
+        let mut r = r.clone();
+        let mut replaced = None;
         if let Some(old) = existing {
             if old.id == r.id {
                 return true;
             }
             if old.state.is_open() {
-                g.commit(Line::Retract {
-                    s: r.session.clone(),
-                    r: old.id,
-                    st: RStep::Superseded,
-                    t: now,
-                    detail: None,
-                });
+                r = merge_open(&old, &r);
+                replaced = Some(old.id);
             }
         }
         g.commit(Line::Retract {
@@ -835,6 +877,17 @@ impl Sextant {
                 by: r.by.clone(),
             })),
         });
+        // FT-1705: after the `Delivered` line, which already replaces the old
+        // row, so a crash between the two writes loses neither change
+        if let Some(old) = replaced {
+            g.commit(Line::Retract {
+                s: r.session.clone(),
+                r: old,
+                st: RStep::Superseded,
+                t: now,
+                detail: None,
+            });
+        }
         true
     }
 

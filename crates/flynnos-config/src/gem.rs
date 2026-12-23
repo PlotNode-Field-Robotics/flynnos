@@ -61,8 +61,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "migrate",
-        "migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]",
-        "read today's flynnosd.toml and PORTAL flynnos.toml into a starting flynnos.toml",
+        "migrate [--flynnosd FILE] [--out FILE] [--force]",
+        "read today's flynnosd.toml into a starting flynnos.toml",
     ),
     (
         "config migrate",
@@ -97,10 +97,6 @@ pub const FLAGS: &[(&str, &str)] = &[
         "FILE: where the generated flynnosd.toml goes (default: the config dir's flynnosd.toml)",
     ),
     (
-        "--portal-target",
-        "FILE: where the generated portal.toml goes (default: beside flynnos.toml)",
-    ),
-    (
         "--dry-run",
         ": apply or rollback, show the preview and change nothing",
     ),
@@ -122,7 +118,7 @@ pub const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--restart",
-        ": apply or rollback, restart flynnosd.service afterwards if its file was written (not with --try)",
+        ": apply or rollback, restart flynnosd.service afterwards if its file was written",
     ),
     (
         "--unrecorded",
@@ -137,7 +133,6 @@ pub const FLAGS: &[(&str, &str)] = &[
         ": config migrate, put flynnosd.toml back as it was and set flynnos.toml aside (with --dry-run: only say what it would do)",
     ),
     ("--flynnosd", "FILE: migrate, the flynnosd.toml to read"),
-    ("--portal", "FILE: migrate, the PORTAL flynnos.toml to read"),
     (
         "--out",
         "FILE: migrate, where to write the new flynnos.toml (default: print it); config migrate: default is --config",
@@ -190,9 +185,8 @@ pub const FLAGS: &[(&str, &str)] = &[
 ];
 
 /// Every key `flynnos.toml` adds or documents as a section (`machine.NAME`
-/// stands for any machine). The keys inside `[service]`, `[[device]]`,
-/// `[connectors.arcade]` and `[portal.terminal]` are the ones documented for
-/// flynnosd.toml and PORTAL.
+/// stands for any machine). The keys inside `[service]` and
+/// `[[device]]` are the ones documented for flynnosd.toml.
 pub const KEYS: &[(&str, &str)] = &[
     ("schema", "integer, required: 1"),
     (
@@ -208,14 +202,6 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of [[device]] tables: the devices the hub serves, as in flynnosd.toml",
     ),
     (
-        "connectors",
-        "table: [connectors.arcade], how PORTAL reaches ARCADE",
-    ),
-    (
-        "portal",
-        "table: [portal.terminal], the pop-up terminal's host",
-    ),
-    (
         "copy",
         "table: [copy], read by flynnos-copy (the nightly copy): mode, repo_dir, remote, branch, public_repo, door_read, door_write, on_hand_edit, push_retries, switch_marker, state_dir, deploy_key_path, known_hosts_path, sea_ticket, plugin_connector_url; no file is generated from it",
     ),
@@ -225,6 +211,6 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "machine.NAME.runs",
-        "list of flynnosd and portal: which files this machine generates, default both",
+        "list of the files this machine generates: flynnosd, the only one today (default)",
     ),
 ];

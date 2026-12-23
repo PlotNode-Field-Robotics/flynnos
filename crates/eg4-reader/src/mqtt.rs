@@ -12,7 +12,7 @@ use crate::config::MqttCfg;
 use crate::device::Sink;
 use crate::discovery::{BRIDGE_STATUS, Topics};
 use crate::log;
-use rumqttc::{Client, Event, LastWill, MqttOptions, Packet, QoS};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -157,8 +157,39 @@ impl Sink for MqttSink {
     }
 }
 
-/// A command for one device: the setting key and the payload text.
-pub type Command = (String, String);
+/// rumqttc keeps what it had already read when a connection fails and hands it
+/// out after the reconnect, where a publish would be stamped as just received.
+/// So after an error no command is taken until the broker has acknowledged a
+/// subscription asked for since then.
+#[derive(Default)]
+struct ResumeGate {
+    closed: bool,
+    /// Ids of the subscriptions sent since the last error.
+    asked: Vec<u16>,
+}
+
+impl ResumeGate {
+    fn lost(&mut self) {
+        self.closed = true;
+        self.asked.clear();
+    }
+
+    fn see(&mut self, ev: &Event) {
+        match ev {
+            Event::Outgoing(Outgoing::Subscribe(id)) if self.closed => self.asked.push(*id),
+            // A SubAck left over from before the error has an id not in here.
+            Event::Incoming(Packet::SubAck(a)) if self.asked.contains(&a.pkid) => {
+                self.closed = false;
+                self.asked.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A command for one device: the setting key, the payload text and when it was
+/// received, so that one that waited too long is refused, not run late.
+pub type Command = (String, String, Instant);
 
 /// Connect and start the network thread. The returned counter goes up on every
 /// (re)connect and when Home Assistant announces it is online; devices re-send
@@ -198,7 +229,11 @@ pub fn connect(
     let c2 = client.clone();
     std::thread::spawn(move || {
         let mut failing = false;
+        let mut gate = ResumeGate::default();
         for ev in connection.iter() {
+            if let Ok(e) = &ev {
+                gate.see(e);
+            }
             match ev {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     log::info("mqtt connected");
@@ -228,14 +263,19 @@ pub fn connect(
                         }
                         continue;
                     }
+                    if gate.closed {
+                        log::info("mqtt: a message read before the reconnect is dropped");
+                        continue;
+                    }
                     for (t, tx) in &routes {
                         if let Some(key) = t.command_key(&p.topic) {
-                            let _ = tx.send((key.to_string(), body.clone()));
+                            let _ = tx.send((key.to_string(), body.clone(), Instant::now()));
                         }
                     }
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    gate.lost();
                     ob.set_connected(false);
                     if !failing {
                         log::warn(&format!("mqtt connection problem: {e}; retrying"));
@@ -346,6 +386,34 @@ mod tests {
         assert_eq!(Sink::dropped(&sink), 7);
         sink.publish("t/0", "newer", true);
         assert_eq!(ob.dropped(), 7);
+    }
+
+    #[test]
+    fn nothing_is_a_command_after_an_error_until_a_new_subscription_is_acked() {
+        let sent = |id| Event::Outgoing(Outgoing::Subscribe(id));
+        let acked = |pkid| {
+            Event::Incoming(Packet::SubAck(rumqttc::SubAck {
+                pkid,
+                return_codes: Vec::new(),
+            }))
+        };
+        let mut g = ResumeGate::default();
+        assert!(!g.closed, "open on the first connection");
+        g.lost();
+        // left over from the old connection
+        g.see(&acked(1));
+        assert!(g.closed);
+        g.see(&sent(2));
+        g.see(&acked(1));
+        assert!(g.closed);
+        g.see(&acked(2));
+        assert!(!g.closed);
+        // a second error: what was asked before it no longer counts
+        g.lost();
+        g.see(&sent(3));
+        g.lost();
+        g.see(&acked(3));
+        assert!(g.closed);
     }
 
     #[test]

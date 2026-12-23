@@ -4,23 +4,27 @@
   // answers (/api/v1/home/*): a value nobody collected is left out, and a
   // part with nothing to show says why it is empty (RL-16). The greeting is
   // worked out from this device's clock when the page runs.
+  import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { sayError } from '../lib/auth';
+  import { devicesSummary, getDevices, type DevicesResponse } from '../lib/devices';
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
-  import { itemHref, openItem } from '../lib/router.svelte';
+  import { hrefFor, itemHref, linkClick, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
   import Tiles from '../lib/Tiles.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
-  import type { DeviceHealth, DigestResponse, HealthStrip, Outcome } from '../lib/types';
+  import type { DigestResponse, HealthStrip, Outcome } from '../lib/types';
 
   let now = $state(new Date());
   let digest = $state<DigestResponse | null>(null);
   let digestFailed = $state(false);
   let health = $state<HealthStrip | null>(null);
   let healthFailed = $state(false);
+  let devices = $state<DevicesResponse | null>(null);
+  let devicesFailed = $state(false);
   let back = $state<LookBack>(null);
   let busy = $state(false);
   let note = $state('');
@@ -31,6 +35,7 @@
   // the newest answer wins: an older, slower one never overwrites it
   let digestSeq = 0;
   let healthSeq = 0;
+  let devicesSeq = 0;
 
   async function loadDigest() {
     const mine = ++digestSeq;
@@ -57,9 +62,23 @@
     }
   }
 
+  // the Devices screen's own call, never the watch list (FT-1670)
+  async function loadDevices() {
+    const mine = ++devicesSeq;
+    try {
+      const d = await getDevices();
+      if (mine !== devicesSeq) return;
+      devices = d;
+      devicesFailed = false;
+    } catch {
+      if (mine === devicesSeq) devicesFailed = true;
+    }
+  }
+
   const reload = () => {
     void loadDigest();
     void loadHealth();
+    void loadDevices();
   };
 
   async function catchUp() {
@@ -191,16 +210,14 @@
     return out;
   });
 
-  const DEVICE_TONE: Record<string, string> = {
-    up: 'up',
-    down: 'down',
-    key_failed: 'down',
-    stale: 'needs',
-    updating: 'needs',
-  };
-  const deviceTone = (d: DeviceHealth) => DEVICE_TONE[d.state] ?? 'none';
-  const deviceLine = (d: DeviceHealth) =>
-    d.why ?? (d.seen_s_ago !== undefined ? `Last seen ${ago(d.seen_s_ago)}` : d.checked_s_ago !== undefined ? `Checked ${ago(d.checked_s_ago)}` : '');
+  const devicesText = $derived.by(() => {
+    if (!devices) return devicesFailed ? 'Devices: cannot load them right now.' : 'Devices: loading';
+    const out = [devices.devices.length ? `Devices: ${devicesSummary(devices.devices)}.` : 'Devices: none yet.'];
+    if (!devices.reach) out.push('Up or off is not known: this service has no way to reach devices.');
+    if (devicesFailed) out.push('Stale: cannot refresh. This is the last answer.');
+    return out.join(' ');
+  });
+  const devicesNeed = $derived(devicesFailed || !!devices?.devices.some((d) => d.state === 'waiting'));
 </script>
 
   <div class="page">
@@ -274,13 +291,19 @@
         {:else}
           <ul class="rows">
             {#each digest.open_loops.rows as r (r.id)}
-              <li><span class="mono">{r.id}</span> {r.text}</li>
+              <li><a class="mono" href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>{r.id}</a> <Linked text={r.text ?? ''} /></li>
             {/each}
           </ul>
           {#if digest.open_loops.total > digest.open_loops.rows.length}
-            <p class="hint">And {digest.open_loops.total - digest.open_loops.rows.length} more.</p>
+            <p class="hint">
+              <a href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>And {digest.open_loops.total - digest.open_loops.rows.length} more</a>.
+            </p>
           {/if}
         {/if}
+        <p class="ways">
+          <a href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>Checkpoints and open loops</a>
+          <a href={hrefFor('work')} onclick={(e) => linkClick(e, 'work')}>Work: who holds what</a>
+        </p>
       </section>
     {/if}
 
@@ -310,25 +333,9 @@
           {/if}
         </li>
       </ul>
-      <h3>Devices</h3>
-      {#if !health}
-        <p class="hint" role="status">Loading</p>
-      {:else if health.devices.targets.length === 0}
-        <p class="quiet">No devices are being watched yet.</p>
-      {:else}
-        <ul class="tiles">
-          {#each health.devices.targets as d (d.id)}
-            <li class="tile" data-tone={deviceTone(d)} data-tile={`device-${d.id}`}>
-              <span class="label">{d.name}</span>
-              <span class="value">{d.word}</span>
-              {#if deviceLine(d)}<span class="fact">{deviceLine(d)}</span>{/if}
-            </li>
-          {/each}
-        </ul>
-        {#if health.devices.off > 0}
-          <p class="hint">{health.devices.off} more switched off.</p>
-        {/if}
-      {/if}
+      <p class="ways" data-testid="devices-line" data-needs={devicesNeed}>
+        <a href={hrefFor('devices')} onclick={(e) => linkClick(e, 'devices')}>{devicesText}</a>
+      </p>
     </section>
   </div>
 
@@ -361,6 +368,23 @@
   .quiet {
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  .ways {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: var(--sp-4);
+    font-size: var(--fs-s);
+  }
+
+  .ways a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .ways[data-needs='true'] a {
+    color: var(--needs);
   }
 
   .msg {

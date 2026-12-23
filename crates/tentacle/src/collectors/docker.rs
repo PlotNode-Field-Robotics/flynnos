@@ -8,12 +8,13 @@
 //! unhealthy*`).
 
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 
-use super::{Collector, Sink, cut};
+use super::{Collector, Sink, StopFlush, cut};
 
 /// The container actions reported.
 pub const ACTIONS: &[&str] = &[
@@ -154,6 +155,94 @@ struct DockerEvent {
     time: i64,
 }
 
+/// A die this soon after a kill was asked for.
+pub const STOP_WINDOW_MS: i64 = 60_000;
+/// How long a requested stop's die is held for the start that makes it a
+/// recreate or restart.
+pub const RECREATE_WAIT_MS: i64 = 30_000;
+/// Most containers remembered.
+const MAX_STOPS: usize = 256;
+
+/// Tells a container somebody stopped from one that died (FT-1565). Docker
+/// says `kill` before the `die` of `docker stop`, `kill` and a compose
+/// recreate; a crash has no `kill`.
+#[derive(Debug, Default)]
+pub struct StopFilter {
+    killed: std::collections::BTreeMap<String, i64>,
+    held: std::collections::BTreeMap<String, (i64, Event)>,
+}
+
+impl StopFilter {
+    /// Take one event; returns what to send now, in order.
+    pub fn push(&mut self, mut e: Event, now_ms: i64) -> Vec<Event> {
+        let mut out = self.due(now_ms);
+        let Some(name) = e.container.clone() else {
+            out.push(e);
+            return out;
+        };
+        match e.fields.get("action").map(String::as_str) {
+            // only a signal that ends a process (none named: it may)
+            Some("kill")
+                if matches!(
+                    e.fields.get("signal").map(String::as_str),
+                    None | Some("2" | "3" | "9" | "15")
+                ) =>
+            {
+                if self.killed.len() >= MAX_STOPS {
+                    self.killed.clear();
+                }
+                self.killed.insert(name, now_ms);
+            }
+            Some("die") => {
+                out.extend(self.held.remove(&name).map(|(_, old)| old));
+                let asked = self
+                    .killed
+                    .remove(&name)
+                    .is_some_and(|t| now_ms - t <= STOP_WINDOW_MS);
+                if asked {
+                    match e.fields.get("exit_code").map(String::as_str) {
+                        Some("0") => {}
+                        Some("143") => {
+                            e.fields
+                                .insert("requested_stop".to_string(), "yes".to_string());
+                        }
+                        _ if self.held.len() < MAX_STOPS => {
+                            self.held.insert(name, (now_ms + RECREATE_WAIT_MS, e));
+                            return out;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("start") => {
+                if let Some((_, mut old)) = self.held.remove(&name) {
+                    old.fields
+                        .insert("recreated".to_string(), "yes".to_string());
+                    out.push(old);
+                }
+            }
+            _ => {}
+        }
+        out.push(e);
+        out
+    }
+
+    /// The held events no start came for.
+    pub fn due(&mut self, now_ms: i64) -> Vec<Event> {
+        let names: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, (at, _))| *at <= now_ms)
+            .map(|(n, _)| n.clone())
+            .collect();
+        names
+            .iter()
+            .filter_map(|n| self.held.remove(n))
+            .map(|(_, e)| e)
+            .collect()
+    }
+}
+
 /// Parse one event line from the Docker events stream.
 pub fn parse_event(device: &str, line: &[u8]) -> Option<Event> {
     let d: DockerEvent = serde_json::from_slice(line).ok()?;
@@ -189,6 +278,11 @@ pub fn parse_event(device: &str, line: &[u8]) -> Option<Event> {
         .with_field("action", cut(base, 32));
     if let Some(c) = exit {
         e = e.with_field("exit_code", cut(&c, 8));
+    }
+    if base == "kill"
+        && let Some(sig) = d.actor.attributes.get("signal")
+    {
+        e = e.with_field("signal", cut(sig, 8));
     }
     if let Some(img) = d.actor.attributes.get("image") {
         e = e.with_field("image", cut(img, 200));
@@ -228,12 +322,21 @@ impl Lines {
 /// The Docker collector.
 pub struct Docker {
     socket: String,
+    /// Shared with the agent, which takes what is held when it stops.
+    stops: Arc<Mutex<StopFilter>>,
 }
 
 impl Docker {
     /// A collector on this socket.
     pub fn new(socket: String) -> Docker {
-        Docker { socket }
+        Docker {
+            socket,
+            stops: Arc::default(),
+        }
+    }
+
+    fn filter(stops: &Mutex<StopFilter>) -> MutexGuard<'_, StopFilter> {
+        stops.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -242,8 +345,29 @@ impl Collector for Docker {
         "docker"
     }
 
-    #[cfg(unix)]
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        let res = self.stream(sink);
+        // the stream ended: what was held is sent as it is. When the
+        // Tentacle is stopping the agent takes it instead: an event sent
+        // from here then may arrive after the queue was last read.
+        if !sink.stopped() {
+            let held = Self::filter(&self.stops).due(i64::MAX);
+            for e in held {
+                sink.emit(e);
+            }
+        }
+        res
+    }
+
+    fn on_stop(&self) -> Option<StopFlush> {
+        let stops = Arc::clone(&self.stops);
+        Some(Box::new(move || Self::filter(&stops).due(i64::MAX)))
+    }
+}
+
+impl Docker {
+    #[cfg(unix)]
+    fn stream(&mut self, sink: &mut Sink) -> Result<(), String> {
         use std::os::unix::net::UnixStream;
         // Docker not installed (yet): idle, not failing; look again now and then.
         while !std::path::Path::new(&self.socket).exists() {
@@ -309,7 +433,16 @@ impl Collector for Docker {
                     events.push(e);
                 }
             });
-            for e in events {
+            let now = crate::util::now_ms();
+            let mut out = Vec::new();
+            {
+                let mut stops = Self::filter(&self.stops);
+                for e in events {
+                    out.extend(stops.push(e, now));
+                }
+                out.extend(stops.due(now));
+            }
+            for e in out {
                 sink.emit(e);
             }
             if chunked.done {
@@ -333,7 +466,7 @@ impl Collector for Docker {
     }
 
     #[cfg(not(unix))]
-    fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+    fn stream(&mut self, sink: &mut Sink) -> Result<(), String> {
         sink.set_idle("Docker needs a unix socket");
         while sink.sleep(Duration::from_secs(3600)) {}
         Ok(())

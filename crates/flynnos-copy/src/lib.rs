@@ -42,6 +42,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "the nightly copy with --mode verify: compare the records with the repo and write nothing",
     ),
     (
+        "flynnos-copy check",
+        "flynnos-copy check [--config FILE] [--machine NAME] [--max-age-h N]",
+        "say whether the last good copy is recent and the latest write run succeeded; exits 1 when not",
+    ),
+    (
         "flynnos-copy check-config",
         "flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]",
         "check the [copy] settings and what they point to, without reading a key or opening a door",

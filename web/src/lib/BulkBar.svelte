@@ -5,7 +5,8 @@
   // (the command route's plan): it lists each item and what changes, and
   // writes nothing. Only "Apply" commits that plan, as one change with one
   // receipt, and the receipt can be taken back with Undo.
-  import { apply, editable, explain, MAX_BULK, plan, setOp, undo, type Plan } from './bulk';
+  import { Unconfirmed } from './api';
+  import { apply, editable, explain, MAX_BULK, plan, PlanGone, setOp, undo, type Plan } from './bulk';
   import type { IndexItem } from './localIndex.svelte';
   import type { KindDef } from './registry';
   import Sheet from './Sheet.svelte';
@@ -67,12 +68,18 @@
     try {
       const receipt = await apply(pending.planId, reason);
       done = { receipt, count: targets.length, undone: false };
+      error = '';
       pending = null;
       phase = 'idle';
       onclear();
       await onchanged();
     } catch (e) {
       error = explain(e);
+      // not known whether it was written: the preview stays, and confirming again sends the same apply
+      if (e instanceof Unconfirmed && !(e instanceof PlanGone)) {
+        phase = 'preview';
+        return;
+      }
       pending = null;
       phase = 'idle';
     }
@@ -173,6 +180,7 @@
     {#each pending.warnings as w (w)}
       <p class="msg" role="status">{w}</p>
     {/each}
+    {#if error}<p class="msg bad" role="alert" data-bulk-unknown>{error}</p>{/if}
     <div class="actions">
       <button class="btn btn-primary" type="button" disabled={phase === 'applying'} onclick={() => void confirm()}>
         Apply to {targets.length} {targets.length === 1 ? 'item' : 'items'}

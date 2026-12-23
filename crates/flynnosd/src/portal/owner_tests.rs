@@ -125,9 +125,13 @@ impl Rig {
 
     /// The passkey check for `action`, as the browser and authenticator do.
     fn step_up(&mut self, action: &str) -> StepUp {
+        self.step_up_at(action, NOW)
+    }
+
+    fn step_up_at(&mut self, action: &str, now: i64) -> StepUp {
         let i = self
             .portal
-            .begin_step_up(&self.st, &self.me, action, &self.rng, NOW, ADDR)
+            .begin_step_up(&self.st, &self.me, action, &self.rng, now, ADDR)
             .unwrap();
         let x = self
             .phone
@@ -144,7 +148,7 @@ impl Rig {
                     client_data_json: &x.client_data_json,
                     signature: &x.signature,
                 },
-                NOW,
+                now,
                 ADDR,
             )
             .unwrap()
@@ -250,6 +254,45 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
             .to_string()
             .contains(&Portal::session_credential(&t.st, &t.me).unwrap())
     );
+}
+
+#[test]
+fn a_step_up_applies_when_the_sign_in_clock_is_ahead_of_the_wall_clock() {
+    let mut t = rig();
+    let id = guessed(&t, "cl-1");
+    let planned = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"confirm","id":id}])),
+        )
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    // the wall clock (TRON's) jumped a day ahead and was put right, so the
+    // sign-in clock keeps a day's lead
+    let auth_now = NOW + flynnos_auth::portal_session::DAY_MS;
+    let ttl = flynnos_auth::portal_session::STEP_UP_TTL_MS;
+    let proof = t.step_up_at(&planned.action, auth_now);
+    // too old on the sign-in clock: still refused
+    let old = t.step_up_at(&planned.action, auth_now);
+    let late = t.cmds.owner_apply(
+        &t.stamp(),
+        old,
+        &plan_id,
+        "k-own-apply-late",
+        auth_now + ttl + 1,
+    );
+    assert_eq!(late.status, StatusCode::FORBIDDEN, "{}", late.body);
+    let r = t.cmds.owner_apply(
+        &t.stamp(),
+        proof,
+        &plan_id,
+        "k-own-apply-1",
+        auth_now + 1000,
+    );
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(confirm_of(&t, &id), json!("confirmed"));
 }
 
 #[test]

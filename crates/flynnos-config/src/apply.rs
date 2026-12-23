@@ -14,7 +14,7 @@
 //! and records it. Only generated setup files are ever touched; the data dir
 //! is never written, so a rollback cannot lose data.
 
-use crate::model::{COMPONENTS, Component, Config, Problem, Table};
+use crate::model::{COMPONENTS, Component, Config, Problem, RETIRED_COMPONENT, Table};
 use crate::plan::{self, Plan};
 use crate::record::{Change, FileChange, Recorder};
 use crate::store::{self, Generation, Lock, LockError, Pending, Store};
@@ -26,7 +26,6 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Targets {
     pub flynnosd: PathBuf,
-    pub portal: PathBuf,
 }
 
 /// Everything one run needs to know about this machine.
@@ -39,6 +38,9 @@ pub struct Env {
     pub machine: String,
     /// Who is applying; recorded with the generation.
     pub author: String,
+    /// Restarts a unit whose file a revert put back ([`restart_after_revert`];
+    /// injected so tests touch no service manager).
+    pub restart: fn(&str) -> Result<(), String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,6 +132,8 @@ pub struct Outcome {
     pub saved: Vec<PathBuf>,
     /// The ledger record's id, when the change was recorded.
     pub record_id: Option<String>,
+    /// A revert put the files back but a unit did not restart on them.
+    pub restart_failed: Option<String>,
 }
 
 struct Desired {
@@ -158,6 +162,11 @@ fn from_master(env: &Env) -> Result<Desired, Error> {
 fn from_generation(g: &Generation, kind: &'static str) -> Result<Desired, Error> {
     let mut components = Vec::new();
     for (n, text) in &g.files {
+        // an old generation can hold the removed Mac app's file: going back
+        // must still work, and simply does not write that file
+        if n == RETIRED_COMPONENT {
+            continue;
+        }
         let name = static_name(n).ok_or_else(|| {
             Error::Other(format!("generation {} has an unknown file {n}", g.number))
         })?;
@@ -296,6 +305,7 @@ fn commit_locked(
             try_deadline: None,
             saved: vec![],
             record_id: None,
+            restart_failed: None,
         });
     }
     if plan.needs_yes() && !o.approved {
@@ -469,10 +479,22 @@ fn commit_locked(
         ));
         return Err(e.into());
     }
+    // A revert must leave the service on the restored files, not only the
+    // disk. Before the after-the-fact record: the ledger is that service.
+    let mut restart_failed = None;
+    if is_revert {
+        for unit in units_to_restart(&written, &env.targets) {
+            if let Err(e) = (env.restart)(unit) {
+                restart_failed = Some(format!(
+                    "the files went back (generation {number}) but {unit} did not restart: {e}"
+                ));
+            }
+        }
+    }
     if o.record_after
         && let Some(r) = &o.recorder
     {
-        match r.record(&change(None)) {
+        match r.record(&change(restart_failed.clone())) {
             Ok(id) => record_id = Some(id),
             Err(e) => eprintln!("flynnos: warning: the ledger record of this change failed: {e}"),
         }
@@ -484,6 +506,7 @@ fn commit_locked(
         try_deadline,
         saved,
         record_id,
+        restart_failed,
     })
 }
 
@@ -516,20 +539,23 @@ fn do_revert(
         match commit_locked(env, store, lock, from_generation(&g, "rollback")?, &o, true) {
             Err(Error::Other(m)) if m.contains("ledger record failed") => {
                 eprintln!(
-                    "flynnos: WARNING: {m}; going back WITHOUT a ledger record because the way back must not wait"
+                    "flynnos: WARNING: {m}; going back first because the way back must not wait; the record is tried again afterwards"
                 );
-                o.recorder = None;
+                o.record_after = true;
             }
-            other => {
-                let out = other?;
-                store.clear_pending();
-                return Ok(out.generation);
-            }
+            other => return reverted(store, other?),
         }
     }
-    let out = commit_locked(env, store, lock, d, &o, true)?;
+    reverted(store, commit_locked(env, store, lock, d, &o, true)?)
+}
+
+/// The files are back, so the try is over; a failed restart is still an error.
+fn reverted(store: &Store, out: Outcome) -> Result<Option<u32>, Error> {
     store.clear_pending();
-    Ok(out.generation)
+    match out.restart_failed {
+        Some(e) => Err(Error::Other(e)),
+        None => Ok(out.generation),
+    }
 }
 
 /// If a `--try` ran out, go back to the generation before it (recorded as a
@@ -630,10 +656,72 @@ pub fn try_left(env: &Env, now: i64) -> Option<(u32, i64)> {
     Some((p.generation, p.deadline - now))
 }
 
+/// Restart a unit on the files a revert just put back: `try-restart` as
+/// `apply --restart` does (launchd on the Mac), so a service that was stopped
+/// or is not installed stays that way. One that the trial setup left `failed`
+/// is started again. A systemd restart returns once flynnosd is ready, so the
+/// ledger record that follows can reach it.
+pub fn restart_after_revert(unit: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Command;
+    let run = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run {cmd}: {e}"))
+    };
+    let must = |cmd: &str, args: &[&str]| {
+        let o = run(cmd, args)?;
+        if o.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "`{cmd} {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    };
+    if cfg!(target_os = "macos") {
+        let uid = String::from_utf8_lossy(&run("id", &["-u"])?.stdout)
+            .trim()
+            .to_string();
+        let target = format!("gui/{uid}/{}", flynnos_platform::service::LAUNCHD_LABEL);
+        // not loaded: nothing is running the trial setup
+        if !run("launchctl", &["print", &target])?.status.success() {
+            return Ok(());
+        }
+        must("launchctl", &["kickstart", "-k", &target])?;
+    } else {
+        let load = run("systemctl", &["show", "-p", "LoadState", "--value", unit])?;
+        if String::from_utf8_lossy(&load.stdout).trim() == "not-found" {
+            return Ok(());
+        }
+        if run("systemctl", &["is-failed", "--quiet", unit])?
+            .status
+            .success()
+        {
+            must("systemctl", &["reset-failed", unit])?;
+            must("systemctl", &["restart", unit])?;
+        } else {
+            must("systemctl", &["try-restart", unit])?;
+            // a stopped unit was left stopped: claim no restart
+            if !run("systemctl", &["is-active", "--quiet", unit])?
+                .status
+                .success()
+            {
+                return Ok(());
+            }
+        }
+    }
+    // revert-now over a dropped ssh session must not die on a closed stdout
+    let _ = writeln!(std::io::stdout(), "restarted {unit} on the restored setup");
+    Ok(())
+}
+
 /// The systemd units to restart after a change, when the caller asked for a
-/// restart: flynnosd if its file was written. (Reload needs nothing here:
-/// flynnosd notices `[remote.client]` edits by itself; the plan says which
-/// lines need a restart.)
+/// restart (and always after a revert): flynnosd if its file was written.
+/// (Nothing else is needed here: flynnosd notices `[remote.client]` edits by
+/// itself; the plan says which lines need a restart.)
 pub fn units_to_restart(written: &[PathBuf], targets: &Targets) -> Vec<&'static str> {
     let mut v = Vec::new();
     if written.contains(&targets.flynnosd) {

@@ -135,20 +135,26 @@ fn fetch_and_check(i: &Install, ro_on_exit: bool) -> String {
     format!(
         r#"set -euo pipefail
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-[ -f /etc/tentacle/tentacle.toml ] || {{ echo 'no Tentacle is installed here: not enrolling' >&2; exit 4; }}
+{lock}[ -f /etc/tentacle/tentacle.toml ] || {{ echo 'no Tentacle is installed here: not enrolling' >&2; exit 4; }}
 cur=$(/usr/local/bin/tentacle --version 2>/dev/null || true)
 [ "$cur" != 'tentacle {v}' ] || {{ echo 'already {v}'; exit 0; }}
 W=$(mktemp -d)
 cleanup() {{ {cleanup}; }}
 trap cleanup EXIT
 {rw}F={f}
-curl -fsSL --max-time 300 -o "$W/$F" {url}
+curl -fsSL --max-time 300 -o "$W/$F" {url} || {{
+  rc=$?
+  [ "$rc" != 23 ] || {{ echo 'the download could not be written: is the disk full? (curl exit 23)' >&2; exit {DISK_FULL}; }}
+  case "$rc" in 5|6|7|16|18|22|28|35|47|52|55|56|60|92) echo "the download did not go through (curl exit $rc)" >&2; exit {DOWNLOAD_FAILED} ;; esac
+  exit "$rc"
+}}
 printf '%s  %s\n' {sha} "$F" > "$W/SHA256SUMS"
 (cd "$W" && sha256sum -c --strict SHA256SUMS)
 tar -C "$W" -xzf "$W/$F"
 D="$W/{dir}/dist"
 [ "$(sha256sum "$D/install.sh" | cut -d' ' -f1)" = {pin} ] || {{ echo 'install.sh does not match the pinned hash' >&2; exit 3; }}
 "#,
+        lock = lock_lines(INSTALL_LOCK),
         f = q(&f),
         url = q(&url),
         sha = q(i.tar_sha),
@@ -156,10 +162,156 @@ D="$W/{dir}/dist"
     )
 }
 
+/// Take the install lock, or stop. A device without `flock` is the one case
+/// that goes on without it.
+pub fn lock_lines(lock: &str) -> String {
+    format!(
+        r#"if command -v flock >/dev/null 2>&1; then
+  {{ exec 9>>{f}; }} 2>/dev/null || {{ echo 'the install lock cannot be opened' >&2; exit {INSTALL_BUSY}; }}
+  flock -n 9 || {{ echo 'another install holds the lock' >&2; exit {INSTALL_BUSY}; }}
+fi
+"#,
+        f = q(lock),
+    )
+}
+
+/// The install's own exit status when it could not write the download.
+pub const DISK_FULL: i32 = 76;
+
+/// The install's own exit status when the lock is taken: nothing was done.
+pub const INSTALL_BUSY: i32 = 77;
+
 /// Printed by the install once `tentacle.prev` holds the version that was
 /// running. Without it a failed install changed nothing, and nothing is
 /// rolled back.
 pub const PREV_SAVED: &str = "FLEET_PREV_SAVED";
+
+/// The install's own exit status for a download that did not go through (the
+/// network or the server, never a check of the file): nothing was changed.
+pub const DOWNLOAD_FAILED: i32 = 75;
+
+/// Held by the install script for as long as it runs, so that a run that lost
+/// the connection can tell whether the install is over.
+pub const INSTALL_LOCK: &str = "/tmp/tentacle-fleet-install.lock";
+
+/// Printed by [`wait_idle`] and [`nix_wait_idle`] when the work is still
+/// going on after the wait.
+pub const BUSY: &str = "FLEET_BUSY";
+
+/// Waits (up to seven minutes) until no fleet install holds the lock.
+pub fn wait_idle() -> String {
+    wait_idle_with(INSTALL_LOCK)
+}
+
+pub fn wait_idle_with(lock: &str) -> String {
+    format!(
+        r#"PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
+f={f}
+n=0
+if [ -f "$f" ] && command -v flock >/dev/null 2>&1; then
+  while ! flock -n "$f" true 2>/dev/null; do
+    [ "$n" -lt 84 ] || {{ echo {BUSY}; exit 0; }}
+    sleep 5
+    n=$((n + 1))
+  done
+fi
+echo FLEET_IDLE
+"#,
+        f = q(lock),
+    )
+}
+
+/// The same for a `nixos-rebuild` that may still run. `[n]` keeps the command
+/// from matching itself.
+pub fn nix_wait_idle() -> String {
+    format!(
+        r#"PATH="$PATH:/run/current-system/sw/bin"
+n=0
+while pgrep -f '[n]ixos-rebuild (switch|build)|[s]witch-to-configuration' >/dev/null 2>&1; do
+  [ "$n" -lt 84 ] || {{ echo {BUSY}; exit 0; }}
+  sleep 5
+  n=$((n + 1))
+done
+echo FLEET_IDLE
+"#
+    )
+}
+
+/// Which system generation is current: the profile link (`system-41-link`).
+pub fn nix_generation() -> String {
+    format!("readlink {NIX_PROFILE}\n")
+}
+
+pub const NIX_PROFILE: &str = "/nix/var/nix/profiles/system";
+
+pub fn parse_generation(out: &str) -> Option<u64> {
+    out.trim()
+        .strip_prefix("system-")?
+        .strip_suffix("-link")?
+        .parse()
+        .ok()
+}
+
+/// The final error of a `nix` run: the last `error:` block that is not just
+/// "so what depends on it failed too". Warnings and retry notes are not
+/// errors. A newer Nix writes such a wrapper as `Cannot build '...'.` with
+/// `Reason: 1 dependency failed.` below it; that wording is from Nix's own
+/// output and has not been checked on the NixOS device here.
+fn final_error(stderr: &str) -> String {
+    let mut blocks: Vec<Vec<&str>> = vec![];
+    for l in stderr
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("warning:") && !l.contains("retrying"))
+    {
+        match blocks.last_mut() {
+            Some(b) if !l.starts_with("error:") => b.push(l),
+            _ => blocks.push(vec![l]),
+        }
+    }
+    let wrapper = |b: &[&str]| {
+        b[0].contains("build of ")
+            || b.iter().take(3).any(|l| {
+                [
+                    "dependencies of derivation",
+                    "dependency of derivation",
+                    "dependency failed",
+                    "dependencies failed",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
+            })
+    };
+    blocks
+        .iter()
+        .rev()
+        .find(|b| b[0].starts_with("error:") && !wrapper(b))
+        .or(blocks.last())
+        .map(|b| b.join("\n"))
+        .unwrap_or_default()
+}
+
+/// Did a `nixos-rebuild` fail only for want of the network? Only its final
+/// error says so. A hash that does not match is never that.
+pub fn nix_network_failure(stderr: &str) -> bool {
+    let last = final_error(stderr);
+    !stderr.contains("hash mismatch")
+        && [
+            "unable to download",
+            "cannot download",
+            "Could not resolve host",
+            "Couldn't resolve host",
+            "Couldn't connect",
+            "Failed to connect",
+            "Connection timed out",
+            "Timeout was reached",
+            "Network is unreachable",
+            "Temporary failure in name resolution",
+            "SSL connect error",
+            "Connection reset",
+        ]
+        .iter()
+        .any(|m| last.contains(m))
+}
 
 /// Install on plain systemd Linux (`pikvm = false`) or a read-only-root
 /// PiKVM (`pikvm = true`: `rw` first, and `ro` again on every exit).
@@ -242,6 +394,28 @@ sudo -n systemctl restart tentacle
 /// Best effort: if it cannot be written the rollback goes on.
 const PLANNED_ROLLBACK: &str = "n=$(date +%s); printf 'tentacle-planned/1\\nwho=fleet-updater\\nwhat=rollback\\nunits=tentacle.service\\nstart=%s\\nend=%s\\n' \"$n\" \"$((n + 600))\" | sudo -n tee /run/tentacle-planned.new > /dev/null && sudo -n chmod 0644 /run/tentacle-planned.new && sudo -n mv -f /run/tentacle-planned.new /run/tentacle-planned || true\n";
 
+/// Where the Tentacle reads the planned-work marker on the device.
+pub const LINUX_MARKER: &str = "/run/tentacle-planned";
+/// The same on a Mac, which has no `/run`.
+pub const MACOS_MARKER: &str = "/var/run/tentacle-planned";
+
+/// The work is over (FT-1435): bring the end of the device's marker forward to
+/// `settle_s` seconds from now. A marker is never made and never made longer;
+/// none there is nothing to do.
+pub fn end_marker(marker: &str, settle_s: u32) -> String {
+    format!(
+        r#"PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin"
+f={f}
+[ -f "$f" ] || exit 0
+e=$(($(date +%s) + {settle_s}))
+old=$(sed -n 's/^end=\([0-9][0-9]*\)$/\1/p' "$f" | head -n 1)
+[ -n "$old" ] && [ "$old" -gt "$e" ] || exit 0
+sed "s/^end=.*/end=$e/" "$f" | sudo -n tee "$f.end" > /dev/null && sudo -n chmod 0644 "$f.end" && sudo -n mv -f "$f.end" "$f" || true
+"#,
+        f = q(marker),
+    )
+}
+
 /// The newest lines of the Tentacle's journal, for the ticket.
 pub fn logs() -> String {
     "sudo -n journalctl -u tentacle -n 60 --no-pager 2>&1 | tail -n 60 || true\n".to_owned()
@@ -298,11 +472,12 @@ pub fn nix_switch(host: &str) -> String {
     )
 }
 
-/// Back to the older generation and the committed pin. The pin file is put
-/// back on every exit, also when `switch --rollback` fails.
-pub fn nix_rollback() -> String {
+/// Back to exactly generation `good` and the committed pin. The pin file is
+/// put back on every exit, also when the switch back fails.
+pub fn nix_rollback(good: u64) -> String {
     format!(
-        "set -uo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nrc=0\nsudo -n nixos-rebuild switch --rollback || rc=$?\nsudo -n git -C {d} checkout -- tentacle-pin.json || {{ echo 'the pin file could not be put back' >&2; [ \"$rc\" != 0 ] || rc=7; }}\nexit \"$rc\"\n",
+        "set -uo pipefail\nPATH=\"$PATH:/run/current-system/sw/bin\"\nrc=0\n{{ sudo -n nix-env -p {p} --switch-generation {good} && sudo -n {p}/bin/switch-to-configuration switch; }} || rc=$?\nsudo -n git -C {d} checkout -- tentacle-pin.json || {{ echo 'the pin file could not be put back' >&2; [ \"$rc\" != 0 ] || rc=7; }}\nexit \"$rc\"\n",
+        p = NIX_PROFILE,
         d = NIXOS_DIR
     )
 }
@@ -334,13 +509,33 @@ pub fn nix_host(name: &str) -> Option<String> {
 /// The app's slug suffix: the store prefixes the repository's hash.
 pub const HA_SLUG_SUFFIX: &str = "_flynnos_tentacle";
 
-pub fn ha_reload_and_list() -> String {
-    "ha store reload >/dev/null 2>&1 || true\nha addons --raw-json\n".to_owned()
+/// Run a `ha ... --raw-json` command and keep only what the updater reads,
+/// with `jq` on the device, so that a long answer is not cut on the way. A
+/// failed command, an answer of another shape, or no `jq` there: the answer
+/// is passed on as it is.
+fn ha_filtered(cmd: &str, filter: &str) -> String {
+    format!(
+        "f=$(mktemp) || exit 1\ntrap 'rm -f \"$f\"' EXIT\n{cmd} > \"$f\" || {{ rc=$?; cat \"$f\"; exit \"$rc\"; }}\njq -c {f} \"$f\" 2>/dev/null || cat \"$f\"\n",
+        f = q(filter)
+    )
 }
 
-/// One app's record.
+pub fn ha_reload_and_list() -> String {
+    format!(
+        "ha store reload >/dev/null 2>&1 || true\n{}",
+        ha_filtered(
+            "ha addons --raw-json",
+            r#"if (.data.addons | type) == "array" then {result, data: {addons: [.data.addons[] | {slug}]}} else . end"#
+        )
+    )
+}
+
+/// One app's record: its versions and state. Never its options.
 pub fn ha_info(slug: &str) -> String {
-    format!("ha addons info {} --raw-json\n", q(slug))
+    ha_filtered(
+        &format!("ha addons info {} --raw-json", q(slug)),
+        r#"if (.data | type) == "object" then {result, data: (.data | {version, version_latest, update_available, state})} else . end"#,
+    )
 }
 
 /// A slug as the Supervisor makes them: letters, digits and `_`.
@@ -392,11 +587,25 @@ pub fn ha_update(slug: &str) -> String {
     format!("ha addons update {}\n", q(slug))
 }
 
+/// Printed by [`ha_options`] when it sent nothing.
+pub const OPTIONS_SKIPPED: &str = "FLEET_OPTIONS_SKIPPED";
+
 /// Set the app's options again, so the new version checks them against its
-/// own schema. `options` is a compact JSON object on one line.
-pub fn ha_options(slug: &str, options: &str) -> String {
+/// own schema. Read and sent in one command on the device: the values never
+/// leave it (what the `device` tool returns is masked, and a masked value
+/// sent back would overwrite the real one) and nothing prints them. Only a
+/// JSON object with something in it is sent; without `jq`, or when the
+/// options cannot be read, the step is left out and says so.
+pub fn ha_options(slug: &str) -> String {
     format!(
-        "curl -fsS -X POST -H \"Authorization: Bearer $SUPERVISOR_TOKEN\" -H 'Content-Type: application/json' --data-binary @- http://supervisor/addons/{slug}/options <<'FLYNNOS_OPT_END'\n{{\"options\":{options}}}\nFLYNNOS_OPT_END\n"
+        r#"(set -o pipefail) 2>/dev/null && set -o pipefail
+skip() {{ echo {OPTIONS_SKIPPED}; exit 0; }}
+command -v jq >/dev/null 2>&1 || skip
+o=$(ha addons info {s} --raw-json 2>/dev/null | jq -ce 'select((.data.options | type) == "object" and (.data.options | length) > 0) | {{options: .data.options}}' 2>/dev/null) || skip
+[ -n "$o" ] || skip
+printf '%s' "$o" | curl -fsS -o /dev/null -X POST -H "Authorization: Bearer $SUPERVISOR_TOKEN" -H 'Content-Type: application/json' --data-binary @- http://supervisor/addons/{slug}/options
+"#,
+        s = q(slug)
     )
 }
 
@@ -458,9 +667,12 @@ pub fn ha_backup_info(backup: &str) -> String {
     format!("ha backups info {} --raw-json\n", q(backup))
 }
 
-/// Every backup the Supervisor has (read only).
+/// The updater's own backups among those the Supervisor has (read only).
 pub fn ha_backup_list() -> String {
-    "ha backups --raw-json\n".to_owned()
+    ha_filtered(
+        "ha backups --raw-json",
+        r#"if (.data.backups | type) == "array" then {result, data: {backups: [.data.backups[] | select((.name | tostring) | startswith("tentacle-fleet app update ")) | {slug, name, type, content}]}} else . end"#,
+    )
 }
 
 /// Put this one app back from a backup. `--app` makes it a partial restore
@@ -497,6 +709,215 @@ mod tests {
             install_sh_sha: "def",
             repo: "o/r",
         }
+    }
+
+    /// Run a script with stand-ins for `ha` (prints `answer`) and `curl`
+    /// (keeps what it was sent), and the real `jq`.
+    fn with_stubs(tag: &str, script: &str, answer: &str) -> (String, Option<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fleet-sh-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("answer"), answer).unwrap();
+        let stubs = [
+            ("ha", format!("cat '{}/answer'", d.display())),
+            ("curl", format!("cat > '{}/sent'", d.display())),
+        ];
+        for (name, body) in stubs {
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", d.display(), std::env::var("PATH").unwrap());
+        let o = std::process::Command::new("bash")
+            .args(["-c", script])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let sent = std::fs::read_to_string(d.join("sent")).ok();
+        let _ = std::fs::remove_dir_all(&d);
+        (String::from_utf8(o.stdout).unwrap(), sent)
+    }
+
+    #[test]
+    fn the_options_go_back_exactly_as_they_were_and_are_never_printed() {
+        let dash = "-----";
+        let pem = format!(
+            "{dash}BEGIN {k}{dash}\nc3ludGhldGlj\n{dash}END {k}{dash}",
+            k = "PRIVATE KEY"
+        );
+        let options = serde_json::json!({"kora_ca_cert": pem, "quiet_ssh_sources": ["a'b $x"]});
+        let answer =
+            serde_json::json!({"result":"ok","data":{"version":"0.1.8","options":options}});
+        let (printed, sent) = with_stubs(
+            "options",
+            &ha_options("abc_flynnos_tentacle"),
+            &answer.to_string(),
+        );
+        assert_eq!(printed, "");
+        let sent: serde_json::Value = serde_json::from_str(&sent.expect("a POST")).unwrap();
+        assert_eq!(sent, serde_json::json!({ "options": options }));
+        // nothing that is a non-empty object is ever sent, and it says so
+        for (i, answer) in [
+            r#"{"result":"error"}"#,
+            r#"{"data":{"options":{}}}"#,
+            r#"{"data":{"options":[1]}}"#,
+            r#"{"data":{"options":null}}"#,
+            "not json",
+            "",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (printed, sent) = with_stubs(
+                &format!("no-options-{i}"),
+                &ha_options("abc_flynnos_tentacle"),
+                answer,
+            );
+            assert_eq!(sent, None, "{answer}");
+            assert_eq!(printed.trim(), OPTIONS_SKIPPED, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_long_backup_list_is_cut_down_on_the_device_and_still_holds_ours() {
+        let n = "0123456789abcdef0123456789abcdef";
+        let ours = ha_backup_name("0.1.7", "0.1.8", n).unwrap();
+        let mut backups: Vec<serde_json::Value> = (0..200)
+            .map(|i| {
+                serde_json::json!({"slug": format!("a{i:07x}"), "name": format!("Full backup {i}"),
+                    "type": "full", "content": {"homeassistant": true, "folders": [], "addons": []}})
+            })
+            .collect();
+        backups.insert(
+            0,
+            serde_json::json!({"slug":"b0000001","name":ours,"type":"partial","content":{}}),
+        );
+        let answer = serde_json::json!({"result":"ok","data":{"backups":backups}}).to_string();
+        assert!(answer.len() > 20_000);
+        let (printed, _) = with_stubs("list", &ha_backup_list(), &answer);
+        assert!(printed.len() < 1000, "{}", printed.len());
+        let got: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(got["data"]["backups"].as_array().unwrap().len(), 1);
+        assert_eq!(got["data"]["backups"][0]["name"], ours.as_str());
+        // an answer of another shape is passed on, never turned into "none"
+        let (printed, _) = with_stubs("list-error", &ha_backup_list(), r#"{"result":"error"}"#);
+        assert_eq!(printed.trim(), r#"{"result":"error"}"#);
+    }
+
+    #[test]
+    fn a_failed_download_has_its_own_status_and_the_install_holds_the_lock() {
+        let s = install(&inst(), false);
+        assert!(s.contains("5|6|7|") && s.contains("exit 75"));
+        assert!(s.find(INSTALL_LOCK).unwrap() < s.find("curl -fsSL").unwrap());
+        assert!(wait_idle().contains(INSTALL_LOCK));
+        assert_eq!(parse_generation("system-41-link\n"), Some(41));
+        assert_eq!(parse_generation("/nix/store/x"), None);
+        assert!(nix_network_failure("error: unable to download 'x'"));
+        // a retry warning earlier in the tail is not the error
+        assert!(!nix_network_failure(
+            "warning: unable to download 'x': Could not resolve host; retrying in 1 ms\nerror: builder for 'y.drv' failed with exit code 1\nerror: 1 dependencies of derivation 'z' failed to build"
+        ));
+        // a download that failed inside a builder is still the network
+        assert!(nix_network_failure(
+            "error: builder for 'y.drv' failed; last log lines:\n  > error: cannot download x from any mirror\nerror: 1 dependencies of derivation 'z' failed to build"
+        ));
+        assert!(install(&inst(), false).contains("exit 76"));
+        // the same with a newer Nix's wrapper, and the older one
+        let cause = "error: Cannot build '/nix/store/x-src.drv'.\n       Reason: builder failed with exit code 1.\n       > curl: (6) Could not resolve host: example.invalid\n       > error: cannot download x from any mirror\n";
+        for wrap in [
+            "error: Cannot build '/nix/store/y.drv'.\n       Reason: 1 dependency failed.\n       Output paths:\n         /nix/store/y",
+            "error: Cannot build '/nix/store/y.drv'. Reason: 2 dependencies failed.",
+            "error: 1 dependencies of derivation '/nix/store/y.drv' failed to build",
+        ] {
+            assert!(nix_network_failure(&format!("{cause}{wrap}")), "{wrap}");
+            assert!(
+                !nix_network_failure(&format!(
+                    "error: Cannot build '/nix/store/x.drv'.\n       Reason: builder failed with exit code 2.\n{wrap}"
+                )),
+                "{wrap}"
+            );
+        }
+        assert!(!nix_network_failure("hash mismatch; unable to download"));
+        assert!(!nix_network_failure("error: syntax error"));
+    }
+
+    fn sh_stubs(tag: &str, stubs: &[(&str, &str)]) -> (std::path::PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fleet-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, body) in stubs {
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", d.display(), std::env::var("PATH").unwrap());
+        (d, path)
+    }
+
+    fn sh(script: &str, path: &str) -> (Option<i32>, String) {
+        let o = std::process::Command::new("bash")
+            .args(["-c", script])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        )
+    }
+
+    /// The real lock: held by another shell, then let go. Linux has `flock`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_lock_is_waited_on_and_never_shared() {
+        use std::io::{BufRead, Write};
+        use std::process::{Command, Stdio};
+        let (d, path) = sh_stubs("held", &[("sleep", "exit 0")]);
+        let lock = d.join("lock");
+        let lock = lock.to_str().unwrap();
+        // no lock file yet: nothing is running
+        assert_eq!(sh(&wait_idle_with(lock), &path).1, "FLEET_IDLE");
+        let mut holder = Command::new("bash")
+            .args([
+                "-c",
+                &format!("exec 9>>{}; flock 9; echo held; read x", q(lock)),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said.trim(), "held");
+        assert_eq!(sh(&wait_idle_with(lock), &path).1, BUSY);
+        let install = format!("set -euo pipefail\n{}echo went-on", lock_lines(lock));
+        assert_eq!(sh(&install, &path).0, Some(INSTALL_BUSY));
+        holder.stdin.take().unwrap().write_all(b"\n").unwrap();
+        holder.wait().unwrap();
+        assert_eq!(sh(&wait_idle_with(lock), &path).1, "FLEET_IDLE");
+        assert_eq!(sh(&install, &path), (Some(0), "went-on".into()));
+        // a lock that cannot be opened stops the install too
+        let shut = format!(
+            "set -euo pipefail\n{}echo went-on",
+            lock_lines(d.to_str().unwrap())
+        );
+        assert_eq!(sh(&shut, &path).0, Some(INSTALL_BUSY));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_running_switch_is_waited_for_and_then_reported_busy() {
+        // pgrep finds it for as long as the file `runs` says
+        let (d, path) = sh_stubs("nix", &[("sleep", "exit 0"), ("pgrep", "true")]);
+        assert_eq!(sh(&nix_wait_idle(), &path).1, BUSY);
+        std::fs::write(d.join("pgrep"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(sh(&nix_wait_idle(), &path).1, "FLEET_IDLE");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -628,7 +1049,7 @@ mod tests {
             ha_reload_and_list(),
             ha_info("abc_flynnos_tentacle"),
             ha_update("abc_flynnos_tentacle"),
-            ha_options("abc_flynnos_tentacle", "{}"),
+            ha_options("abc_flynnos_tentacle"),
             ha_restart("abc_flynnos_tentacle"),
             ha_backup_new("abc_flynnos_tentacle", "n"),
             ha_backup_info("0123abcd"),
@@ -705,8 +1126,9 @@ mod tests {
         assert!(nix_write_pin(&p).contains("tentacle-pin.json"));
         assert!(nix_build("falcon").contains("nixos-rebuild build --flake '/etc/nixos#falcon'"));
         assert!(nix_switch("falcon").contains("nixos-rebuild switch --flake"));
-        let r = nix_rollback();
-        assert!(r.contains("switch --rollback") && r.contains("checkout -- tentacle-pin.json"));
+        let r = nix_rollback(41);
+        assert!(r.contains("--switch-generation 41 ") && !r.contains("--rollback"));
+        assert!(r.contains("checkout -- tentacle-pin.json"));
         // the checkout runs even when the rollback fails: no `set -e`
         assert!(!r.contains("set -e") && r.contains("|| rc=$?"));
         assert!(nix_dirty().contains("exclude)tentacle-pin.json"));
@@ -730,6 +1152,53 @@ mod tests {
             // ten minutes, no more
             assert!(r.contains("n + 600"));
         }
+    }
+
+    #[test]
+    fn ending_a_marker_only_brings_its_end_forward() {
+        use std::process::Command;
+        let d = std::env::temp_dir().join(format!("end-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("tentacle-planned");
+        let run = |path: &std::path::Path| {
+            let s = end_marker(&path.to_string_lossy(), 180);
+            let s = format!("sudo() {{ shift; \"$@\"; }}\n{s}");
+            assert!(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&s)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        // its temp file is not the installer's `$f.new`
+        assert!(!end_marker("/x", 1).contains("$f.new"));
+        // no marker: none is made
+        run(&f);
+        assert!(!f.exists());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let text = |end: i64| {
+            format!(
+                "tentacle-planned/1\nwho=install\nwhat=update\nunits=tentacle.service\nstart={}\nend={end}\n",
+                now - 60
+            )
+        };
+        std::fs::write(&f, text(now + 600)).unwrap();
+        run(&f);
+        let w = kora_core::planned::Window::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let end = w.end_ms / 1000;
+        assert!((now + 180..now + 300).contains(&end), "{end} {now}");
+        assert_eq!(w.what, "update");
+        // one that ends sooner is left as it is
+        std::fs::write(&f, text(now + 30)).unwrap();
+        run(&f);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text(now + 30));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

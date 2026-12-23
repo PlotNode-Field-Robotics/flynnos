@@ -61,6 +61,10 @@ use std::sync::Arc;
 pub const LOOK_BACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// The most rows in the list.
 pub const MAX_ROWS: usize = 30;
+/// This many entries in a row older than the window end the walk back through
+/// the journal. More than one, because a clock that was wrong for a while
+/// (a board with no battery, before it has the time) stamps some entries old.
+const OLD_RUN: usize = 256;
 /// Sample titles per row.
 const SAMPLE: usize = 3;
 const MAX_TITLE: usize = 100;
@@ -101,10 +105,26 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
+/// The newest journal entries, newest first, back to where the window ends:
+/// the walk stops after more than [`OLD_RUN`] old entries in a row, so its
+/// cost does not grow with the ledger's age. A few old ones are still in it.
+fn recent(v: &View, now: i64) -> impl Iterator<Item = &JournalRec> {
+    let mut old = 0;
+    v.journal.values().rev().take_while(move |j| {
+        old = if now - j.meta.t > LOOK_BACK_MS {
+            old + 1
+        } else {
+            0
+        };
+        old <= OLD_RUN
+    })
+}
+
 /// Which receipts were undone, and by which receipt (the newest wins).
-fn undone_map(v: &View) -> BTreeMap<u64, u64> {
+/// `newest_first` is [`recent`]: an undo is newer than what it undoes.
+fn undone_map(newest_first: &[&JournalRec]) -> BTreeMap<u64, u64> {
     let mut m = BTreeMap::new();
-    for j in v.journal.values() {
+    for j in newest_first {
         let Some(list) = j.blob.get("undoes").and_then(Value::as_array) else {
             continue;
         };
@@ -114,7 +134,7 @@ fn undone_map(v: &View) -> BTreeMap<u64, u64> {
             .filter_map(|s| s.strip_prefix("rc-"))
             .filter_map(|s| s.parse::<u64>().ok())
         {
-            m.insert(rc, j.no);
+            m.entry(rc).or_insert(j.no);
         }
     }
     m
@@ -323,10 +343,10 @@ fn row_of(
 
 /// The listed rows for `me`, newest first.
 fn rows(v: &View, schema: &dyn Schema, now: i64, me: &Principal) -> Vec<Row> {
-    let undone = undone_map(v);
-    v.journal
-        .values()
-        .rev()
+    let walked: Vec<&JournalRec> = recent(v, now).collect();
+    let undone = undone_map(&walked);
+    walked
+        .into_iter()
         .filter(|j| now - j.meta.t <= LOOK_BACK_MS)
         .filter_map(|j| row_of(v, schema, now, me, j, &undone))
         .take(MAX_ROWS)
@@ -909,6 +929,43 @@ mod tests {
 
     fn id_of(n: u64) -> String {
         display(n)
+    }
+
+    /// FT-1472: the list does not walk the whole journal, and a few entries
+    /// stamped with a wrong clock do not end the walk early.
+    #[test]
+    fn the_walk_back_stops_where_the_window_ends() {
+        let now = 10 * LOOK_BACK_MS;
+        let mut v = View::default();
+        let mut add = |no: u64, t: i64, blob: Value| {
+            v.journal.insert(
+                no,
+                JournalRec {
+                    no,
+                    meta: Meta {
+                        t,
+                        ..meta(no, "desk-a")
+                    },
+                    blob,
+                    touched: BTreeMap::new(),
+                    first_seq: no,
+                    count: 1,
+                },
+            );
+        };
+        for no in 1..=1_000 {
+            add(no, 1_000, json!({}));
+        }
+        add(1_001, now, json!({}));
+        // two undos of rc-1001 stamped by a wrong clock
+        add(1_002, 1_000, json!({"undoes": ["rc-1001"]}));
+        add(1_003, 1_000, json!({"undoes": ["rc-1001"]}));
+        add(1_004, now, json!({}));
+        let walked: Vec<&JournalRec> = recent(&v, now).collect();
+        assert_eq!(walked.len(), 4 + OLD_RUN);
+        assert_eq!(walked[0].no, 1_004);
+        // the newest undo wins
+        assert_eq!(undone_map(&walked).get(&1_001), Some(&1_003));
     }
 
     #[test]

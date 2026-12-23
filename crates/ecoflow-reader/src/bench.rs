@@ -136,8 +136,9 @@ pub fn write_once<S: Read + Write>(
     ))
 }
 
-/// After a power-off command: confirmed when the unit closes the link or goes
-/// silent for the second half of `timeout`; a MISMATCH if it keeps reporting.
+/// After a power-off command was written: confirmed when the unit closes the
+/// link; unknown when the link fails or the unit goes silent for the second half
+/// of `timeout`; a MISMATCH if it keeps reporting.
 fn power_off_result<S: Read>(
     s: &mut S,
     mut out: String,
@@ -159,12 +160,11 @@ fn power_off_result<S: Read>(
             Ok(n) => r.push(&buf[..n]),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => {
-                out.push_str(&format!(
-                    "power off confirmed: the link dropped ({}) after {} ms\n",
+                return Err(format!(
+                    "{out}UNKNOWN: power off sent, not confirmed: the link failed ({}) after {} ms",
                     e.kind(),
                     sent.elapsed().as_millis()
                 ));
-                return Ok(out);
             }
         }
         while r.next_frame().is_some() {
@@ -172,8 +172,9 @@ fn power_off_result<S: Read>(
         }
     }
     if last_frame.is_none_or(|t| t < sent + timeout / 2) {
-        out.push_str("power off confirmed: the unit went silent\n");
-        return Ok(out);
+        return Err(format!(
+            "{out}UNKNOWN: power off sent, not confirmed: the unit went silent"
+        ));
     }
     Err(format!(
         "{out}MISMATCH: the unit is still reporting {} s after the power-off command",
@@ -244,6 +245,26 @@ mod tests {
         let mut r = Replay(Cursor::new(stream()), Vec::new());
         assert!(write_once(&mut r, "power_off", "ON", true, Duration::from_secs(2)).is_err());
         assert!(r.1.is_empty(), "a bad payload sends nothing");
+    }
+
+    #[test]
+    fn power_off_is_not_confirmed_by_a_failed_link_or_silence() {
+        struct Fails(ErrorKind);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::WouldBlock] {
+            let r = power_off_result(
+                &mut Fails(kind),
+                String::new(),
+                Instant::now(),
+                Duration::from_millis(20),
+            );
+            let e = r.expect_err("not confirmed");
+            assert!(e.contains("not confirmed"), "{e}");
+        }
     }
 
     #[test]

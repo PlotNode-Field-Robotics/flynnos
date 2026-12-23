@@ -2,6 +2,8 @@
 [playbook.collector_stalled]
 match     = { source = "app", template = "collector * stalled*" }
 confirm   = ["collector_stalled:{collector}"]
+# FT-1564: one key per collector, so "running again" can resolve the plan.
+incident  = "group by collector for 1d"
 severity  = "normal"
 explain   = "The {collector} collector stopped producing: {message}"
 # Record only (FT-1109): nothing implements a collector restart, so the

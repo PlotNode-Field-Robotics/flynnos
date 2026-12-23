@@ -6,7 +6,7 @@
 //! ([`Core::with_sextant`]) and for callers that send no `session`, so a
 //! caller that does not know about sessions sees the behaviour it always had.
 
-use crate::core::{Core, Ident};
+use crate::core::{Core, Ident, vtok};
 use crate::tools::ToolDef;
 use flynnos_items::model::Actor;
 use flynnos_items::plan::parse_id;
@@ -14,7 +14,7 @@ use flynnos_sextant::state::parse_handle;
 use flynnos_sextant::{Door, FailWhy, Principal, Resolved, Sextant};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The registry behind `get {"ids":["@sessions"]}`.
@@ -265,17 +265,27 @@ where
         let mut found = Vec::new();
         collect_ids(sc, &mut found);
         let schema = self.store.schema();
-        let wanted: BTreeSet<u64> = found
-            .iter()
-            .filter_map(|s| parse_id(&**schema, s).ok())
-            .collect();
+        // each item named, with the versions its rows carry
+        let mut wanted: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+        for (id, v) in &found {
+            if let Ok(id) = parse_id(&**schema, id) {
+                wanted.entry(id).or_default().extend(v.as_deref());
+            }
+        }
         if wanted.is_empty() {
             return;
         }
         let (items, marker) = self.store.read(|v, _| {
             let items: Vec<(u64, u32)> = wanted
                 .iter()
-                .filter_map(|id| v.items.get(id).map(|it| (*id, it.version)))
+                .filter_map(|(id, seen)| {
+                    let it = v.items.get(id)?;
+                    // FT-1649: only a get or find row at the current version
+                    // reads an item again; a bare mention never does
+                    let read = matches!(name, "get" | "find")
+                        && seen.iter().any(|s| *s == vtok(it.version));
+                    (read || sx.shown_item(handle, *id).is_none()).then_some((*id, it.version))
+                })
                 .collect();
             (items, v.last_seq)
         });
@@ -341,7 +351,7 @@ where
 
 /// Every object's `id` string in `v` (depth first), skipping registries
 /// (`@...`), at most [`READ_LOG_CAP`].
-fn collect_ids(v: &Value, out: &mut Vec<String>) {
+fn collect_ids(v: &Value, out: &mut Vec<(String, Option<String>)>) {
     if out.len() >= READ_LOG_CAP {
         return;
     }
@@ -350,7 +360,8 @@ fn collect_ids(v: &Value, out: &mut Vec<String>) {
             if let Some(Value::String(s)) = m.get("id")
                 && !s.starts_with('@')
             {
-                out.push(s.clone());
+                let v = m.get("v").and_then(Value::as_str);
+                out.push((s.clone(), v.map(str::to_owned)));
             }
             for x in m.values() {
                 collect_ids(x, out);

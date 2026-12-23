@@ -4,17 +4,21 @@
 //! no executor: approving only marks the record).
 
 use crate::test_support::{HOST, ORIGIN, Resp, Rig, T0, get, laptop, phone, post, rq, send};
+use crate::{ApprovalFail, PortalAuth};
 use axum::Router;
 use axum::body::Body;
-use flynnos_auth::CounterRng;
 use flynnos_auth::approval::{
-    self, ApprovalState, ApprovalStore, ChangeClass, OPENED_TTL_MS, SafetyCase,
+    self, ApprovalError, ApprovalState, ApprovalStore, ChangeClass, OPENED_TTL_MS, SafetyCase,
 };
-use flynnos_auth::portal_session::{AgentPrincipal, LinkKind, OwnerPath, Principal};
+use flynnos_auth::portal_session::{AgentPrincipal, LinkKind, OwnerPath, PortalConfig, Principal};
+use flynnos_auth::store::LOCK;
+use flynnos_auth::{CounterRng, Rng};
 use flynnos_webauthn::b64;
 use flynnos_webauthn::synth::Authenticator;
 use http::StatusCode;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 /// A synthetic plan's canonical text, as TRON hashes it: set Inverter A's
 /// charge current limit from 40 to `n`.
@@ -619,4 +623,70 @@ async fn an_idle_session_is_neither_the_device_nor_listed_as_signed_in() {
     let r = open(&s, &id, &s.iphone).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     assert_eq!(state_of(&s.rig, &id), ApprovalState::Pending);
+}
+
+/// A random source that, once armed, stops inside its next call until the
+/// test lets it go. The sign-in code calls it with the auth lock held.
+#[derive(Default)]
+struct GatedRng {
+    inner: CounterRng,
+    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+impl Rng for GatedRng {
+    fn fill(&self, buf: &mut [u8]) {
+        let armed = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = armed {
+            entered.send(()).unwrap();
+            // bounded: a failed test can never leave this stuck
+            let _ = release.recv_timeout(Duration::from_secs(20));
+        }
+        self.inner.fill(buf);
+    }
+}
+
+/// FT-1789: the owner bind waits for the auth lock without holding the store
+/// lock. Taking them the other way round from sign-in deadlocks the two.
+#[test]
+fn binding_the_approval_device_never_waits_for_auth_under_the_store_lock() {
+    let rig = Rig::new();
+    let rng = Arc::new(GatedRng::default());
+    let auth = Arc::new(PortalAuth::new(
+        rig.auth_dir.clone(),
+        PortalConfig::new(rig.rp.clone()),
+        Arc::clone(&rng) as Arc<dyn Rng>,
+        Arc::new(|| T0),
+        Arc::new(|_: &str, _: &str| {}),
+    ));
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *rng.gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    // a sign-in stops while it holds the auth lock
+    let a = Arc::clone(&auth);
+    let signin = std::thread::spawn(move || a.signin_begin("192.0.2.1").is_ok());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // the owner binds meanwhile; it has to wait for that lock
+    let a = Arc::clone(&auth);
+    let bind = std::thread::spawn(move || {
+        a.approval_device_bind(&OwnerPath::from_local_owner_cli(), "ffffffffffff")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let waiting = !bind.is_finished();
+    let store_lock = std::fs::File::open(rig.auth_dir.path().join(LOCK)).unwrap();
+    // shared: a slow bind may still be reading; an update would refuse this
+    let store_free = store_lock.try_lock_shared().is_ok();
+    drop(store_lock);
+
+    release.send(()).unwrap();
+    assert!(signin.join().unwrap());
+    let bound = bind.join().unwrap();
+    assert!(waiting, "the bind did not wait for the auth lock");
+    assert!(store_free, "the bind held the store lock while it waited");
+    // no such session: refused, as before
+    assert!(matches!(
+        bound,
+        Err(ApprovalFail::Approval(ApprovalError::NotFound))
+    ));
 }

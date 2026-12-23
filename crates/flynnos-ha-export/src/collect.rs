@@ -30,6 +30,12 @@ pub trait Inputs: Send {
     fn assets(&self) -> Vec<AssetFacts> {
         Vec::new()
     }
+    /// Whether [`Inputs::assets`] is the whole list: false when it could not
+    /// be read, so that nothing is removed on its account. The service reads
+    /// the ledger's view, which is replayed before anything runs, so true.
+    fn assets_loaded(&self) -> bool {
+        true
+    }
     /// Urgent alerts raised since the last call by another part of FlynnOS
     /// (Kora's urgent incidents and silent Tentacles, FT-793), each already
     /// past its own cooldown. Taking them clears them. None by default.
@@ -130,6 +136,11 @@ impl Collector {
     /// The assets shown in HA, as [`Inputs::assets`] gives them.
     pub fn assets(&self) -> Vec<AssetFacts> {
         self.inputs.assets()
+    }
+
+    /// See [`Inputs::assets_loaded`].
+    pub fn assets_loaded(&self) -> bool {
+        self.inputs.assets_loaded()
     }
 
     /// Installed against latest build (FT-310): the installed one from the

@@ -11,19 +11,23 @@ These are the commands that change a machine: `flynnos apply` makes it match `fl
 
 An apply works in this order, so a crash never leaves a half-made setup. It reads `flynnos.toml` and works out the files for the machine. It compares them with the files on disk and prints a preview. It asks you. It writes the changed files one by one (each in a temporary file, then renamed, so a reader never sees half a file), and records a new numbered generation. If one write fails, the files written before it are put back.
 
-Only the generated setting files are written (`flynnosd.toml`, `portal.toml`), and `flynnos.toml` itself when a rollback restores it. The data folder is never touched, so no command here can lose your records. Before a file is replaced, the old one stays beside it with `.prev` added, and a hand edit or a replaced `flynnos.toml` is also copied into the `saved` folder of the state folder. A line that looks like a secret is shown as `(hidden)` in the preview.
+Only the generated setting file is written (`flynnosd.toml`), and `flynnos.toml` itself when a rollback restores it. The data folder is never touched, so no command here can lose your records. Before a file is replaced, the old one stays beside it with `.prev` added, and a hand edit or a replaced `flynnos.toml` is also copied into the `saved` folder of the state folder. A line that looks like a secret is shown as `(hidden)` in the preview.
 
 ## Changing settings safely
 
 1. Edit `flynnos.toml`.
 2. Run `flynnos check`, then `flynnos apply --dry-run` and read the preview.
-3. Run `flynnos apply`. Each preview line ends with what the change needs: `RELOAD` (the Portal rereads it), `RESTART` (the service must restart to use it) or `NEEDS-YES` (you must say yes on purpose). `LIVE` is the label for a line that needs nothing, but no setting uses it today.
+3. Run `flynnos apply`. Each preview line ends with what the change needs: `RESTART` (the service must restart to use it) or `NEEDS-YES` (you must say yes on purpose). `LIVE` is the label for a line that needs nothing, but no setting uses it today.
 
-`NEEDS-YES` lines are the ones that can open a door or lose records: the data folder (`data_dir`), the whole `store` part, the whole `remote` part, the name of a device's secret (`credential`), and the pop-up terminal's host (a full shell). Read these twice.
+`NEEDS-YES` lines are the ones that can open a door or lose records: the data folder (`data_dir`), the whole `store` part, the whole `remote` part, and the name of a device's secret (`credential`). Read these twice.
 
 Nothing restarts unless you add `--restart`. If the change could cut you off (for example over ssh), use `--try` so it goes back by itself.
 
 Where the change must be recorded, which means as root on Linux or when a file under `/etc/flynnos` is involved, the change is first written into the ledger with who made it and why, and `--why` is required. If the record fails, nothing is written. Who made it comes from the login user, even under `sudo`. A waiting `--try` blocks any other apply or rollback.
+
+## Going back restarts the service
+
+When a `--try` goes back (`revert-due`, `try-watch`, `revert-now`, or a late `keep`) and writes `flynnosd.toml`, it runs `systemctl try-restart flynnosd.service` (on a Mac, `launchctl kickstart -k` for a loaded agent). A service you stopped or never installed stays that way; one that failed on the trial setup is started again. If the restart fails, the files are still back and the command exits 1 saying so. The ledger record of the revert is made after the restart, except that `revert-now` records first when the ledger answers.
 
 ## Commands
 
@@ -34,7 +38,7 @@ Use: `flynnos apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT
 
 Shows what `flynnos.toml` would change on this machine, and after you say yes writes the generated files and records a new generation.
 
-Changes: the generated `flynnosd.toml` and `portal.toml` on this machine (not data), the `.prev` copies beside them, and the history in the state folder. With `--dry-run`, nothing.
+Changes: the generated `flynnosd.toml` on this machine (not data), the `.prev` copy beside it, and the history in the state folder. With `--dry-run`, nothing.
 
 The preview starts with `machine NAME  plan HASH`, then one line per changed setting: `+` added, `-` removed, `~` changed from one value to another. It says `no changes` when the files already match.
 
@@ -156,7 +160,7 @@ Use: `--try` SECS: apply or rollback, go back by itself unless `flynnos keep` co
 
 Applies the change, and goes back by itself after SECS seconds unless you run `flynnos keep`. Use it whenever a change could cut you off, such as one made over ssh. SECS must be a whole number above 0.
 
-It needs a generation to go back to, so run a plain `flynnos apply` once first. The way back is owed before the first file is written, so a crash or reboot in the middle still ends in a revert. It cannot be combined with `--restart` (exit 2). When it starts, it prints the time it will go back by itself.
+It needs a generation to go back to, so run a plain `flynnos apply` once first. The way back is owed before the first file is written, so a crash or reboot in the middle still ends in a revert. Going back also restarts `flynnosd.service` when the revert writes `flynnosd.toml`, with or without `--restart`, so the service never stays on the trial setup. Add `--restart` to test a change that needs one. When it starts, it prints the time it will go back by itself.
 
 ```
 flynnos apply --yes --why "new health port" --try 120
@@ -186,13 +190,13 @@ flynnos apply --yes --why "text size"
 ```
 
 ### flynnos --restart
-<!-- gem: cli/flynnos --restart | c3128ca6d4489f9f -->
+<!-- gem: cli/flynnos --restart | 069c75850a9a11fc -->
 
-Use: `--restart`: apply or rollback, restart flynnosd.service afterwards if its file was written (not with --try)
+Use: `--restart`: apply or rollback, restart flynnosd.service afterwards if its file was written
 
 After the files are written, runs `systemctl try-restart flynnosd.service`, only if the `flynnosd.toml` file was written. A service that is not running is not started. Without it nothing restarts: the preview says which lines need a restart and you choose when. It prints `restarted flynnosd.service`.
 
-If the restart fails, the change stays applied and the command says so and points to `journalctl -u flynnosd.service`. It cannot be combined with `--try`, because a `--try` that goes back by itself would leave the service running the wrong setup.
+If the restart fails, the change stays applied and the command says so and points to `journalctl -u flynnosd.service`. With `--try`, the way back is already waiting when the restart runs.
 
 ```
 flynnos apply --yes --why "raise log level" --restart
@@ -229,17 +233,6 @@ Chooses where the generated `flynnosd.toml` is written. The default is `flynnosd
 
 ```
 flynnos apply --dry-run --flynnosd-target ./try/flynnosd.toml
-```
-
-### flynnos --portal-target
-<!-- gem: cli/flynnos --portal-target | 80be68e181c048b1 -->
-
-Use: `--portal-target` FILE: where the generated portal.toml goes (default: beside flynnos.toml)
-
-Chooses where the generated `portal.toml` is written. The default is `portal.toml` in the same folder as `flynnos.toml`. The Portal reads this file when it exists, and `flynnos.toml` itself when it does not.
-
-```
-flynnos apply --dry-run --portal-target ./try/portal.toml
 ```
 
 ## See also

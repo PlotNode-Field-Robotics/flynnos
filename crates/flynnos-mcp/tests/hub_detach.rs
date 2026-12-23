@@ -4,6 +4,7 @@
 //!
 //! Its own test binary: the pipe made here is inheritable on purpose, and
 //! any other test spawning a process at the same time would inherit it too.
+//! That is why it is not a module of the one program in `tests/it` (FT-1680).
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};

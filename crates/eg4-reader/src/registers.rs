@@ -19,6 +19,7 @@
 //! before a write goes out.
 
 use crate::modbus::{Client, Transport};
+use std::time::Instant;
 
 #[derive(Debug, PartialEq)]
 pub enum Kind {
@@ -667,6 +668,22 @@ pub fn perform_write<T: Transport>(
     source: &str,
     log: &mut dyn FnMut(String),
 ) -> Result<WriteOutcome, WriteError> {
+    perform_write_by(client, policy, device, r, text, source, None, log)
+}
+
+/// [`perform_write`], refused when `not_after` has passed by the time the
+/// checks and the old-value read are done.
+#[allow(clippy::too_many_arguments)]
+pub fn perform_write_by<T: Transport>(
+    client: &mut Client<T>,
+    policy: Policy,
+    device: &str,
+    r: u16,
+    text: &str,
+    source: &str,
+    not_after: Option<Instant>,
+    log: &mut dyn FnMut(String),
+) -> Result<WriteOutcome, WriteError> {
     let checked = check_write(policy, r, text)
         .and_then(|(reg, raw)| check_links(client, r, raw).map(|()| (reg, raw)));
     let (reg, raw) = match checked {
@@ -688,6 +705,13 @@ pub fn perform_write<T: Transport>(
     } else {
         None
     };
+    if not_after.is_some_and(|t| Instant::now() > t) {
+        let e = Refusal::Invalid("stale, the command got too old while the line was read".into());
+        log(format!(
+            "write refused device={device} reg={r} value={text:?} source={source}: {e}"
+        ));
+        return Err(WriteError::Refused(e));
+    }
     if let Err(e) = client.write_register(r, raw) {
         log(format!(
             "write failed device={device} reg={r} old={old:?} new={raw} source={source}: {e}"

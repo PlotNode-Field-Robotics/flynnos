@@ -18,8 +18,13 @@
 # Needs a Caddy built with the one DNS module (deploy/caddy/README.md).
 # Check a change with:  caddy validate --config Caddyfile --adapter caddyfile
 # (with the variables above set to any values).
+# Apply a change with:  systemctl restart caddy
+# (`reload` cannot work: the admin API it talks to is off, see below).
 
 {
+	# no admin API (FT-1625): it has no sign-in, so any local process could
+	# replace this whole configuration through it
+	admin off
 	# certificates only through the DNS challenge; no router port-forward, no
 	# Funnel; the redirect listener stays off, as on ARCADE today
 	auto_https disable_redirects
@@ -58,6 +63,14 @@
 	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
+# The same rules for the API, but only as a default (`?`): where the daemon
+# sends its own policy (the sandbox on a user file, the approval answers) that
+# one reaches the browser unchanged (FT-1473). Keep the value equal to the one
+# under `(portal_csp)`; test-routes.sh checks that.
+(api_csp) {
+	header ?Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
 # The approval page's own rules (Portal stage 11, FT-315): the app's rules
 # with no worker at all, and never framed, cached or sent a Referer. The web
 # CI serves /approve/* with exactly this value (web/scripts/serve-dist.mjs
@@ -84,7 +97,7 @@
 	# makes sure of it, without a second copy)
 	@api path /api/v1 /api/v1/*
 	handle @api {
-		import portal_csp
+		import api_csp
 		header >Cache-Control "no-store"
 		reverse_proxy {$PORTAL_UPSTREAM} {
 			transport http {

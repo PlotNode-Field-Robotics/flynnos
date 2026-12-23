@@ -1,0 +1,16 @@
+# Playbook: disk_full (Storage). FT-1558. A disk that is nearly full now,
+# as opposed to disk_filling_trend (which says when it will be). The
+# Tentacle sends it once when the disk goes over its limit (90% by default),
+# again once a day while it lasts, and a "back under" notice that
+# closes Kora's incident. Record only: nothing is deleted or cleaned up.
+[playbook.disk_full]
+match     = { source = "metrics", min_severity = "warning", fields = { condition = "disk_full", state = "over" } }
+severity  = "normal"
+incident  = "group by subject for 1d"
+explain   = "{subject} is nearly full: {message}"
+remedy    = ["record:disk_full"]
+expect    = "Flynn frees space or adds a disk"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

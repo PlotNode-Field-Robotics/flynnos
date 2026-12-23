@@ -186,6 +186,43 @@ fn key_hint() -> &'static str {
 /// plainly that only the owner can (`owner_only`). `err` is the error object
 /// (its problems and argument errors say what to fix).
 pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
+    let mut next = next_for_first(tool, ids, err);
+    // FT-1647: the step above speaks of the first problem; name them all
+    let mut paths: Vec<&str> = Vec::new();
+    for p in ["problems", "argument_errors"]
+        .iter()
+        .find_map(|k| err[k].as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(at) = p["path"].as_str().or_else(|| p["argument"].as_str())
+            && !at.is_empty()
+            && !paths.contains(&at)
+        {
+            paths.push(at);
+        }
+    }
+    if paths.len() > 1
+        && let Some(why) = next.first_mut().and_then(|n| n.get_mut("why"))
+    {
+        let more = paths.len().saturating_sub(PATHS_NAMED);
+        let mut all = paths[..paths.len() - more].join(", ");
+        if more > 0 {
+            all.push_str(&format!(" and {more} more"));
+        }
+        *why = json!(format!(
+            "{}. Fix all {} before sending again: {all}",
+            why.as_str().unwrap_or(""),
+            paths.len()
+        ));
+    }
+    next
+}
+
+/// How many refused paths `legal_next` names before it counts the rest.
+const PATHS_NAMED: usize = 20;
+
+fn next_for_first(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
     let code = err["code"].as_str().unwrap_or("");
     // never a made-up example id (FT-945): a placeholder says what goes there
     let first_id = ids

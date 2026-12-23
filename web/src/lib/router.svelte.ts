@@ -3,6 +3,8 @@
 // The URL fragment is never read here: the enrol page reads it once and
 // clears it (views/Enrol.svelte).
 
+import { splitWide } from './ticketSplit.svelte';
+
 /**
  * Every screen is one file in web/src/screens/<id>.json: its address, its
  * line on the index page, the view that draws it, where the navigation lights
@@ -198,11 +200,78 @@ function stepNow(): number {
   return stepOf(history.state).n ?? 0;
 }
 
+// ---- may this screen be left? ----
+//
+// A screen holding something typed and not saved registers a check here. It is
+// asked before every step to another address: links and buttons (push) and
+// Back, Forward or a swipe (popstate). Redirects (a sign-out) do not ask, and
+// closing the tab is the screen's own `beforeunload`.
+
+// a plain list: nothing on screen reads it
+const guards: (() => boolean)[] = [];
+
+/** Ask `may` before leaving; false keeps the screen. Returns the removal. */
+export function guardLeave(may: () => boolean): () => void {
+  guards.push(may);
+  return () => {
+    const at = guards.indexOf(may);
+    if (at >= 0) guards.splice(at, 1);
+  };
+}
+
+const mayLeave = () => guards.every((may) => may());
+
+/** The address the screen on now was drawn for. */
+let shownAt = '';
+/** A declined Back is being stepped forward again: that popstate is not a move. */
+let undoing = false;
+
+function popped() {
+  if (undoing) {
+    undoing = false;
+    return;
+  }
+  // the same address (a fragment, a repeated step) leaves nothing behind
+  if (here() !== shownAt && !mayLeave()) {
+    // step back to the entry that was on screen: history stays as it was, and
+    // the browser restores its scroll
+    const delta = route.n - stepNow();
+    if (delta !== 0) {
+      undoing = true;
+      history.go(delta);
+    } else history.pushState({ n: route.n }, '', shownAt);
+    return;
+  }
+  sync();
+}
+
 /** Add a step to history, numbered one past the current one; anything ahead of it is gone. */
 function push(state: { menu?: string } | null, url: string) {
+  const to = new URL(url, location.href);
+  if (to.pathname + to.search !== here() && !mayLeave()) return;
   const n = stepNow() + 1;
+  const fresh = isNewScreen(url);
   history.pushState({ ...(state ?? {}), n }, '', url);
   saveTop(n);
+  // after the push, so the step left behind keeps its position for Back
+  if (fresh) toTop();
+}
+
+/**
+ * Does `url` show another screen than the one on now? The same path with
+ * another query is the same screen (a sheet, a picked row), except Views'
+ * `kind` (Tickets, Codex). The Tickets split keeps its list where it is.
+ */
+function isNewScreen(url: string): boolean {
+  const to = new URL(url, location.href);
+  const split = (p: string) => p === '/views' || /^\/i\/FT-\d+$/.test(p);
+  if (splitWide.current && split(location.pathname) && split(to.pathname)) return false;
+  const kind = (q: string) => new URLSearchParams(q).get('kind');
+  return to.pathname !== location.pathname || (to.pathname === '/views' && kind(to.search) !== kind(location.search));
+}
+
+function toTop() {
+  scrollTo({ top: 0, left: 0, behavior: 'instant' });
 }
 
 /** Replace this step's address (and state), keeping its number. */
@@ -228,6 +297,7 @@ function keepArrival() {
 
 function read() {
   keepArrival();
+  shownAt = here();
   const step = stepOf(history.state);
   const q = new URLSearchParams(location.search);
   const sheet = q.get('sheet');
@@ -279,9 +349,9 @@ export function hrefFor(view: ViewId, sheet: string | null = null, id: string | 
   return d.path + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
 }
 
-/** The permanent address of an item. */
+/** The permanent address of an item; a device (DV-n) opens on the Devices screen. */
 export function itemHref(id: string): string {
-  return `/i/${id}`;
+  return /^DV-\d{1,12}$/.test(id) ? `/devices?d=${id}` : `/i/${id}`;
 }
 
 /** For <a href={itemHref(id)}> links: plain left-clicks open the item in place. */
@@ -290,6 +360,13 @@ export function openItem(e: MouseEvent, id: string) {
   e.preventDefault();
   push(null, itemHref(id));
   sync();
+}
+
+/** The screen where an item of this id is worked on, when it is not the item page: notes, decisions. */
+export function homeOf(id: string): { view: 'notes' | 'decisions'; label: string } | null {
+  if (/^NT-\d{1,12}$/.test(id)) return { view: 'notes', label: 'Notes' };
+  if (/^[FD]-\d{1,6}$/.test(id)) return { view: 'decisions', label: 'Decisions' };
+  return null;
 }
 
 export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
@@ -333,6 +410,9 @@ export function canGoForward(): boolean {
  * Tickets), Categories to Tickets, any other sub-page to the screen named in its `up`.
  */
 export function upTarget(): { href: string; menu: string | null } | null {
+  // a note or a decision opened here goes up to its own screen, not to Tickets
+  const home = route.view === 'item' && route.id ? homeOf(route.id) : null;
+  if (home) return { href: hrefFor(home.view), menu: null };
   const up = upOf(route.view);
   if (!up) return null;
   // Categories is reached from Tickets and goes back up to it
@@ -362,6 +442,7 @@ export function goBack() {
     // up a level replaces this entry, the way Home Assistant's arrow does: Back again does not return here
     replace(up.menu ? { menu: up.menu } : null, up.href);
     sync();
+    toTop();
   }
 }
 
@@ -403,4 +484,32 @@ export function linkClick(e: MouseEvent, view: ViewId, sheet: string | null = nu
   navigate(view, sheet, id);
 }
 
-addEventListener('popstate', sync);
+/**
+ * One handler for every link to a screen of ours that has none of its own
+ * (Work's rows, a board card, a link in a text): it opens in place, so the
+ * step is numbered (Back returns to this screen) and nothing reloads, also
+ * offline. It runs after the link's own handlers and leaves alone what they
+ * took. Left to the browser: new tabs and downloads, fragments, the same path
+ * (a screen may read its address only once), the session-less screens and the
+ * approval page (it must be a document of its own), and a page that objects to
+ * being left (the browser then asks).
+ */
+function appLink(e: MouseEvent) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+  if (!(a instanceof HTMLAnchorElement) || a.hasAttribute('download') || (a.target && a.target !== '_self')) return;
+  if (a.origin !== location.origin || a.hash || a.pathname === location.pathname) return;
+  const to = viewOf(a.pathname);
+  if (!to || isOpenView(to) || isApprovePath(a.pathname) || isApprovePath(LOADED_PATH)) return;
+  // a ticket beside its list: the list stays mounted and would not read a new query
+  if (to === 'views' && route.view === 'item') return;
+  if (!dispatchEvent(new Event('beforeunload', { cancelable: true }))) return;
+  e.preventDefault();
+  // a plain link to a device's record goes to the device, like itemHref
+  const id = itemIdOf(a.pathname);
+  push(null, id?.startsWith('DV-') ? itemHref(id) : a.pathname + a.search);
+  sync();
+}
+
+addEventListener('popstate', popped);
+addEventListener('click', appLink);

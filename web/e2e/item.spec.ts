@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
-import { expect, openShell, test } from './fixtures';
+import { expect, openMenu, openShell, test } from './fixtures';
 import { mockApi, newRegistry, newState, PNG_HASH, ZIP_HASH } from './mockapi';
 
 // Portal stage 5: the item page at a stable address (/i/FT-1), read only. The
@@ -247,10 +247,10 @@ test('a refused or failed mark says so and shows nothing as marked', async ({ pa
   await expect(page.getByTestId('mark-note')).toHaveAttribute('data-ok', 'false');
   await expect(page.getByTestId('marked')).toHaveCount(0);
   await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator']);
-  // a server error: plain words, nothing written, and the button is there to try again
+  // a server error: it is not known whether it was written, and the button is there to try again
   state.readMeRefuse = { status: 500, error: 'internal' };
   await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
-  await expect(page.getByTestId('mark-note')).toContainText('Nothing was written');
+  await expect(page.getByTestId('mark-note')).toContainText('it is not known whether it was marked');
   await expect(main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' })).toBeEnabled();
   expect(state.readMeLog).toHaveLength(2);
   // each try has its own key
@@ -988,4 +988,26 @@ test('the unconfirmed badge under a field label never covers the value, at any p
       await check(`${width} px, ${key}`);
     }
   }
+});
+
+test('an open ticket lights Tickets in the menu, another record lights nothing (FT-1677)', async ({ page }) => {
+  await openShell(page, '/i/FT-1');
+  const tickets = (await openMenu(page)).getByRole('link', { name: 'Tickets', exact: true });
+  await expect(tickets).toHaveAttribute('aria-current', 'page');
+  await page.goto('/i/CDX-1');
+  await expect((await openMenu(page)).getByRole('link', { name: 'Tickets', exact: true })).not.toHaveAttribute('aria-current', 'page');
+});
+
+test('the long text of a loop record has its ids as links (FT-1677)', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  state.detail['OL-9'] = {
+    ...(state.detail['FT-2'] as object),
+    id: 'OL-9',
+    kind: 'open_loop',
+    title: 'Synthetic loop',
+    fields: [{ name: 'body', type: 'text', value: 'Check that FT-2 is finished before the next synthetic run starts.', prov: 'flynn' }],
+  };
+  await mockApi(page, state);
+  await page.goto('/i/OL-9');
+  await expect(page.locator('[data-field="body"]').getByRole('link', { name: 'FT-2' })).toHaveAttribute('href', '/i/FT-2');
 });

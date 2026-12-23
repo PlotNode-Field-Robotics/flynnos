@@ -11,7 +11,7 @@
 use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
-use flynnos_items::canon::hash_value;
+use flynnos_items::canon::{hash_value, sha256_hex};
 use flynnos_items::model::{DeviceActionRec, View};
 use serde_json::{Value, json};
 
@@ -84,6 +84,20 @@ pub fn job_id(no: u64) -> String {
     format!("J-{no}")
 }
 
+/// What the intent keeps of a command. `masked` is what may be written down;
+/// one too long to keep is cut and says so, with the length and the SHA-256
+/// of `raw`, the text that is sent, so what followed the cut still shows.
+fn command_args(masked: &str, raw: &str, limit_s: u32) -> Value {
+    let mut kept: String = masked.chars().take(COMMAND_KEPT).collect();
+    if kept.len() == masked.len() {
+        return json!({"command": kept, "limit_s": limit_s});
+    }
+    let chars = raw.chars().count();
+    kept.push_str(&format!(" [cut: {chars} characters in all]"));
+    json!({"command": kept, "limit_s": limit_s, "cut": true, "chars": chars,
+        "sha256": sha256_hex(raw.as_bytes())})
+}
+
 fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
     match r {
         Ok(j) => {
@@ -97,6 +111,11 @@ fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
                     format!("{ENDED_WITH}{}", e.unwrap_or(-1)),
                 ),
                 (JobState::Timeout, _) => (Some(false), code, "ran into its time limit".into()),
+                (JobState::OutputLimit, _) => (
+                    Some(false),
+                    code,
+                    "printed too much and was ended (the end of its output is kept)".into(),
+                ),
                 (JobState::Stopped, _) => (Some(false), code, "was stopped".into()),
                 (JobState::Lost, _) => (
                     Some(false),
@@ -139,12 +158,7 @@ where
         c: Command<'_>,
     ) -> Result<(u64, Result<JobReport, Failed>), String> {
         let hide = reach.masker();
-        let shown: String = hide
-            .text(c.label.unwrap_or(c.text))
-            .chars()
-            .take(COMMAND_KEPT)
-            .collect();
-        let args = json!({"command": shown, "limit_s": c.limit_s});
+        let args = command_args(&hide.text(c.label.unwrap_or(c.text)), c.text, c.limit_s);
         let intent = DeviceActionRec {
             phase: "intent".into(),
             device: m.id.clone(),
@@ -168,7 +182,7 @@ where
         let r = reach.start(
             m,
             self.reader.now_ms(),
-            &job_id(no),
+            &self.job_key(no),
             c.text,
             c.wait_s,
             c.limit_s,
@@ -177,6 +191,15 @@ where
         // the command ran: a lost outcome record must not hide its answer
         let _ = self.note_outcome(who, reach, no, RUN, &r);
         Ok((no, r))
+    }
+
+    /// What the device knows job `no` by: its number, and when it was
+    /// written down, since numbers repeat after a restore (FT-1613).
+    fn job_key(&self, no: u64) -> String {
+        match self.device_job(no) {
+            Some(j) => format!("{}@{}", job_id(no), j.started_ms),
+            None => job_id(no),
+        }
     }
 
     /// Write how job `no` stands, as `action`.
@@ -310,7 +333,7 @@ where
         wait_s: u32,
         bytes: usize,
     ) -> Result<JobReport, Failed> {
-        let r = reach.check(m, self.reader.now_ms(), &job_id(no), wait_s, bytes);
+        let r = reach.check(m, self.reader.now_ms(), &self.job_key(no), wait_s, bytes);
         let was_running = self.device_job(no).is_some_and(|j| j.state == "running");
         if was_running && r.as_ref().is_ok_and(|j| j.state != JobState::Running) {
             let _ = self.note_outcome(who, reach, no, RUN, &r);
@@ -327,7 +350,7 @@ where
         no: u64,
         bytes: usize,
     ) -> Result<JobReport, Failed> {
-        let r = reach.stop(m, self.reader.now_ms(), &job_id(no), bytes);
+        let r = reach.stop(m, self.reader.now_ms(), &self.job_key(no), bytes);
         if r.is_ok() {
             let _ = self.note_outcome(who, reach, no, STOP, &r);
         }

@@ -729,6 +729,61 @@ fn newer_retraction_supersedes_the_open_one() {
     assert!(r.mem.lines().iter().any(|l| l.contains("\"st\":\"s\"")));
 }
 
+/// FT-1705: a crash right after the first of the two writes keeps the change.
+#[test]
+fn a_crash_while_superseding_loses_no_open_retraction() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.deliver_retraction(&retraction(&s.id, 12, 1250, RClass::Behavioural));
+    let before = r.mem.lines().len();
+    r.sx.deliver_retraction(&retraction(&s.id, 12, 1300, RClass::Behavioural));
+    let torn = MemOpStore::new(r.clock.clone());
+    let day = r.mem.days()[0];
+    for line in r.mem.lines().iter().take(before + 1) {
+        torn.push_raw(day, line);
+    }
+    let open = open_over(&r.clock, &torn).open_retractions(&s.id);
+    assert_eq!(open.len(), 1, "{open:?}");
+}
+
+/// FT-1477: a lower class never replaces an open row that needs an ack.
+#[test]
+fn a_lower_class_never_replaces_an_open_safety_retraction() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let old = retraction(&s.id, 12, 1250, RClass::Safety);
+    let new = Retraction {
+        seen_v: 5,
+        seen_m: 1260,
+        now_v: 6,
+        changed: vec!["closed".into()],
+        was: "state=open".into(),
+        is: "state=closed:done".into(),
+        ..retraction(&s.id, 12, 1300, RClass::Informational)
+    };
+    r.sx.deliver_retraction(&old);
+    r.sx.deliver_retraction(&new);
+    let open = r.sx.open_retractions(&s.id);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].class, RClass::Safety);
+    assert_eq!(open[0].changed, ["closed", "status"]);
+    assert_eq!(open[0].was, "state=open; status=discussing");
+    assert_eq!(open[0].is, "state=closed:done; status=decided");
+    assert_eq!(
+        (open[0].seen_v, open[0].seen_m, open[0].now_v),
+        (3, 1100, 6)
+    );
+    // the merged row is what a restart reads back
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.open_retractions(&s.id), open);
+    // once acknowledged, the next change stands alone
+    assert_eq!(r.sx.ack_retraction(&s.id, &open[0].id), AckResult::Acked);
+    r.sx.deliver_retraction(&retraction(&s.id, 12, 1400, RClass::Informational));
+    let open = r.sx.open_retractions(&s.id);
+    assert_eq!(open[0].class, RClass::Informational);
+    assert_eq!(open[0].changed, ["status"]);
+}
+
 #[test]
 fn open_retractions_sort_by_class_then_seq() {
     let r = rig();
@@ -1300,4 +1355,35 @@ fn brief_on_an_empty_ledger_leaves_no_cursor_and_replays() {
     // seq 0 is a real marker, distinct from none
     assert!(r.sx.record_brief(&s.id, 0, None, None));
     assert_eq!(r.sx.session(&s.id).unwrap().cursor, Some(0));
+}
+
+/// FT-1486 (MCPBR-12): an open safety retraction keeps its one-brief session
+/// past the 24 h drop, until the retention time.
+#[test]
+fn an_unacked_retraction_keeps_its_session_until_retention() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    assert!(r.sx.deliver_retraction(&retraction(&s.id, 1, 101, RClass::Safety)));
+    r.clock.advance(25 * H);
+    r.sx.maintain();
+    assert!(r.sx.session(&s.id).is_some());
+    assert_eq!(r.sx.open_retractions(&s.id).len(), 1);
+    r.clock.advance(100 * MS_PER_DAY);
+    r.sx.maintain();
+    assert_eq!(r.sx.session(&s.id), None);
+    assert!(r.sx.open_retractions(&s.id).is_empty());
+}
+
+/// FT-1486 (MCPBR-12): a session with many briefs goes too, once it has been
+/// idle for the retention time.
+#[test]
+fn a_session_idle_past_retention_is_dropped() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    r.sx.record_brief(&s.id, 2, None, None);
+    r.clock.advance(100 * MS_PER_DAY);
+    r.sx.maintain();
+    assert_eq!(r.sx.session(&s.id), None);
 }

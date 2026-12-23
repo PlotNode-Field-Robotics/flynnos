@@ -45,6 +45,11 @@
   });
   const late = import.meta.glob<Component>(['./views/Help.svelte', './views/Guides.svelte'], { import: 'default' });
   let lateLoaded = $state<Record<string, Component>>({});
+  let lateFailed = $state<Record<string, boolean>>({});
+  /** The change stream is not answering (a restart, a dead connection) and is being tried again. */
+  let reconnecting = $state(false);
+  /** The build "Update ready" was put aside for; a newer one shows the row again. */
+  let putAside = $state<string | null>(null);
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -81,10 +86,17 @@
   const screen = $derived(screenOf(split ? 'views' : route.view));
   const wanted = $derived(screen ? `./views/${screen.component}.svelte` : '');
   const Page = $derived(screen ? (pages[wanted] ?? lateLoaded[wanted]) : undefined);
-  const loadingPage = $derived(screen !== undefined && !Page && wanted in late);
+  const failedPage = $derived(screen !== undefined && !Page && lateFailed[wanted] === true);
+  const loadingPage = $derived(screen !== undefined && !Page && !failedPage && wanted in late);
   $effect(() => {
-    const load = late[wanted];
-    if (load && !untrack(() => lateLoaded[wanted])) void load().then((c) => (lateLoaded[wanted] = c));
+    const name = wanted;
+    const load = late[name];
+    if (load && !untrack(() => lateLoaded[name])) {
+      void load().then(
+        (c) => (lateLoaded[name] = c),
+        () => (lateFailed[name] = true),
+      );
+    }
   });
   const pageKey = $derived(`${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}:${split ? 'tickets' : litKey()}`);
 
@@ -192,7 +204,7 @@
   // to refetch what the page shows (no view fetches data yet).
   $effect(() => {
     if (!signedIn) return;
-    return connectEvents({
+    const disconnect = connectEvents({
       changed: (n) => {
         status.lastSeq = n.seq;
         void syncIndex();
@@ -205,14 +217,31 @@
         void refreshNeeds();
         markHook.ledger?.();
       },
-      opened: () => (boot.stream = 'open'),
+      opened: (again) => {
+        boot.stream = 'open';
+        status.reach = 'up';
+        reconnecting = false;
+        // approvals and the item copy may have moved while it was away
+        if (again) {
+          void syncIndex();
+          void refreshNeeds();
+        }
+      },
       closed: () => {
         boot.stream = 'closed';
+        reconnecting = true;
+        // not reachable until something answers (the check below may)
+        status.reach = 'down';
+        // a real 401 goes to sign-in; anything else keeps the app as it is
         void checkSession();
       },
       // "Show me" (FT-283): follow.svelte.ts decides whether this tab moves
       show: onShow,
     });
+    return () => {
+      reconnecting = false;
+      disconnect();
+    };
   });
 
   // The waiting approvals (FT-318), asked when signed in and whenever the app
@@ -247,19 +276,34 @@
   <a class="skip" href="#main">Skip to content</a>
   <!-- the shell (FT-541): the side menu, then the screen under its top bar -->
   <Sidebar />
-  {#if updateReady()}
-    <div class="update" role="status">
-      <span>Update ready</span>
-      <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
-    </div>
-  {/if}
+  <div class="notices">
+    {#if reconnecting}
+      <div class="notice" role="status">
+        <span>Reconnecting to the server</span>
+      </div>
+    {/if}
+  </div>
   <div class="frame" class:rail={isRail()} class:full={shell.layout === 'hidden'}>
     <TopBar />
+    <!-- its own row, not floating: it must cover no control -->
+    {#if updateReady() && putAside !== String(status.webBuild)}
+      <div class="notice update" role="status">
+        <span>Update ready</span>
+        <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
+        <button class="btn btn-quiet" type="button" onclick={() => (putAside = String(status.webBuild))}>Later</button>
+      </div>
+    {/if}
     <main id="main" class="content">
       {#if Page}
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
              so does another menu entry on the same screen (Tickets, then Codex), by a click or Back and Forward -->
         {#key pageKey}<Page />{/key}
+      {:else if failedPage}
+        <div class="lost" role="alert">
+          <h1>Could not load this screen</h1>
+          <p>Reload to try again.</p>
+          <p><button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button></p>
+        </div>
       {:else if !loadingPage}
         <div class="lost">
           <h1>Not found</h1>
@@ -293,19 +337,36 @@
     padding: var(--sp-3) var(--sp-4) calc(var(--safe-b) + var(--sp-5));
   }
 
-  .update {
+  .notices {
     position: fixed;
     z-index: 30;
     top: calc(var(--safe-t) + var(--top-h) + var(--sp-2));
     left: 50%;
     transform: translateX(-50%);
     display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-2);
+    width: max-content;
+    max-width: 100%;
+  }
+
+  .notice {
+    display: flex;
     align-items: center;
     gap: var(--sp-3);
-    padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);
+    padding: var(--sp-2) var(--sp-4);
     border-radius: var(--radius);
-    border: 1px solid var(--live);
+    border: 1px solid var(--line-strong);
     background: var(--ink-3);
+  }
+
+  .update {
+    justify-content: center;
+    padding-right: var(--sp-2);
+    border-color: var(--live);
+    border-width: 0 0 1px;
+    border-radius: 0;
   }
 
   .lost {

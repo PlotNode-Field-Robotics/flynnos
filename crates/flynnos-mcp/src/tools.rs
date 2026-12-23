@@ -88,7 +88,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. A brief without session mints a new one; send it with every call (or writes are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget caps tokens, rules too. Read-only.".into(),
+            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. A brief without session mints a new one; send it with every call (or writes are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
             schema: obj(json!({
                 "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief; omit for changes since your last one."},
                 "focus":{"type":"string"},
@@ -176,7 +176,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run) up to 200 ops (50 creates, 100 links), to check before doing; nothing is written. ops: create, capture, update, move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device, kora_score, kora_miss (each alone), ask. Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template}: one op per value ({i}, {value}).".into(),
+            description: "Preview (dry run) up to 200 ops (50 creates, 100 links), to check before doing; nothing is written. ops: create, capture, update, move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device, kora_score, kora_miss (each alone), ask. Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template}: one op per value ({i}, {value}). New ids: \"as\":\"$a\".".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},

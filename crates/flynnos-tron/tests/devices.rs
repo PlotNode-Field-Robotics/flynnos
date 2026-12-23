@@ -5,7 +5,7 @@
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_devices::fake::FakeDevice;
 use flynnos_devices::{Grant, Hub, NoCredentials, parse_devices};
-use flynnos_items::store::CounterRng;
+use flynnos_items::store::{CounterRng, Rng};
 use flynnos_items::{ManualClock, TestSchema};
 use flynnos_tron::{DeviceApplyErr, Done, Plugins, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
@@ -406,6 +406,10 @@ fn a_stored_secret_in_arguments_or_why_never_reaches_disc_or_the_plan() {
         for a in v.device_actions.values() {
             let all = format!("{:?}", a.rec);
             assert!(!all.contains("swordfish"), "{all}");
+            // FT-1510: the hash is of what is written, so the ledger holds no
+            // digest of a secret to guess against
+            let written = a.rec.args.as_ref().expect("arguments are recorded");
+            assert_eq!(a.rec.args_hash, flynnos_items::canon::hash_value(written));
         }
         let masked = v
             .device_actions
@@ -417,4 +421,291 @@ fn a_stored_secret_in_arguments_or_why_never_reaches_disc_or_the_plan() {
         );
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A device whose one write waits until the test lets it end.
+struct SlowDevice {
+    ops: Vec<flynnos_devices::OpSpec>,
+    started: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    end: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl flynnos_devices::DevicePlugin for SlowDevice {
+    fn kind(&self) -> &'static str {
+        "slow"
+    }
+    fn doors(&self) -> &[flynnos_devices::DoorSpec] {
+        &[flynnos_devices::DoorSpec {
+            door: flynnos_devices::Door::Native,
+            via: "http",
+        }]
+    }
+    fn ops(&self) -> &[flynnos_devices::OpSpec] {
+        &self.ops
+    }
+    fn preview(
+        &self,
+        _: &flynnos_devices::Ctx<'_>,
+        _: &flynnos_devices::OpSpec,
+        _: &Value,
+    ) -> Result<flynnos_devices::Preview, flynnos_devices::Problem> {
+        Ok(flynnos_devices::Preview {
+            summary: "wait".into(),
+            details: json!({}),
+        })
+    }
+    fn run(
+        &self,
+        _: &flynnos_devices::Ctx<'_>,
+        _: &flynnos_devices::OpSpec,
+        _: &Value,
+    ) -> Result<flynnos_devices::Outcome, flynnos_devices::Problem> {
+        self.started.lock().unwrap().send(()).unwrap();
+        self.end.lock().unwrap().recv().unwrap();
+        Ok(flynnos_devices::Outcome {
+            summary: "waited".into(),
+            data: json!({}),
+            snapshot: None,
+        })
+    }
+}
+
+/// FT-1507: the plan is gone and the key not yet bound while the ops run; a
+/// retry then must hear "in progress", never "no such plan".
+#[test]
+fn a_retry_while_the_change_runs_says_in_progress() {
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (end, end_rx) = std::sync::mpsc::channel();
+    let slow = Arc::new(SlowDevice {
+        ops: vec![flynnos_devices::OpSpec::new(
+            "slow.config.set",
+            flynnos_devices::Door::Native,
+            flynnos_devices::Risk::R1Config,
+            "Wait",
+        )],
+        started: std::sync::Mutex::new(started_tx),
+        end: std::sync::Mutex::new(end_rx),
+    });
+    let cfg = "[[device]]\nid = \"lab\"\nplugin = \"slow\"\n[device.native]\n";
+    let hub = Hub::new(
+        vec![slow],
+        parse_devices(cfg).unwrap(),
+        Arc::new(NoCredentials),
+    )
+    .unwrap();
+    let t = boot(MemStore::new(), Some(Arc::new(hub)));
+    let op = json!([dev("lab", "slow.config.set", json!({}))]);
+    let p = t.plan_devices(&me(), &Grant::all(), &op).unwrap();
+    let p2 = t.plan_devices(&me(), &Grant::all(), &op).unwrap();
+    let (retry, other_plan, first) = std::thread::scope(|s| {
+        let run = s.spawn(|| t.apply_devices(&me(), &Grant::all(), p.n, "once"));
+        started.recv().unwrap();
+        assert!(t.is_device_apply(p.n));
+        let retry = t.apply_devices(&me(), &Grant::all(), p.n, "once");
+        // the same key on another plan does not start a second run
+        let other_plan = t.apply_devices(&me(), &Grant::all(), p2.n, "once");
+        end.send(()).unwrap();
+        (retry, other_plan, run.join().unwrap())
+    });
+    match retry.unwrap_err() {
+        DeviceApplyErr::InProgress { intents } => assert_eq!(intents, [1]),
+        other => panic!("{other:?}"),
+    }
+    match other_plan.unwrap_err() {
+        DeviceApplyErr::Refused(r) => {
+            assert_eq!(r.problems[0].code, "idempotency_key_reused")
+        }
+        other => panic!("{other:?}"),
+    }
+    let rc = applied(first.unwrap()).last_receipt.unwrap();
+    // once it is over, the same key replays it
+    match t.apply_devices(&me(), &Grant::all(), p.n, "once").unwrap() {
+        Done::Replay { rc: r, .. } => assert_eq!(r, rc),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A run cut short by a panic is neither "in progress" for ever nor "nothing
+/// was done": the retry hears that the outcome is not known.
+#[test]
+fn a_retry_of_a_run_cut_short_says_the_outcome_is_not_known() {
+    let (started_tx, _started) = std::sync::mpsc::channel();
+    let (end, end_rx) = std::sync::mpsc::channel::<()>();
+    drop(end); // the op's wait fails, so the plugin panics
+    let slow = Arc::new(SlowDevice {
+        ops: vec![flynnos_devices::OpSpec::new(
+            "slow.config.set",
+            flynnos_devices::Door::Native,
+            flynnos_devices::Risk::R1Config,
+            "Wait",
+        )],
+        started: std::sync::Mutex::new(started_tx),
+        end: std::sync::Mutex::new(end_rx),
+    });
+    let cfg = "[[device]]\nid = \"lab\"\nplugin = \"slow\"\n[device.native]\n";
+    let hub = Hub::new(
+        vec![slow],
+        parse_devices(cfg).unwrap(),
+        Arc::new(NoCredentials),
+    )
+    .unwrap();
+    let t = boot(MemStore::new(), Some(Arc::new(hub)));
+    let op = json!([dev("lab", "slow.config.set", json!({}))]);
+    let p = t.plan_devices(&me(), &Grant::all(), &op).unwrap();
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.apply_devices(&me(), &Grant::all(), p.n, "once")
+    }));
+    assert!(run.is_err());
+    match t
+        .apply_devices(&me(), &Grant::all(), p.n, "once")
+        .unwrap_err()
+    {
+        DeviceApplyErr::Started(o) => {
+            assert!(!o.known);
+            assert_eq!((o.steps.len(), o.total), (1, 1));
+            assert_eq!(o.steps[0]["outcome"], "unknown");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// FT-1502: the outcome of a failed call is also read from the ledger alone.
+#[test]
+fn a_failed_call_keeps_its_outcome_across_a_restart() {
+    let dir = std::env::temp_dir().join(format!("flynnos-tron-devfail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.disc");
+    let file = || FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+    let restart = dev("lab", "fake.service.restart", json!({}));
+    let (n, rc) = {
+        let (_, h) = hub();
+        let t = boot(file(), Some(h));
+        let ops = json!([restart.clone(), restart, set("a", "b")]);
+        let p = t.plan_devices(&me(), &Grant::all(), &ops).unwrap();
+        let a = applied(t.apply_devices(&me(), &Grant::all(), p.n, "once").unwrap());
+        assert!(!a.ok());
+        t.sync().unwrap();
+        (p.n, a.last_receipt.unwrap())
+    };
+    let (fake, h) = hub();
+    let t = boot(file(), Some(h));
+    match t.apply_devices(&me(), &Grant::all(), n, "once").unwrap() {
+        Done::Replay { rc: r, .. } => assert_eq!(r, rc),
+        other => panic!("{other:?}"),
+    }
+    let o = t.device_outcome(rc).unwrap();
+    assert!(o.known);
+    assert_eq!((o.steps.len(), o.total), (2, 3));
+    assert_eq!(o.steps[0]["outcome"], "applied");
+    assert_eq!(o.steps[1]["outcome"], "failed");
+    assert_eq!(o.steps[1]["code"], "too_many");
+    assert_eq!(o.steps[1]["index"], 1);
+    assert!(fake.ran().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan numbers that count down, so the newest plan has the lowest one.
+struct Falling(std::sync::atomic::AtomicU64);
+impl Rng for Falling {
+    fn fill(&self, buf: &mut [u8]) {
+        let n = self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        for (b, x) in buf.iter_mut().rev().zip(n.to_be_bytes().iter().rev()) {
+            *b = *x;
+        }
+    }
+}
+
+fn falling(clock: &Arc<ManualClock>, hub: Arc<Hub>) -> Tron<MemStore> {
+    Tron::boot(
+        MemStore::new(),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig {
+            owner_verifier: None,
+            exporter: None,
+            devices: Some(hub),
+        },
+        clock.clone(),
+        Arc::new(Falling(std::sync::atomic::AtomicU64::new(1_000_000))),
+    )
+    .unwrap()
+}
+
+/// A plan that writes `key`, made a millisecond after the last.
+fn next_plan(t: &Tron<MemStore>, clock: &ManualClock, key: &str) -> u64 {
+    clock.advance(1);
+    t.plan_devices(&me(), &Grant::all(), &json!([set(key, "1")]))
+        .unwrap()
+        .n
+}
+
+#[test]
+fn an_evicted_device_plan_is_the_oldest_and_its_apply_runs_nothing() {
+    let (fake, h) = hub();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let t = falling(&clock, h);
+    // 32 are held: the 33rd makes room
+    let n: Vec<u64> = (0..33)
+        .map(|i| next_plan(&t, &clock, &format!("k{i}")))
+        .collect();
+    assert!(n.windows(2).all(|w| w[1] < w[0]), "newer numbers are lower");
+    assert!(matches!(
+        t.apply_devices(&me(), &Grant::all(), n[0], "evicted")
+            .unwrap_err(),
+        DeviceApplyErr::NotFound
+    ));
+    assert!(actions(&t).is_empty(), "nothing ran");
+    assert_eq!(fake.value("lab", "k0"), None);
+    for i in [1, 31, 32] {
+        let key = format!("k{i}");
+        applied(t.apply_devices(&me(), &Grant::all(), n[i], &key).unwrap());
+        assert_eq!(fake.value("lab", &key).as_deref(), Some("1"));
+    }
+}
+
+#[test]
+fn an_expired_device_plan_makes_room_before_any_live_one() {
+    let (fake, h) = hub();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let t = falling(&clock, h);
+    let first = next_plan(&t, &clock, "old");
+    clock.advance(flynnos_tron::PLAN_TTL_MS / 2);
+    let live: Vec<u64> = (0..31)
+        .map(|i| next_plan(&t, &clock, &format!("k{i}")))
+        .collect();
+    clock.advance(flynnos_tron::PLAN_TTL_MS / 2);
+    next_plan(&t, &clock, "new");
+    assert!(matches!(
+        t.apply_devices(&me(), &Grant::all(), first, "expired")
+            .unwrap_err(),
+        DeviceApplyErr::NotFound
+    ));
+    assert_eq!(fake.value("lab", "old"), None);
+    applied(
+        t.apply_devices(&me(), &Grant::all(), live[0], "oldest-live")
+            .unwrap(),
+    );
+}
+
+#[test]
+fn a_full_device_plan_table_drops_by_creation_order_after_the_clock_steps_back() {
+    let (fake, h) = hub();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let t = falling(&clock, h);
+    let mut n: Vec<u64> = (0..16)
+        .map(|i| next_plan(&t, &clock, &format!("k{i}")))
+        .collect();
+    // the newer plans now expire before the older ones
+    clock.advance(-60_000);
+    n.extend((16..33).map(|i| next_plan(&t, &clock, &format!("k{i}"))));
+    assert!(matches!(
+        t.apply_devices(&me(), &Grant::all(), n[0], "evicted")
+            .unwrap_err(),
+        DeviceApplyErr::NotFound
+    ));
+    assert_eq!(fake.value("lab", "k0"), None);
+    applied(
+        t.apply_devices(&me(), &Grant::all(), n[16], "first-after-step")
+            .unwrap(),
+    );
 }

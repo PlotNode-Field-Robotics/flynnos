@@ -1,6 +1,6 @@
 use flynnos_devices::fake::FakeDevice;
 use flynnos_devices::hub::Call;
-use flynnos_devices::{Grant, Hub, HubError, NoCredentials, parse_devices};
+use flynnos_devices::{Credentials, Grant, Hub, HubError, NoCredentials, Secret, parse_devices};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -317,4 +317,44 @@ fn a_secret_op_is_refused_before_any_preview() {
         assert_eq!(e.code, "not_supported");
     }
     assert!(fake.ran().is_empty());
+}
+
+/// One stored value the masker must hide.
+struct OneSecret;
+
+impl Credentials for OneSecret {
+    fn has(&self, _: &str) -> bool {
+        false
+    }
+    fn get(&self, _: &str) -> Option<Secret> {
+        None
+    }
+    fn secret_values(&self) -> Vec<String> {
+        vec!["swordfish-0123456789".into()]
+    }
+}
+
+#[test]
+fn a_secret_in_device_output_or_in_a_typed_name_never_comes_back() {
+    let fake = Arc::new(FakeDevice::new());
+    let hub = Hub::new(vec![fake], parse_devices(CFG).unwrap(), Arc::new(OneSecret)).unwrap();
+    let g = Grant::all();
+    let set = json!({"key": "k", "value": "swordfish-0123456789"});
+    hub.run(&g, &call("lab", "fake.config.set", &set), 0)
+        .unwrap();
+    let get = json!({"key": "k"});
+    let o = hub
+        .run(&g, &call("lab", "fake.config.get", &get), 0)
+        .unwrap();
+    assert_eq!(o.data["value"], "[masked]");
+    assert!(!format!("{o:?}").contains("swordfish"), "{o:?}");
+    // nor when it was typed as a device or an op name
+    let none = json!({});
+    for c in [
+        call("lab", "swordfish-0123456789", &none),
+        call("swordfish-0123456789", "fake.status.get", &none),
+    ] {
+        let e = hub.run(&g, &c, 0).unwrap_err();
+        assert!(!format!("{e:?}").contains("swordfish"), "{e:?}");
+    }
 }

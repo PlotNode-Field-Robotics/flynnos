@@ -712,3 +712,41 @@ impl ItemIndex for FixedIndex {
         }
     }
 }
+
+/// The capture route's shape rules against the cases the web mock is held to
+/// (`web/e2e/capture-contract.json`).
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_takes_and_refuses_what_the_contract_says() {
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../../../web/e2e/capture-contract.json")).unwrap();
+        let cases = contract["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let mut body = c["body"].clone();
+            for (field, count) in c["fill"].as_object().into_iter().flatten() {
+                body[field] = json!("x".repeat(count.as_u64().unwrap() as usize));
+            }
+            let parsed = match serde_json::from_value::<CaptureBody>(body) {
+                Err(e) => Err(bad(e.to_string(), "json")),
+                Ok(b) => capture_envelope(b),
+            };
+            let (status, kind) = match parsed {
+                Ok(_) => (200, None),
+                Err(r) => {
+                    let status = r.status().as_u16();
+                    let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+                    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(v["error"], "bad_capture", "{name}");
+                    (status, v["kind"].as_str().map(str::to_owned))
+                }
+            };
+            assert_eq!(u64::from(status), c["status"].as_u64().unwrap(), "{name}");
+            assert_eq!(kind.as_deref(), c["kind"].as_str(), "{name}");
+        }
+    }
+}

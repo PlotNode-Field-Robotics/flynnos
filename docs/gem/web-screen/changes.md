@@ -13,7 +13,7 @@ Recent changes answers "what got done?". At the top is a log of short status upd
 
 ## What you can do
 
-- **Read the status updates.** Each has its date and time, how long ago, a health word when one was set (On track, At risk, Off track or Complete), a title, a few lines, links to the tickets it is about, and who wrote it. A corrected one says when and by whom. Show older brings the next ten. A new update appears by itself.
+- **Read the status updates.** Each has its date and time, how long ago, a health word when one was set (On track, At risk, Off track or Complete), a title, a few lines, links to the tickets it is about, and who wrote it. A corrected one says when and by whom. Show older brings the next ten. A new update appears by itself. Ticket ids, decision ids and web addresses in an update are links.
 - **Open the raw list.** Every change (raw) is closed at first. A row is one batch of writes made together, so an agent's tidy-up of ten tickets is one row. It shows who made it, its receipt such as `rc-12`, when, the reason ("No reason was recorded." if none), how many items with a few titles, and the kinds of change.
 - **Undo.** Where undo is allowed, the row has Undo and says how long it has left, such as "can be undone for 14 minutes more". You have 15 minutes. The undo puts the old values back and is recorded as a new change by you. Nothing is erased.
 - **Read why there is no Undo.** Instead of a dead button the row says why: "Too late." after the 15 minutes, a rule when it is another person's or agent's change, that it was already undone and by which receipt, that the batch also touched records the Portal does not show, or that this kind of change cannot be undone here.

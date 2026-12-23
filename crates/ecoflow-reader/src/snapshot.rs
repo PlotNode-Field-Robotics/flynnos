@@ -19,6 +19,18 @@ pub enum BlockId {
     Reply,
 }
 
+/// How long a block may be missing before its values count as unknown. The
+/// slowest block the unit pushes comes every 3 s.
+pub const BLOCK_FRESH: Duration = Duration::from_secs(15);
+
+/// Pushed blocks held in `flat`, with the prefix of their keys.
+const FLAT_BLOCKS: [(BlockId, &str); 4] = [
+    (BlockId::Pd, "pd_"),
+    (BlockId::Ems, "ems_"),
+    (BlockId::Inv, "inv_"),
+    (BlockId::Mppt, "mppt_"),
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct Pack {
     pub map: Block,
@@ -26,7 +38,7 @@ pub struct Pack {
     pub temps: Vec<i64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Snapshot {
     /// Everything except the packs: pd_*, ems_*, inv_*, mppt_*, reply_*, calc_*.
     pub flat: Block,
@@ -175,6 +187,43 @@ impl Snapshot {
             self.flat
                 .insert("calc_ac_in_present".into(), Val::I(i64::from(v > 50.0)));
         }
+    }
+
+    /// A copy for showing: blocks and packs not seen for `within` are left out
+    /// and the computed values are worked out again without them. `self` keeps
+    /// everything (writes are checked against it).
+    pub fn fresh_view(&self, now: Instant, within: Duration) -> Snapshot {
+        let stale = |b| self.age(b, now).is_some_and(|a| a > within);
+        let mut v = self.clone();
+        v.flat.retain(|k, _| {
+            !k.starts_with("calc_")
+                && !FLAT_BLOCKS
+                    .iter()
+                    .any(|(b, p)| k.starts_with(p) && stale(*b))
+        });
+        for (n, p) in (0u8..).zip(v.packs.iter_mut()) {
+            if stale(BlockId::Pack(n)) {
+                *p = None;
+            }
+        }
+        v.derive();
+        // An extra battery can be unplugged; the main one cannot, so without
+        // it the bank's power is not known.
+        if stale(BlockId::Pack(0)) {
+            v.flat.remove("calc_battery_power");
+        }
+        // The charge limit is in the EMS block.
+        if stale(BlockId::Ems) {
+            v.flat.remove("calc_charging");
+        }
+        // "No problem" needs every module that reports errors.
+        let blind = [BlockId::Pd, BlockId::Inv, BlockId::Mppt, BlockId::Pack(0)]
+            .into_iter()
+            .any(stale);
+        if blind && v.int("calc_problem") == Some(0) {
+            v.flat.remove("calc_problem");
+        }
+        v
     }
 
     pub fn num(&self, key: &str) -> Option<f64> {

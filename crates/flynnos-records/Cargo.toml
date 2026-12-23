@@ -18,6 +18,8 @@ flynnos-sextant = { path = "../flynnos-sextant", default-features = false, featu
 serde_json = "1"
 
 [dev-dependencies]
+# `BEFORE_PLANNER`, to land a write inside a plan (FT-1786).
+flynnos-tron = { path = "../flynnos-tron", features = ["conformance"] }
 disc = { path = "../disc" }
 disc-sha256 = { path = "../disc-sha256" }
 disc-store-file = { path = "../disc-store-file" }

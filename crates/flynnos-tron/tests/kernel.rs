@@ -705,3 +705,125 @@ fn inline_apply_records_a_reason_on_capture_and_create() {
         _ => panic!("blank reason should be refused"),
     }
 }
+
+/// Plan numbers that count down, so the newest plan has the lowest one.
+struct Falling(std::sync::atomic::AtomicU64);
+impl Rng for Falling {
+    fn fill(&self, buf: &mut [u8]) {
+        let n = self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let bytes = n.to_be_bytes();
+        for (b, x) in buf.iter_mut().rev().zip(bytes.iter().rev()) {
+            *b = *x;
+        }
+    }
+}
+
+fn falling(clock: &Arc<ManualClock>) -> Tron<MemStore> {
+    Tron::boot(
+        MemStore::new(),
+        plugins(),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(Falling(std::sync::atomic::AtomicU64::new(1_000_000))),
+    )
+    .unwrap()
+}
+
+/// One plan, a millisecond after the last.
+fn next_plan(t: &Tron<MemStore>, clock: &ManualClock, who: &Principal) -> u64 {
+    clock.advance(1);
+    let title = format!("plan at {}", flynnos_items::store::Clock::now_ms(clock));
+    t.plan(
+        who,
+        &json!([{"op": "create", "kind": "task", "fields": {"title": title}}]),
+        None,
+    )
+    .unwrap()
+    .n
+}
+
+#[test]
+fn a_full_plan_table_drops_the_oldest_plan_not_the_lowest_number() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let t = falling(&clock);
+    let a = Principal::mcp("a", "s");
+    // 33 are held before the 34th makes room
+    let n: Vec<u64> = (0..34).map(|_| next_plan(&t, &clock, &a)).collect();
+    assert!(n.windows(2).all(|w| w[1] < w[0]), "newer numbers are lower");
+    assert!(matches!(
+        t.apply(&a, n[0], "evicted-1"),
+        Err(flynnos_tron::ApplyErr::NotFound)
+    ));
+    for (i, key) in [(1, "second-oldest"), (32, "recent-one"), (33, "newest-one")] {
+        applied(t.apply(&a, n[i], key).unwrap());
+    }
+}
+
+#[test]
+fn an_expired_plan_makes_room_before_any_live_one() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let t = falling(&clock);
+    let a = Principal::mcp("a", "s");
+    let first = next_plan(&t, &clock, &a);
+    clock.advance(flynnos_tron::PLAN_TTL_MS / 2);
+    let live: Vec<u64> = (0..32).map(|_| next_plan(&t, &clock, &a)).collect();
+    clock.advance(flynnos_tron::PLAN_TTL_MS / 2);
+    let newest = next_plan(&t, &clock, &a);
+    assert!(matches!(
+        t.apply(&a, first, "expired-1"),
+        Err(flynnos_tron::ApplyErr::NotFound)
+    ));
+    applied(t.apply(&a, live[0], "oldest-live").unwrap());
+    applied(t.apply(&a, newest, "newest-one").unwrap());
+}
+
+/// A random source that always draws the number the test last set.
+struct Fixed(std::sync::atomic::AtomicU64);
+impl Rng for Fixed {
+    fn fill(&self, buf: &mut [u8]) {
+        let n = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        for (b, x) in buf.iter_mut().rev().zip(n.to_be_bytes().iter().rev()) {
+            *b = *x;
+        }
+    }
+}
+
+#[test]
+fn a_full_plan_table_drops_by_creation_order_after_the_clock_steps_back() {
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let t = falling(&clock);
+    let a = Principal::mcp("a", "s");
+    let mut n: Vec<u64> = (0..17).map(|_| next_plan(&t, &clock, &a)).collect();
+    // the newer plans now expire before the older ones
+    clock.advance(-60_000);
+    n.extend((0..17).map(|_| next_plan(&t, &clock, &a)));
+    assert!(matches!(
+        t.apply(&a, n[0], "evicted-1"),
+        Err(flynnos_tron::ApplyErr::NotFound)
+    ));
+    for (i, key) in [(1, "second-oldest"), (17, "first-after-step")] {
+        applied(t.apply(&a, n[i], key).unwrap());
+    }
+}
+
+#[test]
+fn a_retired_plan_number_is_never_drawn_again() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let rng = Arc::new(Fixed(std::sync::atomic::AtomicU64::new(7)));
+    let t = Tron::boot(
+        MemStore::new(),
+        plugins(),
+        TronConfig::default(),
+        clock.clone(),
+        rng.clone(),
+    )
+    .unwrap();
+    let a = Principal::mcp("a", "s");
+    let ops = json!([{"op": "create", "kind": "task", "fields": {"title": "one"}}]);
+    assert_eq!(t.plan(&a, &ops, None).unwrap().n, 7);
+    // expired, then pruned by the next plan
+    clock.advance(flynnos_tron::PLAN_TTL_MS + 1);
+    assert!(t.plan(&a, &ops, None).is_err(), "7 came back");
+    rng.0.store(8, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(t.plan(&a, &ops, None).unwrap().n, 8);
+}

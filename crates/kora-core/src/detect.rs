@@ -254,7 +254,22 @@ struct Seen {
     last_ms: i64,
     n: u64,
     mean_gap_ms: f64,
+    /// The longest gap ever learned (a weekend, for a weekday job).
+    #[serde(default)]
+    longest_gap_ms: i64,
 }
+
+/// A scheduled job's rhythm is known after this many learned gaps...
+pub const JOB_MIN_GAPS: u64 = 4;
+/// ...and, for a job that runs more often than every [`JOB_SLOW_GAP_MS`],
+/// after it has been watched this long, so that a weekend (or one weekly
+/// pause) is part of what was learned.
+pub const JOB_MIN_KNOWN_MS: i64 = 8 * DAY_MS;
+/// A job with a usual gap of at least this needs no extra watching time.
+pub const JOB_SLOW_GAP_MS: i64 = 2 * DAY_MS;
+/// Added to every threshold: the Tentacle looks every 5 minutes, and short
+/// randomised delays or a slow run must not count.
+pub const JOB_MARGIN_MS: i64 = HOUR_MS;
 
 /// A template that has gone quiet.
 #[derive(Debug, Clone, PartialEq)]
@@ -308,6 +323,7 @@ impl Silence {
             let gaps = s.n as f64;
             s.mean_gap_ms = (s.mean_gap_ms * (gaps - 1.0).max(0.0) + gap) / gaps.max(1.0);
             s.n += 1;
+            s.longest_gap_ms = s.longest_gap_ms.max(time_ms.saturating_sub(s.last_ms));
             s.last_ms = time_ms;
         } else if self.seen.len() < self.max_templates {
             self.seen.insert(
@@ -317,9 +333,60 @@ impl Silence {
                     last_ms: time_ms,
                     n: 1,
                     mean_gap_ms: 0.0,
+                    longest_gap_ms: 0,
                 },
             );
         }
+    }
+
+    /// The last appearance of `template`.
+    pub fn last_ms(&self, template: &str) -> Option<i64> {
+        self.seen.get(template).map(|s| s.last_ms)
+    }
+
+    /// Record an appearance without learning a gap from it: the time since
+    /// the one before is not the job's own rhythm (the device was off, or
+    /// the clock jumped). `time_ms` may be earlier than the last one.
+    pub fn rebase(&mut self, template: &str, time_ms: i64) {
+        match self.seen.get_mut(template) {
+            Some(s) => s.last_ms = time_ms,
+            None => self.observe(template, time_ms),
+        }
+    }
+
+    /// Forget a template (the job was removed or disabled).
+    pub fn forget(&mut self, template: &str) {
+        self.seen.remove(template);
+    }
+
+    /// Is the scheduled job `template` clearly overdue at `now_ms`?
+    ///
+    /// Only a job whose rhythm is known ([`JOB_MIN_GAPS`] learned gaps and,
+    /// for a fast job, [`JOB_MIN_KNOWN_MS`] of history) can be. The quiet
+    /// time counts from the later of its last run and `awake_since_ms`, so
+    /// time the device was off or asleep never makes a job late. It is
+    /// overdue past the larger of 1.5 usual gaps and 1.25 times the longest
+    /// gap ever learned, plus [`JOB_MARGIN_MS`]: a daily job after about
+    /// 37 hours, a weekly one after about 10 and a half days.
+    pub fn overdue_job(&self, template: &str, now_ms: i64, awake_since_ms: i64) -> Option<Quiet> {
+        let s = self.seen.get(template)?;
+        if s.n <= JOB_MIN_GAPS {
+            return None;
+        }
+        let mean = (s.mean_gap_ms as i64).max(self.min_gap_ms);
+        if mean < JOB_SLOW_GAP_MS && now_ms.saturating_sub(s.first_ms) < JOB_MIN_KNOWN_MS {
+            return None;
+        }
+        let limit = (mean.saturating_add(mean / 2))
+            .max(s.longest_gap_ms.saturating_add(s.longest_gap_ms / 4))
+            .saturating_add(JOB_MARGIN_MS);
+        let quiet = now_ms.saturating_sub(s.last_ms.max(awake_since_ms));
+        (quiet > limit).then(|| Quiet {
+            template: template.to_string(),
+            last_ms: s.last_ms,
+            expected_gap_ms: mean,
+            quiet_ms: now_ms.saturating_sub(s.last_ms),
+        })
     }
 
     /// Every template that is overdue at `now_ms`, oldest silence first.
@@ -625,6 +692,13 @@ pub enum Finding {
     },
 }
 
+/// The fixed template of a detector event (FT-1559): what it is about, never
+/// the numbers in its message, so a new ETA or percentage is the same thing
+/// again. `parts` name the detector and its subject.
+pub fn detector_template(parts: &[&str]) -> String {
+    crate::hash::id("d-", parts)
+}
+
 fn human_ms(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     if s >= 86_400 {
@@ -651,7 +725,8 @@ impl Finding {
                 format!("new template {template}: {}", crate::wire::trunc(text, 512)),
             )
             .with_field("detector", "new_template")
-            .with_field("template_id", template.clone()),
+            .with_field("template_id", template.clone())
+            .with_template(detector_template(&["new_template", template])),
             Finding::Rate {
                 template,
                 verdict,
@@ -674,6 +749,7 @@ impl Finding {
                 .with_field("detector", "rate")
                 .with_field("kind", kind)
                 .with_field("template_id", template.clone())
+                .with_template(detector_template(&["rate", kind, template]))
             }
             Finding::Silent { quiet, unit } => {
                 let mut e = Event::new(
@@ -689,7 +765,8 @@ impl Finding {
                     ),
                 )
                 .with_field("detector", "silence")
-                .with_field("template_id", quiet.template.clone());
+                .with_field("template_id", quiet.template.clone())
+                .with_template(detector_template(&["silence", &quiet.template]));
                 if let Some(u) = unit {
                     e = e.with_unit(u.clone());
                 }
@@ -713,7 +790,8 @@ impl Finding {
             .with_field("detector", "trend")
             .with_field("metric", metric.clone())
             .with_field("subject", subject.clone())
-            .with_field("eta_s", (eta_ms / 1000).to_string()),
+            .with_field("eta_s", (eta_ms / 1000).to_string())
+            .with_template(detector_template(&["trend", metric, subject])),
             Finding::Change {
                 metric,
                 subject,
@@ -737,6 +815,7 @@ impl Finding {
                 .with_field("metric", metric.clone())
                 .with_field("subject", subject.clone())
                 .with_field("direction", dir)
+                .with_template(detector_template(&["change", metric, subject, dir]))
             }
         }
     }

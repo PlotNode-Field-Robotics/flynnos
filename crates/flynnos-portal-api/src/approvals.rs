@@ -293,9 +293,12 @@ impl PortalAuth {
     ) -> Result<(), ApprovalFail> {
         let st = self.read()?;
         let now = self.now();
+        // read before the store update: the auth lock is never taken while
+        // the store lock is held (every other path takes it first, FT-1789)
+        let limits = self.session_limits();
         let r = self
             .device_store()
-            .update(|b| device::bind(owner, b, &st, self.session_limits(), session_id, now))
+            .update(|b| device::bind(owner, b, &st, limits, session_id, now))
             .map_err(|e| self.store_failed(&e))?;
         r?;
         self.note("approval_device_bound", &format!("session={session_id}"));

@@ -18,8 +18,8 @@ Records one reading of one of an asset's meters. It stands for a `create` of a r
 - `at`: optional time of the reading, at most 5 minutes ahead of now.
 - `source`: optional, like `{"type":"manual"}`. The default is `manual`, or `device` for a connector. A connector can never send `manual` (`AS-004`).
 - `note`, `blob` (a photo of the dial), `confidence`: optional.
-- `reset`: optional, true when a counter started again. Without it (or `corrects`), a counter value below the last reading is refused.
-- `corrects`: optional, the reading this one fixes. It takes that reading's `at` unless it gives its own.
+- `reset`: optional, true when a counter started again. Without it (or `corrects`), a counter value below the last reading is refused, earlier readings of the same plan included; a bare date is read in the home zone.
+- `corrects`: optional, the reading this one fixes. It takes that reading's `at` unless it gives its own. A counter correction lower than the reading before it is stored with a `meter_went_backwards` warning.
 
 ## What comes back
 

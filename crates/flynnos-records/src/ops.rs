@@ -12,7 +12,9 @@
 //!   becomes `live` (or `confirmed` when it goes live at the switch) and gets
 //!   the hash of its content; a proposed procedure becomes `live` with
 //!   `confirmed_hash` = its digest (`digest` in the op, when given, must be
-//!   that digest: the owner confirms what he read);
+//!   that digest: the owner confirms what he read); for a rule or instruction
+//!   an `expected_version` that is not the current one is refused, never
+//!   merged;
 //! - `retire {id, by}` (owner only): `retired`, naming the decision (or, for
 //!   a procedure, the newer version);
 //! - `switch_live {id}` with a `reason`: a confirmed `on_switch` record goes
@@ -175,6 +177,27 @@ fn confirm(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
                 ),
             )
             .fix("to change a confirmed record, set it back to proposed, edit it, then confirm"),
+        ]);
+    }
+    // The version the owner read, compared here: the planner would merge a
+    // stale one when the edit since touched other fields (the text) than the
+    // ones confirm writes, and so confirm text nobody read (FT-1550).
+    let current = format!("v:{}", it.version);
+    if let Some(sent) = o.get("expected_version").filter(|v| !v.is_null())
+        && sent.as_str() != Some(current.as_str())
+    {
+        let id = display(it.id);
+        return Err(vec![
+            Problem::new(
+                format!("{path}/expected_version"),
+                "conflict",
+                format!(
+                    "{id} changed since it was read: it is at {current} now; nothing was confirmed"
+                ),
+            )
+            .fix(format!(
+                "run `flynnosd owner show {id}` again, read it, then confirm that version"
+            )),
         ]);
     }
     let Some(hash) = content_hash(&it.kind, &it.fields) else {

@@ -35,6 +35,7 @@
   import Picture from './Picture.svelte';
   import { blocks, safeHref, type Figure } from './markdown';
   import { sourcesDiffer } from './claims';
+  import { itemHref } from './router.svelte';
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
   import { ApiFailure, postJson } from './api';
   import { newKey } from './bulk';
@@ -476,7 +477,7 @@
               {#each shownLinks as l, i (i)}
                 <tr>
                   <th scope="row">{l.says ?? l.ty}</th>
-                  <td><a href={`/i/${l.id}`}>{l.id}</a>{#if l.title}&nbsp;<span class="dim">{l.title}</span>{/if}</td>
+                  <td><a href={itemHref(l.id!)}>{l.id}</a>{#if l.title}&nbsp;<span class="dim">{l.title}</span>{/if}</td>
                 </tr>
               {/each}
               {#if linked.length > shownLinks.length}

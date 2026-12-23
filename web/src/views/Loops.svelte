@@ -5,6 +5,7 @@
   // says so and keeps the last answer marked out of date, with when it was
   // read; it never shows a count or an age it does not have (RL-16). Text is
   // always text (no HTML is ever built from a record).
+  import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
   import { ago } from '../lib/greeting';
   import { ageWords, getLoops, owesWords, type LoopCheckpoint, type LoopList, type LoopsResponse } from '../lib/loops';
@@ -108,13 +109,15 @@
     <ul class="loops" data-testid="loops">
       {#each l.rows as r (r.id)}
         <li data-loop={r.id}>
-          <a class="row" href={`/i/${r.id}`}>
-            <span class="text"><span class="mono">{r.id}</span> {r.text ?? 'No text shown.'}</span>
+          <!-- the loop's link lies over the card; links inside its text lie over that (FT-1677) -->
+          <div class="card">
+            <a class="row" href={`/i/${r.id}`} aria-label={`Open ${r.id}`}></a>
+            <span class="text"><span class="mono">{r.id}</span> <Linked text={r.text ?? 'No text shown.'} /></span>
             <span class="meta">
               <span class="age">Open {ageWords(r.age_ms)}</span>
               <span>{owesWords(r.owes)}</span>
             </span>
-          </a>
+          </div>
           {#if r.item}
             <a class="about" href={`/i/${r.item}`}>About <span class="mono">{r.item}</span></a>
           {/if}
@@ -295,7 +298,21 @@
     background: var(--ink-3);
   }
 
-  .row,
+  .card {
+    position: relative;
+  }
+
+  .row {
+    position: absolute;
+    inset: 0;
+  }
+
+  .text :global(a) {
+    position: relative;
+    z-index: 1;
+  }
+
+  .card,
   .about {
     display: flex;
     flex-direction: column;

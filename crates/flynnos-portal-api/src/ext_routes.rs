@@ -22,7 +22,7 @@
 //! extension says "refused" and shows nothing made up (RL-16).
 
 use crate::auth::{AuthError, ExtDenied, ExtFail, PortalAuth, creds_of};
-use crate::auth_routes::{bad, bytes, fail, read_json, request_options};
+use crate::auth_routes::{bad, bytes, fail, off_thread_signed_out, read_json, request_options};
 use crate::routes::{ApiState, reply};
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -34,6 +34,7 @@ use flynnos_auth::portal_session::{AssertionAnswer, RequestCreds, RouteRefusal, 
 use http::{HeaderMap, Method, StatusCode, header};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 /// The scope each extension route needs (the extension's `API.md`).
 /// `None`: no such route.
@@ -113,7 +114,7 @@ fn unavailable() -> Response {
 /// `POST /api/v1/auth/ext/authorize/begin`: check the request, start the tap.
 /// The reply names what is being granted so the page can say it.
 pub(crate) async fn authorize_begin(
-    auth: &PortalAuth,
+    auth: &Arc<PortalAuth>,
     h: &HeaderMap,
     body: Body,
     addr: &str,
@@ -122,25 +123,30 @@ pub(crate) async fn authorize_begin(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let req = match auth.ext_request(&b.params()) {
-        Ok(r) => r,
-        Err(e) => return ext_error(e),
-    };
-    match auth.ext_authorize_begin(&req, addr) {
-        Ok(st) => {
-            let mut v = request_options(auth, &st, false);
-            v["client_id"] = json!(req.client_id());
-            v["scopes"] = json!(req.scopes().iter().map(|s| s.name()).collect::<Vec<_>>());
-            reply(StatusCode::OK, v)
+    let addr = addr.to_string();
+    // the request check, then the start of the tap: both may wait
+    let done = off_thread_signed_out(auth, move |a| {
+        let req = match a.ext_request(&b.params()) {
+            Ok(r) => r,
+            Err(e) => return ext_error(e),
+        };
+        match a.ext_authorize_begin(&req, &addr) {
+            Ok(st) => {
+                let mut v = request_options(a, &st, false);
+                v["client_id"] = json!(req.client_id());
+                v["scopes"] = json!(req.scopes().iter().map(|s| s.name()).collect::<Vec<_>>());
+                reply(StatusCode::OK, v)
+            }
+            Err(e) => fail(e, false),
         }
-        Err(e) => fail(e, false),
-    }
+    });
+    done.await.unwrap_or_else(|r| r)
 }
 
 /// `POST /api/v1/auth/ext/authorize/finish`: check the tap for exactly this
 /// request and answer with where to send the browser.
 pub(crate) async fn authorize_finish(
-    auth: &PortalAuth,
+    auth: &Arc<PortalAuth>,
     h: &HeaderMap,
     body: Body,
     addr: &str,
@@ -149,38 +155,46 @@ pub(crate) async fn authorize_finish(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let params = AuthorizeParams {
-        client_id: &b.client_id,
-        redirect_uri: &b.redirect_uri,
-        scope: &b.scope,
-        state: &b.state,
-        code_challenge: &b.code_challenge,
-        code_challenge_method: &b.code_challenge_method,
-    };
-    let req = match auth.ext_request(&params) {
-        Ok(r) => r,
-        Err(e) => return ext_error(e),
-    };
-    let (cid, ad, cd, sig) = match (
+    // decoded here (no I/O); a refused request is still answered first
+    let decoded = match (
         bytes(&b.credential_id),
         bytes(&b.authenticator_data),
         bytes(&b.client_data_json),
         bytes(&b.signature),
     ) {
-        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
-        _ => return bad("bad_request"),
+        (Ok(a), Ok(b), Ok(c), Ok(d)) => Some((a, b, c, d)),
+        _ => None,
     };
-    let answer = AssertionAnswer {
-        challenge_id: &b.challenge_id,
-        credential_id: &cid,
-        authenticator_data: &ad,
-        client_data_json: &cd,
-        signature: &sig,
-    };
-    match auth.ext_authorize_finish(&req, &answer, addr) {
-        Ok(url) => reply(StatusCode::OK, json!({"redirect": url})),
-        Err(e) => fail(e, false),
-    }
+    let addr = addr.to_string();
+    let done = off_thread_signed_out(auth, move |a| {
+        let params = AuthorizeParams {
+            client_id: &b.client_id,
+            redirect_uri: &b.redirect_uri,
+            scope: &b.scope,
+            state: &b.state,
+            code_challenge: &b.code_challenge,
+            code_challenge_method: &b.code_challenge_method,
+        };
+        let req = match a.ext_request(&params) {
+            Ok(r) => r,
+            Err(e) => return ext_error(e),
+        };
+        let Some((cid, ad, cd, sig)) = decoded else {
+            return bad("bad_request");
+        };
+        let answer = AssertionAnswer {
+            challenge_id: &b.challenge_id,
+            credential_id: &cid,
+            authenticator_data: &ad,
+            client_data_json: &cd,
+            signature: &sig,
+        };
+        match a.ext_authorize_finish(&req, &answer, &addr) {
+            Ok(url) => reply(StatusCode::OK, json!({"redirect": url})),
+            Err(e) => fail(e, false),
+        }
+    });
+    done.await.unwrap_or_else(|r| r)
 }
 
 /// The extension door's own page rule: no Portal cookie, and an `Origin`, when
@@ -226,13 +240,19 @@ pub(crate) async fn token(State(s): State<ApiState>, req: Request) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let r = auth.ext_token(&TokenRequest {
-        grant_type: &b.grant_type,
-        code: &b.code,
-        code_verifier: &b.code_verifier,
-        redirect_uri: &b.redirect_uri,
-        client_id: &b.client_id,
+    let done = off_thread_signed_out(&auth, move |a| {
+        a.ext_token(&TokenRequest {
+            grant_type: &b.grant_type,
+            code: &b.code,
+            code_verifier: &b.code_verifier,
+            redirect_uri: &b.redirect_uri,
+            client_id: &b.client_id,
+        })
     });
+    let r = match done.await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     match r {
         Ok(m) => reply(
             StatusCode::OK,

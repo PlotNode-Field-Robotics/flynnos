@@ -30,6 +30,7 @@
   import BlockedMark from '../lib/BlockedMark.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
+  import Linked from '../lib/Linked.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
@@ -63,7 +64,7 @@
   import { syncIndex } from '../lib/localIndex.svelte';
   import { answerQuestion, sayAnswer } from '../lib/questionAnswer';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
-  import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
+  import { homeOf, hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
   import { MAX_SUBJECT } from '../lib/captureKeys.svelte';
   import {
@@ -90,7 +91,8 @@
   const short = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 
-  type Load = { phase: 'loading' } | { phase: 'ok'; item: ItemResponse } | { phase: 'missing' } | { phase: 'failed' };
+  // `stale`: the last re-read failed, so what is shown is the one before it (FT-1521)
+  type Load = { phase: 'loading' } | { phase: 'ok'; item: ItemResponse; stale?: boolean } | { phase: 'missing' } | { phase: 'failed' };
   let load = $state<Load>({ phase: 'loading' });
 
   // the newest answer wins; a change notice refreshes in place (no flash)
@@ -118,9 +120,15 @@
       })
       .catch((e: unknown) => {
         if (mine !== seq) return;
-        shown = null;
         // 401 is handled once for the whole app (back to sign-in)
-        load = e instanceof ApiFailure && (e.status === 404 || e.status === 400) ? { phase: 'missing' } : { phase: 'failed' };
+        const gone = e instanceof ApiFailure && (e.status === 404 || e.status === 400);
+        // a failed re-read of the item on screen keeps it, with what is open and typed
+        if (!gone && load.phase === 'ok' && load.item.id === id) {
+          load = { ...load, stale: true };
+          return;
+        }
+        shown = null;
+        load = gone ? { phase: 'missing' } : { phase: 'failed' };
       });
   });
 
@@ -216,7 +224,7 @@
     marking = a.hash;
     markNote = null;
     try {
-      await markForClaude(id, blobId(a), `portal-readme-${crypto.randomUUID()}`);
+      await confirmed(markForClaude(id, blobId(a), `portal-readme-${crypto.randomUUID()}`));
       void syncIndex();
       if (!still(id)) return;
       markNote = { blob: a.hash, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
@@ -229,7 +237,11 @@
       markNote = {
         blob: a.hash,
         ok: false,
-        text: nothing ? 'Only a photo or a PDF can be read.' : 'Could not mark it. Nothing was written. Try again.',
+        text: nothing
+          ? 'Only a photo or a PDF can be read.'
+          : e instanceof Unconfirmed
+            ? 'No clear answer came back, so it is not known whether it was marked. Try again.'
+            : 'Could not mark it. Nothing was written. Try again.',
       };
     } finally {
       marking = null;
@@ -287,7 +299,9 @@
       if (!still(id)) return;
       note = { where: 'files', state: 'saved', text: fresh ? 'File removed.' : 'File removed. Reload to see it.' };
     } catch (err) {
-      if (still(id)) note = { where: 'files', state: 'failed', text: failText(err) };
+      if (!still(id)) return;
+      note = failedNote('files', err);
+      if (err instanceof Unconfirmed) await reload(id);
     }
   }
 
@@ -316,7 +330,7 @@
   type Editing = { name: string; draft: string; before: string; v: string };
   let editing = $state<Editing | null>(null);
   /** The one plain line about the last save, shown where it happened. */
-  type Note = { where: string; state: 'saving' | 'saved' | 'failed' | 'conflict'; text: string };
+  type Note = { where: string; state: 'saving' | 'saved' | 'failed' | 'conflict' | 'unknown'; text: string };
   let note = $state<Note | null>(null);
   const saving = $derived(note?.state === 'saving');
   let commentDraft = $state('');
@@ -414,6 +428,18 @@
     return `This ticket is in “${item?.category_label ?? code}”, a hidden category, so its kind cannot change. Pick another category first, then change the kind. Nothing was saved.`;
   }
 
+  /** The note of a failed save: a lost answer is not called "not saved" (FT-1524). */
+  function failedNote(where: string, err: unknown, at = ''): Note {
+    const unknown = err instanceof Unconfirmed;
+    if (unknown && at) unsure[at] = true;
+    return { where, state: unknown ? 'unknown' : 'failed', text: failText(err) };
+  }
+
+  /** The `id@version` of saves that got no answer: a later conflict there may be with that very save. */
+  const unsure: Record<string, true> = {};
+  const conflictText = (at: string) =>
+    unsure[at] ? 'This ticket changed since you opened it, perhaps by your own earlier save that got no answer. It is reloaded.' : CONFLICT;
+
   async function saveEdit() {
     if (!item || !editing || saving) return;
     const e = editing;
@@ -460,9 +486,12 @@
           editing = { ...editing, v: fresh.v, before: now };
         }
         const shownNow = !fresh ? 'Reload to see it.' : now === '' ? 'Now: (not set).' : `Now: ${now.length > 200 ? `${now.slice(0, 200)}…` : now}`;
-        note = { where: e.name, state: 'conflict', text: `${CONFLICT} ${shownNow} Your text is still in the box: save again to write it.` };
+        note = { where: e.name, state: 'conflict', text: `${conflictText(`${id}@${e.v}`)} ${shownNow} Your text is still in the box: save again to write it.` };
       } else {
-        note = { where: e.name, state: 'failed', text: (e.name === 'kind' && kindBlocked(err)) || failText(err) };
+        const blocked = e.name === 'kind' && kindBlocked(err);
+        note = blocked ? { where: e.name, state: 'failed', text: blocked } : failedNote(e.name, err, `${id}@${e.v}`);
+        // show what the server has; the editor stays pinned, so Save asks for the same write
+        if (err instanceof Unconfirmed) await reload(id);
       }
     }
   }
@@ -509,9 +538,10 @@
       if (!still(id)) return;
       if (isConflict(err)) {
         await reload(id);
-        note = { where: 'close', state: 'conflict', text: `${CONFLICT} Look again, then press the button again if you still want to.` };
+        note = { where: 'close', state: 'conflict', text: `${conflictText(`${id}@${op.expected_version}`)} Look again, then press the button again if you still want to.` };
       } else {
-        note = { where: 'close', state: 'failed', text: failText(err) };
+        note = failedNote('close', err, `${id}@${op.expected_version}`);
+        if (err instanceof Unconfirmed) await reload(id);
       }
     }
   }
@@ -562,7 +592,7 @@
         void syncIndex();
         if (fresh) keepPin(was, fresh);
         const look = fresh ? 'The list below shows what the server has now: look at it before you try again.' : 'Reload the page and look at the list before you try again.';
-        note = { where: 'links', state: 'failed', text: `No clear answer came back, so it is not known whether this was saved. ${look}` };
+        note = { where: 'links', state: 'unknown', text: `No clear answer came back, so it is not known whether this was saved. ${look}` };
         return false;
       }
       note = isConflict(err)
@@ -596,9 +626,10 @@
       if (!still(id)) return;
       if (isConflict(err)) {
         await reload(id);
-        note = { where: 'tags', state: 'conflict', text: `${CONFLICT} Look at the tags again, then change them again if you still want to.` };
+        note = { where: 'tags', state: 'conflict', text: `${conflictText(`${id}@${op.expected_version}`)} Look at the tags again, then change them again if you still want to.` };
       } else {
-        note = { where: 'tags', state: 'failed', text: failText(err) };
+        note = failedNote('tags', err, `${id}@${String(op.expected_version)}`);
+        if (err instanceof Unconfirmed) await reload(id);
       }
     }
   }
@@ -640,6 +671,9 @@
   /** Who made it, in the strip: "Flynn", "Agent · claude", "Outside · conn". */
   const whoText = (p: { prov: keyof typeof PROV; by: string }) => (p.prov === 'flynn' ? PROV.flynn.word : `${PROV[p.prov].word} · ${p.by}`);
 
+  /** Records whose words name other records: their long text has links (FT-1677). */
+  const linkIds = $derived(['decision', 'legacy_decision', 'status_update', 'open_loop'].includes(item?.kind ?? ''));
+
   /** A long value (Markdown, a checklist, a long line) takes the grid's full width. */
   const wide = (f: ItemField) => ['markdown', 'checklist', 'object'].includes(f.type) || fieldText(f).length > 48 || fieldText(f).includes('\n');
 
@@ -647,6 +681,7 @@
   const saveState = $derived.by((): { word: string; state: string } => {
     if (note?.state === 'saving') return { word: 'Saving', state: 'saving' };
     if (note?.state === 'failed' || note?.state === 'conflict') return { word: 'Not saved', state: 'failed' };
+    if (note?.state === 'unknown') return { word: 'Not confirmed', state: 'failed' };
     if (editing) return { word: 'Editing', state: 'editing' };
     return { word: 'Saved', state: 'saved' };
   });
@@ -771,7 +806,7 @@
     } catch (err) {
       if (!still(id)) return;
       // the text stays in the box
-      note = { where: 'comment', state: 'failed', text: failText(err) };
+      note = failedNote('comment', err);
     }
   }
 
@@ -830,7 +865,7 @@
   {#if note && note.where === where}
     <p
       class="note"
-      class:bad={note.state === 'failed' || note.state === 'conflict'}
+      class:bad={note.state === 'failed' || note.state === 'conflict' || note.state === 'unknown'}
       role={note.state === 'saving' || note.state === 'saved' ? 'status' : 'alert'}
       data-testid="save-note"
       data-state={note.state}
@@ -879,7 +914,8 @@
       {#if editorOf(e) === 'tags'}<span class="hint">Separate tags with commas.</span>{/if}
     {/if}
     <div class="actions">
-      {#if editorOf(e) !== 'select'}
+      <!-- after a lost answer a pick list has a button too: the same pick again fires no change -->
+      {#if editorOf(e) !== 'select' || (note?.state === 'unknown' && note.where === e.name)}
         <button class="btn btn-primary" type="submit" disabled={saving || (e.name === 'subject' && e.draft.trim().length > MAX_SUBJECT)}>{saving ? 'Saving' : 'Save'}</button>
       {:else if saving}
         <span class="hint" role="status">Saving</span>
@@ -892,7 +928,7 @@
 <!-- one value, as text: a guess (an agent wrote it) or an unknown writer gets the dotted underline -->
 {#snippet plain(f: ItemField, text: string)}
   <!-- a long value is not underlined line by line: its label carries a badge instead (guessBadge) -->
-  {#if wide(f)}{text}{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
+  {#if wide(f)}{#if linkIds}<Linked {text} />{:else}{text}{/if}{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
 {/snippet}
 
 <!-- the mark of a long value (the description, Markdown, a checklist, long text): one small badge by
@@ -903,7 +939,7 @@
 {/snippet}
 
 {#snippet markdown(f: ItemField)}
-  <Markdown source={fieldText(f)} />
+  <Markdown source={fieldText(f)} ids={linkIds} />
 {/snippet}
 
 <!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->
@@ -1050,6 +1086,9 @@
 
 <div class="item" class:article-page={!!item?.article} class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
   <div class="scroll">
+    {#if load.phase === 'ok' && load.stale}
+      <p class="note" role="status" data-testid="refresh-failed">Could not refresh. This is what was last read.</p>
+    {/if}
     {#if load.phase === 'loading'}
       <h1 class="mono">{route.id ?? 'Item'}</h1>
       <p class="hint" role="status">Loading</p>
@@ -1109,6 +1148,11 @@
           <span class="claim" data-testid="claim-chip" title="Claimed: other sessions leave it alone until then">{item.claim.by} · until {clock.format(new Date(item.claim.until))}</span>
         {/if}
         <span class="end">
+          {#if homeOf(item.id)}
+            {@const home = homeOf(item.id)!}
+            <!-- this page only shows a note or a decision: its own screen is where it is worked on -->
+            <a class="btn small" data-testid="open-home" href={hrefFor(home.view, null, item.id)} onclick={(e) => linkClick(e, home.view, null, item.id)}>Open in {home.label}</a>
+          {/if}
           {#if editable}
             <span class="state" data-testid="save-state" data-state={saveState.state} role="status">● {saveState.word}</span>
           {/if}

@@ -20,7 +20,7 @@ FlynnOS sends from ARCADE. It talks to the TV over TLS and trusts only the certi
   - `rest`: the page (`url`) the TV shows as its screensaver, with the same `width`, `bare` and `fit`. Needs `why`.
   - `status`: whether the TV answers, and what it shows.
   - `list`: the ready screens, and those waiting for Flynn. Needs only `devices:read`.
-  - `pair`: puts a new TV on the list as waiting. Needs `name`, `entity` and `address`. A TV already on the list only gets a new key; its record stays as it is.
+  - `pair`: puts a new TV on the list as waiting. Needs `name`, `entity` and `address`. A TV already on the list gets a new key. If its address and player are the ones on the list, its record stays as it is; if they differ, or it was retired, a new waiting record is made for Flynn to approve (a waiting record already there stays as it is, and the new one's notes name it).
 - `screen`: which TV, by name or id (`DV-12`). Left out: the only ready one.
 - `text`: plain text, up to 1 MB.
 - `item`: an item id (`FT-12`). The TV shows its id, title and body.
@@ -42,14 +42,14 @@ Pairing opens the TV app's pairing window over ADB with a one-time code, reads i
 
 For `show`, `home` and `rest`: `screen`, `name`, `record` (the number of the recorded show), and from the TV `drawn_ms` (when it was on the screen) and `total_ms`. For a page: `css_width`, the width it was laid out at. For a PDF: `page` and `pages`, how many it has. `woke` says when Home Assistant had to wake it first.
 
-For `status`: `answers` (it answered), `app_in_front` (the FlynnOS app is in front; false means another app or a dark screen), `resting` (its screensaver runs), `app_api_level` (the TV's Android API level), `last_shown` (what FlynnOS last put there and when) and `say`, one line in plain words. For `list`: `screens` (ready, with id and name) and `waiting`. For `pair`: `paired`, `state` `waiting`, `screen_pin` and what comes next; for a TV already on the list, `again` with its id.
+For `status`: `answers` (it answered), `app_in_front` (the FlynnOS app is in front; false means another app or a dark screen), `resting` (its screensaver runs), `app_api_level` (the TV's Android API level), `last_shown` (what FlynnOS last put there and when) and `say`, one line in plain words. For `list`: `screens` (ready, with id and name) and `waiting`. For `pair`: `paired`, `state` `waiting`, `screen_pin` and what comes next; for a TV already on the list with the same address and player, `again` with its id. When a ready TV moved, `replaces` names its record, which stays as it is until Flynn approves the new one on the Portal as that TV set up again.
 
 ## When it fails
 
 - `not_found`: no ready screen is called that, or there are several and `screen` was left out. The error lists the ready and the waiting ones.
 - `invalid_argument`: more than one of `text`, `item`, `url`, `youtube` and `file`; an address that is not whole; a YouTube link the TV app would refuse; a `width` out of range; a file that is neither a picture nor a PDF, or over 20 MB; `page` for a picture; no `why`; for `pair`, an address off the home network.
 - `not_found` for `file`: no stored file has that id.
-- `illegal_state`: the screen has no address on the list (pair it again), or ARCADE itself is not on the list.
+- `illegal_state`: the screen has no address on the list (pair it again), or ARCADE itself is not on the list. For `pair` also: it is not certain which device Home Assistant's key is for, see [home_assistant](../mcp-tool/home_assistant.md).
 - `unavailable`: ARCADE could not prepare the picture (too big, too slow or broken; then nothing is sent), could not read the PDF or draw that page (it needs poppler-utils; the error says when a PDF has fewer pages), ran out of time before sending, the TV did not answer even after Home Assistant woke it (it may be off at the wall), the certificate at that address is not the one on the list (pair it again, or look who answers there), or ARCADE holds no key for it (pair it again). After "stopped answering" it may have been shown: look before sending it again.
 - `not_permitted`: this connection lacks the `devices:write` scope (`devices:read` for `list`).
 

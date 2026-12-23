@@ -8,6 +8,7 @@
 //!   TENTACLE_FLEET_CANARY  device name updated first (default ARCADE)
 //!   TENTACLE_FLEET_AGENT   agent name on the door (default tentacle-fleet)
 //!   TENTACLE_FLEET_HEALTH_WAIT_S  default 300
+//!   TENTACLE_FLEET_BEHIND_DAYS    default 7 (then one ticket per release line)
 //!   TENTACLE_FLEET_PLANNED  Kora's planned-work folder (default <state>/planned, read by Kora)
 //!   FLYNNOS_MCP            default /usr/local/bin/flynnos-mcp
 //!   FLYNNOS_DATA           default /var/lib/flynnos/disc.seg
@@ -45,9 +46,13 @@ fn main() {
         Ok(f) => f,
         Err(e) => die(&format!("lock file: {e}")),
     };
-    if lock.try_lock().is_err() {
-        println!("tentacle-fleet: another run holds the lock");
-        return;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            println!("tentacle-fleet: another run holds the lock");
+            return;
+        }
+        Err(std::fs::TryLockError::Error(e)) => die(&format!("lock file: {e}")),
     }
     let mut cfg = Config {
         repo: env(
@@ -60,6 +65,7 @@ fn main() {
             .unwrap_or(300),
         work_dir: state_dir.join("work"),
         dry_run,
+        behind_days: env("TENTACLE_FLEET_BEHIND_DAYS", "7").parse().unwrap_or(7),
         ..Config::default()
     };
     cfg.work_dir = state_dir.join("work");
@@ -86,9 +92,11 @@ fn main() {
             .map_or(0, |d| d.as_secs());
         state.log(&format!("{now} {line}"));
     }
-    // a refusal or a failure is a failed run: the unit shows red and Kora hears of it
-    if rep.refused.is_some() || rep.failed() > 0 {
-        std::process::exit(1);
+    // A refusal or a failure is a failed run: the unit shows red. Kora counts
+    // failed runs from systemd's lines about the unit and speaks up after
+    // several in a row, or at once for a release whose files do not check out.
+    if rep.exit_code() != 0 {
+        std::process::exit(rep.exit_code());
     }
 }
 

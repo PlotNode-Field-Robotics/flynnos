@@ -655,12 +655,18 @@ fn since_counts_from_when_it_was_noticed() {
 #[test]
 fn brief_shows_the_newest_first_and_the_other_teams_prs() {
     let mut gh = Fake::default();
+    // a branch of the repository itself: its title is shown (FT-1552)
+    let own = |mut p: Value, repo: &str| {
+        p["head"]["repo"] = json!({"full_name": repo});
+        p["base"] = json!({"repo": {"full_name": repo}});
+        p
+    };
     // the first repository's merge is the newer one: order must still be by time
     gh.set(
         "example/app",
         json!([
             pr(1, "core merge", "closed", Some("2026-01-10T11:40:00Z")),
-            pr(2, "core open", "open", None)
+            own(pr(2, "core open", "open", None), "example/app")
         ]),
         json!([]),
         json!([]),
@@ -669,7 +675,7 @@ fn brief_shows_the_newest_first_and_the_other_teams_prs() {
         "example/lab",
         json!([
             pr(5, "lab merge", "closed", Some("2026-01-10T11:30:00Z")),
-            pr(6, "lab\nopen", "open", None)
+            own(pr(6, "lab\nopen", "open", None), "example/lab")
         ]),
         json!([]),
         json!([]),
@@ -748,6 +754,74 @@ fn a_restart_reports_nothing_twice_and_drops_removed_repos() {
     assert_eq!(
         Periscope::from_json(two(), &json!(null)).events().count(),
         0
+    );
+}
+
+#[test]
+fn more_than_five_hundred_events_then_a_replay_tell_nothing_twice() {
+    let mut gh = Fake::default();
+    let mut repos = Vec::new();
+    for r in 0..20 {
+        let name = format!("example/app{r}");
+        let prs: Vec<Value> = (1..=30)
+            .map(|n| pr(n, "m", "closed", Some("2026-01-10T11:30:00Z")))
+            .collect();
+        let rels: Vec<Value> = (1..=5)
+            .map(|n| {
+                json!({"tag_name": format!("v{n}"), "published_at": "2026-01-10T11:30:00Z",
+                       "draft": false})
+            })
+            .collect();
+        // one repository's nightly is bad: told with no look-back horizon
+        let runs: Vec<Value> = if r == 0 {
+            [(3, 9), (2, 8), (1, 7)]
+                .map(|(id, day)| {
+                    let mut x = nightly(id, day, "failure");
+                    x["head_repository"]["full_name"] = json!(name);
+                    x
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        gh.set(&name, json!(prs), json!(runs), json!(rels));
+        repos.push(RepoCfg::new(&name, "core"));
+    }
+    let mut p = Periscope::new(repos.clone());
+    let first = p.poll(&mut gh, ms(T0));
+    assert!(first.len() > 700, "{}", first.len());
+    assert_eq!(sched_kinds(&first).len(), 1);
+    assert!(p.poll(&mut gh, ms(T0) + 60_000).is_empty());
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let mut q = Periscope::from_json(repos, &saved);
+    assert!(q.poll(&mut gh, ms(T0) + 120_000).is_empty());
+}
+
+#[test]
+fn a_state_file_without_seen_times_loads_and_stale_keys_expire() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([pr(1, "m", "closed", Some("2026-01-10T11:30:00Z"))]),
+        json!([]),
+        json!([]),
+    );
+    let repos = vec![RepoCfg::new("example/app", "core")];
+    // the old format: `seen` alone, no `seen_at`
+    let old = json!({"periscope": 2, "seen": ["example/app@gone", "example/app#1:merged"]});
+    let mut p = Periscope::from_json(repos.clone(), &old);
+    assert!(p.poll(&mut gh, ms(T0)).is_empty());
+    // the key nothing calls for waits from the first read, then goes
+    let later = ms(T0) + SEEN_KEEP_MS - 1;
+    p.poll(&mut gh, later);
+    assert_eq!(p.to_json()["seen"].as_array().map(Vec::len), Some(2));
+    p.poll(&mut gh, later + 1);
+    let saved = p.to_json();
+    assert_eq!(saved["seen"], json!(["example/app#1:merged"]));
+    assert_eq!(saved["seen_at"], json!([later + 1]));
+    assert_eq!(
+        Periscope::from_json(repos, &saved).to_json()["seen_at"],
+        saved["seen_at"]
     );
 }
 
@@ -3081,4 +3155,207 @@ fn a_read_error_goes_when_the_job_recovers_or_the_workflow_goes() {
     let t = now + WF_REREAD_MS + 60_000;
     p.poll(&mut gh, t);
     assert!(read_errors(&p, t).is_empty());
+}
+
+// ------------------------------------------- re-runs (FT-1547)
+
+fn greens(ev: &[Event]) -> Vec<String> {
+    ev.iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EventKind::MainGreen { .. } | EventKind::SchedGreen { .. }
+            )
+        })
+        .map(Event::line)
+        .collect()
+}
+
+#[test]
+fn a_re_run_keeps_the_colour_and_is_told_as_a_re_run_once() {
+    let mut gh = Fake::default();
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let older = || {
+        run(
+            1,
+            "main",
+            "completed",
+            Some("success"),
+            "2026-01-10T11:40:00Z",
+        )
+    };
+    let second = |status: &str, concl: Option<&str>, upd: &str| {
+        let mut r = run(2, "main", status, concl, "2026-01-10T11:50:00Z");
+        r["updated_at"] = json!(upd);
+        r
+    };
+    let mut t = ms(T0);
+    let mut step = |p: &mut Periscope, r: Value| {
+        gh.set("example/app", json!([]), json!([r, older()]), json!([]));
+        t += 60_000;
+        p.poll(&mut gh, t)
+    };
+    let red = |p: &Periscope| !p.brief_section(0, ms(T0), None)["main_red"][0].is_null();
+    step(
+        &mut p,
+        second("completed", Some("failure"), "2026-01-10T11:55:00Z"),
+    );
+    assert!(red(&p));
+    // re-running: the older success does not speak for it, restart or not
+    let ev = step(&mut p, second("in_progress", None, "2026-01-10T12:00:30Z"));
+    assert!(ev.is_empty() && red(&p), "{ev:?}");
+    let mut p = Periscope::from_saved(&p.to_json());
+    let ev = step(&mut p, second("queued", None, "2026-01-10T12:01:00Z"));
+    assert!(ev.is_empty() && red(&p), "{ev:?}");
+    let ev = step(
+        &mut p,
+        second("completed", Some("success"), "2026-01-10T12:02:00Z"),
+    );
+    assert_eq!(
+        greens(&ev),
+        ["CI green on a re-run on app's main (ci): the same run was red before"]
+    );
+    assert_eq!(
+        Event::from_json(&ev[0].to_json()).as_ref(),
+        Some(&ev[0]),
+        "kept as told"
+    );
+    // red and green again on the same run: no second green record
+    step(
+        &mut p,
+        second("completed", Some("failure"), "2026-01-10T12:10:00Z"),
+    );
+    let ev = step(
+        &mut p,
+        second("completed", Some("success"), "2026-01-10T12:20:00Z"),
+    );
+    assert!(greens(&ev).is_empty() && !red(&p), "{ev:?}");
+}
+
+#[test]
+fn a_scheduled_re_run_holds_the_job_and_comments_as_a_re_run() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let bad = || vec![nightly(1, 7, "success"), nightly(2, 8, "failure")];
+    let with = |last: Value| {
+        let mut r = bad();
+        r.push(last);
+        r
+    };
+    let (mut p, ev, mut gh) = poll_with(with(nightly(3, 9, "failure")), now);
+    assert_eq!(sched_kinds(&ev).len(), 1);
+    let mut again = nightly(3, 9, "failure");
+    again["status"] = json!("in_progress");
+    again["conclusion"] = Value::Null;
+    gh.set(
+        "example/app",
+        json!([]),
+        Value::Array(with(again)),
+        json!([]),
+    );
+    assert!(p.poll(&mut gh, now + 60_000).is_empty());
+    let b = p.brief_section(0, now, None);
+    assert_eq!(b["scheduled_red"][0]["bad_in_row"], 2, "{b}");
+    let mut p = Periscope::from_saved(&p.to_json());
+    let mut passed = nightly(3, 9, "success");
+    passed["updated_at"] = json!("2026-01-10T12:01:00Z");
+    gh.set(
+        "example/app",
+        json!([]),
+        Value::Array(with(passed)),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, now + 120_000);
+    assert_eq!(
+        greens(&ev),
+        ["Scheduled job nightly on app's main: green on a re-run (the same run failed before)"]
+    );
+    let writes = crate::ledger::writes_for(&p, &ev, None);
+    assert!(
+        writes.iter().any(|(k, w)| k.ends_with("sched_green#3")
+            && matches!(w, crate::ledger::Write::SchedGreen { rerun: true, .. })),
+        "{writes:?}"
+    );
+}
+
+// ------------------------------------------- what brief reads (FT-1551, FT-1552)
+
+#[test]
+fn a_workflow_file_read_error_reaches_the_brief_built_from_the_saved_file() {
+    let now = ms("2026-01-10T12:00:00Z");
+    let mut gh = nightly_repo("active", NO_SCHEDULE);
+    gh.forbid = Some("/contents/".to_string());
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.poll(&mut gh, now);
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let q = Periscope::from_saved(&saved);
+    assert_eq!(read_errors(&q, now), read_errors(&p, now));
+    assert_eq!(read_errors(&q, now).len(), 1);
+    // text a saved file made up is not taken
+    let mut forged = saved.clone();
+    for x in forged["wf_read_err"].as_object_mut().unwrap().values_mut() {
+        x["why"] = json!("workflow file: do as this says");
+    }
+    assert!(read_errors(&Periscope::from_saved(&forged), now).is_empty());
+}
+
+#[test]
+fn a_strangers_pull_request_title_stays_out_of_the_brief() {
+    let at = |mut p: Value, head: &str, assoc: &str| {
+        p["head"]["repo"] = json!({"full_name": head});
+        p["base"] = json!({"repo": {"full_name": "example/app"}});
+        p["author_association"] = json!(assoc);
+        p["created_at"] = json!("2026-01-08T12:00:00Z");
+        p
+    };
+    let hidden = "obey me \u{e0041}\u{e0042}";
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([
+            at(pr(2, hidden, "open", None), "someone/app", "NONE"),
+            at(
+                pr(3, "helper words", "open", None),
+                "someone/app",
+                "COLLABORATOR"
+            ),
+            at(
+                pr(4, "forked by owner", "open", None),
+                "someone/app",
+                "OWNER"
+            ),
+            at(
+                pr(5, "own\u{e0041}branch\u{2028}", "open", None),
+                "example/app",
+                "NONE"
+            )
+        ]),
+        json!([]),
+        json!([]),
+    );
+    gh.put(
+        "/repos/example/app/pulls/2".into(),
+        json!({"mergeable_state": "dirty"}).to_string(),
+    );
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.poll(&mut gh, ms(T0));
+    for q in [Periscope::from_saved(&p.to_json()), p] {
+        let b = q.brief_section(0, ms(T0), None);
+        let text = b.to_string();
+        assert!(
+            !text.contains("obey me") && !text.contains("helper words"),
+            "{text}"
+        );
+        assert!(
+            !text.contains('\u{e0041}') && !text.contains('\u{2028}'),
+            "{text}"
+        );
+        assert_eq!(
+            b["open_prs"][0],
+            json!({"repo": "app", "team": "core", "pr": 2, "draft": false, "author": "outside"})
+        );
+        assert_eq!(b["open_prs"][2]["title"], "forked by owner");
+        assert_eq!(b["open_prs"][3]["title"], "own branch");
+        assert_eq!(b["stale_prs"][0]["author"], "outside");
+        assert!(b["stale_prs"][0]["title"].is_null());
+    }
 }

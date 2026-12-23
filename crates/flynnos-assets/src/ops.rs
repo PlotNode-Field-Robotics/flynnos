@@ -17,13 +17,16 @@
 //!   unconfirmed asset, or, when one came from the same source and id
 //!   before, `update` of its `import.seen_at` (no duplicate).
 
-use crate::computed::{meter_defs, ref_id, text, when_text};
+use crate::computed::{
+    OffsetFn, asset_readings, reading_at, ref_id, text, utc, when_ms_in, when_text,
+};
 use crate::kinds::{
     ASSET, ASSET_PREFIX, LOCATION_METER, METER_KINDS, PLACE, PLACE_PREFIX, READING, READING_PREFIX,
     UNITS,
 };
 use flynnos_items::ids::display;
 use flynnos_items::model::ItemState;
+use flynnos_items::plan::parse_id;
 use flynnos_items::schema::Problem;
 use flynnos_tron::{OpCtx, OpSpec, Role};
 use serde_json::{Map, Value, json};
@@ -118,50 +121,58 @@ fn live<'v>(
 }
 
 /// An item an op names: live now, or created earlier in this batch and
-/// named by its `$handle` (FT-959).
-enum Named<'v> {
-    Live(&'v ItemState),
-    New { defs: Vec<Value> },
+/// named by its `$handle` (FT-959), with its meters as the batch's earlier
+/// ops leave them.
+struct Named<'v> {
+    /// `None` for an item this batch creates.
+    live: Option<&'v ItemState>,
+    defs: Vec<Value>,
 }
 
 impl Named<'_> {
-    fn live(&self) -> Option<&ItemState> {
-        match self {
-            Named::Live(a) => Some(a),
-            Named::New { .. } => None,
-        }
-    }
-
-    fn def_values(&self) -> Vec<Value> {
-        match self {
-            Named::Live(a) => a
-                .fields
-                .get("meter_defs")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            Named::New { defs } => defs.clone(),
-        }
-    }
-
     /// meter name -> (unit, kind)
     fn defs(&self) -> std::collections::BTreeMap<String, (String, String)> {
-        match self {
-            Named::Live(a) => meter_defs(a),
-            Named::New { defs } => defs
-                .iter()
-                .filter_map(|d| {
-                    Some((
-                        d.get("name")?.as_str()?.to_owned(),
-                        (
-                            d.get("unit")?.as_str()?.to_owned(),
-                            d.get("kind")?.as_str()?.to_owned(),
-                        ),
-                    ))
-                })
-                .collect(),
+        self.defs
+            .iter()
+            .filter_map(|d| {
+                Some((
+                    d.get("name")?.as_str()?.to_owned(),
+                    (
+                        d.get("unit")?.as_str()?.to_owned(),
+                        d.get("kind")?.as_str()?.to_owned(),
+                    ),
+                ))
+            })
+            .collect()
+    }
+}
+
+fn is_op(o: &Value, name: &str) -> bool {
+    o.get("op").and_then(Value::as_str) == Some(name)
+}
+
+/// `defs` after the batch's earlier updates of the item `id`: the last one
+/// that set or unset `meter_defs` wins.
+fn after_updates(ctx: &OpCtx<'_>, id: &str, mut defs: Vec<Value>) -> Vec<Value> {
+    for o in ctx.done {
+        if is_op(o, "update")
+            && o.get("id")
+                .and_then(Value::as_str)
+                // a `$handle` is matched as written; an item id in any case
+                .is_some_and(|x| x == id || (!id.starts_with('$') && x.eq_ignore_ascii_case(id)))
+        {
+            if let Some(d) = o.get("set").and_then(|f| f.get("meter_defs")) {
+                defs = d.as_array().cloned().unwrap_or_default();
+            }
+            if o.get("unset")
+                .and_then(Value::as_array)
+                .is_some_and(|u| u.iter().any(|k| k == "meter_defs"))
+            {
+                defs.clear();
+            }
         }
     }
+    defs
 }
 
 /// The meters of the item `$handle` names, as the batch's earlier ops leave
@@ -170,23 +181,35 @@ fn pending(ctx: &OpCtx<'_>, s: &str, kind: &str) -> Option<Vec<Value>> {
     if !s.starts_with('$') {
         return None;
     }
-    let is = |o: &Value, name: &str| o.get("op").and_then(Value::as_str) == Some(name);
     let c = ctx.done.iter().find(|o| {
-        is(o, "create")
+        is_op(o, "create")
             && o.get("as").and_then(Value::as_str) == Some(s)
             && o.get("kind").and_then(Value::as_str) == Some(kind)
     })?;
-    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned();
-    let mut defs = list(c.get("fields").and_then(|f| f.get("meter_defs"))).unwrap_or_default();
-    for o in ctx.done {
-        if is(o, "update")
-            && o.get("id").and_then(Value::as_str) == Some(s)
-            && let Some(d) = list(o.get("set").and_then(|f| f.get("meter_defs")))
-        {
-            defs = d;
+    let defs = c
+        .get("fields")
+        .and_then(|f| f.get("meter_defs"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(after_updates(ctx, s, defs))
+}
+
+/// The op with the item ids under `keys` in their canonical form, so an id
+/// as typed (` as-7 `) reads as `AS-7` here as everywhere (FT-940): the
+/// reading stores what the handler was given. A `$handle`, and anything that
+/// is not an id, stays as sent.
+fn typed_ids(ctx: &OpCtx<'_>, mut op: Value, keys: &[&str]) -> Value {
+    if let Some(o) = op.as_object_mut() {
+        for k in keys {
+            if let Some(Value::String(s)) = o.get_mut(*k)
+                && let Ok(id) = parse_id(ctx.schema, s)
+            {
+                *s = display(id);
+            }
         }
     }
-    Some(defs)
+    op
 }
 
 /// Like [`live`], and also the `$handle` of an item of `kind` made earlier
@@ -200,7 +223,7 @@ fn named<'v>(
 ) -> Result<Named<'v>, Problem> {
     if s.starts_with('$') {
         return pending(ctx, s, kind)
-            .map(|defs| Named::New { defs })
+            .map(|defs| Named { live: None, defs })
             .ok_or_else(|| {
                 Problem::new(
                     at,
@@ -212,7 +235,18 @@ fn named<'v>(
                 ))
             });
     }
-    live(ctx, s, prefix, kind, at).map(Named::Live)
+    live(ctx, s, prefix, kind, at).map(|it| {
+        let defs = it
+            .fields
+            .get("meter_defs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Named {
+            live: Some(it),
+            defs: after_updates(ctx, &display(it.id), defs),
+        }
+    })
 }
 
 /// The version an op on `it` expects: the one the caller sent, else the
@@ -228,7 +262,7 @@ fn update(o: &Map<String, Value>, it: &ItemState, set: Value) -> Value {
 }
 
 fn add_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
-    let op = &alias_asset(op, true);
+    let op = &typed_ids(ctx, alias_asset(op, true), &["id"]);
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
@@ -278,12 +312,12 @@ fn add_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
             format!("{id} already has a meter {name}"),
         )]);
     }
-    let mut defs = a.def_values();
+    let mut defs = a.defs;
     defs.push(json!({"name": name, "unit": unit, "kind": kind}));
-    Ok(match a {
-        Named::Live(a) => update(&o, a, json!({"meter_defs": defs})),
+    Ok(match a.live {
+        Some(a) => update(&o, a, json!({"meter_defs": defs})),
         // an item this batch creates has no version yet
-        Named::New { .. } => json!({"op": "update", "id": id, "set": {"meter_defs": defs}}),
+        None => json!({"op": "update", "id": id, "set": {"meter_defs": defs}}),
     })
 }
 
@@ -335,9 +369,74 @@ fn create_reading(f: Map<String, Value>) -> Value {
     json!({"op": "create", "kind": READING, "fields": f})
 }
 
+struct Last {
+    at: i64,
+    value: f64,
+    /// `None` for a reading an earlier op of this batch records.
+    id: Option<u64>,
+}
+
+/// The latest reading of `meter` on `asset` that no reading corrects, the
+/// batch's earlier ops included (FT-1588). Of two at one instant, the batch's
+/// is later than a stored one.
+fn last_reading(
+    ctx: &OpCtx<'_>,
+    live: Option<&ItemState>,
+    asset: &str,
+    meter: &str,
+    off: &OffsetFn,
+) -> Option<Last> {
+    let batch: Vec<&Value> = ctx
+        .done
+        .iter()
+        .filter(|o| is_op(o, "create") && o.get("kind").and_then(Value::as_str) == Some(READING))
+        .filter_map(|o| o.get("fields"))
+        .collect();
+    let corrected: Vec<u64> = batch
+        .iter()
+        .filter_map(|f| f.get("corrects").and_then(Value::as_str))
+        .filter_map(|c| ref_id(c, READING_PREFIX))
+        .collect();
+    let stored = live.and_then(|a| {
+        let rs = asset_readings(ctx.view, a.id, off);
+        rs.list
+            .iter()
+            .rev()
+            .find(|r| {
+                text(r, "meter") == Some(meter)
+                    && !rs.corrected.contains(&r.id)
+                    && !corrected.contains(&r.id)
+            })
+            .and_then(|r| {
+                Some(Last {
+                    at: reading_at(r, off),
+                    value: r.fields.get("value")?.as_f64()?,
+                    id: Some(r.id),
+                })
+            })
+    });
+    let is = |f: &Value, k: &str, v: &str| f.get(k).and_then(Value::as_str) == Some(v);
+    let pending = batch
+        .iter()
+        .filter(|f| is(f, "asset", asset) && is(f, "meter", meter))
+        .filter_map(|f| {
+            Some(Last {
+                at: f
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .and_then(|s| when_ms_in(s, off))
+                    .unwrap_or(ctx.now),
+                value: f.get("value")?.as_f64()?,
+                id: None,
+            })
+        });
+    // max_by_key keeps the last of equals
+    stored.into_iter().chain(pending).max_by_key(|l| l.at)
+}
+
 fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = alias_to_asset(op, true)
+    let o = typed_ids(ctx, alias_to_asset(op, true), &["asset", "corrects"])
         .as_object()
         .cloned()
         .unwrap_or_default();
@@ -418,33 +517,43 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if mkind == "counter"
         && o.get("reset") != Some(&json!(true))
         && !o.contains_key("corrects")
-        && let Some(a) = a.live()
         && let Some(new) = v.as_f64()
     {
-        let off = crate::computed::utc();
+        // FT-1587: a bare date is the start of that day at home (F-013)
+        let off = ctx.schema.home_zone(READING).unwrap_or_else(utc);
         let new_at = o
             .get("at")
             .and_then(Value::as_str)
-            .and_then(|s| crate::computed::when_ms_in(s, &off))
+            .and_then(|s| when_ms_in(s, &off))
             .unwrap_or(ctx.now);
-        if let Some(last) = crate::computed::latest(ctx.view, a.id, meter, &off)
-            && let Some(old) = last.fields.get("value").and_then(Value::as_f64)
-            && new < old
-            && new_at >= crate::computed::reading_at(last, &off)
+        if let Some(last) = last_reading(ctx, a.live, asset, meter, &off)
+            && new < last.value
+            && new_at >= last.at
         {
+            let old = last.value;
+            let (from, wrong) = match last.id {
+                Some(id) => {
+                    let id = display(id);
+                    (
+                        id.clone(),
+                        format!("if {id} was wrong, send corrects: \"{id}\""),
+                    )
+                }
+                None => (
+                    "an earlier op in this plan".to_owned(),
+                    "if that one was wrong, leave it out".to_owned(),
+                ),
+            };
             return Err(vec![
                 Problem::new(
                     format!("{path}/value"),
                     "invalid_argument",
                     format!(
-                        "{asset} {meter} is a counter: it goes from {old} ({}) down to {new}, and a counter only goes up",
-                        display(last.id)
+                        "{asset} {meter} is a counter: it goes from {old} ({from}) down to {new}, and a counter only goes up"
                     ),
                 )
                 .fix(format!(
-                    "if the counter was reset, send reset: true; if {} was wrong, send corrects: \"{}\"",
-                    display(last.id),
-                    display(last.id)
+                    "if the counter was reset, send reset: true; {wrong}"
                 )),
             ]);
         }
@@ -472,10 +581,14 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 
 fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = alias_to_asset(op, false)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let o = typed_ids(
+        ctx,
+        alias_to_asset(op, false),
+        &["asset", "place", "corrects"],
+    )
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[
@@ -529,10 +642,14 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 
 fn record_location(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
-    let o = alias_to_asset(op, false)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let o = typed_ids(
+        ctx,
+        alias_to_asset(op, false),
+        &["asset", "place", "corrects"],
+    )
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
     let mut errs = only_keys(
         &o,
         &[
@@ -603,7 +720,7 @@ fn asset_of<'v>(ctx: &OpCtx<'v>, o: &Map<String, Value>) -> Result<&'v ItemState
 }
 
 fn assess(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
-    let op = &alias_asset(op, false);
+    let op = &typed_ids(ctx, alias_asset(op, false), &["id"]);
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
@@ -640,7 +757,7 @@ fn assess(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 }
 
 fn set_confirm(ctx: &OpCtx<'_>, op: &Value, to: &str) -> Result<Value, Vec<Problem>> {
-    let op = &alias_asset(op, false);
+    let op = &typed_ids(ctx, alias_asset(op, false), &["id"]);
     let o = op.as_object().cloned().unwrap_or_default();
     let errs = only_keys(&o, &["op", "kind", "id", "expected_version"], ctx.path);
     if !errs.is_empty() {

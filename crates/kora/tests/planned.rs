@@ -21,13 +21,16 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Tmp {
+        // tests start together, and a Mac's clock counts whole microseconds
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "kora-planned-{tag}-{}-{}",
+            "kora-planned-{tag}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         Tmp(p)
@@ -119,6 +122,8 @@ fn hb(
         uptime_s: 100,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: BTreeMap::new(),
         units,
     }
@@ -362,4 +367,33 @@ fn a_reboot_from_the_device_tool_holds_the_silence_then_plans_it() {
     assert_eq!(silence_plans(&kora), 0, "held while it reboots");
     kora.tick(T0 + 11 * MIN, None);
     assert_eq!(silence_plans(&kora), 1, "still silent at the end: planned");
+}
+
+// ---------- FT-1435: the updater ends its window when the work is over ----------
+
+#[test]
+fn a_window_ended_early_stops_holding_the_silence() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 25 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    assert_eq!(silence_plans(&kora), 0, "held while the work goes on");
+    // the work is over: the same file, ending sooner
+    let w = window_for("DV-13", "update", T0, T0 + 7 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 6 * MIN, None);
+    assert_eq!(silence_plans(&kora), 0, "still settling");
+    kora.tick(T0 + 8 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "not 25 minutes after the start");
+    kora.tick(T0 + 26 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "once");
+}
+
+#[test]
+fn a_stale_window_from_an_old_run_changes_nothing() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0 - 40 * MIN, T0 - 15 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    assert_eq!(silence_plans(&kora), 1, "planned on the normal schedule");
 }

@@ -18,7 +18,7 @@ Notifications is the one place that lists what waits on you. The bell at the bot
 - **Open a row.** A power change opens the approval page. A ticket opens its page. ARCADE and device rows open Home.
 - **Read the count.** The bubble counts every waiting thing, including tickets the list does not show.
 
-With nothing waiting it says "Nothing waiting." Only real readings make rows.
+With nothing waiting it says "Nothing waiting." Before the first answer it says "Checking." Only real readings make rows.
 
 ## Example
 
@@ -26,10 +26,10 @@ The bubble says 3. You press the bell and see "Set Inverter A charge current to 
 
 ## When something goes wrong
 
-**Offline or the server is down:** the list shows the last readings it has, and a part it never read adds no row. With nothing read it says "Nothing waiting." That is not proof that nothing waits, so check again when you are back online.
+**Offline or the server is down:** the list shows the last readings it has, and a part it never read adds no row. If the last look failed and there is no row, it says "Could not check. Something may be waiting.", so look again when you are back online.
 
 ## See also
 
 - [Approve](../web-screen/approve.md): say yes or no to a power change
 - [Work](../web-screen/work.md): everything waiting on you, with the rest of the work
-- [Home](../web-screen/home.md): ARCADE and device health
+- [Home](../web-screen/home.md): ARCADE health, the Devices line and the names of watched addresses that are down

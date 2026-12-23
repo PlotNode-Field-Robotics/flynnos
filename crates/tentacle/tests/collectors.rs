@@ -518,7 +518,6 @@ fn proc_and_sys_metrics() {
         fixture("sys"),
         std::time::Duration::from_secs(60),
         std::time::Duration::from_secs(300),
-        90.0,
         85.0,
     );
     let e = m.system_sample("DV-0", 1);
@@ -1360,7 +1359,7 @@ fn mac_metrics_events_sample_and_report_edges() {
         therm: mac_metrics::parse_therm(&text("mac_therm_limited.txt")),
         disks: vec![("/System/Volumes/Data".into(), full)],
     };
-    let mut m = mac_metrics::MacMetrics::new(std::time::Duration::from_secs(60), vec![], 90.0);
+    let mut m = mac_metrics::MacMetrics::new(std::time::Duration::from_secs(60), vec![]);
     let t0 = 1_797_000_600_000;
     let mut out = Vec::new();
     m.events("DV-0", t0, &r, &mut out);
@@ -1396,9 +1395,8 @@ fn mac_metrics_events_sample_and_report_edges() {
         "{msgs:?}"
     );
     assert!(
-        msgs.iter()
-            .any(|m| m.starts_with("disk /System/Volumes/Data is 97% full")),
-        "{msgs:?}"
+        !msgs.iter().any(|m| m.contains("% full")),
+        "the pipeline judges a full disk, not the collector: {msgs:?}"
     );
     // The same readings a minute later: samples only, no repeats.
     let mut again = Vec::new();
@@ -1430,7 +1428,7 @@ fn mac_metrics_events_sample_and_report_edges() {
         .iter()
         .filter(|e| e.severity == Severity::Notice)
         .count();
-    assert_eq!(notices, 3, "{back:?}");
+    assert_eq!(notices, 2, "{back:?}");
 }
 
 #[test]

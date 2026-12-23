@@ -436,25 +436,6 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_s = 600               # 60..=86400
 # state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
 
-# Publish live CI to Home Assistant over MQTT: per watched repository the queue
-# depth, the running jobs (name and runner label), and each workflow's colour
-# on main, from PERISCOPE's saved state (off while enabled is false). Only
-# measured values, retained, with an availability topic that goes offline when
-# the data is stale. Read-only. The password is never written here:
-# password_file names a file that holds it, owned by the service user
-# (flynnos) and mode 0600.
-# [ci_mqtt]
-# enabled = false
-# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
-# port = 1883
-# username = \"flynnos-ci\"
-# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
-# topic_prefix = \"flynnos/ci\"
-# discovery_prefix = \"homeassistant\"
-# interval_s = 60                   # 15..=3600
-# stale_after_s = 600               # 60..=86400
-# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
-
 # Notifications (F-063.5). The iPhone is told through Home Assistant's
 # Companion app: FlynnOS fires its HA alert event and one HA automation calls
 # this notify service. The service name is whatever Home Assistant calls the
@@ -547,8 +528,11 @@ pub struct Config {
     pub up: flynnos_devices::health::UpConfig,
     /// `[[target]]` over the built-in (switched off) examples: what "Up" checks.
     pub targets: Vec<flynnos_devices::health::TargetConfig>,
-    /// `[ssh]`: how this box reaches devices over ssh (the CA's certs).
+    /// `[ssh]`: where keys may be used from and what the unit may reach.
     pub ssh: SshSettings,
+    /// Keys this file still sets that no longer do anything
+    /// ([`RETIRED_SSH_KEYS`]): the service warns about them once at start.
+    pub retired_keys: Vec<String>,
     /// `[ha_export]`: the Home Assistant status publisher. Off by default.
     pub ha_export: flynnos_ha_export::HaExport,
     /// `[ci_mqtt]`: live CI (from PERISCOPE) to Home Assistant over MQTT.
@@ -572,18 +556,20 @@ pub struct Config {
     pub custody: Custody,
 }
 
-/// `[ssh]`. Paths default under `<data dir>/secrets/`.
+/// `[ssh]` keys of the removed certificate path (FT-1723). A file that still
+/// sets them is read, whatever their value, so an old file never stops the
+/// service.
+pub const RETIRED_SSH_KEYS: &[&str] = &[
+    "source_address",
+    "known_hosts",
+    "run_dir",
+    "ops_command",
+    "logs_command",
+];
+
+/// `[ssh]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SshSettings {
-    /// This box's address(es) as the devices see it, comma separated: put in
-    /// every cert as `source-address`, so a stolen cert works from nowhere else.
-    pub source_address: Option<String>,
-    pub known_hosts: Option<PathBuf>,
-    /// A private directory for connection sockets (keep the path short).
-    pub run_dir: Option<PathBuf>,
-    /// What a device runs for `-ops` and `-logs` certs.
-    pub ops_command: Option<String>,
-    pub logs_command: Option<String>,
     /// Extra addresses or CIDRs the service may reach (`IPAddressAllow=`),
     /// for devices named by host name. IP-literal hosts are added by
     /// themselves.
@@ -612,6 +598,7 @@ impl Default for Config {
             up: flynnos_devices::health::UpConfig::default(),
             targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
+            retired_keys: Vec::new(),
             ha_export: flynnos_ha_export::HaExport::default(),
             ci_mqtt: flynnos_ha_export::CiMqtt::default(),
             ha_read: flynnos_ha_read::HaRead::default(),
@@ -1257,26 +1244,9 @@ impl Config {
         }
 
         let mut ssh = section(&mut root, "ssh")?;
-        for (key, slot) in [
-            ("source_address", &mut c.ssh.source_address),
-            ("ops_command", &mut c.ssh.ops_command),
-            ("logs_command", &mut c.ssh.logs_command),
-        ] {
-            *slot = string(&mut ssh, key, &format!("ssh.{key}"))?;
-            if slot.as_deref().is_some_and(str::is_empty) {
-                return Err(invalid(&format!("ssh.{key}"), "not empty"));
-            }
-        }
-        for (key, slot) in [
-            ("known_hosts", &mut c.ssh.known_hosts),
-            ("run_dir", &mut c.ssh.run_dir),
-        ] {
-            if let Some(d) = string(&mut ssh, key, &format!("ssh.{key}"))? {
-                let p = PathBuf::from(d);
-                if !p.is_absolute() {
-                    return Err(invalid(&format!("ssh.{key}"), "an absolute path"));
-                }
-                *slot = Some(p);
+        for key in RETIRED_SSH_KEYS {
+            if ssh.remove(*key).is_some() {
+                c.retired_keys.push(format!("ssh.{key}"));
             }
         }
         if let Some(list) = strings(&mut ssh, "allow_addresses", "ssh.allow_addresses")? {
@@ -1971,31 +1941,49 @@ verify_on_start = false
         assert!(!c.verify_on_start);
     }
 
+    /// FT-1472: a section pasted twice makes a file that will not load once
+    /// both are uncommented.
     #[test]
-    fn the_ssh_table() {
+    fn the_template_has_each_section_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for line in TEMPLATE.lines() {
+            let line = line.strip_prefix("# ").unwrap_or(line);
+            let header = line.split_whitespace().next().unwrap_or("");
+            // `[[list]]` entries repeat by design
+            if header.starts_with('[') && !header.starts_with("[[") && header.ends_with(']') {
+                assert!(seen.insert(header.to_string()), "{header} is there twice");
+            }
+        }
+        assert!(seen.contains("[health]") && seen.contains("[ci_mqtt]"));
+    }
+
+    #[test]
+    fn old_certificate_keys_in_ssh_are_ignored_and_a_wrong_key_is_not() {
         let c = Config::parse(
-            "[ssh]\nsource_address = \"192.0.2.10,2001:db8::/64\"\nrun_dir = \"/var/lib/flynnos/ssh-run\"\nknown_hosts = \"/etc/flynnos/known_hosts\"",
+            "[ssh]\nsource_address = \"192.0.2.10\"\nknown_hosts = \"/etc/flynnos/known_hosts\"\nrun_dir = \"x\"\nops_command = \"\"\nlogs_command = 1\nallow_addresses = [\"192.0.2.0/24\"]",
         )
         .unwrap();
+        // the keys beside them still count
+        assert_eq!(c.ssh.allow_addresses, ["192.0.2.0/24"]);
         assert_eq!(
-            c.ssh.source_address.as_deref(),
-            Some("192.0.2.10,2001:db8::/64")
+            c.retired_keys,
+            [
+                "ssh.source_address",
+                "ssh.known_hosts",
+                "ssh.run_dir",
+                "ssh.ops_command",
+                "ssh.logs_command"
+            ]
         );
+        assert!(Config::parse("").unwrap().retired_keys.is_empty());
+        for k in RETIRED_SSH_KEYS {
+            assert!(
+                KEYS.iter().all(|(n, _)| *n != format!("ssh.{k}")),
+                "{k} is retired but still documented"
+            );
+        }
         assert_eq!(
-            c.ssh.run_dir,
-            Some(PathBuf::from("/var/lib/flynnos/ssh-run"))
-        );
-        let err = |t: &str| Config::parse(t).unwrap_err();
-        assert_eq!(
-            err("[ssh]\nrun_dir = \"x\""),
-            invalid("ssh.run_dir", "an absolute path")
-        );
-        assert_eq!(
-            err("[ssh]\nsource_address = \"\""),
-            invalid("ssh.source_address", "not empty")
-        );
-        assert_eq!(
-            err("[ssh]\nkey = 1"),
+            Config::parse("[ssh]\nkey = 1").unwrap_err(),
             ConfigError::Unknown("ssh.key".into())
         );
     }

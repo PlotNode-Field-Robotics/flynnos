@@ -42,7 +42,7 @@
 set -euo pipefail
 
 # Pinned: equal to crates/tentacle/Cargo.toml's version (a test checks it).
-VERSION=0.3.41
+VERSION=0.3.47
 REPO=PlotNode-Field-Robotics/flynnos
 WORKFLOW=.github/workflows/tentacle-release.yml
 
@@ -236,6 +236,14 @@ if [ "$pikvm" -eq 1 ]; then
   install -m 0644 "$dropin_src" "$UNIT_DIR/tentacle.service.d/pikvm.conf"
   install -d -m 0755 /etc/sysusers.d
   install -m 0644 "$sysusers_src" /etc/sysusers.d/tentacle.conf
+fi
+
+# FT-1377: a hand-made SMART drop-in left 0600 makes systemd warn "marked
+# world-inaccessible" at every reload. It holds only groups and capabilities
+# (tentacle-smart.conf), no secret: systemd's usual mode.
+smart_dropin=$UNIT_DIR/tentacle.service.d/smart.conf
+if [ -f "$smart_dropin" ] && [ ! -L "$smart_dropin" ]; then
+  chmod 0644 "$smart_dropin"
 fi
 
 # ---- 4. The tentacle user. ----

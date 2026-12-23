@@ -101,10 +101,62 @@ pub fn log(level: Level, msg: &str, fields: &[(&str, &str)]) {
     if let Some(bus) = TOWER.get() {
         bus.log("flynnos", tower_level(level), msg, fields);
     }
-    let (max, format, zone) = settings();
-    if level > max {
-        return;
+    if level <= settings().0 {
+        to_stderr(level, msg, fields);
     }
+}
+
+/// Places of the in-memory feed that the remote door's request noise may
+/// hold (FT-1713).
+const NOISE_PLACES: usize = 1000;
+
+/// The service's I/O TOWER bus. Anyone on the internet can write to the
+/// remote door's noise source, from as many addresses as they have, so it
+/// gets a share of the ring of its own: a flood never scrolls out a wrong
+/// PIN or a revoked grant.
+pub fn service_bus(clock: Arc<dyn iotower::Clock>) -> iotower::LogBus {
+    let noise = flynnos_mcp::remote::NOISE_SOURCE.to_string();
+    let cfg = iotower::Config {
+        source_caps: [(noise, NOISE_PLACES)].into(),
+        ..Default::default()
+    };
+    iotower::LogBus::new(cfg, clock).with_persist(Arc::new(AuthRecord))
+}
+
+/// Keeps the remote door's security record past a restart (FT-1511): the
+/// warnings and errors of source `flynnos.auth` are also written to stderr,
+/// which the journal (or launchd's log file) keeps. The configured log level
+/// does not hide them. Other sources, the door's request noise included, are
+/// not copied.
+pub struct AuthRecord;
+
+impl iotower::Persist for AuthRecord {
+    fn persist(&self, e: &iotower::Entry) {
+        if let Some((level, fields)) = auth_record(e) {
+            to_stderr(level, &e.message, &fields);
+        }
+    }
+}
+
+/// The level and fields [`AuthRecord`] writes for `e`; `None` when it is not
+/// part of the record. Pure.
+fn auth_record(e: &iotower::Entry) -> Option<(Level, Vec<(&str, &str)>)> {
+    if e.source.as_str() != flynnos_mcp::remote::AUDIT_SOURCE {
+        return None;
+    }
+    let level = match e.level {
+        iotower::Level::Error => Level::Error,
+        iotower::Level::Warn => Level::Warn,
+        _ => return None,
+    };
+    let mut fields = vec![("log", e.source.as_str())];
+    fields.extend(e.fields.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    Some((level, fields))
+}
+
+/// Write one event to stderr only, whatever the configured level.
+fn to_stderr(level: Level, msg: &str, fields: &[(&str, &str)]) {
+    let (_, format, zone) = settings();
     let ms = now_ms();
     let line = format_line(
         format,
@@ -301,6 +353,77 @@ mod tests {
             &[("a", "b c"), ("n", "1")],
         );
         assert_eq!(l, "L INFO  up a=\"b c\" n=1");
+    }
+
+    #[test]
+    fn the_auth_record_is_kept_and_request_noise_is_not() {
+        use flynnos_mcp::remote::{AUDIT_SOURCE, NOISE_SOURCE};
+        let bus = iotower::LogBus::system();
+        let fields = [("grant", "g-1"), ("source", "198.51.100.7")];
+        bus.log(
+            AUDIT_SOURCE,
+            iotower::Level::Error,
+            "grant.approved",
+            &fields,
+        );
+        bus.log(
+            AUDIT_SOURCE,
+            iotower::Level::Info,
+            "token.refreshed",
+            &fields,
+        );
+        bus.log(
+            NOISE_SOURCE,
+            iotower::Level::Warn,
+            "authorize.rejected",
+            &fields,
+        );
+        bus.log("flynnos", iotower::Level::Error, "other", &fields);
+        let t = bus.tail(&iotower::Filter::default(), None, 10);
+        assert_eq!(t.entries.len(), 4);
+        let kept: Vec<String> = t
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let (level, f) = auth_record(e)?;
+                Some(format_line(Format::Json, &stamp(), level, &e.message, &f))
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                r#"{"ts":"U","offset":"-07:00","level":"error","msg":"grant.approved","log":"flynnos.auth","grant":"g-1","source":"198.51.100.7"}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_noise_flood_from_many_addresses_leaves_a_wrong_pin_in_the_feed() {
+        use flynnos_mcp::remote::{AUDIT_SOURCE, NOISE_SOURCE};
+        let clock = Arc::new(iotower::ManualClock::new(0));
+        let bus = service_bus(clock.clone());
+        bus.log(AUDIT_SOURCE, iotower::Level::Warn, "pin.wrong", &[]);
+        bus.log(AUDIT_SOURCE, iotower::Level::Warn, "grant.revoked", &[]);
+        // more lines than the whole ring holds, slow enough that the
+        // source's rate limit lets every one in
+        for i in 0..6000 {
+            clock.advance(100);
+            let source = format!("192.0.2.{}", i % 250);
+            bus.log(
+                NOISE_SOURCE,
+                iotower::Level::Warn,
+                "authorize.rejected",
+                &[("source", &source)],
+            );
+        }
+        // only the noise lines say "rejected"; the oldest two are the record
+        let t = bus.tail(&iotower::Filter::default(), Some(0), 2);
+        let first: Vec<&str> = t.entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(first, ["pin.wrong", "grant.revoked"]);
+        assert_eq!(
+            bus.count(&iotower::Filter::default(), None),
+            NOISE_PLACES + 2
+        );
     }
 
     #[test]

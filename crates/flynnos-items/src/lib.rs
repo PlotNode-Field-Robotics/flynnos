@@ -22,6 +22,7 @@ pub mod rec;
 pub mod receipt;
 pub mod registry;
 pub mod schema;
+pub mod size;
 pub mod store;
 
 /// The tag a Portal hand-off (Hand to Claude, the drop box) carries. Only a

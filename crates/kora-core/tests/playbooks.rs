@@ -322,6 +322,27 @@ case!(
     }
     .to_event(DEV, T0)
 );
+case!(
+    disk_full,
+    ev(Source::Metrics, "disk / is 91% full")
+        .with_field("condition", "disk_full")
+        .with_field("subject", "/")
+        .with_field("state", "over")
+);
+case!(
+    memory_short,
+    ev(Source::Metrics, "memory short: 95% in use")
+        .with_field("condition", "memory_short")
+        .with_field("subject", "memory")
+        .with_field("state", "over")
+);
+case!(
+    timers_unread,
+    ev(Source::Metrics, "cannot read the timers")
+        .with_field("condition", "timers_unread")
+        .with_field("subject", "timers")
+        .with_field("state", "over")
+);
 // Updates.
 case!(
     security_updates_waiting,
@@ -1069,6 +1090,9 @@ const CASES: &[&str] = &[
     "container_died",
     "timer_missed",
     "backup_silent",
+    "disk_full",
+    "memory_short",
+    "timers_unread",
     "security_updates_waiting",
     "reboot_needed",
     "dpkg_interrupted",
@@ -1862,6 +1886,13 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
             "backup_silent",
             backup_silent::event(),
             backup_silent::roles(),
+        ),
+        ("disk_full", disk_full::event(), disk_full::roles()),
+        ("memory_short", memory_short::event(), memory_short::roles()),
+        (
+            "timers_unread",
+            timers_unread::event(),
+            timers_unread::roles(),
         ),
         (
             "security_updates_waiting",

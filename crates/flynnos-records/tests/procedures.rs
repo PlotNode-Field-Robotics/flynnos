@@ -9,10 +9,12 @@ use flynnos_items::canon::sha256_hex;
 use flynnos_items::store::{BlobIn, CounterRng};
 use flynnos_records::procedure::{self, Miss};
 use flynnos_tron::clu;
+use flynnos_tron::interim::BEFORE_PLANNER;
 use flynnos_tron::{
     ApplyErr, Done, OwnerProof, OwnerVerifier, Plugins, Principal, Tron, TronConfig,
 };
 use serde_json::{Value, json};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -897,4 +899,46 @@ fn the_brief_names_the_procedure_for_the_focus_work() {
     assert_eq!(names(build), vec!["work-ticket"]);
     assert_eq!(names(task), vec!["power-change"]);
     assert!(names(chore).is_empty());
+}
+
+#[test]
+fn an_edit_outside_the_digest_after_the_confirm_read_is_refused_at_apply() {
+    // the edit lands inside the plan (after the confirm handler read the
+    // record, before the planner reads), or between plan and apply
+    for inside_plan in [true, false] {
+        let t = Rc::new(boot());
+        let p = propose(&t, "work-ticket", "", json!(["build"]));
+        let who = owner(&t);
+        let digest = field(&t, &p, "digest");
+        let confirm = json!([{"op":"confirm","id":p,"digest":digest}]);
+        // tags are not in the digest, and confirm does not write them
+        let edit = {
+            let (t, p) = (t.clone(), p.clone());
+            move || {
+                let set = json!({"tags":["later"]});
+                ok(run(&t, &agent(), json!([upd(&t, &p, set)])));
+            }
+        };
+        let plan = if inside_plan {
+            BEFORE_PLANNER.set(Some(Box::new(edit)));
+            t.plan(&who, &confirm, None).expect("the confirm plans")
+        } else {
+            let plan = t.plan(&who, &confirm, None).expect("the confirm plans");
+            edit();
+            plan
+        };
+        assert_eq!(field(&t, &p, "tags"), json!(["later"]));
+        assert_eq!(field(&t, &p, "digest"), digest);
+        let after_edit = ver(&t, &p);
+        let e = match t.apply(&who, plan.n, &key()) {
+            Ok(_) => panic!("confirmed a record nobody read ({inside_plan})"),
+            Err(e) => fail(e),
+        };
+        assert!(e.contains("conflict"), "{e}");
+        assert!(e.contains("changed since it was read"), "{e}");
+        // nothing was written
+        assert_eq!(ver(&t, &p), after_edit);
+        assert_eq!(field(&t, &p, "state"), json!("proposed"));
+        assert_eq!(field(&t, &p, "confirmed_hash"), Value::Null);
+    }
 }

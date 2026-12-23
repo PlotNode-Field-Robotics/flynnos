@@ -60,9 +60,11 @@ enabled = true
 
 Value: address, default 127.0.0.1:7870
 
-The address and port of the health page, such as `127.0.0.1:7870`, which is the default. A request for `/health` answers with one line of JSON: whether the service is `ok` or still `starting`, its version, how long it has been up, how many records it holds, the newest record number and the state of the signed card. If the Portal certificate watch is on, it also says how many days the certificate has left. The page changes nothing.
+The address and port of the health page, such as `127.0.0.1:7870`, which is the default. A request for `/health` answers with one line of JSON: whether the service is `ok`, still `starting` or `read_only` (it takes no writes, and a `reason` says why), its version, how long it has been up, how many records it holds, the newest record number and the state of the signed card. If the Portal certificate watch is on, it also says how many days the certificate has left. The page changes nothing.
 
 Keep it on `127.0.0.1`. If you give an address that is not on this machine, the service still starts but logs a warning, because anyone who can reach it can read it. If the address is already in use or not valid, the service does not start. `/system` on the same port shows the machine's status, and answers only when both the listener and the caller are on this machine.
+
+A caller on this machine must also ask for it by a local name: `localhost`, or a loopback address such as `127.0.0.1` or `[::1]`, with any port. Any other name is refused (421), so a web page cannot point its own name at this machine and read it. A request that names no host is answered. If your own script calls the page by the machine's name over loopback, change it to `localhost`.
 
 ```toml
 [health]
@@ -108,6 +110,6 @@ time_zone = "Europe/Berlin"
 
 - [flynnosd.store](../settings/flynnosd.store.md): how the history is written, checked and signed
 - [flynnosd.portal](../settings/flynnosd.portal.md): the Portal part
-- [flynnosd.ssh](../settings/flynnosd.ssh.md): the SSH doors to other machines
+- [flynnosd.ssh](../settings/flynnosd.ssh.md): the addresses the service may reach and where SSH keys may be used from
 - [flynnosd.device](../settings/flynnosd.device.md): the devices this service looks after
 - [flynnos](../settings/flynnos.md): the single file that makes all of these

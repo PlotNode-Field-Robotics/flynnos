@@ -233,7 +233,7 @@ pub struct McpFlynn {
     agent: String,
     /// Where planned work is registered for Kora (FT-1367): the
     /// updater's own `planned/` folder, which she reads. `None`: not registered.
-    planned_dir: Option<PathBuf>,
+    planned: Option<PlannedFiles>,
 }
 
 /// Why a tool call did not give data.
@@ -292,7 +292,7 @@ impl McpFlynn {
             id: 0,
             epic: epic.into(),
             agent: agent.into(),
-            planned_dir: None,
+            planned: None,
         };
         f.rpc(
             "initialize",
@@ -307,7 +307,7 @@ impl McpFlynn {
 
     /// Register planned work in Kora's folder (FT-1367).
     pub fn with_planned_dir(mut self, dir: Option<PathBuf>) -> McpFlynn {
-        self.planned_dir = dir;
+        self.planned = dir.map(PlannedFiles::new);
         self
     }
 
@@ -404,6 +404,55 @@ impl Drop for McpFlynn {
     }
 }
 
+/// How much of a job's output is asked for: the most the `device` tool gives.
+const OUTPUT_BYTES: u32 = 100_000;
+
+fn run_args(device: &str, cmd: &str, why: &str, limit_min: u32) -> Value {
+    json!({"do":"run","device":device,"command":cmd,"why":why,"wait_s":45,
+        "limit_min":limit_min,"max_bytes":OUTPUT_BYTES})
+}
+
+fn check_args(job: &str) -> Value {
+    json!({"do":"check","job":job,"wait_s":45,"max_bytes":OUTPUT_BYTES})
+}
+
+/// Wait for a job to end. A poll that fails says nothing about the job (it is
+/// detached and goes on), so it is asked again until the time limit; only an
+/// answer that cannot change ends the wait.
+fn follow(
+    mut j: Value,
+    mut check: impl FnMut(&str) -> Result<Value, ToolErr>,
+    late: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<Value, RunErr> {
+    let job = j["job"].as_str().unwrap_or("").to_owned();
+    while j["state"] == "running" {
+        if late() {
+            return Err(RunErr::Other(
+                "the command is still running past its limit".into(),
+            ));
+        }
+        match check(&job) {
+            Ok(next) => j = next,
+            Err(e) if e.trouble == "device_off" => return Err(RunErr::Off(e.message)),
+            Err(e)
+                if matches!(e.trouble.as_str(), "no_such_job" | "not_the_same_device")
+                    || e.message.starts_with("door closed")
+                    || e.message == "the door closed" =>
+            {
+                return Err(RunErr::Other(e.message));
+            }
+            Err(e) => {
+                if late() {
+                    return Err(RunErr::Other(e.message));
+                }
+                pause();
+            }
+        }
+    }
+    Ok(j)
+}
+
 fn job_out(j: &Value) -> Out {
     let exit = match j["state"].as_str() {
         Some("done") => j["exit"].as_i64().unwrap_or(-1) as i32,
@@ -420,6 +469,7 @@ fn job_out(j: &Value) -> Out {
         exit,
         stdout: j["output"]["stdout"].as_str().unwrap_or("").to_owned(),
         stderr,
+        cut: j["output"]["stdout_cut"].is_string(),
     }
 }
 
@@ -444,24 +494,70 @@ pub fn write_planned(dir: &Path, w: &kora_core::planned::Window) -> Result<(), S
     std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("planned work file: {e}"))
 }
 
-impl Flynn for McpFlynn {
-    fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
-        let Some(dir) = self.planned_dir.clone() else {
-            return;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+/// The planned-work windows this run opened, in the folder Kora reads.
+pub struct PlannedFiles {
+    dir: PathBuf,
+    open: Vec<kora_core::planned::Window>,
+}
+
+impl PlannedFiles {
+    pub fn new(dir: PathBuf) -> PlannedFiles {
+        PlannedFiles {
+            dir,
+            open: Vec::new(),
+        }
+    }
+
+    /// Work starts on a device: a window from `now_ms` for `minutes` (at most
+    /// 30). Best effort: a window that cannot be written is no window.
+    pub fn open(&mut self, device: &str, what: &str, units: &[&str], now_ms: i64, minutes: u32) {
         let w = kora_core::planned::Window {
             who: "fleet-updater".into(),
             what: what.into(),
-            device: dev.id.clone(),
+            device: device.into(),
             units: units.iter().map(|u| (*u).to_string()).collect(),
-            start_ms: now,
-            end_ms: now + i64::from(minutes.min(30)) * 60_000,
+            start_ms: now_ms,
+            end_ms: now_ms + i64::from(minutes.min(30)) * 60_000,
         };
-        // best effort: a window that cannot be written is no window
-        let _ = write_planned(&dir, &w);
+        if write_planned(&self.dir, &w).is_ok() {
+            self.open
+                .retain(|o| o.device != w.device || o.what != w.what);
+            self.open.push(w);
+        }
+    }
+
+    /// The work on a device is over (FT-1435): every window opened for it now
+    /// ends `settle_s` seconds after `now_ms`, or sooner if it already did.
+    pub fn over(&mut self, device: &str, now_ms: i64, settle_s: u32) {
+        let dir = &self.dir;
+        self.open.retain(|w| {
+            if w.device != device {
+                return true;
+            }
+            let mut w = w.clone();
+            w.end_ms = w.end_ms.min(now_ms + i64::from(settle_s) * 1000);
+            // best effort: what cannot be rewritten still ends by itself
+            let _ = write_planned(dir, &w);
+            false
+        });
+    }
+}
+
+fn unix_ms() -> i64 {
+    SystemClock.now_ms()
+}
+
+impl Flynn for McpFlynn {
+    fn planned(&mut self, dev: &Dev, what: &str, units: &[&str], minutes: u32) {
+        if let Some(p) = &mut self.planned {
+            p.open(&dev.id, what, units, unix_ms(), minutes);
+        }
+    }
+
+    fn planned_over(&mut self, dev: &Dev, settle_s: u32) {
+        if let Some(p) = &mut self.planned {
+            p.over(&dev.id, unix_ms(), settle_s);
+        }
     }
 
     fn devices(&mut self) -> Result<Vec<Dev>, String> {
@@ -485,34 +581,20 @@ impl Flynn for McpFlynn {
 
     fn run(&mut self, dev: &Dev, cmd: &str, why: &str, limit_min: u32) -> Result<Out, RunErr> {
         let start = Instant::now();
-        let first = self.tool(
-            "device",
-            json!({"do":"run","device":dev.id,"command":cmd,"why":why,"wait_s":45,"limit_min":limit_min}),
-            90,
-        );
-        let mut j = match first {
+        let first = self.tool("device", run_args(&dev.id, cmd, why, limit_min), 90);
+        let first = match first {
             Ok(j) => j,
             Err(e) if e.trouble == "device_off" => return Err(RunErr::Off(e.message)),
             Err(e) => return Err(RunErr::Other(e.message)),
         };
-        while j["state"] == "running" {
-            if start.elapsed() > Duration::from_secs(u64::from(limit_min) * 60 + 90) {
-                return Err(RunErr::Other(
-                    "the command is still running past its limit".into(),
-                ));
-            }
-            let job = j["job"].as_str().unwrap_or("").to_owned();
-            j = self
-                .tool("device", json!({"do":"check","job":job,"wait_s":45}), 90)
-                .map_err(|e| {
-                    if e.trouble == "device_off" {
-                        RunErr::Off(e.message)
-                    } else {
-                        RunErr::Other(e.message)
-                    }
-                })?;
-        }
-        Ok(job_out(&j))
+        let limit = Duration::from_secs(u64::from(limit_min) * 60 + 90);
+        follow(
+            first,
+            |job| self.tool("device", check_args(job), 90),
+            || start.elapsed() > limit,
+            || std::thread::sleep(Duration::from_secs(5)),
+        )
+        .map(|j| job_out(&j))
     }
 
     fn heartbeat(&mut self, dev_id: &str) -> Result<Option<Hb>, String> {
@@ -620,6 +702,73 @@ impl Flynn for McpFlynn {
 /// Where the work folder is made and cleaned.
 pub fn work_dir(base: &Path) -> PathBuf {
     base.join("work")
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    fn lost(trouble: &str) -> ToolErr {
+        ToolErr {
+            trouble: trouble.into(),
+            message: "synthetic".into(),
+        }
+    }
+
+    fn done() -> Value {
+        json!({"job":"J-1","state":"done","exit":0,"output":{"stdout":"ok"}})
+    }
+
+    fn running() -> Value {
+        json!({"job":"J-1","state":"running"})
+    }
+
+    #[test]
+    fn a_lost_poll_is_asked_again_about_the_same_job() {
+        let mut answers = vec![Ok(done()), Err(lost("connection_broke")), Err(lost(""))];
+        let mut asked = Vec::new();
+        let j = follow(
+            running(),
+            |job| {
+                asked.push(job.to_owned());
+                answers.pop().unwrap()
+            },
+            || false,
+            || {},
+        );
+        assert_eq!(job_out(&j.ok().unwrap()).exit, 0);
+        assert_eq!(asked, ["J-1", "J-1", "J-1"]);
+    }
+
+    #[test]
+    fn an_answer_that_cannot_change_ends_the_wait() {
+        let off = follow(running(), |_| Err(lost("device_off")), || false, || {});
+        assert!(matches!(off, Err(RunErr::Off(_))));
+        let mut n = 0;
+        let gone = follow(
+            running(),
+            |_| {
+                n += 1;
+                Err(lost("no_such_job"))
+            },
+            || false,
+            || {},
+        );
+        assert!(matches!(gone, Err(RunErr::Other(_))));
+        assert_eq!(n, 1);
+        let late = follow(running(), |_| Ok(running()), || true, || {});
+        assert!(matches!(late, Err(RunErr::Other(_))));
+    }
+
+    #[test]
+    fn the_whole_output_is_asked_for_and_a_cut_one_is_marked() {
+        assert_eq!(run_args("DV-1", "true", "w", 2)["max_bytes"], 100_000);
+        assert_eq!(check_args("J-1")["max_bytes"], 100_000);
+        assert!(!job_out(&done()).cut);
+        let mut j = done();
+        j["output"]["stdout_cut"] = json!("200000 bytes in all, only the last 100000 are here");
+        assert!(job_out(&j).cut);
+    }
 }
 
 #[cfg(test)]

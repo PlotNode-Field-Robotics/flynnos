@@ -6,16 +6,18 @@
 //! HTTP layer: a place to keep a fresh re-check between the request that made
 //! it and the request that uses it.
 //!
-//! Every method is blocking and quick (a small JSON file under the auth dir's
-//! lock, no network). The routes call them inline.
+//! Every method that reads or writes a store is blocking (a small JSON file
+//! under the auth dir's lock, a write with fsync, no network). An async caller
+//! runs it on the blocking pool, never on an async worker thread.
 //!
 //! Things a reviewer should check:
 //!
-//! 1. **Time.** `now` handed to the library never goes backwards: it is the
-//!    highest clock reading seen so far, so a wall-clock step back cannot make
-//!    a session or challenge older than it was, or revive an expired one
-//!    (FT-454; the stateless sign-in challenges keep their own high-water mark
-//!    as well).
+//! 1. **Time.** `now` handed to the library never goes backwards and never
+//!    stands still: it is the monotonic clock plus the largest lead the wall
+//!    clock has had over it. A wall-clock step back cannot revive an expired
+//!    session or challenge (FT-454; the stateless sign-in challenges keep
+//!    their own high-water mark as well), and after a forward jump that is
+//!    corrected everything still ages at the normal rate (FT-1516).
 //! 2. **Proofs.** A re-check ([`VerifiedAssertion`]) is not `Clone`. It is kept
 //!    here, one per session, and taken (removed) when a revoke or an add
 //!    passkey uses it, whether or not that step then succeeds. It is bound to
@@ -42,11 +44,15 @@ use flynnos_auth::{AuthDir, Rng};
 use flynnos_webauthn::{Issued, RelyingParty, VerifiedAssertion};
 use http::{HeaderMap, header};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 /// Milliseconds since the Unix epoch.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// Milliseconds since some fixed start; never goes back, whatever happens to
+/// the wall clock.
+type MonoClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// Where sign-in events are recorded: `(event, detail)`. Never given a secret.
 pub type Audit = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
@@ -60,6 +66,11 @@ pub fn system_clock() -> Clock {
     })
 }
 
+fn monotonic_clock() -> MonoClock {
+    let start = Instant::now();
+    Arc::new(move || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX))
+}
+
 /// The age past which no session lives, whatever its use (days). A suggestion
 /// for Flynn to confirm or change, not a decision: the idle limit alone lets a
 /// session that is used every month live forever.
@@ -67,6 +78,15 @@ pub const DEFAULT_ABSOLUTE_DAYS: u32 = 90;
 
 /// Re-checks kept at most this many at once (one per live session anyway).
 const MAX_PROOFS: usize = 64;
+
+/// Signed-out calls on the blocking pool at once; one more waits its turn.
+/// There is one owner, so real sign-ins need a handful, and the pool (512
+/// threads by default) keeps nearly all of itself for file reads and the
+/// session gate (FT-1790).
+pub(crate) const MAX_SIGNED_OUT_CALLS: usize = 16;
+
+/// How long a signed-out call waits for a slot before it is answered 503.
+const SIGNED_OUT_WAIT_MS: u64 = 25_000;
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -101,8 +121,14 @@ pub struct PortalAuth {
     rp: RelyingParty,
     pub(crate) rng: Arc<dyn Rng>,
     clock: Clock,
-    high: AtomicI64,
+    mono: MonoClock,
+    /// The largest lead of the wall clock over `mono` seen so far.
+    lead: AtomicI64,
     proofs: Mutex<HashMap<String, VerifiedAssertion>>,
+    /// Slots for signed-out calls on the blocking pool (FT-1790).
+    pub(crate) signed_out: Arc<tokio::sync::Semaphore>,
+    /// [`SIGNED_OUT_WAIT_MS`]; a test shortens it.
+    pub(crate) signed_out_wait_ms: AtomicU64,
     audit: Audit,
 }
 
@@ -129,8 +155,11 @@ impl PortalAuth {
             rp,
             rng,
             clock,
-            high: AtomicI64::new(i64::MIN),
+            mono: monotonic_clock(),
+            lead: AtomicI64::new(i64::MIN),
             proofs: Mutex::new(HashMap::new()),
+            signed_out: Arc::new(tokio::sync::Semaphore::new(MAX_SIGNED_OUT_CALLS)),
+            signed_out_wait_ms: AtomicU64::new(SIGNED_OUT_WAIT_MS),
             audit,
         }
     }
@@ -152,6 +181,13 @@ impl PortalAuth {
             system_clock(),
             audit,
         ))
+    }
+
+    /// Tests drive the monotonic clock too.
+    #[cfg(test)]
+    pub(crate) fn with_monotonic(mut self, mono: MonoClock) -> PortalAuth {
+        self.mono = mono;
+        self
     }
 
     /// The browser extension ids that may ask for a token (F-064.5). None
@@ -176,10 +212,14 @@ impl PortalAuth {
         &self.rp
     }
 
-    /// The time to hand the library: the highest reading so far.
+    /// The time to hand the library: at least the wall clock, never less than
+    /// an earlier answer, and always moving on with the monotonic clock.
     pub(crate) fn now(&self) -> i64 {
-        let t = (self.clock)();
-        self.high.fetch_max(t, Ordering::SeqCst).max(t)
+        let wall = (self.clock)();
+        let mono = (self.mono)();
+        let lead = wall.saturating_sub(mono);
+        let lead = self.lead.fetch_max(lead, Ordering::SeqCst).max(lead);
+        mono.saturating_add(lead)
     }
 
     pub(crate) fn note(&self, event: &str, detail: &str) {
@@ -415,7 +455,7 @@ impl PortalAuth {
         r
     }
 
-    /// The time the step-up checks use (the highest clock reading so far).
+    /// The time the step-up checks use (see [`PortalAuth::now`]).
     pub fn now_ms(&self) -> i64 {
         self.now()
     }

@@ -63,10 +63,19 @@ Each change is range-checked, sent, then confirmed by the unit's own next
 report. The result is in the log and in the **Last write** sensor. If the unit
 does not report the new value in `write_timeout_s`, the log says `MISMATCH`.
 One write at a time: a change sent while the previous one is still waiting
-for the unit is refused. **AC output off cuts power to whatever is plugged
+for the unit is refused, and so is any change while one of the unit's parts
+has not reported for 15 seconds. **AC output off cuts power to whatever is plugged
 into the AC sockets. Power off switches the whole unit off** (every output);
-it counts as confirmed when the unit drops the Wi-Fi link or goes silent, and
-you switch it back on by hand. Factory reset is deliberately not offered.
+it counts as confirmed only when the unit closes the link after the command was
+sent. If the Wi-Fi fails or the unit just goes silent, **Last write** says not
+confirmed: check the unit. You switch it back on by hand. Factory reset is deliberately not offered.
+
+## When one part stops reporting
+
+The inverter, the DC input, the battery manager and each battery report on their
+own. If one is not heard for 15 seconds its values become unknown while the rest
+stays live, and an extra battery that is gone no longer counts in Battery power
+or Problem.
 
 ## When the Wi-Fi drops
 

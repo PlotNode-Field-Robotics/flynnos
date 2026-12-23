@@ -14,7 +14,7 @@
   import NotesAbout from '../lib/NotesAbout.svelte';
   import { ApiFailure, Unconfirmed } from '../lib/api';
   import { PlanDiffers, sayError } from '../lib/auth';
-  import { approveDevice, deviceKind, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
+  import { approveDevice, deviceKind, devicesSummary, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
   import { ago } from '../lib/greeting';
   import { itemHref, navigateHref, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -99,12 +99,27 @@
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     done = null;
+    // opened from the tiles: that step is where closing goes back to
+    if (!openId) listStep = route.n;
     navigateHref(href(id), 'devices');
+  }
+
+  /** The history step that showed the tiles with nothing open, once a tile was pressed here. */
+  let listStep: number | null = null;
+
+  /**
+   * Back to the tiles. Going back in history (not a new step) keeps the
+   * browser's Back from reopening the device just closed. An address opened
+   * straight on a device has no such step behind it.
+   */
+  function closeDevice() {
+    if (listStep !== null && route.n > listStep) history.go(listStep - route.n);
+    else navigateHref('/devices', 'devices');
   }
 
   function back(e: MouseEvent) {
     e.preventDefault();
-    navigateHref('/devices', 'devices');
+    closeDevice();
   }
 
   type How = { word: string; key: 'up' | 'off' | 'checking' | 'unknown' };
@@ -189,7 +204,6 @@
   const screens = $derived(ready.filter((d) => d.reach === 'screen'));
   const upCount = $derived(machines.filter((d) => how(d).key === 'up').length);
   const offCount = $derived(machines.filter((d) => how(d).key === 'off').length);
-  const notKnown = $derived(machines.length - upCount - offCount);
   const shownMachines = $derived(show === 'all' ? machines : show === 'up' || show === 'off' ? machines.filter((d) => how(d).key === show) : []);
   const filters = $derived<{ key: Show; word: string; n: number }[]>([
     { key: 'all', word: 'All', n: data?.devices.length ?? 0 },
@@ -197,17 +211,7 @@
     { key: 'off', word: 'Off', n: offCount },
     { key: 'screens', word: 'Screens', n: screens.length },
   ]);
-  const summary = $derived(
-    [
-      `${upCount} up`,
-      `${offCount} off`,
-      notKnown ? `${notKnown} not known yet` : '',
-      `${screens.length} screen${screens.length === 1 ? '' : 's'}`,
-      waiting.length ? `${waiting.length} waiting` : '',
-    ]
-      .filter(Boolean)
-      .join(', '),
-  );
+  const summary = $derived(devicesSummary(data?.devices ?? []));
 
   /** What a waiting device says it is, in one line; none of it checked. */
   function says(w: WaitingDevice): string {
@@ -217,9 +221,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape' && open && !e.defaultPrevented) {
-      navigateHref('/devices', 'devices');
-    }
+    if (e.key === 'Escape' && open && !e.defaultPrevented) closeDevice();
   }
 
   const label = (d: Device) => (d.state === 'waiting' ? d.says_about_itself.name || d.id : d.name);

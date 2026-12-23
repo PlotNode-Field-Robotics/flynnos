@@ -19,18 +19,26 @@
 mod devices;
 pub mod reach;
 pub mod sent;
-pub use devices::{DeviceApplyErr, DeviceApplyOk, DevicePlanOut, StepResult};
+pub use devices::{DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, StepResult};
 
 use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
 use crate::principal::{Principal, Role};
 use flynnos_items::canon::hash_value;
-use flynnos_items::model::JournalRec;
-use flynnos_items::plan::{Planned, Presented, Refused};
+use flynnos_items::model::{JournalRec, View};
+use flynnos_items::plan::{Op, Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
 use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Test builds only: run once by the next `plan` on this thread, after the op
+// handlers and before the planner, to land a write in that window.
+#[cfg(feature = "conformance")]
+thread_local! {
+    pub static BEFORE_PLANNER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Text per op index (reasons, plugin op names).
 type ByOp = BTreeMap<usize, String>;
@@ -72,6 +80,8 @@ pub(crate) struct PlanRec {
     comments: Vec<(u64, String)>,
     comment_paths: Vec<String>,
     expires_ms: i64,
+    /// creation order ([`Interim::next_made`]), what a full table trims by
+    made: u64,
 }
 
 /// A request after caps, plugin ops and undo expansion.
@@ -181,6 +191,49 @@ fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes:
     planned.effects.is_empty() && comments == 0 && plugin_ops == 0 && undoes == 0
 }
 
+/// The owner's confirm of a rule, instruction or procedure, judged again
+/// under the writer lock: the record must still be at the version the confirm
+/// op names, not the one the planner read, which may already be newer. For a
+/// rule or instruction that is the version the owner typed; for a procedure
+/// it is the one read together with the digest check. The planner and the
+/// re-plan here merge a change to a field confirm does not write, and not
+/// every field is in the content hash (`goes_live`) or in a procedure's
+/// digest (`tags`), so the owner would confirm a record he did not read
+/// (FT-1786, FT-1797). It only ever refuses.
+fn confirm_still_as_read(view: &View, planned: &Planned, plugin_ops: &ByOp) -> Result<(), Failure> {
+    for (i, _) in plugin_ops.iter().filter(|(_, name)| *name == "confirm") {
+        let src = format!("/ops/{i}");
+        for so in planned.ops.iter().filter(|so| so.src == src) {
+            let Op::Update { id, expected, .. } = &so.op else {
+                continue;
+            };
+            let Some(it) = view.items.get(id) else {
+                continue;
+            };
+            if !["rule", "instruction", "procedure"].contains(&it.kind.as_str())
+                || *expected == Some(it.version)
+            {
+                continue;
+            }
+            let message = format!(
+                "{} changed since it was read: it is at v:{} now; nothing was confirmed",
+                flynnos_items::ids::display(*id),
+                it.version
+            );
+            return Err(Failure {
+                code: "conflict",
+                message: message.clone(),
+                problems: vec![
+                    Problem::new(format!("{src}/expected_version"), "conflict", message)
+                        .fix("read the record again, then confirm that version"),
+                ],
+                ..Default::default()
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The answer for a batch that was not committed because it changed
 /// nothing: no receipt, no records.
 fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
@@ -208,9 +261,18 @@ pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
     /// device plans (docs/design/devices.md), same numbering as `plans`
     device_plans: BTreeMap<u64, devices::DevicePlan>,
+    /// writing device plans that run now or ran, newest last, about
+    /// [`SPENT_KEPT`] of them: what a retry is told (FT-1502, FT-1507)
+    device_runs: std::collections::VecDeque<devices::DeviceRun>,
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
+    /// every plan number drawn since this process started, so that one is
+    /// never handed out again after its plan expired, was dropped or was
+    /// refused (FT-1792)
+    issued: BTreeSet<u64>,
+    /// plans made since this process started
+    made: u64,
     /// plans spent by an apply (plan number, agent, `applied` or the
     /// refusal code),
     /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
@@ -258,6 +320,13 @@ impl Interim {
         }
     }
 
+    /// The creation number of the next plan. Unlike its expiry, it does not
+    /// follow the wall clock.
+    fn next_made(&mut self) -> u64 {
+        self.made += 1;
+        self.made
+    }
+
     /// The digest of plan `n`, live or already applied.
     fn digest_of(&self, n: u64) -> Option<String> {
         self.plans
@@ -297,14 +366,18 @@ impl Interim {
 
     fn prune(&mut self, now: i64) {
         self.plans.retain(|_, p| p.expires_ms > now);
-        // at most 32 live plans per agent: drop the oldest
-        let mut per: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        // at most 32 live plans per agent: drop the oldest. Plan numbers are
+        // random and the clock can step back, so age is the creation number
+        let mut per: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         for (n, p) in &self.plans {
-            per.entry(p.who.agent().to_owned()).or_default().push(*n);
+            per.entry(p.who.agent().to_owned())
+                .or_default()
+                .push((p.made, *n));
         }
-        for (_, ns) in per {
+        for (_, mut ns) in per {
             if ns.len() > 32 {
-                for n in &ns[..ns.len() - 32] {
+                ns.sort_unstable();
+                for (_, n) in &ns[..ns.len() - 32] {
                     self.plans.remove(n);
                 }
             }
@@ -383,19 +456,16 @@ where
     }
 
     /// A fresh plan number: random (48 bits, never 0), so a plan id cannot be
-    /// guessed from another, and never one in use or already applied. Gives
+    /// guessed from another, and never one drawn before by this process or
+    /// already applied (the ledger keeps those across a restart). Gives
     /// up after [`PLAN_NUMBER_TRIES`] draws (a stuck or broken random source)
     /// instead of looping forever under the kernel's lock.
-    fn plan_number(&self, im: &Interim) -> Result<u64, Refused> {
+    fn plan_number(&self, im: &mut Interim) -> Result<u64, Refused> {
         for _ in 0..PLAN_NUMBER_TRIES {
             let mut raw = [0u8; 6];
             self.rng.fill(&mut raw);
             let n = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
-            if n != 0
-                && !im.plans.contains_key(&n)
-                && !im.device_plans.contains_key(&n)
-                && !im.applied.contains_key(&n)
-            {
+            if n != 0 && !im.applied.contains_key(&n) && im.issued.insert(n) {
                 return Ok(n);
             }
         }
@@ -951,6 +1021,7 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
+        let mut left = None;
         let Expanded {
             ops: expanded,
             reasons,
@@ -959,12 +1030,24 @@ where
             undos,
             comments,
             comment_paths,
-        } = self.expand(who, ops)?;
+        } = match self.expand(who, ops, &mut left) {
+            Ok(x) => x,
+            Err(r) => {
+                return Err(match left {
+                    Some(left) => self.with_planner_problems(r, who, presented.as_ref(), left),
+                    None => r,
+                });
+            }
+        };
         self.refuse_comment_marks(who, &comments, &comment_paths)
             .map_err(|f| Refused {
                 problems: f.problems,
                 ..Default::default()
             })?;
+        #[cfg(feature = "conformance")]
+        if let Some(write) = BEFORE_PLANNER.take() {
+            write();
+        }
         let mut planned = self
             .reader
             .plan_as(
@@ -972,6 +1055,7 @@ where
                 who.role() == Role::Owner,
                 presented.as_ref(),
                 &expanded,
+                comments.len(),
             )
             .map_err(|r| match &paths {
                 Some(m) => crate::undo::remap_refused(r, m),
@@ -1011,7 +1095,8 @@ where
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.prune(now);
-        let n = self.plan_number(&im)?;
+        let n = self.plan_number(&mut im)?;
+        let made = im.next_made();
         im.plans.insert(
             n,
             PlanRec {
@@ -1038,6 +1123,7 @@ where
                 comments,
                 comment_paths,
                 expires_ms: now + PLAN_TTL_MS,
+                made,
             },
         );
         Ok(PlanOut {
@@ -1199,6 +1285,7 @@ where
             &rec.comments,
             blob,
             |view, live, recs| {
+                confirm_still_as_read(view, &rec.planned, &rec.plugin_ops)?;
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {
@@ -1563,7 +1650,9 @@ where
             comments,
             comment_paths,
             ..
-        } = self.expand(who, ops).map_err(ApplyErr::Refused)?;
+        } = self
+            .expand(who, ops, &mut None)
+            .map_err(ApplyErr::Refused)?;
         self.refuse_comment_marks(who, &comments, &comment_paths)
             .map_err(|f| {
                 ApplyErr::Refused(Refused {
@@ -1640,6 +1729,7 @@ where
                 who.role() == Role::Owner,
                 presented.as_ref(),
                 &expanded,
+                comments.len(),
             )
             .map_err(|r| ApplyErr::Refused(back(r)))?;
         if let Some(m) = &paths {
@@ -1927,10 +2017,77 @@ where
         Ok(())
     }
 
+    /// FT-1644: an op refused before planning (a comment or note on a
+    /// `$handle`, a plugin op) must not hide what the planner finds in the
+    /// others. `left` is what would have been planned, and where each of
+    /// its ops sat in the request. A dry run: nothing is kept.
+    fn with_planner_problems(
+        &self,
+        mut r: Refused,
+        who: &Principal,
+        presented: Option<&Presented>,
+        (ops, paths): (Vec<Value>, Vec<String>),
+    ) -> Refused {
+        if ops.is_empty() {
+            return r;
+        }
+        // a plugin op still under its own name was refused above: the
+        // planner does not know it, and it may have written what a later
+        // op without a version counts on
+        let refused: Vec<bool> = ops
+            .iter()
+            .map(|o| {
+                o.get("op")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| self.plugins.is_op(n))
+            })
+            .collect();
+        let any_refused = refused.contains(&true);
+        let op_no = |path: &str| {
+            path.strip_prefix("/ops/")
+                .and_then(|p| p.split('/').next())
+                .and_then(|n| n.parse::<usize>().ok())
+        };
+        let Err(mut more) = self.reader.plan_as(
+            &who.actor(),
+            who.role() == Role::Owner,
+            presented,
+            &Value::Array(ops),
+            0,
+        ) else {
+            return r;
+        };
+        more.problems.retain(|p| {
+            !op_no(&p.path).is_some_and(|n| refused.get(n) == Some(&true))
+                && !(any_refused && p.code == "version_required")
+        });
+        more.conflicts
+            .retain(|c| !op_no(&c.path).is_some_and(|n| refused.get(n) == Some(&true)));
+        let mut more = crate::undo::remap_refused(more, &paths);
+        more.problems
+            .retain(|p| !r.problems.iter().any(|q| q.path == p.path));
+        r.problems.append(&mut more.problems);
+        r.conflicts.append(&mut more.conflicts);
+        // in op order (stable), and led by `conflict` only if all are
+        r.problems
+            .sort_by_key(|p| op_no(&p.path).unwrap_or(usize::MAX));
+        if r.problems.iter().any(|p| p.code != "conflict") {
+            r.lead = None;
+        }
+        r
+    }
+
     /// Caps and plugin ops, op by op, before the planner sees the batch.
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
-    fn expand(&self, who: &Principal, ops: &Value) -> Result<Expanded, Refused> {
+    /// A refusal of single ops also fills `left` with the ops that would
+    /// have been planned and their request paths.
+    fn expand(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        left: &mut Option<(Vec<Value>, Vec<String>)>,
+    ) -> Result<Expanded, Refused> {
         // a passkey step-up owner runs its few ops and nothing else (FT-466)
         if who.is_step_up() {
             let schema = &**self.plugins.schema();
@@ -2239,9 +2396,9 @@ where
                         && let Some(f) = fields
                             .iter()
                             .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
-                        // FT-959: meters added one after another to an item
-                        // this batch creates build on each other
-                        && !(id.starts_with('$') && f == "meter_defs")
+                        // FT-959, FT-1584: add_meter builds on the meters
+                        // earlier ops left, as updates of a `$handle` item do
+                        && !(f == "meter_defs" && (id.starts_with('$') || name == "add_meter"))
                     {
                         problems.push(
                             Problem::new(
@@ -2277,6 +2434,7 @@ where
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
                 .then_some("conflict");
+            *left = Some((out, paths));
             Err(Refused {
                 problems,
                 conflicts,

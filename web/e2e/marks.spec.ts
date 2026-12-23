@@ -270,6 +270,31 @@ test('a lost answer never makes a second mark', async ({ page }) => {
   await expect(body(page).locator('.mk.g')).toHaveCount(1);
 });
 
+test('a create that may have reached the server is sent unchanged after a reload', async ({ page }) => {
+  const s = await open(page);
+  s.marks.lose = 1;
+  let panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('first words');
+  await panel.getByLabel('Note on this page').blur();
+  // the server wrote it; the answer never came, and then the connection is gone
+  await expect.poll(() => s.marks.list.length).toBe(1);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Waiting for the connection');
+  s.marks.down = true;
+  await page.reload();
+  await expect(page.getByTestId('mark-star')).toBeVisible();
+  panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('second words');
+  await panel.getByLabel('Note on this page').blur();
+  // the later words are a change of their own: the create keeps the words its key was sent with
+  await expect.poll(() => queued(page).then((q) => q.map((e) => e.op))).toEqual(['create', 'update']);
+  expect((await queued(page))[0]).toMatchObject({ tried: true, fields: { note: 'first words' } });
+  s.marks.down = false;
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect(panel.getByTestId('mark-state')).toHaveText('Saved');
+  expect(s.marks.list).toHaveLength(1);
+  expect(s.marks.list[0]!.note).toBe('second words');
+});
+
 test('a note changed on two devices keeps what was typed and shows the other', async ({ page }) => {
   const s = await open(page, (st) => {
     markRow(st, { target: TARGET, style: 'note', quote: 'lantern near', note: 'first words' });
@@ -571,6 +596,93 @@ test('two tabs send a waiting change once', async ({ page }) => {
   // one request, not one from each tab
   expect(s.marks.sent).toBe(1);
   await other.close();
+});
+
+test('a tab with a pre-send copy does not change a create another tab has sent', async ({ page }) => {
+  const s = await open(page);
+  // the first tab's send waits for the queue lock, so the second tab loads the create unsent
+  await page.evaluate(
+    () =>
+      new Promise<void>((granted) => {
+        void navigator.locks.request('flynnos-marks-queue', () => new Promise<void>((release) => {
+          (window as unknown as { release: () => void }).release = release;
+          granted();
+        }));
+      }),
+  );
+  let answer = () => {};
+  const held = new Promise<void>((r) => (answer = r));
+  let asked = 0;
+  await page.route('**/api/v1/command', async (route) => {
+    asked += 1;
+    await held;
+    await route.fallback();
+  });
+  const first = await notes(page);
+  await first.getByLabel('Note on this page').fill('first words');
+  await first.getByLabel('Note on this page').blur();
+  await expect.poll(() => queued(page).then((q) => q.length)).toBe(1);
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await other.goto('/help?p=item-kind/demo_marks');
+  const second = await notes(other);
+  await expect(second.getByLabel('Note on this page')).toHaveValue('first words');
+  await page.evaluate(() => (window as unknown as { release: () => void }).release());
+  await expect.poll(() => asked).toBe(1);
+  await second.getByLabel('Note on this page').fill('second words');
+  await second.getByLabel('Note on this page').blur();
+  await expect.poll(() => queued(other).then((q) => q.map((e) => e.op))).toEqual(['create', 'update']);
+  answer();
+  // the create went out with its own words; the later words followed as a change
+  await expect.poll(() => stored(s)).toEqual(['page_note:second words']);
+  expect(s.marks.writes.map((w) => w.op)).toEqual(['create', 'update']);
+  await other.close();
+});
+
+test('a mark the device could not store is still sent', async ({ page }) => {
+  const s = await open(page);
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await other.goto('/help?p=item-kind/demo_marks');
+  await expect(other.getByTestId('mark-star')).toBeVisible();
+  // from here every write to the queue fails, as with no room left
+  await other.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+      const r = put.call(this, value, key);
+      if (this.name === 'queue') this.transaction.abort();
+      return r;
+    };
+  });
+  await mark(other, 'Use a mark', 'Yellow highlight');
+  await expect.poll(() => stored(s)).toEqual(['yellow:Use a mark']);
+  await expect(other.getByTestId('help-body').locator('.mk.y')).toHaveText('Use a mark');
+  await other.close();
+});
+
+test('a session that ended while the list is read drops no change', async ({ page }) => {
+  await open(page);
+  let reads = 0;
+  await page.route('**/api/v1/marks**', (route) => {
+    reads += 1;
+    return route.fulfill({ status: 401, json: { error: 'sign_in_required' } });
+  });
+  // a change to a mark this tab's list does not have yet, as another tab leaves it
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const open = indexedDB.open('flynn-marks');
+        open.onsuccess = () => {
+          const tx = open.result.transaction('queue', 'readwrite');
+          tx.objectStore('queue').put({ n: 1_800_000_000_000.5, key: 'portal-mark-late', op: 'update', id: 'MK-9', set: { style: 'green' }, state: 'waiting', why: null });
+          tx.oncomplete = () => resolve();
+        };
+      }),
+  );
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect.poll(() => reads).toBeGreaterThan(0);
+  await page.waitForTimeout(800);
+  expect((await queued(page)).map((e) => e.id)).toEqual(['MK-9']);
 });
 
 test('Undo in one tab wins over a delete another tab loaded', async ({ page }) => {

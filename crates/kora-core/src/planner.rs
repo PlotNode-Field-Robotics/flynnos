@@ -49,7 +49,9 @@ use crate::hash;
 use crate::maintenance::Flow;
 use crate::planned::{FIELD_PLANNED, Window, explained_by};
 use crate::playbook::{ESCALATE_VERBS, Playbook, render_text};
-use crate::wire::{CheckOutcome, Event, Evidence, Precondition, Step, WOULD_HAVE_V, WouldHave};
+use crate::wire::{
+    CheckOutcome, Event, Evidence, Precondition, Source, Step, WOULD_HAVE_V, WouldHave,
+};
 
 /// What the caller knows besides the event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -118,6 +120,21 @@ pub fn orderly_removal(playbook_id: &str, e: &Event) -> bool {
 /// How long after the installer started the update quiet lasts. The
 /// window ends by itself: a fault after it is reported as usual.
 pub const UPDATE_QUIET_MS: i64 = 10 * 60 * 1000;
+
+/// The fleet updater's own service on ARCADE.
+pub const FLEET_UNIT: &str = "flynnos-tentacle-fleet.service";
+
+/// The exit status of a fleet updater run that refused a release because its
+/// files do not check out. Kora raises that on the first run.
+pub const FLEET_EXIT_BAD_FILES: i32 = 3;
+
+/// FT-1356: is this an event about our own updater's unit? A restart cannot
+/// fix what it failed on, so every plan for it is a record, with no restart and
+/// no escalation. The updater may be unable to reach FlynnOS to file a ticket,
+/// so Kora counts its failed runs and raises the incident herself.
+pub fn own_updater_failure(e: &Event) -> bool {
+    e.source == Source::Systemd && e.unit.as_deref() == Some(FLEET_UNIT)
+}
 
 /// Unit suffixes systemd knows. A restart target must end in one.
 const UNIT_SUFFIXES: &[&str] = &[
@@ -567,7 +584,9 @@ impl Planner {
             }
             let tries = track.map_or(0, |t| t.tries);
             let gone = gone_checks(pb, event, ctx);
-            let escalated = tries >= max_tries;
+            // a record of our own updater never escalates and uses no try
+            let own = own_updater_failure(event);
+            let escalated = !own && tries >= max_tries;
             let next = tries.saturating_add(1);
             let plan = build_plan(
                 pb,
@@ -588,7 +607,7 @@ impl Planner {
                 tk,
                 Track {
                     last_ms: ctx.now_ms,
-                    tries: if gone.is_empty() { next } else { tries },
+                    tries: if gone.is_empty() && !own { next } else { tries },
                 },
             );
             let proven = pb
@@ -763,7 +782,7 @@ fn build_plan(
     let mut blocked = Vec::new();
     let mut notes = Vec::new();
 
-    let preconditions = pb
+    let preconditions: Vec<Precondition> = pb
         .confirm
         .iter()
         .map(|c| {
@@ -885,6 +904,23 @@ fn build_plan(
         ));
     }
 
+    let mut explain = render_text(&pb.explain, event);
+    let mut expected = pb.expect.clone();
+    let mut preconditions = preconditions;
+    // FT-1356: a record only. Kora counts the failed runs herself and raises
+    // one incident when they go on; nothing is restarted.
+    if own_updater_failure(event) {
+        actions = vec![Step::new("record", &[pb.id.as_str()])];
+        preconditions.clear();
+        blocked.clear();
+        explain = format!(
+            "{FLEET_UNIT}, FlynnOS's own updater: {}",
+            render_text("{message}", event)
+        );
+        expected = "nothing is done; the next run is in 30 minutes".into();
+        notes = vec!["a failed run of the fleet updater is recorded only".into()];
+    }
+
     let id = hash::id(
         "wh-",
         &[
@@ -904,11 +940,11 @@ fn build_plan(
         at_ms: ctx.now_ms,
         key: key.to_string(),
         urgency: pb.urgency,
-        explain: render_text(&pb.explain, event),
+        explain,
         trigger: Evidence::of(event),
         preconditions,
         actions,
-        expected: pb.expect.clone(),
+        expected,
         attempt,
         escalated,
         blocked,

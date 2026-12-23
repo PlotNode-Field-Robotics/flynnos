@@ -9,7 +9,9 @@
 //! TRON's rule CDX-015 lets only Flynn (the owner, or a signed-in Portal
 //! person) set the receipt, so an agent token can never write one, here or
 //! through MCP. If the article changed since the version on his screen, the
-//! write is a conflict (409) and nothing is written: he reads it again.
+//! write is a conflict (409) and nothing is written: he reads it again. A
+//! conflict on a version whose receipt is already there (a retry of a press
+//! that worked, whose answer was lost) is answered 200 (FT-1476).
 //!
 //! Body: `{"idempotency_key": "...", "version": N}`; nothing else. The route
 //! checks the id shape and that it is an article id (`CDX-n`); the store
@@ -17,7 +19,7 @@
 
 use crate::commands::{CommandReply, Commands};
 use crate::envelope::{CommandEnvelope, EnvelopeError};
-use crate::item::id_shape_ok;
+use crate::item::{ItemAnswer, ItemSource, id_shape_ok};
 use crate::routes::{ApiState, admit, reply};
 use axum::extract::{Request, State};
 use axum::response::Response;
@@ -62,6 +64,17 @@ fn stale(r: &CommandReply) -> bool {
             .get("problems")
             .and_then(Value::as_array)
             .is_some_and(|ps| !ps.is_empty() && ps.iter().all(|p| p["code"] == "conflict"))
+}
+
+/// Is Flynn's receipt on article `id` already at `version`? The press moved
+/// the article on, so a retry of it reads as a conflict. No item source, or
+/// no receipt for exactly that version: no. Blocking.
+fn already_read(items: Option<&dyn ItemSource>, id: &str, version: u32) -> bool {
+    matches!(
+        items.map(|s| s.item(id)),
+        Some(ItemAnswer::Found(v))
+            if v["article"]["review"]["read"].as_u64() == Some(u64::from(version))
+    )
 }
 
 /// The write itself, through `run` (the command runner as the signed-in
@@ -172,10 +185,18 @@ async fn run(s: &ApiState, access: &crate::gate::Access, id: String, body: &[u8]
     // field that could name one.
     let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
     let commands: Arc<dyn Commands> = Arc::clone(&s.commands);
+    let items = s.items.clone();
     let work = move || -> CommandReply {
-        mark_read(&id, &b.idempotency_key, b.version, |env| {
+        let done = mark_read(&id, &b.idempotency_key, b.version, |env| {
             commands.run(&stamp, env)
-        })
+        });
+        if done.status == StatusCode::CONFLICT && already_read(items.as_deref(), &id, b.version) {
+            return CommandReply {
+                status: StatusCode::OK,
+                body: json!({"ok": true, "already": true}),
+            };
+        }
+        done
     };
     match tokio::task::spawn_blocking(work).await {
         Ok(done) => reply(done.status, done.body),
