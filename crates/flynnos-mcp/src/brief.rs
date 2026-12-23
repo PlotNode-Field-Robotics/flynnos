@@ -1390,14 +1390,11 @@ where
             }
             o.push("changes", ch);
         }
-        // the budgets that bring back what was cut; they vary with the lists,
-        // so they go in `cut_read`, after everything stable (FT-1486)
-        let mut rules_need = None;
+        // the budget that brings the model back varies with the lists, so it
+        // goes in `cut_read`, after everything stable (FT-1486)
         let mut model_need = None;
         let mut rules_cut = false;
         if count_rules && !rules_unchanged && tokens_of(&o.to_text()) > budget {
-            // the answer as it stands, full rules in, is what they need
-            let need = tokens_of(&o.to_text());
             let safety_rows = safety_rules(&g.rules);
             if g.rules.len() > safety_rows.len() {
                 // FT-800: no rule disappears: the others stay as id plus
@@ -1415,12 +1412,11 @@ where
                     "rules_short",
                     "rules_note",
                     json!(format!(
-                        "rules cut to fit budget {budget}: safety rules in full, the rest as id and first words in rules_short; the call in cut_read, with no rules_v, brings all of them in full"
+                        "rules cut to fit budget {budget}: safety rules in full, the rest as id and first words in rules_short; budget {BUDGET_MAX} and no rules_v brings all of them in full"
                     )),
                 );
                 cut.insert(0, "rules".to_owned());
                 rules_cut = true;
-                rules_need = Some(need);
                 // FT-887: a budget so small that even the first words do not
                 // fit gets the ids alone (no rule disappears, FT-800); one
                 // rule is read with get @rule/<id>
@@ -1434,7 +1430,7 @@ where
                         "rules_short",
                         "rules_note",
                         json!(format!(
-                            "rules cut to fit budget {budget}: safety in full, the rest ids only in rules_short (get @rule/<id>); cut_read has the call for all, send no rules_v"
+                            "rules cut to fit budget {budget}: safety in full, ids only in rules_short (get @rule/<id>); budget {BUDGET_MAX}, no rules_v, brings all"
                         )),
                     );
                 }
@@ -1521,15 +1517,21 @@ where
                 json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}}),
             );
         }
-        for (part, need) in [("model", model_need), ("rules", rules_need)] {
-            if let Some(need) = need
-                && cut.iter().any(|k| k == part)
-            {
-                reads.insert(
-                    part.into(),
-                    json!({"tool": "brief", "arguments": {"budget": need.min(BUDGET_MAX)}}),
-                );
-            }
+        if let Some(need) = model_need
+            && cut.iter().any(|k| k == "model")
+        {
+            reads.insert(
+                "model".into(),
+                json!({"tool": "brief", "arguments": {"budget": need.min(BUDGET_MAX)}}),
+            );
+        }
+        // FT-887: at a floor budget the rules note already names its read, so
+        // the second copy goes
+        if count_rules
+            && tokens_of(&o.to_text()) + tokens_of(&Value::Object(reads.clone()).to_string())
+                > budget
+        {
+            reads.remove("rules");
         }
         // FT-887: over the budget with the parts that are never cut: one
         // generic read, not a call per part

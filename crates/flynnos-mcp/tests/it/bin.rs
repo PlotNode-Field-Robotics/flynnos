@@ -267,23 +267,53 @@ fn http_over_a_ledger_serves_the_configured_brief() {
     )
     .unwrap();
     let ledger = dir.join("ledger.seg");
-    let s = start(
-        &["--data", ledger.to_str().unwrap(), "--agent", "desk-a"],
-        None,
-    );
+    let s = start(&["--data", ledger.to_str().unwrap()], None);
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"brief","arguments":{}}}"#;
     let mut t = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    // over HTTP a caller names itself with a header; without one there is no
+    // session
     write!(
         t,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nx-flynnos-agent: desk-a\r\nContent-Length: {}\r\n\r\n{body}",
         s.port,
         body.len()
     )
     .unwrap();
     let mut out = String::new();
-    let _ = t.read_to_string(&mut out);
+    t.read_to_string(&mut out).unwrap();
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(out.contains("synthetic goal"), "{out}");
-    assert!(out.contains("s-1-"), "{out}");
+    let reply = dechunk(&out);
+    let data = reply
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .find_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
+        .unwrap_or_else(|| panic!("no JSON event: {out}"));
+    let brief = &data["result"]["structuredContent"];
+    assert_eq!(brief["goal"], "synthetic goal", "{out}");
+    let session = brief["session"].as_str().unwrap_or_default();
+    assert!(session.starts_with("s-1-"), "{out}");
+}
+
+/// The body of a chunked HTTP response, joined.
+fn dechunk(response: &str) -> String {
+    let (head, mut rest) = response.split_once("\r\n\r\n").expect("a header block");
+    if !head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return rest.to_owned();
+    }
+    let mut body = Vec::new();
+    while let Some((size, tail)) = rest.split_once("\r\n") {
+        let n = usize::from_str_radix(size.trim(), 16).expect("a chunk size");
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tail.as_bytes()[..n]);
+        rest = std::str::from_utf8(&tail.as_bytes()[n..])
+            .expect("a chunk boundary")
+            .trim_start_matches("\r\n");
+    }
+    String::from_utf8(body).expect("UTF-8 body")
 }
