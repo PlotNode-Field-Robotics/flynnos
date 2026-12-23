@@ -1339,3 +1339,34 @@ fn brief_on_an_empty_ledger_leaves_no_cursor_and_replays() {
     assert!(r.sx.record_brief(&s.id, 0, None, None));
     assert_eq!(r.sx.session(&s.id).unwrap().cursor, Some(0));
 }
+
+/// FT-1486 (MCPBR-12): an open safety retraction keeps its one-brief session
+/// past the 24 h drop, until the retention time.
+#[test]
+fn an_unacked_retraction_keeps_its_session_until_retention() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    assert!(r.sx.deliver_retraction(&retraction(&s.id, 1, 101, RClass::Safety)));
+    r.clock.advance(25 * H);
+    r.sx.maintain();
+    assert!(r.sx.session(&s.id).is_some());
+    assert_eq!(r.sx.open_retractions(&s.id).len(), 1);
+    r.clock.advance(100 * MS_PER_DAY);
+    r.sx.maintain();
+    assert_eq!(r.sx.session(&s.id), None);
+    assert!(r.sx.open_retractions(&s.id).is_empty());
+}
+
+/// FT-1486 (MCPBR-12): a session with many briefs goes too, once it has been
+/// idle for the retention time.
+#[test]
+fn a_session_idle_past_retention_is_dropped() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    r.sx.record_brief(&s.id, 2, None, None);
+    r.clock.advance(100 * MS_PER_DAY);
+    r.sx.maintain();
+    assert_eq!(r.sx.session(&s.id), None);
+}

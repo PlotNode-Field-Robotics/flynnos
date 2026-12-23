@@ -340,6 +340,16 @@ fn apply_line(st: &mut State, line: Line) {
     }
 }
 
+impl State {
+    /// Whether the session has an open retraction that needs its ack.
+    fn owes_ack(&self, session: &str) -> bool {
+        self.retractions.get(session).is_some_and(|m| {
+            m.values()
+                .any(|r| r.state.is_open() && r.class.ack_required())
+        })
+    }
+}
+
 fn find_retraction<'a>(st: &'a mut State, session: &str, id: &str) -> Option<&'a mut Retraction> {
     st.retractions
         .get_mut(session)?
@@ -391,7 +401,10 @@ impl Inner {
             .st
             .sessions
             .values()
-            .filter(|x| day_of(x.created_ms) < cutoff && now - x.last_call_ms < ENDED_MS)
+            .filter(|x| {
+                day_of(x.created_ms) < cutoff
+                    && (now - x.last_call_ms < ENDED_MS || self.st.owes_ack(&x.id))
+            })
             .map(|x| x.id.clone())
             .collect();
         let mut lines = Vec::new();
@@ -470,13 +483,20 @@ impl Inner {
         }
     }
 
-    /// One brief and no further call for 24 h: dropped from memory.
+    /// Dropped from memory: one brief and no further call for 24 h, unless a
+    /// retraction still waits for its ack; and any session idle for the whole
+    /// retention time.
     fn drop_stale(&mut self, now: i64) {
+        let retention_ms = i64::from(self.retention_days.max(1)) * MS_PER_DAY;
         let gone: Vec<String> = self
             .st
             .sessions
             .values()
-            .filter(|x| x.briefs <= 1 && now - x.last_call_ms >= ENDED_MS)
+            .filter(|x| {
+                let idle = now - x.last_call_ms;
+                idle >= retention_ms
+                    || x.briefs <= 1 && idle >= ENDED_MS && !self.st.owes_ack(&x.id)
+            })
             .map(|x| x.id.clone())
             .collect();
         for id in &gone {

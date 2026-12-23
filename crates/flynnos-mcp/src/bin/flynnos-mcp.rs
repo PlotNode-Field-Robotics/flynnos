@@ -210,7 +210,19 @@ where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let core = build_core(store, o, None, None, None)?;
+    // FT-1486 (MCPBR-11): over a real ledger the brief needs the rules and
+    // sessions the hub gives it
+    let (sextant, brief) = match &o.data {
+        Some(p) => {
+            let ledger = std::path::absolute(p)?;
+            (
+                open_sextant(&ledger),
+                Some(flynnos_mcp::brief_cfg::for_hub(&data_dir_of(&ledger))),
+            )
+        }
+        None => (None, None),
+    };
+    let core = build_core(store, o, sextant, brief, None)?;
     let server = FlynnServer { core };
     match o.http {
         None => {
