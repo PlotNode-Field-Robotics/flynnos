@@ -1257,15 +1257,8 @@ fn usb_drop_plan_is_exactly_the_design() {
     let actions: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
     assert_eq!(
         actions,
-        [
-            "pause:docker:sonarr",
-            "pause:docker:radarr",
-            "pause:docker:bazarr",
-            "wait_for_device:0000-TEST:5m",
-            "mount:/mnt/media",
-            "verify:mount_present:/mnt/media",
-            "resume_paused",
-        ]
+        // FT-1371: the helper cannot run the whole fix, so it is record only
+        ["record:usb_drive_dropped"]
     );
     assert_eq!(w.mode, Mode::Warn);
     assert_eq!(w.key, "uuid=0000-TEST");
@@ -1475,14 +1468,11 @@ fn media_maintenance_plan_is_report_only() {
         .find(|w| w.playbook == "media_maintenance")
         .expect("plan");
     assert!(w.actions.iter().all(|a| a.verb != "run_maintenance"));
-    // FT-1444: report only. A dry run and a record, nothing that changes the box.
+    // FT-1444: report only. A record, nothing that changes the box.
     let acts: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
     assert_eq!(
         acts,
-        vec![
-            "apt_simulate".to_string(),
-            "record:check_updates_and_reboot_Flynn_picks_the_time".to_string(),
-        ]
+        vec!["record:check_updates_and_reboot_Flynn_picks_the_time".to_string()]
     );
     assert!(w.blocked.is_empty());
 }
@@ -2145,16 +2135,23 @@ fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
     for (id, e, roles) in all_cases() {
         let mut p = planner();
         let ctx = ctx_at(T0, roles);
+        // a maintenance flow counts by its steps: one that only records
+        // leaves a Mac nothing to refuse (FT-1371)
+        let act = |verb: &str| !playbook::ESCALATE_VERBS.contains(&verb);
         let had_act = p
             .playbooks()
             .iter()
             .find(|pb| pb.id == id)
             .is_some_and(|pb| {
                 !pb.pause.is_empty()
-                    || pb
-                        .remedy
-                        .iter()
-                        .any(|s| !playbook::ESCALATE_VERBS.contains(&s.verb.as_str()))
+                    || pb.remedy.iter().any(|s| {
+                        if s.verb != "run_maintenance" {
+                            return act(&s.verb);
+                        }
+                        let flow = p.flow(&s.args[0]).expect("the flow");
+                        let steps = flow.expand(&Default::default()).steps;
+                        steps.iter().any(|s| act(&s.verb))
+                    })
             });
         let e = e.with_field("os", "macos");
         let out = p.plan(&e, &ctx);
@@ -2180,17 +2177,17 @@ fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
         }
     }
     assert!(
-        refused >= 10,
+        refused >= 5,
         "the walk covers playbooks with remedies: {refused}"
     );
     // The same events from Linux keep their steps (the guard is only for
     // macOS).
-    let (_, usb, roles) = all_cases()
+    let (_, mount, roles) = all_cases()
         .into_iter()
-        .find(|(i, _, _)| *i == "usb_drive_dropped")
+        .find(|(i, _, _)| *i == "mount_missing")
         .unwrap();
     let mut p = planner();
-    let out = p.plan(&usb, &ctx_at(T0, roles));
+    let out = p.plan(&mount, &ctx_at(T0, roles));
     assert!(
         out.plans
             .iter()
@@ -3451,4 +3448,36 @@ fn dns_failing_names_the_gateway_only_when_it_answered() {
     // a Mac asks no gateway
     assert!(explain(None).starts_with("DNS lookups fail: "));
     assert!(explain(Some("false")).starts_with("DNS lookups fail: "));
+}
+
+/// FT-1371: a person never reads a `{placeholder}`: every text of every
+/// playbook's plan is filled in, or shows `?` where the event has no value.
+#[test]
+fn no_plan_text_keeps_a_placeholder() {
+    let texts = |w: &kora_core::WouldHave| {
+        let mut all = vec![w.explain.clone(), w.expected.clone()];
+        all.extend(w.actions.iter().map(ToString::to_string));
+        all.extend(w.preconditions.iter().map(|p| p.check.clone()));
+        all.extend(w.blocked.iter().cloned());
+        all.extend(w.notes.iter().cloned());
+        all
+    };
+    for (id, event, r) in all_cases() {
+        let out = planner().plan(&event, &ctx_at(T0, r));
+        assert!(!out.plans.is_empty(), "{id}");
+        for w in &out.plans {
+            for text in texts(w) {
+                assert!(!text.contains(['{', '}']), "{id}: {text}");
+            }
+        }
+    }
+    // the case walk reaches every playbook; an event with none of the fields
+    // still fills each sentence
+    let bare = Event::new(DEV, Source::App, T0, Severity::Error, "synthetic");
+    for pb in planner().playbooks() {
+        for template in [&pb.explain, &pb.expect] {
+            let text = playbook::render_text(template, &bare);
+            assert!(!text.contains(['{', '}']), "{}: {text}", pb.id);
+        }
+    }
 }

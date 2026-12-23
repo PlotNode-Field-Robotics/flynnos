@@ -4,6 +4,12 @@
 //! throttled or is at the soft temperature limit, now and since boot.
 //! Kernel lines catch only some of these.
 //!
+//! **Back-off.** When the file is there but cannot be read, each failed poll
+//! doubles the wait, up to one hour ([`IDLE_RECHECK`]), and no new scan for
+//! the file follows (only a file that is gone is looked for again). So once
+//! it can be read again, up to an hour may pass before a flag is reported; a
+//! restart of the Tentacle reads it at once.
+//!
 //! It only reads one small sysfs file. It never writes anywhere, never
 //! talks to kvmd and never touches power, GPIO or USB. On a box that is not
 //! a Pi the file is missing and the collector stays idle.

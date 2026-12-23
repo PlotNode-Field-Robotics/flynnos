@@ -474,7 +474,7 @@ fn a_drive_drop_becomes_one_incident_a_plan_a_ticket_and_one_alert() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|a| a == "mount:/mnt/media")
+            .any(|a| a == "record:usb_drive_dropped")
     );
     assert!(
         row["evidence"][0]

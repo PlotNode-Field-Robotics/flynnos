@@ -1,11 +1,13 @@
 # Starter playbook: clock_jump (Network). FT-1171. Hand written. clock_drift covers the network source; this covers a jump in the journal.
+# FT-1371: record only. The helper has no check for a synced clock.
 [playbook.clock_jump]
 match     = { source = "journal", words = ["clock change detected|clock-change detected|detected clock change|detected a clock change|time jumped"] }
 confirm   = ["clock_offset_above:1s"]
 severity  = "normal"
 explain   = "The clock jumped: {message}"
-remedy    = ["time_sync", "verify:clock_synced"]
-expect    = "The clock is within a second"
+remedy    = ["record:clock_jump"]
+count_returns = true
+expect    = "Flynn checks time sync on the device; Kora changes nothing"
 cooldown  = "1h"
 max_tries = 1
 escalate  = ["ticket:fingerprint"]

@@ -1,10 +1,12 @@
 # Starter playbook: conflicting_packages (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); dpkg_configure and the dpkg confirm were dropped, apt_simulate only reads.
+# FT-1371: record only. The helper has no check for a clean simulation.
 [playbook.conflicting_packages]
 match     = { source = "journal", template = "*conflicting packages*" }
 severity  = "normal"
 explain   = "apt refuses an install because two packages conflict: {message}"
-remedy    = ["apt_simulate", "verify:simulation_clean"]
-expect    = "Flynn picks which package to keep"
+remedy    = ["record:conflicting_packages"]
+count_returns = true
+expect    = "Flynn sorts out the packages; Kora changes nothing"
 cooldown  = "1d"
 max_tries = 1
 escalate  = ["ticket:fingerprint"]

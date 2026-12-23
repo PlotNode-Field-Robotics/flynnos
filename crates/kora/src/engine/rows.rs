@@ -106,7 +106,8 @@ impl Engine {
         let w = self.would_have(&row.wh)?;
         // an ask for a person ends the episode: after a long enough quiet,
         // what comes next is new
-        let quiet = self.episode_quiet_ms(&w.plan.playbook);
+        let counting = UNIT_PLAYBOOKS.contains(&w.plan.playbook.as_str());
+        let quiet = self.episode_quiet_ms(&w.plan.playbook, counting);
         if w.plan.escalated && now_ms.saturating_sub(row.last_ms) > quiet {
             return None;
         }

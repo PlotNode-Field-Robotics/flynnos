@@ -3,7 +3,7 @@
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::allow::{Action, Check, DOCKER, SYSTEMCTL};
@@ -36,6 +36,9 @@ pub trait Runner {
     fn sleep(&mut self, d: Duration);
     /// The text of /proc/1/mounts.
     fn mounts(&mut self) -> Result<String, String>;
+    /// Every name systemd has for a unit ([`crate::alias`]). An error means
+    /// it cannot tell, and the step is refused.
+    fn unit_names(&mut self, unit: &str) -> Result<Vec<String>, String>;
 }
 
 /// The real runner.
@@ -55,6 +58,50 @@ fn scrub_short(bytes: &[u8]) -> String {
     s.trim().to_string()
 }
 
+/// Run a program to its end or its time limit. The status (none when it was
+/// stopped) and everything it said, as it said it.
+fn capture(
+    prog: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(Option<ExitStatus>, Vec<u8>), String> {
+    let child = Command::new(prog)
+        .args(args)
+        .env_clear()
+        .env("PATH", SAFE_PATH)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn();
+    let mut child = child.map_err(|e| format!("could not start: {}", e.kind()))?;
+    let t_out = reader(child.stdout.take(), 64 * 1024);
+    let t_err = reader(child.stderr.take(), 64 * 1024);
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if start.elapsed() >= timeout => {
+                kill_group(&mut child);
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break None,
+        }
+    };
+    let mut bytes = t_out
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_default();
+    bytes.extend(
+        t_err
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_default(),
+    );
+    Ok((status, bytes))
+}
+
 impl Runner for SystemRunner {
     fn exec(&mut self, argv: &[String], timeout: Duration) -> ExecOutcome {
         let Some((prog, args)) = argv.split_first() else {
@@ -64,49 +111,16 @@ impl Runner for SystemRunner {
                 output: "empty argv".into(),
             };
         };
-        let child = Command::new(prog)
-            .args(args)
-            .env_clear()
-            .env("PATH", SAFE_PATH)
-            .env("LANG", "C")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn();
-        let mut child = match child {
+        let (status, bytes) = match capture(prog, args, timeout) {
             Ok(c) => c,
-            Err(e) => {
+            Err(why) => {
                 return ExecOutcome {
                     ok: false,
                     exit: None,
-                    output: format!("could not start: {}", e.kind()),
+                    output: why,
                 };
             }
         };
-        let t_out = reader(child.stdout.take(), 64 * 1024);
-        let t_err = reader(child.stderr.take(), 64 * 1024);
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) if start.elapsed() >= timeout => {
-                    kill_group(&mut child);
-                    break None;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break None,
-            }
-        };
-        let mut bytes = t_out
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap_or_default();
-        bytes.extend(
-            t_err
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .unwrap_or_default(),
-        );
         let output = scrub_short(&bytes);
         match status {
             Some(s) => ExecOutcome {
@@ -128,6 +142,18 @@ impl Runner for SystemRunner {
 
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
+    }
+
+    fn unit_names(&mut self, unit: &str) -> Result<Vec<String>, String> {
+        let argv = crate::alias::show_argv(unit);
+        let (prog, args) = argv.split_first().ok_or("empty argv")?;
+        let (status, bytes) = capture(prog, args, crate::alias::SHOW_TIMEOUT)?;
+        if !status.is_some_and(|s| s.success()) {
+            return Err("systemctl show failed".into());
+        }
+        // not the scrubbed text: a name it rewrote could hide a denied one
+        crate::alias::parse_names(&String::from_utf8_lossy(&bytes))
+            .ok_or_else(|| "systemctl gave no names".into())
     }
 
     fn mounts(&mut self) -> Result<String, String> {

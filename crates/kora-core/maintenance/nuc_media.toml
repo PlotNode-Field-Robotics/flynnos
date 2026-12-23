@@ -2,17 +2,14 @@
 # The media_maintenance playbook starts it once the quiet window opens and the
 # box is idle. Kora never installs updates or reboots a device on her own, so
 # this flow changes nothing: it does not stop, pull or recreate any container,
-# it does not upgrade packages and it does not reboot. It does a dry-run package
-# simulation and records a fixed reminder that Flynn picks the time. The record
-# carries no package list and no reboot flag.
+# it does not upgrade packages and it does not reboot. It only records a fixed
+# reminder that Flynn picks the time (FT-1371: record only, so no plan holds a
+# step the helper would refuse). The record carries no package list and no
+# reboot flag.
 # (The earlier graceful quiesce / update / reboot / bring-back flow was removed
 # in FT-1444; a test keeps any upgrade or reboot verb out of the whole pack.)
 
 [maintenance.nuc_media]
-
-[[maintenance.nuc_media.update]]
-name  = "simulate the package upgrade (a dry run; installs nothing)"
-steps = ["apt_simulate"]
 
 [[maintenance.nuc_media.update]]
 name  = "record a reminder to check for updates and a reboot; Flynn picks the time"

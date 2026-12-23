@@ -2250,17 +2250,14 @@ fn all_running() -> BTreeSet<String> {
 
 #[test]
 fn nuc_media_flow_is_report_only() {
-    // FT-1444 (Flynn, 12-22): the flow only simulates and records. It stops,
-    // pulls, recreates, upgrades and reboots nothing.
+    // FT-1444 (Flynn, 12-22): the flow only records. It stops, pulls,
+    // recreates, upgrades and reboots nothing.
     let ex = nuc_flow().expand(&all_running());
     assert!(ex.skipped.is_empty());
     let s: Vec<String> = ex.steps.iter().map(|s| s.to_string()).collect();
     assert_eq!(
         s,
-        vec![
-            "apt_simulate".to_string(),
-            "record:check_updates_and_reboot_Flynn_picks_the_time".to_string(),
-        ]
+        vec!["record:check_updates_and_reboot_Flynn_picks_the_time".to_string()]
     );
     for st in &ex.steps {
         assert!(

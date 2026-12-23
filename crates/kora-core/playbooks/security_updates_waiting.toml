@@ -1,12 +1,13 @@
 # Starter playbook: security_updates_waiting (Updates). Design v2 section 4.
 # FT-1440 (Flynn, 12-22): report only. Kora never installs updates or reboots a device on her own.
-# The apt simulate is a dry run that changes nothing; it only tells the ticket what would change.
+# FT-1371: record only. The helper has no check for a clean simulation.
 [playbook.security_updates_waiting]
 match     = { source = "packages", template = "*security update*" }
 confirm   = ["security_updates_pending:1"]
 severity  = "normal"
 explain   = "Security updates are waiting: {message}. Kora only reports this; she does not install them."
-remedy    = ["apt_simulate", "verify:simulation_clean", "record:security_updates_waiting"]
+remedy    = ["record:security_updates_waiting"]
+count_returns = true
 expect    = "Flynn sees the report and installs the updates when it suits him"
 cooldown  = "1d"
 max_tries = 3

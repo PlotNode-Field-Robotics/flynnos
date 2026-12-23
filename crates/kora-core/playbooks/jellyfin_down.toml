@@ -1,11 +1,13 @@
 # Starter playbook: jellyfin_down (Media). Design v2 section 4.
+# FT-1371: record only. The helper cannot check that Jellyfin answers.
 [playbook.jellyfin_down]
 match     = { source = "app", template = "jellyfin http check failed*" }
 confirm   = ["http_ok:jellyfin"]
 severity  = "high"
 explain   = "Jellyfin does not answer: {message}"
-remedy    = ["restart_unit:jellyfin.service", "verify:http_ok:jellyfin"]
-expect    = "Jellyfin answers again"
+remedy    = ["record:jellyfin_down"]
+count_returns = true
+expect    = "Flynn restarts Jellyfin if it stays down; Kora changes nothing"
 cooldown  = "10m"
 max_tries = 3
 escalate  = ["alert:phone", "ticket:fingerprint"]

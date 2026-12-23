@@ -30,6 +30,9 @@ const MAX_TRIES: usize = 2000;
 /// The quiet that ends an episode of a problem whose row counts up.
 const ROW_EPISODE_QUIET_MS: i64 = 48 * 60 * 60 * 1000;
 /// Verbs that change nothing.
+///
+/// A playbook marked `count_returns` is record only and counted all the same
+/// (FT-1371).
 const RECORD_VERBS: &[&str] = &["record", "alert", "ticket", "verify", "run_maintenance"];
 
 /// What Kora counted for one problem.
@@ -67,23 +70,26 @@ pub(super) struct Counted {
     max_tries: u32,
 }
 
-fn changes_something(pb: &Playbook) -> bool {
-    pb.pause
-        .iter()
-        .chain(&pb.remedy)
-        .any(|s| !RECORD_VERBS.contains(&s.verb.as_str()))
+fn counted_playbook(pb: &Playbook) -> bool {
+    pb.count_returns
+        || pb
+            .pause
+            .iter()
+            .chain(&pb.remedy)
+            .any(|s| !RECORD_VERBS.contains(&s.verb.as_str()))
 }
 
 impl Engine {
     /// How long a problem must be quiet, after an ask for a person, before
-    /// its next return is a new episode with a new row. A unit or container
-    /// row counts up and stays visible, so it takes two days: with less, a
-    /// unit failing every hour, or daily, made a row again and again. Any
-    /// other playbook has no such row, so nothing but a new one would show
-    /// the return: its incident window.
-    pub(super) fn episode_quiet_ms(&self, playbook: &str) -> i64 {
+    /// its next return is a new episode with a new row. A row that counts up
+    /// (a unit's or container's, with tickets off) stays visible, so it takes
+    /// two days: with less, a unit failing every hour, or daily, made a row
+    /// again and again. A problem with no such row, or with tickets on
+    /// (FT-1871), has nothing that would show the return but a new one: its
+    /// incident window.
+    pub(super) fn episode_quiet_ms(&self, playbook: &str, counting_row: bool) -> i64 {
         let window = self.hold_ms(&[playbook.to_string()]);
-        if UNIT_PLAYBOOKS.contains(&playbook) {
+        if counting_row {
             window.max(ROW_EPISODE_QUIET_MS)
         } else {
             window
@@ -110,7 +116,7 @@ impl Engine {
             .planner
             .playbooks()
             .iter()
-            .filter(|p| matching.contains(&p.id) && p.mode == Mode::Warn && changes_something(p))
+            .filter(|p| matching.contains(&p.id) && p.mode == Mode::Warn && counted_playbook(p))
             .map(|p| {
                 let key = plan_key(p, e);
                 let unit = unit
@@ -141,7 +147,7 @@ impl Engine {
         let mut state = self.planner.state().clone();
         let mut changed = false;
         for (c, cooldown) in &counted {
-            let quiet = self.episode_quiet_ms(&c.playbook);
+            let quiet = self.episode_quiet_ms(&c.playbook, c.row.is_some());
             let Some(t) = self.tries.get(&c.name) else {
                 // a user's unit and the system's of one name share the
                 // planner's key: neither takes the other's count. A count
@@ -254,20 +260,22 @@ impl Engine {
     }
 }
 
-/// The words of a later try.
+/// The words of a later report. They say how often the problem came back and
+/// never that a fix was tried: in warn mode nothing is run, and some problems
+/// have no fix that could be (FT-1371).
 pub(super) fn say_tries(p: &mut WouldHave) {
     let before = p.attempt.saturating_sub(1);
     if p.escalated {
-        let times = if before == 1 { "try" } else { "tries" };
+        let reports = if before == 1 { "report" } else { "reports" };
         p.explain = format!(
-            "{} It is still happening after {before} {times}: a person needs to look, the same fix is not planned again.",
+            "{} It is still happening after {before} {reports}: a person needs to look.",
             p.explain
         );
         p.notes.retain(|n| !n.ends_with("; escalating"));
         p.notes.push(format!(
-            "still happening after {before} counted {times}; asks for a person (warn mode: nothing was run)"
+            "still happening after {before} counted {reports}; asks for a person (warn mode: nothing was run)"
         ));
     } else if p.attempt > 1 {
-        p.explain = format!("{} It happened again: try {}.", p.explain, p.attempt);
+        p.explain = format!("{} It happened again: time {}.", p.explain, p.attempt);
     }
 }
