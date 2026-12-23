@@ -2868,6 +2868,16 @@ fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
     at + line.len()
 }
 
+/// Is it a flag a registry login takes the pair after: a long one, or `-u`,
+/// also behind other short flags (`-su`) or glued to the user (`-uname:`)?
+fn registry_flag(flag: &str) -> bool {
+    flag.starts_with("--")
+        || flag
+            .trim_start_matches('-')
+            .trim_start_matches(|c| "sSkfLvi".contains(c))
+            .starts_with('u')
+}
+
 /// In a login context whatever follows `user:` is the password, however
 /// short or plain, also glued to the flag (`-uname:pass`, `--user=name:pass`)
 /// (FT-1389).
@@ -2887,9 +2897,7 @@ fn cut_logins(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Str
             .partition_point(|(from, _)| *from <= flag.start())
             .checked_sub(1)
             .and_then(|i| changes[i].1)
-            .is_some_and(|curl| {
-                curl || (flag.as_str().starts_with("--") || flag.as_str().starts_with("-u"))
-            });
+            .is_some_and(|curl| curl || registry_flag(flag.as_str()));
         // `--username:` is another flag, not `--user` with a glued value.
         let long = flag.as_str().starts_with("--") && gap.as_str().is_empty();
         if !login || long {

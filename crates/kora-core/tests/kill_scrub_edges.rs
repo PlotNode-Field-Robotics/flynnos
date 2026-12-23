@@ -913,11 +913,13 @@ fn families() {
     // `kill_scrub.rs`).
     // The third (`contexts`) was re-blessed for FT-1568; 14 texts moved, all
     // long `password=` values followed by `;z` or `"x y` with no space in
-    // front: the `;z` and the `"x` now go with the password.
+    // front: the `;z` and the `"x` now go with the password. Re-blessed for
+    // FT-1445; 51 texts moved, all `\u{e9}https://u:<token>\u{e9}@host.example`:
+    // the token showed and now reads `<secret>`, nothing else changed.
     let want: [u64; 5] = [
         0xf3ea_9725_4d5d_9feb,
         0x3c3b_1e3e_89cf_7344,
-        0x2896_0bf9_8ab1_0b64,
+        0xedb9_9692_798a_e220,
         0x4e43_a9e9_acae_fcab,
         0xc7df_2d77_dca9_fd64,
     ];
