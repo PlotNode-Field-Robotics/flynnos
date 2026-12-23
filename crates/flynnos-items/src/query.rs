@@ -4,7 +4,8 @@
 //! It follows the `find` filter language (equality, `eq`, `ne`, `in`, `lt`,
 //! `lte`, `gt`, `gte`, `exists`, `contains`, `len_gt`, `len_lt`), but it does
 //! not always select what the same `find` shows (FT-1586): date fields
-//! (`due`, `start`, `planned`) compare as the stored text, not as instants;
+//! (`due`, `start`, `planned`) compare as the stored text, not as instants
+//! (a plan refuses a `where` on which the two disagree, in the MCP door);
 //! `text` does not search comments, links or file names; `created_by`,
 //! `updated_by`, `prov` and the children counts cannot be filtered on; and an
 //! item that is only settled (done by its status) is still open here.
@@ -206,9 +207,10 @@ impl Where {
                 for (op, arg) in ops {
                     match op.as_str() {
                         // every text holds, contains and follows the empty
-                        // one: the same hole as {} (FT-1585)
-                        "ne" | "contains" | "gt" | "gte" if arg.as_str() == Some("") => errs.push(
-                            bad(&format!("{p}/{op}"), format!("{k} {op} \"\" narrows nothing"))
+                        // one, and nearly every one a blank (FT-1585, FT-1776)
+                        "ne" | "contains" | "gt" | "gte"
+                            if arg.as_str().is_some_and(|s| s.trim().is_empty()) => errs.push(
+                            bad(&format!("{p}/{op}"), format!("{k} {op} {arg} narrows nothing"))
                                 .fix(format!(
                                     "give {op} a value; if every item is meant, leave {k} out and use \"all\":true"
                                 )),

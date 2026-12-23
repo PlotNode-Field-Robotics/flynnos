@@ -14,7 +14,9 @@
 - The Svelte trial no longer has a route on this host (FT-453): it shared the Portal's origin, and sign-in has shipped. `/trial/` is now just an unknown client-side route. The trial itself was removed from the repository (its last version is `trials/svelte-iphone` at commit 918d01b1e3d5); if it is ever served again, it gets its own host name. A leftover `/srv/flynnos-portal/trial` folder on ARCADE is unused and can be deleted.
 - Headers use Caddy's deferred `>` form, so a proxied answer never carries one twice.
 - The approval page (`/approve/*`, Portal stage 11) gets its own, stricter rules (`(approve_csp)`: the same as below with `worker-src 'none'`), plus `X-Frame-Options: DENY` and `Cache-Control: no-store`. The service worker never answers for it.
-- The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
+- The admin API is off (`admin off`, FT-1625): it has no sign-in, so any local process could have replaced the configuration through it. So `caddy reload` and `systemctl reload caddy` do not work; a change is applied with a restart (below).
+- On `/api/v1` the policy is only a default (`(api_csp)`, Caddy's `?` form): where the daemon sends its own stricter `Content-Security-Policy` (the sandbox on a user file at `/api/v1/blob/*`, the approval answers), that one reaches the browser unchanged (FT-1473).
+- The strict page rules are sent on every other Portal response, and on an API answer that brings no policy: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
 
 ## Set up on ARCADE
 
@@ -35,6 +37,17 @@
 
 The existing site uses `auto_https disable_redirects`; the template keeps it.
 
+## Changing the Caddyfile
+
+The admin API is off, so there is no reload. Check the file first (`--envfile` names the root-only environment file, so the variables are set), then restart; the restart drops open connections for a moment:
+
+```sh
+sudo caddy validate --envfile <environment file> --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl restart caddy
+```
+
+Rolling back is the same: put the old file back and restart.
+
 ## Building Caddy with the DNS module
 
 Caddy is built in CI (`.github/workflows/caddy-build.yml`, run by hand) with `xcaddy` and the Cloudflare DNS module, all pinned in that file: Go 1.26.12, xcaddy v0.4.7, Caddy v2.11.9, `caddy-dns/cloudflare` v0.2.4. The result is a static `linux/arm64` binary (`CGO_ENABLED=0`). Only a manual run on `main` is attested, by its own job; verify with the workflow and the ref, then install:
@@ -47,6 +60,6 @@ sudo install -m 0755 caddy-linux-arm64 /usr/bin/caddy
 sudo systemctl restart caddy
 ```
 
-`deploy/caddy/test-routes.sh` runs a Caddy binary against the template on loopback (no certificates) and checks, with curl, that a missing file is a 404, a client-side route is the app, hashed files are immutable, the manifest has its own type, `/trial/` is no longer a separate route, and every answer, error pages included, carries the security headers once. `caddy-build.yml` runs it on the Caddy it builds.
+`deploy/caddy/test-routes.sh` runs a Caddy binary against the template on loopback (no certificates) and checks, with curl, that a missing file is a 404, a client-side route is the app, hashed files are immutable, the manifest has its own type, `/trial/` is no longer a separate route, every answer, error pages included, carries the security headers once, a policy the daemon sends on the API arrives unchanged, and no admin API is listening. `caddy-build.yml` runs it on the Caddy it builds.
 
 A Caddy upgrade is a change to the three version lines in the workflow, nothing else.

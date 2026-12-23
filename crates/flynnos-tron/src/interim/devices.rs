@@ -757,7 +757,7 @@ where
         let args_hash = if st.risk == Risk::R3Secret {
             String::new()
         } else {
-            hash_value(&st.args)
+            hash_value(&masker.json(&st.args))
         };
         let base = DeviceActionRec {
             phase: "intent".into(),
@@ -898,7 +898,7 @@ where
             risk: st.risk.as_str().into(),
             plan: format!("pl-{plan}"),
             args: Some(masker.json(&st.args)),
-            args_hash: hash_value(&st.args),
+            args_hash: hash_value(&masker.json(&st.args)),
             why: masker.text(&st.why),
             hold: String::new(),
             fence: 0,

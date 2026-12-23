@@ -305,6 +305,28 @@ impl FileStore {
         Ok(store)
     }
 
+    /// [`FileStore::open_read_only`], but a torn tail is left in the file and
+    /// ignored: the store reads the whole frames before it. For starting on a
+    /// full disk, where the tail cannot be copied aside and cut. A file torn
+    /// before its header is still [`StoreError::TornTail`].
+    pub fn open_read_only_before_torn_tail(path: &Path) -> Result<FileStore, StoreError> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut store = FileStore {
+            file,
+            policy: SyncPolicy::Manual,
+            index: Vec::new(),
+            end: 0,
+            poisoned: true,
+            pending: 0,
+            pending_since: None,
+        };
+        match store.scan(file_len) {
+            Err(StoreError::TornTail { .. }) if store.end > 0 => Ok(store),
+            other => other.map(|()| store),
+        }
+    }
+
     /// The sync policy in force.
     pub fn policy(&self) -> SyncPolicy {
         self.policy
@@ -345,6 +367,15 @@ impl FileStore {
                     || self.pending_since.is_some_and(|t| t.elapsed() >= max_delay)
             }
         }
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(n) = hook::take_full_disk() {
+            self.file.write_all(&frame[..n.min(frame.len())])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.file.write_all(frame)
     }
 
     fn write_header(&mut self) -> Result<(), StoreError> {
@@ -464,14 +495,24 @@ impl Store for FileStore {
         frame.extend_from_slice(&frame_crc(count, body_len, &body).to_be_bytes());
         frame.extend_from_slice(&body);
 
-        let written = self.file.write_all(&frame).and_then(|()| {
+        if let Err(e) = self.write_frame(&frame) {
+            self.poisoned = true;
+            // Cut our own unfinished, never acknowledged write off again, so
+            // the next start has no torn tail to copy aside (on a full disk
+            // it could not). If this fails too, the next open finds the tail.
+            let _ = self
+                .file
+                .set_len(self.end)
+                .and_then(|()| self.file.sync_data());
+            return Err(e.into());
+        }
+        let written = {
             self.pending = self.pending.saturating_add(1);
             self.pending_since.get_or_insert_with(Instant::now);
             if self.due() { self.sync_now() } else { Ok(()) }
-        });
+        };
         if let Err(e) = written {
-            // The file may now end in a partial frame; refuse further writes
-            // until a reopen has checked (and, if asked, cut) the tail.
+            // The frame is whole in the file but not known to be durable.
             self.poisoned = true;
             return Err(e.into());
         }
@@ -556,6 +597,20 @@ mod hook {
 
     std::thread_local! {
         static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    std::thread_local! {
+        static FULL_DISK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Make this thread's next frame write stop after `n` bytes, as a full
+    /// disk does.
+    pub(crate) fn full_disk_after(n: usize) {
+        FULL_DISK.set(Some(n));
+    }
+
+    pub(crate) fn take_full_disk() -> Option<usize> {
+        FULL_DISK.take()
     }
 
     pub(crate) fn record(e: Event) {

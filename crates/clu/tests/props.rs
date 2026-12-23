@@ -572,6 +572,17 @@ fn reordering_independent_ops_keeps_the_verdict() {
         };
         // the request ops back as JSON, one per item, no creates
         let ops: Vec<Value> = r.read(|v, _| b.iter().filter_map(|g| op_json(v, g)).collect());
+        // An item's current parent counts as touched too: moving a child out
+        // from under an item and changing that item's kind are on two items,
+        // yet only work in one order ("move it first"), so they are not
+        // independent (FT-1777).
+        let parent_of: std::collections::BTreeMap<String, Value> = r.read(|v, _| {
+            let d = flynnos_items::ids::display;
+            v.items
+                .values()
+                .filter_map(|i| i.parent.map(|p| (json!(d(i.id)).to_string(), json!(d(p)))))
+                .collect()
+        });
         let mut items = BTreeSet::new();
         let indep: Vec<Value> = ops
             .into_iter()
@@ -579,11 +590,14 @@ fn reordering_independent_ops_keeps_the_verdict() {
             .filter(|o| {
                 let id = o.get("id").or_else(|| o.get("from")).cloned();
                 let to = o.get("to").or_else(|| o.get("parent")).cloned();
+                let cur = id
+                    .as_ref()
+                    .and_then(|x| parent_of.get(&x.to_string()).cloned());
                 let fresh =
                     |x: &Option<Value>| x.as_ref().is_none_or(|x| !items.contains(&x.to_string()));
-                let ok = fresh(&id) && fresh(&to);
+                let ok = fresh(&id) && fresh(&to) && fresh(&cur);
                 if ok {
-                    for x in [id, to].into_iter().flatten() {
+                    for x in [id, to, cur].into_iter().flatten() {
                         items.insert(x.to_string());
                     }
                 }

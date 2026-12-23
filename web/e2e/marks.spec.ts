@@ -270,6 +270,31 @@ test('a lost answer never makes a second mark', async ({ page }) => {
   await expect(body(page).locator('.mk.g')).toHaveCount(1);
 });
 
+test('a create that may have reached the server is sent unchanged after a reload', async ({ page }) => {
+  const s = await open(page);
+  s.marks.lose = 1;
+  let panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('first words');
+  await panel.getByLabel('Note on this page').blur();
+  // the server wrote it; the answer never came, and then the connection is gone
+  await expect.poll(() => s.marks.list.length).toBe(1);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Waiting for the connection');
+  s.marks.down = true;
+  await page.reload();
+  await expect(page.getByTestId('mark-star')).toBeVisible();
+  panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('second words');
+  await panel.getByLabel('Note on this page').blur();
+  // the later words are a change of their own: the create keeps the words its key was sent with
+  await expect.poll(() => queued(page).then((q) => q.map((e) => e.op))).toEqual(['create', 'update']);
+  expect((await queued(page))[0]).toMatchObject({ tried: true, fields: { note: 'first words' } });
+  s.marks.down = false;
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect(panel.getByTestId('mark-state')).toHaveText('Saved');
+  expect(s.marks.list).toHaveLength(1);
+  expect(s.marks.list[0]!.note).toBe('second words');
+});
+
 test('a note changed on two devices keeps what was typed and shows the other', async ({ page }) => {
   const s = await open(page, (st) => {
     markRow(st, { target: TARGET, style: 'note', quote: 'lantern near', note: 'first words' });

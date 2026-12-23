@@ -89,7 +89,7 @@ portal-drift schema --write
 
 Use: `skill-check [--root DIR] [PATH...]`
 
-Checks skill folders (a folder with a `SKILL.md`; a runbook is one) against the Agent Skills format and FlynnOS's own rules, so a bad draft fails in CI before anyone confirms it.
+Checks skill folders (a folder with a `SKILL.md`; a runbook is one) against the Agent Skills format and FlynnOS's own rules, so a bad draft fails in CI before anyone confirms it. A run with no path that finds no skill folder at all fails (exit 2), so a wrong `--root` is not a pass.
 
 Changes: nothing, it only reads. It makes nothing live: a procedure only goes live when you confirm it.
 

@@ -406,6 +406,10 @@ fn a_stored_secret_in_arguments_or_why_never_reaches_disc_or_the_plan() {
         for a in v.device_actions.values() {
             let all = format!("{:?}", a.rec);
             assert!(!all.contains("swordfish"), "{all}");
+            // FT-1510: the hash is of what is written, so the ledger holds no
+            // digest of a secret to guess against
+            let written = a.rec.args.as_ref().expect("arguments are recorded");
+            assert_eq!(a.rec.args_hash, flynnos_items::canon::hash_value(written));
         }
         let masked = v
             .device_actions
