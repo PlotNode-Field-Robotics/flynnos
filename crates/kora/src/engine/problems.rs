@@ -402,6 +402,9 @@ impl Engine {
             if !still_open && now_ms.saturating_sub(last) > PROBLEM_QUIET_MS {
                 return None;
             }
+            if let Some(wh) = p.wh.clone() {
+                self.note_problem_repeat(&wh, rec);
+            }
         }
         Some(self.count_on(i, about, now_ms))
     }

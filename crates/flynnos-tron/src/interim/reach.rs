@@ -157,6 +157,19 @@ where
         m: &Machine,
         c: Command<'_>,
     ) -> Result<(u64, Result<JobReport, Failed>), String> {
+        self.device_run_noting(who, reach, m, c, |_| {})
+    }
+
+    /// [`Tron::device_run`] with `starting` called with the job's number
+    /// once it is recorded and before the command is sent (FT-1403).
+    pub fn device_run_noting(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        c: Command<'_>,
+        starting: impl FnOnce(u64),
+    ) -> Result<(u64, Result<JobReport, Failed>), String> {
         let hide = reach.masker();
         let args = command_args(&hide.text(c.label.unwrap_or(c.text)), c.text, c.limit_s);
         let intent = DeviceActionRec {
@@ -179,6 +192,7 @@ where
             snapshot_hash: None,
         };
         let no = self.note_device(who, intent)?;
+        starting(no);
         let r = reach.start(
             m,
             self.reader.now_ms(),

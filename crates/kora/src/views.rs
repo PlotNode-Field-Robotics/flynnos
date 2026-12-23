@@ -95,7 +95,7 @@ pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>)
         "escalated": p.escalated,
         "ready": p.ready(),
         "blocked": p.blocked,
-        "notes": p.notes,
+        "notes": p.notes.iter().chain(&w.job_notes).collect::<Vec<_>>(),
         "score": verdict.map(|m| json!({"verdict": m.verdict, "by": m.by, "who": m.who,
             "door": m.door, "session": m.session, "at_ms": m.at_ms, "note": m.note,
             "note_source": match m.who {

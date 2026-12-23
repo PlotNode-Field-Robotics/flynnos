@@ -1951,3 +1951,126 @@ fn without_a_map_the_devices_two_copies_are_listed_as_before() {
     assert_eq!(listed(&kora, "kvmd_down").len(), 2);
     assert_eq!(listed(&kora, "unit_failed").len(), 1);
 }
+
+// ---- 6: rows inside a job of the device tool (FT-1403) ----
+
+/// The note of job J-12 of session s-1 on DV-4, for ten minutes from `from`.
+fn job_note(t: &Tmp, units: &[&str], package: bool, from: i64) {
+    let note = kora::jobs::JobNote {
+        job: "J-12".into(),
+        session: "s-1".into(),
+        device: "DV-4".into(),
+        units: units.iter().map(|u| (*u).to_string()).collect(),
+        package,
+        start_ms: from,
+        end_ms: from + 10 * MIN,
+    };
+    let dir = kora::jobs::dir_of(&t.path().join("kora"));
+    kora::jobs::write(&dir, &note, from).unwrap();
+}
+
+const WORKING: &str = "job J-12 of session s-1 was working on this unit then";
+const PACKAGES: &str = "job J-12 of session s-1 was doing package work then";
+
+fn job_notes(row: &serde_json::Value) -> Vec<String> {
+    row["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.as_str())
+        .filter(|n| n.contains("job J-"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `alpha.service` fails once, with the note `job` makes before it. The unit
+/// row and the ticket row.
+fn failed_inside(job: impl FnOnce(&Tmp)) -> (serde_json::Value, serde_json::Value) {
+    let t = Tmp::new("jobnote");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    job(&t);
+    let e = unit_line("alpha.service", T0);
+    post_up(&kora, &k, vec![e.clone()], own_copy(&e), DAY, T0);
+    let one = |playbook: &str| {
+        let rows = listed(&kora, playbook);
+        assert_eq!(rows.len(), 1, "{playbook}: {rows:?}");
+        rows[0].clone()
+    };
+    (one("unit_failed"), one("open_ticket"))
+}
+
+#[test]
+fn a_row_inside_a_job_says_so_and_is_otherwise_the_same() {
+    let (plain, plain_ticket) = failed_inside(|_| {});
+    assert!(job_notes(&plain).is_empty(), "{plain}");
+    // a restart of this unit that fails: the row stays, with the note
+    for (units, package, words) in [
+        (&["alpha"][..], false, WORKING),
+        (&["alpha.service"][..], true, WORKING),
+        (&[][..], true, PACKAGES),
+    ] {
+        let (row, ticket) = failed_inside(|t| job_note(t, units, package, T0 - MIN));
+        assert_eq!(job_notes(&row), [words], "{row}");
+        assert_eq!(job_notes(&ticket), [words], "{ticket}");
+        for (a, b) in [(&row, &plain), (&ticket, &plain_ticket)] {
+            for key in [
+                "id",
+                "urgency",
+                "seen_count",
+                "issue",
+                "escalated",
+                "expected",
+            ] {
+                assert_eq!(a[key], b[key], "{key}");
+            }
+        }
+    }
+    // another unit, a job that had ended, and one not yet started
+    for (unit, from) in [
+        ("bravo", T0 - MIN),
+        ("alpha", T0 - HOUR),
+        ("alpha", T0 + HOUR),
+    ] {
+        let (row, ticket) = failed_inside(|t| job_note(t, &[unit], false, from));
+        assert!(job_notes(&row).is_empty(), "{unit} {from}: {row}");
+        assert!(job_notes(&ticket).is_empty(), "{unit} {from}: {ticket}");
+    }
+    // a broken file is no note
+    let (row, _) = failed_inside(|t| {
+        let dir = kora::jobs::dir_of(&t.path().join("kora"));
+        std::fs::write(dir.join("J-12.job"), "{half").unwrap();
+    });
+    assert!(job_notes(&row).is_empty(), "{row}");
+}
+
+#[test]
+fn a_later_repeat_inside_a_job_is_said_once_on_the_row() {
+    let t = Tmp::new("jobrepeat");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    send(&kora, &k, "DV-4", vec![unit_line("alpha.service", T0)], T0);
+    job_note(&t, &["alpha"], false, T0 + HOUR - MIN);
+    // inside the planner's cooldown and past it
+    for at in [T0 + HOUR, T0 + HOUR + MIN, T0 + HOUR + 9 * MIN] {
+        send(&kora, &k, "DV-4", vec![unit_line("alpha.service", at)], at);
+    }
+    for playbook in ["unit_failed", "open_ticket"] {
+        let rows = listed(&kora, playbook);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let said = job_notes(&rows[0]);
+        assert_eq!(said, [format!("a later repeat: {WORKING}")], "{rows:?}");
+    }
+}
+
+#[test]
+fn a_job_note_never_quiets_a_silent_device() {
+    let t = Tmp::new("jobsilent");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let b = batch_of("DV-4", "h-1", vec![], vec![hb("DV-4", 1, T0)], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    job_note(&t, &[], true, T0);
+    kora.tick(T0 + 9 * MIN, None);
+    assert_eq!(open_incidents(&kora), 1);
+}

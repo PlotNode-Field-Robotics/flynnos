@@ -35,6 +35,10 @@ flynnos-items = { path = "../flynnos-items" }
 # one text format and its checks, shared, so the writer and the reader cannot
 # drift. A workspace crate already in the lock file; no new dependency.
 kora-core = { path = "../kora-core" }
+# The note a device job leaves for Kora (FT-1403): the one format, its writer
+# and its reader, in her crate. A workspace crate flynnosd already builds; its
+# `net` feature stays off, and it adds no outside code.
+kora = { path = "../kora" }
 # The GEM pages of docs/gem, listed by that crate's build script (FT-484).
 flynnos-gem-pages = { path = "../flynnos-gem-pages" }
 # The kernel: the only writer. Every write tool is a call to it.

@@ -246,3 +246,53 @@ fn a_reboot_is_planned_work_for_kora_and_other_commands_are_not() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FT-1403: what a job works on is noted for Kora, never the command.
+#[test]
+fn a_job_on_units_or_packages_leaves_a_note_without_the_command() {
+    let r = rig();
+    let kora = std::env::temp_dir().join(format!("job-notes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&kora);
+    std::fs::create_dir_all(&kora).unwrap();
+    kora::jobs::ensure(&kora).unwrap();
+    let r = Rig {
+        core: r.core.with_planned_dir(Some(kora.join("planned"))),
+        ..r
+    };
+    let dir = kora::jobs::dir_of(&kora);
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    r.ok("device", run("uptime"));
+    assert_eq!(count(), 0);
+    let command = "TOKEN=synthetic-secret true; echo hello-there; \
+        sudo systemctl restart alpha beta.service && apt-get install -y thing";
+    r.ok("device", run(command));
+    let text = std::fs::read_to_string(dir.join("J-2.job")).unwrap();
+    for word in [
+        "synthetic-secret",
+        "hello-there",
+        "systemctl",
+        "apt-get",
+        "thing",
+    ] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    let n: kora::jobs::JobNote = serde_json::from_str(&text).unwrap();
+    assert_eq!((n.job.as_str(), n.device.as_str()), ("J-2", "DV-1"));
+    assert_eq!(n.units, ["alpha", "beta.service"]);
+    assert!(n.package);
+    // the job's ten minutes and five more, however soon it ends
+    assert_eq!(n.end_ms - n.start_ms, 15 * 60_000);
+    assert!(kora::jobs::plain_session(&n.session), "{}", n.session);
+    assert_eq!(kora::jobs::read_all(&kora, n.start_ms), vec![n]);
+    // one that was never sent leaves none
+    *r.fake.says.lock().unwrap() = "hydrap0id nohome\n".into();
+    let (v, err) = r.call("device", run("sudo systemctl restart gamma"));
+    assert!(err, "{v}");
+    assert_eq!(count(), 1);
+    // and no folder is no error
+    std::fs::remove_dir_all(&dir).unwrap();
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    r.ok("device", run("sudo systemctl restart alpha"));
+    let _ = std::fs::remove_dir_all(&kora);
+}

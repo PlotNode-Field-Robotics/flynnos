@@ -44,6 +44,7 @@ pub mod explain;
 pub mod files;
 pub mod grants;
 pub mod http;
+pub mod jobs;
 pub mod lab;
 pub mod listing;
 pub mod model;
@@ -451,6 +452,7 @@ impl Kora {
         files::ensure_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         // FT-1367: where the fleet updater registers planned work
         windows::ensure(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        jobs::ensure(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = orders::KoraKey::load_or_create(dir)?;
         let enrol = Enrolments::load(dir)?;
         let mut grants = grants::Grants::load(dir)?;
@@ -979,6 +981,11 @@ impl Kora {
         // pairs with the agent's copy, the sample raises what was folded away
         let mut events: Vec<&kora_core::Event> = b.events.iter().collect();
         events.sort_by_key(|e| e.field("sample") == Some("posture"));
+        // FT-1403: the jobs of the device tool, read now so that a job that
+        // just started is said on what its own lines make
+        if !events.is_empty() || !b.would_haves.is_empty() {
+            g.real.set_job_notes(jobs::read_all(&self.dir, now_ms));
+        }
         for e in events {
             // a watcher saying that a device marked off on purpose cannot be
             // reached is not news: stored raw, goes no further. What else it
@@ -1310,6 +1317,7 @@ impl Kora {
             // only this user can write to; and the silence plans that a
             // window that has now ended was holding back
             g.real.set_windows(windows::read_all(&self.dir, now_ms));
+            g.real.set_job_notes(jobs::read_all(&self.dir, now_ms));
             g.real.set_tickets_live(self.act_mode());
             for id in g.real.plan_held_silence(now_ms) {
                 self.log(

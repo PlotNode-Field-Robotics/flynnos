@@ -777,6 +777,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iotower",
+ "kora",
  "kora-core",
  "libc",
  "lightcycle",

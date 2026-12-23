@@ -233,6 +233,8 @@ impl Engine {
                     }
                 }
                 self.say_on_row(&row, &w.plan, now_ms);
+                let t = &w.plan.trigger;
+                self.note_repeat(&row, &w.plan.device, t.unit.as_deref(), t.time_ms);
                 row
             }
             open => {
@@ -404,6 +406,7 @@ impl Engine {
                 "{}|{}|{}|{}",
                 e.device, s.playbook, e.fingerprint, e.time_ms
             );
+            let mut row = None;
             if let Some(r) = self.rows.get_mut(&key) {
                 r.count = r.count.saturating_add(1);
                 r.last_ms = r.last_ms.max(now_ms);
@@ -411,6 +414,10 @@ impl Engine {
                 if let Some(i) = incident {
                     keep_newest(&mut r.incidents, i.to_string(), MAX_KEPT);
                 }
+                row = Some(r.wh.clone());
+            }
+            if let Some(row) = row {
+                self.note_repeat(&row, &e.device, e.unit.as_deref(), e.time_ms);
             }
             if !self.stored(&pair, Origin::Kora) {
                 self.take_off_copy(&pair);
