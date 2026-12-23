@@ -205,6 +205,38 @@ fn when_the_devices_id_is_unreadable_or_not_ready_the_key_is_not_sent() {
 }
 
 #[test]
+fn a_key_put_in_the_id_file_by_mistake_is_never_said() {
+    use std::os::unix::fs::PermissionsExt;
+    const PASTED: &str = "synthetic-key-SYNTHETIC0000.not-a-real-one";
+    let r = rig();
+    r.device("hass", "Home Assistant OS (synthetic)");
+    let file = r.key.with_file_name("ha-token.device");
+    std::fs::write(&file, PASTED).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (v, err) = r.states();
+    assert!(err && v["error"]["code"] == "illegal_state", "{v}");
+    assert!(v.to_string().contains("DV- and a number"), "{v}");
+    // the whole answer, its text too, and what was recorded
+    let answer = r.core.call(
+        "home_assistant",
+        json!({"do": "rest", "name": "GET /api/states"})
+            .as_object()
+            .cloned(),
+        &common::agent("desk-a"),
+    );
+    let records = r.core.store.read(|v, _| {
+        v.device_actions
+            .values()
+            .map(|d| serde_json::to_value(&d.rec).unwrap().to_string())
+            .collect::<String>()
+    });
+    for said in [serde_json::to_string(&answer).unwrap(), records] {
+        assert!(!said.contains("SYNTHETIC0000"), "{said}");
+    }
+    assert!(r.asked().is_empty(), "nothing is sent: {:?}", r.asked());
+}
+
+#[test]
 fn a_read_only_agent_cannot_fire_a_webhook_however_its_path_is_written() {
     let r = rig();
     r.device("hass", "Home Assistant OS (synthetic)");
