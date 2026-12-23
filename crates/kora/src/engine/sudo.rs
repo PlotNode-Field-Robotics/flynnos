@@ -15,6 +15,7 @@
 
 use super::*;
 use kora_core::logprefix;
+use kora_core::wire::Evidence;
 
 /// The playbook of a refused sudo.
 pub(super) const SUDO: &str = "sudo_denied";
@@ -385,6 +386,12 @@ impl Engine {
                     w.plan.explain = words(&d.user, &programs, service, caddy);
                     w.plan.urgency = shown;
                     w.evidence = evidence;
+                    // a row's view shows its trigger first: on the shared
+                    // report that is the latest line. No device plans this,
+                    // so no copy is paired by the trigger.
+                    if many {
+                        w.plan.trigger = Evidence::of(e);
+                    }
                     self.replace_would_have(w);
                 }
                 let wh = row.wh.clone();
