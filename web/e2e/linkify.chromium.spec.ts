@@ -29,6 +29,22 @@ test('an address that could read as another site stays text', () => {
   expect(links('https://example.test/@name?to=a@b')).toEqual(['https://example.test/@name?to=a@b']);
 });
 
+test('an address links only when the site it shows is where it goes', () => {
+  const texts = [
+    'https:///good.test@evil.test',
+    'https://\\good.test@evil.test',
+    'https://good.test\\@evil.test',
+    'https://good.test%2f@evil.test',
+    'https://@evil.test',
+    'https:///evil.test/x',
+    'https://ex\u00E4mple.test/a',
+    'https://%65xample.test/',
+  ];
+  for (const t of texts) expect(links(t), JSON.stringify(t)).toEqual([]);
+  for (const t of ['HTTPS://Example.test/x', 'https://example.test/a?b=c@d#e@f', 'http://example.test:8080/', 'https://xn--exmple-cua.test/a'])
+    expect(links(t), t).toEqual([t]);
+});
+
 test('a large hostile text is cut up quickly', () => {
   const many = `https://example.test/${')'.repeat(1900)} `.repeat(100);
   const one = `https://example.test/${')'.repeat(200_000)}`;

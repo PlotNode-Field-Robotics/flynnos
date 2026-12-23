@@ -16,9 +16,7 @@ export interface LinkPart {
 // taken whole and left as text, never linked cut short: safeHref)
 const FIND = /(https?:\/\/[^\s<>"'`]+)|(?<![\w-])((?:FT|F|D)-[0-9]{1,12})(?![\w-])/gi;
 
-// what makes a link read like one site and go to another: a name before the
-// host (`name@host`), and characters that are not seen (direction marks, joiners)
-const USERINFO = /^https?:\/\/[^/?#\\]*@/i;
+// characters that are not seen (direction marks, joiners) can make one site read like another
 const HIDDEN = /\p{Cf}/u;
 
 const OPENER: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
@@ -37,6 +35,22 @@ function trimUrl(url: string): string {
   return url.slice(0, end);
 }
 
+/** Whether the site the text shows is where a browser would go. The platform's own parser decides. */
+function goesWhereItReads(text: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  // right after `//` stands the host the parser found, and then the host ends
+  const start = `${url.protocol}//${url.hostname}`;
+  if (text.slice(0, start.length).toLowerCase() !== start.toLowerCase()) return false;
+  return ['', '/', '?', '#', ':'].includes(text.charAt(start.length));
+}
+
 export function linkParts(src: string): LinkPart[] {
   const out: LinkPart[] = [];
   let last = 0;
@@ -47,7 +61,7 @@ export function linkParts(src: string): LinkPart[] {
       const after = String.fromCodePoint(src.codePointAt(m.index + m[1].length) ?? 32);
       const text = trimUrl(m[1]);
       const href = safeHref(text);
-      if (!href || USERINFO.test(text) || HIDDEN.test(m[1] + after)) continue;
+      if (!href || HIDDEN.test(m[1] + after) || !goesWhereItReads(href)) continue;
       part = { text, href };
     } else {
       // ids are written in capitals: `ft-12` in a branch name is not one
