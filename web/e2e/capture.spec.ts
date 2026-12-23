@@ -1,4 +1,5 @@
 import { expect, openShell, test } from './fixtures';
+import { mockApi } from './mockapi';
 import type { Page } from '@playwright/test';
 
 // Portal stage 4: the Capture screen and its offline queue. The server is the
@@ -279,4 +280,62 @@ test('being signed out by the server keeps the queue, and it goes after the next
   await expect(page.getByRole('heading', { name: /Waiting to send/ })).toHaveCount(0);
   // the flush finishes after the heading goes; wait for the server to see it
   await expect.poll(() => state.captured.size).toBe(1);
+});
+
+/** A second tab of the same browser (same device database), offline, with the queue read. */
+async function secondTab(page: Page, state: Parameters<typeof mockApi>[1], count: number) {
+  const other = await page.context().newPage();
+  await other.addInitScript(() => sessionStorage.setItem('flynnos-boot-seen', '1'));
+  await mockApi(other, state);
+  await offline(other);
+  await other.goto('/capture');
+  await expect(other.getByRole('heading', { name: `Waiting to send (${count})` })).toBeVisible();
+  return other;
+}
+
+test('a capture one tab already sent is not sent again by another tab', async ({ page }) => {
+  const state = await openShell(page, '/capture');
+  await offline(page);
+  await capture(page, 'sent by the first tab');
+  await stored(page, ['sent by the first tab']);
+  const other = await secondTab(page, state, 1);
+  await online(page);
+  await expect(page.getByRole('heading', { name: /Waiting to send/ })).toHaveCount(0);
+  await stored(page, []);
+  await online(other);
+  await expect(other.getByRole('heading', { name: /Waiting to send/ })).toHaveCount(0);
+  expect(state.captureLog.map((c) => c.subject)).toEqual(['sent by the first tab']);
+});
+
+test('captures thrown away by signing out in one tab are not sent by another', async ({ page }) => {
+  const state = await openShell(page, '/capture');
+  await offline(page);
+  await capture(page, 'thrown away');
+  await stored(page, ['thrown away']);
+  const other = await secondTab(page, state, 1);
+  await page.goto('/security');
+  await expect(page.getByText('Synthetic phone').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign out and lose them' }).click();
+  await expect.poll(() => held(page)).toEqual([]);
+  // signed in again elsewhere; the second tab still has it in memory
+  state.signedIn = true;
+  await online(other);
+  await expect(other.getByRole('heading', { name: /Waiting to send/ })).toHaveCount(0);
+  expect(state.captureLog).toHaveLength(0);
+});
+
+test('a send that never answers is given up and the capture keeps waiting', async ({ page }) => {
+  await page.clock.install();
+  await openShell(page, '/capture');
+  let asked = 0;
+  // no answer, ever
+  await page.route('**/api/v1/capture', () => {
+    asked += 1;
+  });
+  await capture(page, 'hung on the way');
+  await expect.poll(() => asked).toBe(1);
+  await page.clock.fastForward(31_000);
+  await expect(page.getByRole('status').filter({ hasText: 'cannot be reached' })).toBeVisible();
+  await stored(page, ['hung on the way']);
 });

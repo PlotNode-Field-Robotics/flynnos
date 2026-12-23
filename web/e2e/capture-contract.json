@@ -1,0 +1,19 @@
+{
+  "about": "What POST /api/v1/capture takes and answers. Read by the Rust route tests and by capture-contract.spec.ts (against the mock). \"fill\" sets a field to that many x characters.",
+  "first_keys": ["applied", "created", "ok", "proof", "receipt", "warnings"],
+  "replay_keys": ["created", "ok", "proof", "receipt", "replayed"],
+  "cases": [
+    {"name": "an idea", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001"}, "status": 200},
+    {"name": "an idea of 80 characters", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001"}, "status": 200, "fill": {"subject": 80}},
+    {"name": "an idea of 81 characters", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001"}, "status": 400, "kind": "subject", "fill": {"subject": 81}},
+    {"name": "a note of 2000 characters", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001", "as": "note"}, "status": 200, "fill": {"subject": 2000}},
+    {"name": "a note of 2001 characters", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001", "as": "note"}, "status": 400, "kind": "subject", "fill": {"subject": 2001}},
+    {"name": "an empty subject", "body": {"subject": "   ", "idempotency_key": "contract-key-0001"}, "status": 400, "kind": "subject"},
+    {"name": "an unknown kind of capture", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001", "as": "task"}, "status": 400, "kind": "as"},
+    {"name": "an unknown field", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001", "kind": "task"}, "status": 400, "kind": "json"},
+    {"name": "a note with a body", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001", "as": "note", "body": "more"}, "status": 400, "kind": "body"},
+    {"name": "a body over 20000 characters", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001"}, "status": 400, "kind": "body", "fill": {"body": 20001}},
+    {"name": "a tag over 40 characters", "body": {"subject": "a synthetic thought", "idempotency_key": "contract-key-0001", "tags": ["ttttttttttttttttttttttttttttttttttttttttt"]}, "status": 400, "kind": "tags"},
+    {"name": "a short key", "body": {"subject": "a synthetic thought", "idempotency_key": "short"}, "status": 400, "kind": "idempotency_key"}
+  ]
+}
