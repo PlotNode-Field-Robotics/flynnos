@@ -347,3 +347,62 @@ fn a_device_with_no_linked_article_has_an_empty_codex_list() {
     let v = StoreDevices::new(tron, None).view();
     assert_eq!(v["devices"][0]["codex"], json!([]));
 }
+
+struct Silent;
+
+impl Carry for Silent {
+    fn answers(&self, _: &str, _: u16) -> bool {
+        false
+    }
+    fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+        Err("silent".into())
+    }
+}
+
+/// FT-1798: only a device marked always on is down, and only once it has been
+/// silent for a while; a record from before the mark reads as not marked.
+#[test]
+fn only_a_marked_and_silent_device_is_down() {
+    let (core, tron, _) = rig("down");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["192.0.2.10"]}}),
+        "k-dev-bench-4",
+    );
+    ready(&core, "k-dev-bench-ready");
+    let dir = std::env::temp_dir().join(format!("fddevices-silent-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("known")).unwrap();
+    let reach = Arc::new(Reach::with_carry(&dir, Arc::new(Silent)));
+    let src = StoreDevices::new(Arc::clone(&tron), Some(Arc::clone(&reach)));
+    let machine = [flynnos_devices::reach::Machine {
+        id: "DV-1".into(),
+        name: "bench".into(),
+        addresses: vec!["192.0.2.10".into()],
+        port: 22,
+        login: "claude".into(),
+        host_keys: vec![],
+    }];
+    let now = 1_796_472_000_000;
+    for ago in [360_000, 240_000, 120_000, 0] {
+        reach.look(&machine, now - ago);
+    }
+
+    let bench = src.view()["devices"][0].clone();
+    assert_eq!(
+        (&bench["up"], &bench["always_on"], &bench["down"]),
+        (&json!(false), &json!(false), &json!(false))
+    );
+    write(
+        &core,
+        json!({"op": "update", "id": "DV-1", "expected_version": "v:2",
+            "set": {"always_on": true}}),
+        "k-dev-bench-mark",
+    );
+    let bench = src.view()["devices"][0].clone();
+    assert_eq!(
+        (&bench["up"], &bench["always_on"], &bench["down"]),
+        (&json!(false), &json!(true), &json!(true))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

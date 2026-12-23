@@ -479,9 +479,12 @@ pub fn devices_json(board: &Board, now_ms: i64) -> Value {
     let mut all = board.snapshot();
     let total = all.len();
     all.retain(|s| s.state != State::Off);
-    all.sort_by(|a, b| (a.state, &a.name).cmp(&(b.state, &b.name)));
     let checked = all.len();
     let off = total - checked;
+    // the always-on devices of the list that are down (FT-1798)
+    all.extend(board.devices_down());
+    all.sort_by(|a, b| (a.state, &a.name).cmp(&(b.state, &b.name)));
+    let checked = all.len();
     let worst = all.first().map(|s| s.state);
     let targets: Vec<Value> = all
         .iter()
@@ -1003,5 +1006,17 @@ mod tests {
         let text = d.to_string();
         assert!(!text.contains("dev-secret-synthetic") && !text.contains("AS-1"));
         assert_eq!(d["targets"][0]["checked_s_ago"], 1);
+    }
+
+    /// FT-1798: an always-on device that is down counts beside the targets.
+    #[test]
+    fn a_down_always_on_device_is_in_the_strip() {
+        let b = Board::new();
+        b.publish(vec![target("a", "Alpha", State::Up)]);
+        b.publish_devices_down(vec![target("DV-1", "bench", State::Down)]);
+        let d = devices_json(&b, 10_000);
+        assert_eq!(d["targets"][0]["id"], "DV-1");
+        assert_eq!(d["worst"], "down");
+        assert_eq!((&d["checked"], &d["off"]), (&json!(2), &json!(0)));
     }
 }

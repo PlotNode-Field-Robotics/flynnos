@@ -867,6 +867,12 @@ fn device() -> KindSpec {
                 "a screen's Home Assistant media player, to wake it and reach it over ADB",
             ),
             f("notes", md(4 * 1024), false, "anything odd about it"),
+            f(
+                "always_on",
+                FieldType::Bool,
+                false,
+                "it should always be on, so silence means down; missing means no",
+            ),
             tags(),
         ],
     }

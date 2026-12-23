@@ -379,6 +379,10 @@ pub struct Seen {
     pub address: Option<String>,
 }
 
+/// How old a look may be and still say something about now (three rounds of
+/// the service's two-minute look).
+pub const STALE_LOOK_MS: i64 = 360_000;
+
 /// Reaches devices. One per service.
 pub struct Reach {
     /// `<data>/secrets/ssh`: the key and the known hosts.
@@ -387,6 +391,8 @@ pub struct Reach {
     /// What the masker must hide from every result.
     secrets: Arc<dyn Credentials>,
     seen: Mutex<BTreeMap<String, Seen>>,
+    /// When each device that does not answer now was first silent.
+    silent: Mutex<BTreeMap<String, i64>>,
     in_flight: Mutex<usize>,
     /// The most bytes one output file of a job may hold.
     file_max: u64,
@@ -435,6 +441,7 @@ impl Reach {
             carry,
             secrets: Arc::new(NoCredentials),
             seen: Mutex::default(),
+            silent: Mutex::default(),
             in_flight: Mutex::new(0),
             file_max: OUTPUT_FILE_MAX,
             screens: Default::default(),
@@ -470,6 +477,26 @@ impl Reach {
     /// What the last contact or look said.
     pub fn seen(&self, id: &str) -> Option<Seen> {
         self.lock_seen().get(id).cloned()
+    }
+
+    /// When the silence of a device began, if it counts as down (FT-1798): the
+    /// last look is recent, found no answer, and none has answered for as long
+    /// as the Up list waits before it raises ([`DEFAULT_ALERT_S`]), so one
+    /// missed look says nothing. Only meant for a device marked always on.
+    ///
+    /// [`DEFAULT_ALERT_S`]: crate::health::DEFAULT_ALERT_S
+    pub fn down_since(&self, id: &str, now_ms: i64) -> Option<i64> {
+        let seen = self.seen(id)?;
+        if seen.up || now_ms - seen.at_ms > STALE_LOOK_MS {
+            return None;
+        }
+        let since = *self
+            .silent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)?;
+        let after = (crate::health::DEFAULT_ALERT_S * 1000) as i64;
+        (seen.at_ms - since >= after).then_some(since)
     }
 
     /// Write down the identity the setup line gave, when there is one. Only
@@ -548,6 +575,18 @@ impl Reach {
             .filter(|a| valid_address(a))
             .find(|a| self.carry.answers(a, m.port))
             .cloned();
+        {
+            // a silence starts again after an answer, or after a gap with no look
+            let going_on = self
+                .seen(&m.id)
+                .is_some_and(|s| !s.up && now_ms - s.at_ms <= STALE_LOOK_MS);
+            let mut silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+            if hit.is_some() {
+                silent.remove(&m.id);
+            } else if !going_on {
+                silent.insert(m.id.clone(), now_ms);
+            }
+        }
         self.lock_seen().insert(
             m.id.clone(),
             Seen {
@@ -1438,6 +1477,40 @@ boot() {"#;
         let out = format!("{}THE-END", "a".repeat(60_000));
         let s = shows(&out, 50, 50 + LOOK_BACK, true);
         assert!(s.len() == 50 && s.ends_with("aaTHE-END"), "{s}");
+    }
+
+    /// FT-1798: one missed look is not down, five minutes of silence is, an
+    /// old look or none says nothing, and an answer ends it.
+    #[test]
+    fn down_needs_a_recent_look_and_five_minutes_of_silence() {
+        struct Flip(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Carry for Flip {
+            fn answers(&self, _: &str, _: u16) -> bool {
+                self.0.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+                Err("not used".into())
+            }
+        }
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = Reach::with_carry(Path::new("/nonexistent"), Arc::new(Flip(up.clone())));
+        let m = machine();
+        let t = |s: i64| 1_000_000 + s * 1000;
+        assert_eq!(r.down_since(&m.id, t(0)), None, "never looked at");
+        r.find(&m, t(0));
+        assert_eq!(r.down_since(&m.id, t(0)), None, "one miss");
+        r.find(&m, t(120));
+        r.find(&m, t(240));
+        assert_eq!(r.down_since(&m.id, t(240)), None);
+        r.find(&m, t(360));
+        assert_eq!(r.down_since(&m.id, t(360)), Some(t(0)));
+        assert_eq!(r.down_since(&m.id, t(360) + STALE_LOOK_MS + 1), None);
+        // after a gap with no look the silence starts again
+        r.find(&m, t(2_000));
+        assert_eq!(r.down_since(&m.id, t(2_000)), None);
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.find(&m, t(2_120));
+        assert_eq!(r.down_since(&m.id, t(2_120)), None);
     }
 
     struct Says(&'static str);

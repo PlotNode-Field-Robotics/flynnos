@@ -211,6 +211,12 @@ where
                     .collect();
                 let seen = self.reach.as_ref().and_then(|r| r.seen(&id));
                 let fresh = seen.as_ref().filter(|s| now - s.at_ms <= stale_ms);
+                let always_on = it.fields.get("always_on") == Some(&Value::Bool(true));
+                let down = always_on
+                    && self
+                        .reach
+                        .as_ref()
+                        .is_some_and(|r| r.down_since(&id, now).is_some());
                 json!({
                     "id": id, "state": "ready",
                     "v": flynnos_items::engine::version_token(it.version),
@@ -228,6 +234,8 @@ where
                         l if l.is_empty() => "claude".to_owned(), l => l },
                     "tags": tags(it),
                     "up": fresh.map(|s| s.up),
+                    "always_on": always_on,
+                    "down": down,
                     "checked_ms": seen.as_ref().map(|s| s.at_ms),
                     "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),
                     "jobs": jobs,

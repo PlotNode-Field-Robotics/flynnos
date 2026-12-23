@@ -114,6 +114,11 @@ pub(crate) fn is_screen(it: &ItemState) -> bool {
     text(it, "reach") == "screen"
 }
 
+/// Marked as one that should always be on (FT-1798); missing is no.
+fn always_on(it: &ItemState) -> bool {
+    it.fields.get("always_on").and_then(Value::as_bool) == Some(true)
+}
+
 /// On the list: not closed, not voided, not retired.
 fn listed(it: &ItemState) -> bool {
     it.kind == flynnos_records::kinds::DEVICE
@@ -309,7 +314,8 @@ where
                     let seen = reach.seen(&m.id);
                     json!({"id": m.id, "name": m.name, "reach": "ssh", "job": text(it, "job"),
                         "system": text(it, "system"), "state": text(it, "state"),
-                        "up": seen.as_ref().map(|s| s.up), "addresses": m.addresses,
+                        "up": seen.as_ref().map(|s| s.up), "always_on": always_on(it),
+                        "addresses": m.addresses,
                         "login": m.login, "notes": text(it, "notes"),
                         "v": crate::core::vtok(it.version)})
                 })
@@ -938,6 +944,7 @@ where
         let mut o = json!({"id": id, "name": text(it, "name"), "reach": reach,
             "job": text(it, "job"), "system": text(it, "system"), "state": text(it, "state")});
         if !is_screen(it) {
+            o["always_on"] = json!(always_on(it));
             let (now_state, ago) = live(self.reach.as_deref(), &id, now);
             o["now"] = json!(now_state);
             if let Some(a) = ago {

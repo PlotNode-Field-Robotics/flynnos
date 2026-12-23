@@ -2,7 +2,7 @@
 id: device
 kind: item-kind
 summary: A record of a device the system talks to, linking it to its asset and its entry in the config file
-spec_hash: de613e6ea04aa170
+spec_hash: b0ff6f5cbc618486
 ---
 
 # device
@@ -28,6 +28,7 @@ A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, H
 | `screen_pin` | Only on a screen: its TLS certificate SHA-256, 64 lower-case hex characters, so FlynnOS can tell it from any other. A screen without one cannot be approved. |
 | `ha_entity` | Only on a screen: its Home Assistant media player (`media_player.` and lower-case letters, digits and underscores). A screen without one cannot be approved. |
 | `notes` | Anything odd about it |
+| `always_on` | `true` for a machine that should always be on. Only such a device can be `down`; left out means no. See below. |
 | `tags` | Up to 20 short labels |
 
 Only Flynn makes a screen `ready`: on the Portal's Devices page, behind his passkey, for a new screen and for the same screen set up again. Anyone else's write that leaves a screen `ready` (a create, an update, a kind change, a close, a reopen or an undo; closed or voided records count too) is refused, unless it was a ready screen before and its `reach`, `screen_pin`, `ha_entity`, `addresses` and `port` stay as they were while it stays `ready`. Anyone may change those in an update that also takes the screen out of `ready` (`state` `waiting` or `retired`); it then waits for Flynn again. Nobody but Flynn turns a ready device into a screen or a ready screen into anything else, another kind included (rule `RC-040`). Closing, reopening or voiding a ready screen is anyone's, and so is undoing that: it comes back as the same screen. A ready screen always has its `screen_pin` and `ha_entity`; a pin and a player are only on a screen, and a screen has no `login` or `host_keys` (rule `RC-041`, checked on the whole record after each write).
@@ -35,6 +36,10 @@ Only Flynn makes a screen `ready`: on the Portal's Devices page, behind his pass
 Only Flynn makes an SSH device `ready` too: his yes to a waiting device, in a chat (the `device` tool's `accept`) or on the Portal. No plan makes a device `ready`, not even with the same change the accept makes; nobody else creates a device as `ready`, changes a ready device's `addresses`, `login`, `host_keys` or `port` while it stays `ready`, or voids a ready device (rule `RC-042`). The one other write that keeps a device `ready` with a new identity is the accept with `replaces`: the same device set up again, its waiting record voided in the same step. For a new address or host key, run the setup line on the machine again (or set `state` `waiting` with the new details) and ask Flynn. Name, job, system, notes and tags stay anyone's, and so do closing and retiring.
 
 A device name may not be blank. If you create one whose name is close to an existing one, FlynnOS warns you.
+
+## Always on
+
+A device marked `always_on` that has not answered for five minutes is `down`: Devices says so, Home counts it, and one question for Flynn is raised, which closes by itself when the device answers again. A device without the mark that does not answer is only `off`. A device not looked at yet, or not for six minutes, is unknown. Set or remove the mark like any other field; the device's access does not change: `{"op":"update","id":"DV-3","expected_version":"v:1","set":{"always_on":true}}`.
 
 ## Example
 

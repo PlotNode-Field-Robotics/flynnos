@@ -771,6 +771,7 @@ impl TargetStatus {
 pub struct Monitor {
     up: UpConfig,
     targets: Vec<Tracker>,
+    silent_is_off: bool,
 }
 
 impl Monitor {
@@ -804,7 +805,17 @@ impl Monitor {
                 })
                 .collect(),
             up,
+            silent_is_off: false,
         }
+    }
+
+    /// Make a target that does not answer Off, never Down (FT-1798). For a
+    /// service that reaches the device list: whether silence is a fault is
+    /// said there, by each device's always-on mark. The levels above
+    /// reachable (logged in, doing its job, data fresh) stay as they are.
+    pub fn silent_is_off(mut self, on: bool) -> Monitor {
+        self.silent_is_off = on;
+        self
     }
 
     pub fn up_config(&self) -> &UpConfig {
@@ -844,6 +855,7 @@ impl Monitor {
         let base = (self.up.interval_s * 1000) as i64;
         let max = (self.up.backoff_max_s * 1000) as i64;
         let alert_default = self.up.down_alert_s;
+        let silent_is_off = self.silent_is_off;
         let Some(t) = self.targets.get_mut(i) else {
             return Vec::new();
         };
@@ -864,6 +876,10 @@ impl Monitor {
             return fx;
         }
         t.confirming = false;
+        let mut r = r;
+        if silent_is_off && r.state == State::Down && r.failed == Some(Level::Reachable) {
+            r.state = State::Off;
+        }
         t.latency_ms = r.latency_ms;
         t.failed = r.failed;
         if r.version.is_some() || r.state == State::Up {
@@ -1032,6 +1048,7 @@ impl Monitor {
 #[derive(Clone, Default)]
 pub struct Board {
     inner: Arc<Mutex<Vec<TargetStatus>>>,
+    devices_down: Arc<Mutex<Vec<TargetStatus>>>,
 }
 
 impl Board {
@@ -1045,6 +1062,19 @@ impl Board {
 
     pub fn snapshot(&self) -> Vec<TargetStatus> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The always-on devices of the list that are down, kept apart from the
+    /// targets (FT-1798): Home adds them to what it counts.
+    pub fn publish_devices_down(&self, s: Vec<TargetStatus>) {
+        *self.devices_down.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    pub fn devices_down(&self) -> Vec<TargetStatus> {
+        self.devices_down
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// `get @health`: the `fields` of the registry item.
@@ -1061,7 +1091,8 @@ impl Board {
                 "targets": list,
                 "worst": worst.map(|s| s.as_str()),
                 "checked": snap.iter().filter(|s| s.state != State::Off).count(),
-                "off": snap.iter().filter(|s| s.state == State::Off).count(),
+                // switched off in the file; a silent one (it has a why) is not
+                "off": snap.iter().filter(|s| s.state == State::Off && s.why.is_none()).count(),
             }));
         }
         let name = id.strip_prefix("@health/")?;

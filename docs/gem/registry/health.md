@@ -20,7 +20,7 @@ The "Up" list: one entry for each thing FlynnOS checks (a plugin device or a pla
 - `latency_ms`, `version`, `failures_in_a_row`;
 - `checked_s_ago`, `seen_s_ago` and `changed_s_ago`, ages in seconds.
 
-[system](../registry/system.md) carries the same list in its `up` field. Targets are switched on in `flynnos.toml`, under `[[target]]`.
+[system](../registry/system.md) carries the same list in its `up` field. Targets are switched on in `flynnos.toml`, under `[[target]]`. Where the service reaches the device list, a target that does not answer is Off and is not listed; `devices` says which machines answer.
 
 It needs the `devices:read` scope on top of read. Without it the call is refused `not_permitted` with `needs_scope`. Only the owner can add the scope: reconnect the connector so a consent page opens, or on the box run `flynnosd grants pending` and `flynnosd grants approve`. Nothing is granted automatically.
 

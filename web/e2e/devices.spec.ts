@@ -117,3 +117,18 @@ test('the side menu has a Devices entry that opens it', async ({ page }) => {
   await expect(page).toHaveURL(/\/devices$/);
   await expect(page.getByRole('heading', { name: 'Devices', level: 1 })).toBeVisible();
 });
+
+test('only a device marked always on is drawn Down, in words, and says it is marked', async ({ page }) => {
+  const devices = newDevices();
+  const list = devices.devices as Record<string, unknown>[];
+  Object.assign(list.find((d) => d.id === 'DV-2')!, { always_on: true, down: true });
+  await openShell(page, '/devices', { devices });
+  const tile = page.getByTestId('list').locator('[data-device="DV-2"]');
+  await expect(tile.locator('[data-how]')).toHaveText('Down');
+  await expect(tile).toContainText('Always on');
+  await expect(page.getByTestId('list').locator('[data-device="DV-1"]')).not.toContainText('Always on');
+  await page.getByRole('button', { name: /^Off/ }).click();
+  await expect(tile).toBeVisible();
+  await tile.locator('a').click();
+  await expect(page.getByTestId('pane').getByTestId('always-on')).toHaveText('Yes: silence means down');
+});

@@ -27,6 +27,10 @@ Devices shows the machines Claude may work on for you. Nothing here runs a comma
 
 Up or off is what the last look found; the page never contacts a device when it opens, so the list appears at once. A device not looked at yet says "Checking" and fills in within a moment. If it still has no answer after a short while, or this service cannot reach devices at all, it says "Not checked yet". If its last look is more than a few minutes old, it says "Unknown" and the open device shows when it was last seen. Off is normal for some devices, such as a tablet asleep or a Raspberry Pi in its case, so its tile is dimmed and never drawn in the colour of a fault.
 
+## Always on and Down
+
+A device marked **always on** says so on its tile and when open. Only such a device can show **Down** (a filled square and the word): it has not answered for five minutes. Without the mark, a silent device is Off. Ask Claude in a chat to set or remove the mark.
+
 ## What is never shown
 
 The page never shows a device's SSH identity, a key or its location, or what a command printed. A command is shown with anything that looks like a password or token hidden, the same way the `device` tool hides it.

@@ -128,7 +128,8 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             rt.config.up.clone(),
             rt.config.targets.clone(),
             crate::up::now_ms(),
-        );
+        )
+        .silent_is_off(rt.reach.is_some());
         let sink = crate::up::LedgerSink::new(
             Arc::clone(&rt.tron),
             &format!("up-{}", crate::up::now_ms()),
@@ -147,14 +148,22 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     // which devices of the list answer, for every new chat's brief
     if let Some(reach) = rt.reach.clone() {
         let (tron, stop) = (Arc::clone(&rt.tron), rt.shutdown.clone());
+        let board = rt.up.clone();
+        let mut sink = crate::up::LedgerSink::new(
+            Arc::clone(&rt.tron),
+            &format!("dv-{}", crate::up::now_ms()),
+        );
         let h = std::thread::Builder::new()
             .name("device-look".into())
             .spawn(move || {
+                let mut judge = crate::up::DeviceJudge::default();
                 loop {
                     let list = tron
                         .reader()
                         .read(|v, _| flynnos_mcp::reach::ready_machines(v));
                     reach.look(&list, crate::up::now_ms());
+                    let marked = tron.reader().read(|v, _| crate::up::always_on(v));
+                    judge.judge(&marked, &reach, &mut sink, &board, crate::up::now_ms());
                     if stop.sleep(Duration::from_secs(crate::devices::LOOK_EVERY_S)) {
                         break;
                     }

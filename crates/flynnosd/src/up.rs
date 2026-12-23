@@ -19,13 +19,13 @@ use crate::logging;
 use flynnos_assets::computed::text;
 use flynnos_devices::Hub;
 use flynnos_devices::health::{
-    Board, Checks, Effect, Monitor, Reach, State, TargetConfig, evaluate,
+    Board, Checks, Effect, Level, Monitor, Reach, State, TargetConfig, TargetStatus, evaluate,
 };
 use flynnos_items::ids::display;
 use flynnos_platform::Shutdown;
 use flynnos_tron::{ApplyErr, Done, Principal, Tron};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -157,6 +157,113 @@ pub fn spawn(
             logging::error("up: cannot start the checker", &[("error", &e.to_string())]);
             None
         }
+    }
+}
+
+// ----------------------------------------------------------- the device list
+
+/// The ready SSH devices marked always on, as (id, name) (FT-1798).
+pub fn always_on(v: &flynnos_items::model::View) -> Vec<(String, String)> {
+    let mut out: Vec<(u64, String)> = v
+        .items
+        .values()
+        .filter(|i| {
+            let text = |f: &str| i.fields.get(f).and_then(Value::as_str).unwrap_or("");
+            i.kind == "device"
+                && i.closed.is_none()
+                && !i.voided
+                && text("state") == "ready"
+                && text("reach") != "screen"
+                && i.fields.get("always_on") == Some(&Value::Bool(true))
+        })
+        .map(|i| {
+            let name = i.fields.get("name").and_then(Value::as_str).unwrap_or("");
+            (i.id, name.to_owned())
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(id, n)| (display(id), n)).collect()
+}
+
+/// Judges the always-on devices after each look: asks Flynn once when one is
+/// down, drops the question when it answers, and puts the down ones on the
+/// [`Board`] for Home. A device not marked is never asked about.
+#[derive(Default)]
+pub struct DeviceJudge {
+    asked: BTreeSet<String>,
+}
+
+impl DeviceJudge {
+    pub fn judge(
+        &mut self,
+        marked: &[(String, String)],
+        reach: &flynnos_devices::reach::Reach,
+        sink: &mut dyn Sink,
+        board: &Board,
+        now: i64,
+    ) {
+        let none = BTreeMap::new();
+        // one no longer marked (or listed): its question goes
+        let gone: Vec<String> = self
+            .asked
+            .iter()
+            .filter(|a| !marked.iter().any(|(id, _)| id == *a))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.asked.remove(&id);
+            let clear = Effect::Clear {
+                name: id.clone(),
+                id,
+                to: State::Off,
+            };
+            sink.apply(&none, &[clear]);
+        }
+        let mut down = Vec::new();
+        for (id, name) in marked {
+            if let Some(since) = reach.down_since(id, now) {
+                let seen_ms = reach.seen(id).map(|s| s.at_ms);
+                down.push(TargetStatus {
+                    id: id.clone(),
+                    name: name.clone(),
+                    state: State::Down,
+                    why: Some("it does not answer".into()),
+                    failed: Some(Level::Reachable),
+                    latency_ms: None,
+                    version: None,
+                    important: true,
+                    device: None,
+                    asset: None,
+                    last_check_ms: seen_ms,
+                    last_seen_ms: None,
+                    last_change_ms: Some(since),
+                    fails: 0,
+                });
+                if !self.asked.contains(id) {
+                    let raise = Effect::Raise {
+                        id: id.clone(),
+                        name: name.clone(),
+                        state: State::Down,
+                        why: None,
+                        since_ms: since,
+                    };
+                    log_effect(&raise);
+                    if sink.apply(&none, &[raise]) {
+                        self.asked.insert(id.clone());
+                    }
+                }
+            } else if reach.seen(id).is_some_and(|s| s.up) {
+                // also closes one raised before a restart
+                self.asked.remove(id);
+                let clear = Effect::Clear {
+                    id: id.clone(),
+                    name: name.clone(),
+                    to: State::Up,
+                };
+                sink.apply(&none, &[clear]);
+            }
+        }
+        board.publish_devices_down(down);
     }
 }
 
@@ -327,8 +434,9 @@ where
                 // Up again: close a question left open, also one raised before
                 // a restart (the new monitor never raised it, so it sends no
                 // Clear for it)
-                if *to == State::Up {
-                    self.close_question(id, State::Up)?;
+                // Off: silence that is no fault (FT-1798) drops one too
+                if matches!(to, State::Up | State::Off) {
+                    self.close_question(id, *to)?;
                 }
                 // a flapping target gets one reading per window
                 if !*record {

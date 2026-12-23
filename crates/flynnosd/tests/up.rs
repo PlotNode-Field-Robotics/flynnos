@@ -9,7 +9,7 @@ use flynnos_devices::{Hub, NoCredentials, parse_devices};
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Principal, Tron, TronConfig};
-use flynnosd::up::{LedgerSink, close_reason, step};
+use flynnosd::up::{DeviceJudge, LedgerSink, close_reason, step};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -425,4 +425,85 @@ fn a_last_seen_dated_in_the_future_does_not_keep_writing() {
         r.step(start + k * 900_000);
     }
     assert_eq!(last_seen(&r), 2);
+}
+
+struct Flip(Arc<std::sync::atomic::AtomicBool>);
+
+impl flynnos_devices::reach::Carry for Flip {
+    fn answers(&self, _: &str, _: u16) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn ssh(
+        &self,
+        _: &[String],
+        _: &[u8],
+        _: Duration,
+    ) -> Result<flynnos_devices::reach::Raw, String> {
+        Err("not used".into())
+    }
+}
+
+/// FT-1798: an always-on device that goes silent is asked about once, the
+/// question goes when it answers, and an unmarked one is never asked about.
+#[test]
+fn an_always_on_device_is_asked_about_once_and_cleared_when_it_answers() {
+    let r = rig();
+    let answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reach = flynnos_devices::reach::Reach::with_carry(
+        std::path::Path::new("/nonexistent"),
+        Arc::new(Flip(answers.clone())),
+    );
+    let machine = [flynnos_devices::reach::Machine {
+        id: "DV-1".into(),
+        name: "bench".into(),
+        addresses: vec!["192.0.2.10".into()],
+        port: 22,
+        login: "claude".into(),
+        host_keys: vec![],
+    }];
+    let marked = [("DV-1".to_string(), "bench".to_string())];
+    let mut judge = DeviceJudge::default();
+    let mut sink = LedgerSink::new(Arc::clone(&r.tron), "dv1");
+    let t = |s: i64| 1_000_000 + s * 1000;
+    let mut look = |s: i64, marked: &[(String, String)]| {
+        reach.look(&machine, t(s));
+        judge.judge(marked, &reach, &mut sink, &r.board, t(s));
+    };
+
+    // silent but not marked: nothing, however long
+    for s in [0, 120, 240, 360] {
+        look(s, &[]);
+    }
+    assert!(r.items("question").is_empty());
+    assert!(r.board.devices_down().is_empty());
+
+    // marked: down, one question, also on the next round
+    look(480, &marked);
+    look(600, &marked);
+    let q = r.items("question");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0].1["subject"], "bench is Down (up:DV-1)");
+    assert_eq!(r.board.devices_down().len(), 1);
+
+    answers.store(true, std::sync::atomic::Ordering::SeqCst);
+    look(720, &marked);
+    assert!(r.items("question")[0].2, "closed");
+    assert!(r.board.devices_down().is_empty());
+}
+
+/// FT-1798: with the device list judging silence, a watched address that does
+/// not answer is Off and raises nothing.
+#[test]
+fn a_silent_watched_target_is_off_when_the_device_list_judges() {
+    let mut r = rig();
+    let (up, raw) = parse_targets(CFG).unwrap();
+    let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
+    r.monitor = Monitor::new(up, targets, 0).silent_is_off(true);
+    r.step(1_000_000);
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    for s in [30, 35, 65, 125, 400] {
+        r.step(1_000_000 + s * 1000);
+    }
+    assert_eq!(r.state(), State::Off);
+    assert!(r.items("question").is_empty());
 }

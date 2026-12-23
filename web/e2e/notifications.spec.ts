@@ -152,3 +152,19 @@ test('with no answers yet there is no count and no row, never a made-up one', as
   const { panel: list } = await openBell(page);
   await expect(list.locator('[data-notice]')).toHaveCount(0);
 });
+
+test('a down device with its question waiting is one notice and is counted once', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  quiet(state);
+  const targets = [{ id: 'DV-1', name: 'bench', state: 'down', word: 'Down', important: true }];
+  (state.home.health as Obj).devices = { worst: 'down', checked: 1, off: 0, targets };
+  const rows = [{ id: 'FT-7', kind: 'question', title: 'bench is Down (up:DV-1)' }];
+  state.home.digest = { ...state.home.digest, needs_flynn: { total: 1, rows } };
+  await start(page, state);
+  await expect(page.getByTestId('the-line')).toContainText('1 device is down: bench.');
+  await expect(page).toHaveTitle('(1) FlynnOS');
+  await expectCount(page, '1');
+  const { panel: box } = await openBell(page);
+  await expect(box).toContainText('bench is Down (up:DV-1)');
+  await expect(box).not.toContainText('bench: Down');
+});
