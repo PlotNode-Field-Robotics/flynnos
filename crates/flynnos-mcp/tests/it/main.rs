@@ -93,6 +93,7 @@ mod hub;
 mod human;
 mod kora_score_ops;
 mod logs;
+mod mcp_reads;
 mod notes_reads;
 mod orientation;
 mod photo_to_fact;
