@@ -476,6 +476,23 @@ impl State {
         }
     }
 
+    /// Forget that a record could not be read, once it reads again or is
+    /// gone, so that the next time is ticketed too.
+    pub fn forget_readable_records(&self) {
+        for key in self.ids("told-unreadable-") {
+            let over = if let Some(id) = key.strip_prefix("installing-") {
+                !self.has_pending(id) || self.pending(id).is_some()
+            } else if let Some(id) = key.strip_prefix("ha-pending-") {
+                !self.has_ha_pending(id) || self.ha_pending(id).is_some()
+            } else {
+                false
+            };
+            if over && let Ok(f) = self.dev_file("told", &format!("unreadable-{key}")) {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+
     /// Was the ticket about this device being behind already filed, for this
     /// kind (`off`, `broken`, `behind`) and release line (`0.3`)?
     pub fn behind_told(&self, dev: &str, kind: &str, line: &str) -> bool {

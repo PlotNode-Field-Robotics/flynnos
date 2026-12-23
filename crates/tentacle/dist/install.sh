@@ -257,7 +257,7 @@ if [ "$pikvm" -eq 1 ]; then
   ro_at_exit() {
     local rc=$?
     # first: the .new files are on the root that ro closes
-    cleanup
+    cleanup || true
     ro || echo "install.sh: ro failed; run ro by hand" >&2
     exit "$rc"
   }
@@ -270,8 +270,10 @@ if [ -x "$PREFIX/tentacle" ]; then
   have=$("$PREFIX/tentacle" --version 2>/dev/null | head -n 1) || have=""
   if [ "$have" != "tentacle $VERSION" ]; then
     keep 0755 "$PREFIX/tentacle"
-    keep 0755 "$ACT"
+    # act and the units go in before the program: after an install that did
+    # not finish they are not the running version's
     if [ ! -f "$UNFINISHED" ] || [ "$have" = "tentacle $(cat "$UNFINISHED")" ]; then
+      keep 0755 "$ACT"
       for x in tentacle.service tentacle.service.d/pikvm.conf tentacle-act@.service tentacle-act.socket; do
         keep 0644 "$UNIT_DIR/$x"
       done

@@ -94,6 +94,9 @@ struct Level {
     /// (disks). Two disks may share it.
     #[serde(default)]
     subject: String,
+    /// Figures of a whole ZFS pool were seen for it (disks).
+    #[serde(default)]
+    pooled: bool,
 }
 
 /// One watched timer.
@@ -196,8 +199,11 @@ pub struct DiskSample<'a> {
     /// Mounted read-only.
     pub read_only: bool,
     /// Figures that can show a disk is full but not that it has room: a ZFS
-    /// dataset whose pool could not be read.
+    /// dataset whose pool could not be read. They only hold back the end of
+    /// a report that pool figures had a part in.
     pub partial: bool,
+    /// Figures of a whole ZFS pool.
+    pub pool: bool,
 }
 
 impl Conditions {
@@ -249,6 +255,7 @@ impl Conditions {
             used_pct,
             read_only,
             partial,
+            pool,
         } = d;
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
@@ -271,9 +278,11 @@ impl Conditions {
         l.subject.clone_from(&subject);
         l.round_ms = t;
         l.missed = 0;
+        l.pooled |= pool;
         // a disk that turned read-only is left as it was: its errors have
         // their own playbook
-        if !watched || !used_pct.is_finite() || (partial && l.over && used_pct < limit) {
+        if !watched || !used_pct.is_finite() || (partial && l.pooled && l.over && used_pct < limit)
+        {
             return;
         }
         let severity = if used_pct >= 98.0 {
@@ -320,6 +329,32 @@ impl Conditions {
                 ..Said::new(full())
             });
         }
+    }
+
+    /// A figure for a mount that has no sample of its own in this round (a
+    /// ZFS dataset beside its pool): only for one already watched.
+    pub fn disk_if_known(
+        &mut self,
+        device: &str,
+        t: i64,
+        key: &str,
+        used_pct: f64,
+        limit: f64,
+        out: &mut Vec<Said>,
+    ) {
+        let Some(l) = self.disks.get(&kora_core::hash::id("mnt-", &[key])) else {
+            return;
+        };
+        let subject = l.subject.clone();
+        let d = DiskSample {
+            mount: &subject,
+            key,
+            used_pct,
+            read_only: false,
+            partial: false,
+            pool: false,
+        };
+        self.disk(device, t, d, limit, out);
     }
 
     /// Is another disk with this sent name reported as full?

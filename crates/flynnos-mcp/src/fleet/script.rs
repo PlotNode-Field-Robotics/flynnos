@@ -320,6 +320,7 @@ const ROOT: &str = "";
 /// The programs an update replaces (`tentacle-act` only where someone
 /// installed it).
 const PROGRAMS: &str = "usr/local/bin/tentacle usr/libexec/tentacle-act";
+const ACT: &str = "usr/libexec/tentacle-act";
 /// The units it replaces, and the one only a PiKVM has.
 const UNITS: &str = "etc/systemd/system/tentacle.service etc/systemd/system/tentacle-act@.service etc/systemd/system/tentacle-act.socket";
 const PIKVM_DROPIN: &str = "etc/systemd/system/tentacle.service.d/pikvm.conf";
@@ -341,8 +342,8 @@ const PUT: &str = r#"put() {
 "#;
 
 /// Before an install: keep what it will replace as `FILE.prev`, and drop the
-/// `.prev` of a file that is not there. The units of an install that did not
-/// finish are not taken for the running version's (install.sh notes that in
+/// `.prev` of a file that is not there. The units and `tentacle-act` of an
+/// install that did not finish are not taken for the running version's (install.sh notes that in
 /// `install-unfinished`). Nothing is announced unless every copy was made.
 pub fn keep_previous(root: &str, pikvm: bool) -> String {
     let units = units(pikvm);
@@ -352,11 +353,10 @@ pub fn keep_previous(root: &str, pikvm: bool) -> String {
   if [ -f "$2" ]; then put "$1" "$2" "$2.prev"; else sudo -n rm -f "$2.prev"; fi
 }}
 if [ -x "$R/usr/local/bin/tentacle" ]; then
-  for p in {PROGRAMS}; do
-    keep 0755 "$R/$p" || {{ echo 'the running Tentacle could not be copied: is the disk full?' >&2; exit {DISK_FULL}; }}
-  done
+  keep 0755 "$R/usr/local/bin/tentacle" || {{ echo 'the running Tentacle could not be copied: is the disk full?' >&2; exit {DISK_FULL}; }}
   note="$R/etc/tentacle/install-unfinished"
   if [ ! -f "$note" ] || [ "$("$R/usr/local/bin/tentacle" --version 2>/dev/null | head -n 1)" = "tentacle $(cat "$note")" ]; then
+    keep 0755 "$R/{ACT}" || {{ echo 'tentacle-act could not be copied: is the disk full?' >&2; exit {DISK_FULL}; }}
     for u in {units}; do
       keep 0644 "$R/$u" || {{ echo 'the unit could not be copied: is the disk full?' >&2; exit {DISK_FULL}; }}
     done
@@ -1195,6 +1195,67 @@ mod tests {
         for (p, text) in files {
             assert_eq!(std::fs::read_to_string(d.join(p)).unwrap(), text, "{p}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The power going off after any step of a rollback leaves whole files
+    /// and `tentacle.prev` in place, and running it again finishes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interrupted_rollback_is_finished_by_running_it_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fleet-cut-{}", std::process::id()));
+        let files = [
+            "usr/local/bin/tentacle",
+            "usr/libexec/tentacle-act",
+            "etc/systemd/system/tentacle.service",
+            "etc/systemd/system/tentacle-act@.service",
+        ];
+        let text = |p: &str, v: &str| format!("#!/bin/sh\necho 'tentacle {v}'\n# {p}\n");
+        let script = rollback_in(&d.to_string_lossy(), false, Version(0, 3, 1));
+        let run = |steps: u32| {
+            let s = format!(
+                "n=0\nsudo() {{ shift; n=$((n+1)); [ $n -le {steps} ] || exit 9; \"$@\"; }}\nsystemctl() {{ :; }}\n{script}"
+            );
+            std::process::Command::new("bash")
+                .args(["-c", &s])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let read = |p: &str| std::fs::read_to_string(d.join(p)).unwrap();
+        let mut finished = false;
+        for steps in 0..100 {
+            let _ = std::fs::remove_dir_all(&d);
+            for p in files {
+                for (path, v) in [(p.to_owned(), "0.3.2"), (format!("{p}.prev"), "0.3.1")] {
+                    let full = d.join(&path);
+                    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                    std::fs::write(&full, text(p, v)).unwrap();
+                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+            let done = run(steps);
+            for p in files {
+                let now = read(p);
+                assert!(
+                    now == text(p, "0.3.1") || now == text(p, "0.3.2"),
+                    "{steps}: {p}"
+                );
+                assert_eq!(read(&format!("{p}.prev")), text(p, "0.3.1"), "{steps}: {p}");
+            }
+            assert!(run(1000), "{steps}: again");
+            for p in files {
+                assert_eq!(read(p), text(p, "0.3.1"), "{steps}: {p}");
+            }
+            if done {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
         let _ = std::fs::remove_dir_all(&d);
     }
 

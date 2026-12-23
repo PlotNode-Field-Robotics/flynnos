@@ -45,6 +45,7 @@ use kora_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::collectors::metrics::FIELD_ZFS_QUIET;
 use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
 
@@ -570,6 +571,7 @@ impl Pipeline {
         // the disk sample's mount before scrubbing: kept here, never sent
         let mut raw = raw;
         let mount_key = raw.fields.remove(FIELD_MOUNT_KEY);
+        let quiet = raw.fields.remove(FIELD_ZFS_QUIET);
         let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
@@ -587,6 +589,9 @@ impl Pipeline {
         if sample {
             e.refresh_fingerprint();
             self.levels(&e, mount_key.as_deref(), now_ms, &mut outs);
+            if let Some(q) = quiet {
+                self.quiet_datasets(e.time_ms, &q, now_ms, &mut outs);
+            }
             self.trends(&e, now_ms, &mut outs);
             self.emit(e, now_ms, &mut outs);
             return outs;
@@ -970,12 +975,33 @@ impl Pipeline {
                         used_pct,
                         read_only: e.fields.get("ro").map(String::as_str) == Some("yes"),
                         partial: e.fields.get("zfs").map(String::as_str) == Some("per_dataset"),
+                        pool: e.fields.get("zfs").map(String::as_str) == Some("pool"),
                     };
                     self.conditions
                         .disk(&device, e.time_ms, d, self.s.disk_full_pct, &mut said);
                 }
             }
             _ => {}
+        }
+        self.say(said, now_ms, outs);
+    }
+
+    /// The datasets of a pool that had no sample of their own: an open
+    /// report about one is kept, and closed, from these figures.
+    fn quiet_datasets(&mut self, t: i64, list: &str, now_ms: i64, outs: &mut Vec<Out>) {
+        let mut said = Vec::new();
+        let mut it = list.split('\0');
+        while let (Some(pct), Some(mount)) = (it.next(), it.next()) {
+            if let Ok(used_pct) = pct.parse() {
+                self.conditions.disk_if_known(
+                    &self.s.device,
+                    t,
+                    mount,
+                    used_pct,
+                    self.s.disk_full_pct,
+                    &mut said,
+                );
+            }
         }
         self.say(said, now_ms, outs);
     }

@@ -130,7 +130,7 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
                 target: unescape_octal(target),
                 fstype,
                 source,
-                read_only: options.split(',').any(|o| o == "ro"),
+                read_only: says_read_only(options),
             })
         })
         .collect();
@@ -164,6 +164,15 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
             }
         })
         .collect()
+}
+
+/// Do a file system's own options (after ` - `) say it is read-only? Since
+/// Linux 6.12 ext4's `errors=remount-ro` no longer sets `ro` there; later
+/// kernels say `emergency_ro`, and `shutdown` takes no write either.
+pub fn says_read_only(options: &str) -> bool {
+    options
+        .split(',')
+        .any(|o| matches!(o, "ro" | "emergency_ro" | "shutdown"))
 }
 
 /// Parse /proc/self/mounts, for when mountinfo cannot be read: one entry
@@ -376,6 +385,8 @@ pub struct Metrics {
     zpool_failures: u32,
     /// It was said that the figures are per dataset.
     zpool_said: bool,
+    /// The fill that counts as nearly full.
+    disk_limit: f64,
 }
 
 impl Metrics {
@@ -400,7 +411,14 @@ impl Metrics {
             zpool_worked: false,
             zpool_failures: 0,
             zpool_said: false,
+            disk_limit: 90.0,
         }
+    }
+
+    /// The configured fill that counts as nearly full.
+    pub fn with_disk_limit(mut self, pct: f64) -> Metrics {
+        self.disk_limit = pct;
+        self
     }
 
     /// Ask `f`, not the system, how full a mount is (tests).
@@ -482,19 +500,37 @@ impl Metrics {
     }
 }
 
+/// The field on a pool's sample that lists its other datasets and their own
+/// fill, `pct\0mount` pairs: a dataset's open report is kept and closed from
+/// it. Taken off by the pipeline, never sent.
+pub const FIELD_ZFS_QUIET: &str = "tentacle.zfs_quiet";
+/// Most datasets listed there.
+const QUIET_MAX: usize = 256;
+
 /// What one disk sample stands for.
 enum Figures {
     /// A file system, from `statvfs`.
     Fs,
-    /// A whole ZFS pool, from `zpool list`.
-    Pool(Zpool),
+    /// A whole ZFS pool, from `zpool list`, with its datasets that are not
+    /// sampled.
+    Pool(Zpool, String),
+    /// A dataset over the limit and fuller than its pool: at its quota.
+    Quota,
     /// A ZFS dataset on its own, because the pool could not be read.
     Dataset,
 }
 
 impl Metrics {
+    /// How full a mount is by its own figures, as `df` says it.
+    fn own_fill(&self, target: &str) -> Option<f64> {
+        let st = (self.statvfs)(Path::new(target)).ok()?;
+        let used = st.total.saturating_sub(st.free) as f64;
+        (st.total > 0).then(|| pct(used, used + st.avail as f64))
+    }
+
     /// The mounts to sample: one per file system, and one per ZFS pool when
-    /// `zpool` answers. A pool is sampled at its root dataset's mount point,
+    /// `zpool` answers, plus any dataset at its quota. A pool is sampled at
+    /// `/` if it is mounted there, else at its root dataset's mount point,
     /// else at its shortest one, so that the name stays the same.
     fn by_pool(
         &mut self,
@@ -560,10 +596,32 @@ impl Metrics {
                 continue;
             };
             let read_only = list.iter().all(|m| m.read_only);
-            list.sort_by_key(|m| (m.source != name, m.target.len(), m.target.clone()));
-            let mut m = list.swap_remove(0);
-            m.read_only = read_only;
-            all.push((m, Figures::Pool(pool.clone())));
+            list.sort_by_key(|m| {
+                (
+                    m.target != "/",
+                    m.source != name,
+                    m.target.len(),
+                    m.target.clone(),
+                )
+            });
+            let mut list = list.into_iter();
+            let Some(mut first) = list.next() else {
+                continue;
+            };
+            first.read_only = read_only;
+            let mut quiet = Vec::new();
+            for m in list {
+                let Some(own) = self.own_fill(&m.target) else {
+                    continue;
+                };
+                if own >= self.disk_limit && own > pool.used_pct() {
+                    all.push((m, Figures::Quota));
+                } else if quiet.len() < 2 * QUIET_MAX {
+                    quiet.push(own.to_string());
+                    quiet.push(cut(&m.target, 400).to_string());
+                }
+            }
+            all.push((first, Figures::Pool(pool.clone(), quiet.join("\0"))));
         }
         all
     }
@@ -583,10 +641,17 @@ impl Metrics {
             // Used as df shows it: total minus what is free for root.
             let used = st.total.saturating_sub(st.free) as f64;
             let usable = used + st.avail as f64;
+            let own = pct(used, usable);
+            // the pool's own dataset may be at a quota too
+            let at_quota = match &figures {
+                Figures::Pool(p, _) => own >= self.disk_limit && own > p.used_pct(),
+                Figures::Quota => true,
+                _ => false,
+            };
             let (used_pct, free) = match &figures {
                 // the root dataset's own `avail` leaves out parity and slop
-                Figures::Pool(p) => (p.used_pct(), p.free.min(st.avail)),
-                _ => (pct(used, usable), st.avail),
+                Figures::Pool(p, _) if !at_quota => (p.used_pct(), p.free.min(st.avail)),
+                _ => (own, st.avail),
             };
             let mut e = Event::new(
                 device,
@@ -604,7 +669,13 @@ impl Metrics {
             .with_field("inodes_free", st.inodes_free.to_string());
             match figures {
                 Figures::Fs => {}
-                Figures::Pool(_) => e = e.with_field("zfs", "pool"),
+                Figures::Quota => e = e.with_field("zfs", "dataset"),
+                Figures::Pool(_, quiet) => {
+                    e = e.with_field("zfs", if at_quota { "dataset" } else { "pool" });
+                    if !quiet.is_empty() {
+                        e = e.with_field(FIELD_ZFS_QUIET, quiet);
+                    }
+                }
                 Figures::Dataset => e = e.with_field("zfs", "per_dataset"),
             }
             if m.read_only {

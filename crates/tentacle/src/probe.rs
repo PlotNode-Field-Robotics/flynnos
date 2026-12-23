@@ -36,7 +36,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::collectors::metrics::{ZPOOL_LIST, arc_reclaimable_kb, parse_zpool, pool_of};
+use crate::collectors::metrics::{
+    ZPOOL_LIST, arc_reclaimable_kb, parse_zpool, pool_of, says_read_only,
+};
 use crate::util::run_cmd;
 
 /// Longest time one call to [`Prober::answers`] may take in all.
@@ -180,6 +182,8 @@ pub struct Prober {
     state: Arc<Mutex<State>>,
     /// The `zpool` program.
     zpool: Arc<str>,
+    /// The `df` program.
+    df: Arc<str>,
 }
 
 impl Prober {
@@ -190,7 +194,14 @@ impl Prober {
             facts,
             state: Arc::new(Mutex::new(State::default())),
             zpool: ZPOOL_LIST[0].into(),
+            df: "df".into(),
         }
+    }
+
+    /// Run `program` as `df` (tests).
+    pub fn with_df(mut self, program: &str) -> Prober {
+        self.df = program.into();
+        self
     }
 
     /// Run `program` for `zpool` (tests).
@@ -366,8 +377,8 @@ impl Prober {
             }
             "mount_missing" => self.mount(arg(0)?).map(|m| m.is_none()),
             "mount_present" => self.mount(arg(0)?).map(|m| m.is_some()),
-            "mount_readonly" => self.mount(arg(0)?).map(|m| m == Some(true)),
-            "mount_writable" => self.mount(arg(0)?).map(|m| m == Some(false)),
+            "mount_readonly" => self.writable(arg(0)?).map(|m| m == Some(false)),
+            "mount_writable" => self.writable(arg(0)?).map(|m| m == Some(true)),
             "block_device_present" => self.block_device(arg(0)?),
             "block_device_absent" => self.block_device(arg(0)?).map(|p| !p),
             "memory_used_above" => {
@@ -424,14 +435,35 @@ impl Prober {
     /// the file system says (the options after ` - `): under
     /// `ProtectSystem=strict` every mount is `ro` to the Tentacle while the
     /// host writes to it.
-    fn mount(&self, path: &str) -> Option<Option<bool>> {
+    fn mount(&self, path: &str) -> Option<Option<MountLine>> {
         let text = self.host_mounts()?;
-        Some(
-            mount_lines(&text)
-                .filter(|m| m.target == path)
-                .last()
-                .map(|m| m.read_only),
-        )
+        Some(mount_lines(&text).filter(|m| m.target == path).last())
+    }
+
+    /// Can what is mounted there be written? `Some(None)`: nothing is.
+    /// Unanswered for an ext4 that has recorded errors and shows no
+    /// read-only flag: since Linux 6.12 it may have gone read-only unsaid.
+    fn writable(&self, path: &str) -> Option<Option<bool>> {
+        let Some(m) = self.mount(path)? else {
+            return Some(None);
+        };
+        if !m.read_only && m.fstype == "ext4" && self.ext4_errors(&m.dev) > 0 {
+            return None;
+        }
+        Some(Some(!m.read_only))
+    }
+
+    /// The errors ext4 has recorded on the device `major:minor`; 0 if unknown.
+    fn ext4_errors(&self, dev: &str) -> u64 {
+        std::fs::canonicalize(self.cfg.sys_root.join("dev/block").join(dev))
+            .ok()
+            .and_then(|p| p.file_name().map(std::ffi::OsStr::to_owned))
+            .and_then(|name| {
+                let dir = self.cfg.sys_root.join("fs/ext4").join(name);
+                read_capped(&dir.join("errors_count"), 64)
+            })
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
     }
 
     /// PID 1's mount table, or our own where that cannot be read.
@@ -495,8 +527,9 @@ impl Prober {
         best
     }
 
-    /// A ZFS mount is judged by its pool, as the disk samples are. When the
-    /// pool cannot be read the dataset's own figure can say yes, never no.
+    /// A ZFS mount is judged by its pool and by its own figure, as the disk
+    /// samples are. When the pool cannot be read the dataset's own figure can
+    /// say yes, never no.
     fn disk_used_above(&self, mount: &str, n: f64) -> Option<bool> {
         if !mount.starts_with('/') {
             return None;
@@ -520,15 +553,18 @@ impl Prober {
             .filter(|o| o.code == Some(0))
             .and_then(|o| {
                 parse_zpool(&String::from_utf8_lossy(&o.stdout)).remove(pool_of(&zfs.source))
-            });
-        match pool {
-            Some(p) => Some(p.used_pct() > n),
-            None => self.disk_used_pct(mount).filter(|u| *u > n).map(|_| true),
+            })
+            .map(|p| p.used_pct());
+        // the pool, or the dataset's own quota: either above is above
+        let own = self.disk_used_pct(mount);
+        if pool.is_some_and(|u| u > n) || own.is_some_and(|u| u > n) {
+            return Some(true);
         }
+        pool.and(own).map(|_| false)
     }
 
     fn disk_used_pct(&self, mount: &str) -> Option<f64> {
-        let o = self.run_probe(&["df".into(), "-P".into(), mount.to_string()])?;
+        let o = self.run_probe(&[self.df.to_string(), "-P".into(), mount.to_string()])?;
         if o.code != Some(0) {
             return None;
         }
@@ -594,7 +630,7 @@ fn mount_lines(text: &str) -> impl Iterator<Item = MountLine> {
             target: unescape_mount(target),
             fstype: fstype.to_string(),
             source: source.to_string(),
-            read_only: options.split(',').any(|o| o == "ro"),
+            read_only: says_read_only(options),
         })
     })
 }

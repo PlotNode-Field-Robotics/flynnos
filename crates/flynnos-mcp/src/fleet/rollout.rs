@@ -13,6 +13,7 @@
 //! | `installing-<id>` (Linux, PiKVM) | an install was started and its end is not known: device off, connection lost, device or Kora unreadable, or the install still running | `Waiting` / `Unreachable` | yes: nothing else is touched until it settles | install over and healthy on the new version (settled), on the old one (dropped), else `tentacle.prev` put back and the release halted |
 //! | `installing-<id>` (Mac) | the same on a Mac | `Waiting` | never | settled by the Mac's own steps at a later contact |
 //! | `installing-<id>` (NixOS, with the generation before) | a switch, or the way back from it, whose end is not known | `Waiting` / `Unreachable`; `Failed` if the release was already found bad | never (unless it is the canary) | healthy on the new one: pin committed, `Updated`; old one on the noted generation: dropped; else back to that generation and the release halted |
+//! | `installing-<id>` or `ha-pending-<id>` that cannot be read | what was started is not known; one ticket (`told-unreadable-*`, forgotten when it reads again or is gone) | `Waiting` | only as the canary | a person deletes the file |
 //! | `parked-<id>` | the device left the list mid-install; one ticket names it | no row | never | listed again: back to `installing-<id>` |
 //! | `ha-pending-<id>` | an app update was begun | see [`ha_flow_with`] | no | settled first, even during a halt |
 //! | `netfail-<id>` | a download did not go through and nothing changed | `Waiting` | only as the canary | from the third run in a row one ticket (`told-download-*`); any other result resets the count |
@@ -361,6 +362,7 @@ pub fn run_once(
     let mut rep = Report::default();
     if !cfg.dry_run {
         state.migrate_mac_hold();
+        state.forget_readable_records();
     }
     // A begun app update on Home Assistant is settled first, on every run,
     // before the release is read: it needs only what its marker recorded, so
@@ -434,15 +436,19 @@ pub fn run_once(
                 }
                 continue;
             };
-            // (a record that cannot be read is still a record: it blocks)
+            // a record that cannot be read is still a record: nothing is
+            // done on that device, and the rest goes on (unless it is the
+            // canary)
             let p = state.pending(&id);
+            let unreadable = p.is_none() && state.has_pending(&id);
             let is_mac = p.is_some_and(|p| p.mac);
             let is_nix = p.is_some_and(|p| p.generation.is_some());
             let outcome = recover(cfg, flynn, clock, state, d);
             // a laptop (a Mac, a NixOS one) that is asleep, away, or could not
             // be put back waits and holds nobody back; a Mac's failure halts
             // the Macs only, a NixOS one the release. The canary always holds.
-            let may_wait = (is_mac || is_nix) && !d.name.eq_ignore_ascii_case(&cfg.canary);
+            let may_wait =
+                (is_mac || is_nix || unreadable) && !d.name.eq_ignore_ascii_case(&cfg.canary);
             let settled_now = matches!(outcome, Outcome::Current);
             // (settling halted the release it was installing; an older one
             // failing says nothing against this one)
@@ -455,7 +461,7 @@ pub fn run_once(
                 name: d.name.clone(),
                 outcome,
             };
-            if is_nix && !settled_now {
+            if (is_nix || unreadable) && !settled_now {
                 kept.push((id.clone(), row.clone()));
             }
             rep.rows.push(row);
@@ -1352,6 +1358,7 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
 fn unreadable_record(
     cfg: &Config,
     flynn: &mut dyn Flynn,
+    clock: &dyn Clock,
     state: &State,
     d: &Dev,
     kind: &str,
@@ -1362,13 +1369,19 @@ fn unreadable_record(
         &format!("{}: the updater cannot read its record {file}", d.name),
         80,
     );
+    let stopped = if d.name.eq_ignore_ascii_case(&cfg.canary) {
+        "This is the canary, so no device is updated until this is settled."
+    } else {
+        "Nothing is installed or put back on this device until this is settled; the other devices are updated as usual."
+    };
     let body = format!(
-        "tentacle-fleet found {file} in its state folder and cannot read it, so it does not know what was started on {name} ({id}). Nothing is installed there until this is settled: check the Tentacle on the device, then delete {file}. Parent: {epic}.",
+        "tentacle-fleet found {file} in its state folder and cannot read it, so it does not know what was started on {name} ({id}). {stopped} To clear it: check the Tentacle on the device, then delete {file} from the updater's state folder on the server. Parent: {epic}.",
         name = d.name,
         id = d.id,
         epic = cfg.epic,
     );
-    let key = format!("tentacle-update-{told}");
+    // (dated: the same record unreadable again later is a new ticket)
+    let key = format!("tentacle-update-{told}-{}", clock.now_ms());
     if !cfg.dry_run && !state.told(&told) && flynn.file_ticket(&key, &subject, &body).is_ok() {
         state.set_told(&told);
     }
@@ -1388,7 +1401,7 @@ fn recover(
 ) -> Outcome {
     let Some(p) = state.pending(&d.id) else {
         if state.has_pending(&d.id) {
-            return unreadable_record(cfg, flynn, state, d, "installing");
+            return unreadable_record(cfg, flynn, clock, state, d, "installing");
         }
         return Outcome::Current;
     };
@@ -2243,7 +2256,7 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
             return o;
         }
     } else if cx.state.has_ha_pending(&d.id) {
-        return unreadable_record(cx.cfg, cx.flynn, cx.state, d, "ha-pending");
+        return unreadable_record(cx.cfg, cx.flynn, cx.clock, cx.state, d, "ha-pending");
     }
     if settle_only {
         return Outcome::Current;

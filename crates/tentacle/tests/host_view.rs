@@ -2,12 +2,17 @@
 //! how it is put there (FT-1575, FT-1572 in `tentacle-act`, FT-1582).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kora_core::{Event, Severity};
 use tentacle::collectors::Poll;
-use tentacle::collectors::metrics::{Metrics, arc_reclaimable_kb};
+use tentacle::collectors::kmsg::parse_record;
+use tentacle::collectors::metrics::{
+    FIELD_ZFS_QUIET, Metrics, arc_reclaimable_kb, parse_mountinfo,
+};
 use tentacle::conditions::{Conditions, DiskSample};
+use tentacle::pipeline::{Out, Pipeline, Settings};
 use tentacle::probe::{Facts, ProbeCfg, Prober};
 use tentacle::sys::FsStat;
 
@@ -69,13 +74,30 @@ fn mount_checks_read_the_hosts_table_and_the_file_systems_own_options() {
     assert_eq!(p.answer("disk_used_above:/root:0", T0), None);
 }
 
+/// A prober whose `zpool` and `df` give these percentages.
+fn zfs_prober(d: &Path, pool: u32, own: u32) -> Prober {
+    script(
+        &d.join("zpool"),
+        &format!("printf 'tank\\t100\\t{pool}\\t{}\\n'", 100 - pool),
+    );
+    script(
+        &d.join("df"),
+        &format!("printf 'head\\nx 100 {own} 1 {own}%% /tank\\n'"),
+    );
+    prober(d)
+        .with_zpool(d.join("zpool").to_str().unwrap())
+        .with_df(d.join("df").to_str().unwrap())
+}
+
 #[test]
 fn a_zfs_disk_check_is_answered_by_its_pool() {
     let d = tmp("probe-zfs");
-    let table = "40 1 0:50 / /tank rw - zfs tank rw\n";
-    put(&d, "proc/self/mountinfo", table);
-    script(&d.join("zpool"), "printf 'tank\\t1000\\t950\\t50\\n'");
-    let p = prober(&d).with_zpool(d.join("zpool").to_str().unwrap());
+    put(
+        &d,
+        "proc/self/mountinfo",
+        "40 1 0:50 / /tank rw - zfs tank rw\n",
+    );
+    let p = zfs_prober(&d, 95, 1);
     assert_eq!(p.answer("disk_used_above:/tank:90", T0), Some(true));
     assert_eq!(p.answer("disk_used_above:/tank:96", T0), Some(false));
 }
@@ -182,6 +204,174 @@ fn a_moments_trouble_with_zpool_sends_no_dataset_figures() {
     assert_eq!((disks.len(), notes.len()), (2, 1));
 }
 
+static QUOTA_FREE: AtomicU64 = AtomicU64::new(0);
+
+/// `…/full` is a dataset at its quota; everything else has room.
+fn one_at_quota(p: &Path) -> Result<FsStat, String> {
+    let avail = if p.ends_with("full") {
+        QUOTA_FREE.load(Ordering::Relaxed)
+    } else {
+        990
+    };
+    Ok(FsStat {
+        total: 1000,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn a_dataset_at_its_quota_is_reported_and_closed_while_it_stays_mounted() {
+    let d = tmp("quota");
+    put(
+        &d,
+        "proc/self/mountinfo",
+        "40 1 0:50 / /tank rw - zfs tank rw\n41 1 0:51 / /tank/full rw - zfs tank/full rw\n",
+    );
+    let mut m = metrics(&d, || Ok("tank\t1000\t100\t900\n".into()))
+        .with_statvfs(one_at_quota)
+        .with_disk_limit(90.0);
+    let mut s = Settings::new("DV-0");
+    s.disk_full_pct = 90.0;
+    let mut p = Pipeline::new(s, 0).unwrap();
+    let mut said = Vec::new();
+    let mut run = |m: &mut Metrics, n: i64| {
+        let mut out = Vec::new();
+        m.poll("DV-0", T0 + n * MIN5, &mut out).unwrap();
+        for e in out {
+            for o in p.process(e, T0 + n * MIN5) {
+                if let Out::Event(e) = o {
+                    assert!(!e.fields.contains_key(FIELD_ZFS_QUIET), "never sent");
+                    if e.message.starts_with("disk ") && !e.message.starts_with("disk sample") {
+                        said.push(e.message);
+                    }
+                }
+            }
+        }
+    };
+    for n in 0..3 {
+        run(&mut m, n);
+    }
+    // under the limit again: no sample of its own, and still mounted
+    QUOTA_FREE.store(990, Ordering::Relaxed);
+    for n in 3..12 {
+        run(&mut m, n);
+    }
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("/tank/full nearly full"), "{said:?}");
+    assert!(said[1].contains("/tank/full is back under"), "{said:?}");
+}
+
+#[test]
+fn a_pool_mounted_at_the_root_is_sampled_there() {
+    let d = tmp("root-pool");
+    put(
+        &d,
+        "proc/self/mountinfo",
+        "40 1 0:50 / /rpool rw - zfs rpool rw\n41 1 0:51 / / rw - zfs rpool/ROOT/os rw\n",
+    );
+    let mut m = metrics(&d, || Ok("rpool\t1000\t500\t500\n".into()));
+    let (disks, _) = round(&mut m, 0);
+    assert_eq!(disks.len(), 1);
+    assert_eq!(field(&disks[0], "mount"), "/");
+}
+
+#[test]
+fn a_zfs_check_says_yes_for_a_dataset_at_its_quota_in_a_roomy_pool() {
+    let d = tmp("probe-quota");
+    put(
+        &d,
+        "proc/self/mountinfo",
+        "40 1 0:50 / /tank rw - zfs tank/q rw\n",
+    );
+    let p = zfs_prober(&d, 10, 100);
+    assert_eq!(p.answer("disk_used_above:/tank:90", T0), Some(true));
+    let p = zfs_prober(&d, 10, 20);
+    assert_eq!(p.answer("disk_used_above:/tank:90", T0 + MIN5), Some(false));
+}
+
+#[test]
+fn ext4_that_may_have_gone_read_only_unsaid_is_not_called_writable() {
+    let d = tmp("ext4");
+    put(
+        &d,
+        "proc/1/mountinfo",
+        "22 1 8:1 / /a rw - ext4 /dev/sdX1 rw,emergency_ro\n\
+         23 1 8:2 / /b rw - ext4 /dev/sdX2 rw,shutdown\n\
+         24 1 8:3 / /c rw - ext4 /dev/sdX3 rw\n\
+         25 1 8:4 / /e rw - ext4 /dev/sdX4 rw\n\
+         26 24 8:3 /sub /bind ro,relatime - ext4 /dev/sdX3 rw\n",
+    );
+    for (dev, name, errors) in [("8:3", "sdX3", "0\n"), ("8:4", "sdX4", "3\n")] {
+        put(&d, &format!("sys/block/{name}/fs/ext4/unused"), "");
+        put(&d, &format!("sys/fs/ext4/{name}/errors_count"), errors);
+        std::fs::create_dir_all(d.join("sys/dev/block")).unwrap();
+        std::os::unix::fs::symlink(
+            d.join(format!("sys/block/{name}")),
+            d.join(format!("sys/dev/block/{dev}")),
+        )
+        .unwrap();
+    }
+    let p = prober(&d);
+    for gone in ["/a", "/b"] {
+        assert_eq!(p.answer(&format!("mount_readonly:{gone}"), T0), Some(true));
+        assert_eq!(p.answer(&format!("mount_writable:{gone}"), T0), Some(false));
+    }
+    assert_eq!(p.answer("mount_writable:/c", T0), Some(true));
+    // a read-only bind mount of a writable file system
+    assert_eq!(p.answer("mount_readonly:/bind", T0), Some(false));
+    assert_eq!(p.answer("mount_writable:/e", T0), None);
+    assert_eq!(p.answer("mount_readonly:/e", T0), None);
+    assert_eq!(p.answer("mount_present:/e", T0), Some(true));
+    // the disk samples read the same words
+    let m = parse_mountinfo("22 1 8:1 / /a rw - ext4 /dev/sdX1 rw,emergency_ro\n");
+    assert!(m[0].read_only);
+}
+
+#[test]
+fn the_kernels_own_ext4_lines_reach_their_playbooks() {
+    let mut p = Pipeline::new(Settings::new("DV-0"), 0).unwrap();
+    for (line, playbook) in [
+        (
+            "2,100,1000,-;EXT4-fs (sdb1): Remounting filesystem read-only",
+            "fs_readonly",
+        ),
+        (
+            "3,101,2000,-;EXT4-fs error (device sdb1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0",
+            "ext4_errors",
+        ),
+    ] {
+        let r = parse_record("DV-0", line.as_bytes(), T0).unwrap();
+        let out = p.process(r.event, T0);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::WouldHave(w) if w.playbook == playbook)),
+            "{playbook}"
+        );
+    }
+}
+
+#[test]
+fn a_report_from_dataset_figures_is_closed_by_them() {
+    let mut c = Conditions::default();
+    let mut feed = |n: i64, pct: f64| {
+        let mut out = Vec::new();
+        let d = DiskSample {
+            mount: "/tank",
+            key: "/tank",
+            used_pct: pct,
+            read_only: false,
+            partial: true,
+            pool: false,
+        };
+        c.disk("DV-0", T0 + n * MIN5, d, 90.0, &mut out);
+        out.len()
+    };
+    assert_eq!(feed(0, 95.0) + feed(1, 95.0), 1);
+    assert_eq!(feed(2, 40.0) + feed(3, 40.0), 1, "cleared");
+}
+
 #[test]
 fn per_dataset_figures_never_close_a_full_pool() {
     let mut c = Conditions::default();
@@ -196,6 +386,7 @@ fn per_dataset_figures_never_close_a_full_pool() {
                 used_pct: pct,
                 read_only: false,
                 partial,
+                pool: !partial,
             },
             90.0,
             &mut out,
@@ -309,29 +500,13 @@ mod installer {
                     format!("ACT={root}/libexec/tentacle-act"),
                 ),
                 ("/run/tentacle-", format!("{root}/run/tentacle-")),
+                ("/etc/sysusers.d", format!("{root}/sysusers.d")),
             ] {
                 assert!(s.contains(from), "{from}");
                 s = s.replace(from, &to);
             }
             put(&d, "dist/install.sh", &s);
-            let st = |n: &str, body: &str| script(&d.join("stubs").join(n), body);
-            st("id", "[ \"$1\" = -u ] && echo 0; exit 0");
-            st("systemctl", "exit 0");
-            st(
-                "install",
-                "a=(); while [ $# -gt 0 ]; do case \"$1\" in -o|-g) shift 2 ;; *) a+=(\"$1\"); shift ;; esac; done; exec /usr/bin/install \"${a[@]}\"",
-            );
-            // bash, for the array
-            let p = d.join("stubs/install");
-            let t = std::fs::read_to_string(&p)
-                .unwrap()
-                .replace("#!/bin/sh", "#!/bin/bash");
-            std::fs::write(p, t).unwrap();
-            // a `sync` that fails stands for the power going off there
-            st(
-                "sync",
-                "case \"$1\" in *\"${CUT_AT:-no-cut}\") exit 1 ;; esac; exec /bin/sync \"$@\"",
-            );
+            Device { d: d.clone() }.stubs();
             let target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
             let name = format!("tentacle-{V}-{target}");
             for b in ["tentacle", "tentacle-act"] {
@@ -351,6 +526,28 @@ mod installer {
             b
         }
 
+        /// Root's commands, stood in for.
+        fn stubs(&self) {
+            let st = |n: &str, body: &str| script(&self.d.join("stubs").join(n), body);
+            st("id", "[ \"$1\" = -u ] && echo 0; exit 0");
+            st("systemctl", "exit 0");
+            st(
+                "install",
+                "a=(); while [ $# -gt 0 ]; do case \"$1\" in -o|-g) shift 2 ;; *) a+=(\"$1\"); shift ;; esac; done; exec /usr/bin/install \"${a[@]}\"",
+            );
+            // bash, for the array
+            let p = self.d.join("stubs/install");
+            let t = std::fs::read_to_string(&p)
+                .unwrap()
+                .replace("#!/bin/sh", "#!/bin/bash");
+            std::fs::write(p, t).unwrap();
+            // a `sync` that fails stands for the power going off there
+            st(
+                "sync",
+                "case \"$1\" in *\"${CUT_AT:-no-cut}\") exit 1 ;; esac; exec /bin/sync \"$@\"",
+            );
+        }
+
         /// A device that runs an older version, with a hand-installed act.
         fn old(&self) {
             script(&self.d.join("root/bin/tentacle"), "echo 'tentacle 0.0.1'");
@@ -366,6 +563,10 @@ mod installer {
         }
 
         fn install(&self, cut_at: &str) -> bool {
+            self.run(cut_at, &[])
+        }
+
+        fn run(&self, cut_at: &str, more: &[&str]) -> bool {
             let tar = format!(
                 "tentacle-{V}-{}-unknown-linux-musl.tar.gz",
                 std::env::consts::ARCH
@@ -377,6 +578,7 @@ mod installer {
             );
             let o = Command::new("bash")
                 .arg(self.d.join("dist/install.sh"))
+                .args(more)
                 .args(["--version", V, "--attested-elsewhere", "--tarball"])
                 .arg(self.d.join(tar))
                 .arg("--sums")
@@ -432,6 +634,106 @@ mod installer {
         assert_eq!(b.read("etc/tentacle.toml"), "kept");
         assert!(!b.d.join("root/etc/install-unfinished").exists());
         assert!(b.leftovers().is_empty(), "{:?}", b.leftovers());
+    }
+
+    /// `bin`, the units and act: each file's text.
+    fn files(b: &Device) -> Vec<String> {
+        [
+            "bin/tentacle",
+            "libexec/tentacle-act",
+            "units/tentacle.service",
+            "units/tentacle-act@.service",
+        ]
+        .iter()
+        .map(|f| b.read(f))
+        .collect()
+    }
+
+    /// Every command that changes a file stops working after the first N of
+    /// them, for each N: the power going off at each step.
+    #[test]
+    fn a_cut_after_any_step_leaves_whole_files_and_the_old_set_to_go_back_to() {
+        let good = Device::new("cut-none");
+        assert!(good.install("no-cut"));
+        let new = files(&good);
+        let mut finished = false;
+        for n in 0..200 {
+            let b = Device::new(&format!("cut-{n}"));
+            let old = files(&b);
+            for (name, real) in [
+                ("sync", "/bin/sync"),
+                ("mv", "/bin/mv"),
+                ("rm", "/bin/rm"),
+                ("install", "/usr/bin/install"),
+            ] {
+                script(
+                    &b.d.join("stubs").join(name),
+                    &format!(
+                        "c='{d}/count'; k=$(cat \"$c\" 2>/dev/null || echo 0); echo $((k+1)) > \"$c\"\n\
+                         [ \"$k\" -lt {n} ] || exit 1\n\
+                         {strip}exec {real} \"$@\"",
+                        d = b.d.display(),
+                        strip = if name == "install" {
+                            // no right to give a file away here
+                            "o=; for a; do shift; case \"$o$a\" in -o|-g) o=x; continue ;; x*) o=; continue ;; esac; set -- \"$@\" \"$a\"; done\n"
+                        } else {
+                            ""
+                        },
+                    ),
+                );
+            }
+            let done = b.install("no-cut");
+            let now = files(&b);
+            for i in 0..now.len() {
+                assert!(
+                    now[i] == old[i] || now[i] == new[i],
+                    "cut {n}: a file is neither old nor new: {:?}",
+                    now[i]
+                );
+            }
+            if now[0] == new[0] {
+                assert_eq!(now, new, "cut {n}: the program goes in last");
+            }
+            // the next try, with the power on
+            std::fs::remove_dir_all(b.d.join("stubs")).unwrap();
+            b.stubs();
+            assert!(b.install("no-cut"), "cut {n}: the next try");
+            assert_eq!(files(&b), new, "cut {n}");
+            for (prev, i) in [
+                ("bin/tentacle.prev", 0),
+                ("libexec/tentacle-act.prev", 1),
+                ("units/tentacle.service.prev", 2),
+                ("units/tentacle-act@.service.prev", 3),
+            ] {
+                assert_eq!(b.read(prev), old[i], "cut {n}: {prev}");
+            }
+            if done {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "the install never got through");
+    }
+
+    #[test]
+    fn a_pikvm_goes_back_to_read_only_even_when_cleaning_up_fails() {
+        let b = Device::new("pikvm-ro");
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist");
+        for f in [
+            "pikvm/tentacle.pikvm.toml",
+            "pikvm/tentacle.service.d/pikvm.conf",
+            "pikvm/sysusers.d/tentacle.conf",
+        ] {
+            let text = std::fs::read_to_string(dist.join(f)).unwrap();
+            put(&b.d, &format!("dist/{f}"), &text);
+        }
+        let st = |n: &str, body: String| script(&b.d.join("stubs").join(n), &body);
+        st("rw", "exit 0".into());
+        st("ro", format!("touch '{}/went-ro'", b.d.display()));
+        st("systemd-sysusers", "exit 0".into());
+        st("rm", "exit 1".into());
+        assert!(!b.run("no-cut", &["--pikvm"]));
+        assert!(b.d.join("went-ro").exists(), "left writable");
     }
 
     #[test]

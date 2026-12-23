@@ -205,20 +205,25 @@ already stopped before the Tentacle first saw it; calendar rhythms such as
 99% is not decided again; two disks sent under the same name share one
 incident; static timers stopped on purpose by their service; a disk mounted
 under `/root` or `/run/user`, which the service cannot see; a mergerfs pool
-itself (its member disks are watched); a ZFS dataset that hits its own quota
-while its pool has room.
+itself (its member disks are watched).
 
 **What the service sees.** `/home` is mounted read-only, not hidden, so that
 it can be measured. The Tentacle runs as its own user with no `CAP_DAC_*`, so
 it can read there only what any account on the machine can. The mount checks
 read the host's table (`/proc/1/mountinfo`) and take read-only from the file
-system's own options, not from the sandbox's.
+system's own options, not from the sandbox's (`ro`, `emergency_ro`,
+`shutdown`). Since Linux 6.12 ext4's `errors=remount-ro` sets none of these on
+some kernels, so for an ext4 with recorded errors
+(`/sys/fs/ext4/<dev>/errors_count`) and no flag, "read-only" and "writable"
+are both left unanswered.
 
 **ZFS (FT-1580).** One disk sample per pool, from `zpool list` (asked only
-when something ZFS is mounted), at the root dataset's mount point or else the
-shortest one. The ARC above its floor counts as available memory. If `zpool`
+when something ZFS is mounted), at `/`, else the root dataset's mount point,
+else the shortest one. A dataset that is nearly full by its own figures and
+fuller than its pool (a quota) gets its own sample too. The ARC above its floor counts as available memory. If `zpool`
 is missing or keeps failing, an event says so once and the figures are per
-dataset (marked `zfs=per_dataset`), which can never close a full-disk report.
+dataset (marked `zfs=per_dataset`), which cannot close a report that pool
+figures had a part in.
 
 **Limits of the service.** `dist/tentacle.service` allows 256 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle

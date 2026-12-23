@@ -4945,21 +4945,53 @@ fn a_mac_download_ticket_that_failed_to_file_is_filed_later() {
 /// FT-1582: a record of an unfinished install that cannot be read is not
 /// "no record": nothing is installed over it.
 #[test]
-fn an_unreadable_pending_record_blocks_and_is_ticketed_once() {
+fn an_unreadable_pending_record_stops_only_its_device() {
     let mut fx = Fx::new(fleet());
     let (cfg, st, clk) = setup("unreadable-record");
     let state_dir = cfg.work_dir.parent().unwrap().join("state");
-    std::fs::write(state_dir.join("installing-DV-5"), "0.3").unwrap();
+    let record = state_dir.join("installing-DV-5");
+    std::fs::write(&record, "0.3").unwrap();
     for _ in 0..2 {
         let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-        assert!(r.refused.is_some(), "{}", r.line());
+        assert!(r.refused.is_none(), "{}", r.line());
         assert!(
             matches!(out(&r, "NUC"), Outcome::Waiting(_)),
             "{}",
             r.line()
         );
+        assert!(matches!(
+            out(&r, "SAW"),
+            Outcome::Updated(_) | Outcome::Current
+        ));
     }
-    assert!(fx.log.is_empty(), "no device was touched: {:?}", fx.log);
+    assert!(fx.cmds("NUC").is_empty(), "not touched");
     assert_eq!(fx.tickets.len(), 1, "{:?}", fx.tickets);
-    assert!(state_dir.join("installing-DV-5").exists());
+    assert!(
+        fx.tickets[0].1.contains("delete installing-DV-5"),
+        "{:?}",
+        fx.tickets
+    );
+    assert!(fx.tickets[0].1.contains("other devices are updated"));
+    // gone, then unreadable again: a new ticket
+    std::fs::remove_file(&record).unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    std::fs::write(&record, "0.3").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.tickets.len(), 2, "{:?}", fx.tickets);
+}
+
+#[test]
+fn an_unreadable_record_on_the_canary_stops_the_rollout_and_says_so() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("unreadable-canary");
+    let state_dir = cfg.work_dir.parent().unwrap().join("state");
+    std::fs::write(state_dir.join("installing-DV-1"), "0.3").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(r.refused.is_some(), "{}", r.line());
+    assert!(fx.log.is_empty(), "no device was touched: {:?}", fx.log);
+    assert!(
+        fx.tickets[0].1.contains("no device is updated"),
+        "{:?}",
+        fx.tickets
+    );
 }

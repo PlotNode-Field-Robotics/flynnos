@@ -448,13 +448,16 @@ fn build_collectors(
     }
     if c.metrics.enabled {
         v.push((
-            Box::new(Polled(collectors::metrics::Metrics::new(
-                cfg.proc_root.clone(),
-                cfg.sys_root.clone(),
-                secs(c.metrics.interval_s, 60),
-                Duration::from_secs(c.metrics.disk_sample_s),
-                c.metrics.temp_warn_c,
-            ))),
+            Box::new(Polled(
+                collectors::metrics::Metrics::new(
+                    cfg.proc_root.clone(),
+                    cfg.sys_root.clone(),
+                    secs(c.metrics.interval_s, 60),
+                    Duration::from_secs(c.metrics.disk_sample_s),
+                    c.metrics.temp_warn_c,
+                )
+                .with_disk_limit(c.metrics.disk_warn_pct),
+            )),
             c.metrics.max_events_per_min,
         ));
     }

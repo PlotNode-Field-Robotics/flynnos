@@ -216,6 +216,66 @@ fn a_die_held_when_the_tentacle_stops_is_handed_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The collector is held right after the reply head (it waits for the state
+/// lock), with the die beyond its first read: it can only get it by reading
+/// what is left after it has seen the stop. (Linux: the socket takes it all.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_die_still_in_the_socket_at_the_stop_is_read() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use tentacle::collectors::docker::Docker;
+    use tentacle::collectors::{Collector, Sink, States};
+
+    let dir = std::env::temp_dir().join(format!("tfl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("d.sock");
+    let server = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = mpsc::sync_channel(16);
+    let stop = Arc::new(AtomicBool::new(false));
+    let states = States::new(Mutex::default());
+    let mut sink = Sink::new(
+        "docker",
+        "DV-0",
+        100,
+        tx,
+        Arc::clone(&stop),
+        Arc::clone(&states),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut docker = Docker::new(path.to_string_lossy().into_owned());
+    let take = docker.on_stop().expect("docker holds events");
+    let held_up = states.lock().unwrap();
+    let t = std::thread::spawn(move || docker.run(&mut sink));
+    let (mut s, _) = server.accept().unwrap();
+    let line = |action: &str, attrs: serde_json::Value| {
+        serde_json::json!({
+            "Type": "container", "Action": action,
+            "Actor": {"Attributes": attrs}, "time": T0 / 1000,
+        })
+        .to_string()
+    };
+    let kill = line("kill", serde_json::json!({"name": "web", "signal": "9"}));
+    let die = line("die", serde_json::json!({"name": "web", "exitCode": "137"}));
+    // one read of the collector's is 16 KiB: the die lies past it
+    let filler = " ".repeat(20 * 1024);
+    s.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{kill}\n{filler}\n{die}\n").as_bytes())
+        .unwrap();
+    // time for it to read the head and stop at the lock
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    stop.store(true, Ordering::Relaxed);
+    drop(held_up);
+    t.join().unwrap().unwrap();
+    assert_eq!(
+        rx.try_recv().expect("the kill").event.fields["action"],
+        "kill"
+    );
+    assert_eq!(die_of(&take()).fields["exit_code"], "137");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- FT-1566 ----------
 
 #[cfg(unix)]
