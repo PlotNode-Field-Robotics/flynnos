@@ -121,7 +121,9 @@ Every write, from a control, the command line or an MQTT message:
   refused with a log line otherwise;
 - is refused with a log line, never kept for later, when it comes from Home
   Assistant while the serial port is closed, or has waited more than 5 seconds
-  behind a failing line: press the control again once the inverter is back;
+  behind a failing line (checked again just before the write), or was read from
+  the broker before a reconnect: press the control again once the inverter is
+  back;
 - reads the old value, writes it (Modbus function 06), reads it back and
   compares; a mismatch or an unreadable read-back is logged as an error;
 - is logged in the add-on log with register, old value, new value and source

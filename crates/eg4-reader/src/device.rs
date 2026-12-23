@@ -353,12 +353,16 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             refuse_command(&self.cfg.name, key, payload, &why);
             return;
         }
-        self.handle_command(key, payload);
+        self.run_command(key, payload, Some(*received + MAX_COMMAND_AGE));
     }
 
     /// Run one command from `.../set/<key>`. Refusals and failures are logged
     /// and change nothing; a write that went out is logged with old and new.
     pub fn handle_command(&mut self, key: &str, payload: &str) {
+        self.run_command(key, payload, None);
+    }
+
+    fn run_command(&mut self, key: &str, payload: &str, not_after: Option<Instant>) {
         let Some(reg) = registers::by_key(key) else {
             log::warn(&format!(
                 "{}: command for unknown setting `{key}` ignored",
@@ -369,13 +373,14 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         let text = discovery::command_text(reg, payload);
         let name = self.cfg.name.clone();
         let mut out = |line: String| log::info(&line);
-        let result = registers::perform_write(
+        let result = registers::perform_write_by(
             &mut self.client,
             self.policy,
             &name,
             reg.reg,
             &text,
             "mqtt",
+            not_after,
             &mut out,
         );
         match result {
@@ -764,6 +769,22 @@ mod tests {
         p.handle_queued(&("eq_time".into(), "30".into(), t0), late);
         p.handle_queued(&("remote_switch".into(), "OFF".into(), t0), late);
         assert!(p.client.into_transport().written.is_empty());
+    }
+
+    #[test]
+    fn a_command_that_ages_out_during_the_reads_is_not_written() {
+        let policy = Policy {
+            allow_writes: true,
+            allow_power_control: false,
+        };
+        let mut p = poller(vec![reply(1, 3, &[10])], policy);
+        // Fresh when taken off the queue, too old by the time of the write.
+        let received = Instant::now()
+            .checked_sub(MAX_COMMAND_AGE + Duration::from_secs(1))
+            .unwrap();
+        p.handle_queued(&("eq_time".into(), "30".into(), received), received);
+        let written = p.client.into_transport().written;
+        assert_eq!(written.len(), 1, "the old value was read, nothing written");
     }
 
     #[test]
