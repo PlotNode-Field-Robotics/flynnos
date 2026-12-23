@@ -448,16 +448,9 @@ fn the_device_copy_and_kora_copy_of_one_event_count_once() {
     assert_eq!(row["copies"], 2);
     assert_eq!(row["score"]["verdict"], "agreed");
     assert_eq!(kora.scorecard(REAL, 14)["totals"]["agreed"], 1);
-    // the device saying the same problem again counts on the row it has
-    let mut again = first.plan.clone();
-    again.id = "wh-again00000000001".into();
-    again.trigger.time_ms += 60_000;
-    kora.with_real_mut(|e| e.take_tentacle_plan(again, T0 + 7));
-    assert_eq!(view_rows(&kora).len(), before);
     // a device row no Kora row matches stays its own row and is counted unpaired
     let mut alone = first.plan.clone();
     alone.id = "wh-alone00000000001".into();
-    alone.key = "another problem".into();
     alone.trigger.time_ms += 123_456;
     kora.with_real_mut(|e| e.take_tentacle_plan(alone, T0 + 7));
     assert_eq!(view_rows(&kora).len(), before + 1);
@@ -529,8 +522,6 @@ fn add_rows(
         p.at_ms = T0 + d * DAY;
         p.trigger.time_ms = T0 + d * DAY;
         p.trigger.fingerprint = format!("fp-{tag}-{i}");
-        // another problem each time: repeats of one share a row (FT-1864)
-        p.key = format!("key-{tag}-{i}");
         ids.push(p.id.clone());
         kora.with_real_mut(|e| e.take_tentacle_plan(p, T0 + d * DAY));
     }

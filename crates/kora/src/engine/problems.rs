@@ -486,6 +486,33 @@ impl Engine {
         self.replace_would_have(w);
     }
 
+    /// The row of a repeating app's incident shows the examples the incident
+    /// has now. A scored row is left as scored.
+    pub(super) fn refresh_examples(&mut self, incident: &str) {
+        let Some(wh) = self
+            .problems
+            .iter()
+            .find(|p| p.incidents.iter().any(|i| i == incident))
+            .and_then(|p| p.wh.clone())
+        else {
+            return;
+        };
+        let Some(rec) = self.incidents.get(incident) else {
+            return;
+        };
+        let evidence: Vec<String> = rec.events.iter().map(|e| clean(&e.message, 300)).collect();
+        if !self.mark_history(&wh).is_empty() {
+            return;
+        }
+        let Some(mut w) = self.would_have(&wh).cloned() else {
+            return;
+        };
+        if w.evidence != evidence {
+            w.evidence = evidence;
+            self.replace_would_have(w);
+        }
+    }
+
     /// An incident that only counts (no output of its own) was said again.
     pub(super) fn count_repeat(&mut self, incident: &str, now_ms: i64) {
         self.count_lines(incident, 1, now_ms);

@@ -3156,13 +3156,7 @@ fn a_collector_that_runs_again_ends_its_incident_and_its_plan() {
         "collector docker running again",
     );
     assert_eq!(open_now(), 0);
-    // broken again inside the old cooldown: a new stall, planned again, and
-    // counted on the row it has: the problem was not over (FT-1864)
+    // broken again inside the old cooldown: a new stall, planned again
     said("b-3", t1 + 60_000, Severity::Error, stalled);
-    assert_eq!((open_now(), plans()), (1, 1));
-    let rows = kora.would_haves_view(&kora::views::WouldHaveQuery {
-        playbook: Some("collector_stalled".into()),
-        ..Default::default()
-    });
-    assert_eq!(rows["would_haves"][0]["seen_count"], 2, "{rows}");
+    assert_eq!((open_now(), plans()), (1, 2));
 }

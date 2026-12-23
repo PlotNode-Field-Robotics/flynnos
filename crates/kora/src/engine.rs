@@ -127,9 +127,12 @@ struct Saved {
     /// What each device's network probes said lately.
     #[serde(default)]
     net: BTreeMap<String, probes::NetWatch>,
-    /// The playbooks' rows. `None`: a state file from before they were kept.
+    /// The row of each failing unit ([`rows`]).
     #[serde(default)]
-    rows: Option<BTreeMap<String, rows::Row>>,
+    rows: BTreeMap<String, rows::Row>,
+    /// Planner tries used by repeats that have no row of their own.
+    #[serde(default)]
+    folded: Vec<rows::Folded>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -218,10 +221,12 @@ pub struct Engine {
     sampled: BTreeMap<String, i64>,
     boots: BTreeMap<String, probes::Boot>,
     net: BTreeMap<String, probes::NetWatch>,
-    /// The row of each problem a playbook suggested for ([`rows`]).
+    /// The row of each failing unit ([`rows`]).
     rows: BTreeMap<String, rows::Row>,
     /// Kora opens tickets: every row is kept.
     tickets_live: bool,
+    /// Planner tries used by repeats that have no row of their own.
+    folded: Vec<rows::Folded>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -342,7 +347,8 @@ impl Engine {
         let mut sampled = BTreeMap::new();
         let mut boots = BTreeMap::new();
         let mut net = BTreeMap::new();
-        let mut plan_rows = None;
+        let mut rows = BTreeMap::new();
+        let mut folded = Vec::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -358,7 +364,8 @@ impl Engine {
             sampled = saved.sampled;
             boots = saved.boots;
             net = saved.net;
-            plan_rows = saved.rows;
+            rows = saved.rows;
+            folded = saved.folded;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -393,7 +400,6 @@ impl Engine {
             }
         }
         let seed = problems.is_none();
-        let seed_rows = plan_rows.is_none();
         let mut engine = Engine {
             accepted: BTreeMap::new(),
             problems: problems.unwrap_or_default(),
@@ -405,8 +411,9 @@ impl Engine {
             sampled,
             boots,
             net,
-            rows: plan_rows.unwrap_or_default(),
+            rows,
             tickets_live: false,
+            folded,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -433,9 +440,6 @@ impl Engine {
         engine.restore_cross();
         if seed {
             engine.seed_problems();
-        }
-        if seed_rows {
-            engine.seed_rows();
         }
         engine
     }
@@ -534,8 +538,10 @@ impl Engine {
                     evidence: evidence.clone(),
                     plan,
                 };
-                let row = self.keep_plan(w, None);
-                self.list_plan(&id, row);
+                if let Some(r) = self.incidents.get_mut(&id) {
+                    r.would_haves.push(w.plan.id.clone());
+                }
+                self.keep_would_have(w);
             }
             self.dirty.insert(id.clone());
             made.push(id);
@@ -1587,6 +1593,7 @@ impl Engine {
             interval_ms / 1000
         )];
         for plan in plans {
+            rec.would_haves.push(plan.id.clone());
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
                 origin: Origin::Kora,
@@ -1595,10 +1602,7 @@ impl Engine {
                 evidence: evidence.clone(),
                 plan,
             };
-            let row = self.keep_plan(w, None);
-            if !rec.would_haves.contains(&row) {
-                rec.would_haves.push(row);
-            }
+            self.keep_would_have(w);
         }
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -1799,6 +1803,7 @@ impl Engine {
 
     /// The problem of incident `id` is over: forget the planner's tries.
     fn forget_tries(&mut self, id: &str) {
+        let folded = self.folded_tries(id);
         let keys: Vec<(String, String, String)> = self
             .would_haves
             .iter()
@@ -1810,7 +1815,7 @@ impl Engine {
                     w.plan.key.clone(),
                 )
             })
-            .chain(self.folded_tries(id))
+            .chain(folded)
             .collect();
         for (pb, device, key) in keys {
             self.planner.resolved(&pb, &device, &key);
@@ -1864,8 +1869,6 @@ impl Engine {
                 && !r.fingerprint.starts_with("updater")
                 // ends after a day without the error
                 && !Self::is_repeating(r)
-                // ends when the gateway answers
-                && !r.fingerprint.starts_with(probes::GATEWAY_PREFIX)
                 && now_ms.saturating_sub(r.last_ms) > holds.get(&r.id).copied().unwrap_or(window)
             {
                 r.closed_ms = Some(now_ms);
@@ -1927,7 +1930,8 @@ impl Engine {
             sampled: self.sampled.clone(),
             boots: self.boots.clone(),
             net: self.net.clone(),
-            rows: Some(self.rows.clone()),
+            rows: self.rows.clone(),
+            folded: self.folded.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

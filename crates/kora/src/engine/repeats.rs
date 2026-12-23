@@ -85,6 +85,11 @@ pub(super) struct AppErrors {
     samples: Vec<Sample>,
     #[serde(default)]
     incident: Option<String>,
+    /// The errors the row was last written with, and in which hour.
+    #[serde(default)]
+    shown: Vec<String>,
+    #[serde(default)]
+    shown_hour: i64,
 }
 
 impl AppErrors {
@@ -140,6 +145,19 @@ impl AppErrors {
                 message: s.message.clone(),
             })
             .collect()
+    }
+
+    /// Are the examples other errors than the row was written with? Says so
+    /// at most once an hour.
+    fn shows_something_else(&mut self, hour: i64) -> bool {
+        let mut now: Vec<String> = self.examples().into_iter().map(|e| e.fingerprint).collect();
+        now.sort();
+        if hour == self.shown_hour || now == self.shown {
+            return false;
+        }
+        self.shown = now;
+        self.shown_hour = hour;
+        true
     }
 
     /// Has the run been going for longer than the window?
@@ -335,6 +353,12 @@ impl Engine {
                 r.count = r.count.saturating_add(count);
                 r.events = a.examples();
                 self.dirty.insert(id.clone());
+            }
+            // the row is written again only for another set of errors, and
+            // at most once an hour
+            let now_hour = now_ms.div_euclid(HOUR_MS);
+            if a.shows_something_else(now_hour) {
+                self.refresh_examples(&id);
             }
             self.count_lines(&id, count, now_ms);
             return None;

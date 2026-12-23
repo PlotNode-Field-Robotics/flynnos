@@ -537,9 +537,6 @@ fn memory_that_stays_short_is_one_incident_until_it_is_fine_again() {
 #[test]
 fn memory_peaking_every_hour_is_suggested_at_most_once_a_day() {
     let mut r = rig("peak");
-    // every plan kept as its own row, to count the planner's pace (FT-1864
-    // counts repeats on one row in warn mode)
-    r.kora.set_tickets_live(true);
     let peak = |r: &mut Rig, from: i64| {
         for m in 0..60 {
             r.mem(from + m * MIN, if m < 5 { 95.0 } else { 50.0 });
