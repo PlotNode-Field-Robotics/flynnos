@@ -55,13 +55,16 @@ fn settings(os: Option<&str>, units: &UnitInventory) -> Settings {
 }
 
 fn rig_on(tag: &str, os: Option<&str>) -> Rig {
+    // tests start together, and a Mac's clock counts whole microseconds
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "tentacle-cond-{tag}-{}-{}",
+        "tentacle-cond-{tag}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let units = UnitInventory::new(10 * MIN);

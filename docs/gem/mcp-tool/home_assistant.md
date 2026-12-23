@@ -65,14 +65,14 @@ Home Assistant is only contacted on the home network, and one call may take up t
 - `invalid_argument`: a tool that does not exist, a change without `why`, a path that does not start with `/api/` or can be read in more than one way (an empty, `.` or `..` part, a backslash, or an escaped `/`, `.` or `%`), or a `card` change whose place, title or card is wrong (the message says which; nothing was changed).
 - `conflict`: with `card`, the dashboard changed after it was read, so nothing was saved. Send the call again.
 - `not_found`: no ready device on the list has Home Assistant as its system, or the device the key is for is no longer ready.
-- `illegal_state`: it is not certain which device the key is for, so nothing was sent. Several ready devices have Home Assistant as their system, or the file that names the device cannot be read or written.
+- `illegal_state`: it is not certain which device the key is for, so nothing was sent. Several ready devices have Home Assistant as their system, or the file that names the device cannot be read or written, or holds anything but a device id (the message never says what it holds).
 - `not_permitted`: this connection has no device permissions. Flynn connects FlynnOS again in Claude's settings and ticks them.
 
 ## Set up the key
 
 The key is a long-lived token of an administrator in Home Assistant. It is the only thing in the file `secrets/ha-token` in the data folder of the service, owned by the service's user, mode 600. It is read at each call, so a new key counts at once.
 
-The key goes to one device only. The first time, exactly one ready device must have Home Assistant as its `system`; its id is then kept in `secrets/ha-token.device`, beside the key. From then on only that device gets the key, whatever another device's `system` says. When Home Assistant moves to another device on the list, Flynn puts that device's id in the file, or deletes the file. The [tv](../mcp-tool/tv.md) tool uses the same key and the same device.
+The key goes to one device only. The first time, exactly one ready device must have Home Assistant as its `system`; its id is then kept in `secrets/ha-token.device`, beside the key. From then on only that device gets the key, whatever another device's `system` says. When Home Assistant moves to another device on the list, Flynn puts that device's id (`DV-` and a number, nothing else) in the file, or deletes the file. The [tv](../mcp-tool/tv.md) tool uses the same key and the same device.
 
 ## Example
 
