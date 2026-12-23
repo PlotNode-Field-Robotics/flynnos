@@ -1527,3 +1527,23 @@ fn every_playbook_remedy_is_accepted_by_the_helper_or_record_only() {
         ]
     );
 }
+
+/// FT-1371: the planner's list of checks and the helper's arms are the same:
+/// every listed check builds, and the helper refuses any other before them.
+#[test]
+fn every_listed_check_is_one_the_helper_runs() {
+    let c = cfg("enabled");
+    for check in kora_core::allow::HELPER_CHECKS {
+        let target = if check.starts_with("mount") {
+            "/mnt/media"
+        } else if check.starts_with("unit") {
+            "a.service"
+        } else {
+            "sonarr"
+        };
+        let step = Step::new("verify", &[*check, target]);
+        let got = allow::plan(&step, &c);
+        assert!(matches!(got, Ok(Action::Verify(_))), "{check}: {got:?}");
+    }
+    assert!(allow::plan(&Step::new("verify", &["http_ok", "a.service"]), &c).is_err());
+}

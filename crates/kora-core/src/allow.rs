@@ -85,6 +85,11 @@ pub fn unit_never_touched(unit: &str) -> bool {
     NEVER_TOUCH_UNITS.iter().any(|p| unit.starts_with(p))
 }
 
+/// Could this step change anything? A check or a note cannot.
+pub fn step_changes(verb: &str) -> bool {
+    verb != "verify" && !KORA_VERBS.contains(&verb)
+}
+
 /// Can this step run: is it Kora's own, or one the helper knows? Arguments
 /// are not judged here.
 pub fn step_can_run(step: &Step) -> bool {

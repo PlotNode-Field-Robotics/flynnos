@@ -4,7 +4,7 @@
 use kora_core::allow::{
     HELPER_VERBS, NEVER_TOUCH_UNITS, PIKVM_UNSAFE_VERBS, step_can_run, unit_never_touched,
 };
-use kora_core::planner::{PlanContext, RECORD_ONLY_NOTE};
+use kora_core::planner::{HELD_EXPECT, PlanContext, RECORD_ONLY_NOTE};
 use kora_core::playbook;
 use kora_core::wire::{Event, Severity, Source, Step};
 use kora_core::{DependencyMap, Planner, WouldHave};
@@ -78,6 +78,63 @@ fn a_never_touch_unit_is_taken_out_of_the_plan() {
         assert!(
             w.blocked.iter().any(|b| b.contains("never-touch")),
             "{unit}"
+        );
+        assert_eq!(w.expected, HELD_EXPECT, "{unit}");
+    }
+}
+
+/// The device's own texts, word for word: a held unit promises nothing, and
+/// the ask for a person speaks of reports, never of tries.
+#[test]
+fn the_texts_of_a_held_unit_and_of_an_ask() {
+    let mut p = Planner::starter().expect("the pack");
+    let ask = |p: &mut Planner, unit: &str| {
+        let mut last = None;
+        for i in 0..8 {
+            let now_ms = T0 + i * 3_600_000;
+            let msg = format!("{unit}: Failed with result 'exit-code'.");
+            let e =
+                Event::new("DV-1", Source::Systemd, now_ms, Severity::Error, msg).with_unit(unit);
+            let ctx = PlanContext {
+                now_ms,
+                ..PlanContext::default()
+            };
+            let w = p
+                .plan(&e, &ctx)
+                .plans
+                .into_iter()
+                .find(|w| w.playbook == "unit_failed");
+            if let Some(w) = w {
+                if i == 0 {
+                    let want = if unit == "dbus.service" {
+                        HELD_EXPECT.to_string()
+                    } else {
+                        format!("{unit} is active again")
+                    };
+                    assert_eq!(w.expected, want);
+                }
+                if w.escalated {
+                    last = Some(w);
+                    break;
+                }
+            }
+        }
+        last.expect("asks for a person")
+    };
+    for unit in ["dbus.service", "nightly.service"] {
+        let w = ask(&mut p, unit);
+        assert_eq!(w.expected, HELD_EXPECT, "{unit}");
+        assert!(
+            w.notes
+                .iter()
+                .any(|n| n == "reported 3 times and still happening; escalating"),
+            "{:?}",
+            w.notes
+        );
+        assert!(
+            w.notes.iter().all(|n| !n.contains("tried")),
+            "{:?}",
+            w.notes
         );
     }
 }

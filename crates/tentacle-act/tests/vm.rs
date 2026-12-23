@@ -127,7 +127,7 @@ fn a_mount_through_the_socket_is_on_the_machine() {
         "/etc/tentacle/tentacle.toml",
         0o644,
         format!(
-            "device = \"DV-0\"\nact = \"enabled\"\n\n[kora]\npublic_key_file = \"/etc/tentacle/kora.pub\"\n\n[act_helper]\nmounts = [\"{MNT}\"]\n"
+            "device = \"DV-0\"\nact = \"enabled\"\n\n[kora]\npublic_key_file = \"/etc/tentacle/kora.pub\"\n\n[act_helper]\nmounts = [\"{MNT}\"]\nunits = [\"actvm-web.service\", \"actvm-plain.service\"]\n"
         )
         .as_bytes(),
     );
@@ -158,6 +158,38 @@ fn a_mount_through_the_socket_is_on_the_machine() {
     let r = send(&key, "n-3", &[("verify", &["mount_present", MNT])]);
     assert!(!r.ok, "{r:?}");
     println!("act-vm: unmounted on the machine, and verify answers missing");
+
+    // FT-830: the alias check against a real systemd. One unit has a
+    // never-touch name and is also known by a harmless one; one is ordinary.
+    for (name, alias) in [
+        ("kvmd-actvm.service", "Alias=actvm-web.service\n"),
+        ("actvm-plain.service", ""),
+    ] {
+        put(
+            &format!("{UNITS}/{name}"),
+            0o644,
+            format!(
+                "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target\n{alias}"
+            )
+            .as_bytes(),
+        );
+    }
+    sh(&["systemctl", "daemon-reload"]);
+    sh(&[
+        "systemctl",
+        "enable",
+        "kvmd-actvm.service",
+        "actvm-plain.service",
+    ]);
+    let r = send(&key, "n-a1", &[("restart_unit", &["actvm-web.service"])]);
+    let why = r.refused.clone().unwrap_or_default();
+    assert!(
+        why.contains("also kvmd-actvm.service, on the never-touch list"),
+        "{r:?}"
+    );
+    let r = send(&key, "n-a2", &[("restart_unit", &["actvm-plain.service"])]);
+    assert!(r.ok && r.refused.is_none(), "{r:?}");
+    println!("act-vm: an alias of a never-touch unit is refused, an ordinary unit restarted");
 
     // the old setting: a mount namespace of its own, which the check must
     // not be fooled by

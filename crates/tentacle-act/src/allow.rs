@@ -330,6 +330,10 @@ pub fn plan(step: &Step, cfg: &ActConfig) -> Result<Action, String> {
         }
         "verify" => {
             arity(step, 2)?;
+            // kora-core's list is the gate, the arms below only build
+            if !kora_core::allow::HELPER_CHECKS.contains(&a[0].as_str()) {
+                return Err("this check is not on the helper's list".into());
+            }
             let check = match a[0].as_str() {
                 "mount_present" => Check::MountPresent(mount_point(&a[1], cfg)?),
                 "mount_missing" => Check::MountMissing(mount_point(&a[1], cfg)?),

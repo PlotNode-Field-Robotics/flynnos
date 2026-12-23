@@ -1497,22 +1497,66 @@ fn with_tickets_on_a_unit_back_a_day_after_an_ask_shows() {
     assert_eq!(rows[0]["escalated"], false, "{rows:?}");
 }
 
-/// FT-1371: a record only problem is still counted and still asks for a
-/// person, in words that claim no try.
+/// FT-1371: the exact words of a problem that keeps coming back. None says a
+/// fix was tried, and with no fix in the plan (a unit nobody may touch, or
+/// one this device has not listed) nothing is promised.
 #[test]
-fn a_record_only_problem_asks_for_a_person_without_speaking_of_tries() {
-    let t = Tmp::new("recordonly");
-    let kora = open_at(&t, T0);
-    let k = enrol(&kora, "DV-4", T0);
-    for i in 0..12 {
-        let at = T0 + i * 5 * MIN;
-        let msg = "jellyfin http check failed: connection refused";
-        let e = Event::new("DV-4", Source::App, at, Severity::Error, msg);
-        send(&kora, &k, "DV-4", vec![e], at);
+fn a_problem_that_keeps_coming_back_says_how_often_and_no_try() {
+    let cases = [
+        ("unit_failed", "nightly-report.service"),
+        ("unit_failed", "dbus.service"),
+        ("jellyfin_down", ""),
+    ];
+    for (playbook, unit) in cases {
+        let t = Tmp::new("words");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        let event = |at: i64| {
+            if unit.is_empty() {
+                let msg = "jellyfin http check failed: connection refused";
+                Event::new("DV-4", Source::App, at, Severity::Error, msg)
+            } else {
+                unit_line(unit, at)
+            }
+        };
+        let row = || listed(&kora, playbook)[0].clone();
+        send(&kora, &k, "DV-4", vec![event(T0)], T0);
+        let first = row();
+        let explain = first["issue"].as_str().unwrap().to_string();
+        if !unit.is_empty() {
+            assert_eq!(first["expected"], "a person looks; Kora changes nothing");
+        }
+        let mut again = false;
+        for i in 1..12 {
+            let at = T0 + i * 5 * MIN;
+            send(&kora, &k, "DV-4", vec![event(at)], at);
+            let r = row();
+            if r["escalated"] == true {
+                break;
+            }
+            if r["attempt"] == 2 {
+                assert_eq!(r["issue"], format!("{explain} It happened again: time 2."));
+                again = true;
+            }
+        }
+        assert!(again, "{playbook} {unit}");
+        let asked = row();
+        assert_eq!(asked["escalated"], true, "{asked}");
+        let before = asked["attempt"].as_u64().unwrap() - 1;
+        assert_eq!(
+            asked["issue"],
+            format!(
+                "{explain} It is still happening after {before} reports: a person needs to look."
+            )
+        );
+        let note = format!(
+            "still happening after {before} counted reports; asks for a person (warn mode: nothing was run)"
+        );
+        let notes = asked["notes"].as_array().unwrap();
+        assert!(notes.iter().any(|n| n == note.as_str()), "{notes:?}");
+        assert!(!format!("{notes:?}").contains("tried"), "{notes:?}");
+        if !unit.is_empty() {
+            assert_eq!(asked["expected"], "a person looks; Kora changes nothing");
+        }
     }
-    let rows = listed(&kora, "jellyfin_down");
-    let asked = rows.iter().find(|r| r["escalated"] == true).expect("asks");
-    let said = format!("{} {}", asked["issue"], asked["notes"]);
-    assert!(said.contains("a person needs to look"), "{said}");
-    assert!(!said.contains("tries") && !said.contains("try "), "{said}");
 }

@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 pub use crate::allow::{NEVER_TOUCH_UNITS, unit_never_touched};
-use crate::allow::{PIKVM_ROLE, PIKVM_UNSAFE_VERBS, step_can_run};
+use crate::allow::{PIKVM_ROLE, PIKVM_UNSAFE_VERBS, step_can_run, step_changes};
 use crate::hash;
 use crate::maintenance::Flow;
 use crate::planned::{FIELD_PLANNED, Window, explained_by};
@@ -258,6 +258,10 @@ fn own_error_timer_job(e: &Event) -> bool {
 
 /// The note on the plan of a problem whose fix the helper cannot run.
 pub const RECORD_ONLY_NOTE: &str = "record only: Kora's helper cannot run a fix for this";
+
+/// What a plan expects when the fix it might have had is not in it, so that
+/// no text promises what nothing will do (FT-1371).
+pub const HELD_EXPECT: &str = "a person looks; Kora changes nothing";
 
 /// The systemd verbs that change a unit.
 const UNIT_VERBS: &[&str] = &[
@@ -822,11 +826,14 @@ fn build_plan(
         }
         actions.push(step);
     }
+    // were steps of the fix taken out, for whatever reason?
+    let mut held_back = false;
     if from_mac(event) {
         let before = actions.len();
         actions.retain(|s| ESCALATE_VERBS.contains(&s.verb.as_str()));
         let refused = before - actions.len();
         if refused > 0 {
+            held_back = true;
             blocked.push(format!(
                 "macOS: {refused} act or pause steps refused (a Mac is never acted on)"
             ));
@@ -867,6 +874,7 @@ fn build_plan(
         .filter_map(|u| units_why(u).map(|w| (u.to_string(), w)))
         .collect();
     if !bad.is_empty() {
+        held_back = true;
         let before = actions.len();
         actions.retain(|s| {
             let target = changed_unit(s).or_else(|| {
@@ -916,6 +924,7 @@ fn build_plan(
             && s.args.get(1).is_some_and(|u| held.contains(u)))
     });
     if actions.len() < before {
+        held_back = true;
         notes.push(format!(
             "{} steps removed: report only",
             before - actions.len()
@@ -925,11 +934,10 @@ fn build_plan(
         }
     }
     if escalated {
-        notes.push(if pb.count_returns {
-            format!("reported {max_tries} times and still happening; escalating")
-        } else {
-            format!("tried {max_tries} times without a fix; escalating")
-        });
+        // no word of a try: in warn mode nothing is run
+        notes.push(format!(
+            "reported {max_tries} times and still happening; escalating"
+        ));
     } else if pb.count_returns {
         notes.push(RECORD_ONLY_NOTE.into());
     }
@@ -952,7 +960,19 @@ fn build_plan(
             1,
         );
     }
-    let mut expected = pb.expect.clone();
+    // the expectation goes with what is left in the plan: no fix left, after
+    // steps were held back or once it only asks for a person, no promise
+    let had_fix = pb
+        .pause
+        .iter()
+        .chain(&pb.remedy)
+        .any(|t| step_changes(&t.verb));
+    let mut expected =
+        if (held_back || escalated && had_fix) && !actions.iter().any(|s| step_changes(&s.verb)) {
+            HELD_EXPECT.into()
+        } else {
+            pb.expect.clone()
+        };
     let mut preconditions = preconditions;
     // FT-1356: a record only. Kora counts the failed runs herself and raises
     // one incident when they go on; nothing is restarted.

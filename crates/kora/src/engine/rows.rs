@@ -254,8 +254,7 @@ impl Engine {
         // the row it raises or makes is dated by this server's clock, and
         // says what Kora's own ask says
         w.plan.at_ms = w.received_ms;
-        let record_only = self.records_only(&w.plan.playbook);
-        tries::say_tries(&mut w.plan, record_only);
+        tries::say_tries(&mut w.plan);
         let counted = self
             .rows
             .iter()

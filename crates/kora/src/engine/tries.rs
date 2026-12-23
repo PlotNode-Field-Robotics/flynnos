@@ -96,14 +96,6 @@ impl Engine {
         }
     }
 
-    /// Is this playbook's fix one the helper cannot run (FT-1371)?
-    pub(super) fn records_only(&self, playbook: &str) -> bool {
-        self.planner
-            .playbooks()
-            .iter()
-            .any(|p| p.id == playbook && p.count_returns)
-    }
-
     /// Before planning for an event: put Kora's counts in the planner.
     pub(super) fn recall_tries(
         &mut self,
@@ -225,7 +217,7 @@ impl Engine {
                 continue;
             }
             if let Some(p) = plan {
-                say_tries(p, self.records_only(&c.playbook));
+                say_tries(p);
             } else if !out.suppressed.iter().any(|s| {
                 s.playbook == c.playbook
                     && matches!(
@@ -268,34 +260,22 @@ impl Engine {
     }
 }
 
-/// The words of a later try.
-pub(super) fn say_tries(p: &mut WouldHave, record_only: bool) {
+/// The words of a later report. They say how often the problem came back and
+/// never that a fix was tried: in warn mode nothing is run, and some problems
+/// have no fix that could be (FT-1371).
+pub(super) fn say_tries(p: &mut WouldHave) {
     let before = p.attempt.saturating_sub(1);
-    if record_only {
-        // nothing was or could be tried, so no words about tries
-        if p.escalated {
-            p.explain = format!(
-                "{} It is still happening after {before} reports: a person needs to look.",
-                p.explain
-            );
-            p.notes.retain(|n| !n.ends_with("; escalating"));
-            p.notes.push(format!(
-                "still happening after {before} counted reports; asks for a person"
-            ));
-        } else if p.attempt > 1 {
-            p.explain = format!("{} It happened again: time {}.", p.explain, p.attempt);
-        }
-    } else if p.escalated {
-        let times = if before == 1 { "try" } else { "tries" };
+    if p.escalated {
+        let reports = if before == 1 { "report" } else { "reports" };
         p.explain = format!(
-            "{} It is still happening after {before} {times}: a person needs to look, the same fix is not planned again.",
+            "{} It is still happening after {before} {reports}: a person needs to look.",
             p.explain
         );
         p.notes.retain(|n| !n.ends_with("; escalating"));
         p.notes.push(format!(
-            "still happening after {before} counted {times}; asks for a person (warn mode: nothing was run)"
+            "still happening after {before} counted {reports}; asks for a person (warn mode: nothing was run)"
         ));
     } else if p.attempt > 1 {
-        p.explain = format!("{} It happened again: try {}.", p.explain, p.attempt);
+        p.explain = format!("{} It happened again: time {}.", p.explain, p.attempt);
     }
 }
