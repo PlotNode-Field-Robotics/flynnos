@@ -104,6 +104,14 @@ pub const FIELD_STOP_TIMEOUT: &str = "stop_timeout";
 /// that a systemd timer starts (FT-1356).
 pub const FIELD_TIMER_JOB: &str = "timer_job";
 
+/// The event field the Tentacle sets on a failed unit's line when a timer
+/// starts it again within [`SHORT_TIMER_S`]: how often, in seconds. Kora
+/// waits for the next run before she reports it (FT-1870).
+pub const FIELD_TIMER_EVERY_S: &str = "timer_every_s";
+
+/// The longest timer period that counts as short (FT-1870).
+pub const SHORT_TIMER_S: u64 = 5 * 60;
+
 /// The event field the Tentacle sets (`yes`) on a kernel `USB disconnect`
 /// that came right after a clean unmount of a filesystem (FT-1367): the
 /// drive was taken off on purpose, so it did not drop. The Tentacle makes

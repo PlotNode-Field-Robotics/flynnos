@@ -587,6 +587,7 @@ fn timer(unit: &str, last_run_ms: i64) -> TimerState {
         last_run_ms: Some(last_run_ms),
         watched: true,
         running: true,
+        every_s: None,
     }
 }
 
@@ -773,6 +774,7 @@ fn a_stopped_or_failed_timer_is_a_job_that_stopped() {
     // `systemctl stop`: still enabled, not running, last run forgotten
     let stopped = TimerState {
         running: false,
+        every_s: None,
         last_run_ms: None,
         ..timer("a.timer", stops)
     };
@@ -797,6 +799,7 @@ fn a_timer_that_ran_once_and_is_inactive_never_alarms() {
     let mut r = rig("once");
     let done = TimerState {
         running: false,
+        every_s: None,
         ..timer("once.timer", T0)
     };
     for i in 0..(30 * 288) {
@@ -1008,4 +1011,83 @@ fn timers_are_read_from_systemctl_show() {
     assert_eq!(got, vec![(true, false), (true, false), (false, false)]);
     // a backup whose timer does not say so is reported as the job
     assert_eq!(t[0].report_as(), "backup-home.service");
+}
+
+#[test]
+fn a_short_timer_says_how_often_it_fires() {
+    let every = |lines: &str| {
+        let text = format!(
+            "Id=a.timer\nActiveState=active\nUnitFileState=enabled\nUnit=a.service\n{lines}"
+        );
+        parse_timers(&text)[0].every_s
+    };
+    let cal = |spec: &str| {
+        every(&format!(
+            "TimersCalendar={{ OnCalendar={spec} ; next_elapse=(null) }}\n"
+        ))
+    };
+    assert_eq!(cal("*-*-* *:*:00"), Some(60));
+    assert_eq!(cal("*-*-* 04..23:*:00"), Some(60));
+    assert_eq!(cal("Mon..Fri *-*-* *:00/5:00"), Some(300));
+    assert_eq!(
+        cal("*-*-* *:00,05,10,15,20,25,30,35,40,45,50,55:00"),
+        Some(300)
+    );
+    for slow in [
+        "*-*-* *:00/10:00",
+        "*-*-* *:07,37:00",
+        "*-*-* *:00:00",
+        "*-*-* 03:00:00",
+        "Mon *-*-* 00:00:00",
+    ] {
+        assert_eq!(cal(slow), None, "{slow}");
+    }
+    // one fast line among slow ones counts
+    assert_eq!(
+        every(
+            "TimersCalendar={ OnCalendar=*-*-* 03:00:00 ; next_elapse=(null) }\n\
+             TimersCalendar={ OnCalendar=*-*-* 00..02:*:00 ; next_elapse=(null) }\n"
+        ),
+        Some(60)
+    );
+    let mono = |key: &str, span: &str| {
+        every(&format!(
+            "TimersMonotonic={{ {key}={span} ; next_elapse=1min }}\n"
+        ))
+    };
+    assert_eq!(mono("OnUnitActiveUSec", "1min 30s"), Some(90));
+    assert_eq!(mono("OnUnitInactiveUSec", "5min"), Some(300));
+    assert_eq!(mono("OnUnitActiveUSec", "1d"), None);
+    assert_eq!(mono("OnBootUSec", "1min"), None, "not a period");
+}
+
+#[test]
+fn a_failed_job_of_a_short_timer_carries_its_period() {
+    let mut r = rig("short-timer");
+    let mut fast = timer("fetch.timer", T0);
+    fast.every_s = Some(60);
+    r.units
+        .set_timers(vec![fast, timer("nightly.timer", T0)], T0);
+    let mut said = |unit: &str, forged: bool| {
+        let mut e = Event::new(
+            "DV-0",
+            Source::Systemd,
+            T0,
+            Severity::Warning,
+            "Failed with result 'exit-code'.",
+        )
+        .with_unit(unit);
+        if forged {
+            e = e.with_field("timer_every_s", "60");
+        }
+        r.p.process(e, T0)
+            .into_iter()
+            .find_map(|o| match o {
+                Out::Event(e) => Some(e.field("timer_every_s").map(str::to_string)),
+                _ => None,
+            })
+            .expect("the line is sent")
+    };
+    assert_eq!(said("fetch.service", false).as_deref(), Some("60"));
+    assert_eq!(said("nightly.service", true), None);
 }

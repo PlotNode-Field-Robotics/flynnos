@@ -76,6 +76,8 @@ If the build on `arcade-latest` is the one installed, the first run writes nothi
 
 ## Network errors
 
+**While a release is being published** the files are replaced one by one, and GitHub's cache can serve the old `SHA256SUMS` for a while after. A list that names a file that is gone (HTTP 404), or a build older than the installed one (by the commit time in the build's attested `VERSION` file), writes `publishing in progress (...), will try next timer run` and exits 0. Only when that lasts 15 minutes with no good run between (`PUBLISH_WAIT`) does the run fail, with `publishing is stuck for N minutes`; the start is kept in `/usr/local/share/flynnos/arcade-publishing`. An older build is never installed without `FORCE=1`. Checksum, attestation, disk, health check and rollback failures fail at once, as before.
+
 A download retries inside the run (3 tries with backoff, 60 seconds at most). If the network is still down (DNS, connect, TLS, timeout, HTTP 5xx or 429), an unattended run writes `network unreachable ..., will try next timer run` and exits 0, so the unit does not fail. The count of runs in a row is kept in `/usr/local/share/flynnos/arcade-netfail`; at 30 in a row (`NET_FAIL_MAX`, about half an hour at one run a minute) the run fails, so you hear about a network that stays down. The count resets when a run gets its tarball, or finds nothing new to install. Install, checksum, attestation and rollback failures still fail the unit at once.
 
 ## The TV app (FT-773)

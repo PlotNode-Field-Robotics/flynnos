@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kora_core::planner::Units;
+use kora_core::planner::{SHORT_TIMER_S, Units};
 
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
@@ -39,6 +39,9 @@ pub struct TimerState {
     pub watched: bool,
     /// Active: a stopped or failed timer is not.
     pub running: bool,
+    /// How often it fires, in seconds, when that is [`SHORT_TIMER_S`] or
+    /// less (FT-1870).
+    pub every_s: Option<u64>,
 }
 
 impl TimerState {
@@ -116,9 +119,83 @@ pub fn parse_timers(text: &str) -> Vec<TimerState> {
             // that stopped
             watched: enabled,
             running: active == "active",
+            every_s: short_every_s(block),
         });
     }
     out
+}
+
+/// The shortest period among a timer's `TimersCalendar=` and
+/// `TimersMonotonic=` lines, when it is [`SHORT_TIMER_S`] or less.
+fn short_every_s(block: &str) -> Option<u64> {
+    block
+        .lines()
+        .filter_map(|l| {
+            let (key, spec) = l
+                .strip_prefix("TimersCalendar={ ")
+                .or_else(|| l.strip_prefix("TimersMonotonic={ "))?
+                .split_once(" ; ")?
+                .0
+                .split_once('=')?;
+            match key {
+                "OnCalendar" => calendar_every_s(spec),
+                "OnUnitActiveUSec" | "OnUnitInactiveUSec" => span_s(spec),
+                _ => None,
+            }
+        })
+        .filter(|s| *s <= SHORT_TIMER_S)
+        .min()
+}
+
+/// The period of a calendar spec as systemd prints it (`*-*-* 00..02:*:00`,
+/// `*-*-* *:00/5:00`), from its minute field. A spec for fixed hours is not
+/// short: after its last run there, hours pass.
+fn calendar_every_s(spec: &str) -> Option<u64> {
+    let time = spec.split_whitespace().find(|t| t.contains(':'))?;
+    let (hour, rest) = time.split_once(':')?;
+    let minute = rest.split(':').next()?;
+    if hour.split(',').all(|h| h.parse::<u64>().is_ok()) {
+        return None;
+    }
+    if let Some((_, step)) = minute.split_once('/') {
+        return step
+            .parse::<u64>()
+            .ok()
+            .map(|m| m.max(1).saturating_mul(60));
+    }
+    if minute == "*" {
+        return Some(60);
+    }
+    let mut at: Vec<u64> = minute
+        .split(',')
+        .map(|m| m.parse().ok().filter(|m| *m < 60))
+        .collect::<Option<_>>()?;
+    at.sort_unstable();
+    let wrap = at.first()? + 60 - at.last()?;
+    let gap = at.windows(2).map(|w| w[1] - w[0]).fold(wrap, u64::max);
+    Some(gap * 60)
+}
+
+/// A time span as systemd prints it (`1min 30s`), in seconds.
+fn span_s(span: &str) -> Option<u64> {
+    span.split_whitespace().try_fold(0u64, |total, part| {
+        let at = part.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (n, unit) = part.split_at(at);
+        let each = match unit {
+            "us" | "ms" => 0,
+            "s" => 1,
+            "min" => 60,
+            "h" => 3600,
+            "d" => 86_400,
+            "w" => 7 * 86_400,
+            "month" => 30 * 86_400,
+            "y" => 365 * 86_400,
+            _ => return None,
+        };
+        // only seconds come with a fraction
+        let n: u64 = n.split('.').next()?.parse().ok()?;
+        Some(total.saturating_add(n.saturating_mul(each)))
+    })
 }
 
 /// How often the timers are looked at.
@@ -193,6 +270,18 @@ impl UnitInventory {
     /// Whether reading the timers keeps failing, when known.
     pub fn timers_unread(&self) -> Option<bool> {
         self.unread.lock().ok().and_then(|g| *g)
+    }
+
+    /// How often a short timer starts `unit` (FT-1870), when the last look
+    /// at the timers says so.
+    pub fn timer_every_s(&self, unit: &str) -> Option<u64> {
+        let g = self.timers.lock().ok()?;
+        let (_, timers) = g.as_ref()?;
+        timers
+            .iter()
+            .filter(|t| t.watched && t.running && t.starts == unit)
+            .filter_map(|t| t.every_s)
+            .min()
     }
 
     /// The last look at the timers, if one was made after `after_ms`.
@@ -557,7 +646,7 @@ impl Systemd {
                 self.systemctl.as_str(),
                 "show",
                 "--no-pager",
-                "--property=Id,ActiveState,UnitFileState,Unit,LastTriggerUSec",
+                "--property=Id,ActiveState,UnitFileState,Unit,LastTriggerUSec,TimersCalendar,TimersMonotonic",
                 "--",
             ]
             .map(String::from)

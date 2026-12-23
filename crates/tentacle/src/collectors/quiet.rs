@@ -16,6 +16,10 @@
 //! - `quiet_lines`: an identifier glob (`SYSLOG_IDENTIFIER`) and a
 //!   message glob; a matching line at notice or below is dropped.
 //!
+//! After a unit's "Failed with result" line, its next "Finished" or
+//! "Deactivated successfully" line within an hour is sent even for a quiet
+//! unit: it is how Kora knows the next run worked (FT-1870).
+//!
 //! `extra_quiet_units` and `extra_quiet_lines` add to the defaults, so a
 //! device's config names only its own chatty units.
 //!
@@ -40,7 +44,8 @@
 //! service that line may be the only record that it stopped, so it stays,
 //! and so does everything about the fleet updater, which Kora reads.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use super::journal::level_word;
 use super::systemd::UnitInventory;
@@ -204,7 +209,14 @@ pub struct Quiet {
     routine_shapes: bool,
     timer_jobs: Option<Arc<TimerJobs>>,
     inventory: Option<UnitInventory>,
+    /// Units whose last run failed, by name: when.
+    failed: Arc<Mutex<BTreeMap<String, i64>>>,
 }
+
+/// Most failed units whose next good line is waited for.
+const MAX_FAILED: usize = 64;
+/// How long it is waited for.
+const FAILED_FOR_MS: i64 = 60 * 60 * 1000;
 
 /// Routine Home Assistant Supervisor lines (identifier `hassio_supervisor`),
 /// dropped at info and below even when a check or endpoint name inside them
@@ -435,6 +447,7 @@ impl Quiet {
             routine_shapes: false,
             timer_jobs: None,
             inventory: None,
+            failed: Arc::default(),
         }
     }
 
@@ -460,6 +473,32 @@ impl Quiet {
             && unit.ends_with(".service")
             && (self.timer_jobs.as_ref().is_some_and(|j| j.is_job(unit))
                 || self.inventory.as_ref().is_some_and(|i| i.is_oneshot(unit)))
+    }
+
+    /// Notes a unit's failed run, and says whether `e` is the first good end
+    /// of a run after one (FT-1870).
+    fn ends_a_failure(&self, e: &Event) -> bool {
+        let (Source::Systemd, Some(unit)) = (e.source, e.unit.as_deref()) else {
+            return false;
+        };
+        let msg = after_unit(e.message.trim_end_matches(TRAILING), unit);
+        let Ok(mut failed) = self.failed.lock() else {
+            return false;
+        };
+        if msg.starts_with("Failed with result") {
+            failed.insert(unit.to_string(), e.time_ms);
+            if failed.len() > MAX_FAILED
+                && let Some(oldest) = failed.iter().min_by_key(|(_, t)| **t)
+            {
+                let oldest = oldest.0.clone();
+                failed.remove(&oldest);
+            }
+            return false;
+        }
+        (msg.starts_with("Finished ") || msg == "Deactivated successfully.")
+            && failed
+                .remove(unit)
+                .is_some_and(|t| e.time_ms.saturating_sub(t) <= FAILED_FOR_MS)
     }
 
     /// Also drop the fixed routine shapes of the module text (FT-1377).
@@ -577,6 +616,9 @@ impl Quiet {
 
     /// Is `e` (as the journal collector made it) a routine line to drop?
     pub fn drops(&self, e: &Event) -> bool {
+        if self.ends_a_failure(e) {
+            return false;
+        }
         if self.effective_severity(e) >= Severity::Warning {
             return false;
         }

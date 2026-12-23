@@ -36,8 +36,8 @@ use kora_core::detect::{
 use kora_core::drain::Change;
 use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, Window};
 use kora_core::planner::{
-    FIELD_CLEAN_REMOVAL, FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS,
-    PlannerState, SuppressReason, Units, confirm_checks_for,
+    FIELD_CLEAN_REMOVAL, FIELD_STOP_TIMEOUT, FIELD_TIMER_EVERY_S, FIELD_TIMER_JOB,
+    FIELD_UPDATE_STARTED_MS, PlannerState, SuppressReason, Units, confirm_checks_for,
 };
 use kora_core::reality::{FIELD_CHECKS, encode_checks};
 use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
@@ -482,6 +482,15 @@ impl Pipeline {
         // device's own; a log line cannot set them (they are written over).
         e.fields.remove(FIELD_UPDATE_STARTED_MS);
         e.fields.remove(FIELD_TIMER_JOB);
+        e.fields.remove(FIELD_TIMER_EVERY_S);
+        if let Some(u) = e.unit.as_deref()
+            && e.fields.get("unit_scope").is_none_or(|s| s == "system")
+            && e.message.contains("Failed with result")
+            && let Some(every) = self.s.units.as_ref().and_then(|i| i.timer_every_s(u))
+        {
+            e.fields
+                .insert(FIELD_TIMER_EVERY_S.to_string(), every.to_string());
+        }
         // FT-1367: the check answers are this device's own, made after
         // this point; one that came in with a log line is not believed
         e.fields.remove(FIELD_CHECKS);

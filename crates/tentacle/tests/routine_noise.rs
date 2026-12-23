@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kora_core::{Event, Severity};
+use kora_core::{Event, Severity, Source};
 use serde_json::{Value, json};
 use tentacle::collectors::quiet::Quiet;
 use tentacle::collectors::rollup::Rollup;
@@ -675,4 +675,23 @@ fn the_installer_fixes_the_smart_drop_ins_mode() {
     let s = std::fs::read_to_string(dist("install.sh")).unwrap();
     assert!(s.contains("smart_dropin=$UNIT_DIR/tentacle.service.d/smart.conf"));
     assert!(s.contains("chmod 0644 \"$smart_dropin\""));
+}
+
+/// FT-1870: a quiet unit's next good end after a failed run is sent.
+#[test]
+fn the_good_run_after_a_failed_one_is_sent_for_a_quiet_unit() {
+    let q = Quiet::new(vec!["fetch.service".into()], Vec::new());
+    let at = |t: i64, sev: Severity, msg: &str| {
+        Event::new("DV-0", Source::Systemd, t, sev, msg).with_unit("fetch.service")
+    };
+    let done = |t| at(t, Severity::Info, "Finished fetch.service - Fetch a file.");
+    assert!(q.drops(&done(0)));
+    let failed = at(
+        1000,
+        Severity::Warning,
+        "fetch.service: Failed with result 'exit-code'.",
+    );
+    assert!(!q.drops(&failed));
+    assert!(!q.drops(&done(61_000)), "the first good run is sent");
+    assert!(q.drops(&done(121_000)), "the ones after are quiet again");
 }
