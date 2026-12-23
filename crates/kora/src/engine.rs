@@ -32,7 +32,6 @@ mod clock;
 mod condition;
 mod probes;
 mod problems;
-mod quick;
 mod repeats;
 mod rows;
 mod settings;
@@ -138,9 +137,6 @@ struct Saved {
     /// What each device's clock read lately ([`clock`]).
     #[serde(default)]
     clocks: BTreeMap<String, clock::ClockWatch>,
-    /// Short timer jobs that failed lately ([`quick`]).
-    #[serde(default)]
-    quick: BTreeMap<String, quick::QuickJob>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -236,8 +232,6 @@ pub struct Engine {
     /// Planner tries used by repeats that have no row of their own.
     folded: Vec<rows::Folded>,
     clocks: BTreeMap<String, clock::ClockWatch>,
-    /// Short timer jobs that failed lately ([`quick`]).
-    quick: BTreeMap<String, quick::QuickJob>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -361,7 +355,6 @@ impl Engine {
         let mut rows = BTreeMap::new();
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
-        let mut quick = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -380,7 +373,6 @@ impl Engine {
             rows = saved.rows;
             folded = saved.folded;
             clocks = saved.clocks;
-            quick = saved.quick;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -430,7 +422,6 @@ impl Engine {
             tickets_live: false,
             folded,
             clocks,
-            quick,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -709,10 +700,7 @@ impl Engine {
             evidence: Vec::new(),
             plan,
         };
-        if self.unwanted_copy(&w, now_ms)
-            || self.probe_holds_copy(&w.plan)
-            || self.quick_holds_copy(&w.plan)
-        {
+        if self.unwanted_copy(&w, now_ms) || self.probe_holds_copy(&w.plan) {
             return;
         }
         self.keep_plan(w, None);
@@ -943,9 +931,6 @@ impl Engine {
             &held
         };
         if let Some(out) = self.probe_gate(e, now_ms) {
-            return out;
-        }
-        if let Some(out) = self.quick_gate(e, now_ms) {
             return out;
         }
         if e.source == Source::App && e.field("sample") == Some("supervisor") {
@@ -1961,7 +1946,6 @@ impl Engine {
             rows: self.rows.clone(),
             folded: self.folded.clone(),
             clocks: self.clocks.clone(),
-            quick: self.quick.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

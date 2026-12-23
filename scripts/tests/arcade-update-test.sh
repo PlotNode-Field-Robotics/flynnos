@@ -160,11 +160,39 @@ for f in SHA256SUMS "$tb"; do
 done
 [ ! -e "$w/state/arcade-failed" ] || no "404: the build was listed"
 [ ! -e "$w/state/arcade-netfail" ] || no "404: counted as a network failure"
-echo "$(($(date +%s) - 840))" > "$w/state/arcade-publishing"
-run SVC_UP=1 CURL_RC=22 CURL_CODE=404 CURL_ONLY="$tb" || no "404 for 14 minutes: exit $?"
-echo "$(($(date +%s) - 960))" > "$w/state/arcade-publishing"
-run SVC_UP=1 CURL_RC=22 CURL_CODE=404 CURL_ONLY="$tb" && no "404 for 16 minutes did not fail"
+# $1 = seconds since the first such result, $2 = since the last one
+marker() { local t; t=$(date +%s); echo "$((t - $1)) $((t - $2))" > "$w/state/arcade-publishing"; }
+gone() { run SVC_UP=1 CURL_RC=22 CURL_CODE=404 CURL_ONLY="$tb"; }
+started_again() { # $1 = label: a plain wait, counted from now
+  gone || no "$1: exit $? $(cat "$w/out")"
+  grep -q 'publishing in progress' "$w/out" || no "$1: line: $(cat "$w/out")"
+  read -r first _ < "$w/state/arcade-publishing"
+  [ $(($(date +%s) - first)) -lt 60 ] || no "$1: the wait did not start again"
+}
+marker 840 60
+gone || no "404 for 14 minutes: exit $?"
+marker 960 60
+gone && no "404 for 16 minutes did not fail"
 grep -q '^flynnos-update: failed: publishing is stuck for 16 minutes: .*HTTP 404' "$w/out" || no "404 stuck: line: $(cat "$w/out")"
+# told once: the runs after it say so and do not fail
+gone || no "404 after it was told: exit $? $(cat "$w/out")"
+grep -q 'publishing still stuck .*already reported' "$w/out" || no "404 after it was told: line: $(cat "$w/out")"
+# a marker left from days ago, a clock that went back, a broken marker
+marker 259200 259200
+started_again "404 days after the last one"
+marker -7200 -7200
+started_again "404 after the clock went back"
+echo 1700000000 > "$w/state/arcade-publishing"
+started_again "404 with a marker of one number"
+# a run that finds something else ends the wait, a failure too
+marker 960 60
+run SVC_UP=1 CURL_RC=22 CURL_CODE=403 && no "403 while waiting did not fail"
+[ ! -e "$w/state/arcade-publishing" ] || no "a failed run did not end the publishing wait"
+# the network says nothing about the release: the wait goes on
+marker 600 60
+run SVC_UP=1 CURL_RC=6 || no "network failure while waiting: exit $?"
+[ -s "$w/state/arcade-publishing" ] || no "a network failure ended the publishing wait"
+rm -f "$w/state/arcade-netfail"
 echo "$sha 1700000000" > "$w/state/arcade-build"
 run || no "404, then up to date: exit $?"
 [ ! -e "$w/state/arcade-publishing" ] || no "a good run did not end the publishing wait"
@@ -528,7 +556,7 @@ for t in 1 2; do
   [ ! -e "$x/state/arcade-failed" ] || no "older build, run $t: listed"
 done
 grep -q 'flynnos-aarch64-linux' "$x/log" && no "older build: downloaded again"
-echo "$(($(date +%s) - 960))" > "$x/state/arcade-publishing"
+echo "$(($(date +%s) - 960)) $(($(date +%s) - 60))" > "$x/state/arcade-publishing"
 up && no "older build for 16 minutes did not fail"
 says "older build, stuck" 'publishing is stuck for 16 minutes: the release names build 0000001'
 is_new "older build, stuck"

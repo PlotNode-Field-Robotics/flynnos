@@ -589,7 +589,7 @@ mod tests {
             "updater": {}, "planner": null, "units": {"by": {}}, "held_silence": {},
             "repeats": {}, "starts": [], "sampled": {},
             "problems": [problem.clone()], "own": {}, "listed": {},
-            "boots": {}, "net": {}, "rows": {}, "quick": {},
+            "boots": {}, "net": {}, "rows": {},
         });
         let loads =
             |v: &serde_json::Value| serde_json::from_value::<super::super::Saved>(v.clone());
