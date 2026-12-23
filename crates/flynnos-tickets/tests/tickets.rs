@@ -2630,17 +2630,18 @@ fn a_doing_ticket_whose_claim_expired_is_stalled_in_the_brief() {
     assert_eq!(brief(&t)["stalled_total"], json!(0));
 }
 
-/// FT-1126 (Bosun): a security ticket made with no due date gets one 48 h
-/// out and the plan says so; one with a due date, or without the tag, does not.
+/// FT-1126 (Bosun): a security bug made with no due date gets one 48 h out
+/// and the plan says so; one with a due date, or without the tag, does not.
+/// FT-1657 (F-102): no other kind gets one.
 #[test]
-fn a_security_ticket_with_no_due_date_gets_one_48_hours_out() {
+fn a_security_bug_with_no_due_date_gets_one_48_hours_out() {
     let t = boot();
     let a = agent();
     let p = t
         .tron
         .plan(
             &a,
-            &json!([{"op":"create","kind":"task","fields":{"subject":"patch the gate","tags":["security"]}}]),
+            &json!([{"op":"create","kind":"bug","fields":{"subject":"patch the gate","tags":["security"]}}]),
             None,
         )
         .unwrap();
@@ -2654,7 +2655,7 @@ fn a_security_ticket_with_no_due_date_gets_one_48_hours_out() {
     assert!(w[0].message.contains("2026-12-07"), "{}", w[0].message);
     let id = t.create(
         &a,
-        "task",
+        "bug",
         json!({"subject":"patch the door","tags":["security"]}),
     );
     assert_eq!(t.item(&id).fields["due"], json!("2026-12-07"));
@@ -2663,7 +2664,7 @@ fn a_security_ticket_with_no_due_date_gets_one_48_hours_out() {
         .tron
         .plan(
             &a,
-            &json!([{"op":"create","kind":"task","fields":{"subject":"patch the lock","tags":["security"],"due":"2026-12-20"}}]),
+            &json!([{"op":"create","kind":"bug","fields":{"subject":"patch the lock","tags":["security"],"due":"2026-12-20"}}]),
             None,
         )
         .unwrap();
@@ -2673,8 +2674,29 @@ fn a_security_ticket_with_no_due_date_gets_one_48_hours_out() {
             .iter()
             .all(|w| w.code != "security_due_set")
     );
+    // another kind gets no date and no warning
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"audit the hinge","tags":["security"]}}]),
+            None,
+        )
+        .unwrap();
+    assert!(
+        p.planned
+            .warnings
+            .iter()
+            .all(|w| w.code != "security_due_set")
+    );
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"audit the window","tags":["security"]}),
+    );
+    assert!(t.item(&id).fields.get("due").is_none());
     // no tag, no due date
-    let id = t.create(&a, "task", json!({"subject":"plain work"}));
+    let id = t.create(&a, "bug", json!({"subject":"plain work"}));
     assert!(t.item(&id).fields.get("due").is_none());
 }
 
