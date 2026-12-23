@@ -106,6 +106,9 @@ pub fn groups(eng: &Engine) -> (Vec<Group<'_>>, Pairing) {
     let mut pairing = Pairing::default();
     let mut rows: Vec<&StoredWouldHave> = Vec::new();
     for w in eng.would_haves() {
+        if w.on_row {
+            continue;
+        }
         if skip_notes && w.plan.playbook == NOTE_PLAYBOOK {
             pairing.notes_left_out += 1;
         } else {
@@ -647,6 +650,16 @@ impl Kora {
             m.playbook = old.playbook.clone();
             m.template = old.template.clone();
         } else {
+            // a device's copy counted on a row is not listed: a mark on it
+            // would be seen nowhere
+            if let Some(w) = eng.would_have(target).filter(|w| w.on_row) {
+                let row = eng
+                    .row_holding(&pair_key(w))
+                    .map_or_else(String::new, |r| format!(" {r}"));
+                return Err(format!(
+                    "{target} is a device's copy counted on another row: mark that row{row}"
+                ));
+            }
             let head = groups(eng)
                 .0
                 .iter()

@@ -6,7 +6,8 @@
 //! changes: rows that arrive later are not in it, and a row that moved to the
 //! top since (it started to ask for a person) keeps the place it had, told by
 //! its `before_ms`, and `day` still reads the event time it had
-//! (`before_at_ms`). So no row is skipped or shown twice because rows arrive
+//! (`before_at_ms`). `day` and `since` also match a row by when it was last
+//! seen, as it is now. So no row is skipped or shown twice because rows arrive
 //! or move. Marks are read at each page. Everything a cursor
 //! says is read back from the store, so it holds across a restart.
 
@@ -219,7 +220,7 @@ pub fn parse(query: &str, offset: Offset<'_>) -> Result<(WouldHaveQuery, Option<
             "since" => {
                 let (ms, read) = since_of(v, offset).ok_or_else(|| {
                     format!(
-                        "since is the time received: home time like 2026-12-21T09:30, with Z or +HH:MM for another zone, or a row's received_ms, not {v:.30}"
+                        "since is the time received or last seen: home time like 2026-12-21T09:30, with Z or +HH:MM for another zone, or a row's received_ms, not {v:.30}"
                     )
                 })?;
                 q.since_ms = Some(ms);

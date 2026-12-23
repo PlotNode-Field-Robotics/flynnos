@@ -25,7 +25,7 @@ No other key is allowed. The mark's writer, session and door are taken from your
 
 ## What comes back
 
-`plan` returns a `plan_id` (like `pl-k3`), `rows` and, per op, how many rows it covers by playbook, device and day, how many already carry Flynn's mark (yours is then kept in the history but not counted, because his mark wins), how many replace your own earlier mark, and a sample (5 rows). For a `where`, `list_all` is the `get` of [@kora](../registry/kora.md) that lists every row it covers. Nothing is written. `apply` with the `plan_id` and `expect_rows` (the plan's `rows`, which must match) stores one mark per row and says how many it stored, how many count and how many stay as history only. A device copy and a Kora copy of one event are one row. Old `new_template` rows are not rows.
+`plan` returns a `plan_id` (like `pl-k3`), `rows` and, per op, how many rows it covers by playbook, device and day, how many already carry Flynn's mark (yours is then kept in the history but not counted, because his mark wins), how many replace your own earlier mark, and a sample (5 rows). For a `where`, `list_all` is the `get` of [@kora](../registry/kora.md) that lists every row it covers (with `day` it can also show rows only last seen that day, which are not covered). Nothing is written. `apply` with the `plan_id` and `expect_rows` (the plan's `rows`, which must match) stores one mark per row and says how many it stored, how many count and how many stay as history only. A device copy and a Kora copy of one event are one row. Old `new_template` rows are not rows.
 
 `missed` on an incident id stores one `miss-` record for that incident as it was opened at that time (the plan names it under `occurrences`); it says nothing about later returns of the problem.
 

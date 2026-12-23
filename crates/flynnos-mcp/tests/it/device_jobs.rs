@@ -246,3 +246,83 @@ fn a_reboot_is_planned_work_for_kora_and_other_commands_are_not() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FT-1403: what a job works on is noted for Kora, never the command.
+#[test]
+fn a_job_on_units_or_packages_leaves_a_note_without_the_command() {
+    let r = rig();
+    let kora = std::env::temp_dir().join(format!("job-notes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&kora);
+    std::fs::create_dir_all(&kora).unwrap();
+    kora::jobs::ensure(&kora).unwrap();
+    let r = Rig {
+        core: r.core.with_planned_dir(Some(kora.join("planned"))),
+        ..r
+    };
+    let dir = kora::jobs::dir_of(&kora);
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    r.ok("device", run("uptime"));
+    assert_eq!(count(), 0);
+    let command = "TOKEN=synthetic-secret true; echo hello-there; \
+        sudo systemctl restart alpha beta.service && apt-get install -y thing";
+    r.ok("device", run(command));
+    assert_eq!(count(), 1);
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    for word in [
+        "synthetic-secret",
+        "hello-there",
+        "systemctl",
+        "apt-get",
+        "thing",
+    ] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    let n: kora::jobs::JobNote = serde_json::from_str(&text).unwrap();
+    let name = format!("{}.job", n.job);
+    assert_eq!(file.file_name().to_str(), Some(name.as_str()));
+    assert_eq!(n.device, "DV-1");
+    assert_eq!(n.units, ["alpha", "beta.service"]);
+    assert!(n.package);
+    // while it runs: the job's ten minutes and five more
+    assert_eq!(n.end_ms - n.start_ms, 15 * 60_000);
+    assert!(kora::jobs::plain_session(&n.session), "{}", n.session);
+    assert_eq!(kora::jobs::read_all(&kora, n.start_ms), vec![n]);
+    // one that was never sent leaves none
+    *r.fake.says.lock().unwrap() = "hydrap0id nohome\n".into();
+    let (v, err) = r.call("device", run("sudo systemctl restart gamma"));
+    assert!(err, "{v}");
+    assert_eq!(count(), 1);
+    // a run that sees the job end shortens its note to two minutes more;
+    // a check or a stop does the same for one still running
+    let note_of = |job: &str| -> kora::jobs::JobNote {
+        let text = std::fs::read_to_string(dir.join(format!("{job}.job"))).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let short = |job: &str| {
+        let n = note_of(job);
+        let len = n.end_ms - n.start_ms;
+        assert!((2 * 60_000..3 * 60_000).contains(&len), "{job}: {len}");
+    };
+    *r.fake.says.lock().unwrap() = "hydrap0id done 0 0 0 0 0\n".into();
+    let v = r.ok("device", run("sudo systemctl restart alpha"));
+    short(v["job"].as_str().unwrap());
+    for (what, says) in [
+        ("check", "hydrap0id done 0 0 0 0 0\n"),
+        ("stop", "hydrap0id stopped - 0 0 0 0\n"),
+    ] {
+        *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+        let v = r.ok("device", run("sudo systemctl restart alpha"));
+        let job = v["job"].as_str().unwrap().to_string();
+        assert_eq!(note_of(&job).end_ms - note_of(&job).start_ms, 15 * 60_000);
+        *r.fake.says.lock().unwrap() = says.into();
+        r.ok("device", json!({"do": what, "job": job}));
+        short(&job);
+    }
+    // and no folder is no error
+    std::fs::remove_dir_all(&dir).unwrap();
+    *r.fake.says.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    r.ok("device", run("sudo systemctl restart alpha"));
+    let _ = std::fs::remove_dir_all(&kora);
+}

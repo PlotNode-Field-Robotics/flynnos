@@ -3,6 +3,7 @@
 //! command; `flynnos_devices::reach` does the reaching.
 
 use crate::core::{Core, Ident, id_str};
+use crate::job_note;
 use crate::result::{error, read_ok};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::{
@@ -527,9 +528,7 @@ where
         if !restarts(command) {
             return;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now = now_ms();
         let w = kora_core::planned::Window {
             who: "device-tool".into(),
             what: "device_job".into(),
@@ -539,6 +538,20 @@ where
             end_ms: now + 10 * 60_000,
         };
         let _ = crate::fleet::real::write_planned(dir, &w);
+    }
+
+    /// Where the notes of this box's jobs go: beside the planned work in
+    /// Kora's folder (FT-1403). `None`: no Kora here.
+    fn job_note_dir(&self) -> Option<std::path::PathBuf> {
+        Some(kora::jobs::dir_of(self.planned_dir.as_ref()?.parent()?))
+    }
+
+    /// FT-1403: the job is known to be over, so its note ends soon after.
+    /// Best effort, nothing about the job changes.
+    fn end_job_note(&self, no: u64) {
+        if let Some(dir) = self.job_note_dir() {
+            kora::jobs::ended(&dir, &job_id(no), now_ms());
+        }
     }
 
     fn device_run(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -576,7 +589,40 @@ where
         let reach = self.reach.as_ref().expect("checked by the caller");
         let limit = num(args, "limit_min", LIMIT_DEFAULT_MIN).clamp(1, LIMIT_MAX_MIN);
         self.plan_reboot(&m.id, command);
-        let ran = self.tron.device_run(
+        // FT-1403: what the job works on, for Kora to say on a row. Words
+        // only, and never the command's text
+        let notes = self.job_note_dir();
+        let mut work = notes.as_ref().and_then(|_| job_note::work_of(command));
+        if let Some(w) = &mut work {
+            // a unit name that looks like a secret is not written down
+            let hide = reach.masker();
+            w.units.retain(|u| hide.text(u) == *u);
+        }
+        let session = Some(actor.session.as_str())
+            .filter(|s| kora::jobs::plain_session(s))
+            .unwrap_or_default()
+            .to_string();
+        let device = m.id.clone();
+        let note_job = |no: u64| {
+            let (Some(dir), Some(work)) = (&notes, work) else {
+                return;
+            };
+            let now = now_ms();
+            let note = kora::jobs::JobNote {
+                job: job_id(no),
+                session,
+                device,
+                units: work.units.into_iter().collect(),
+                package: work.package,
+                start_ms: now,
+                // it ends by itself, whoever looks at the job or not;
+                // sooner once the job is seen to be over
+                end_ms: now + i64::from(limit.min(30) + 5) * 60_000,
+            };
+            // best effort: no note is never an error for the job
+            let _ = kora::jobs::write(dir, &note, now);
+        };
+        let ran = self.tron.device_run_noting(
             &self.principal(&actor),
             reach,
             &m,
@@ -588,7 +634,19 @@ where
                 limit_s: limit * 60,
                 bytes: bytes(args),
             },
+            note_job,
         );
+        // never sent: nothing was worked on
+        if let (Some(dir), Ok((no, Err(f)))) = (&notes, &ran)
+            && !went_down(f)
+        {
+            kora::jobs::remove(dir, &job_id(*no));
+        }
+        if let Ok((no, Ok(j))) = &ran
+            && j.state != JobState::Running
+        {
+            self.end_job_note(*no);
+        }
         match ran {
             Err(e) => error(
                 "unavailable",
@@ -659,6 +717,9 @@ where
         };
         match r {
             Ok(j) => {
+                if j.state != JobState::Running {
+                    self.end_job_note(no);
+                }
                 let mut o = job_json(&m.id, no, &j);
                 o["command"] = json!(job.command.chars().take(500).collect::<String>());
                 read_ok(o)
@@ -670,6 +731,7 @@ where
                     && job.state == "running"
                     && job.past_limit(self.tron.reader().now_ms()) =>
             {
+                self.end_job_note(no);
                 read_ok(
                     json!({"device": m.id, "job": job_id(no), "state": "lost", "exit": null,
                     "ok": false, "command": job.command.chars().take(500).collect::<String>(),
@@ -938,6 +1000,13 @@ fn own_jobs(jobs: Vec<(u64, JobOf)>, sid: Option<&str>) -> Vec<(u64, JobOf, bool
         })
         .take(MY_JOB_ROWS)
         .collect()
+}
+
+/// The wall clock, which is Kora's too.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// The connection ended after the command was sent: it broke, or ssh

@@ -42,6 +42,9 @@ pub(super) const UNIT_PLAYBOOKS: &[&str] = &[
     "mac_launchd_crash_loop",
     "container_died",
     "container_unhealthy",
+    // FT-1872: a PiKVM unit failing says two lines, and failing again is the
+    // same problem
+    "kvmd_down",
 ];
 
 /// One open suggestion. Every field has a default: a state file that lacks
@@ -398,6 +401,9 @@ impl Engine {
                 .fold(p.last_ms, i64::max);
             if !still_open && now_ms.saturating_sub(last) > PROBLEM_QUIET_MS {
                 return None;
+            }
+            if let Some(wh) = p.wh.clone() {
+                self.note_problem_repeat(&wh, rec);
             }
         }
         Some(self.count_on(i, about, now_ms))

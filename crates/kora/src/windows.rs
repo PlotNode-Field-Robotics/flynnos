@@ -52,13 +52,13 @@ pub fn ensure(kora_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn owner_of(p: &Path) -> Option<u32> {
+pub(crate) fn owner_of(p: &Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(p).ok().map(|m| m.uid())
 }
 
 #[cfg(unix)]
-fn plain_and_private(p: &Path, owner: u32, want_dir: bool) -> bool {
+pub(crate) fn plain_and_private(p: &Path, owner: u32, want_dir: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return false;

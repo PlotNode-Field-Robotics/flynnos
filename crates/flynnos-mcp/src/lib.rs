@@ -30,6 +30,7 @@ pub mod gem_pages;
 pub mod gem_search;
 mod ha;
 pub mod hub;
+mod job_note;
 pub mod keyid;
 mod kora_score;
 pub mod loads;

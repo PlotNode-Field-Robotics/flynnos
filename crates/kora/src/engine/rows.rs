@@ -2,8 +2,9 @@
 //! container ([`UNIT_PLAYBOOKS`]), a repeat counts on the row already there,
 //! while the problem is open. A new row comes when the problem was really
 //! over (no incident of it open and nothing seen of it for
-//! [`PROBLEM_QUIET_MS`]) or the urgency went up. Every other playbook keeps a
-//! row per plan: a second login or a new sudo user is never an old row.
+//! [`PROBLEM_QUIET_MS`]) or the urgency went up. For a unit playbook that only
+//! records, two quiet days are enough, as after an ask. Every other playbook
+//! keeps a row per plan: a second login or a new sudo user is never an old row.
 //!
 //! Only Kora's own plans start and count on rows: she knows the unit's scope
 //! (a user's `x.service` is not the system's). The device's copy of an event
@@ -105,10 +106,12 @@ impl Engine {
         let row = self.rows.get(key)?;
         let w = self.would_have(&row.wh)?;
         // an ask for a person ends the episode: after a long enough quiet,
-        // what comes next is new
+        // what comes next is new. A unit's record has nothing to ask about
+        // by count, so the quiet alone ends it (FT-1872)
         let counting = UNIT_PLAYBOOKS.contains(&w.plan.playbook.as_str());
         let quiet = self.episode_quiet_ms(&w.plan.playbook, counting);
-        if w.plan.escalated && now_ms.saturating_sub(row.last_ms) > quiet {
+        let ends = w.plan.escalated || (counting && self.record_only(&w.plan.playbook));
+        if ends && now_ms.saturating_sub(row.last_ms) > quiet {
             return None;
         }
         let others = || {
@@ -204,7 +207,8 @@ impl Engine {
             self.keep_would_have(w);
             return id;
         };
-        // the device's copy came first: this one is listed, and pairs with it
+        // the device's copy came first: a row's first sighting is listed and
+        // pairs with it
         let pairs = self.stored(&pair, Origin::Tentacle) && !self.stored(&pair, Origin::Kora);
         let now_ms = w.received_ms;
         let open = self
@@ -212,8 +216,11 @@ impl Engine {
             .filter(|r| w.plan.escalated || r.urgency.is_some_and(|u| w.plan.urgency <= u))
             .map(|r| r.wh.clone())
             .filter(|wh| !w.plan.escalated || self.mark_history(wh).is_empty());
+        // a later one whose device copy came first counts too, and that
+        // copy is taken off the list (FT-1872)
+        let count_it = open.is_some() && (!pairs || self.take_off_copy(&pair));
         match open {
-            Some(row) if !pairs => {
+            Some(row) if count_it => {
                 if let Some(r) = self.rows.get_mut(&key) {
                     r.count = r.count.saturating_add(1);
                     r.last_ms = r.last_ms.max(now_ms);
@@ -229,6 +236,8 @@ impl Engine {
                     }
                 }
                 self.say_on_row(&row, &w.plan, now_ms);
+                let t = &w.plan.trigger;
+                self.note_repeat(&row, &w.plan.device, t.unit.as_deref(), t.time_ms);
                 row
             }
             open => {
@@ -245,6 +254,37 @@ impl Engine {
                 id
             }
         }
+    }
+
+    /// The device's copy of a sighting just counted on a row was stored
+    /// before Kora had its line: take it off the list. One that asks for a
+    /// person, or was scored, stays.
+    fn take_off_copy(&mut self, pair: &str) -> bool {
+        let copy = self
+            .would_haves
+            .iter()
+            .find(|w| {
+                w.origin == Origin::Tentacle
+                    && !w.on_row
+                    && !w.plan.escalated
+                    && pair_key(w) == pair
+                    && self.mark_history(&w.plan.id).is_empty()
+            })
+            .cloned();
+        let Some(mut w) = copy else {
+            return false;
+        };
+        w.on_row = true;
+        self.replace_would_have(w);
+        true
+    }
+
+    /// The row that counted the sighting `pair` ([`pair_key`]).
+    pub(crate) fn row_holding(&self, pair: &str) -> Option<&str> {
+        self.rows
+            .values()
+            .find(|r| r.counted.iter().any(|c| c == pair))
+            .map(|r| r.wh.as_str())
     }
 
     /// A device's own plan asks for a person. It is dropped only when Kora's
@@ -373,17 +413,25 @@ impl Engine {
             if self.open_row(&key, incident, now_ms).is_none() {
                 continue;
             }
+            let pair = format!(
+                "{}|{}|{}|{}",
+                e.device, s.playbook, e.fingerprint, e.time_ms
+            );
+            let mut row = None;
             if let Some(r) = self.rows.get_mut(&key) {
                 r.count = r.count.saturating_add(1);
                 r.last_ms = r.last_ms.max(now_ms);
-                let pair = format!(
-                    "{}|{}|{}|{}",
-                    e.device, s.playbook, e.fingerprint, e.time_ms
-                );
-                keep_newest(&mut r.counted, pair, MAX_KEPT);
+                keep_newest(&mut r.counted, pair.clone(), MAX_KEPT);
                 if let Some(i) = incident {
                     keep_newest(&mut r.incidents, i.to_string(), MAX_KEPT);
                 }
+                row = Some(r.wh.clone());
+            }
+            if let Some(row) = row {
+                self.note_repeat(&row, &e.device, e.unit.as_deref(), e.time_ms);
+            }
+            if !self.stored(&pair, Origin::Kora) {
+                self.take_off_copy(&pair);
             }
         }
     }

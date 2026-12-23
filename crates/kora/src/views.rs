@@ -95,7 +95,7 @@ pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>)
         "escalated": p.escalated,
         "ready": p.ready(),
         "blocked": p.blocked,
-        "notes": p.notes,
+        "notes": p.notes.iter().chain(&w.job_notes).collect::<Vec<_>>(),
         "score": verdict.map(|m| json!({"verdict": m.verdict, "by": m.by, "who": m.who,
             "door": m.door, "session": m.session, "at_ms": m.at_ms, "note": m.note,
             "note_source": match m.who {
@@ -562,10 +562,15 @@ impl Kora {
                 continue;
             };
             let scored = crate::score::verdict_of(eng, grp).is_some();
+            // a row that counts up is found by when it was last seen too
+            let last = eng.seen_of(&w.plan.id).map(|(_, l)| l);
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
-                || q.day.as_deref().is_some_and(|d| d != (self.day)(at_ms))
-                || q.since_ms.is_some_and(|s| place.0 < s)
+                || q.day.as_deref().is_some_and(|d| {
+                    d != (self.day)(at_ms) && last.is_none_or(|l| d != (self.day)(l))
+                })
+                || q.since_ms
+                    .is_some_and(|s| place.0.max(last.unwrap_or(0)) < s)
                 || (q.unscored && scored)
                 || (q.scored && !scored)
             {

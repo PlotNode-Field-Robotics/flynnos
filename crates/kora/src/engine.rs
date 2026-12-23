@@ -25,11 +25,13 @@ use kora_core::wire::{
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{Digest, Notice};
+use crate::jobs::JobNote;
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
 mod clock;
 mod condition;
+mod job_notes;
 mod probes;
 mod problems;
 mod repeats;
@@ -206,6 +208,12 @@ pub struct Engine {
     /// only used to keep a silence plan quiet while the device's Tentacle
     /// is being replaced. Set by the caller before it processes anything.
     windows: Vec<Window>,
+    /// What the device tool's jobs are doing ([`crate::jobs`], FT-1403):
+    /// only ever said on a row. Set by the caller, as the windows are.
+    jobs: Vec<JobNote>,
+    /// Lines of users' units seen lately (device, unit, time): a job's unit
+    /// is the system's. Not saved; a row already stored keeps what it says.
+    user_lines: VecDeque<(String, String, i64)>,
     /// Silence incidents whose plan a window kept quiet, to the end of
     /// that window: if the device is still silent then, the plan is made.
     held_silence: BTreeMap<String, (String, i64)>,
@@ -440,6 +448,8 @@ impl Engine {
             empty: DependencyMap::default(),
             units,
             windows: Vec::new(),
+            jobs: Vec::new(),
+            user_lines: VecDeque::new(),
             held_silence,
             updater,
             incidents,
@@ -550,6 +560,8 @@ impl Engine {
             for plan in plans {
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
+                    on_row: false,
+                    job_notes: Vec::new(),
                     origin: Origin::Kora,
                     received_ms: now_ms,
                     before_ms: None,
@@ -687,6 +699,7 @@ impl Engine {
         if apart {
             w.plan.notes.push(crate::score::APART.to_string());
         }
+        self.say_jobs(&mut w);
         // FT-1363: a new log line is a note, not a suggestion: on real
         // devices it is no longer stored (old rows stay on disk, out of the
         // counts). The lab keeps them: it scores novelty.
@@ -723,6 +736,8 @@ impl Engine {
         }
         let w = StoredWouldHave {
             ns: self.cfg.ns.to_string(),
+            on_row: false,
+            job_notes: Vec::new(),
             origin: Origin::Tentacle,
             received_ms: now_ms,
             before_ms: None,
@@ -848,6 +863,8 @@ impl Engine {
         };
         let w = StoredWouldHave {
             ns: self.cfg.ns.to_string(),
+            on_row: false,
+            job_notes: Vec::new(),
             origin: Origin::Kora,
             received_ms: now_ms,
             before_ms: None,
@@ -970,6 +987,7 @@ impl Engine {
             };
             &held
         };
+        self.note_scope(e);
         if let Some(out) = self.probe_gate(e, now_ms) {
             return out;
         }
@@ -1038,6 +1056,8 @@ impl Engine {
                 out.plans.push(plan.id.clone());
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
+                    on_row: false,
+                    job_notes: Vec::new(),
                     origin: Origin::Kora,
                     received_ms: now_ms,
                     before_ms: None,
@@ -1071,6 +1091,8 @@ impl Engine {
                 out.plans.push(plan.id.clone());
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
+                    on_row: false,
+                    job_notes: Vec::new(),
                     origin: Origin::Kora,
                     received_ms: now_ms,
                     before_ms: None,
@@ -1210,6 +1232,8 @@ impl Engine {
             out.plans.push(plan.id.clone());
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
+                on_row: false,
+                job_notes: Vec::new(),
                 origin: Origin::Kora,
                 received_ms: now_ms,
                 before_ms: None,
@@ -1290,6 +1314,8 @@ impl Engine {
         };
         self.keep_would_have(StoredWouldHave {
             ns: self.cfg.ns.to_string(),
+            on_row: false,
+            job_notes: Vec::new(),
             origin: Origin::Kora,
             received_ms: now_ms,
             before_ms: None,
@@ -1673,6 +1699,8 @@ impl Engine {
             rec.would_haves.push(plan.id.clone());
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
+                on_row: false,
+                job_notes: Vec::new(),
                 origin: Origin::Kora,
                 received_ms: now_ms,
                 before_ms: None,
