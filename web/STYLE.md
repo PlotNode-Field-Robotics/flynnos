@@ -127,7 +127,7 @@ never the only way to do something.
 - **All screens.** `/more` is the one list of every screen, built from the
   screen files, then This build and Install. It holds no settings. A screen
   reached only preset by a starting query (Views) is listed, and in the menu,
-  by its presets (Tickets, Codex), never as the generic screen.
+  by its presets (Tickets), never as the generic screen.
 - **Notifications.** Anything waiting on Flynn (approvals included) is a row
   in the bell's list and counts in its bubble; no banner or dot elsewhere.
 

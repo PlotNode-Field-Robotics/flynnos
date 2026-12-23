@@ -39,10 +39,10 @@ const detail = {
   },
 };
 
-async function open(page: Parameters<typeof mockApi>[0], answer: (ops: Record<string, unknown>[]) => { status: number; body: unknown }) {
+async function open(page: Parameters<typeof mockApi>[0], answer: (ops: Record<string, unknown>[]) => { status: number; body: unknown }, over: Partial<MockState> = {}) {
   const sent: Record<string, unknown>[] = [];
   const uploads: string[] = [];
-  await mockApi(page, newState({ signedIn: true, detail: { 'CDX-7': detail } as unknown as MockState['detail'] }));
+  const state = await mockApi(page, newState({ signedIn: true, detail: { 'CDX-7': detail } as unknown as MockState['detail'], ...over }));
   await page.route('**/api/v1/upload', async (r) => {
     const name = decodeURIComponent(r.request().headers()['x-flynn-filename'] ?? '');
     uploads.push(name);
@@ -59,7 +59,7 @@ async function open(page: Parameters<typeof mockApi>[0], answer: (ops: Record<st
   });
   await page.goto('/i/CDX-7');
   await expect(page.getByTestId('article')).toBeVisible();
-  return { sent, uploads };
+  return { sent, uploads, state };
 }
 
 const planned = { status: 200, body: { plan_id: 'pl-1', preview: [{ i: 0, op: 'attach' }] } };
@@ -109,4 +109,32 @@ test('files only attaches without touching the text; a changed page saves nothin
   await expect(page.getByTestId('photo-sheet')).toBeHidden();
   const last = sent.filter((e) => e.mode === 'plan').pop() as { ops: Record<string, unknown>[] };
   expect(last.ops.map((o) => o.op)).toEqual(['attach']);
+});
+
+test('after a lost answer, Save sends the same photo change again, though the page has moved on (FT-1524)', async ({ page }) => {
+  const { sent, state } = await open(page, () => planned, { eventsRetryMs: 100 });
+  const applies: unknown[] = [];
+  await page.route('**/api/v1/command', async (r) => {
+    const env = r.request().postDataJSON() as { mode: string };
+    if (env.mode !== 'apply') return r.fallback();
+    applies.push(env);
+    if (applies.length === 1) return r.fulfill({ status: 502, contentType: 'text/html', body: 'bad gateway' });
+    return r.fulfill({ status: 200, contentType: 'application/json', body: '{"replayed":true,"receipt":"rc-1"}' });
+  });
+  await page.getByTestId('phone-camera-input').setInputFiles({ name: 'image.jpg', mimeType: 'image/jpeg', buffer: JPEG });
+  await page.getByTestId('photo-section').selectOption({ label: 'End of “Front”' });
+  await page.getByTestId('photo-save').click();
+  await expect(page.getByTestId('photo-msg')).toContainText('it is not known whether this was saved');
+  await expect(page.getByTestId('photo-msg')).not.toContainText('Not added');
+  // the write was in: the page reads the newer version and body
+  state.detail['CDX-7'] = { ...detail, v: 'v:5', article: { ...detail.article, body: `${detail.article.body}\n\nA newer synthetic line.` } } as unknown as MockState['detail'][string];
+  const reread = page.waitForResponse((r) => r.url().endsWith('/api/v1/items/CDX-7'));
+  state.events.push('event: changed\ndata: {"kind":"item","id":"CDX-7","seq":990}\n\n');
+  await reread;
+  await expect(page.getByTestId('article')).toContainText('A newer synthetic line.');
+  await page.getByTestId('photo-save').click();
+  await expect(page.getByTestId('photo-sheet')).toBeHidden();
+  expect(applies).toHaveLength(2);
+  expect(applies[1]).toEqual(applies[0]);
+  expect(sent.filter((e) => e.mode === 'plan')).toHaveLength(1);
 });

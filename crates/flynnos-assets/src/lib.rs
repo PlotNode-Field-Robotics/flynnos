@@ -24,7 +24,7 @@ pub mod kinds;
 pub mod ops;
 pub mod rules;
 
-use computed::{OffsetFn, latest, meter_defs, text};
+use computed::{OffsetFn, meter_defs, text};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
@@ -213,10 +213,7 @@ impl Schema for AssetSchema {
         fields: &FieldMap,
         path: &str,
     ) -> Vec<Warning> {
-        if kind.name != READING
-            || fields.get("reset") == Some(&json!(true))
-            || fields.contains_key("corrects")
-        {
+        if kind.name != READING || fields.get("reset") == Some(&json!(true)) {
             return Vec::new();
         }
         let (Some(a), Some(m), Some(v)) = (
@@ -233,7 +230,25 @@ impl Schema for AssetSchema {
         if meter_defs(asset).get(m).map(|d| d.1.as_str()) != Some("counter") {
             return Vec::new();
         }
-        match latest(view, asset.id, m, &self.off).and_then(|r| {
+        // FT-1588: compare with the latest reading up to this one's time,
+        // leaving out the one it corrects
+        let at = fields
+            .get("at")
+            .and_then(Value::as_str)
+            .and_then(|s| computed::when_ms_in(s, &self.off))
+            .unwrap_or(i64::MAX);
+        let skip = fields
+            .get("corrects")
+            .and_then(Value::as_str)
+            .and_then(|c| computed::ref_id(c, kinds::READING_PREFIX));
+        let rs = computed::asset_readings(view, asset.id, &self.off);
+        let before = rs.list.iter().rev().find(|r| {
+            text(r, "meter") == Some(m)
+                && !rs.corrected.contains(&r.id)
+                && Some(r.id) != skip
+                && computed::reading_at(r, &self.off) <= at
+        });
+        match before.and_then(|r| {
             r.fields
                 .get("value")
                 .and_then(Value::as_f64)
@@ -261,6 +276,9 @@ impl Schema for AssetSchema {
             m.insert("confirm".into(), json!(kinds::CONFIRM[0]));
         }
         m
+    }
+    fn home_zone(&self, _kind: &str) -> Option<OffsetFn> {
+        Some(self.off.clone())
     }
     fn computed_fields(&self) -> Vec<String> {
         computed::NAMES.iter().map(|s| (*s).to_owned()).collect()

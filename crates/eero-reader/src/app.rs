@@ -30,7 +30,11 @@ fn load_config(path: Option<&str>) -> Result<Config, String> {
 pub fn summary(net: &Network) -> String {
     use std::fmt::Write;
     let mut s = String::new();
-    let connected: Vec<_> = net.clients.iter().filter(|c| c.connected).collect();
+    let connected: Vec<_> = net
+        .clients
+        .iter()
+        .filter(|c| c.connected == Some(true))
+        .collect();
     let matched = connected
         .iter()
         .filter(|c| topology::client_node(c, &net.nodes).is_some())

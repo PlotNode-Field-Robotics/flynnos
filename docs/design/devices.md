@@ -5,8 +5,11 @@ Status: **approved v3 (F-032 #4); steps 1 to 3 of §14 are built** (#172,
 requirements are from 2026-12-06 (his words are in the private design repo's
 `docs/source/`), and v3 follows his changes at 13:18. Claude's suggestions
 are marked **Suggestion**. What exists in code today: `crates/flynnos-devices`
-(hub, plugin trait, op router, fake device, secrets store, masker, SSH CA,
-`linux-host` plugin) and the `device` op in `plan`/`apply` through TRON.
+(hub, plugin trait, op router, fake device, secrets store, masker, `arcade`
+plugin) and the `device` op in `plan`/`apply` through TRON.
+**Removed (FT-1723, F-090):** the SSH CA and the `linux-host` plugin (§9.1,
+§9.2 and D11 below). The `device` tool reaches machines with ARCADE's own key
+and pinned host keys instead (`crates/flynnos-devices/src/reach.rs`).
 **Not built:** the `shell` tool and `devices:*` scopes in the MCP layer (step
 4), the Home Assistant, Solar Assistant, S.A.W. proxy, NUC and Mac plugins
 (step 5), the EG4 gate (step 6) and the log plugin (step 7). The round-2
@@ -605,7 +608,7 @@ be visible.
 
 ## 9. SSH CA, secrets and the GEM page
 
-### 9.1 SSH certificates (D11)
+### 9.1 SSH certificates (D11): removed, kept as history
 
 - **CA:** an OpenSSH user CA and host CA on ARCADE. Host certs avoid trust on
   first use.
@@ -628,7 +631,7 @@ be visible.
 - **Client:** **Suggestion:** the system `ssh` and `ssh-keygen`, driven from
   Rust (Q8).
 
-### 9.2 The CA key and F-031
+### 9.2 The CA key and F-031: removed, kept as history
 
 F-031 gives Claude full sudo, and no software design hides a key from root.
 

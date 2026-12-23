@@ -13,7 +13,7 @@ export const BOOT_ART: readonly string[] = [
 export const BOOT_SMALL = 'FLYNN OS';
 
 export const TAGLINE = 'ENTER THE GRID';
-export const FOOTER = 'PLOTNODE FIELD ROBOTICS  ·  tap or any key to skip';
+export const FOOTER = 'tap or any key to skip';
 
 /** The tagline with a space after every letter and two for a gap, as the old screen drew it. */
 export function spaced(text: string): string {

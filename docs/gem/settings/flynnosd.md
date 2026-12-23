@@ -108,6 +108,6 @@ time_zone = "Europe/Berlin"
 
 - [flynnosd.store](../settings/flynnosd.store.md): how the history is written, checked and signed
 - [flynnosd.portal](../settings/flynnosd.portal.md): the Portal part
-- [flynnosd.ssh](../settings/flynnosd.ssh.md): the SSH doors to other machines
+- [flynnosd.ssh](../settings/flynnosd.ssh.md): the addresses the service may reach and where SSH keys may be used from
 - [flynnosd.device](../settings/flynnosd.device.md): the devices this service looks after
 - [flynnos](../settings/flynnos.md): the single file that makes all of these

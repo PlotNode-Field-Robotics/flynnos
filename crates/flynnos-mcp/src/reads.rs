@@ -487,13 +487,108 @@ fn is_name(key: &str, text: &str) -> bool {
 /// A text is never cut shorter than this many bytes.
 const MIN_TEXT: usize = 40;
 
+/// How long a text in a `view: history` entry stays when the answer is over
+/// its budget.
+const HISTORY_TEXT: usize = 300;
+
+/// Shorten every text in a history entry to `cap` bytes, noting each under
+/// `notes` by its path. Ids, addresses and who wrote it stay whole.
+fn shorten_texts(x: &mut Value, path: &str, cap: usize, notes: &mut Map<String, Value>) {
+    let under = |k: &str| {
+        if path.is_empty() {
+            k.to_owned()
+        } else {
+            format!("{path}.{k}")
+        }
+    };
+    match x {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                let kept = matches!(k.as_str(), "cut" | "agent" | "session" | "t_local")
+                    || v.as_str().is_some_and(|t| is_name(k, t));
+                if !kept {
+                    shorten_texts(v, &under(k), cap, notes);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (i, v) in a.iter_mut().enumerate() {
+                shorten_texts(v, &under(&i.to_string()), cap, notes);
+            }
+        }
+        Value::String(t) if t.len() > cap => {
+            // a second, shorter cut keeps the first total
+            let total = notes
+                .get(path)
+                .and_then(|n| n["total_chars"].as_u64())
+                .unwrap_or_else(|| t.chars().count() as u64);
+            let mut keep = cap;
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            t.truncate(keep);
+            notes.insert(
+                path.to_owned(),
+                json!({"shown_chars": t.chars().count(), "total_chars": total}),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Fit a `view: history` item into `room` bytes (FT-1464): long texts in its
+/// entries are shortened, then the oldest entries dropped. `cut.history` and
+/// `history_omitted` count what is left out and `history_more` reads it.
+fn fit_history(j: &mut Value, room: usize) -> bool {
+    if size_of(j) <= room {
+        return false;
+    }
+    let Some(shown) = j["history"].as_array().map(Vec::len) else {
+        return false;
+    };
+    let total = shown + j["history_omitted"].as_u64().unwrap_or(0) as usize;
+    // said first, so the sizes below count these keys
+    j["cut"]["history"] = json!({"shown": shown, "total": total});
+    j["history_omitted"] = json!(total);
+    j["history_more"] =
+        json!({"tool": "history", "arguments": {"id": j["id"].clone(), "full": true}});
+    let shorten = |j: &mut Value, cap: usize| {
+        for e in j["history"].as_array_mut().into_iter().flatten() {
+            let mut notes = e["cut"].as_object().cloned().unwrap_or_default();
+            shorten_texts(e, "", cap, &mut notes);
+            if !notes.is_empty() {
+                e["cut"] = Value::Object(notes);
+            }
+        }
+    };
+    shorten(j, HISTORY_TEXT);
+    // newest first, so the oldest go first
+    while size_of(j) > room && j["history"].as_array().is_some_and(|a| a.len() > 1) {
+        j["history"].as_array_mut().and_then(Vec::pop);
+    }
+    if size_of(j) > room {
+        shorten(j, MIN_TEXT);
+    }
+    if size_of(j) > room {
+        j["history"] = json!([]);
+    }
+    let shown = j["history"].as_array().map_or(0, Vec::len);
+    j["cut"]["history"]["shown"] = json!(shown);
+    if total > shown {
+        j["history_omitted"] = json!(total - shown);
+    } else if let Some(o) = j.as_object_mut() {
+        o.remove("history_omitted");
+    }
+    true
+}
+
 /// Cut one answer item down to `room` bytes: a registry's history first,
 /// then whatever list (children, links, a registry's pages) or text (a
 /// body) is longest, lists from their end and texts to a shorter start.
 /// Each cut is named under the item's `cut`, by its key, with what was shown
 /// and the total (FT-577, FT-630, FT-556). Returns whether anything was cut.
 fn fit_item(j: &mut Value, room: usize) -> bool {
-    let mut any = false;
+    let mut any = fit_history(j, room);
     if size_of(j) > room
         && j["kind"] == "registry"
         && let Some(f) = j["fields"].as_object_mut()
@@ -708,7 +803,7 @@ where
 
     /// One filter key against one item; the language is shared with a
     /// plan's `where` ([`flynnos_items::query::op_holds`]).
-    fn cond(
+    pub(crate) fn cond(
         have: Option<&Value>,
         want: &Value,
         rank: Option<&[String]>,
@@ -737,7 +832,7 @@ where
             match op_holds(op, have, w, rank) {
                 Some(r) => ok &= r,
                 None => {
-                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
+                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt")));
                     ok = false;
                 }
             }
@@ -858,7 +953,11 @@ where
 
     /// The keys of `filter` that are a date field (`due`, `start`,
     /// `planned`) in every kind in scope that has them (FT-937).
-    fn when_keys(&self, kinds: Option<&[String]>, filter: &Map<String, Value>) -> Vec<String> {
+    pub(crate) fn when_keys(
+        &self,
+        kinds: Option<&[String]>,
+        filter: &Map<String, Value>,
+    ) -> Vec<String> {
         use flynnos_items::schema::FieldType;
         let schema = self.store.schema();
         let computed = schema.computed_fields();
@@ -1273,9 +1372,19 @@ where
                 if op.starts_with('_') {
                     errs.push(aerr(
                         &format!("/filter/{k}/{op}"),
-                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"),
                     ));
                 }
+            }
+        }
+        // no operator would hold for every item (FT-1585). An empty object on
+        // a link key is different: it asks for such a link
+        for (k, w) in &filter {
+            if !LINK_KEYS.contains(&k.as_str()) && w.as_object().is_some_and(Map::is_empty) {
+                errs.push(aerr(
+                    &format!("/filter/{k}"),
+                    format!("{k} has an empty object, which would match every item: name an operator or a value, or leave {k} out"),
+                ));
             }
         }
         for key in ["updated", "created"] {
@@ -1413,8 +1522,10 @@ where
                 }
             }
         }
-        // a cursor holds the sort key of the last row sent, so a write
-        // between pages neither repeats nor skips rows (FT-620)
+        // a cursor holds the sort key of the last row sent (FT-620). Under id
+        // and created order a row's key never changes, so a write between
+        // pages neither repeats nor skips rows; under updated and urgency a
+        // row that changes can move across the cursor (FT-1466)
         let after: Option<SortKey> = match args.get("cursor").and_then(Value::as_str) {
             None => None,
             Some(c) => match c
@@ -2048,7 +2159,9 @@ where
             let mut voided = Vec::new();
             let mut omitted = Vec::new();
             let mut partial = Vec::new();
-            let mut used = 200usize;
+            // a history read keeps more back for the notes around the items,
+            // so the whole answer stays within max_bytes (FT-1464)
+            let mut used = if view == "history" { 400usize } else { 200 };
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
             let mut scan: Option<Vec<crate::gem_marks::MarkRec>> = None;
@@ -2448,6 +2561,13 @@ where
                     used += sz;
                     rows.push(j);
                 }
+                // not even the newest row fits: with no cursor to go on from,
+                // the item is asked for again (FT-1466)
+                if rows.is_empty() && total > 0 {
+                    cut = true;
+                    omitted.push(json!(labels[k]));
+                    continue;
+                }
                 item_cut |= total > rows.len();
                 let oldest = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
@@ -2679,14 +2799,25 @@ where
             let mut rows = Vec::new();
             let mut used = 200;
             let mut cut = false;
-            for (_, j) in all.into_iter().take(limit) {
-                let n = size_of(&j) + 1;
-                if used + n > max_bytes && !rows.is_empty() {
-                    cut = true;
+            // rows of one write share a seq (a claim on many items has a row
+            // per item) and the cursor is a seq, so they go out together or
+            // not at all; the first group of a page always goes whole (FT-1463)
+            let mut page = all.into_iter().peekable();
+            while rows.len() < limit
+                && let Some((seq, j)) = page.next()
+            {
+                let mut group = vec![j];
+                while let Some((_, j)) = page.next_if(|(s, _)| *s == seq) {
+                    group.push(j);
+                }
+                let n: usize = group.iter().map(|j| size_of(j) + 1).sum();
+                let too_big = used + n > max_bytes;
+                if !rows.is_empty() && (too_big || rows.len() + group.len() > limit) {
+                    cut |= too_big;
                     break;
                 }
                 used += n;
-                rows.push(j);
+                rows.extend(group);
             }
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
@@ -2697,7 +2828,7 @@ where
             if !newest_first && let Some(l) = last {
                 o["next_since"] = json!(format!("m:{l}"));
             }
-            if cut || total > limit {
+            if cut || total > rows.len() {
                 o["truncated"] = json!(true);
                 o["narrow"] = if newest_first {
                     if let Some(f) = first {
@@ -2940,7 +3071,7 @@ where
                 // a later since would leave out the earlier entries of the
                 // items not shown, so the way on is a bigger answer
                 o["truncated"] = json!(true);
-                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest, or send a later since"});
+                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest"});
             }
             o
         });
@@ -3404,7 +3535,7 @@ pub(crate) fn norm_time(
 /// A stored date field value (`2026-12-08`, `2026-12-08T09:00-05:00`,
 /// optionally with a `[zone]`) as ms since 1970 UTC: a bare date is the start
 /// of that home-zone day (FT-937).
-fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value> {
+pub(crate) fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value> {
     let s = x.as_str()?;
     let s = s.split('[').next().unwrap_or(s);
     time_ms("date", &json!(s), zone, false).ok()
@@ -3412,7 +3543,11 @@ fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value>
 
 /// Rewrite a date-field filter (`due`, `start`, `planned`) so every bound is
 /// ms, as [`norm_time`] does for `updated`; null and exists pass as they are.
-fn norm_when(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+pub(crate) fn norm_when(
+    key: &str,
+    f: &Value,
+    zone: &flynnos_platform::HomeZone,
+) -> Result<Value, String> {
     if f.is_null() {
         return Ok(Value::Null);
     }

@@ -445,6 +445,8 @@ fn batches_pass_koras_real_ingest_checks() {
         uptime_s: 5,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: Default::default(),
         units: None,
     });
@@ -500,6 +502,8 @@ fn batches_match_koras_ingest_shape() {
         uptime_s: 5,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: Default::default(),
         units: None,
     });
@@ -581,7 +585,11 @@ fn a_retry_keeps_its_batch_id() {
         })
         .collect();
     assert_eq!(ids[0], ids[1]);
-    assert_eq!(sent[0].1, sent[1].1, "the same bytes go again");
+    let json = |i: usize| serde_json::from_slice::<serde_json::Value>(&sent[i].1).unwrap();
+    let (mut first, again) = (json(0), json(1));
+    assert_eq!(again["sent_ms"], 99_000, "stamped when sent");
+    first["sent_ms"] = again["sent_ms"].clone();
+    assert_eq!(first, again, "the same batch goes again");
     assert_eq!(
         sp.lock().unwrap().depth(),
         1,
@@ -662,17 +670,19 @@ fn replies_403_400_429_and_413() {
     assert_eq!(ev.len(), 1, "one self-event, not one per try");
     assert_eq!(sp.lock().unwrap().depth(), 3);
 
-    // 400: drop the batch, report it.
+    // 400: nothing is deleted, and it backs off (FT-1570).
     let (mut p, _) = pusher(vec![(
         400,
         r#"{"error":"bad_batch","message":"event 0: bad"}"#,
         None,
     )]);
     let sp = spool_with(2);
+    let before = sp.lock().unwrap().depth();
     let mut ev = Vec::new();
-    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Dropped(_)));
-    assert_eq!(sp.lock().unwrap().depth(), 0);
-    assert!(ev[0].message.contains("malformed"));
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(sp.lock().unwrap().depth(), before);
+    assert_eq!(p.step(&sp, 1000, &mut ev), push::Step::Waiting);
+    assert!(ev.is_empty());
 
     // 429: honour Retry-After.
     let (mut p, _) = pusher(vec![(429, "", Some(120))]);
@@ -760,6 +770,8 @@ fn batches_respect_koras_caps() {
             uptime_s: 5,
             spool_depth: 0,
             spool_dropped: 0,
+            parked: 0,
+            held: 0,
             collectors: Default::default(),
             units: None,
         });
@@ -1273,6 +1285,8 @@ fn hb(seq: u64) -> kora_core::Heartbeat {
         uptime_s: 5,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: Default::default(),
         units: None,
     }
@@ -2310,4 +2324,555 @@ fn push_failures_are_logged_once_then_rate_limited() {
     assert!(back.contains("works again"), "{back}");
     assert_eq!(l.delivered(t + 130_000), None, "only the first success");
     assert!(l.failed(t + 140_000, "x").unwrap().contains("failed: x"));
+}
+
+// ---------- a refused batch is never thrown away (FT-1570) ----------
+
+type Answer = Box<dyn Fn(&push::Batch) -> (u16, String) + Send>;
+
+/// A Kora that answers by looking at the batch.
+struct Judge(Answer);
+
+impl push::Transport for Judge {
+    fn post(
+        &self,
+        _path: &str,
+        body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        let b: push::Batch = serde_json::from_slice(body).unwrap();
+        let (status, body) = (self.0)(&b);
+        Ok(push::Response {
+            status,
+            body: body.into_bytes(),
+            retry_after_s: None,
+        })
+    }
+}
+
+fn judged(answer: impl Fn(&push::Batch) -> (u16, String) + Send + 'static) -> push::Pusher {
+    push::Pusher::new(
+        Box::new(Judge(Box::new(answer))),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        std::time::Duration::from_secs(300),
+    )
+}
+
+/// Items as (severity, message).
+fn spool_of(items: &[(Severity, &str)]) -> std::sync::Mutex<Spool> {
+    let mut s = Spool::in_memory(64 << 20);
+    for (sev, msg) in items {
+        let e = Event::new("DV-13", Source::Journal, 1, *sev, *msg);
+        s.push(Kind::Event, *sev, serde_json::to_value(&e).unwrap())
+            .unwrap();
+    }
+    std::sync::Mutex::new(s)
+}
+
+/// Run like the push thread, a step a second: spool the self-events.
+/// Returns them.
+fn run_pusher(
+    p: &mut push::Pusher,
+    sp: &std::sync::Mutex<Spool>,
+    from: i64,
+    steps: u32,
+) -> Vec<Event> {
+    let mut all = Vec::new();
+    for i in 0..steps {
+        let mut ev = Vec::new();
+        p.step(sp, from + i64::from(i) * 1000, &mut ev);
+        for e in ev {
+            sp.lock()
+                .unwrap()
+                .push(Kind::Event, e.severity, serde_json::to_value(&e).unwrap())
+                .unwrap();
+            all.push(e);
+        }
+    }
+    all
+}
+
+/// Like [`run_pusher`], with a heartbeat queued every minute, as the agent
+/// does.
+fn run_beating(
+    p: &mut push::Pusher,
+    sp: &std::sync::Mutex<Spool>,
+    from: i64,
+    minutes: u32,
+) -> Vec<Event> {
+    let mut all = Vec::new();
+    for i in 0..minutes {
+        p.heartbeat(hb(u64::from(i)));
+        all.extend(run_pusher(p, sp, from + i64::from(i) * 60_000, 60));
+    }
+    all
+}
+
+/// Spool one event.
+fn put(sp: &std::sync::Mutex<Spool>, source: Source, sev: Severity, msg: &str) {
+    let e = Event::new("DV-13", source, 1, sev, msg);
+    sp.lock()
+        .unwrap()
+        .push(Kind::Event, sev, serde_json::to_value(&e).unwrap())
+        .unwrap();
+}
+
+/// The messages still in the spool.
+fn waiting(sp: &std::sync::Mutex<Spool>) -> Vec<String> {
+    sp.lock()
+        .unwrap()
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.body["message"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// How many parked items' messages start with `prefix`.
+fn parked(sp: &std::sync::Mutex<Spool>, prefix: &str) -> usize {
+    sp.lock()
+        .unwrap()
+        .parked()
+        .filter(|i| {
+            i.body["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with(prefix))
+        })
+        .count()
+}
+
+/// Everything is delivered or still in the spool: nothing is gone.
+fn accounted(sp: &std::sync::Mutex<Spool>, taken: &Log, msgs: &[String]) {
+    let waiting = waiting(sp);
+    let taken = taken.lock().unwrap();
+    for m in msgs {
+        assert!(
+            waiting.contains(m) || taken.messages.contains(m),
+            "{m} is gone"
+        );
+    }
+}
+
+const BAD: &str = r#"{"error":"bad_batch","message":"event 0: bad"}"#;
+const LIMIT: usize = push::PARK_LIMIT as usize;
+
+/// What a judged Kora has taken.
+#[derive(Default)]
+struct Taken {
+    messages: Vec<String>,
+    heartbeats: usize,
+}
+
+type Shared<T> = std::sync::Arc<T>;
+type Log = Shared<std::sync::Mutex<Taken>>;
+
+/// A Kora that refuses what `bad` says and records the rest.
+fn picky(bad: impl Fn(&push::Batch) -> bool + Send + 'static) -> (push::Pusher, Log) {
+    let taken: Log = Default::default();
+    let log = taken.clone();
+    let p = judged(move |b| {
+        if bad(b) {
+            return (400, BAD.into());
+        }
+        let mut t = log.lock().unwrap();
+        t.messages
+            .extend(b.events.iter().map(|e| e.message.clone()));
+        t.heartbeats += b.heartbeats.len();
+        (200, "{}".into())
+    });
+    (p, taken)
+}
+
+/// A switch for a Kora that is broken until it is not.
+fn switch() -> Shared<std::sync::atomic::AtomicBool> {
+    Shared::new(std::sync::atomic::AtomicBool::new(true))
+}
+
+fn on(s: &std::sync::atomic::AtomicBool) -> bool {
+    s.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn off(s: &std::sync::atomic::AtomicBool) {
+    s.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn numbered(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix} {i}.")).collect()
+}
+
+fn spool_from(source: Source, sev: Severity, msgs: &[String]) -> std::sync::Mutex<Spool> {
+    let sp = std::sync::Mutex::new(Spool::in_memory(64 << 20));
+    for m in msgs {
+        put(&sp, source, sev, m);
+    }
+    sp
+}
+
+#[test]
+fn a_kora_that_always_says_400_cannot_make_a_loop_or_lose_critical_events() {
+    let mut p = judged(|_| (400, BAD.into()));
+    let sp = spool_of(&[
+        (Severity::Critical, "disk gone"),
+        (Severity::Critical, "power lost"),
+    ]);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(p.step(&sp, 1000, &mut ev), push::Step::Waiting);
+    assert_eq!(sp.lock().unwrap().depth(), 2);
+    assert_eq!(parked(&sp, ""), 0);
+}
+
+#[test]
+fn heartbeats_taken_and_every_item_refused_parks_five_and_holds_the_shape() {
+    let broken = switch();
+    let b = broken.clone();
+    let (mut p, taken) = picky(move |batch| on(&b) && !batch.events.is_empty());
+    let msgs = numbered("event", 1000);
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    let ev = run_beating(&mut p, &sp, 1000, 120);
+    assert!(taken.lock().unwrap().heartbeats > 100, "they keep flowing");
+    assert_eq!(parked(&sp, "event "), LIMIT);
+    // one report for the hold, itself refused and parked
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].message.contains("holding event/journal"), "{ev:?}");
+    assert_eq!(parked(&sp, ""), LIMIT + 1);
+    assert_eq!(sp.lock().unwrap().depth(), 1001);
+    off(&broken);
+    run_beating(&mut p, &sp, 100_000_000, 30);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    accounted(&sp, &taken, &msgs);
+    assert_eq!(taken.lock().unwrap().messages.len(), 1001);
+}
+
+#[test]
+fn one_refused_collector_does_not_hold_the_others() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.source == Source::Docker));
+    let sp = std::sync::Mutex::new(Spool::in_memory(64 << 20));
+    let good = numbered("good", 300);
+    let bad = numbered("bad", 300);
+    for (g, b) in good.iter().zip(&bad) {
+        put(&sp, Source::Docker, Severity::Info, b);
+        put(&sp, Source::Journal, Severity::Info, g);
+    }
+    // ten minutes
+    run_pusher(&mut p, &sp, 1000, 600);
+    let got = taken.lock().unwrap().messages.clone();
+    for m in &good {
+        assert!(got.contains(m), "{m}");
+    }
+    assert_eq!(parked(&sp, "bad "), LIMIT);
+    assert!(waiting(&sp).len() >= bad.len());
+    accounted(&sp, &taken, &bad);
+}
+
+#[test]
+fn good_items_behind_fifty_bad_ones_of_their_shape_arrive() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let mut msgs = numbered("bad", 50);
+    msgs.extend(numbered("good", 4));
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_pusher(&mut p, &sp, 1000, 20_000);
+    let got = taken.lock().unwrap().messages.clone();
+    for m in &msgs[50..] {
+        assert!(got.contains(m), "{m}");
+    }
+    accounted(&sp, &taken, &msgs);
+}
+
+#[test]
+fn a_new_good_item_behind_a_large_refused_backlog_is_tried_soon() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let msgs = numbered("bad", 500);
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    // hours of refused probes
+    run_pusher(&mut p, &sp, 1000, 20_000);
+    put(&sp, Source::Journal, Severity::Info, "fresh and good");
+    // two of the longest waits
+    run_pusher(&mut p, &sp, 100_000_000, 800);
+    assert!(
+        taken
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m == "fresh and good")
+    );
+    accounted(&sp, &taken, &msgs);
+}
+
+#[test]
+fn a_bad_item_does_not_stop_the_good_ones_of_its_shape() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let sp = std::sync::Mutex::new(Spool::in_memory(1 << 20));
+    put(&sp, Source::Journal, Severity::Info, "bad one");
+    put(&sp, Source::Docker, Severity::Critical, "critical");
+    put(&sp, Source::Systemd, Severity::Info, "other");
+    let mut msgs = vec!["critical".to_string(), "other".to_string()];
+    let mut ev = run_pusher(&mut p, &sp, 1000, 60);
+    // a steady supply of its shape
+    for (i, m) in numbered("good", 30).into_iter().enumerate() {
+        put(&sp, Source::Journal, Severity::Info, &m);
+        ev.extend(run_pusher(&mut p, &sp, 100_000 + i as i64 * 60_000, 60));
+        assert!(taken.lock().unwrap().messages.contains(&m), "{m}");
+        msgs.push(m);
+    }
+    accounted(&sp, &taken, &msgs);
+    assert!(ev.is_empty(), "{ev:?}");
+    assert_eq!(waiting(&sp), ["bad one"]);
+    assert_eq!(parked(&sp, "bad "), 1);
+}
+
+#[test]
+fn one_bad_item_is_parked_and_everything_else_arrives() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let mut msgs = numbered("good", 20);
+    msgs.insert(7, "bad one".into());
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_beating(&mut p, &sp, 1000, 10);
+    assert_eq!(waiting(&sp), ["bad one"]);
+    assert_eq!(parked(&sp, "bad "), 1);
+    assert_eq!(taken.lock().unwrap().messages.len(), 20);
+    assert!(taken.lock().unwrap().heartbeats >= 9);
+}
+
+#[test]
+fn bad_items_among_many_good_ones_do_not_cost_a_search_from_the_top_each() {
+    let requests = Shared::<std::sync::atomic::AtomicUsize>::default();
+    let n = requests.clone();
+    let (mut p, taken) = picky(move |b| {
+        // the slow retries of parked items are not part of the search
+        if !b.batch_id.starts_with("p-") {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        b.events.iter().any(|e| e.message.starts_with("bad "))
+    });
+    let msgs: Vec<String> = (0..1000)
+        .map(|i| {
+            let kind = if i % 20 == 10 { "bad" } else { "good" };
+            format!("{kind} {i}.")
+        })
+        .collect();
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_pusher(&mut p, &sp, 1000, 4000);
+    assert_eq!(taken.lock().unwrap().messages.len(), 950);
+    assert_eq!(parked(&sp, "bad "), 50);
+    // a jump back to the full batch after every success takes about 1000
+    let n = requests.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(n < 750, "{n}");
+}
+
+#[test]
+fn a_parked_item_kora_takes_unparks_its_whole_shape_at_once() {
+    let broken = switch();
+    let b = broken.clone();
+    let sizes = Shared::<std::sync::Mutex<Vec<usize>>>::default();
+    let log = sizes.clone();
+    let (mut p, taken) = picky(move |batch| {
+        if !on(&b) {
+            log.lock().unwrap().push(batch.events.len());
+        }
+        on(&b)
+    });
+    let msgs = numbered("event", 4);
+    let sp = spool_from(Source::Journal, Severity::Info, &msgs);
+    run_pusher(&mut p, &sp, 1000, 60);
+    assert_eq!(parked(&sp, "event "), 4);
+    off(&broken);
+    run_pusher(&mut p, &sp, 100_000_000, 10);
+    assert_eq!(*sizes.lock().unwrap(), [1, 3]);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    accounted(&sp, &taken, &msgs);
+}
+
+#[test]
+fn a_never_parked_item_kora_takes_lifts_the_hold_and_nothing_else() {
+    let (mut p, taken) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let bad = numbered("bad", LIMIT);
+    let sp = spool_from(Source::Journal, Severity::Info, &bad);
+    run_pusher(&mut p, &sp, 1000, 600);
+    assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
+    put(&sp, Source::Journal, Severity::Info, "good");
+    run_pusher(&mut p, &sp, 100_000_000, 1200);
+    assert!(taken.lock().unwrap().messages.contains(&"good".to_string()));
+    assert!(sp.lock().unwrap().held_shapes().is_empty());
+    assert_eq!(parked(&sp, "bad "), LIMIT);
+}
+
+#[test]
+fn a_400_with_an_empty_body_keeps_the_data() {
+    let mut p = judged(|_| (400, String::new()));
+    let sp = spool_of(&[(Severity::Info, "a"), (Severity::Info, "b")]);
+    run_pusher(&mut p, &sp, 1000, 600);
+    assert_eq!(parked(&sp, ""), 2);
+    let left = waiting(&sp);
+    assert!(left.contains(&"a".to_string()) && left.contains(&"b".to_string()));
+}
+
+#[test]
+fn a_restart_keeps_the_parked_items_and_the_hold() {
+    let dir = tmp("holdrestart");
+    let broken = switch();
+    let msgs = numbered("event", 20);
+    let open = || std::sync::Mutex::new(Spool::open(&dir, 1 << 20).unwrap());
+    {
+        let sp = open();
+        for m in &msgs {
+            put(&sp, Source::Journal, Severity::Critical, m);
+        }
+    }
+    let taken_after = |restart: i64| {
+        let sp = open();
+        let b = broken.clone();
+        let (mut p, taken) = picky(move |_| on(&b));
+        run_pusher(&mut p, &sp, 1000 + restart * 100_000_000, 1200);
+        (sp, taken)
+    };
+    let (held, count) = {
+        let (sp, _) = taken_after(0);
+        assert_eq!(parked(&sp, "event "), LIMIT);
+        let held = sp.lock().unwrap().held_shapes();
+        (held, parked(&sp, ""))
+    };
+    assert!(held.contains(&"event/journal".to_string()), "{held:?}");
+    for restart in 1..3 {
+        let (sp, _) = taken_after(restart);
+        assert_eq!(parked(&sp, ""), count);
+        assert_eq!(sp.lock().unwrap().held_shapes(), held);
+    }
+    off(&broken);
+    let (sp, taken) = taken_after(9);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    assert!(sp.lock().unwrap().held_shapes().is_empty());
+    accounted(&sp, &taken, &msgs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_mark_that_cannot_be_saved_is_kept_in_memory() {
+    let dir = tmp("markfail");
+    let mut s = Spool::open(&dir, 1 << 20).unwrap();
+    let body = serde_json::json!({"message": "m"});
+    let seq = s.push(Kind::Event, Severity::Info, body).unwrap();
+    // nothing can be appended: a folder where the file was
+    s.compact().unwrap();
+    std::fs::remove_file(dir.join("spool.jsonl")).unwrap();
+    std::fs::create_dir(dir.join("spool.jsonl")).unwrap();
+    s.set_parked(&[seq], true);
+    assert!(s.is_parked(seq));
+    assert!(s.peek_open(10).is_empty());
+    assert_eq!(s.depth(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn over_the_cap_parked_items_go_first_among_their_severity() {
+    let put = |s: &mut Spool, sev| {
+        let body = serde_json::json!({"message": "x".repeat(100)});
+        s.push(Kind::Event, sev, body).unwrap()
+    };
+    let seqs = |s: &Spool| s.peek(100).iter().map(|i| i.seq).collect::<Vec<_>>();
+    // room for three
+    let mut s = Spool::in_memory(600);
+    for _ in 0..3 {
+        put(&mut s, Severity::Warning);
+    }
+    s.set_parked(&[2], true);
+    put(&mut s, Severity::Warning);
+    assert_eq!(seqs(&s), [1, 3, 4]);
+    // a lower severity still goes before a parked higher one
+    s.set_parked(&[3], true);
+    put(&mut s, Severity::Info);
+    assert_eq!(seqs(&s), [1, 3, 4]);
+    // past the hard ceiling, critical ones
+    let mut s = Spool::in_memory(600);
+    for _ in 0..14 {
+        put(&mut s, Severity::Critical);
+    }
+    s.set_parked(&[5], true);
+    put(&mut s, Severity::Critical);
+    assert!(!seqs(&s).contains(&5) && seqs(&s).contains(&1));
+}
+
+#[test]
+fn a_clock_refusal_keeps_everything_until_the_clock_is_right() {
+    const HOUR: i64 = 3_600_000;
+    let kora_now = 1000 * HOUR;
+    // A new Kora's answer, and an old Kora's (a 400 with only words).
+    let answers: [(u16, &str); 2] = [
+        (409, r#"{"error":"clock_skew"}"#),
+        (
+            400,
+            r#"{"error":"bad_batch","message":"sent_ms is too far from Kora's clock"}"#,
+        ),
+    ];
+    for (status, body) in answers {
+        let mut p = judged(move |b| match b.check(kora_now) {
+            Ok(()) => (200, "{}".into()),
+            Err(_) => (status, body.into()),
+        });
+        // the event's own time is long before either clock
+        let sp = spool_of(&[(Severity::Critical, "disk gone")]);
+        let mut ev = Vec::new();
+        let wrong = kora_now - 48 * HOUR;
+        let step = p.step(&sp, wrong, &mut ev);
+        assert!(
+            matches!(&step, push::Step::Retry(w) if w.contains("clock")),
+            "{step:?}"
+        );
+        assert_eq!(p.step(&sp, wrong, &mut ev), push::Step::Waiting);
+        assert!(p.backoff.until_ms <= wrong + push::REFUSED_MAX_WAIT_MS);
+        assert!(matches!(
+            p.step(&sp, wrong + HOUR, &mut ev),
+            push::Step::Retry(_)
+        ));
+        assert_eq!(ev.len(), 1, "one self-event, not one per try");
+        assert_eq!(sp.lock().unwrap().depth(), 1);
+        assert_eq!(sp.lock().unwrap().parked().count(), 0);
+        // the clock is set right: the kept batch goes, stamped now
+        assert!(matches!(
+            p.step(&sp, kora_now, &mut ev),
+            push::Step::Delivered { items: 1, .. }
+        ));
+        assert_eq!(sp.lock().unwrap().depth(), 0);
+    }
+}
+
+#[test]
+fn a_clock_stepped_back_does_not_stretch_a_wait() {
+    const HOUR: i64 = 3_600_000;
+    let kora_now = 1000 * HOUR;
+    let mut p = judged(move |b| match b.check(kora_now) {
+        Ok(()) => (200, "{}".into()),
+        Err(_) => (409, r#"{"error":"clock_skew"}"#.into()),
+    });
+    let sp = spool_of(&[(Severity::Critical, "disk gone")]);
+    let mut ev = Vec::new();
+    // 48 h fast, then set right
+    p.step(&sp, kora_now + 48 * HOUR, &mut ev);
+    let step = p.step(&sp, kora_now, &mut ev);
+    assert!(
+        matches!(step, push::Step::Delivered { items: 1, .. }),
+        "{step:?}"
+    );
+    // the log and the periodic jobs do not stall either
+    let mut log = push::PushLog::default();
+    assert!(log.failed(kora_now + 48 * HOUR, "x").is_some());
+    assert!(log.failed(kora_now, "x").is_some());
+    assert!(tentacle::util::due(kora_now, kora_now + 48 * HOUR, 60_000));
+    assert!(!tentacle::util::due(kora_now + 1, kora_now, 60_000));
+}
+
+/// The package check needs about 108 MB next to the Tentacle's own (up to 80):
+/// under a lower limit the kernel stalls every collector (FT-1768).
+#[test]
+fn the_service_leaves_room_for_the_package_check() {
+    let unit = include_str!("../dist/tentacle.service");
+    let nix = include_str!("../dist/nixos/tentacle.nix");
+    for line in ["MemoryHigh=224M", "MemoryMax=256M", "MemorySwapMax=0"] {
+        assert!(unit.lines().any(|l| l == line), "{line}");
+    }
+    for line in ["MemoryHigh = \"224M\";", "MemoryMax = \"256M\";"] {
+        assert!(nix.contains(line), "{line}");
+    }
 }

@@ -228,6 +228,15 @@ impl Enrolments {
             .any(|e| e.device == device && e.key == k && e.state == EnrolState::Enrolled)
     }
 
+    /// The device `key` is enrolled for. Read only.
+    pub fn device_of_key(&self, key: &[u8; 32]) -> Option<String> {
+        let k = hex(key);
+        self.entries
+            .iter()
+            .find(|e| e.key == k && e.state == EnrolState::Enrolled)
+            .map(|e| e.device.clone())
+    }
+
     /// Is `key` enrolled for any device? Read only.
     pub fn key_enrolled_anywhere(&self, key: &[u8; 32]) -> bool {
         let k = hex(key);

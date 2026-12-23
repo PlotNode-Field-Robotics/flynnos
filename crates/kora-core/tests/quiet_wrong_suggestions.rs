@@ -9,8 +9,8 @@ use kora_core::Planner;
 use kora_core::detect::Finding;
 use kora_core::pack;
 use kora_core::planner::{
-    FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, PlanContext, SuppressReason,
-    UPDATE_QUIET_MS, Units, plausible_unit, transient_unit,
+    FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS, FLEET_UNIT, PlanContext,
+    SuppressReason, UPDATE_QUIET_MS, Units, plausible_unit, transient_unit,
 };
 use kora_core::playbook;
 use kora_core::wire::{Event, Severity, Source, WouldHave};
@@ -632,4 +632,41 @@ fn a_timer_job_is_restarted_once_for_its_own_error() {
         let w = plan_of(&mut p, &slow, &ctx(T0 + i * step), "unit_failed").unwrap();
         assert!(changes_a_unit(&w) && !w.escalated, "try {i}");
     }
+}
+
+// ---------- FT-1356: our own updater failing is a record only ----------
+
+#[test]
+fn the_fleet_updater_failing_is_recorded_never_restarted_or_ticketed() {
+    let mut p = Planner::starter().unwrap();
+    for message in [
+        format!("{FLEET_UNIT}: Failed with result 'exit-code'."),
+        format!("{FLEET_UNIT}: Failed with result 'timeout'."),
+        format!("{FLEET_UNIT}: Start request repeated too quickly."),
+    ] {
+        let e = unit_event(FLEET_UNIT, &message);
+        // run after run, far past any number of tries
+        for i in 0..8 {
+            let out = p.plan(&e, &ctx(T0 + i * 2 * 3_600_000));
+            assert!(!out.plans.is_empty(), "still seen: {message} {i}");
+            for w in &out.plans {
+                assert!(!w.escalated, "{message}: {:?}", w.actions);
+                assert!(
+                    w.actions.iter().all(|s| s.verb == "record"),
+                    "{message}: {:?}",
+                    w.actions
+                );
+                assert!(w.notes.iter().any(|n| n.contains("recorded only")));
+                for text in [&w.explain, &w.expected] {
+                    assert!(!text.contains("active again"), "{text}");
+                }
+                assert!(w.preconditions.is_empty());
+            }
+        }
+    }
+    // any other unit that fails the same way still gets its restart
+    let other = "flynnos-forge-morning.service";
+    let e = unit_event(other, &format!("{other}: Failed with result 'exit-code'."));
+    let w = plan_of(&mut p, &e, &ctx(T0), "unit_failed").expect("planned");
+    assert!(changes_a_unit(&w));
 }

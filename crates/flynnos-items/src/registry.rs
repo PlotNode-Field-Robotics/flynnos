@@ -173,6 +173,9 @@ impl Schema for Registry {
             .map(|p| p.view_warnings(view, kind, fields, path))
             .unwrap_or_default()
     }
+    fn home_zone(&self, kind: &str) -> Option<crate::schema::HomeZone> {
+        self.plugins[*self.owner.get(kind)?].home_zone(kind)
+    }
     /// The owning plugin's row fields for `kind`; the first plugin's for a
     /// kind nobody owns.
     fn summary_fields_of(&self, kind: &str) -> Vec<String> {

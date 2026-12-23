@@ -1,7 +1,8 @@
 # Starter playbook: timer_missed (Services). Design v2 section 4.
 [playbook.timer_missed]
-match     = { source = "metrics", unit = "*.timer", fields = { detector = "silence" } }
+match     = { source = "metrics", unit = "*.timer", not_unit = "*backup*", fields = { detector = "silence" } }
 confirm   = ["timer_missed:{unit}"]
+incident  = "group by subject for 1d"
 severity  = "normal"
 explain   = "Timer {unit} stopped firing: {message}"
 remedy    = ["record:timer_missed"]

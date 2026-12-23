@@ -46,8 +46,8 @@ pub mod undo;
 /// CLU, the rules layer, for plugins and tests that build rule packs.
 pub use clu;
 pub use interim::{
-    ApplyErr, ApplyOk, DeviceApplyErr, DeviceApplyOk, DevicePlanOut, Done, MAX_INLINE_OPS,
-    NOTHING_RC, PLAN_TTL_MS, PlanOut, StepResult,
+    ApplyErr, ApplyOk, DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, Done,
+    MAX_INLINE_OPS, NOTHING_RC, PLAN_TTL_MS, PlanOut, StepResult,
 };
 pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,
@@ -312,10 +312,7 @@ where
                 if open(*id) && done.insert(*id) {
                     ops.push(close(*id));
                 }
-                let mut stack: Vec<u64> =
-                    v.children.get(id).into_iter().flatten().copied().collect();
-                while let Some(c) = stack.pop() {
-                    stack.extend(v.children.get(&c).into_iter().flatten().copied());
+                for c in v.descendants(*id) {
                     if !open(c) || ids.contains(&c) {
                         continue;
                     }

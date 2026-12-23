@@ -501,6 +501,8 @@ async function sendOne(e: Entry): Promise<boolean> {
   inflight = e;
   e.tried = true;
   try {
+    // on the disk before it leaves: after a lost answer and a reload it is still known as sent (FT-1525)
+    await save(e);
     if (e.op === 'create') {
       const r = await send<{ created?: string[] }>({
         v: 1,

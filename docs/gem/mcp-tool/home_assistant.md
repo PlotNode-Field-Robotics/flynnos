@@ -27,7 +27,7 @@ The other arguments:
 
 - `name`: the tool, the WebSocket command type, or the REST method and path, like `GET /api/states`. A space in a path is written as `%20`. With `card`: the dashboard's `url_path`, like `dashboard-media`; `lovelace` is the default dashboard.
 - `args`: the tool's arguments, the other fields of the WebSocket command, or the body of the REST request.
-- `why`: needed for anything that is not plainly a read. Up to 200 characters, kept with the record.
+- `why`: needed for anything that is not plainly a read. A webhook counts as a change, also with `GET` and however its path is written. Up to 200 characters, kept with the record.
 - `match`: keeps only the list entries that hold this text, in any case. An empty list then means that no entry holds it. Use it on long lists such as all states; on `GET /api/states` it looks at the entity_id and the name only.
 - `max_bytes`: how much of the answer comes back, 12000 when left out, up to 200000.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
@@ -62,14 +62,17 @@ Home Assistant is only contacted on the home network, and one call may take up t
 
 - `not_supported`: there is no service here that holds the key.
 - `unavailable`: Home Assistant is off or restarting, the key is missing or refused, or it said no; the message says which. When it says the change may have been done, look before sending it again.
-- `invalid_argument`: a tool that does not exist, a change without `why`, a path that does not start with `/api/`, or a `card` change whose place, title or card is wrong (the message says which; nothing was changed).
+- `invalid_argument`: a tool that does not exist, a change without `why`, a path that does not start with `/api/` or can be read in more than one way (an empty, `.` or `..` part, a backslash, or an escaped `/`, `.` or `%`), or a `card` change whose place, title or card is wrong (the message says which; nothing was changed).
 - `conflict`: with `card`, the dashboard changed after it was read, so nothing was saved. Send the call again.
-- `not_found`: no ready device on the list has Home Assistant as its system.
+- `not_found`: no ready device on the list has Home Assistant as its system, or the device the key is for is no longer ready.
+- `illegal_state`: it is not certain which device the key is for, so nothing was sent. Several ready devices have Home Assistant as their system, or the file that names the device cannot be read or written.
 - `not_permitted`: this connection has no device permissions. Flynn connects FlynnOS again in Claude's settings and ticks them.
 
 ## Set up the key
 
 The key is a long-lived token of an administrator in Home Assistant. It is the only thing in the file `secrets/ha-token` in the data folder of the service, owned by the service's user, mode 600. It is read at each call, so a new key counts at once.
+
+The key goes to one device only. The first time, exactly one ready device must have Home Assistant as its `system`; its id is then kept in `secrets/ha-token.device`, beside the key. From then on only that device gets the key, whatever another device's `system` says. When Home Assistant moves to another device on the list, Flynn puts that device's id in the file, or deletes the file. The [tv](../mcp-tool/tv.md) tool uses the same key and the same device.
 
 ## Example
 

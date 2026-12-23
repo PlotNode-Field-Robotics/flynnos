@@ -986,6 +986,29 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
     Some(out)
 }
 
+/// The part of [`render`]'s answer a Codex landing card is cut from
+/// (FT-1467). The landing does this for every article under the store lock,
+/// so it leaves out what a card never shows and what [`render`] walks all
+/// items for (labels), as well as history, links and comments.
+pub(crate) fn render_card(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
+    let it = v.items.get(&n)?;
+    if !shown(it) || it.kind != ARTICLE {
+        return None;
+    }
+    let spec = schema.kind(&it.kind);
+    let hidden = hidden_prefixes(schema);
+    let mut out = json!({
+        "id": display(n),
+        "v": flynnos_items::engine::version_token(it.version),
+        "title": title_of(spec, it).map(|t| scrub(&t, &hidden)),
+        "updated": it.updated.t,
+        "attachments": attachments_of(v, n),
+        "article": article_of(schema, spec, v, it, None),
+    });
+    scrub_value(&mut out, &hidden);
+    Some(out)
+}
+
 /// The live claim on `n` as the page shows it: who and until when (ms).
 fn claim_of(v: &View, n: u64, now: i64) -> Value {
     v.live_claim(n, now).map_or(

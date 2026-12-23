@@ -13,6 +13,10 @@ use std::process::{Command, Stdio};
 pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// How many matching objects get their first commit looked up.
 const MAX_COMMIT_LOOKUPS: usize = 100;
+/// The one identity this repository commits under (public, see `CLAUDE.md`).
+const OWNER_EMAIL: &str = "45343084+rafe-walker@users.noreply.github.com";
+/// Addresses of GitHub's and Claude's automation.
+const SERVICE_EMAILS: [&str; 2] = ["noreply@github.com", "noreply@anthropic.com"];
 
 /// Where a match is. No variant holds matched text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +40,25 @@ pub enum Place {
     CommitMessage {
         commit: String,
         line: usize,
+        count: usize,
+    },
+    /// An annotated tag's message. `object` is the tag object.
+    TagMessage {
+        object: String,
+        line: usize,
+        count: usize,
+    },
+    /// A branch or tag name. The name itself is withheld.
+    RefName {
+        kind: &'static str,
+        object: String,
+        count: usize,
+    },
+    /// A name or email on a commit or an annotated tag.
+    Identity {
+        object: String,
+        who: &'static str,
+        field: &'static str,
         count: usize,
     },
     /// GitHub text, labelled by the caller (for example `PR #7 title+body`).
@@ -68,6 +91,9 @@ impl Scan {
                 Place::File { count, .. }
                 | Place::Name { count, .. }
                 | Place::CommitMessage { count, .. }
+                | Place::TagMessage { count, .. }
+                | Place::RefName { count, .. }
+                | Place::Identity { count, .. }
                 | Place::Text { count, .. } => *count,
             })
             .sum()
@@ -110,21 +136,155 @@ fn first_commit(repo: &Path, object: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Scan every ref of the repository at `repo`: commit messages, every file
-/// name and every file's content in all of history.
+/// How many entries match anywhere in `text`.
+fn total(blob: &Blob, text: &str) -> usize {
+    blob.scan(text).iter().map(|h| h.count).sum()
+}
+
+/// Scan the name and email of an author, committer or tagger. The owner's
+/// commit identity is meant to be public, so it is not a finding; GitHub's and
+/// Claude's addresses are not either, but the name next to them is still read.
+fn scan_identity(
+    blob: &Blob,
+    object: &str,
+    who: &'static str,
+    name: &str,
+    email: &str,
+    into: &mut Scan,
+) {
+    if email == OWNER_EMAIL {
+        return;
+    }
+    let service =
+        SERVICE_EMAILS.contains(&email) || email.ends_with("[bot]@users.noreply.github.com");
+    for (field, value) in [("name", name), ("email", email)] {
+        let count = total(blob, value);
+        if count > 0 && !(service && field == "email") {
+            into.places.push(Place::Identity {
+                object: object.to_string(),
+                who,
+                field,
+                count,
+            });
+        }
+    }
+}
+
+/// An annotated tag object: its own name, the tagger and the message.
+/// `tag_refs` are the tag names already read from the refs.
+fn scan_tag(blob: &Blob, object: &str, raw: &str, tag_refs: &HashSet<String>, into: &mut Scan) {
+    let (headers, message) = raw.split_once("\n\n").unwrap_or((raw, ""));
+    for line in headers.lines() {
+        if let Some(name) = line.strip_prefix("tag ") {
+            let count = total(blob, name);
+            if count > 0 && !tag_refs.contains(name) {
+                into.places.push(Place::RefName {
+                    kind: "tag",
+                    object: object.to_string(),
+                    count,
+                });
+            }
+        } else if let Some(tagger) = line.strip_prefix("tagger ") {
+            // `Name <email> time zone`
+            let (name, rest) = tagger.split_once('<').unwrap_or((tagger, ""));
+            let email = rest.split_once('>').map_or(rest, |(e, _)| e);
+            scan_identity(blob, object, "tagger", name.trim(), email, into);
+        }
+    }
+    for h in blob.scan(message) {
+        into.places.push(Place::TagMessage {
+            object: object.to_string(),
+            line: h.line,
+            count: h.count,
+        });
+    }
+}
+
+/// Branch and tag names. A local branch and its remote copy are read once.
+/// Returns the tag names.
+fn scan_ref_names(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<HashSet<String>, String> {
+    let refs = git(repo, &["for-each-ref", "--format=%(objectname) %(refname)"])?;
+    let mut seen: HashSet<(&str, String)> = HashSet::new();
+    let mut tags = HashSet::new();
+    for line in String::from_utf8_lossy(&refs).lines() {
+        let Some((object, full)) = line.split_once(' ') else {
+            continue;
+        };
+        let (kind, name) = if let Some(name) = full.strip_prefix("refs/tags/") {
+            ("tag", name)
+        } else if let Some(name) = full.strip_prefix("refs/heads/") {
+            ("branch", name)
+        } else if let Some(rest) = full.strip_prefix("refs/remotes/") {
+            ("branch", rest.split_once('/').map_or(rest, |(_, n)| n))
+        } else {
+            ("ref", full)
+        };
+        if kind == "tag" {
+            tags.insert(name.to_string());
+        }
+        let count = total(blob, name);
+        if count > 0 && seen.insert((kind, name.to_string())) {
+            into.places.push(Place::RefName {
+                kind,
+                object: object.to_string(),
+                count,
+            });
+        }
+    }
+    Ok(tags)
+}
+
+/// The text of a file that starts with a UTF-16 byte order mark.
+fn utf16_text(bytes: &[u8]) -> Option<String> {
+    let (little, rest) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => (true, rest),
+        [0xFE, 0xFF, rest @ ..] => (false, rest),
+        _ => return None,
+    };
+    let units = rest.chunks_exact(2).map(|c| {
+        let c = [c[0], c[1]];
+        if little {
+            u16::from_le_bytes(c)
+        } else {
+            u16::from_be_bytes(c)
+        }
+    });
+    Some(
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
+}
+
+/// Scan every ref of the repository at `repo`: branch and tag names, commit and
+/// tag messages and identities, every file name and every file's content in all
+/// of history.
 pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String> {
-    // Commit messages: `sha \n message NUL` per commit.
-    let log = git(repo, &["log", "--all", "-z", "--format=%H%n%B"])?;
+    let tag_refs = scan_ref_names(repo, blob, into)?;
+
+    // Commits: `sha, author, email, committer, email, message`, then NUL.
+    let log = git(
+        repo,
+        &[
+            "log",
+            "--all",
+            "-z",
+            "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B",
+        ],
+    )?;
     for rec in log.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let text = String::from_utf8_lossy(rec);
-        let (sha, msg) = text
-            .trim_start_matches('\n')
-            .split_once('\n')
-            .unwrap_or((&text, ""));
+        let fields: Vec<&str> = text.splitn(6, '\u{1f}').collect();
+        let [sha, author, author_email, committer, committer_email, msg] = fields[..] else {
+            return Err("unexpected git log output".into());
+        };
+        let sha = sha.trim();
         into.commits += 1;
+        scan_identity(blob, sha, "author", author, author_email, into);
+        scan_identity(blob, sha, "committer", committer, committer_email, into);
         for h in blob.scan(msg) {
             into.places.push(Place::CommitMessage {
-                commit: sha.trim().to_string(),
+                commit: sha.to_string(),
                 line: h.line,
                 count: h.count,
             });
@@ -139,22 +299,6 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
             Some((sha, path)) => objects.push((sha.to_string(), Some(path.to_string()))),
             None if !line.is_empty() => objects.push((line.to_string(), None)),
             None => {}
-        }
-    }
-
-    // Names first, so a content finding can withhold a name that matches.
-    let mut flagged_paths: HashSet<String> = HashSet::new();
-    let mut seen_paths: HashSet<&str> = HashSet::new();
-    let mut name_hits: Vec<(String, usize)> = Vec::new();
-    for (sha, path) in &objects {
-        let Some(path) = path else { continue };
-        if !seen_paths.insert(path.as_str()) {
-            continue;
-        }
-        let n: usize = blob.scan(path).iter().map(|h| h.count).sum();
-        if n > 0 {
-            flagged_paths.insert(path.clone());
-            name_hits.push((sha.clone(), n));
         }
     }
 
@@ -184,6 +328,7 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
         .collect();
     let mut content_hits: Vec<(String, Option<String>, usize, usize)> = Vec::new();
     let mut header = String::new();
+    let mut tags: HashSet<String> = HashSet::new();
     loop {
         header.clear();
         if out.read_line(&mut header).map_err(|e| e.to_string())? == 0 {
@@ -196,7 +341,7 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
         let size: u64 = size
             .parse()
             .map_err(|_| "bad cat-file header".to_string())?;
-        if kind != "blob" || size > MAX_FILE_BYTES {
+        if (kind != "blob" && kind != "tag") || size > MAX_FILE_BYTES {
             if kind == "blob" {
                 into.skipped_large += 1;
             }
@@ -207,12 +352,20 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
         let mut buf = vec![0u8; size as usize + 1];
         out.read_exact(&mut buf).map_err(|e| e.to_string())?;
         buf.pop();
-        into.files += 1;
-        if buf.iter().take(8000).any(|b| *b == 0) {
-            into.skipped_binary += 1;
+        if kind == "tag" {
+            tags.insert(sha.to_string());
+            scan_tag(blob, sha, &String::from_utf8_lossy(&buf), &tag_refs, into);
             continue;
         }
-        let text = String::from_utf8_lossy(&buf);
+        into.files += 1;
+        let text = match utf16_text(&buf) {
+            Some(text) => text.into(),
+            None if buf.iter().take(8000).any(|b| *b == 0) => {
+                into.skipped_binary += 1;
+                continue;
+            }
+            None => String::from_utf8_lossy(&buf),
+        };
         let path = paths.get(sha).copied().flatten().map(str::to_string);
         for h in blob.scan(&text) {
             content_hits.push((sha.to_string(), path.clone(), h.line, h.count));
@@ -220,6 +373,23 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
     }
     let _ = writer.join();
     let _ = child.wait();
+
+    // Names, after the contents: a tag object is listed under its tag name,
+    // which is not a file name.
+    let mut flagged_paths: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<&str> = HashSet::new();
+    let mut name_hits: Vec<(String, usize)> = Vec::new();
+    for (sha, path) in &objects {
+        let Some(path) = path else { continue };
+        if tags.contains(sha) || !seen_paths.insert(path.as_str()) {
+            continue;
+        }
+        let n = total(blob, path);
+        if n > 0 {
+            flagged_paths.insert(path.clone());
+            name_hits.push((sha.clone(), n));
+        }
+    }
 
     // Look up where each matching object first appeared, within a budget.
     let mut lookups = 0usize;
@@ -261,7 +431,7 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
 
 /// A label is made by the workflow and must be one of these shapes, so
 /// nothing but a kind and a number ever reaches a report:
-/// `^(PR|issue|comment on|review comment on PR|review on PR) #\d+( title\+body)?$`.
+/// `^(PR|issue|comment on|review comment on PR|review on PR|release) #\d+( title\+body)?$`.
 pub fn valid_label(label: &str) -> bool {
     for prefix in [
         "PR",
@@ -269,6 +439,7 @@ pub fn valid_label(label: &str) -> bool {
         "comment on",
         "review comment on PR",
         "review on PR",
+        "release",
     ] {
         let Some(rest) = label
             .strip_prefix(prefix)
@@ -394,6 +565,31 @@ pub fn report(scan: &Scan, max_bytes: usize) -> String {
                     short(commit)
                 )
             }
+            Place::TagMessage {
+                object,
+                line,
+                count,
+            } => format!(
+                "- tag message: tag object {} line {line} ({count} match(es))\n",
+                short(object)
+            ),
+            Place::RefName {
+                kind,
+                object,
+                count,
+            } => format!(
+                "- a {kind} name (withheld; it points at git object {}; {count} match(es))\n",
+                short(object)
+            ),
+            Place::Identity {
+                object,
+                who,
+                field,
+                count,
+            } => format!(
+                "- {who} {field}: git object {} ({count} match(es))\n",
+                short(object)
+            ),
             Place::Text { label, line, count } => {
                 format!("- {label}: line {line} ({count} match(es))\n")
             }

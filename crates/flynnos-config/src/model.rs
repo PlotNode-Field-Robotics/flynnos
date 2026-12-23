@@ -15,12 +15,6 @@
 //! id = "ha"
 //! plugin = "home-assistant"
 //!
-//! [connectors.arcade]       # PORTAL (portal-live)
-//! host = "flynnos@arcade"
-//!
-//! [portal.terminal]
-//! host = "arcade"
-//!
 //! [copy]                    # read by flynnos-copy, not generated into a file
 //! mode = "verify"
 //!
@@ -44,27 +38,18 @@ use toml::Value;
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// The files a machine can generate, in the order they are written.
-pub const COMPONENTS: &[&str] = &["flynnosd", "portal"];
+pub const COMPONENTS: &[&str] = &["flynnosd"];
 
-const TOP_KEYS: &[&str] = &[
-    "schema",
-    "home",
-    "service",
-    "device",
-    "connectors",
-    "portal",
-    "copy",
-    "machine",
-];
-const OVERLAY_KEYS: &[&str] = &[
-    "runs",
-    "home",
-    "service",
-    "device",
-    "connectors",
-    "portal",
-    "copy",
-];
+/// The Mac app's generated file. Never made any more, but generations recorded
+/// before the app was removed can still list it.
+pub(crate) const RETIRED_COMPONENT: &str = "portal";
+
+/// Sections only the native Mac app read. It was removed (F-056), so a file
+/// that still has one is told to drop it instead of a bare "unknown key".
+const RETIRED_KEYS: &[&str] = &["connectors", "portal"];
+
+const TOP_KEYS: &[&str] = &["schema", "home", "service", "device", "copy", "machine"];
+const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "copy"];
 /// Why a file was refused: where, and what is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
@@ -98,7 +83,7 @@ pub fn valid_machine(s: &str) -> bool {
 /// One generated file for one machine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Component {
-    /// `flynnosd` or `portal`.
+    /// `flynnosd`, the one file generated today.
     pub name: &'static str,
     /// The content as a table: what plans compare.
     pub table: Table,
@@ -121,6 +106,17 @@ pub struct Config {
 
 fn table_of<'a>(v: &'a Value, at: &str) -> Result<&'a Table, Problem> {
     v.as_table().ok_or_else(|| problem(at, "must be a table"))
+}
+
+/// Refuse a section only the removed Mac app read, saying what to do.
+fn no_retired_keys(t: &Table, at: &str) -> Result<(), Problem> {
+    match RETIRED_KEYS.iter().find(|k| t.contains_key(**k)) {
+        Some(k) => Err(problem(
+            format!("{at}{}{k}", if at.is_empty() { "" } else { "." }),
+            "was for the native Mac app, which is gone (F-056): delete this section (the web Portal's settings are [service.portal])",
+        )),
+        None => Ok(()),
+    }
 }
 
 fn only_keys(t: &Table, allowed: &[&str], at: &str) -> Result<(), Problem> {
@@ -157,6 +153,7 @@ impl Config {
                 ));
             }
         }
+        no_retired_keys(&root, "")?;
         only_keys(&root, TOP_KEYS, "")?;
         check_section_shapes(&root, "")?;
         if let Some(m) = root.get("machine") {
@@ -169,6 +166,7 @@ impl Config {
                     ));
                 }
                 let t = table_of(v, &at)?;
+                no_retired_keys(t, &at)?;
                 only_keys(t, OVERLAY_KEYS, &at)?;
                 check_section_shapes(t, &at)?;
                 if let Some(r) = t.get("runs") {
@@ -253,14 +251,17 @@ impl Config {
 
 fn check_runs(v: &Value, at: &str) -> Result<(), Problem> {
     let Value::Array(a) = v else {
-        return Err(problem(
-            at,
-            "must be a list like [\"flynnosd\", \"portal\"]",
-        ));
+        return Err(problem(at, "must be a list like [\"flynnosd\"]"));
     };
     for x in a {
         match x.as_str() {
             Some(s) if COMPONENTS.contains(&s) => {}
+            Some(RETIRED_COMPONENT) => {
+                return Err(problem(
+                    at,
+                    "`portal` was for the native Mac app, which is gone (F-056): delete it from this list",
+                ));
+            }
             _ => {
                 return Err(problem(
                     at,
@@ -311,11 +312,6 @@ fn check_section_shapes(t: &Table, at: &str) -> Result<(), Problem> {
         None => {}
         Some(Value::Array(a)) if a.iter().all(Value::is_table) => {}
         Some(_) => return Err(problem(p("device"), "must be [[device]] tables")),
-    }
-    for k in ["connectors", "portal"] {
-        if let Some(v) = t.get(k) {
-            table_of(v, &p(k))?;
-        }
     }
     // [copy] is read by flynnos-copy, which has the last word on its keys
     if let Some(c) = t.get("copy") {
@@ -469,29 +465,18 @@ const HINT: &str = "(key names are flynnosd.toml's; in flynnos.toml they sit und
 
 fn render(name: &'static str, merged: &Table, machine: &str) -> Result<Component, Problem> {
     let mut t = Table::new();
-    match name {
-        "flynnosd" => {
-            if let Some(Value::Table(h)) = merged.get("home")
-                && let Some(z) = h.get("time_zone")
-            {
-                t.insert("time_zone".into(), z.clone());
-            }
-            if let Some(Value::Table(s)) = merged.get("service") {
-                for (k, v) in s {
-                    t.insert(k.clone(), v.clone());
-                }
-            }
-            if let Some(d) = merged.get("device") {
-                t.insert("device".into(), d.clone());
-            }
+    if let Some(Value::Table(h)) = merged.get("home")
+        && let Some(z) = h.get("time_zone")
+    {
+        t.insert("time_zone".into(), z.clone());
+    }
+    if let Some(Value::Table(s)) = merged.get("service") {
+        for (k, v) in s {
+            t.insert(k.clone(), v.clone());
         }
-        _ => {
-            for k in ["connectors", "portal"] {
-                if let Some(v) = merged.get(k) {
-                    t.insert(k.into(), v.clone());
-                }
-            }
-        }
+    }
+    if let Some(d) = merged.get("device") {
+        t.insert("device".into(), d.clone());
     }
     let body = toml::to_string(&t)
         .map_err(|e| problem(format!("{name}.toml"), format!("cannot be written: {e}")))?;
@@ -499,26 +484,18 @@ fn render(name: &'static str, merged: &Table, machine: &str) -> Result<Component
         "# Generated by `flynnos apply` from flynnos.toml for the machine `{machine}`.\n# Do not edit this file: edit flynnos.toml and apply again.\n\n{body}"
     );
     // The real type that reads the file has the last word.
-    match name {
-        "flynnosd" => {
-            let cfg = flynnosd::config::Config::parse(&text).map_err(|e| {
-                problem(
-                    format!("flynnosd.toml for machine `{machine}`"),
-                    format!("{e} {HINT}"),
-                )
-            })?;
-            dry_start(&cfg).map_err(|e| {
-                problem(
-                    format!("flynnosd.toml for machine `{machine}`"),
-                    format!("the service would not start: {e}"),
-                )
-            })?;
-        }
-        _ => {
-            portal_live::config::parse(&text, None)
-                .map_err(|e| problem(format!("portal.toml for machine `{machine}`"), e))?;
-        }
-    }
+    let cfg = flynnosd::config::Config::parse(&text).map_err(|e| {
+        problem(
+            format!("flynnosd.toml for machine `{machine}`"),
+            format!("{e} {HINT}"),
+        )
+    })?;
+    dry_start(&cfg).map_err(|e| {
+        problem(
+            format!("flynnosd.toml for machine `{machine}`"),
+            format!("the service would not start: {e}"),
+        )
+    })?;
     Ok(Component {
         name,
         table: t,

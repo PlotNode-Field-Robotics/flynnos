@@ -70,7 +70,10 @@
 //! with [`StoreError::TornTail`] and leaves the file alone;
 //! [`Recovery::TruncateTornTail`] cuts the file back to the last whole frame.
 //! A bad frame with more data after it is [`StoreError::Corrupt`]: that is
-//! damage, not a torn write, and it is never repaired automatically. Caveat
+//! damage, not a torn write, and it is never repaired automatically. That
+//! includes a damaged length field that makes a middle frame seem to run to or
+//! past the end of the file: the bytes after its start are searched, and one
+//! whole valid frame among them means `Corrupt`, not a torn tail. Caveat
 //! for truncation: any damage to the very last frame (its length field, or a
 //! bad CRC on an otherwise whole frame) looks like a torn tail, so truncating
 //! drops that whole frame, a batch that may have been written fully; use
@@ -302,6 +305,28 @@ impl FileStore {
         Ok(store)
     }
 
+    /// [`FileStore::open_read_only`], but a torn tail is left in the file and
+    /// ignored: the store reads the whole frames before it. For starting on a
+    /// full disk, where the tail cannot be copied aside and cut. A file torn
+    /// before its header is still [`StoreError::TornTail`].
+    pub fn open_read_only_before_torn_tail(path: &Path) -> Result<FileStore, StoreError> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut store = FileStore {
+            file,
+            policy: SyncPolicy::Manual,
+            index: Vec::new(),
+            end: 0,
+            poisoned: true,
+            pending: 0,
+            pending_since: None,
+        };
+        match store.scan(file_len) {
+            Err(StoreError::TornTail { .. }) if store.end > 0 => Ok(store),
+            other => other.map(|()| store),
+        }
+    }
+
     /// The sync policy in force.
     pub fn policy(&self) -> SyncPolicy {
         self.policy
@@ -344,6 +369,15 @@ impl FileStore {
         }
     }
 
+    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(n) = hook::take_full_disk() {
+            self.file.write_all(&frame[..n.min(frame.len())])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.file.write_all(frame)
+    }
+
     fn write_header(&mut self) -> Result<(), StoreError> {
         self.file.write_all(&MAGIC)?;
         self.file.sync_all()?;
@@ -377,6 +411,7 @@ impl FileStore {
                 file_len,
             };
             if file_len - pos < FRAME_HEADER {
+                // Too short for a header, so no whole frame can follow either.
                 return Err(torn);
             }
             let mut head = [0u8; 12];
@@ -386,16 +421,22 @@ impl FileStore {
             let crc = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
             let frame_end = pos + FRAME_HEADER + u64::from(body_len);
             if frame_end > file_len {
-                return Err(torn);
+                return Err(if whole_frame_after(&mut r, pos, file_len)? {
+                    StoreError::Corrupt { offset: pos }
+                } else {
+                    torn
+                });
             }
             let mut body = vec![0u8; body_len as usize];
             r.read_exact(&mut body)?;
             if frame_crc(count, body_len, &body) != crc {
-                return Err(if frame_end == file_len {
-                    torn
-                } else {
-                    StoreError::Corrupt { offset: pos }
-                });
+                return Err(
+                    if frame_end == file_len && !whole_frame_after(&mut r, pos, file_len)? {
+                        torn
+                    } else {
+                        StoreError::Corrupt { offset: pos }
+                    },
+                );
             }
             let corrupt = StoreError::Corrupt { offset: pos };
             if count == 0 {
@@ -454,14 +495,24 @@ impl Store for FileStore {
         frame.extend_from_slice(&frame_crc(count, body_len, &body).to_be_bytes());
         frame.extend_from_slice(&body);
 
-        let written = self.file.write_all(&frame).and_then(|()| {
+        if let Err(e) = self.write_frame(&frame) {
+            self.poisoned = true;
+            // Cut our own unfinished, never acknowledged write off again, so
+            // the next start has no torn tail to copy aside (on a full disk
+            // it could not). If this fails too, the next open finds the tail.
+            let _ = self
+                .file
+                .set_len(self.end)
+                .and_then(|()| self.file.sync_data());
+            return Err(e.into());
+        }
+        let written = {
             self.pending = self.pending.saturating_add(1);
             self.pending_since.get_or_insert_with(Instant::now);
             if self.due() { self.sync_now() } else { Ok(()) }
-        });
+        };
         if let Err(e) = written {
-            // The file may now end in a partial frame; refuse further writes
-            // until a reopen has checked (and, if asked, cut) the tail.
+            // The frame is whole in the file but not known to be durable.
             self.poisoned = true;
             return Err(e.into());
         }
@@ -548,6 +599,20 @@ mod hook {
         static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     }
 
+    std::thread_local! {
+        static FULL_DISK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Make this thread's next frame write stop after `n` bytes, as a full
+    /// disk does.
+    pub(crate) fn full_disk_after(n: usize) {
+        FULL_DISK.set(Some(n));
+    }
+
+    pub(crate) fn take_full_disk() -> Option<usize> {
+        FULL_DISK.take()
+    }
+
     pub(crate) fn record(e: Event) {
         EVENTS.with(|v| v.borrow_mut().push(e));
     }
@@ -556,6 +621,64 @@ mod hook {
     pub(crate) fn take() -> Vec<Event> {
         EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()))
     }
+}
+
+/// Is there a whole, valid frame anywhere after the start of the bad frame at
+/// `pos`? Then the bad frame was not the last write: its length is damaged and
+/// good history follows it. Runs only on the way to a torn-tail error.
+///
+/// One frame is enough; the frames are not required to chain up to the end of
+/// the file, because a crash can tear the last frame of a file whose middle is
+/// already damaged, and that file must not be cut either. A false alarm needs
+/// bytes inside a really torn frame that have a sane shape and also match a
+/// 32-bit CRC: about one in four billion per offset that gets as far as the
+/// CRC, unless a record itself holds a copy of a frame. It is acceptable
+/// because it only makes open refuse a file that a person can then look at; it
+/// never loses data.
+fn whole_frame_after(
+    r: &mut BufReader<&File>,
+    pos: u64,
+    file_len: u64,
+) -> Result<bool, StoreError> {
+    let from = pos + 1;
+    r.seek(SeekFrom::Start(from))?;
+    let mut rest = Vec::new();
+    r.take(file_len - from).read_to_end(&mut rest)?;
+    Ok((0..rest.len()).any(|at| starts_with_whole_frame(&rest[at..])))
+}
+
+/// Do these bytes start with a whole frame: a header, a body that fits and is
+/// exactly `count` (at least one) records, and the right CRC? The shape is
+/// checked first: it fails within a few bytes for nearly every wrong offset,
+/// so the CRC is seldom computed.
+fn starts_with_whole_frame(bytes: &[u8]) -> bool {
+    let word = |b: &[u8], at: usize| -> Option<u32> {
+        let w = b.get(at..)?.first_chunk::<4>()?;
+        Some(u32::from_be_bytes(*w))
+    };
+    let (Some(count), Some(body_len), Some(crc)) = (word(bytes, 0), word(bytes, 4), word(bytes, 8))
+    else {
+        return false;
+    };
+    let after_header = &bytes[FRAME_HEADER as usize..];
+    let Some(body) = after_header.get(..body_len as usize) else {
+        return false;
+    };
+    // Every record takes at least its 4-byte length.
+    if count == 0 || u64::from(count) * 4 > u64::from(body_len) {
+        return false;
+    }
+    let mut left = body;
+    for _ in 0..count {
+        let Some(len) = word(left, 0) else {
+            return false;
+        };
+        let Some(next) = left[4..].get(len as usize..) else {
+            return false;
+        };
+        left = next;
+    }
+    left.is_empty() && frame_crc(count, body_len, body) == crc
 }
 
 fn frame_crc(count: u32, body_len: u32, body: &[u8]) -> u32 {

@@ -10,15 +10,29 @@
 # - Push a tag `tentacle-v<version>`: the tag must equal the tentacle crate
 #   version and be on main. Builds, checks, attests and publishes a new GitHub
 #   release. An existing release is never touched (tags are immutable).
-# - Run it by hand (workflow_dispatch), or open a pull request that changes this
-#   file: builds and checks only, and keeps the files as a workflow artifact.
-#   Nothing is attested or published.
+# - Run it by hand (workflow_dispatch), or open a pull request that changes what
+#   it builds: builds and checks only, and keeps the files as a workflow
+#   artifact. Nothing is attested or published, and it is not a required check.
+#   A pull request that changes this file or the Mac check script builds all
+#   three; one that changes only crates, Cargo.lock or the toolchain builds only
+#   the Mac file (ci.yml already builds Linux), so a broken cross-build shows
+#   here and not first at tag time.
 #
 # Each Linux build runs inside a pinned rust:alpine image on a native runner
 # (ubuntu-24.04 and ubuntu-24.04-arm): no QEMU and no cross C compiler (ring
 # compiles C for the target), the same recipe as the Home Assistant apps.
-# The Mac build runs natively on macos-15 (arm64). The linker signs it
-# ad hoc, which is enough for launchd; there is no paid Developer ID.
+# The Mac file is cross-compiled on ubuntu-24.04 (free macOS runners were
+# often out of capacity, which also held back the Linux devices): cargo-zigbuild
+# with a pinned zig, both checked by sha256, and no Apple SDK (zig brings its
+# own libSystem stubs; the Tentacle links no Apple framework). The linker signs
+# it ad hoc, which is enough for launchd; there is no paid Developer ID.
+# .github/scripts/check-macho.py checks the file in place of otool and codesign.
+# It cannot run here, so the same job builds the Linux tentacle from the same
+# commit for --version and the Mac config check.
+#
+# NO JOB RUNS THE MAC FILE, here or in any other workflow. Running the released
+# file on a real Mac is a manual step before each release. (install.sh on the
+# Mac also runs its --version and check-config before it installs it.)
 #
 # Verify a download (both files, before the checksum and the install; see
 # crates/tentacle/README.md):
@@ -34,6 +48,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/tentacle-release.yml
+      - .github/scripts/check-macho.py
+      - crates/tentacle/**
+      - crates/tentacle-act/**
+      - crates/kora-core/**
+      - Cargo.lock
+      - rust-toolchain.toml
 
 permissions:
   contents: read
@@ -47,22 +67,48 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the pull request's changed files
+
+      - name: Which targets
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          full=true
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --no-renames --name-only "$BASE...HEAD")
+            grep -qxE '\.github/(workflows/tentacle-release\.yml|scripts/check-macho\.py)' <<< "$changed" || full=false
+          fi
+          include='{"target":"aarch64-apple-darwin","os":"ubuntu-24.04"}'
+          if [ "$full" = true ]; then
+            include+=',{"target":"x86_64-unknown-linux-musl","os":"ubuntu-24.04"}'
+            include+=',{"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}'
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "matrix={\"include\":[$include]}" | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.target }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-15
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +141,7 @@ jobs:
           fi
 
       - name: Build (static musl, in rust:alpine)
-        if: runner.os == 'Linux'
+        if: ${{ !endsWith(matrix.target, '-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -112,48 +158,82 @@ jobs:
               chown -R "$(stat -c %u:%g /src)" target
             '
 
-      - name: Build (macOS, native)
-        if: runner.os == 'macOS'
+      - name: Fetch zig and cargo-zigbuild (pinned)
+        if: ${{ endsWith(matrix.target, '-apple-darwin') }}
+        env:
+          ZIG_VERSION: "0.15.2"
+          ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+          ZIGBUILD_VERSION: "0.25.1"
+          ZIGBUILD_SHA256: 20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715
+        run: |
+          fetch() { # URL SHA256 DIR
+            mkdir -p "$3"
+            curl -fsSL --retry 3 --proto '=https' -o "$3.tar.xz" "$1"
+            echo "$2  $3.tar.xz" | sha256sum -c --strict -
+            tar -C "$3" --strip-components=1 -xJf "$3.tar.xz"
+            echo "$3" >> "$GITHUB_PATH"
+          }
+          fetch "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" \
+            "$ZIG_SHA256" "$RUNNER_TEMP/zig"
+          fetch "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$ZIGBUILD_VERSION/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+            "$ZIGBUILD_SHA256" "$RUNNER_TEMP/cargo-zigbuild"
+
+      - name: Build (macOS, cross-compiled with zig)
+        if: ${{ endsWith(matrix.target, '-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0" # rustc's own default for this target
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add "$TARGET"
-          cargo build --release --locked -p tentacle --target "$TARGET"
+          # Use the pinned zig: cargo-zigbuild would otherwise try
+          # `python3 -m ziglang` first. It falls back silently if the path
+          # does not exist, so check that it does.
+          export CARGO_ZIGBUILD_ZIG_COMMAND="$RUNNER_TEMP/zig/zig"
+          test -x "$CARGO_ZIGBUILD_ZIG_COMMAND"
+          "$CARGO_ZIGBUILD_ZIG_COMMAND" version
+          cargo zigbuild --release --locked -p tentacle --target "$TARGET"
+          # The Linux build of the same commit, for the checks that must run it.
+          cargo build --release --locked -p tentacle
 
-      - name: Check the binary (macOS)
-        if: runner.os == 'macOS'
+      - name: Check the binary (macOS, on Linux)
+        if: ${{ endsWith(matrix.target, '-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           b="target/$TARGET/release/tentacle"
           file "$b"
-          grep -q 'Mach-O 64-bit executable arm64' <<< "$(file "$b")"
-          # Only Apple's own libraries (nothing from Homebrew or /usr/local).
-          otool -L "$b"
-          if otool -L "$b" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
-            echo "tentacle links a library outside the OS" >&2
-            exit 1
-          fi
-          # The linker's ad-hoc signature must be valid (launchd needs one).
-          codesign -v --verbose=2 "$b"
-          out=$("$b" --version)
+          # arm64 Mach-O, only the OS's own libraries, minimum macOS, a valid
+          # ad-hoc signature and the crate version inside the file.
+          python3 -I .github/scripts/check-macho.py "$b" 11.0 "${VERSION%%-dev.*}"
+          host=target/release/tentacle
+          out=$("$host" --version)
           echo "$out"
           [ "$out" = "tentacle ${VERSION%%-dev.*}" ]
-          # The Mac's shipped config must pass this binary's own check, and
-          # the two launchd plists must parse.
+          # The Mac's shipped config: the Linux build reads and checks it in
+          # full, and only then refuses to run a macos config. Any other
+          # answer means the config is bad.
           n=0
           while IFS= read -r cfg; do
             echo "check-config $cfg"
-            "$b" check-config --config "$cfg"
+            rc=0
+            out=$("$host" check-config --config "$cfg" 2>&1) || rc=$?
+            echo "$out"
+            [ "$rc" = 2 ]
+            [ "$out" = 'tentacle: platform = "macos" does not run on linux' ]
             n=$((n + 1))
           done < <(find crates/tentacle/dist/macos -name 'tentacle*.toml' | sort)
           [ "$n" -gt 0 ]
-          plutil -lint crates/tentacle/dist/macos/*.plist
+          # The two launchd plists must parse.
+          python3 -I -c 'import plistlib, sys
+          for p in sys.argv[1:]:
+              with open(p, "rb") as f:
+                  assert plistlib.load(f)["Label"]
+              print(p + ": OK")' crates/tentacle/dist/macos/*.plist
 
       - name: Check the binaries
-        if: runner.os == 'Linux'
+        if: ${{ !endsWith(matrix.target, '-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -188,7 +268,7 @@ jobs:
           [ "$n" -gt 0 ]
 
       - name: Package
-        if: runner.os == 'Linux'
+        if: ${{ !endsWith(matrix.target, '-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -204,17 +284,16 @@ jobs:
           ls -l dist
 
       - name: Package (macOS)
-        if: runner.os == 'macOS'
+        if: ${{ endsWith(matrix.target, '-apple-darwin') }}
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.version.outputs.version }}
-          COPYFILE_DISABLE: "1" # no ._ AppleDouble files in the tarball
         run: |
           name="tentacle-$VERSION-$TARGET"
           mkdir -p "dist/$name"
           install -m 0755 "target/$TARGET/release/tentacle" "dist/$name/"
           cp -R crates/tentacle/dist "dist/$name/dist"
-          tar -C dist --uid 0 --gid 0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
           ls -l dist
 
@@ -227,7 +306,8 @@ jobs:
 
   checksums:
     name: checksums
-    needs: build
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.full == 'true' }} # all three tarballs
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -50,13 +50,17 @@ pub trait Commands: Send + Sync + 'static {
     }
 
     /// Step-up, part 2: apply plan `plan_id` as the owner on the web, with
-    /// the step-up `proof` that approved exactly its action.
+    /// the step-up `proof` that approved exactly its action. `auth_now` is
+    /// the sign-in clock (`PortalAuth::now_ms`), the one the proof was
+    /// stamped with: its age is measured on that clock, never the wall clock,
+    /// which can be behind it (FT-1516).
     fn owner_apply(
         &self,
         _who: &Stamp,
         _proof: StepUp,
         _plan_id: &str,
         _key: &str,
+        _auth_now: i64,
     ) -> CommandReply {
         not_implemented()
     }

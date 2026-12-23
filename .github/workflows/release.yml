@@ -210,10 +210,12 @@ jobs:
               echo "release $TAG already has $n assets; refusing to touch them" >&2
               exit 1
             fi
+            gh release upload "$TAG" dist/* --repo "$REPO"
           else
-            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --generate-notes
+            # One command: gh publishes only once every file is up, so a failed
+            # upload leaves no half release behind.
+            gh release create "$TAG" dist/* --repo "$REPO" --verify-tag --title "$TAG" --generate-notes
           fi
-          gh release upload "$TAG" dist/* --repo "$REPO"
 
       - name: Keep the files (manual runs)
         if: ${{ github.ref_type != 'tag' }}

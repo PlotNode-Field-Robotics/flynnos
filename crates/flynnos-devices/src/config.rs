@@ -33,14 +33,14 @@ pub struct NativeDoor {
     pub credential: Option<String>,
 }
 
-/// The ssh door. The principals (`<id>-ops`, `<id>-logs`, `<id>-shell`) are
-/// derived from the device id, not configured.
+/// The ssh door: where the device answers. The health checks read the host
+/// and port. No plugin of this build logs in through it: the `device` tool
+/// has its own device list (`crate::reach`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshDoor {
     pub host: String,
     pub port: u16,
-    /// The account the cert logs in as (the device maps the principals to
-    /// it with `AuthorizedPrincipalsFile`). Default [`DEFAULT_SSH_USER`].
+    /// The account to log in as. Default [`DEFAULT_SSH_USER`].
     pub user: String,
 }
 
@@ -225,7 +225,7 @@ fn ssh(at: &str, v: &toml::Value) -> Result<SshDoor, ConfigError> {
             other => {
                 return Err(err(
                     format!("{at}.{other}"),
-                    "unknown key (known: host, port, user; the runner is [ssh].ops_command in flynnosd.toml)",
+                    "unknown key (known: host, port, user)",
                 ));
             }
         }

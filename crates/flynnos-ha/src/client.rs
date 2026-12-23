@@ -4,7 +4,7 @@ use crate::http;
 use flynnos_ha_read::config::{Token, read_token};
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error as WsError, HandshakeError, Message, WebSocket};
@@ -64,6 +64,57 @@ pub fn refused_by_ws_code(code: &str) -> Option<&'static str> {
             Some("invalid_argument")
         }
         _ => None,
+    }
+}
+
+/// The file beside the key that names the one device the key is for.
+fn owner_file(key: &Path) -> PathBuf {
+    let mut p = key.as_os_str().to_owned();
+    p.push(".device");
+    p.into()
+}
+
+/// The device id (`DV-6`) the key in `key` is for (FT-1603), `None` when none
+/// was kept yet. The file has to be as closed as the key itself.
+pub fn key_owner(key: &Path) -> Result<Option<String>, String> {
+    let p = owner_file(key);
+    match std::fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => read_token(&p).map(|t| Some(t.expose().to_owned())),
+    }
+}
+
+/// Keep `device` as the one the key is for. One kept before stays: then this
+/// is an error unless it is the same.
+pub fn keep_owner(key: &Path, device: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let p = owner_file(key);
+    // written whole under another name first, so that two first calls at once
+    // never see half a file; the link fails when there is one already
+    let mut new = p.clone().into_os_string();
+    new.push(format!(
+        ".{}.{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)
+        .and_then(|mut f| f.write_all(device.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::hard_link(&new, &p));
+    let _ = std::fs::remove_file(&new);
+    match made {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match key_owner(key)? {
+            Some(d) if d == device => Ok(()),
+            _ => Err("the key is kept for another device".into()),
+        },
+        Err(e) => Err(format!("cannot write {}: {}", p.display(), e.kind())),
     }
 }
 
@@ -428,10 +479,54 @@ pub fn is_read_ws(kind: &str, args: &Map<String, Value>) -> bool {
     ) || reading_word(kind.rsplit('/').next().unwrap_or(kind))
 }
 
-/// Does this REST request only read?
+/// The path of a REST request (without its query) as Home Assistant's web
+/// server will see it: percent-decoded once (FT-1537). `None` for one that
+/// could be read in two ways: a broken escape, an escaped `/`, `.`, `%`, `?`,
+/// `#`, `\\` or control character, a backslash, or an empty, `.` or `..`
+/// segment (one `/` at the end is fine).
+pub fn normal_path(path: &str) -> Option<String> {
+    let path = path.split('?').next()?;
+    let mut out = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let mut hex = || char::from(bytes.next()?).to_digit(16);
+        let c = u8::try_from(hex()? * 16 + hex()?).ok()?;
+        if b"/.%?#".contains(&c) {
+            return None;
+        }
+        out.push(c);
+    }
+    let out = String::from_utf8(out).ok()?;
+    if out.contains(|c: char| c == '\\' || c.is_control()) {
+        return None;
+    }
+    let inner = out.strip_prefix('/')?;
+    inner
+        .strip_suffix('/')
+        .unwrap_or(inner)
+        .split('/')
+        .all(|s| !matches!(s, "" | "." | ".."))
+        .then_some(out)
+}
+
+/// Does this REST request only read? Judged on the path as Home Assistant
+/// will see it; one that does not normalise counts as a change.
 pub fn is_read_rest(method: &str, path: &str) -> bool {
+    let Some(seen) = normal_path(path) else {
+        return false;
+    };
     // a webhook can start an automation with a GET
-    (method == "GET" && !path.starts_with("/api/webhook/"))
+    let mut parts = seen.split('/').skip(1);
+    let webhook = parts.next().is_some_and(|p| p.eq_ignore_ascii_case("api"))
+        && parts
+            .next()
+            .is_some_and(|p| p.eq_ignore_ascii_case("webhook"));
+    // these two as they are written only: an escaped form stays a change
+    (method == "GET" && !webhook)
         || matches!(path, "/api/template" | "/api/config/core/check_config")
 }
 
@@ -480,8 +575,20 @@ fn pick(v: Value, o: &str) -> Value {
 }
 
 fn hide(v: Value, record: bool) -> Value {
+    hide_under(v, record, false)
+}
+
+/// `under`: some key above is secret-named, so every text and number in here
+/// is hidden, whatever its own key is called (FT-1545).
+fn hide_under(v: Value, record: bool, under: bool) -> Value {
     match v {
-        Value::Array(a) => Value::Array(a.into_iter().map(|x| hide(x, record)).collect()),
+        Value::String(s) if under && !s.is_empty() => json!(HIDDEN),
+        Value::Number(_) if under => json!(HIDDEN),
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .map(|x| hide_under(x, record, under))
+                .collect(),
+        ),
         Value::Object(m) => Value::Object(
             m.into_iter()
                 .map(|(k, x)| {
@@ -503,7 +610,10 @@ fn hide(v: Value, record: bool) -> Value {
                     let x = match x {
                         Value::String(s) if secret && !s.is_empty() => json!(HIDDEN),
                         Value::Number(_) if secret && record => json!(HIDDEN),
-                        x => hide(x, record),
+                        x @ (Value::Array(_) | Value::Object(_)) => {
+                            hide_under(x, record, under || secret)
+                        }
+                        x => hide_under(x, record, under),
                     };
                     (k, x)
                 })
@@ -759,6 +869,88 @@ mod tests {
     }
 
     #[test]
+    fn a_webhook_path_written_in_another_way_is_never_a_read() {
+        // (path, does it normalise): FT-1537
+        for (path, clean) in [
+            ("/api/webhook/synthetic", true),
+            ("/api/webhook", true),
+            ("/api/webhook/synthetic?a=1", true),
+            ("/api/%77ebhook/synthetic", true),
+            ("/api/%77%65%62%68%6f%6F%6b/synthetic", true),
+            ("/%61pi/webhook/synthetic", true),
+            ("/api/WebHook/synthetic", true),
+            ("/api/%57ebhook/synthetic", true),
+            // encoded twice
+            ("/api/%2577ebhook/synthetic", false),
+            ("/api/%25%37%37ebhook/synthetic", false),
+            // dot and empty segments, plain and encoded
+            ("/api/./webhook/synthetic", false),
+            ("/api//webhook/synthetic", false),
+            ("//api/webhook/synthetic", false),
+            ("/api/states/../webhook/synthetic", false),
+            ("/api/%2e/webhook/synthetic", false),
+            ("/api/states/%2E%2e/webhook/synthetic", false),
+            ("/api/states/.%2E/webhook/synthetic", false),
+            // an encoded or turned slash
+            ("/api/webhook%2Fsynthetic", false),
+            ("/api%2fwebhook/synthetic", false),
+            ("/api\\webhook\\synthetic", false),
+            ("/api/%5cwebhook/synthetic", false),
+            // broken escapes, control characters, not text
+            ("/api/%7/webhook", false),
+            ("/api/%zzwebhook/synthetic", false),
+            ("/api/webhook/%", false),
+            ("/api/web%00hook/synthetic", false),
+            ("/api/webhook%0a/synthetic", false),
+            ("/api/%ff/webhook", false),
+            ("/api/%3Fx/webhook", false),
+            ("/api/%23/webhook", false),
+        ] {
+            assert!(!is_read_rest("GET", path), "{path} is no read");
+            assert_eq!(normal_path(path).is_some(), clean, "{path}");
+        }
+    }
+
+    #[test]
+    fn plain_reads_stay_reads_and_an_escaped_post_stays_a_change() {
+        for path in [
+            "/api/",
+            "/api/states",
+            "/api/states/sensor.webhook",
+            "/api/history/period/2026-01-01T00%3A00%3A00?filter_entity_id=sensor.a",
+            "/api/calendars/calendar.caf%C3%A9",
+            "/api/states?next=//x/./y",
+        ] {
+            assert!(is_read_rest("GET", path), "{path}");
+        }
+        assert!(is_read_rest("POST", "/api/template"));
+        for path in ["/api/%74emplate", "/api/template/", "/api/./template"] {
+            assert!(!is_read_rest("POST", path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_key_is_kept_for_one_device_and_never_moves_to_another() {
+        use std::os::unix::fs::PermissionsExt;
+        let key = key_file("owner");
+        let file = owner_file(&key);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(key_owner(&key), Ok(None));
+        keep_owner(&key, "DV-6").unwrap();
+        keep_owner(&key, "DV-6").unwrap();
+        assert!(keep_owner(&key, "DV-7").is_err());
+        assert_eq!(key_owner(&key), Ok(Some("DV-6".into())));
+        // a file that others can write, or an empty one, names nobody
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(key_owner(&key).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert!(key_owner(&key).is_err());
+        assert!(keep_owner(&key, "DV-6").is_err());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
     fn answers_are_filtered_and_secrets_hidden() {
         let v = json!([{"entity_id": "light.porch"}, {"entity_id": "light.shed", "n": 1}]);
         assert_eq!(
@@ -772,6 +964,15 @@ mod tests {
         );
         // a hidden value cannot be found by its text
         assert_eq!(tidy(json!([{"password": "abc"}]), Some("abc")), json!([]));
+        // and everything nested under a secret-named key
+        let v = json!({"credentials": {"user": "a", "pass": ["b", 7]}, "tokens": ["c"]});
+        assert_eq!(
+            tidy(v, None),
+            json!({
+                "credentials": {"user": "[masked]", "pass": ["[masked]", "[masked]"]},
+                "tokens": ["[masked]"]
+            })
+        );
         let v = json!({"code": "1234", "pin": 5});
         assert_eq!(tidy(v.clone(), None), v);
         assert_eq!(

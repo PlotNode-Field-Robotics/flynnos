@@ -10,7 +10,7 @@
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
-  import { itemHref, openItem } from '../lib/router.svelte';
+  import { hrefFor, itemHref, linkClick, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
   import Tiles from '../lib/Tiles.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
@@ -274,13 +274,19 @@
         {:else}
           <ul class="rows">
             {#each digest.open_loops.rows as r (r.id)}
-              <li><span class="mono">{r.id}</span> {r.text}</li>
+              <li><a class="mono" href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>{r.id}</a> {r.text}</li>
             {/each}
           </ul>
           {#if digest.open_loops.total > digest.open_loops.rows.length}
-            <p class="hint">And {digest.open_loops.total - digest.open_loops.rows.length} more.</p>
+            <p class="hint">
+              <a href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>And {digest.open_loops.total - digest.open_loops.rows.length} more</a>.
+            </p>
           {/if}
         {/if}
+        <p class="ways">
+          <a href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>Checkpoints and open loops</a>
+          <a href={hrefFor('work')} onclick={(e) => linkClick(e, 'work')}>Work: who holds what</a>
+        </p>
       </section>
     {/if}
 
@@ -311,6 +317,10 @@
         </li>
       </ul>
       <h3>Devices</h3>
+      <!-- the tiles below are what the server watches, not the Devices list, so they are not links into it -->
+      <p class="ways">
+        <a href={hrefFor('devices')} onclick={(e) => linkClick(e, 'devices')}>Open the Devices screen</a>
+      </p>
       {#if !health}
         <p class="hint" role="status">Loading</p>
       {:else if health.devices.targets.length === 0}
@@ -361,6 +371,19 @@
   .quiet {
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  .ways {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: var(--sp-4);
+    font-size: var(--fs-s);
+  }
+
+  .ways a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
   }
 
   .msg {

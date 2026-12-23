@@ -44,7 +44,13 @@ final class Pdfs {
                 o.write(data);
             }
             fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
-            renderer = new PdfRenderer(fd);
+            try {
+                renderer = new PdfRenderer(fd);
+            } catch (IOException | SecurityException e) {
+                // not a PDF or a broken one (IOException), or locked with a password
+                close();
+                return new Page(null, -1, "this screen cannot open that PDF: broken, or locked with a password");
+            }
         } else if (renderer == null) {
             return new Page(null, -1, "no PDF is open: send one");
         }

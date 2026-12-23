@@ -1674,3 +1674,47 @@ fn an_open_loop_is_settled_by_its_own_state() {
         .collect();
     assert_eq!(settled, [false, false, true, true]);
 }
+
+#[test]
+fn a_confirm_at_a_version_that_moved_is_refused_not_merged() {
+    let t = boot();
+    let r = propose(&t, "RULE-S-09", "safety");
+    let read = ver(&t, &r);
+    // the agent edits the text: none of the fields confirm writes
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &r, json!({"text":"words the owner never read"}))]),
+    ));
+    let at = |v: &str| json!([{"op":"confirm","id":r,"expected_version":v}]);
+    let still_proposed = || {
+        assert_eq!(field(&t, &r, "state"), json!("proposed"));
+        let n = id(&t, &r);
+        t.reader()
+            .read(|v, _| assert!(!v.items[&n].fields.contains_key("confirmed_hash")));
+    };
+    refused(
+        run(&t, &owner(&t), at(&read)),
+        &["changed since it was read"],
+    );
+    still_proposed();
+
+    // goes_live is not in the content hash: a change to it alone refuses too
+    let read = ver(&t, &r);
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &r, json!({"goes_live":"on_switch"}))]),
+    ));
+    assert_ne!(ver(&t, &r), read);
+    refused(
+        run(&t, &owner(&t), at(&read)),
+        &["conflict", "changed since it was read"],
+    );
+    still_proposed();
+    assert_eq!(field(&t, &r, "goes_live"), json!("on_switch"));
+
+    // read again, then confirmed: it waits for the switch, as it now says
+    ok(run(&t, &owner(&t), at(&ver(&t, &r))));
+    assert_eq!(field(&t, &r, "state"), json!("confirmed"));
+}

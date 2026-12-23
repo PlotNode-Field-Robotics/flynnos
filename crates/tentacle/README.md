@@ -38,16 +38,26 @@ checksum. Nothing is built on the device.
 - The workflow `.github/workflows/tentacle-release.yml` builds static musl
   binaries of `tentacle` and `tentacle-act` for `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`. One file runs on Debian, Ubuntu, Arch ARM and
-  NixOS alike.
-- Each build is checked: no ELF interpreter and no shared libraries,
+  NixOS alike. The same workflow builds `tentacle` for Apple Silicon Macs
+  (`aarch64-apple-darwin`) on a Linux runner with a pinned zig
+  (cargo-zigbuild), without Apple's SDK.
+- Each Linux build is checked: no ELF interpreter and no shared libraries,
   `tentacle --version` and `tentacle-act --version` match, and `tentacle check-config` passes on every
   example config in `dist/`.
+- The Mac file cannot run on the builder. `.github/scripts/check-macho.py`
+  checks that it is an arm64 Mach-O linking only the OS's own libraries, its
+  minimum macOS version, its ad-hoc signature and its version; the Linux build
+  of the same commit checks the Mac config. `dist/macos/install.sh` runs the
+  file's `--version` and `check-config` on the Mac before installing it. No
+  CI job runs the released Mac file: run it on a real Mac before each release.
 - A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
   release with one tarball per target, `SHA256SUMS` and a build provenance
   attestation. A release that already exists is never replaced: fix a release
   by tagging a new version.
-- A manual run, or a pull request that changes the workflow, only builds and
-  keeps the files as a workflow artifact.
+- A manual run or a pull request only builds and keeps the files as a workflow
+  artifact. A pull request that changes the workflow or the Mac check script
+  builds all three targets; one that changes only the shipped crates,
+  `Cargo.lock` or the toolchain builds the Mac file alone.
 
 To cut a release: bump `version` in `Cargo.toml` through a normal PR, then push
 the tag `tentacle-v<version>` on the merged commit.
@@ -67,7 +77,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.41
+v=0.3.45
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -152,16 +162,83 @@ after the first release with this, a device waits 24 hours once. A hole of 3
 hours or more (a laptop that sleeps, a box that was off) starts the history
 again, and the Tentacle says so once as an info event, so **a laptop that
 sleeps rarely gets trend warnings**; that is the honest answer, not a fault.
-Memory also has a plain floor that needs no history: available memory under
-10% for five samples in a row (not on a Mac). At start the Tentacle logs a
+At start the Tentacle logs a
 sampling setting that can never reach the samples a trend needs.
 
-**Limits of the service.** `dist/tentacle.service` allows 128 MB and no swap,
+**Conditions (report only).** Three things are said when they start, again
+once a day while they last, and once when they end; Kora keeps one incident
+open in between, and what is on is saved in `pipeline.json`. An incident that
+goes without that daily word for 36 hours of the device's reporting time (not
+while it is silent or in planned work) is closed as no longer reported. One
+that comes back within a day of clearing is the same trouble: it is not
+suggested again.
+
+- A **disk** at or over `disk_warn_pct` (90) for two samples; over again once
+  under that minus 3 for two samples, or when it is unmounted. A file system
+  that is itself read-only is left out (except a PiKVM's image store); that
+  the service sandbox mounts everything read-only does not count. On a Mac
+  only the data volume is judged, not `/`, which shares its space.
+- **Memory** with under 10% available for five samples; over once under 85%
+  used for five. A Mac counts only `critical` memory pressure.
+- A **systemd timer** that stopped firing, whether or not the timer unit is
+  still running. It needs four intervals seen while the device stayed on (and
+  eight days for a job more often than every two days), and is late after the
+  larger of 1.5 usual and 1.25 longest intervals, plus an hour: a daily job
+  after about 37 hours, a weekly one after about ten and a half days. Only
+  time the device was watched without a 15-minute hole counts, so **a laptop
+  that sleeps nightly gets no report**. Disabled, masked, removed and one-off
+  timers are not reported. If
+  `systemctl show` fails three times in a row, the collector is shown as
+  degraded, Kora holds a `timers_unread` incident until it works again (and
+  closes no silent job meanwhile), and it is tried hourly.
+
+Not covered: cron jobs, user-session timers, Macs and OpenRC; a job that had
+already stopped before the Tentacle first saw it; calendar rhythms such as
+"days 1 to 7 of a month"; `OnBootSec`-only timers; a disk going from 90% to
+99% is not decided again; two disks sent under the same name share one
+incident; static timers stopped on purpose by their service; a disk mounted
+under `/home` or `/root`, which the service cannot see; a mergerfs pool
+itself (its member disks are watched).
+
+**Limits of the service.** `dist/tentacle.service` allows 256 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
 works with about 80 MB resident and its CPU comes in bursts; at 64 MB and 10%
 it sat at its memory cap, in swap, and waited long enough that a `systemctl`
-it started could pass its own time limit. The PiKVM drop-in keeps its tighter
+it started could pass its own time limit. The programs it starts count too:
+`apt-get -s upgrade` alone took 108 MB on a media box, and at 112 MB it hung
+for minutes and slowed every collector down (FT-1768). The PiKVM drop-in keeps its tighter
 48 MB (with swap allowed there).
+
+## When Kora refuses a batch (FT-1570)
+
+Every refusal backs off. What Kora refuses is kept and tried again later, not
+lost (only the spool's own size cap, and a single item too large for Kora,
+delete).
+
+- **Clock.** If this device's clock is more than 24 hours from Kora's, the
+  whole spool is kept and tried again (at most a minute apart). The log says
+  so; set the clock (NTP) and it goes through.
+- **A bad item.** The batch is halved until the item Kora refuses is alone.
+  It is **parked**: it stays in the spool, out of the batches.
+- **Holding a shape.** Items of one kind from one collector are a shape.
+  When 5 of a shape have been parked with none delivered in between, the
+  shape is held: its items stay in the spool, everything else is sent as
+  usual, and one event says so.
+- **Trying again.** Now and then (at most `max_backoff_s` apart, plus a
+  quarter) one held or parked item per shape is sent on its own. Any one Kora
+  takes lifts the hold; a parked one also unparks its whole shape. A restart
+  keeps the marks.
+- **A full spool** drops parked items first among those of one severity.
+- **Seeing it.** The heartbeat carries `parked` (items) and `held` (shapes);
+  Kora's health view shows them. A refused retry is logged.
+
+**Downgrading** to a version before 0.3.43: it reads the same spool and
+ignores the marks, so it sends the parked items again. If Kora still refuses
+them, it **deletes** the batch they are in, good items included, as older
+versions always did on a 400.
+
+**Older Tentacles** (before 0.3.43) also get the old answer from a new Kora,
+a 400 for a wrong clock, and delete that batch.
 
 ## PiKVM
 
@@ -230,12 +307,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.41-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.45-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.41-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.45-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

@@ -14,7 +14,7 @@
 //! and records it. Only generated setup files are ever touched; the data dir
 //! is never written, so a rollback cannot lose data.
 
-use crate::model::{COMPONENTS, Component, Config, Problem, Table};
+use crate::model::{COMPONENTS, Component, Config, Problem, RETIRED_COMPONENT, Table};
 use crate::plan::{self, Plan};
 use crate::record::{Change, FileChange, Recorder};
 use crate::store::{self, Generation, Lock, LockError, Pending, Store};
@@ -26,7 +26,6 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Targets {
     pub flynnosd: PathBuf,
-    pub portal: PathBuf,
 }
 
 /// Everything one run needs to know about this machine.
@@ -163,6 +162,11 @@ fn from_master(env: &Env) -> Result<Desired, Error> {
 fn from_generation(g: &Generation, kind: &'static str) -> Result<Desired, Error> {
     let mut components = Vec::new();
     for (n, text) in &g.files {
+        // an old generation can hold the removed Mac app's file: going back
+        // must still work, and simply does not write that file
+        if n == RETIRED_COMPONENT {
+            continue;
+        }
         let name = static_name(n).ok_or_else(|| {
             Error::Other(format!("generation {} has an unknown file {n}", g.number))
         })?;
@@ -715,9 +719,9 @@ pub fn restart_after_revert(unit: &str) -> Result<(), String> {
 }
 
 /// The systemd units to restart after a change, when the caller asked for a
-/// restart (and always after a revert): flynnosd if its file was written. (Reload needs nothing here:
-/// flynnosd notices `[remote.client]` edits by itself; the plan says which
-/// lines need a restart.)
+/// restart (and always after a revert): flynnosd if its file was written.
+/// (Nothing else is needed here: flynnosd notices `[remote.client]` edits by
+/// itself; the plan says which lines need a restart.)
 pub fn units_to_restart(written: &[PathBuf], targets: &Targets) -> Vec<&'static str> {
     let mut v = Vec::new();
     if written.contains(&targets.flynnosd) {

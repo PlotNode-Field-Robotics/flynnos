@@ -3,7 +3,7 @@
   "path": "/assets",
   "order": 40,
   "label": "Assets",
-  "hint": "Your records",
+  "hint": "No list of its own yet",
   "component": "Assets",
   "show": "allowed",
   "menu": {

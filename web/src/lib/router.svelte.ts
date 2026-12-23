@@ -292,6 +292,13 @@ export function openItem(e: MouseEvent, id: string) {
   sync();
 }
 
+/** The screen where an item of this id is worked on, when it is not the item page: notes, decisions. */
+export function homeOf(id: string): { view: 'notes' | 'decisions'; label: string } | null {
+  if (/^NT-\d{1,12}$/.test(id)) return { view: 'notes', label: 'Notes' };
+  if (/^[FD]-\d{1,6}$/.test(id)) return { view: 'decisions', label: 'Decisions' };
+  return null;
+}
+
 export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
   push(null, hrefFor(view, sheet, id));
   sync();
@@ -333,6 +340,9 @@ export function canGoForward(): boolean {
  * Tickets), Categories to Tickets, any other sub-page to the screen named in its `up`.
  */
 export function upTarget(): { href: string; menu: string | null } | null {
+  // a note or a decision opened here goes up to its own screen, not to Tickets
+  const home = route.view === 'item' && route.id ? homeOf(route.id) : null;
+  if (home) return { href: hrefFor(home.view), menu: null };
   const up = upOf(route.view);
   if (!up) return null;
   // Categories is reached from Tickets and goes back up to it
@@ -403,4 +413,30 @@ export function linkClick(e: MouseEvent, view: ViewId, sheet: string | null = nu
   navigate(view, sheet, id);
 }
 
+/**
+ * One handler for every link to a screen of ours that has none of its own
+ * (Work's rows, a board card, a link in a text): it opens in place, so the
+ * step is numbered (Back returns to this screen) and nothing reloads, also
+ * offline. It runs after the link's own handlers and leaves alone what they
+ * took. Left to the browser: new tabs and downloads, fragments, the same path
+ * (a screen may read its address only once), the session-less screens and the
+ * approval page (it must be a document of its own), and a page that objects to
+ * being left (the browser then asks).
+ */
+function appLink(e: MouseEvent) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+  if (!(a instanceof HTMLAnchorElement) || a.hasAttribute('download') || (a.target && a.target !== '_self')) return;
+  if (a.origin !== location.origin || a.hash || a.pathname === location.pathname) return;
+  const to = viewOf(a.pathname);
+  if (!to || isOpenView(to) || isApprovePath(a.pathname) || isApprovePath(LOADED_PATH)) return;
+  // a ticket beside its list: the list stays mounted and would not read a new query
+  if (to === 'views' && route.view === 'item') return;
+  if (!dispatchEvent(new Event('beforeunload', { cancelable: true }))) return;
+  e.preventDefault();
+  push(null, a.pathname + a.search);
+  sync();
+}
+
 addEventListener('popstate', sync);
+addEventListener('click', appLink);

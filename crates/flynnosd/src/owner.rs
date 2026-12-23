@@ -32,9 +32,13 @@ use crate::store::MCP_RUN_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::portal_session::{LinkKind, OwnerPath, PortalError};
 use flynnos_items::ids::display;
+use flynnos_items::model::{ItemState, View};
+use flynnos_items::plan::parse_id;
+use flynnos_items::schema::Schema;
 use flynnos_items::store::{OsRng, Rng};
 use flynnos_platform::Shutdown;
 use flynnos_portal_api::{AuthError, PortalAuth};
+use flynnos_records::kinds::{INSTRUCTION, RULE};
 use flynnos_tron::interim::{ApplyErr, Done};
 use flynnos_tron::{OwnerProof, OwnerVerifier, Principal, Tron};
 use serde_json::{Value, json};
@@ -246,7 +250,10 @@ fn respond(
         let schema = tron.reader().schema().clone();
         return tron
             .reader()
-            .read(|v, _| flynnos_mcp::skills::show_procedure(v, &*schema, blobs, id, path))
+            .read(|v, _| match text_record(v, &*schema, id) {
+                Some(it) => Ok(show_record(it)),
+                None => flynnos_mcp::skills::show_procedure(v, &*schema, blobs, id, path),
+            })
             .map(|shown| json!({"ok": true, "show": shown}))
             .map_err(|m| refuse("not_found", m));
     }
@@ -254,6 +261,19 @@ fn respond(
         .get("ops")
         .filter(|o| o.is_array())
         .ok_or_else(|| refuse("invalid_argument", "the request needs an `ops` list"))?;
+    let schema = tron.reader().schema().clone();
+    if let Some(id) = tron
+        .reader()
+        .read(|v, _| unpinned_confirm(v, &*schema, ops))
+    {
+        return Err(refuse(
+            "invalid_argument",
+            format!(
+                "{id} is confirmed with the version you read: run `owner show {id}`, then \
+                 `owner confirm {id} v:N` (in an ops file, set expected_version)"
+            ),
+        ));
+    }
     let mut tag = [0u8; 8];
     OsRng.fill(&mut tag);
     let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
@@ -526,6 +546,92 @@ fn grants_text(grants: &[Value]) -> String {
     out
 }
 
+/// The live rule or instruction `id` names: the records whose text the
+/// owner's confirm makes binding, with no digest of their own to name.
+fn text_record<'v>(v: &'v View, schema: &dyn Schema, id: &str) -> Option<&'v ItemState> {
+    let n = parse_id(schema, id).ok()?;
+    v.items
+        .get(&n)
+        .filter(|it| !it.voided && [RULE, INSTRUCTION].contains(&it.kind.as_str()))
+}
+
+/// The first rule or instruction a `confirm` op names without saying which
+/// version the owner read: it would confirm whatever is there by now.
+fn unpinned_confirm(v: &View, schema: &dyn Schema, ops: &Value) -> Option<String> {
+    ops.as_array()?
+        .iter()
+        .filter(|op| op["op"] == "confirm" && op["expected_version"].is_null())
+        .find_map(|op| text_record(v, schema, op["id"].as_str()?).map(|it| display(it.id)))
+}
+
+/// What `owner show` answers for a rule or instruction.
+fn show_record(it: &ItemState) -> Value {
+    let fields: serde_json::Map<String, Value> = RECORD_FIELDS
+        .iter()
+        .filter_map(|f| Some(((*f).to_owned(), it.fields.get(*f)?.clone())))
+        .collect();
+    let state = it
+        .fields
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("proposed");
+    // an edit of a confirmed record puts it back to proposed; the hash of
+    // the earlier yes stays on it
+    let changed = state == "proposed" && it.fields.contains_key("confirmed_hash");
+    json!({"record": it.kind, "id": display(it.id), "v": format!("v:{}", it.version),
+        "state": state, "changed_since_confirmed": changed, "fields": fields})
+}
+
+/// The fields of a rule or an instruction the owner reads before he confirms.
+const RECORD_FIELDS: &[&str] = &[
+    "file",
+    "code",
+    "strength",
+    "scope",
+    "decisions",
+    "goes_live",
+    "text",
+    "md",
+];
+
+/// [`show_text`] for a rule or an instruction: every field in full, hidden
+/// characters written out.
+fn record_text(s: &Value) -> String {
+    use flynnos_records::procedure::visible;
+    let mut hidden = false;
+    let mut shown = |v: &Value| -> String {
+        let raw = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+        let mut out = String::new();
+        for line in raw.split('\n') {
+            let (l, any) = visible(line);
+            hidden |= any;
+            out.push_str("\n  ");
+            out.push_str(&l);
+        }
+        out
+    };
+    let word = |k: &str| clean(s[k].as_str().unwrap_or("-"));
+    let (id, v, state) = (word("id"), word("v"), word("state"));
+    let mut o = format!("{id} {v} ({state}): {}\n", word("record"));
+    for f in RECORD_FIELDS {
+        if let Some(x) = s["fields"].get(*f) {
+            o.push_str(&format!("{f}:{}\n", shown(x)));
+        }
+    }
+    if s["changed_since_confirmed"] == json!(true) {
+        o.push_str("!!! changed since confirmed: your earlier yes does not cover this !!!\n");
+    }
+    if hidden {
+        o.push_str("!!! hidden characters are shown as <U+XXXX>: do not confirm this !!!\n");
+    }
+    if state == "proposed" {
+        o.push_str(&format!(
+            "to confirm exactly this: sudo flynnosd owner confirm {id} {v}\n"
+        ));
+    }
+    o
+}
+
 // ---------------------------------------------------------------- client
 
 /// `flynnosd owner …`.
@@ -606,8 +712,19 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
         }
         OwnerCmd::Confirm { id, digest } => {
             let mut op = json!({"op": "confirm", "id": id});
-            if let Some(d) = digest {
-                op["digest"] = json!(d);
+            match digest {
+                // a rule or instruction: the version `owner show` printed
+                Some(d) if d.starts_with("v:") => op["expected_version"] = json!(d),
+                Some(d) => op["digest"] = json!(d),
+                None => {
+                    let req = json!({"v": 1, "show": id});
+                    let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
+                    if reply["show"]["record"].is_string() {
+                        print!("{}", show_text(&reply["show"]));
+                        println!("nothing was confirmed: read it, then run the line above");
+                        return Ok(1);
+                    }
+                }
             }
             json!([op])
         }
@@ -741,6 +858,9 @@ fn sudo_home_for(macos: bool, root: bool, var: &dyn Fn(&str) -> Option<String>) 
 /// and anything that needs the owner's eye gets a `!!!` line.
 pub fn show_text(s: &Value) -> String {
     use flynnos_records::procedure::visible;
+    if s["record"].is_string() {
+        return record_text(s);
+    }
     let hidden = std::cell::Cell::new(false);
     let t = |v: &Value| -> String {
         let raw = match v {

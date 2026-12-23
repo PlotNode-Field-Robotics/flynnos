@@ -14,7 +14,7 @@ All screens lists every place in FlynnOS in one page, so you can reach a screen 
 ## What you can do
 
 - **Open it.** Choose All screens under More in the side menu, or use the shortcut `g i`.
-- **Go to a screen.** Each row is a button with the screen's name and one line on what it is. The rows follow the order of the screen files: Home, Search, Capture, Notes, Assets, Settings, Profile, Security, Recent changes, Work, Decisions, Checkpoints and open loops, GitHub, Help, Review, Tickets, Codex and Categories. The list is built from the screen files, so a new screen shows up by itself. Screens that are not a place to land, such as sign-in or a single item, are left out. The ticket list opens as Tickets and Codex, never as a plain row.
+- **Go to a screen.** Each row is a button with the screen's name and one line on what it is. The rows follow the order of the screen files: Home, Search, Capture, Notes, Assets, Settings, Profile, Security, Recent changes, Work, Decisions, Checkpoints and open loops, GitHub, Help, Review, Tickets, Codex and Categories. The list is built from the screen files, so a new screen shows up by itself. Screens that are not a place to land, such as sign-in or a single item, are left out. The ticket list opens as Tickets, never as a plain Views row; Codex is its own screen.
 - **See This build.** It shows the version of this app, the newest version on the server, the server, and whether an update is ready. "Ready: reload to use it" means a newer one waits.
 - **Read Install on a device.** On an iPhone, open the page in Safari, tap Share, then Add to Home Screen. On Chrome use the install icon in the address bar. Once installed, the shell opens without a network, but data still needs the server.
 

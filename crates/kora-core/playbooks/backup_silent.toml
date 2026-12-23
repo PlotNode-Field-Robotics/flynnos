@@ -2,6 +2,7 @@
 [playbook.backup_silent]
 match     = { source = "metrics", unit = "*backup*", fields = { detector = "silence" } }
 severity  = "high"
+incident  = "group by subject for 1d"
 explain   = "The backup ({unit}) has gone quiet: {message}"
 remedy    = ["record:backup_silent"]
 expect    = "Flynn checks the backup"

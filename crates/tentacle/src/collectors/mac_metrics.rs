@@ -10,8 +10,9 @@
 //!
 //! Every event carries `os = "macos"`. The system sample has `sample =
 //! "metrics"`, like the Linux one, so Kora's trends read both. Problems
-//! (memory pressure, a full disk, a thermal limit) are reported when they
-//! start and reminded every 6 hours. Every parser is a plain function, so
+//! (memory pressure, a thermal limit) are reported when they start and
+//! reminded every 6 hours; a full disk is judged from the samples by the
+//! pipeline ([`crate::conditions`]). Every parser is a plain function, so
 //! it is tested on Linux.
 
 use std::collections::BTreeMap;
@@ -278,20 +279,16 @@ pub struct Readings {
 pub struct MacMetrics {
     interval: Duration,
     mounts: Vec<String>,
-    disk_warn_pct: f64,
-    disk_edges: BTreeMap<String, Edge>,
     pressure_edge: Edge,
     therm_edge: Edge,
 }
 
 impl MacMetrics {
     /// A poller over `mounts`.
-    pub fn new(interval: Duration, mounts: Vec<String>, disk_warn_pct: f64) -> MacMetrics {
+    pub fn new(interval: Duration, mounts: Vec<String>) -> MacMetrics {
         MacMetrics {
             interval,
             mounts,
-            disk_warn_pct,
-            disk_edges: BTreeMap::new(),
             pressure_edge: Edge::default(),
             therm_edge: Edge::default(),
         }
@@ -351,43 +348,26 @@ impl MacMetrics {
                 mac(Severity::Notice, "thermal limit lifted".into()).with_field("check", "thermal"),
             );
         }
+        // `/` is the sealed, read-only system volume and shares its space
+        // with the data volume: only the data volume is judged.
+        let data = "/System/Volumes/Data";
+        let has_data = disks.iter().any(|(m, st)| m == data && st.total > 0);
         for (mount, st) in disks {
             if st.total == 0 {
                 continue;
             }
             let used = st.total.saturating_sub(st.free) as f64;
             let used_pct = pct(used, used + st.avail as f64);
-            out.push(
-                mac(Severity::Info, format!("disk sample {mount}"))
-                    .with_field("sample", "disk")
-                    .with_field("mount", cut(mount, 200))
-                    .with_field("used_pct", used_pct.to_string())
-                    .with_field("free_bytes", st.avail.to_string())
-                    .with_field("inodes_free", st.inodes_free.to_string()),
-            );
-            let edge = self.disk_edges.entry(mount.clone()).or_default();
-            if used_pct >= self.disk_warn_pct {
-                if edge.bad(now_ms, REMIND_MS) {
-                    let sev = if used_pct >= 98.0 {
-                        Severity::Error
-                    } else {
-                        Severity::Warning
-                    };
-                    out.push(
-                        mac(sev, format!("disk {mount} is {used_pct}% full"))
-                            .with_field("mount", cut(mount, 200))
-                            .with_field("used_pct", used_pct.to_string()),
-                    );
-                }
-            } else if edge.good() {
-                out.push(
-                    mac(
-                        Severity::Notice,
-                        format!("disk {mount} is back under {}% full", self.disk_warn_pct),
-                    )
-                    .with_field("mount", cut(mount, 200)),
-                );
+            let mut e = mac(Severity::Info, format!("disk sample {mount}"))
+                .with_field("sample", "disk")
+                .with_field("mount", cut(mount, 200))
+                .with_field("used_pct", used_pct.to_string())
+                .with_field("free_bytes", st.avail.to_string())
+                .with_field("inodes_free", st.inodes_free.to_string());
+            if mount == "/" && has_data {
+                e = e.with_field("shared_with", data);
             }
+            out.push(e);
         }
     }
 }

@@ -384,14 +384,6 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-exam command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_channel::COMMANDS {
-        v.push(Item::new(
-            "cli",
-            (*name).to_string(),
-            (*synopsis).to_string(),
-            format!("flynnos-channel command: {synopsis} | {help}"),
-        ));
-    }
     for (name, synopsis, help) in flynnos_copy::COMMANDS
         .iter()
         .chain(flynnos_copy::pin::COMMANDS)
@@ -619,12 +611,6 @@ fn config(v: &mut Vec<Item>) {
     }
     for (k, what) in flynnos_config::gem::KEYS {
         add("flynnos", (*k).to_string(), what);
-    }
-    for (k, what) in portal_live::config::CONNECTOR_KEYS {
-        add("flynnos", format!("connectors.arcade.{k}"), what);
-    }
-    for (k, what) in portal_live::config::TERMINAL_KEYS {
-        add("flynnos", format!("portal.terminal.{k}"), what);
     }
     // the flynnos-periscope service's own config file (`[webhook]`, FT-181)
     for (k, what) in flynnos_periscope::WEBHOOK_KEYS {

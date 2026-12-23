@@ -22,7 +22,7 @@ use crate::pipeline::{Out, Pipeline, PipelineState, Settings};
 use crate::push::{self, Gate, Https};
 use crate::sdnotify::Notify;
 use crate::spool::{Kind, Spool};
-use crate::util::{Edge, now_ms, uptime_s, write_atomic};
+use crate::util::{Edge, due, now_ms, uptime_s, write_atomic};
 
 /// How the Tentacle was started.
 pub struct Options {
@@ -173,6 +173,16 @@ impl Sinks {
         }
     }
 
+    fn parked_and_held(&self) -> (u64, u64) {
+        match self {
+            Sinks::Live { spool, .. } => spool
+                .lock()
+                .map(|s| (s.parked().count() as u64, s.held_shapes().len() as u64))
+                .unwrap_or((0, 0)),
+            Sinks::File(_) => (0, 0),
+        }
+    }
+
     fn dropped_hard(&self) -> u64 {
         match self {
             Sinks::Live { spool, .. } => spool.lock().map(|s| s.dropped_hard).unwrap_or(0),
@@ -315,7 +325,6 @@ fn build_collectors(
                 cfg.sys_root.clone(),
                 secs(c.metrics.interval_s, 60),
                 Duration::from_secs(c.metrics.disk_sample_s),
-                c.metrics.disk_warn_pct,
                 c.metrics.temp_warn_c,
             ))),
             c.metrics.max_events_per_min,
@@ -409,7 +418,6 @@ fn build_collectors(
             Box::new(Polled(collectors::mac_metrics::MacMetrics::new(
                 secs(c.mac_metrics.interval_s, 60),
                 c.mac_metrics.mounts.clone(),
-                c.mac_metrics.disk_warn_pct,
             ))),
             c.mac_metrics.max_events_per_min,
         ));
@@ -500,11 +508,18 @@ fn spawn_pusher(
                             handle_order(&ctx, order, &spool);
                         }
                     }
-                    push::Step::Retry(why) | push::Step::Dropped(why) => {
+                    push::Step::Retry(why) | push::Step::Dropped(why) | push::Step::Parked(why) => {
                         if let Some(line) = plog.failed(now, &why) {
                             log(&line);
                         }
                         set_push_state(&states, false, Some(why));
+                    }
+                    // Each wait is long, so each one gets its line.
+                    push::Step::ProbeRefused(why) => log(&why),
+                    push::Step::Heartbeat { orders } => {
+                        for order in orders.iter().take(16) {
+                            handle_order(&ctx, order, &spool);
+                        }
                     }
                     push::Step::Refused(state) => {
                         let why = format!("Kora does not take this device yet ({state})");
@@ -659,6 +674,11 @@ pub fn run(opts: Options) -> Result<(), String> {
         warmup_ms: i64::try_from(cfg.pipeline.new_template_warmup_s.saturating_mul(1000))
             .unwrap_or(i64::MAX),
         trend_threshold: cfg.pipeline.trend_threshold_pct,
+        disk_full_pct: if cfg.platform == crate::config::Platform::Macos {
+            cfg.collectors.mac_metrics.disk_warn_pct
+        } else {
+            cfg.collectors.metrics.disk_warn_pct
+        },
         trend_horizon_ms: i64::try_from(cfg.pipeline.trend_horizon_h.saturating_mul(3_600_000))
             .unwrap_or(i64::MAX),
         // Every event from a Mac says so (FT-832 item 4).
@@ -854,12 +874,16 @@ pub fn run(opts: Options) -> Result<(), String> {
         lp.drain(&rx, &mut pipeline, &mut sinks);
         let now = now_ms();
         if let Some(every) = notify.watchdog_every()
-            && now - lp.last_watchdog_ms >= i64::try_from(every.as_millis()).unwrap_or(10_000)
+            && due(
+                now,
+                lp.last_watchdog_ms,
+                i64::try_from(every.as_millis()).unwrap_or(10_000),
+            )
         {
             notify.watchdog();
             lp.last_watchdog_ms = now;
         }
-        if now - lp.last_tick_ms >= 1000 {
+        if due(now, lp.last_tick_ms, 1000) {
             lp.last_tick_ms = now;
             for o in pipeline.tick(now) {
                 sinks.put(&o);
@@ -870,10 +894,11 @@ pub fn run(opts: Options) -> Result<(), String> {
                 }
             }
         }
-        if now - lp.last_hb_ms >= lp.hb_every_ms {
+        if due(now, lp.last_hb_ms, lp.hb_every_ms) {
             lp.last_hb_ms = now;
             lp.hb_seq += 1;
             let (depth, dropped, _) = sinks.spool_stats();
+            let (parked, held) = sinks.parked_and_held();
             let hb = Heartbeat {
                 v: HEARTBEAT_V,
                 device: cfg.device.clone(),
@@ -884,6 +909,8 @@ pub fn run(opts: Options) -> Result<(), String> {
                 uptime_s: uptime_s(&proc_root).map_or(0, |u| u as u64),
                 spool_depth: depth,
                 spool_dropped: dropped,
+                parked,
+                held,
                 collectors: states.lock().map(|m| m.clone()).unwrap_or_default(),
                 units: unit_reporter.as_mut().and_then(|r| r.report(now)),
             };
@@ -893,12 +920,12 @@ pub fn run(opts: Options) -> Result<(), String> {
                 pipeline.stats.events_in, pipeline.stats.would_haves
             ));
         }
-        if !out_mode && lp.cursors_dirty && now - lp.last_cursor_save_ms >= 5000 {
+        if !out_mode && lp.cursors_dirty && due(now, lp.last_cursor_save_ms, 5000) {
             lp.save_cursors(&state_dir);
             lp.last_cursor_save_ms = now;
             sinks.sync();
         }
-        if !out_mode && now - lp.last_state_save_ms >= 300_000 {
+        if !out_mode && (pipeline.take_unsaved() || due(now, lp.last_state_save_ms, 300_000)) {
             save_state(&pipeline, &state_file, &mut lp.last_state_hash);
             lp.last_state_save_ms = now;
         }

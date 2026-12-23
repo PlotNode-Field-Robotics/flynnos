@@ -25,6 +25,115 @@ use crate::util::run_cmd;
 /// A list of units and when it was made, unix ms.
 type Listed = (BTreeSet<String>, i64);
 
+/// One timer as `systemctl show` gives it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimerState {
+    /// The timer unit.
+    pub unit: String,
+    /// The unit it starts.
+    pub starts: String,
+    /// When it last started it, unix ms, when systemd says.
+    pub last_run_ms: Option<i64>,
+    /// Enabled: it is meant to keep firing, whether or not it is running
+    /// now. A disabled, masked, missing or one-off (transient) timer is not.
+    pub watched: bool,
+    /// Active: a stopped or failed timer is not.
+    pub running: bool,
+}
+
+impl TimerState {
+    /// The unit a silence report names: the timer, except a backup whose
+    /// timer does not say so (then the job it starts, so the backup
+    /// playbook sees it).
+    pub fn report_as(&self) -> String {
+        if !self.unit.contains("backup") && self.starts.contains("backup") {
+            self.starts.clone()
+        } else {
+            self.unit.clone()
+        }
+    }
+}
+
+/// Days from 1970-01-01 to a date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `Tue 2026-12-22 03:00:00 UTC` (systemctl run with `TZ=UTC`) to unix ms.
+/// Anything else (`n/a`, empty, another zone) is `None`.
+pub fn parse_utc_stamp(s: &str) -> Option<i64> {
+    let mut it = s.split_whitespace();
+    let (_, date, time, zone) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    if zone != "UTC" {
+        return None;
+    }
+    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.split(':').map(|x| x.parse::<i64>().ok());
+    let (h, min, sec) = (t.next()??, t.next()??, t.next()??);
+    if !(1970..3000).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((days_from_civil(y, m, day) * 86_400 + h * 3600 + min * 60 + sec) * 1000)
+}
+
+/// Parse `systemctl show -p Id,ActiveState,UnitFileState,Unit,LastTriggerUSec`
+/// for timers: blocks of `Key=value` lines separated by blank lines.
+pub fn parse_timers(text: &str) -> Vec<TimerState> {
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        let get = |key: &str| {
+            block
+                .lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+                .unwrap_or("")
+        };
+        let unit = get("Id");
+        if !unit.ends_with(".timer") || !unit_name_ok(unit) {
+            continue;
+        }
+        let enabled = matches!(
+            get("UnitFileState"),
+            "enabled"
+                | "enabled-runtime"
+                | "static"
+                | "generated"
+                | "indirect"
+                | "linked"
+                | "alias"
+        );
+        let active = get("ActiveState");
+        out.push(TimerState {
+            unit: unit.to_string(),
+            starts: get("Unit").to_string(),
+            last_run_ms: parse_utc_stamp(get("LastTriggerUSec")),
+            // a stopped or failed timer is still watched: that is a job
+            // that stopped
+            watched: enabled,
+            running: active == "active",
+        });
+    }
+    out
+}
+
+/// How often the timers are looked at.
+const TIMER_LOOK_MS: i64 = 5 * 60 * 1000;
+/// `systemctl show` for the timers takes about 0.1 s; one that takes this
+/// long has failed, and must not hold the collector.
+const TIMER_TIMEOUT: Duration = Duration::from_secs(10);
+/// After this many failures in a row it is reported, and tried less often.
+const TIMER_FAILS_SAID: u32 = 3;
+/// How often it is then tried.
+const TIMER_RETRY_MS: i64 = 60 * 60 * 1000;
+
+/// A look at the timers and when it was made, unix ms.
+type TimerLook = (i64, Vec<TimerState>);
+
 /// The units loaded on this device, as the last poll saw them (FT-1354).
 /// The systemd collector fills it; the pipeline reads it for every plan, so
 /// no `systemctl` call is made per event. It goes stale: a list older than
@@ -34,6 +143,10 @@ type Listed = (BTreeSet<String>, i64);
 pub struct UnitInventory {
     inner: Arc<Mutex<Option<Listed>>>,
     max_age_ms: i64,
+    /// The last look at the timers, for the job-silence check (FT-1562).
+    timers: Arc<Mutex<Option<TimerLook>>>,
+    /// Whether reading the timers keeps failing; `None` until known.
+    unread: Arc<Mutex<Option<bool>>>,
 }
 
 impl UnitInventory {
@@ -42,7 +155,35 @@ impl UnitInventory {
         UnitInventory {
             inner: Arc::new(Mutex::new(None)),
             max_age_ms,
+            timers: Arc::default(),
+            unread: Arc::default(),
         }
+    }
+
+    /// Replace the timers (a look made at `at_ms`).
+    pub fn set_timers(&self, timers: Vec<TimerState>, at_ms: i64) {
+        if let Ok(mut g) = self.timers.lock() {
+            *g = Some((at_ms, timers));
+        }
+        self.set_unread(false);
+    }
+
+    /// Record whether reading the timers keeps failing.
+    pub fn set_unread(&self, unread: bool) {
+        if let Ok(mut g) = self.unread.lock() {
+            *g = Some(unread);
+        }
+    }
+
+    /// Whether reading the timers keeps failing, when known.
+    pub fn timers_unread(&self) -> Option<bool> {
+        self.unread.lock().ok().and_then(|g| *g)
+    }
+
+    /// The last look at the timers, if one was made after `after_ms`.
+    pub fn timers_since(&self, after_ms: i64) -> Option<(i64, Vec<TimerState>)> {
+        let g = self.timers.lock().ok()?;
+        g.as_ref().filter(|(at, _)| *at != after_ms).cloned()
     }
 
     /// Replace the list (a poll that listed these units at `at_ms`).
@@ -273,6 +414,12 @@ pub struct Systemd {
     /// Polls in a row that timed out.
     slow_in_a_row: u32,
     inventory: Option<UnitInventory>,
+    timers_looked_ms: i64,
+    /// Looks at the timers that failed in a row.
+    timers_failed: u32,
+    /// The enabled timers of the last good look: asked about again even
+    /// when `list-units` no longer lists a stopped one.
+    known_timers: BTreeSet<String>,
 }
 
 impl Systemd {
@@ -286,11 +433,14 @@ impl Systemd {
             tracker: Tracker::new(),
             slow_in_a_row: 0,
             inventory: None,
+            timers_looked_ms: 0,
+            timers_failed: 0,
+            known_timers: BTreeSet::new(),
         }
     }
 
     /// One look at systemd: the units' states, or why not.
-    fn look(&self, now_ms: i64) -> Result<Vec<UnitState>, String> {
+    fn look(&mut self, now_ms: i64) -> Result<Vec<UnitState>, String> {
         // One listing serves both: the services to watch and, for the
         // planner, every unit a restart could name (FT-1354). A unit that
         // failed and is no longer loaded is not in it.
@@ -319,6 +469,7 @@ impl Systemd {
         if let Some(inv) = &self.inventory {
             inv.set(all.iter().cloned().collect(), now_ms);
         }
+        self.look_at_timers(now_ms, &all);
         let units: Vec<String> = all
             .into_iter()
             .filter(|u| u.ends_with(".service"))
@@ -337,6 +488,64 @@ impl Systemd {
             states.extend(parse_show(&String::from_utf8_lossy(&o.stdout)));
         }
         Ok(states)
+    }
+
+    /// Every few minutes, when each timer last fired. A call that keeps
+    /// failing is noted in the inventory (the pipeline reports it), shown as
+    /// a degraded collector, and tried only hourly: until it works no
+    /// stopped job can be noticed.
+    fn look_at_timers(&mut self, now_ms: i64, all: &[String]) {
+        let Some(inv) = self.inventory.clone() else {
+            return;
+        };
+        let every = if self.timers_failed >= TIMER_FAILS_SAID {
+            TIMER_RETRY_MS
+        } else {
+            TIMER_LOOK_MS
+        };
+        if now_ms >= self.timers_looked_ms && now_ms - self.timers_looked_ms < every {
+            return;
+        }
+        self.timers_looked_ms = now_ms;
+        let mut names = self.known_timers.clone();
+        names.extend(all.iter().filter(|u| u.ends_with(".timer")).cloned());
+        let timers = if names.is_empty() {
+            Some(Vec::new())
+        } else {
+            // UTC so the times can be read without knowing the zone
+            let mut argv: Vec<String> = [
+                "/usr/bin/env",
+                "TZ=UTC",
+                self.systemctl.as_str(),
+                "show",
+                "--no-pager",
+                "--property=Id,ActiveState,UnitFileState,Unit,LastTriggerUSec",
+                "--",
+            ]
+            .map(String::from)
+            .to_vec();
+            argv.extend(names);
+            match run_cmd(&argv, TIMER_TIMEOUT) {
+                Ok(o) if o.code == Some(0) => {
+                    Some(parse_timers(&String::from_utf8_lossy(&o.stdout)))
+                }
+                _ => None,
+            }
+        };
+        let Some(timers) = timers else {
+            self.timers_failed = self.timers_failed.saturating_add(1);
+            if self.timers_failed >= TIMER_FAILS_SAID {
+                inv.set_unread(true);
+            }
+            return;
+        };
+        self.timers_failed = 0;
+        self.known_timers = timers
+            .iter()
+            .filter(|t| t.watched)
+            .map(|t| t.unit.clone())
+            .collect();
+        inv.set_timers(timers, now_ms);
     }
 
     /// Account for one poll's outcome: a call that timed out is counted
@@ -409,12 +618,16 @@ impl Poll for Systemd {
     }
 
     fn degraded(&self) -> Option<String> {
-        (self.slow_in_a_row > 0).then(|| {
+        let slow = (self.slow_in_a_row > 0).then(|| {
             format!(
                 "slow: systemctl timed out on {} poll(s) in a row",
                 self.slow_in_a_row
             )
-        })
+        });
+        let timers = (self.timers_failed >= TIMER_FAILS_SAID)
+            .then(|| "cannot read the timers: stopped jobs are not noticed".to_string());
+        let why: Vec<String> = slow.into_iter().chain(timers).collect();
+        (!why.is_empty()).then(|| why.join("; "))
     }
 
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {

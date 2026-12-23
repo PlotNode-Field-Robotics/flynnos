@@ -1,45 +1,15 @@
 ---
 id: helpers
 kind: command
-summary: Small helper programs: the Claude Code channel, the cold-start exam, the Portal drift check and the skill check
+summary: Small helper programs: the cold-start exam, the Portal drift check and the skill check
 spec_hash: 0090d6be0de31a8b
 ---
 
 # helpers
 
-These are four small programs that sit beside FlynnOS. None of them changes your data. Two run on your own computer and talk to FlynnOS: `flynnos-channel` pushes short notices into a Claude Code session, and `flynnos-exam` tests that a fresh Claude session can find its feet. Two are checks you run in the FlynnOS code folder: `portal-drift` and `skill-check`. CI runs both of those for you, so you mostly meet them when a pull request fails.
+These are three small programs that sit beside FlynnOS. None of them changes your data. One runs on your own computer and talks to FlynnOS: `flynnos-exam` tests that a fresh Claude session can find its feet. Two are checks you run in the FlynnOS code folder: `portal-drift` and `skill-check`. CI runs both of those for you, so you mostly meet them when a pull request fails.
 
 ## Commands
-
-### flynnos-channel
-<!-- gem: cli/flynnos-channel | de4bc555c1a7deee -->
-
-Use: `flynnos-channel run --config FILE`
-
-Starts a Claude Code channel: a helper that Claude Code runs next to a session and that pushes short notices into it, so Claude does not have to ask "where are we?".
-
-Changes: nothing in FlynnOS. It only reads. It sends two kinds of notice, each one plain line: CI turned red on main (and one when it recovers), and a retraction that needs an answer, which means something the session was shown has since changed, so call `brief` and reconcile. A lost notice costs nothing, because the next `brief` shows the same.
-
-You do not type this. Claude Code starts it from the project's `.mcp.json`, and you start the session with the development flag, in an interactive session (it is ignored with `-p`). Channels are a research preview in Claude Code, and a session or organization that has channels off drops the notices without an error.
-
-```
-claude --dangerously-load-development-channels server:flynnos-channel
-```
-
-```json
-{"mcpServers": {"flynnos-channel": {"command": "flynnos-channel",
-  "args": ["run", "--config", "/path/to/channel.json"]}}}
-```
-
-The config is a JSON file on your own computer, never in a repository. `door` is the command that opens a read-only door to FlynnOS with its own key. `interval_s` is how often it looks, from 5 to 3600 seconds, default 30.
-
-```json
-{"door": ["/usr/bin/ssh", "-T", "flynnos-channel-host"], "interval_s": 30}
-```
-
-It can call only `brief`, `find`, `get` and `history`; any other tool is refused inside the program before it is sent. It also drops the `reconcile` argument from every `brief`, because that is how a `brief` acknowledges a retraction. That is a check inside the program, not a lock: also give the door's key read-only rights on the FlynnOS side. Text that came from GitHub is cleaned before it goes into a notice, and cut to 120 characters. It listens to nothing from the session.
-
-Without exactly `run --config FILE`, or with a config that is not readable JSON or has no `door`, it prints one line and exits 2. If the door drops it is opened again on the next round, and `flynnos-channel: door-error` goes to the error output so a dead door can be told from no news. Retractions are worked out for this program's own door session, so a notice says what changed since the channel last looked, not since your Claude session last looked. If `brief` has no GitHub state, CI is treated as unknown: no "recovered" notice is sent.
 
 ### flynnos-exam run
 <!-- gem: cli/flynnos-exam run | 17200ce4980ff3cd -->
@@ -119,7 +89,7 @@ portal-drift schema --write
 
 Use: `skill-check [--root DIR] [PATH...]`
 
-Checks skill folders (a folder with a `SKILL.md`; a runbook is one) against the Agent Skills format and FlynnOS's own rules, so a bad draft fails in CI before anyone confirms it.
+Checks skill folders (a folder with a `SKILL.md`; a runbook is one) against the Agent Skills format and FlynnOS's own rules, so a bad draft fails in CI before anyone confirms it. A run with no path that finds no skill folder at all fails (exit 2), so a wrong `--root` is not a pass.
 
 Changes: nothing, it only reads. It makes nothing live: a procedure only goes live when you confirm it.
 
@@ -141,4 +111,3 @@ skill-check --root /path/to/checkout
 ## See also
 
 - [flynnosd owner](../command/flynnosd_owner.md): where you confirm a procedure after it passes
-- [brief](../mcp-tool/brief.md): the tool every notice from the channel sends you to

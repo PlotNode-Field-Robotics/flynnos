@@ -601,6 +601,25 @@ impl View {
         }
     }
 
+    /// Every item under `id`, at any depth, each once and never `id` itself.
+    /// It ends on a ledger that holds a parent loop too (FT-1583).
+    pub fn descendants(&self, id: u64) -> Vec<u64> {
+        let mut seen = BTreeSet::from([id]);
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(x) = stack.pop() {
+            if x != id {
+                out.push(x);
+            }
+            for c in self.children.get(&x).into_iter().flatten() {
+                if seen.insert(*c) {
+                    stack.push(*c);
+                }
+            }
+        }
+        out
+    }
+
     /// The next number of `prefix` (1 for a prefix with no items yet).
     pub fn next_number(&self, prefix: &str) -> u64 {
         crate::ids::prefix_code(prefix)

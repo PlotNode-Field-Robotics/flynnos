@@ -99,12 +99,27 @@
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     done = null;
+    // opened from the tiles: that step is where closing goes back to
+    if (!openId) listStep = route.n;
     navigateHref(href(id), 'devices');
+  }
+
+  /** The history step that showed the tiles with nothing open, once a tile was pressed here. */
+  let listStep: number | null = null;
+
+  /**
+   * Back to the tiles. Going back in history (not a new step) keeps the
+   * browser's Back from reopening the device just closed. An address opened
+   * straight on a device has no such step behind it.
+   */
+  function closeDevice() {
+    if (listStep !== null && route.n > listStep) history.go(listStep - route.n);
+    else navigateHref('/devices', 'devices');
   }
 
   function back(e: MouseEvent) {
     e.preventDefault();
-    navigateHref('/devices', 'devices');
+    closeDevice();
   }
 
   type How = { word: string; key: 'up' | 'off' | 'checking' | 'unknown' };
@@ -217,9 +232,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape' && open && !e.defaultPrevented) {
-      navigateHref('/devices', 'devices');
-    }
+    if (e.key === 'Escape' && open && !e.defaultPrevented) closeDevice();
   }
 
   const label = (d: Device) => (d.state === 'waiting' ? d.says_about_itself.name || d.id : d.name);

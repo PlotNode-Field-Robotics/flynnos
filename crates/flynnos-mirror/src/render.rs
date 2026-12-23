@@ -181,7 +181,7 @@ pub struct QuestionRecord {
     pub id: String,
     pub title: String,
     pub answered: bool,
-    /// The question text. Must not contain a line starting with `## `.
+    /// The question text (any Markdown: see [`render_questions`]).
     pub body: String,
     /// The answer, when answered.
     pub answer: Option<String>,
@@ -190,7 +190,9 @@ pub struct QuestionRecord {
 /// Render `docs/questions.md`: a fixed title, then one section per question:
 /// `## FT-123: title`, a `Status:` line, a blank line, the body, and for an
 /// answered one `Answer:` plus the answer. This file's format is the copy's
-/// own (new in Stage 3); `parse_questions` reads it back.
+/// own (new in Stage 3); `parse_questions` reads it back. A line of the body
+/// or answer that would read as one of those markers (`## ...` or `Answer:`
+/// after a blank line) gets a `\` in front, which the parser takes off.
 pub fn render_questions(qs: &[QuestionRecord]) -> String {
     let mut out = String::from("# Questions\n\n");
     for q in qs {
@@ -199,14 +201,56 @@ pub fn render_questions(qs: &[QuestionRecord]) -> String {
             q.id,
             q.title,
             if q.answered { "answered" } else { "open" },
-            q.body.trim_end_matches('\n')
+            escape_markers(q.body.trim_end_matches('\n'), true)
         ));
         if let Some(a) = &q.answer {
-            out.push_str(&format!("\nAnswer:\n{}\n", a.trim_end_matches('\n')));
+            out.push_str(&format!(
+                "\nAnswer:\n{}\n",
+                escape_markers(a.trim_end_matches('\n'), false)
+            ));
         }
         out.push('\n');
     }
     out
+}
+
+/// Whether `line` is a section marker of `docs/questions.md`, or one already
+/// escaped (so a real leading `\` survives the round trip).
+fn is_marker(line: &str) -> bool {
+    let l = line.trim_start_matches('\\');
+    l.starts_with("## ") || l == "Answer:"
+}
+
+/// Run `f` over every line of `text` that follows a blank line (`first`:
+/// whether the first line does), the only places a marker counts.
+fn map_after_blank(text: &str, first: bool, f: impl Fn(&str) -> String) -> String {
+    let mut after_blank = first;
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|l| {
+            let out = if after_blank { f(l) } else { l.to_string() };
+            after_blank = l.is_empty();
+            out
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn escape_markers(text: &str, first: bool) -> String {
+    map_after_blank(text, first, |l| {
+        if is_marker(l) {
+            format!("\\{l}")
+        } else {
+            l.to_string()
+        }
+    })
+}
+
+fn unescape_markers(text: &str, first: bool) -> String {
+    map_after_blank(text, first, |l| match l.strip_prefix('\\') {
+        Some(rest) if is_marker(rest) => rest.to_string(),
+        _ => l.to_string(),
+    })
 }
 
 /// Inverse of [`render_questions`]. Returns `None` for text that is not in
@@ -218,11 +262,13 @@ pub fn parse_questions(src: &str) -> Option<Vec<QuestionRecord>> {
         return Some(out);
     }
     let rest = rest.strip_prefix("## ")?;
+    // only the last section still has its closing blank line; an empty body
+    // ends in one of its own
+    let rest = rest
+        .strip_suffix("\n\n")
+        .or_else(|| rest.strip_suffix('\n'))
+        .unwrap_or(rest);
     for sec in rest.split("\n\n## ") {
-        let sec = sec
-            .strip_suffix("\n\n")
-            .or_else(|| sec.strip_suffix('\n'))
-            .unwrap_or(sec);
         let (head, tail) = sec.split_once('\n')?;
         let (id, title) = head.split_once(": ")?;
         let tail = tail.strip_prefix("Status: ")?;
@@ -233,8 +279,8 @@ pub fn parse_questions(src: &str) -> Option<Vec<QuestionRecord>> {
             _ => return None,
         };
         let (body, answer) = match tail.split_once("\n\nAnswer:\n") {
-            Some((b, a)) => (b.to_string(), Some(a.to_string())),
-            None => (tail.to_string(), None),
+            Some((b, a)) => (unescape_markers(b, true), Some(unescape_markers(a, false))),
+            None => (unescape_markers(tail, true), None),
         };
         out.push(QuestionRecord {
             id: id.to_string(),

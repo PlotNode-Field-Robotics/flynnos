@@ -24,7 +24,7 @@ test('shows the art, tagline, checks and footer with the plain label, then goes'
   await expect(page.getByRole('status', { name: 'Loading FlynnOS' })).toBeVisible();
   await expect(screen.getByTestId('boot-art')).toContainText('███████╗██╗  ██╗');
   await expect(screen).toContainText('E N T E R   T H E   G R I D');
-  await expect(screen).toContainText('PLOTNODE FIELD ROBOTICS');
+  await expect(screen.locator('.foot')).toHaveText('tap or any key to skip');
   await expect(screen).toContainText('tap or any key to skip');
   // a held answer shows as pending, and the bar is not full
   await expect(check(page, 'digest')).toHaveAttribute('data-state', 'pending');

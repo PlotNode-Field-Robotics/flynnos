@@ -1,0 +1,12 @@
+#!/bin/sh
+# A systemctl for tests: lists one timer; its `show` fails while a file named
+# `broken` lies beside this script, and each such call is counted in `calls`.
+here=$(dirname "$0")
+case "$*" in
+list-units*) echo '[{"unit":"a.timer"}]' ;;
+*LastTriggerUSec*)
+    echo call >>"$here/calls"
+    [ -e "$here/broken" ] && exit 1
+    printf 'Id=a.timer\nActiveState=active\nUnitFileState=enabled\nUnit=a.service\n'
+    ;;
+esac

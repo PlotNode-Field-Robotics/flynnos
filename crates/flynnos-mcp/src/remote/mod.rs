@@ -50,6 +50,19 @@ pub const TOKEN_FAIL_PER_MIN: u32 = 20;
 pub const REVOKE_PER_MIN: u32 = 30;
 /// `/mcp` requests answered 401, per source address.
 pub const MCP_FAIL_PER_MIN: u32 = 30;
+/// `/authorize` refusals per source address.
+pub const AUTHORIZE_FAIL_PER_MIN: u32 = 30;
+/// Request-noise log lines per source address ([`Remote::noise`]).
+pub const NOISE_PER_MIN: u32 = 60;
+
+/// The I/O TOWER source of the security record: grants, PIN tries, locks.
+/// The service also writes its warnings and errors to its own log, so they
+/// outlive a restart.
+pub const AUDIT_SOURCE: &str = "flynnos.auth";
+/// The source of what anyone on the internet can cause (refusals, limits,
+/// consent pages). It has its own log budget, so it cannot crowd out
+/// [`AUDIT_SOURCE`].
+pub const NOISE_SOURCE: &str = "flynnos.auth.requests";
 
 /// The peer address of a connection, put on each request by [`serve`].
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +95,8 @@ struct Limits {
     token_fail: Limiter,
     revoke: Limiter,
     mcp_fail: Limiter,
+    authorize_fail: Limiter,
+    noise: Limiter,
 }
 
 /// The remote endpoints' shared state.
@@ -124,6 +139,8 @@ impl Remote {
                 token_fail: Limiter::new(TOKEN_FAIL_PER_MIN, TOKEN_FAIL_PER_MIN, 4096),
                 revoke: Limiter::new(REVOKE_PER_MIN, REVOKE_PER_MIN, 4096),
                 mcp_fail: Limiter::new(MCP_FAIL_PER_MIN, MCP_FAIL_PER_MIN, 4096),
+                authorize_fail: Limiter::new(AUTHORIZE_FAIL_PER_MIN, AUTHORIZE_FAIL_PER_MIN, 4096),
+                noise: Limiter::new(NOISE_PER_MIN, NOISE_PER_MIN, 4096),
             }),
             started: Instant::now(),
             wall,
@@ -156,8 +173,26 @@ impl Remote {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// A security event. Never for something a stranger can repeat at will:
+    /// that is [`Remote::noise`].
     fn audit(&self, level: Level, event: &str, fields: &[(&str, &str)]) {
-        self.logs.log("flynnos.auth", level, event, fields);
+        self.logs.log(AUDIT_SOURCE, level, event, fields);
+    }
+
+    /// An event anyone can cause, logged at most [`NOISE_PER_MIN`] times a
+    /// minute for `key` (a source address or a grant id).
+    fn noise(&self, key: &str, level: Level, event: &str, fields: &[(&str, &str)]) {
+        let mono = self.mono();
+        let allowed = self
+            .limits
+            .lock()
+            .expect("limits lock")
+            .noise
+            .take(key, mono)
+            .is_ok();
+        if allowed {
+            self.logs.log(NOISE_SOURCE, level, event, fields);
+        }
     }
 
     /// Grant-store I/O (file locks, fsync) never blocks a runtime worker:
@@ -219,7 +254,12 @@ impl Remote {
 // ---------------------------------------------------------------- helpers
 
 fn too_many(r: &Remote, source: &str, wait: u64) -> Response {
-    r.audit(Level::Warn, "rs.rate_limited", &[("source", source)]);
+    r.noise(
+        source,
+        Level::Warn,
+        "rs.rate_limited",
+        &[("source", source)],
+    );
     let mut resp = plain(
         StatusCode::TOO_MANY_REQUESTS,
         "too many requests; slow down",
@@ -648,7 +688,8 @@ async fn authorize(State(r): State<Arc<Remote>>, req: Request) -> Response {
     let (o, Some(view)) = opened else {
         return page::error(StatusCode::BAD_REQUEST, "this request could not be opened");
     };
-    r.audit(
+    r.noise(
+        &source,
         Level::Info,
         "consent.created",
         &[
@@ -671,12 +712,17 @@ async fn authorize(State(r): State<Arc<Remote>>, req: Request) -> Response {
 }
 
 fn authorize_error(r: &Remote, e: AuthorizeError, source: &str, client: Option<&str>) -> Response {
+    if let Some(resp) = r.over(|l| &mut l.authorize_fail, source) {
+        return resp;
+    }
+    r.count(|l| &mut l.authorize_fail, source);
     let client = client
         .map(|c| c.chars().take(200).collect::<String>())
         .unwrap_or_default();
     match e {
         AuthorizeError::Page(m) => {
-            r.audit(
+            r.noise(
+                source,
                 Level::Warn,
                 "authorize.rejected",
                 &[("client", &client), ("source", source), ("why", &m)],
@@ -684,7 +730,8 @@ fn authorize_error(r: &Remote, e: AuthorizeError, source: &str, client: Option<&
             page::error(StatusCode::BAD_REQUEST, &m)
         }
         AuthorizeError::Redirect { url, error, .. } => {
-            r.audit(
+            r.noise(
+                source,
                 Level::Info,
                 "authorize.rejected",
                 &[("client", &client), ("source", source), ("why", error)],
@@ -692,7 +739,7 @@ fn authorize_error(r: &Remote, e: AuthorizeError, source: &str, client: Option<&
             redirect(&url)
         }
         AuthorizeError::SourceBlocked => {
-            r.audit(Level::Warn, "source.blocked", &[("source", source)]);
+            r.noise(source, Level::Warn, "source.blocked", &[("source", source)]);
             page::error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many requests from here; the owner can clear this on ARCADE with `flynnosd grants unlock`",
@@ -784,8 +831,9 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
         }
     };
     let now = r.now();
-    let begun = match r.update(|st| {
-        r.engine().begin_confirm(
+    let (begun, locked_now) = match r.update(|st| {
+        let was = st.pin_lock.locked;
+        let b = r.engine().begin_confirm(
             st,
             pin_hash.is_some(),
             &id,
@@ -794,11 +842,23 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
             &source,
             now,
             &OsRng,
-        )
+        );
+        (b, !was && st.pin_lock.locked)
     }) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if locked_now {
+        r.audit(Level::Error, "pin.locked", &[("source", &source)]);
+    } else if matches!(begun, Begin::Done(Confirmed::Locked)) {
+        // the lock itself is on record; a try against it can be repeated
+        r.noise(
+            &source,
+            Level::Warn,
+            "pin.still_locked",
+            &[("source", &source)],
+        );
+    }
     let result = match begun {
         Begin::Done(c) => c,
         Begin::VerifyPin { scopes, label } => {
@@ -812,12 +872,23 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
                 .unwrap_or(false);
             let now = r.now();
             match r.update(|st| {
-                r.engine()
-                    .finish_confirm(st, &id, scopes, label, ok, &source, now, &OsRng)
+                let was = st.pin_lock.locked;
+                let c = r
+                    .engine()
+                    .finish_confirm(st, &id, scopes, label, ok, &source, now, &OsRng);
+                (c, st.pin_lock.failures, !was && st.pin_lock.locked)
             }) {
-                Ok(c) => {
+                Ok((c, failures, locked_now)) => {
                     if !ok {
-                        r.audit(Level::Warn, "pin.wrong", &[("source", &source)]);
+                        // the count also keeps two tries in a row two lines
+                        r.audit(
+                            Level::Warn,
+                            "pin.wrong",
+                            &[("source", &source), ("failures", &failures.to_string())],
+                        );
+                    }
+                    if locked_now {
+                        r.audit(Level::Error, "pin.locked", &[("source", &source)]);
                     }
                     c
                 }
@@ -831,15 +902,11 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
 fn confirm_response(r: &Remote, c: Confirmed, id: &str, cookie: &str, source: &str) -> Response {
     match c {
         Confirmed::Redirect { url, approved } => {
-            r.audit(
-                Level::Info,
-                if approved {
-                    "consent.approved"
-                } else {
-                    "consent.denied"
-                },
-                &[("source", source)],
-            );
+            if approved {
+                r.audit(Level::Info, "consent.approved", &[("source", source)]);
+            } else {
+                r.noise(source, Level::Info, "consent.denied", &[("source", source)]);
+            }
             redirect(&url)
         }
         Confirmed::Retry { message, .. } => {
@@ -856,15 +923,12 @@ fn confirm_response(r: &Remote, c: Confirmed, id: &str, cookie: &str, source: &s
                 Err(resp) => resp,
             }
         }
-        Confirmed::Locked => {
-            r.audit(Level::Error, "pin.locked", &[("source", source)]);
-            page::error(
-                StatusCode::FORBIDDEN,
-                "the owner PIN is locked after too many wrong tries; unlock it on ARCADE with `flynnosd grants unlock`",
-            )
-        }
+        Confirmed::Locked => page::error(
+            StatusCode::FORBIDDEN,
+            "the owner PIN is locked after too many wrong tries; unlock it on ARCADE with `flynnosd grants unlock`",
+        ),
         Confirmed::SourceBlocked => {
-            r.audit(Level::Warn, "source.blocked", &[("source", source)]);
+            r.noise(source, Level::Warn, "source.blocked", &[("source", source)]);
             page::error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many wrong PINs from here; the owner can clear this on ARCADE with `flynnosd grants unlock`",
@@ -899,7 +963,8 @@ fn note_failure(r: &Remote, source: &str) -> Option<Response> {
         Ok(()) => None,
         Err(wait) => {
             drop(l);
-            r.audit(
+            r.noise(
+                source,
                 Level::Warn,
                 "rs.rate_limited",
                 &[("source", source), ("endpoint", "token")],
@@ -1030,7 +1095,8 @@ async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
                     &[("grant", g), ("source", &source)],
                 );
             } else {
-                r.audit(
+                r.noise(
+                    &source,
                     Level::Info,
                     "token.refused",
                     &[("error", e.error), ("source", &source)],
@@ -1112,7 +1178,14 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
     let source = source_of_req(&req);
     // who is calling
     let Some(tok) = bearer(req.headers()).map(str::to_owned) else {
-        r.audit(Level::Info, "rs.unauthorized", &[("why", "no token")]);
+        // never refused for its rate (discovery comes from shared
+        // addresses), only its log lines are limited
+        r.noise(
+            &source,
+            Level::Info,
+            "rs.unauthorized",
+            &[("why", "no token"), ("source", &source)],
+        );
         return r.unauthorized(false);
     };
     let st = match r.read() {
@@ -1126,7 +1199,8 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
         if let Some(resp) = r.over(|l| &mut l.mcp_fail, &source) {
             return resp;
         }
-        r.audit(
+        r.noise(
+            &source,
             Level::Info,
             "rs.unauthorized",
             &[
@@ -1156,7 +1230,8 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
         let mut l = r.limits.lock().expect("limits lock");
         if let Err(wait) = l.mcp.take(&who.grant_id, mono) {
             drop(l);
-            r.audit(
+            r.noise(
+                &who.grant_id,
                 Level::Warn,
                 "rs.rate_limited",
                 &[("grant", &who.grant_id), ("endpoint", "mcp")],

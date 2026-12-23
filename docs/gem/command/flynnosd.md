@@ -9,7 +9,7 @@ spec_hash: 876851539c4d574c
 
 `flynnosd` is the FlynnOS service: the one program that keeps the ledger, serves the Portal and talks to your devices. This page is for the everyday things you do with it: see whether it is running, see where it keeps its files, check its settings file before a restart, and make the key that signs the anchor card. The service itself is started for you by launchd (macOS) or systemd (Linux); you rarely type `run`.
 
-Other `flynnosd` commands have their own pages: [install and uninstall](../command/flynnosd_install.md), [export, import and verify](../command/flynnosd_export.md), [the SSH certificate authority](../command/flynnosd_ca.md), and `grants`, `secrets` and `owner`.
+Other `flynnosd` commands have their own pages: [install and uninstall](../command/flynnosd_install.md), [export, import and verify](../command/flynnosd_export.md), and `grants`, `secrets` and `owner`.
 
 Exit codes are the same for every command: 0 for ok, 1 for a failure, 2 for wrong usage (an unknown flag or command, a missing argument), and 3 when `status` finds nothing running.
 
@@ -41,7 +41,7 @@ Shows whether the service is installed and running, and asks its health page how
 
 Changes: nothing, it only looks.
 
-It prints the data folder, the settings file, the time zone with the time now, one line from the service manager (`installed`, `running`, the process number) and one `health:` line with what the health page answered. If the Portal certificate is close to running out, or already has, a `warning:` line follows. Exit 0 means the health page answered; exit 3 means nothing answered, so the service is not running. With `health` turned off in the settings, it looks for a live process in the data folder's lock file instead.
+It prints the data folder, the settings file, the time zone with the time now, one line from the service manager (`installed`, `running`, the process number) and one `health:` line with what the health page answered. If the Portal certificate is close to running out, or already has, a `warning:` line follows. Exit 0 means the health page answered; exit 3 means nothing answered, so the service is not running. With `health` turned off in the settings, it looks for a live process in the data folder's lock file instead. The health page says `"status":"read_only"` with a `reason` when the service takes no writes: a write to disk failed, or the disk was full at start. It still serves reads; free disk space if needed, then restart it. Exit is still 0, so read the line.
 
 ```
 flynnosd status

@@ -6,7 +6,7 @@ use crate::http::{Https, Transport};
 use crate::log;
 use crate::model::{Network, parse_network};
 use crate::mqtt;
-use crate::publish::{Publisher, ReaderState, iso_utc};
+use crate::publish::{Publisher, ReaderState, Sink, iso_utc};
 use crate::session::{FileStore, Store};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -16,6 +16,49 @@ const ACCOUNT_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// A dead session is rechecked this often (the file may have a new login).
 const LOGIN_RECHECK: Duration = Duration::from_secs(60);
+/// Failed polls in a row after which the last good read is no longer shown.
+pub const STALE_AFTER: u32 = 3;
+
+/// The last good read, for as long as it may be shown as current.
+#[derive(Default)]
+struct Reading {
+    net: Option<Network>,
+    at: Option<String>,
+    failures: u32,
+}
+
+impl Reading {
+    /// Take one poll's result. A dead login drops the read at once, other
+    /// errors after [`STALE_AFTER`] in a row; only a good poll brings one back.
+    fn take(&mut self, result: Result<Network, ApiError>, now: String) -> ReaderState {
+        match result {
+            Ok(net) => {
+                self.net = Some(net);
+                self.at = Some(now);
+                self.failures = 0;
+                ReaderState::Ok
+            }
+            Err(ApiError::NeedsLogin) => {
+                self.net = None;
+                ReaderState::LoginRequired
+            }
+            Err(_) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures >= STALE_AFTER {
+                    self.net = None;
+                }
+                ReaderState::CloudError
+            }
+        }
+    }
+
+    fn publish<S: Sink>(&self, to: &mut Publisher<S>, state: ReaderState, generation: u64) {
+        if let Some(net) = &self.net {
+            to.publish_network(net, self.at.as_deref().unwrap_or(""), generation);
+        }
+        to.publish_reader(state, self.at.as_deref(), self.net.is_some(), generation);
+    }
+}
 
 /// Wait before the next poll after `failures` errors in a row: the poll
 /// interval doubled each time, at most 30 minutes.
@@ -133,12 +176,12 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         &cfg.topology_topic,
         cfg.topology_max_bytes,
         cfg.clients.clone(),
-    );
+    )
+    .with_state_file(cfg.session_file.with_file_name("eero-announced.txt"));
     let mut poller: Option<Poller<Https, FileStore>> = None;
-    let mut last: Option<Network> = None;
-    let mut last_poll: Option<String> = None;
+    let mut reading = Reading::default();
     let mut state = ReaderState::LoginRequired;
-    let (mut failures, mut seen_gen) = (0u32, 0u64);
+    let mut seen_gen = 0u64;
     // eero refused the session and the refresh: do not ask eero again with the
     // same dead token, only once the session file holds a new one.
     let mut dead = false;
@@ -175,39 +218,28 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             } else {
                 p.poll()
             };
-            match result {
-                Ok(net) => {
+            match &result {
+                Ok(_) => {
                     if state != ReaderState::Ok {
                         log::info("eero poll ok");
                     }
                     last_msg.clear();
-                    state = ReaderState::Ok;
-                    failures = 0;
-                    let now = iso_utc(now_epoch());
-                    last_poll = Some(now);
-                    last = Some(net);
                 }
-                Err(ApiError::NeedsLogin) => {
-                    note(&mut last_msg, &ApiError::NeedsLogin.to_string());
-                    state = ReaderState::LoginRequired;
-                    wait = LOGIN_RECHECK;
-                    dead = true;
-                }
-                Err(e) => {
-                    note(&mut last_msg, &e.to_string());
-                    state = ReaderState::CloudError;
-                    failures += 1;
-                    wait = backoff(cfg.poll_interval, failures);
-                }
+                Err(e) => note(&mut last_msg, &e.to_string()),
+            }
+            let needs_login = matches!(result, Err(ApiError::NeedsLogin));
+            state = reading.take(result, iso_utc(now_epoch()));
+            if needs_login {
+                wait = LOGIN_RECHECK;
+                dead = true;
+            } else if state == ReaderState::CloudError {
+                wait = backoff(cfg.poll_interval, reading.failures);
             }
         } else {
             wait = LOGIN_RECHECK;
         }
         seen_gen = generation.load(Ordering::SeqCst);
-        publisher.publish_reader(state, last_poll.as_deref(), seen_gen);
-        if let (Some(net), true) = (&last, state == ReaderState::Ok) {
-            publisher.publish_network(net, last_poll.as_deref().unwrap_or(""), seen_gen);
-        }
+        reading.publish(&mut publisher, state, seen_gen);
         // sleep; if the broker reconnects or HA restarts, republish from cache
         let mut remaining = wait;
         loop {
@@ -216,10 +248,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                 break;
             }
             seen_gen = generation.load(Ordering::SeqCst);
-            publisher.publish_reader(state, last_poll.as_deref(), seen_gen);
-            if let Some(net) = &last {
-                publisher.publish_network(net, last_poll.as_deref().unwrap_or(""), seen_gen);
-            }
+            reading.publish(&mut publisher, state, seen_gen);
             remaining = remaining.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 break;
@@ -266,6 +295,52 @@ mod tests {
             &format!(r#"{{"meta":{{"code":200}},"data":{DEVICES}}}"#),
         );
         f
+    }
+
+    fn data_status(reading: &Reading, state: ReaderState) -> String {
+        use crate::publish::{STATUS_TOPIC, tests::Rec};
+        let mode = crate::config::ClientMode::All;
+        let mut p = Publisher::new(Rec::default(), "ha", "t/topology", 262_144, mode);
+        reading.publish(&mut p, state, 1);
+        let sent = &p.sink().0;
+        let status = sent.iter().rev().find(|m| m.0 == STATUS_TOPIC).unwrap();
+        // nothing of a dropped read is sent again
+        if status.1 == "offline" {
+            assert!(
+                !sent
+                    .iter()
+                    .any(|m| m.0.starts_with("flynnos/eero/network/"))
+            );
+        }
+        status.1.clone()
+    }
+
+    #[test]
+    fn a_dead_login_marks_the_data_offline_until_the_next_good_read() {
+        let good = poller(routes()).poll().unwrap();
+        let mut r = Reading::default();
+        let s = r.take(Ok(good.clone()), "t1".into());
+        assert_eq!(data_status(&r, s), "online");
+        let s = r.take(Err(ApiError::NeedsLogin), "t2".into());
+        assert_eq!(data_status(&r, s), "offline");
+        // a new token but no good read yet: still nothing to show
+        let s = r.take(Err(ApiError::Net("down".into())), "t3".into());
+        assert_eq!(data_status(&r, s), "offline");
+        let s = r.take(Ok(good), "t4".into());
+        assert_eq!(data_status(&r, s), "online");
+    }
+
+    #[test]
+    fn a_cloud_outage_marks_the_data_offline_after_three_failed_polls() {
+        let good = poller(routes()).poll().unwrap();
+        let mut r = Reading::default();
+        let s = r.take(Err(ApiError::Net("down".into())), "t0".into());
+        assert_eq!(data_status(&r, s), "offline", "never read");
+        r.take(Ok(good), "t1".into());
+        for expect in ["online", "online", "offline", "offline"] {
+            let s = r.take(Err(ApiError::Net("down".into())), "t2".into());
+            assert_eq!(data_status(&r, s), expect);
+        }
     }
 
     #[test]

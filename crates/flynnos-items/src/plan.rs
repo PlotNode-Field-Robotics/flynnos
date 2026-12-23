@@ -1474,24 +1474,16 @@ impl<'a> Parser<'a> {
         }
         if picked.len() > MAX_TARGETS {
             // FT-972: a where has no limit or cursor, so hand back the split
-            // itself: the same where with ids, one per op of at most 200
+            // itself: the same where with ids, one per op of at most 200 (a
+            // close or reopen may write two records an item, FT-1503)
+            let size = if ["close", "reopen"].contains(&name) {
+                crate::size::MAX_PLAN_RECORDS / 2
+            } else {
+                MAX_TARGETS
+            };
             let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
-                picked
-                    .chunks(MAX_TARGETS)
-                    .map(|c| {
-                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
-                        // the ids are the exact selection: a filter on id
-                        // beside them is refused, so it goes
-                        if let Some(Value::Object(f)) = w.get_mut("filter") {
-                            f.remove("id");
-                        }
-                        w.insert(
-                            "ids".into(),
-                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
-                        );
-                        Value::Object(w)
-                    })
-                    .collect()
+                let ids: Vec<String> = picked.iter().map(|p| p.1.clone()).collect();
+                crate::size::split_where(&o["where"], &ids, size)
             } else {
                 Vec::new()
             };
@@ -1499,7 +1491,7 @@ impl<'a> Parser<'a> {
                 "narrow the where, or split the work into several plans".to_owned()
             } else {
                 format!(
-                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {size}",
                     split.len()
                 )
             };
@@ -3583,7 +3575,18 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The parent as this plan leaves it so far. `cur` cannot hold a new
+    /// item as a parent, so a move made earlier in the plan answers first
+    /// (FT-1583).
     fn parent_of(&self, t: Tgt) -> Option<Tgt> {
+        if let Tgt::Item(id) = t
+            && let Some(to) = self.effects.iter().rev().find_map(|e| match e {
+                Effect::Move { id: x, to } if *x == id => Some(*to),
+                _ => None,
+            })
+        {
+            return to;
+        }
         match t {
             Tgt::Item(id) => self
                 .cur
@@ -4150,15 +4153,7 @@ impl<'a> Sim<'a> {
     }
 
     fn descendants(&self, id: u64) -> usize {
-        let mut n = 0;
-        let mut stack = vec![id];
-        while let Some(x) = stack.pop() {
-            if let Some(c) = self.view.children.get(&x) {
-                n += c.len();
-                stack.extend(c.iter().copied());
-            }
-        }
-        n
+        self.view.descendants(id).len()
     }
 
     fn add_count(&mut self, k: &'static str) {
@@ -4838,6 +4833,10 @@ impl<'a> Sim<'a> {
                     );
                     return;
                 }
+                // FT-1593: the short forms create takes, before the type check
+                let mut set = set.clone();
+                crate::schema::canon_refs(&ks, &mut set);
+                let set = &set;
                 let n0 = self.r.problems.len();
                 let probs = validate_fields(self.schema, &ks, set, &format!("{path}/set"), false);
                 self.r.problems.extend(probs);
@@ -5051,6 +5050,7 @@ impl<'a> Sim<'a> {
             {
                 let mut set = set.clone();
                 self.status_word(&ks, &mut set);
+                crate::schema::canon_refs(&ks, &mut set);
                 let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
                 self.r.problems.extend(probs);
             }
@@ -5093,6 +5093,8 @@ impl<'a> Sim<'a> {
             }
         }
         let mapped = self.status_word(&ks, &mut set);
+        // FT-1593: the short forms create takes, before the type check
+        crate::schema::canon_refs(&ks, &mut set);
         let n0 = self.r.problems.len();
         // type-check only what is being set; required fields may not be unset
         let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
@@ -5121,9 +5123,21 @@ impl<'a> Sim<'a> {
             merged.remove(u);
         }
         self.schema.fill(&ks, Some(&it), &mut merged);
+        // moving off a waiting status ends the wait
         if kc.is_none() {
-            // moving off a waiting status ends the wait
             self.clear_stale_wait(&ks, &mut merged, &set, unset);
+        } else if let Some(to) = merged.get("status").cloned() {
+            // FT-1590: a kind change can move the status too
+            let was_waiting = it
+                .fields
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| self.schema.is_waiting_status(&old_ks, s));
+            if was_waiting || set.contains_key("status") {
+                let mut moved = set.clone();
+                moved.insert("status".into(), to);
+                self.clear_stale_wait(&ks, &mut merged, &moved, unset);
+            }
         }
         if kc.is_some() {
             for f in ks.fields.iter().filter(|f| f.required) {
@@ -5668,13 +5682,37 @@ impl<'a> Sim<'a> {
         };
         // the note once per plan, on the first void row that needs it (FT-894)
         let said = self.preview[..at].iter().any(|r| r["note"] == note);
-        let row = &mut self.preview[at];
+        let mut row = self.preview[at].take();
+        // FT-1589: a voided question can no longer be answered
+        self.question_gone(path, id, &mut row);
         row["dangling"] = json!(dangling);
         if unlink {
             row["unlinked"] = json!(unlinked);
         }
         if !said {
             row["note"] = json!(note);
+        }
+        self.preview[at] = row;
+    }
+
+    /// When `id` is a question that is being closed or voided, end the waits
+    /// its `ask` set and say so in the op's preview `row`.
+    fn question_gone(&mut self, path: &str, id: u64, row: &mut Value) {
+        let Some(q) = self.schema.questions() else {
+            return;
+        };
+        if self.state(id).is_none_or(|it| it.kind != q.kind) {
+            return;
+        }
+        let (knock, still, kept) = self.end_waits(path, id, &q.kind);
+        for (key, rows) in [
+            ("knock_ons", knock),
+            ("still_waiting", still),
+            ("kept", kept),
+        ] {
+            if !rows.is_empty() {
+                row[key] = json!(rows);
+            }
         }
     }
 
@@ -5816,37 +5854,36 @@ impl<'a> Sim<'a> {
                 self.err(format!("{path}/parent"), "invalid_argument", msg);
                 return;
             }
-            if let Tgt::Item(pid) = t {
-                if pid == id || self.reaches_parent(pid, id) {
-                    self.err(
-                        format!("{path}/parent"),
-                        "cycle",
-                        format!(
-                            "moving {} under {} would make it its own ancestor",
-                            self.id_s(id),
-                            self.id_s(pid)
-                        ),
-                    );
-                    return;
-                }
-                if self.closed(pid) {
-                    // closed by this very plan: the read shows it open (FT-1064)
-                    let (msg, fix) = if self.closed_from.contains_key(&pid) {
-                        (
-                            format!("{} is closed earlier in this plan", self.id_s(pid)),
-                            "put the move before the close, or choose another parent",
-                        )
-                    } else {
-                        (
-                            format!("{} is closed", self.id_s(pid)),
-                            "reopen it or choose another parent",
-                        )
-                    };
-                    self.errp(
-                        Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix),
-                    );
-                    return;
-                }
+            // a parent made in this plan can sit under the item too (FT-1583)
+            if self.reaches_parent(t, id) {
+                self.err(
+                    format!("{path}/parent"),
+                    "cycle",
+                    format!(
+                        "moving {} under {} would make it its own ancestor",
+                        self.id_s(id),
+                        self.name_t(t)
+                    ),
+                );
+                return;
+            }
+            if let Tgt::Item(pid) = t
+                && self.closed(pid)
+            {
+                // closed by this very plan: the read shows it open (FT-1064)
+                let (msg, fix) = if self.closed_from.contains_key(&pid) {
+                    (
+                        format!("{} is closed earlier in this plan", self.id_s(pid)),
+                        "put the move before the close, or choose another parent",
+                    )
+                } else {
+                    (
+                        format!("{} is closed", self.id_s(pid)),
+                        "reopen it or choose another parent",
+                    )
+                };
+                self.errp(Problem::new(format!("{path}/parent"), "illegal_state", msg).fix(fix));
+                return;
             }
             to = Some(t);
         }
@@ -5875,8 +5912,8 @@ impl<'a> Sim<'a> {
         }));
     }
 
-    fn reaches_parent(&self, start: u64, target: u64) -> bool {
-        let mut cur = Some(Tgt::Item(start));
+    fn reaches_parent(&self, start: Tgt, target: u64) -> bool {
+        let mut cur = Some(start);
         let mut guard = 0;
         while let Some(t) = cur {
             if t == Tgt::Item(target) {
@@ -6811,6 +6848,8 @@ impl<'a> Sim<'a> {
         if let Some((from, to)) = status_set {
             row["status"] = json!({"from": from, "to": to});
         }
+        // FT-1589: a question closed any way ends the waits it set
+        self.question_gone(path, id, &mut row);
         self.preview.push(row);
     }
 
@@ -7163,6 +7202,31 @@ impl<'a> Sim<'a> {
             json!({"id": self.id_s(id), "status": {"from": from, "to": q.answered},
             "text": format!("{} {}→{}", self.id_s(id), from.as_str().unwrap_or("-"), q.answered)}),
         ];
+        let (after, still, kept) = self.end_waits(path, id, &q.kind);
+        knock.extend(after);
+        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)),
+            "answer": answer, "knock_ons": knock});
+        if !still.is_empty() {
+            row["still_waiting"] = json!(still);
+        }
+        if !kept.is_empty() {
+            row["kept"] = json!(kept);
+        }
+        self.preview.push(row);
+    }
+
+    /// The knock-on of question `id` ending (answered, closed by any path,
+    /// or voided): each ticket it was asked on that waits on the owner
+    /// because of an `ask` stops waiting, unless another open question still
+    /// blocks it. Returns the preview's rows: what changed, what still
+    /// waits, and what was set to wait by hand.
+    fn end_waits(
+        &mut self,
+        path: &str,
+        id: u64,
+        qkind: &str,
+    ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        let mut knock = Vec::new();
         let mut still = Vec::new();
         let mut kept = Vec::new();
         // the tickets this question was asked on: every `blocks` record from
@@ -7178,7 +7242,10 @@ impl<'a> Sim<'a> {
         blocked.sort();
         blocked.dedup();
         for t in blocked {
-            if !self.view.items.get(&t).is_some_and(|x| !x.voided) || self.closed(t) {
+            if !self.view.items.get(&t).is_some_and(|x| !x.voided)
+                || self.cur.get(&t).is_some_and(|x| x.voided)
+                || self.closed(t)
+            {
                 continue;
             }
             // the knock-on depends on the ticket as it is now
@@ -7188,7 +7255,9 @@ impl<'a> Sim<'a> {
                 .view
                 .open_blockers(t)
                 .into_iter()
-                .filter(|b| *b != id && !self.closed(*b))
+                .filter(|b| {
+                    *b != id && !self.closed(*b) && !self.cur.get(b).is_some_and(|x| x.voided)
+                })
                 .collect();
             let still_blocks = self.view.open_blockers(t).contains(&id);
             let waits_owner =
@@ -7201,7 +7270,7 @@ impl<'a> Sim<'a> {
             }
             let open_q: Vec<String> = others
                 .iter()
-                .filter(|b| self.kind_of(Tgt::Item(**b)) == q.kind)
+                .filter(|b| self.kind_of(Tgt::Item(**b)) == qkind)
                 .map(|b| self.id_s(*b))
                 .collect();
             if !open_q.is_empty() {
@@ -7209,7 +7278,7 @@ impl<'a> Sim<'a> {
                     "text": format!("{} stays waiting: still blocked by {}", self.id_s(t), open_q.join(", "))}));
                 continue;
             }
-            let Some(before) = self.ask_wait(t, &q.kind) else {
+            let Some(before) = self.ask_wait(t, qkind) else {
                 kept.push(json!({"id": self.id_s(t), "waiting_on": WAITING_OWNER,
                     "text": format!("{} waits on the owner by hand, not by a question; left as it is", self.id_s(t))}));
                 continue;
@@ -7289,15 +7358,7 @@ impl<'a> Sim<'a> {
                 knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
             }
         }
-        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)),
-            "answer": answer, "knock_ons": knock});
-        if !still.is_empty() {
-            row["still_waiting"] = json!(still);
-        }
-        if !kept.is_empty() {
-            row["kept"] = json!(kept);
-        }
-        self.preview.push(row);
+        (knock, still, kept)
     }
 
     /// Whether ticket `t` waits on the owner because of an `ask`: the last
@@ -7305,16 +7366,46 @@ impl<'a> Sim<'a> {
     /// created a question (`qkind`) with a `blocks` record to it (live or
     /// removed since). Then what the ask changed and what was there before
     /// (the ask patch's `before`); `None` when the wait was set by hand.
+    /// An undo that put the wait back stands for the write it restored.
     fn ask_wait(&self, t: u64, qkind: &str) -> Option<AskWait> {
         use crate::model::Event;
         let it = self.view.items.get(&t)?;
         let owner =
             |m: &FieldMap| m.get("waiting_on").and_then(Value::as_str) == Some(WAITING_OWNER);
-        let h = it.history.iter().rev().find(|h| match &h.ev {
-            Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
-            Event::Created { fields, .. } => owner(fields),
-            _ => false,
-        })?;
+        let name = crate::ids::display(t);
+        let mut until = u64::MAX;
+        let h = loop {
+            let h = it.history.iter().rev().find(|h| {
+                h.seq < until
+                    && match &h.ev {
+                        Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
+                        Event::Created { fields, .. } => owner(fields),
+                        _ => false,
+                    }
+            })?;
+            // the undo's engine record lists what it put back under
+            // `restored` as [item, pointer, receipt undone]: whoever set the
+            // wait did so before that receipt
+            let undone = self
+                .view
+                .journal
+                .get(&h.meta.rc)
+                .and_then(|j| j.blob.get("restored"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|r| {
+                    r.get(0).and_then(Value::as_str) == Some(name.as_str())
+                        && r.get(1).and_then(Value::as_str) == Some("/fields/waiting_on")
+                })
+                .and_then(|r| r.get(2))
+                .and_then(Value::as_u64)
+                .and_then(|rc| self.view.journal.get(&rc));
+            match undone {
+                Some(u) if u.first_seq < until => until = u.first_seq,
+                _ => break h,
+            }
+        };
         let Event::Patched { set, before, .. } = &h.ev else {
             return None;
         };

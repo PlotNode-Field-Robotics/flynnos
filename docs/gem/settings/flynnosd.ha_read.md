@@ -60,7 +60,7 @@ token_file = "/etc/flynnos/ha-read-token"
 
 Value: string, required when enabled; Home Assistant's host name or address (plain ws, LAN only)
 
-The name or address of Home Assistant on your network. Letters, digits and `. - _ :` only. There is no default: it is required when `enabled` is `true`. The connection is plain `ws://`, so do not use a name that leads across the internet.
+The name or address of Home Assistant on your network. Letters, digits and `. - _ :` only. There is no default: it is required when `enabled` is `true`. The connection is plain `ws://`, so do not use a name that leads across the internet. Only private, loopback and link-local addresses are connected to: a tailnet address (100.64.0.0/10) or a public one is refused.
 
 ```toml
 [ha_read]

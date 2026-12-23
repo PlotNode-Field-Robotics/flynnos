@@ -209,6 +209,43 @@ fn questions_round_trip() {
     assert_eq!(c2_parser_fidelity(p, &text).unwrap(), Verdict::Identical);
 }
 
+/// FT-1509: ordinary Markdown in a question must not read as the file's own
+/// section markers.
+#[test]
+fn a_question_with_headings_or_an_answer_line_round_trips() {
+    let q = |n: u32, body: &str, answer: Option<&str>| QuestionRecord {
+        id: format!("FT-{n}"),
+        title: "Which one?".into(),
+        answered: answer.is_some(),
+        body: body.into(),
+        answer: answer.map(Into::into),
+    };
+    let qs = vec![
+        q(1, "a\n\n## Options\n- x", None),
+        q(2, "## Options\n- x\n## Not after a blank", Some("## Yes")),
+        q(
+            3,
+            "a\n\nAnswer:\nnot the answer",
+            Some("b\n\n## Why\n\nAnswer:\nc"),
+        ),
+        q(4, "a\n\nAnswer:", Some("b")),
+        q(5, "a\n\n\\## typed with a slash\n\n\\\\Answer:", None),
+        q(6, "", None),
+        q(7, "", Some("b")),
+        q(8, "", None),
+    ];
+    let text = render_questions(&qs);
+    assert!(text.contains("a\n\n\\## Options\n- x\n"), "{text}");
+    assert_eq!(parse_questions(&text), Some(qs.clone()));
+    let p = "docs/questions.md";
+    assert_eq!(c2_parser_fidelity(p, &text).unwrap(), Verdict::Identical);
+    // each on its own too: the last section is cut differently
+    for one in qs {
+        let text = render_questions(std::slice::from_ref(&one));
+        assert_eq!(parse_questions(&text), Some(vec![one]));
+    }
+}
+
 #[test]
 fn log_days_get_checkpoint_sections() {
     let body = fx("docs/log/2026-01-05.md");

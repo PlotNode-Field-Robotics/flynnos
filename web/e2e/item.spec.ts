@@ -247,10 +247,10 @@ test('a refused or failed mark says so and shows nothing as marked', async ({ pa
   await expect(page.getByTestId('mark-note')).toHaveAttribute('data-ok', 'false');
   await expect(page.getByTestId('marked')).toHaveCount(0);
   await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator']);
-  // a server error: plain words, nothing written, and the button is there to try again
+  // a server error: it is not known whether it was written, and the button is there to try again
   state.readMeRefuse = { status: 500, error: 'internal' };
   await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
-  await expect(page.getByTestId('mark-note')).toContainText('Nothing was written');
+  await expect(page.getByTestId('mark-note')).toContainText('it is not known whether it was marked');
   await expect(main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' })).toBeEnabled();
   expect(state.readMeLog).toHaveLength(2);
   // each try has its own key

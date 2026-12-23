@@ -165,12 +165,25 @@ where
         self.core.tron.step_up_action(&me, plan_number(plan_id)?)
     }
 
-    fn owner_apply(&self, who: &Stamp, proof: StepUp, plan_id: &str, key: &str) -> CommandReply {
+    fn owner_apply(
+        &self,
+        who: &Stamp,
+        proof: StepUp,
+        plan_id: &str,
+        key: &str,
+        auth_now: i64,
+    ) -> CommandReply {
         let WhoPrincipal::Portal(p) = who.principal() else {
             return forbidden();
         };
-        let now = self.core.tron.reader().now_ms();
-        self.owner_apply_as(who.writer_name(), p.session_id(), &proof, plan_id, key, now)
+        self.owner_apply_as(
+            who.writer_name(),
+            p.session_id(),
+            &proof,
+            plan_id,
+            key,
+            auth_now,
+        )
     }
 }
 
@@ -327,6 +340,8 @@ where
     /// with a fresh step-up from this session that approved this plan's
     /// action. The principal carries the passkey's short id, so only a
     /// plan made for that passkey applies (TRON matches the principal).
+    /// `auth_now` is the sign-in clock the proof was stamped with; the
+    /// write's own time is TRON's.
     fn owner_apply_as(
         &self,
         writer: &str,
@@ -334,7 +349,7 @@ where
         proof: &StepUp,
         plan_id: &str,
         key: &str,
-        now: i64,
+        auth_now: i64,
     ) -> CommandReply {
         let me = Principal::web_owner(writer, format!("portal:{session_id}"), proof.passkey_id());
         let tron = &self.core.tron;
@@ -342,7 +357,7 @@ where
             return forbidden();
         };
         let approved = proof.session_id() == session_id
-            && proof.fresh(now)
+            && proof.fresh(auth_now)
             && tron.step_up_action(&me, n).as_deref() == Some(proof.action());
         if !approved {
             return forbidden();
@@ -1263,6 +1278,26 @@ mod tests {
         assert_eq!(again.body["proof"], *rc);
         assert!(first.body["receipt"].as_str().unwrap().starts_with("rc-"));
         assert_eq!(again.body["receipt"], first.body["receipt"]);
+    }
+
+    /// The web mock answers a capture and its replay with these keys
+    /// (`web/e2e/capture-contract.json`).
+    #[test]
+    fn capture_answers_carry_the_keys_the_web_mock_is_held_to() {
+        let t = t("contract");
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../web/e2e/capture-contract.json")).unwrap();
+        let keys = |r: &CommandReply| {
+            let mut k: Vec<String> = r.body.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            json!(k)
+        };
+        let ops = json!([{"op": "capture", "subject": "a synthetic thought"}]);
+        let first = t.run("apply", ops.clone(), "key-mock-0001");
+        assert_eq!(keys(&first), contract["first_keys"], "{}", first.body);
+        let again = t.run("apply", ops, "key-mock-0001");
+        assert_eq!(keys(&again), contract["replay_keys"], "{}", again.body);
+        assert_eq!(again.body["created"], first.body["created"]);
     }
 
     #[test]

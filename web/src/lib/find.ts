@@ -66,7 +66,10 @@ export function searchItems(items: IndexItem[], parsed: Parsed, limit = 12): Ind
   return hits.slice(0, limit).map((h) => h[1]);
 }
 
-/** `2026-12-09` (UTC), or null. Fixed, so it reads the same everywhere. */
+/** `2026-12-09`, the day on this device's clock (not UTC's, FT-1526), or null. */
 export function day(ms: number | null): string | null {
-  return ms === null ? null : new Date(ms).toISOString().slice(0, 10);
+  if (ms === null) return null;
+  const d = new Date(ms);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 }

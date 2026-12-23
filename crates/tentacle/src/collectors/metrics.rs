@@ -4,8 +4,8 @@
 //!
 //! Each poll sends samples (`fields.sample` = `metrics`, `disk`,
 //! `temperature`), which the pipeline does not deduplicate and which feed
-//! its trend detector, plus a warning when a disk or a sensor crosses its
-//! threshold (and a notice when it comes back).
+//! its trend and disk-full detectors ([`crate::conditions`]), plus a warning
+//! when a sensor crosses its threshold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 
 use super::{Poll, cut};
+use crate::conditions::FIELD_MOUNT_KEY;
 use crate::util::Edge;
 
 /// One PSI line's averages.
@@ -91,10 +92,83 @@ pub struct Mount {
     pub target: String,
     /// The file system type.
     pub fstype: String,
+    /// The file system itself is read-only.
+    pub read_only: bool,
 }
 
-/// Parse /proc/self/mounts, keeping local file systems, one entry per
-/// source device (bind mounts and btrfs subvolumes share it).
+/// Parse /proc/self/mountinfo, keeping local file systems, one entry per
+/// source device.
+///
+/// Read-only is what the file system itself says (the options after ` - `),
+/// not the mount's own options: under `ProtectSystem=strict` the Tentacle
+/// sees every disk mounted `ro` while the host writes to it.
+///
+/// Of a source's mount points the one showing the whole file system is kept
+/// (not a bind mount of a folder in it). A mount point hidden under a later
+/// mount is left out: `statvfs` there would answer for the other one.
+pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
+    struct Line<'a> {
+        root: String,
+        target: String,
+        fstype: &'a str,
+        source: &'a str,
+        read_only: bool,
+    }
+    let lines: Vec<Line<'_>> = text
+        .lines()
+        .filter_map(|line| {
+            // `id parent major:minor root target options [optional]... -
+            // fstype source super-options`
+            let (mount, fs) = line.split_once(" - ")?;
+            let mut m = mount.split(' ').skip(3);
+            let (root, target) = (m.next()?, m.next()?);
+            let mut f = fs.split(' ');
+            let (fstype, source, options) = (f.next()?, f.next()?, f.next()?);
+            Some(Line {
+                root: unescape_octal(root),
+                target: unescape_octal(target),
+                fstype,
+                source,
+                read_only: options.split(',').any(|o| o == "ro"),
+            })
+        })
+        .collect();
+    // the last mount on a target is the one that is seen there
+    let top: BTreeMap<&str, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.target.as_str(), i))
+        .collect();
+    let mut best: BTreeMap<&str, usize> = BTreeMap::new();
+    let rank = |i: usize| (lines[i].root != "/", lines[i].root.len(), i);
+    for (i, l) in lines.iter().enumerate() {
+        if !FS_TYPES.contains(&l.fstype) || top.get(l.target.as_str()) != Some(&i) {
+            continue;
+        }
+        let kept = best.entry(l.source).or_insert(i);
+        if rank(i) < rank(*kept) {
+            *kept = i;
+        }
+    }
+    let mut kept: Vec<usize> = best.into_values().collect();
+    kept.sort_unstable();
+    kept.into_iter()
+        .map(|i| {
+            let l = &lines[i];
+            Mount {
+                source: l.source.to_string(),
+                target: l.target.clone(),
+                fstype: l.fstype.to_string(),
+                read_only: l.read_only,
+            }
+        })
+        .collect()
+}
+
+/// Parse /proc/self/mounts, for when mountinfo cannot be read: one entry
+/// per source. Nothing is called read-only, because the options here are the
+/// sandbox's, and a disk wrongly taken as read-only is never reported full.
+/// (Disc images and squashfs are not in [`FS_TYPES`] at all.)
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -113,6 +187,7 @@ pub fn parse_mounts(text: &str) -> Vec<Mount> {
             source: src.to_string(),
             target: unescape_octal(tgt),
             fstype: fs.to_string(),
+            read_only: false,
         });
     }
     out
@@ -210,10 +285,9 @@ pub struct Metrics {
     interval: Duration,
     disk_sample_every: Duration,
     last_disk_sample_ms: Option<i64>,
-    disk_warn_pct: f64,
     temp_warn_c: f64,
-    disk_edges: BTreeMap<String, Edge>,
     temp_edges: BTreeMap<String, Edge>,
+    statvfs: fn(&Path) -> Result<crate::sys::FsStat, String>,
 }
 
 impl Metrics {
@@ -223,7 +297,6 @@ impl Metrics {
         sys_root: PathBuf,
         interval: Duration,
         disk_sample_every: Duration,
-        disk_warn_pct: f64,
         temp_warn_c: f64,
     ) -> Metrics {
         Metrics {
@@ -232,11 +305,16 @@ impl Metrics {
             interval,
             disk_sample_every,
             last_disk_sample_ms: None,
-            disk_warn_pct,
             temp_warn_c,
-            disk_edges: BTreeMap::new(),
             temp_edges: BTreeMap::new(),
+            statvfs: crate::sys::statvfs,
         }
+    }
+
+    /// Ask `f`, not the system, how full a mount is (tests).
+    pub fn with_statvfs(mut self, f: fn(&Path) -> Result<crate::sys::FsStat, String>) -> Metrics {
+        self.statvfs = f;
+        self
     }
 
     fn read(&self, name: &str) -> Option<String> {
@@ -311,12 +389,15 @@ impl Poll for Metrics {
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
         out.push(self.system_sample(device, now_ms));
         let remind = 6 * 3600 * 1000;
-        let mounts = self
-            .read("self/mounts")
-            .map(|t| parse_mounts(&t))
-            .unwrap_or_default();
-        // Disk samples go out every `disk_sample_every` (FT-838); the fill
-        // warning below is still checked on every poll.
+        let mounts = match self.read("self/mountinfo") {
+            Some(t) => parse_mountinfo(&t),
+            None => self
+                .read("self/mounts")
+                .map(|t| parse_mounts(&t))
+                .unwrap_or_default(),
+        };
+        // Disk samples go out every `disk_sample_every` (FT-838); the
+        // pipeline judges from them whether a disk is full (FT-1558).
         let disk_samples = self.last_disk_sample_ms.is_none_or(|t| {
             now_ms.saturating_sub(t) >= self.disk_sample_every.as_millis() as i64 || now_ms < t
         });
@@ -324,7 +405,7 @@ impl Poll for Metrics {
             self.last_disk_sample_ms = Some(now_ms);
         }
         for m in mounts.into_iter().take(64) {
-            let Ok(st) = crate::sys::statvfs(Path::new(&m.target)) else {
+            let Ok(st) = (self.statvfs)(Path::new(&m.target)) else {
                 continue;
             };
             if st.total == 0 {
@@ -335,56 +416,24 @@ impl Poll for Metrics {
             let usable = used + st.avail as f64;
             let used_pct = pct(used, usable);
             if disk_samples {
-                out.push(
-                    Event::new(
-                        device,
-                        Source::Metrics,
-                        now_ms,
-                        Severity::Info,
-                        format!("disk sample {}", m.target),
-                    )
-                    .with_field("sample", "disk")
-                    .with_field("mount", cut(&m.target, 200))
-                    .with_field("fstype", m.fstype.clone())
-                    .with_field("used_pct", used_pct.to_string())
-                    .with_field("free_bytes", st.avail.to_string())
-                    .with_field("inodes_free", st.inodes_free.to_string()),
-                );
-            }
-            let edge = self.disk_edges.entry(m.target.clone()).or_default();
-            if used_pct >= self.disk_warn_pct {
-                if edge.bad(now_ms, remind) {
-                    let sev = if used_pct >= 98.0 {
-                        Severity::Error
-                    } else {
-                        Severity::Warning
-                    };
-                    out.push(
-                        Event::new(
-                            device,
-                            Source::Metrics,
-                            now_ms,
-                            sev,
-                            format!("disk {} is {used_pct}% full", m.target),
-                        )
-                        .with_field("mount", cut(&m.target, 200))
-                        .with_field("used_pct", used_pct.to_string()),
-                    );
+                let mut e = Event::new(
+                    device,
+                    Source::Metrics,
+                    now_ms,
+                    Severity::Info,
+                    format!("disk sample {}", m.target),
+                )
+                .with_field("sample", "disk")
+                .with_field("mount", cut(&m.target, 200))
+                .with_field(FIELD_MOUNT_KEY, cut(&m.target, 400))
+                .with_field("fstype", m.fstype.clone())
+                .with_field("used_pct", used_pct.to_string())
+                .with_field("free_bytes", st.avail.to_string())
+                .with_field("inodes_free", st.inodes_free.to_string());
+                if m.read_only {
+                    e = e.with_field("ro", "yes");
                 }
-            } else if edge.good() {
-                out.push(
-                    Event::new(
-                        device,
-                        Source::Metrics,
-                        now_ms,
-                        Severity::Notice,
-                        format!(
-                            "disk {} is back under {}% full",
-                            m.target, self.disk_warn_pct
-                        ),
-                    )
-                    .with_field("mount", cut(&m.target, 200)),
-                );
+                out.push(e);
             }
         }
         let temps = read_hwmon(&self.sys_root);

@@ -29,6 +29,7 @@
 
 pub mod agent;
 pub mod collectors;
+pub mod conditions;
 pub mod config;
 pub mod keys;
 pub mod out;

@@ -8,7 +8,9 @@
 Description=FlynnOS: nightly copy of the records to the private design repo
 
 [Timer]
-OnCalendar=*-*-* 03:17:00
+# after the nightly backup: sea-backup stops flynnosd at 03:17 and the custody
+# check runs from 03:30, so no start (delay included) falls in the 03:00 hour
+OnCalendar=*-*-* 04:07:00
 # a random start inside the next 20 minutes, so the push does not land on the
 # minute with every other cron on the network
 RandomizedDelaySec=20min

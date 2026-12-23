@@ -268,6 +268,9 @@ pub trait Transport {
     /// Read up to `buf.len()` bytes, waiting at most `timeout` for the first
     /// byte. `Ok(0)` means nothing arrived in time.
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error>;
+    /// Give up any claim on the line, so that a new handle can take it. The
+    /// next use of this one claims it again.
+    fn release(&mut self) {}
 }
 
 /// Retry and timing settings for a client.
@@ -312,6 +315,11 @@ impl<T: Transport> Client<T> {
 
     pub fn into_transport(self) -> T {
         self.transport
+    }
+
+    /// See [`Transport::release`].
+    pub fn release_transport(&mut self) {
+        self.transport.release();
     }
 
     /// Swap in a fresh transport (for example after the USB cable was replugged).
