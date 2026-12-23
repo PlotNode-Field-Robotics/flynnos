@@ -497,6 +497,10 @@ jobs:
           echo "$PDFIUM_SO_SHA256  libpdfium.so" > "stage/$name/PDFIUM.sha256"
           # the Portal web app: the whole dist/, precompressed files included
           cp -R web/dist "stage/$name/web"
+          # copies of hand-installed files, for the updater's drift report (FT-1620)
+          mkdir "stage/$name/host"
+          cp scripts/arcade-update.sh deploy/arcade-update/*.service deploy/arcade-update/*.timer \
+            deploy/caddy/Caddyfile.template "stage/$name/host/"
           # "<shortsha> <commit time>": the updater refuses to go back in time.
           echo "$SHORT $(git log -1 --format=%ct)" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
