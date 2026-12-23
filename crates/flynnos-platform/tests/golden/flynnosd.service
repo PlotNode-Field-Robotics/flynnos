@@ -19,7 +19,7 @@ RestartSec=2s
 TimeoutStartSec=infinity
 TimeoutStopSec=30s
 UMask=0077
-# A private /run/flynnos for ssh connection sockets (devices.md: device access).
+# A private /run/flynnos. Nothing uses it since the certificate path was removed (FT-1723).
 RuntimeDirectory=flynnos
 RuntimeDirectoryMode=0700
 # Logs go to FlynnOS's own journal namespace (journalctl --namespace=flynnos);
