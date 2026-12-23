@@ -232,6 +232,9 @@ pub struct Session<T: Transport, S: Store> {
     pub api: Eero<T>,
     store: S,
     token: Secret,
+    /// What the token file was last seen to hold. It is older than `token`
+    /// after a failed save.
+    in_file: Secret,
 }
 
 impl<T: Transport, S: Store> std::fmt::Debug for Session<T, S> {
@@ -245,13 +248,25 @@ impl<T: Transport, S: Store> std::fmt::Debug for Session<T, S> {
 impl<T: Transport, S: Store> Session<T, S> {
     pub fn open(api: Eero<T>, store: S) -> Result<Self, String> {
         let token = store.load()?;
-        Ok(Session { api, store, token })
+        let in_file = token.clone();
+        Ok(Session {
+            api,
+            store,
+            token,
+            in_file,
+        })
     }
 
     /// Read the token file again (a new `login` may have written it).
-    /// True when the token in the file differs from the one in use.
+    /// True when the file holds a different token than it did before, which
+    /// then replaces the one in use. A file left old by a failed save is not
+    /// taken back over the newer token in memory.
     pub fn reload(&mut self) -> Result<bool, String> {
         let t = self.store.load()?;
+        if t == self.in_file {
+            return Ok(false);
+        }
+        self.in_file = t.clone();
         let changed = t != self.token;
         self.token = t;
         Ok(changed)
@@ -268,7 +283,17 @@ impl<T: Transport, S: Store> Session<T, S> {
                     // eero has already replaced the old token: keep the new
                     // one even when it cannot be written down
                     self.token = new;
-                    if let Err(e) = self.store.save(&self.token) {
+                    let saved = self.store.save(&self.token);
+                    // after a failed save, whatever the file holds is stale
+                    match &saved {
+                        Ok(()) => self.in_file = self.token.clone(),
+                        Err(_) => {
+                            if let Ok(left) = self.store.load() {
+                                self.in_file = left;
+                            }
+                        }
+                    }
+                    if let Err(e) = saved {
                         crate::log::warn(&format!(
                             "{e}; the new eero token is kept in memory only, a restart needs a new login"
                         ));
@@ -403,6 +428,50 @@ mod tests {
             seen.last().unwrap().session.as_ref().unwrap().expose(),
             "tok-REFRESHED-SYNTHETIC"
         );
+    }
+
+    #[test]
+    fn reload_after_a_failed_save_keeps_the_newer_token() {
+        /// A file whose saves fail, leaving `leaves` in it when set.
+        struct Stuck {
+            file: std::sync::Mutex<Secret>,
+            leaves: Option<&'static str>,
+        }
+        impl Store for Stuck {
+            fn load(&self) -> Result<Secret, String> {
+                Ok(self.file.lock().unwrap().clone())
+            }
+            fn save(&self, _: &Secret) -> Result<(), String> {
+                if let Some(t) = self.leaves {
+                    *self.file.lock().unwrap() = Secret::new(t);
+                }
+                Err("disk full".into())
+            }
+        }
+        // the old token stays, or a cut-off write leaves a mangled one
+        for leaves in [None, Some("tok-HALF-SYNTHETIC")] {
+            let f = Fake::default();
+            f.on("GET", "/2.2/account", 401, EXPIRED);
+            f.on("GET", "/2.2/account", 200, OK_ACCOUNT);
+            f.on(
+                "POST",
+                "/2.2/login/refresh",
+                200,
+                r#"{"meta":{"code":200},"data":{"user_token":"tok-REFRESHED-SYNTHETIC"}}"#,
+            );
+            let store = Stuck {
+                file: std::sync::Mutex::new(Secret::new("tok-OLD-SYNTHETIC")),
+                leaves,
+            };
+            let mut s = Session::open(Eero::new(f), store).unwrap();
+            assert!(s.with_refresh(|a, t| a.account(t)).is_ok());
+            assert!(!s.reload().unwrap());
+            assert_eq!(s.token.expose(), "tok-REFRESHED-SYNTHETIC");
+            // a new login writing the file is still picked up
+            *s.store.file.lock().unwrap() = Secret::new("tok-LOGIN-SYNTHETIC");
+            assert!(s.reload().unwrap());
+            assert_eq!(s.token.expose(), "tok-LOGIN-SYNTHETIC");
+        }
     }
 
     #[test]
