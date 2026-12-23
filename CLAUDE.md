@@ -42,11 +42,18 @@ cargo test --workspace --locked
 ```
 
 Tests run on GitHub (pull requests and the merge queue run Linux x86_64 only; a push
-to main runs Linux aarch64 and macOS arm64; a manual run does all three; a pull
-request or merge-queue run that changes only root `*.md` files, or text and images
-under `docs/` (not `docs/gem`) and `skills/`, skips the test legs). Locally,
-`cargo build`, `cargo fmt --check` and `cargo clippy` are enough. Commit
-`Cargo.lock` changes; CI uses `--locked`.
+to main runs Linux aarch64; a manual run does both; a pull request or merge-queue
+run that changes only root `*.md` files, or text and images under `docs/` (not
+`docs/gem`) and `skills/`, skips the test legs). Locally, `cargo build`,
+`cargo fmt --check` and `cargo clippy` are enough. Commit `Cargo.lock` changes;
+CI uses `--locked`.
+
+Mac tests are not in CI (FT-1693). Before each Tentacle release the project lead
+runs them on one of the owner's Macs, by hand:
+`scripts/mac-tests.sh <commit or tag> <work folder>` (`--all` for the whole
+workspace). `mac-install.yml` runs the Tentacle checks and the live install on a
+GitHub Mac weekly and by hand. There is no self-hosted runner: this repo is
+public.
 
 ### Refreshing golden fixtures (no local tests)
 

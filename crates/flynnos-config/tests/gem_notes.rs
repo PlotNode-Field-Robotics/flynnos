@@ -64,7 +64,10 @@ fn rig(name: &str, server: &str, answer: &Value) -> Rig {
         direct: false,
         kill: "/bin/kill".into(),
         root_only: false,
-        limit: Duration::from_millis(1500),
+        // far longer than the product's `LIMIT`: the first start of a new
+        // script can take seconds on macOS, and the tests that expect an
+        // answer are not about the time. The tests of the limit set their own.
+        limit: Duration::from_secs(30),
     };
     Rig { dir, door }
 }
@@ -204,7 +207,8 @@ fn dead_garbage_and_huge_answers_give_the_one_line() {
             "head -c 3000000 /dev/zero | tr '\\0' 'a'; echo; sleep 1".to_string(),
         ),
     ] {
-        let r = rig(name, &server, &Value::Null);
+        let mut r = rig(name, &server, &Value::Null);
+        r.door.limit = Duration::from_millis(1500);
         let started = Instant::now();
         let t = text(&r, &["bug"]);
         assert!(started.elapsed() < Duration::from_millis(3000), "{name}");
