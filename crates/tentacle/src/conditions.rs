@@ -207,9 +207,9 @@ pub struct DiskSample<'a> {
     pub partial: bool,
     /// Figures of a whole ZFS pool.
     pub pool: bool,
-    /// The mount is still full by its own figures: these do not end an open
-    /// report.
-    pub held: bool,
+    /// The other mount point the fill is from, when a pool's sample says a
+    /// dataset's. Said in the report, which stays about `mount`.
+    pub fullest: Option<&'a str>,
 }
 
 impl Conditions {
@@ -262,7 +262,7 @@ impl Conditions {
             read_only,
             partial,
             pool,
-            held,
+            fullest,
         } = d;
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
@@ -288,8 +288,8 @@ impl Conditions {
         l.pooled |= pool;
         // a disk that turned read-only is left as it was: its errors have
         // their own playbook
-        let kept = (partial && l.pooled) || held;
-        if !watched || !used_pct.is_finite() || (kept && l.over && used_pct < limit) {
+        if !watched || !used_pct.is_finite() || (partial && l.pooled && l.over && used_pct < limit)
+        {
             return;
         }
         let severity = if used_pct >= 98.0 {
@@ -300,9 +300,16 @@ impl Conditions {
         // not "is N% full": that is the old collector's line, which
         // msd_filling still matches, and one problem is one suggestion
         let full = || {
-            let msg = format!("disk {subject} nearly full: {used_pct}% used");
-            disk_event(device, t, &subject, severity, "over", msg)
-                .with_field("used_pct", used_pct.to_string())
+            let mut msg = format!("disk {subject} nearly full: {used_pct}% used");
+            if let Some(at) = fullest {
+                msg = format!("{msg} (in {at})");
+            }
+            let e = disk_event(device, t, &subject, severity, "over", msg)
+                .with_field("used_pct", used_pct.to_string());
+            match fullest {
+                Some(at) => e.with_field("fullest", at),
+                None => e,
+            }
         };
         let clear_below = limit - DISK_CLEAR_MARGIN_PCT;
         if !l.over {
@@ -360,7 +367,7 @@ impl Conditions {
             read_only: false,
             partial: false,
             pool: false,
-            held: false,
+            fullest: None,
         };
         self.disk(device, t, d, limit, out);
     }

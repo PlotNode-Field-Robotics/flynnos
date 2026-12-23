@@ -37,8 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::collectors::metrics::{
-    ZPOOL_LIST, arc_reclaimable_kb, out_of_room, parse_zpool, pool_of, says_read_only,
-    short_of_room,
+    ZPOOL_LIST, arc_reclaimable_kb, parse_zpool, pool_of, pool_order, says_read_only, short_of_room,
 };
 use crate::util::run_cmd;
 
@@ -555,25 +554,33 @@ impl Prober {
             .and_then(|o| {
                 parse_zpool(&String::from_utf8_lossy(&o.stdout)).remove(pool_of(&zfs.source))
             });
-        // the pool, or the dataset at a quota of its own, as the samples
-        // judge it
-        let source = zfs.source.clone();
-        let mut others: BTreeMap<String, String> = mount_lines(&host)
-            .filter(|m| m.fstype == "zfs" && m.source != source)
-            .filter(|m| pool_of(&m.source) == pool_of(&source))
+        // the pool, or a dataset of it, as the samples judge it
+        let name = pool_of(&zfs.source);
+        let siblings: Vec<MountLine> = mount_lines(&host)
+            .filter(|m| m.fstype == "zfs" && m.source != zfs.source)
+            .filter(|m| pool_of(&m.source) == name)
+            .collect();
+        // the pool's report speaks for its datasets, so a check of the mount
+        // that stands for it does too
+        let asked_order = pool_order(&zfs.target, &zfs.source, name);
+        let stands_for_pool = siblings
+            .iter()
+            .all(|m| asked_order < pool_order(&m.target, &m.source, name));
+        let others: BTreeMap<String, String> = siblings
+            .into_iter()
             // what the sandbox covers (`/root`) would be answered for by it
             .filter(|m| {
                 let seen = covering(&own, &m.target);
                 let real = covering(&host, &m.target);
                 !matches!((real, seen), (Some(h), Some(s)) if h.dev != s.dev)
             })
+            .filter(|m| !m.read_only)
             .map(|m| (m.source, m.target))
             .collect();
-        while others.len() > 32 {
-            others.pop_last();
-        }
         // asked on its own: only this answer is needed
-        let asked = self.df_rows(&[mount.to_string()]).first().copied();
+        let asked = self
+            .df_rows(&[mount.to_string()])
+            .and_then(|r| r.first().copied());
         let Some(pool) = pool else {
             // without the pool the dataset's own figure can say yes, never no
             return asked.filter(|r| r.0 > n).map(|_| true);
@@ -582,30 +589,36 @@ impl Prober {
             return Some(true);
         }
         let (fill, avail) = asked?;
-        // a sibling `df` cannot read (Docker's layers) is left out
-        let others: Vec<String> = others.into_values().collect();
-        let mut rows = self.df_rows(&others);
-        let most = rows.iter().map(|r| r.1).max();
-        rows.push((fill, avail));
-        Some(
-            out_of_room(&rows, &pool).is_some_and(|(worst, _)| worst > n)
-                || (fill > n && fill > pool.used_pct() && short_of_room(avail, &pool, most)),
-        )
+        if fill > n {
+            return Some(true);
+        }
+        if !stands_for_pool || others.is_empty() {
+            return Some(false);
+        }
+        // a sibling `df` cannot read (Docker's layers) is left out; when `df`
+        // did not run at all, nothing is known
+        let others: Vec<String> = others.into_values().take(32).collect();
+        let rows = self.df_rows(&others)?;
+        // one that is short of room on its own has its own report
+        Some(rows.iter().enumerate().any(|(i, r)| {
+            let most = rows
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .fold(avail, |most, (_, o)| most.max(o.1));
+            r.0 > n && !short_of_room(r.1, &pool, most)
+        }))
     }
 
     /// `df` of these paths: how full each is (percent) and what it has free
-    /// (bytes), in order. A path `df` cannot read gives no row.
-    fn df_rows(&self, paths: &[String]) -> Vec<(f64, u64)> {
-        if paths.is_empty() {
-            return Vec::new();
-        }
+    /// (bytes), in order. A path `df` cannot read gives no row; `None` when
+    /// `df` did not run.
+    fn df_rows(&self, paths: &[String]) -> Option<Vec<(f64, u64)>> {
         let mut argv = vec![self.df.to_string(), "-Pk".to_string()];
         argv.extend_from_slice(paths);
         // it exits 1 when one path fails, and still lists the rest
-        let Some(o) = self.run_probe(&argv) else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&o.stdout)
+        let o = self.run_probe(&argv)?;
+        let rows = String::from_utf8_lossy(&o.stdout)
             .lines()
             .skip(1)
             .filter_map(|line| {
@@ -622,7 +635,8 @@ impl Prober {
                 };
                 Some((fill, avail.saturating_mul(1024)))
             })
-            .collect()
+            .collect();
+        Some(rows)
     }
 
     fn disk_used_pct(&self, mount: &str) -> Option<f64> {

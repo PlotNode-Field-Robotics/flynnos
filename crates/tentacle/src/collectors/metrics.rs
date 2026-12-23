@@ -15,7 +15,7 @@ use crate::util::run_cmd;
 use kora_core::{Event, Severity, Source};
 
 use super::{Poll, cut};
-use crate::conditions::{DISK_CLEAR_MARGIN_PCT, FIELD_MOUNT_KEY};
+use crate::conditions::FIELD_MOUNT_KEY;
 use crate::util::Edge;
 
 /// One PSI line's averages.
@@ -282,34 +282,18 @@ fn zpool_list() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// The slop ZFS keeps back: a 32nd of the pool, at most 128 GiB.
-fn zfs_slop(pool: &Zpool) -> u64 {
-    (pool.alloc.saturating_add(pool.free) / 32).min(128 << 30)
-}
-
 /// Has a dataset clearly less room than its neighbours, as with a quota?
 /// `others` is the most any other mounted dataset of the pool has free:
-/// without a quota they all have the same, after slop and parity. A dataset
-/// with no neighbour is judged by [`out_of_room`] alone.
-pub fn short_of_room(avail: u64, pool: &Zpool, others: Option<u64>) -> bool {
-    others.is_some_and(|o| {
-        let room = o.min(pool.free);
-        avail < room - room / 4
-    })
+/// without a quota they all have the same, after slop and parity.
+pub fn short_of_room(avail: u64, pool: &Zpool, others: u64) -> bool {
+    let room = others.min(pool.free);
+    avail < room - room / 4
 }
 
-/// Is every mounted dataset of a pool short of room that the pool still
-/// shows as free, as with one quota over all of them or a big reservation?
-/// `datasets` are their `(fill, avail)`; the answer is the fullest fill and
-/// the most any has free. Short means: less than a third of the pool's free
-/// less the slop. A third, because `zpool list` counts raidz parity as free
-/// and a dataset never does: raidz1 gives a dataset at least half of it,
-/// raidz2 and raidz3 as usually laid out at least a third.
-pub fn out_of_room(datasets: &[(f64, u64)], pool: &Zpool) -> Option<(f64, u64)> {
-    let most = datasets.iter().map(|d| d.1).max()?;
-    let fill = datasets.iter().map(|d| d.0).fold(0.0, f64::max);
-    (most < pool.free.saturating_sub(zfs_slop(pool)) / 3 && fill > pool.used_pct())
-        .then_some((fill, most))
+/// Which of a pool's mounts stands for it is the least by this: `/`, else the
+/// pool's own dataset, else the shortest mount point.
+pub fn pool_order<'a>(target: &'a str, source: &str, pool: &str) -> (bool, bool, usize, &'a str) {
+    (target != "/", source != pool, target.len(), target)
 }
 
 /// The pool a ZFS mount source (`pool/dataset`, `pool/ds@snap`) is in.
@@ -541,10 +525,6 @@ pub const FIELD_ZFS_QUIET: &str = "tentacle.zfs_quiet";
 /// was cut short: a disk that is not in it may still be there. Taken off by
 /// the pipeline, never sent.
 pub const FIELD_LIST_CUT: &str = "tentacle.list_cut";
-/// The field on a pool's sample whose mount is still full by its own figures:
-/// an open report about it is not closed by the pool's. Taken off by the
-/// pipeline, never sent.
-pub const FIELD_ZFS_HELD: &str = "tentacle.zfs_held";
 /// Most datasets listed there.
 const QUIET_MAX: usize = 256;
 
@@ -560,11 +540,9 @@ enum Figures {
         pool: Zpool,
         /// Its datasets that are not sampled.
         quiet: String,
-        /// `(fill, free)` to say in the pool's place: the mount's own when it
-        /// is at a quota, the datasets' when all are out of room.
-        short: Option<(f64, u64)>,
-        /// The mount is still full by its own figures.
-        held: bool,
+        /// `(fill, free, mount point)` of the fullest of those and of the
+        /// mount itself, when that is fuller than the pool.
+        fullest: Option<(f64, u64, String)>,
     },
     /// A dataset over the limit and fuller than its pool: at its quota.
     Quota,
@@ -649,18 +627,12 @@ impl Metrics {
                 continue;
             };
             let read_only = list.iter().all(|m| m.read_only);
-            list.sort_by_key(|m| {
-                (
-                    m.target != "/",
-                    m.source != name,
-                    m.target.len(),
-                    m.target.clone(),
-                )
+            list.sort_by_cached_key(|m| {
+                let (root, other, len, target) = pool_order(&m.target, &m.source, &name);
+                (root, other, len, target.to_string())
             });
             let own: Vec<Option<(f64, u64)>> =
                 list.iter().map(|m| self.own_fill(&m.target)).collect();
-            // a report opens at the limit and clears this far under it
-            let still_full = self.disk_limit - DISK_CLEAR_MARGIN_PCT;
             let at_quota = |i: usize| {
                 let Some((fill, avail)) = own[i] else {
                     return false;
@@ -671,23 +643,29 @@ impl Metrics {
                     .filter(|(j, _)| *j != i)
                     .filter_map(|(_, o)| o.map(|o| o.1))
                     .max();
+                // with no figures for the pool's mount, each full dataset
+                // is said for itself
                 fill >= self.disk_limit
-                    && fill > pool.used_pct()
-                    && short_of_room(avail, pool, others)
+                    && (own[0].is_none()
+                        || fill > pool.used_pct()
+                            && others.is_some_and(|o| short_of_room(avail, pool, o)))
             };
-            let mounted: Vec<(f64, u64)> = own.iter().flatten().copied().collect();
-            let short = out_of_room(&mounted, pool)
-                .filter(|(fill, _)| *fill >= still_full)
-                .or_else(|| own.first().copied().flatten().filter(|_| at_quota(0)));
-            let held = own
-                .first()
-                .copied()
-                .flatten()
-                .is_some_and(|(fill, _)| fill >= still_full && fill > pool.used_pct());
             let mut list = list.into_iter();
             let Some(mut first) = list.next() else {
                 continue;
             };
+            // what a reader of the pool's report must still be told of
+            let mut fullest: Option<(f64, u64, String)> = None;
+            let mut see = |i: usize, m: &Mount| {
+                if let Some((fill, avail)) = own[i]
+                    && !m.read_only
+                    && fill > fullest.as_ref().map_or(pool.used_pct(), |f| f.0)
+                {
+                    fullest = Some((fill, avail, m.target.clone()));
+                }
+            };
+            see(0, &first);
+            // the pool is read-only when all of it is
             first.read_only = read_only;
             let mut quiet = Vec::new();
             for (i, m) in list.enumerate().map(|(i, m)| (i + 1, m)) {
@@ -696,7 +674,10 @@ impl Metrics {
                 };
                 if at_quota(i) {
                     all.push((m, Figures::Quota));
-                } else if quiet.len() < 2 * QUIET_MAX {
+                    continue;
+                }
+                see(i, &m);
+                if quiet.len() < 2 * QUIET_MAX {
                     quiet.push(fill.to_string());
                     quiet.push(cut(&m.target, 400).to_string());
                 } else {
@@ -706,8 +687,7 @@ impl Metrics {
             let figures = Figures::Pool {
                 pool: pool.clone(),
                 quiet: quiet.join("\0"),
-                short,
-                held,
+                fullest,
             };
             all.push((first, figures));
         }
@@ -731,11 +711,11 @@ impl Metrics {
             let own = pct(used, usable);
             // the pool's own dataset may be at a quota too
             let (used_pct, free) = match &figures {
-                // the root dataset's own `avail` leaves out parity and slop
                 Figures::Pool {
-                    pool, short: None, ..
-                } => (pool.used_pct(), pool.free.min(st.avail)),
-                Figures::Pool { short: Some(s), .. } => *s,
+                    fullest: Some(f), ..
+                } => (f.0, f.1),
+                // the root dataset's own `avail` leaves out parity and slop
+                Figures::Pool { pool, .. } => (pool.used_pct(), pool.free.min(st.avail)),
                 _ => (own, st.avail),
             };
             let mut e = Event::new(
@@ -755,12 +735,10 @@ impl Metrics {
             match figures {
                 Figures::Fs => {}
                 Figures::Quota => e = e.with_field("zfs", "dataset"),
-                Figures::Pool {
-                    quiet, short, held, ..
-                } => {
-                    e = e.with_field("zfs", if short.is_some() { "dataset" } else { "pool" });
-                    if held && short.is_none() {
-                        e = e.with_field(FIELD_ZFS_HELD, "yes");
+                Figures::Pool { quiet, fullest, .. } => {
+                    e = e.with_field("zfs", "pool");
+                    if let Some((_, _, at)) = fullest.filter(|f| f.2 != m.target) {
+                        e = e.with_field("fullest", cut(&at, 200));
                     }
                     if !quiet.is_empty() {
                         e = e.with_field(FIELD_ZFS_QUIET, quiet);

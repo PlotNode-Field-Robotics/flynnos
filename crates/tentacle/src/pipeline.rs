@@ -46,7 +46,7 @@ use kora_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::collectors::metrics::{FIELD_LIST_CUT, FIELD_ZFS_HELD, FIELD_ZFS_QUIET};
+use crate::collectors::metrics::{FIELD_LIST_CUT, FIELD_ZFS_QUIET};
 use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
 
@@ -584,7 +584,6 @@ impl Pipeline {
         let mount_key = raw.fields.remove(FIELD_MOUNT_KEY);
         let quiet = raw.fields.remove(FIELD_ZFS_QUIET);
         let list_cut = raw.fields.remove(FIELD_LIST_CUT).is_some();
-        let held = raw.fields.remove(FIELD_ZFS_HELD).is_some();
         let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
@@ -601,7 +600,7 @@ impl Pipeline {
         let sample = e.fields.contains_key("sample");
         if sample {
             e.refresh_fingerprint();
-            self.levels(&e, mount_key.as_deref(), held, now_ms, &mut outs);
+            self.levels(&e, mount_key.as_deref(), now_ms, &mut outs);
             if list_cut {
                 self.conditions.disk_list_was_cut();
             }
@@ -965,14 +964,7 @@ impl Pipeline {
         std::mem::take(&mut self.unsaved)
     }
 
-    fn levels(
-        &mut self,
-        e: &Event,
-        mount_key: Option<&str>,
-        held: bool,
-        now_ms: i64,
-        outs: &mut Vec<Out>,
-    ) {
+    fn levels(&mut self, e: &Event, mount_key: Option<&str>, now_ms: i64, outs: &mut Vec<Out>) {
         let mut said = Vec::new();
         let number = |k: &str| e.fields.get(k).and_then(|v| v.parse::<f64>().ok());
         let device = self.s.device.clone();
@@ -999,7 +991,7 @@ impl Pipeline {
                         read_only: e.fields.get("ro").map(String::as_str) == Some("yes"),
                         partial: e.fields.get("zfs").map(String::as_str) == Some("per_dataset"),
                         pool: e.fields.get("zfs").map(String::as_str) == Some("pool"),
-                        held,
+                        fullest: e.fields.get("fullest").map(String::as_str),
                     };
                     self.conditions
                         .disk(&device, e.time_ms, d, self.s.disk_full_pct, &mut said);

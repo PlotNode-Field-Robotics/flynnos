@@ -367,7 +367,7 @@ fn a_report_from_dataset_figures_is_closed_by_them() {
             read_only: false,
             partial: true,
             pool: false,
-            held: false,
+            fullest: None,
         };
         c.disk("DV-0", T0 + n * MIN5, d, 90.0, &mut out);
         out.len()
@@ -391,7 +391,7 @@ fn per_dataset_figures_never_close_a_full_pool() {
                 read_only: false,
                 partial,
                 pool: !partial,
-                held: false,
+                fullest: None,
             },
             90.0,
             &mut out,
@@ -851,6 +851,14 @@ fn zfs_slop_alone_gives_no_second_report() {
             let (disks, _) = round(&mut m, 0);
             assert_eq!(disks.len(), 1, "{root} {alone}: {disks:?}");
             assert_eq!(field(&disks[0], "zfs"), "pool", "{root} {alone}");
+            // the big dataset's own fill, which is more than the pool's
+            let want = if root == "/a" {
+                889.0 / 968.0
+            } else {
+                919.0 / 968.0
+            };
+            let got: f64 = field(&disks[0], "used_pct").parse().unwrap();
+            assert!((got - want * 100.0).abs() < 0.01, "{root} {alone}: {got}");
         }
     }
 }
@@ -871,7 +879,9 @@ fn the_check_takes_slop_for_slop_too() {
     let p = prober(&d)
         .with_zpool(d.join("zpool").to_str().unwrap())
         .with_df(d.join("df").to_str().unwrap());
-    assert_eq!(p.answer("disk_used_above:/a/big:90", T0), Some(false));
+    assert_eq!(p.answer("disk_used_above:/a/big:90", T0), Some(true));
+    assert_eq!(p.answer("disk_used_above:/a:90", T0), Some(true));
+    assert_eq!(p.answer("disk_used_above:/a:93", T0 + MIN5), Some(false));
 }
 
 static CUT_FREE: AtomicU64 = AtomicU64::new(0);
@@ -1025,18 +1035,15 @@ fn a_reservation_that_leaves_no_room_is_reported_on_the_pool() {
     assert_eq!(field(&disks[0], "mount"), "/tank");
     assert_eq!(field(&disks[0], "used_pct"), "95");
     assert_eq!(field(&disks[0], "free_bytes"), "10");
-    assert_eq!(field(&disks[0], "zfs"), "dataset");
+    assert_eq!(field(&disks[0], "fullest"), "/tank/data");
 }
 
-static SIBLING_FREE: AtomicU64 = AtomicU64::new(900);
-static FULL_ROOT_FREE: AtomicU64 = AtomicU64::new(80);
-
-/// The pool's own dataset is at its quota; its neighbour's room varies.
-fn full_root(p: &Path) -> Result<FsStat, String> {
-    let (used, avail) = if p.ends_with("data") {
-        (10, SIBLING_FREE.load(Ordering::Relaxed))
+/// `quota=900G` on the only mounted dataset of a 1000G pool, or 920G.
+fn lone_quota(p: &Path) -> Result<FsStat, String> {
+    let (used, avail) = if p.ends_with("q920") {
+        (828, 92)
     } else {
-        (950, FULL_ROOT_FREE.load(Ordering::Relaxed))
+        (855, 45)
     };
     Ok(FsStat {
         total: used + avail,
@@ -1047,33 +1054,96 @@ fn full_root(p: &Path) -> Result<FsStat, String> {
 }
 
 #[test]
-fn a_full_root_dataset_stays_reported_while_its_neighbours_run_short() {
-    let d = tmp("root-held");
-    put(&d, "proc/self/mountinfo", TANK_AND_DATA);
-    // A third of the pool's 200 free less its 31 slop is 56. The root has
-    // 80, so it is never that far off; beside a neighbour with 100 or with
-    // nothing it is not clearly short either. It stays 92% full.
-    let mut m = metrics(&d, || Ok("tank\t1000\t800\t200\n".into()))
-        .with_statvfs(full_root)
+fn a_dataset_mounted_alone_is_reported_at_its_own_fill() {
+    for (target, pool, fill) in [
+        ("/q900", "tank\t1000\t855\t145\n", "95"),
+        ("/q920", "tank\t1000\t828\t172\n", "90"),
+    ] {
+        let d = tmp(&format!("lone{}", &target[1..]));
+        put(
+            &d,
+            "proc/self/mountinfo",
+            &format!("40 1 0:50 / {target} rw - zfs tank/q rw\n"),
+        );
+        let out = pool.to_string();
+        let mut m = metrics(&d, move || Ok(out.clone())).with_statvfs(lone_quota);
+        let said = disk_reports(&mut m, &mut pipeline_at_90(), 0..3);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains(&format!("{target} nearly full: {fill}% used")),
+            "{said:?}"
+        );
+    }
+}
+
+/// Used of 1000 by `/tank/a` and `/tank/b`, under one quota with the root.
+static A_USED: AtomicU64 = AtomicU64::new(975);
+static B_USED: AtomicU64 = AtomicU64::new(100);
+
+fn shared_quota(p: &Path) -> Result<FsStat, String> {
+    let used = if p.ends_with("a") {
+        A_USED.load(Ordering::Relaxed)
+    } else if p.ends_with("b") {
+        B_USED.load(Ordering::Relaxed)
+    } else {
+        1
+    };
+    // every dataset has the same room left: what the fullest does not use
+    let most = A_USED
+        .load(Ordering::Relaxed)
+        .max(B_USED.load(Ordering::Relaxed));
+    let avail = 1000 - most;
+    Ok(FsStat {
+        total: used + avail,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn the_pools_report_follows_its_fullest_dataset_without_reopening() {
+    let d = tmp("shared-quota");
+    put(
+        &d,
+        "proc/self/mountinfo",
+        "40 1 0:50 / /tank rw - zfs tank rw\n\
+         41 1 0:51 / /tank/a rw - zfs tank/a rw\n\
+         42 1 0:52 / /tank/b rw - zfs tank/b rw\n",
+    );
+    let mut m = metrics(&d, || Ok("tank\t2000\t1000\t1000\n".into()))
+        .with_statvfs(shared_quota)
         .with_disk_limit(90.0);
     let mut p = pipeline_at_90();
     let said = disk_reports(&mut m, &mut p, 0..3);
     assert_eq!(said.len(), 1, "{said:?}");
-    for (n, free) in [(3, 100), (9, 0)] {
-        SIBLING_FREE.store(free, Ordering::Relaxed);
-        let said = disk_reports(&mut m, &mut p, n..n + 6);
-        assert!(
-            !said.iter().any(|s| s.contains("is back under")),
-            "{said:?}"
-        );
-    }
-    // room of its own again
-    FULL_ROOT_FREE.store(950, Ordering::Relaxed);
-    let said = disk_reports(&mut m, &mut p, 15..21);
-    assert!(
-        said.iter().any(|s| s.contains("/tank is back under")),
-        "{said:?}"
+    assert!(said[0].contains("/tank nearly full"), "{said:?}");
+    assert!(said[0].contains("(in /tank/a)"), "{said:?}");
+    // another one is the fullest now, at 96%: the same report
+    A_USED.store(100, Ordering::Relaxed);
+    B_USED.store(960, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 3..9);
+    assert!(said.is_empty(), "{said:?}");
+    // under the close limit of 87%
+    B_USED.store(500, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 9..15);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank is back under"), "{said:?}");
+}
+
+#[test]
+fn a_check_is_not_answered_no_when_df_of_the_siblings_did_not_run() {
+    let d = tmp("probe-hang");
+    put(&d, "proc/self/mountinfo", TANK_AND_DATA);
+    script(&d.join("zpool"), "printf 'tank\\t100\\t10\\t90\\n'");
+    script(
+        &d.join("df"),
+        "shift; case $1 in /tank/data) exec sleep 60 ;; esac; echo head; echo \"x 100 10 90 10% $1\"",
     );
+    let p = prober(&d)
+        .with_zpool(d.join("zpool").to_str().unwrap())
+        .with_df(d.join("df").to_str().unwrap());
+    assert_eq!(p.answer("disk_used_above:/tank:90", T0), None);
 }
 
 /// Raidz1 over three disks: a dataset has two thirds of what the pool counts
@@ -1089,7 +1159,7 @@ fn raidz(p: &Path) -> Result<FsStat, String> {
 }
 
 #[test]
-fn raidz_parity_alone_gives_no_report() {
+fn a_raidz_dataset_is_said_at_its_real_fill() {
     for table in [
         TANK_AND_DATA,
         "41 1 0:51 / /tank/data rw - zfs tank/data rw\n",
@@ -1099,8 +1169,11 @@ fn raidz_parity_alone_gives_no_report() {
         let mut m = metrics(&d, || Ok("tank\t3000\t2700\t300\n".into())).with_statvfs(raidz);
         let (disks, _) = round(&mut m, 0);
         assert_eq!(disks.len(), 1, "{disks:?}");
-        assert_eq!(field(&disks[0], "used_pct"), "90");
-        assert_eq!(field(&disks[0], "zfs"), "pool");
+        // as `df` has it: 1800 of 1969
+        assert!(
+            field(&disks[0], "used_pct").starts_with("91.4"),
+            "{disks:?}"
+        );
     }
 }
 
