@@ -1,19 +1,20 @@
 # Normal CI: formatting, lints, tests, dependency policy.
 # Branch protection requires the single check named `ci` (the last job).
 #
-# Tests run on Linux x86_64 and Linux aarch64 (pull requests and the merge
-# queue run only the x86_64 leg; aarch64 runs on pushes to main and by hand):
-# ARCADE (the home box) is aarch64 Debian. A pull request that changes only
-# documentation skips the test legs (`rust-changes`).
+# Tests run on Linux aarch64 and Linux x86_64. Pull requests and the merge
+# queue run only the aarch64 leg (FT-1616): ARCADE (the home box) is aarch64
+# Debian and installs what main builds, so arm64 is tested before the merge.
+# x86_64 tests run on pushes to main, and a run by hand runs both. A pull
+# request that changes only documentation skips the test legs (`rust-changes`).
 # Mac tests do not run here (FT-1693): the project lead runs them on a Mac with
 # scripts/mac-tests.sh before each Tentacle release, and `mac-install.yml`
 # runs the Mac checks and the live install on a GitHub Mac once a week.
 #
-# A push to main is a commit the merge queue already tested (x86_64 tests,
+# A push to main is a commit the merge queue already tested (aarch64 tests,
 # clippy, checks, Chromium and WebKit), so it runs only what the queue does not:
-# the aarch64 test leg, plus `warm-cache`, which builds on x86_64 so the Rust
-# cache (saved on main only) stays warm for pull requests. A run by hand runs
-# everything.
+# the x86_64 test leg, plus `warm-cache`, which builds on both arches so the
+# Rust caches (saved on main only) stay warm for pull requests. A run by hand
+# runs everything but `warm-cache`.
 name: ci
 
 on:
@@ -21,7 +22,7 @@ on:
     branches: [main]
   pull_request:
   # The merge queue tests the PR on top of the latest main with the same lean
-  # set as a pull request (no arm), plus WebKit (webkit-1440 and
+  # set as a pull request, plus WebKit (webkit-1440 and
   # webkit-390), so a Safari break is stopped before it reaches main. Then it
   # merges it.
   merge_group:
@@ -112,19 +113,13 @@ jobs:
       # The preview worker's fake-worker tests may skip only where /tmp is
       # noexec (the virtual-arcade twins); here they must run.
       FLYNNOS_REQUIRE_EXEC: "1"
-      # sccache settings (FT-1681); used by the x86_64 leg only.
-      SCCACHE_GHA_ENABLED: "true"
-      # Only main writes; pull requests and the merge queue read what main saved.
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-      SCCACHE_IDLE_TIMEOUT: "0"
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests and the merge queue run x86_64 only (the aarch64 leg
-        # is slower); a push to main runs aarch64 only (the queue ran x86_64
-        # on that commit); manual runs run both.
-        os: ${{ fromJSON(contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && '["ubuntu-24.04"]' || github.event_name == 'push' && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        # Pull requests and the merge queue run aarch64 only (what ARCADE
+        # runs, FT-1616); a push to main runs x86_64 only (the queue ran
+        # aarch64 on that commit); manual runs run both.
+        os: ${{ fromJSON(contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && '["ubuntu-24.04-arm"]' || github.event_name == 'push' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,35 +129,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ matrix.os == 'ubuntu-24.04' && 'ci-x86' || 'ci-test' }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # FT-1681: sccache keeps the compiled libraries of our own crates in the
-      # Actions cache, so a crate nobody touched is not compiled again. (The Rust
-      # cache above holds third-party crates only.) A failure here never fails
-      # the job: RUSTC_WRAPPER is set only when the server answers, and
-      # SCCACHE_IGNORE_SERVER_IO_ERROR makes a later loss fall back to rustc.
-      # After the Rust cache on purpose: RUSTC_WRAPPER would change its key.
-      - name: Install sccache
-        id: sccache
-        if: ${{ matrix.os == 'ubuntu-24.04' }}
-        continue-on-error: true
-        timeout-minutes: 3
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.22.0
-          disable_annotations: true
-      # The server keeps the cache token it starts with; the later steps (build
-      # scripts, tests) get it blank.
-      - name: Start sccache (or build without it)
-        if: ${{ matrix.os == 'ubuntu-24.04' }}
-        env:
-          INSTALLED: ${{ steps.sccache.outcome }}
-        run: |
-          if [ "$INSTALLED" = success ] && timeout 60 "$SCCACHE_PATH" --start-server; then
-            echo "RUSTC_WRAPPER=$SCCACHE_PATH" >> "$GITHUB_ENV"
-          else
-            echo "::warning::sccache is not available; building with plain rustc"
-          fi
-          echo "ACTIONS_RUNTIME_TOKEN=" >> "$GITHUB_ENV"
+          # Never the x86_64 leg: ci-x86 also holds clippy's build, which
+          # `warm-cache` saves; a save from here first would leave it out.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.os != 'ubuntu-24.04' }}
       # Real pdfium for the preview worker's PDF tests (Flynn, 2026-12-06):
       # a pinned bblanchon/pdfium-binaries release, checked by sha256. Linux
       # only: the worker refuses to run on macOS until it has a sandbox there.
@@ -207,9 +176,9 @@ jobs:
       # GEM CHECK, pull requests only: the things this PR adds or changes need
       # a written GEM page with a current spec_hash (docs/gem/README.md). It
       # runs in this job so it reuses the build above (no second build), and
-      # reads only the Linux x86_64 leg. The full audit is nightly.
+      # reads only the Linux aarch64 leg. The full audit is nightly.
       - name: GEM check (things added or changed in this PR)
-        if: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && matrix.os == 'ubuntu-24.04' }}
+        if: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && matrix.os == 'ubuntu-24.04-arm' }}
         run: |
           start=$(date +%s)
           git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
@@ -219,10 +188,6 @@ jobs:
           cat gem-check.out
           { echo '### GEM check'; echo '```'; cat gem-check.out; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - name: sccache stats
-        if: ${{ always() && env.RUSTC_WRAPPER != '' }}
-        run: '"$SCCACHE_PATH" --show-stats || true'
-
 
   # The small checks in one job (FT-479): one runner, one toolchain install and
   # one cache instead of six jobs. Every step keeps its own name and still fails
@@ -439,21 +404,20 @@ jobs:
         if: ${{ always() && steps.mcp_up_2.outcome != 'skipped' }}
         run: pkill -f "flynnos-mcp .*--http 127.0.0.1:8931" -u "$(id -u)" || true
 
-  # Push to main only: pull requests restore the x86_64 Rust cache (clippy,
-  # checks and the x86_64 tests share the key ci-x86) but only main saves it,
-  # and a push to main no longer runs those jobs. This one builds what they
-  # build and saves the cache. It runs no tests (the merge queue ran them).
+  # Push to main only: pull requests restore the Rust caches that only main
+  # saves: ci-x86 (clippy and checks, x86_64) and ci-test (the aarch64 test
+  # leg), and a push to main runs none of those jobs. This one builds what they
+  # build and saves both caches. It runs no tests, so a failing test on main
+  # never leaves a cache unsaved.
   warm-cache:
+    name: warm-cache (${{ matrix.os }})
     if: ${{ github.event_name == 'push' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      # sccache settings (FT-1681): this job fills the cache the x86_64 tests read.
-      SCCACHE_GHA_ENABLED: "true"
-      # Only main writes; pull requests and the merge queue read what main saved.
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-      SCCACHE_IDLE_TIMEOUT: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -462,37 +426,16 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-x86
+          shared-key: ${{ matrix.os == 'ubuntu-24.04' && 'ci-x86' || 'ci-test' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (as the clippy job)
+        if: ${{ matrix.os == 'ubuntu-24.04' }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # Not before clippy: sccache cannot cache check-only (metadata) builds.
-      # Same setup as the `test` job (FT-1681), where it is explained.
-      - name: Install sccache
-        id: sccache
-        continue-on-error: true
-        timeout-minutes: 3
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.22.0
-          disable_annotations: true
-      - name: Start sccache (or build without it)
-        env:
-          INSTALLED: ${{ steps.sccache.outcome }}
-        run: |
-          if [ "$INSTALLED" = success ] && timeout 60 "$SCCACHE_PATH" --start-server; then
-            echo "RUSTC_WRAPPER=$SCCACHE_PATH" >> "$GITHUB_ENV"
-          else
-            echo "::warning::sccache is not available; building with plain rustc"
-          fi
-          echo "ACTIONS_RUNTIME_TOKEN=" >> "$GITHUB_ENV"
-      - name: Build the tests (as the x86_64 test leg; none run)
+      - name: Build the tests (as the test legs; none run)
         run: cargo test --workspace --locked --no-run
       - name: Build the MCP server (as the conformance step in checks)
+        if: ${{ matrix.os == 'ubuntu-24.04' }}
         run: cargo build --locked -p flynnos-mcp
-      - name: sccache stats
-        if: ${{ always() && env.RUSTC_WRAPPER != '' }}
-        run: '"$SCCACHE_PATH" --show-stats || true'
 
   # Did this change touch the web app or the Caddy template? The web jobs run
   # only then (the Rust-only PRs do not wait for npm), but when they run they
@@ -650,9 +593,11 @@ jobs:
   # firetv when firetv-changes says the TV app did not change or on a push to
   # main, and updater-test when updater-changes says nothing of the updater
   # changed or on a push to main.
-  # A job cancelled with nothing failed (a runner queue timeout or a job
-  # timeout-minutes) is reported as "rerun needed" (a notice and a step
-  # summary line); the check stays red because that job's tests did not run.
+  # A job cancelled with nothing failed (a newer push replaced the run, someone
+  # cancelled it, a runner queue timeout or a job timeout-minutes) is reported
+  # as "cancelled, nothing failed" (a notice and a step summary line); the check
+  # stays red because that job's tests did not run. It must not be skipped on a
+  # cancelled run (FT-1788): GitHub lets a skipped required check merge.
   ci:
     if: always()
     needs: [clippy, checks, test, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv, updater-changes, updater-test]
@@ -696,10 +641,13 @@ jobs:
                   .value.result == "failure"
                   or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $firetv; $updater; $ev) | not)))
             ' > /dev/null; then
-            echo "::error::a job failed or was skipped"
-            exit 1
+            # a cancelled run also skips the jobs behind a cancelled one, so
+            # say "failed" only when a job failed or nothing was cancelled
+            if ! echo "$NEEDS" | jq -e 'any(.[]; .result == "cancelled") and all(.[]; .result != "failure")' > /dev/null; then
+              echo "::error::a job failed or was skipped"
+              exit 1
+            fi
           fi
-          # only cancelled jobs are left: queue or job timeout, not a test failure.
-          echo "::notice::RERUN NEEDED: a job was cancelled (queue or job timeout), none failed. Re-run the cancelled jobs."
-          echo "### Rerun needed: a job was cancelled (queue or job timeout), none failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::CANCELLED, NOTHING FAILED: a newer push replaced this run, someone cancelled it, or a job timed out. If this is still the newest commit, re-run the cancelled jobs."
+          echo "### Cancelled, nothing failed (the jobs that were cancelled did not finish)" >> "$GITHUB_STEP_SUMMARY"
           exit 1
