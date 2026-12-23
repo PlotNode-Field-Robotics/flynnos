@@ -151,7 +151,11 @@ impl AppErrors {
     /// at most once an hour.
     fn shows_something_else(&mut self, hour: i64) -> bool {
         let mut now: Vec<String> = self.examples().into_iter().map(|e| e.fingerprint).collect();
-        now.sort();
+        // which one is first (the one failing now), then the set
+        if let Some(first) = now.first().cloned() {
+            now.sort();
+            now.insert(0, first);
+        }
         if hour == self.shown_hour || now == self.shown {
             return false;
         }

@@ -1,0 +1,13 @@
+# Playbook: updates_check_broken (Updates). FT-1455. The packages collector says apt-get, dnf or checkupdates failed
+# on two polls in a row, so nobody knows what waits. The open reports stay as they were meanwhile. Report only; the
+# collector takes it back when a check works.
+[playbook.updates_check_broken]
+match     = { source = "packages", fields = { standing = "updates_check", state = "waiting" } }
+severity  = "normal"
+explain   = "{message}: {why}. Kora only reports this."
+remedy    = ["record:updates_check_broken"]
+expect    = "Flynn fixes the package manager"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

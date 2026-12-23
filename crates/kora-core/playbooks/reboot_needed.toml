@@ -18,7 +18,7 @@ match     = { source = ["packages", "journal"], any = [
 ] }
 confirm   = ["reboot_required:yes"]
 severity  = "normal"
-explain   = "A reboot is needed to finish updates. Kora only reports this; she does not reboot the device. Flynn picks the time."
+explain   = "A reboot is needed to finish updates: {message}. Kora only reports this; she does not reboot the device. Flynn picks the time."
 remedy    = ["record:reboot_needed"]
 expect    = "Flynn sees the report and reboots when it suits him"
 cooldown  = "1d"

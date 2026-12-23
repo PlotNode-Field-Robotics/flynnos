@@ -507,7 +507,10 @@ impl Engine {
         let Some(mut w) = self.would_have(&wh).cloned() else {
             return;
         };
-        if w.evidence != evidence {
+        // the first line shown is the error failing now
+        let first = evidence.first().cloned().unwrap_or_default();
+        if w.evidence != evidence || w.plan.trigger.message != first {
+            w.plan.trigger.message = first;
             w.evidence = evidence;
             self.replace_would_have(w);
         }

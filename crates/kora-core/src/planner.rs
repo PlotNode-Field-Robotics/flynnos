@@ -905,6 +905,15 @@ fn build_plan(
     }
 
     let mut explain = render_text(&pb.explain, event);
+    // FT-1863: said only when this device asked its gateway and got an
+    // answer; a Mac has no such probe
+    if pb.id == "dns_failing" && event.field("gateway_ok") == Some("true") {
+        explain = explain.replacen(
+            "DNS lookups fail",
+            "DNS lookups fail while the gateway answers",
+            1,
+        );
+    }
     let mut expected = pb.expect.clone();
     let mut preconditions = preconditions;
     // FT-1356: a record only. Kora counts the failed runs herself and raises
