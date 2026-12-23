@@ -8,7 +8,7 @@ test('when something needs a look the top line does not say there are no reading
   await mockApi(page, newState({ signedIn: true }));
   await page.goto('/');
   const line = page.getByTestId('the-line');
-  await expect(line).toContainText('1 device is down.');
+  await expect(line).toContainText('1 watched address is down: Synthetic router.');
   await expect(line).toHaveAttribute('data-light', 'needs');
   await expect(line).not.toContainText('No readings yet.');
   await expect(line.locator('[data-phrase="state"]')).toHaveCount(0);
@@ -37,4 +37,27 @@ test('when the devices cannot be read Home says so instead of counting zero', as
   const line = page.getByTestId('devices-line');
   await expect(line).toHaveText('Devices: cannot load them right now.');
   await expect(line.getByRole('link')).toHaveAttribute('href', '/devices');
+});
+
+const watch = (n: number, state: string) => ({ id: `dev-${n}`, name: `Synthetic watch ${n}`, state, word: state === 'up' ? 'Up' : 'Down', important: false });
+
+test('several down watches are named up to three, then counted', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  const targets = [1, 2, 3, 4, 5].map((n) => watch(n, 'down'));
+  state.home.health = { ...state.home.health, devices: { worst: 'down', checked: 5, off: 0, targets } };
+  await mockApi(page, state);
+  await page.goto('/');
+  await expect(page.getByTestId('the-line').locator('[data-phrase="devices"]')).toHaveText(
+    '5 watched addresses are down: Synthetic watch 1, Synthetic watch 2, Synthetic watch 3, and 2 more.',
+  );
+});
+
+test('with no watch down Home names none', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  state.home.health = { ...state.home.health, devices: { worst: null, checked: 1, off: 0, targets: [watch(1, 'up')] } };
+  await mockApi(page, state);
+  await page.goto('/');
+  await expect(page.getByTestId('the-line')).toContainText('since you looked');
+  await expect(page.getByTestId('the-line').locator('[data-phrase="devices"]')).toHaveCount(0);
+  await expect(page.getByRole('main')).not.toContainText('Synthetic watch 1');
 });
