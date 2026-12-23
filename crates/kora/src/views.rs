@@ -122,10 +122,17 @@ impl Kora {
     /// collectors, and open incidents.
     pub fn health_view(&self, now_ms: i64) -> Value {
         let store = self.store_health(now_ms);
+        let ingest_off = self
+            .ingest_off
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut ids: Vec<String> = {
             let g = lock(&self.inner);
             let mut ids: Vec<String> = g.enrol.all().iter().map(|e| e.device.clone()).collect();
             ids.extend(g.hb.keys().cloned());
+            ids.extend(self.cfg.off_on_purpose.iter().cloned());
+            ids.extend(self.cfg.accepted_settings.keys().cloned());
             // watched devices (FT-821): the subjects of active grants
             for r in g.grants.all() {
                 if r.state == crate::grants::GrantState::Active {
@@ -176,7 +183,21 @@ impl Kora {
                                 now_ms,
                             )
                     });
+                // off on purpose: said while it is not heard from; when it
+                // is on it shows like any device
+                let off_on_purpose = self.cfg.off_on_purpose.contains(d);
+                let is_off = off_on_purpose
+                    && hb.is_none_or(|h| {
+                        h.tentacle_version.is_empty()
+                            || kora_core::detect::heartbeat_overdue(
+                                h.last_ms,
+                                h.interval_ms,
+                                self.cfg.heartbeat_misses,
+                                now_ms,
+                            )
+                    });
                 let state = match (enrolled, hb) {
+                    _ if is_off => "off_on_purpose",
                     // a watched device has no heartbeat: it is never
                     // "silent"; when its watcher is, it is unknown
                     (None, _) if watcher_silent => "unknown_watcher_silent",
@@ -197,6 +218,9 @@ impl Kora {
                     "state": state,
                     "watched_by": watched_by,
                     "sleepy": sleepy,
+                    "off_on_purpose": off_on_purpose,
+                    "note": is_off.then_some("off on purpose"),
+                    "accepted_settings": self.cfg.accepted_settings.get(d),
                     "key_fingerprint": enrolled.map(|e| e.fingerprint.clone()),
                     "keys_waiting": waiting,
                     "last_heartbeat_ms": hb.map(|h| h.last_ms),
@@ -232,6 +256,9 @@ impl Kora {
             "devices": devices,
             "waiting": waiting,
             "store": store,
+            "ingest": if ingest_off.is_some() { "off" } else { "on" },
+            "ingest_error": ingest_off,
+            "config_errors": self.config_errors,
             "kora_key": self.public_key(),
             "provenance": PROVENANCE,
         })
@@ -450,6 +477,11 @@ impl Kora {
             if rows.len() < limit {
                 let mut row = would_have_row(w, mark);
                 row["copies"] = json!(grp.ids.len());
+                // FT-1436: the repeats of one problem count here
+                if let Some(p) = eng.problem_of(&w.plan.id) {
+                    row["seen_count"] = json!(p.count);
+                    row["last_seen_ms"] = json!(p.last_ms);
+                }
                 // the explain line of the incident it belongs to
                 row["explain"] = match w.incident.as_deref() {
                     Some(i) if ns != LAB => self.explain_field(i),

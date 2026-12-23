@@ -499,6 +499,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # retention_days = 30
 # heartbeat_misses = 3
 # sleepy_devices = [\"DV-7\"]
+# off_on_purpose = [\"DV-5\"]
+# accepted_settings = { DV-9 = [\"firewall\", \"filevault\"] }
 # alert_cooldown_min = 120
 # maps_dir = \"/etc/flynnos/kora-maps\"
 # lab_repo = \"owner/kora-proving-ground\"

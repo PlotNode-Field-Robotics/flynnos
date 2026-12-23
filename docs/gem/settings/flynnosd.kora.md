@@ -7,7 +7,7 @@ spec_hash: ddb87c3576e58932
 
 # flynnosd.kora
 
-The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. It alerts your phone when something is urgent or when a Tentacle goes quiet, and keeps one ticket per kind of problem.
+The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. It alerts your phone when something is urgent or when a Tentacle goes quiet, and keeps one ticket per problem: a problem that comes back counts on the ticket it has, and in warn mode on the one suggestion, until it has been over for eight days or it gets more urgent.
 
 Everything runs in warn mode. Kora never changes anything on a device; it only records its plan, with the evidence, so you can mark each one Agreed, Missed, Wrong or Noise. Those marks become the scorecard for the review.
 
@@ -100,6 +100,30 @@ Devices that are often off for normal reasons, such as a laptop with its lid clo
 ```toml
 [kora]
 sleepy_devices = ["DV-7", "DV-9"]
+```
+
+### kora.off_on_purpose
+<!-- gem: config-key/flynnosd.kora.off_on_purpose | 2dd4e9cb8f7d4642 -->
+
+Value: list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says off on purpose; when it is on its events count as normal (what a watcher says about such a device is kept raw and makes no incident)
+
+Name a device you have switched off on purpose, so Kora does not call its silence a problem. While it is off she opens no silence incident, sends no alert and records no ticket for it, and its health row says "off on purpose". Switch it on and it is watched like any other. Take it off the list when it is back for good. A device id with no record is reported in the health view (`config_errors`).
+
+```toml
+[kora]
+off_on_purpose = ["DV-5"]
+```
+
+### kora.accepted_settings
+<!-- gem: config-key/flynnosd.kora.accepted_settings | 25cc5ff9b8f0f643 -->
+
+Value: table of device id to list of security settings (sip, filevault, firewall, gatekeeper), default empty; a setting that is off and accepted on that device makes no incident, plan or ticket (its events stay stored, the health view lists it); any other setting that goes off still counts
+
+Name the security settings you have decided may be off on a device. Kora makes no incident, plan or ticket for exactly those, closes the ones already open, and lists them on the device's health row, so they are not hidden. Any other setting that goes off still counts. The raw events stay stored.
+
+```toml
+[kora]
+accepted_settings = { DV-9 = ["firewall", "filevault"] }
 ```
 
 ### kora.batches_per_min

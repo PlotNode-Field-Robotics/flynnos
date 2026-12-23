@@ -16,7 +16,7 @@ use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planned::Window;
 use kora_core::planner::{FLEET_EXIT_BAD_FILES, own_updater_failure};
-use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units};
+use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units, plan_key};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
     Cause, CheckOutcome, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency,
@@ -29,6 +29,10 @@ use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
 mod condition;
+mod problems;
+mod settings;
+
+pub use problems::{PROBLEM_QUIET_MS, Problem};
 
 /// Would-haves kept in memory (all are on disk).
 pub const RECENT_WOULD_HAVES: usize = 5000;
@@ -91,6 +95,10 @@ struct Saved {
     /// services too, so this must survive a restart (FT-1367).
     #[serde(default)]
     held_silence: BTreeMap<String, (String, i64)>,
+    /// The open ticket suggestions (FT-1436). `None`: a state file from
+    /// before they were kept.
+    #[serde(default)]
+    problems: Option<Vec<Problem>>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -160,6 +168,10 @@ pub struct Engine {
     held_silence: BTreeMap<String, (String, i64)>,
     /// The fleet updater's failed runs in a row, by device.
     updater: BTreeMap<String, UpdaterRuns>,
+    /// The security settings accepted as off, by device (FT-1437).
+    accepted: BTreeMap<String, BTreeSet<String>>,
+    /// The open ticket suggestions.
+    problems: Vec<Problem>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -263,6 +275,7 @@ impl Engine {
         let mut units = DeviceUnits::default();
         let mut held_silence = BTreeMap::new();
         let mut updater = BTreeMap::new();
+        let mut problems = None;
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -270,6 +283,7 @@ impl Engine {
             units = saved.units;
             held_silence = saved.held_silence;
             updater = saved.updater;
+            problems = saved.problems;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -303,7 +317,10 @@ impl Engine {
                 marks.insert(m.target.clone(), m);
             }
         }
-        Engine {
+        let seed = problems.is_none();
+        let mut engine = Engine {
+            accepted: BTreeMap::new(),
+            problems: problems.unwrap_or_default(),
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -326,7 +343,11 @@ impl Engine {
             alias: BTreeMap::new(),
             unwritten_would_haves: 0,
             open_warnings,
+        };
+        if seed {
+            engine.seed_problems();
         }
+        engine
     }
 
     /// Tell Kora which units are loaded on a device. Until she is told, her
@@ -535,7 +556,8 @@ impl Engine {
     }
 
     /// Store a would-have a Tentacle sent (its own local rules).
-    pub fn take_tentacle_plan(&mut self, plan: WouldHave, now_ms: i64) {
+    pub fn take_tentacle_plan(&mut self, mut plan: WouldHave, now_ms: i64) {
+        plan.trigger.time_ms = settings::not_ahead(plan.trigger.time_ms, now_ms);
         if self.would_have(&plan.id).is_some() {
             return;
         }
@@ -547,6 +569,9 @@ impl Engine {
             evidence: Vec::new(),
             plan,
         };
+        if self.unwanted_copy(&w, now_ms) {
+            return;
+        }
         self.keep_would_have(w);
     }
 
@@ -569,16 +594,17 @@ impl Engine {
     }
 
     /// Warn mode: record that Kora WOULD have opened a ticket, once per
-    /// incident, as an `open_ticket` would-have with the subject she would
-    /// have used. Nothing is written to FlynnOS.
+    /// problem (FT-1436), as an `open_ticket` would-have with the subject she
+    /// would have used. Nothing is written to FlynnOS.
     pub fn record_open_ticket(&mut self, rec: &IncidentRecord, subject: &str, now_ms: i64) {
-        if !self.wants_ticket(rec) {
+        if !self.wants_ticket(rec) || self.seen_again(rec, false, now_ms).is_some() {
             return;
         }
-        let id = hash::id("wh-ticket-", &[&rec.id]);
+        let mut id = hash::id("wh-ticket-", &[&rec.id]);
         if self.would_have(&id).is_some() {
-            return;
+            id = hash::id("wh-ticket-", &[&rec.id, &now_ms.to_string()]);
         }
+        self.start_problem(rec, Some(id.clone()), now_ms);
         let device = rec.devices.first().cloned().unwrap_or_default();
         let plan = WouldHave {
             v: WOULD_HAVE_V,
@@ -715,6 +741,24 @@ impl Engine {
     /// is the planner's clock (receive time for real devices, the event's
     /// own time in a replay).
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        let time_ms = settings::not_ahead(e.time_ms, now_ms);
+        let held;
+        let e = if time_ms == e.time_ms {
+            e
+        } else {
+            held = Event {
+                time_ms,
+                ..e.clone()
+            };
+            &held
+        };
+        if let Some((playbook, subject)) = condition::standing_of(e) {
+            if playbook == condition::POSTURE && self.is_accepted(&e.device, subject) {
+                return Outcome::default();
+            }
+            return self.condition(e, playbook, subject, now_ms);
+        }
+        self.standing_cleared(e, now_ms);
         if let Some((condition, subject)) = Self::condition_of(e) {
             return self.condition(e, condition, subject, now_ms);
         }
@@ -800,16 +844,7 @@ impl Engine {
             Some(a) => a.id.clone(),
             None if self.incidents.contains_key(&core_id) => core_id.clone(),
             None => {
-                let old = self
-                    .incidents
-                    .values()
-                    .filter(|r| {
-                        r.kind == IncidentKind::Events
-                            && !r.is_open()
-                            && r.fingerprint == fingerprint
-                    })
-                    .max_by(|a, b| a.closed_ms.cmp(&b.closed_ms).then(a.id.cmp(&b.id)))
-                    .map(|r| r.id.clone());
+                let old = self.earlier(&core_id, &fingerprint, e, &matching);
                 match old {
                     Some(old_id) => {
                         if self.alias.len() >= MAX_ALIASES {
@@ -828,7 +863,7 @@ impl Engine {
                                 base_events,
                             },
                         );
-                        reopened = true;
+                        reopened = self.incidents.get(&old_id).is_some_and(|r| !r.is_open());
                         old_id
                     }
                     None => core_id.clone(),
@@ -1018,6 +1053,74 @@ impl Engine {
                         }
                 })
         })
+    }
+
+    /// How long an events incident stays open while quiet: the window, or
+    /// longer when one of its playbooks says so (`incident = "group by ...
+    /// for 1d"`).
+    fn hold_ms(&self, playbooks: &[String]) -> i64 {
+        self.planner
+            .playbooks()
+            .iter()
+            .filter(|p| playbooks.contains(&p.id))
+            .filter_map(|p| p.incident.as_ref().map(|r| r.window.ms()))
+            .fold(self.cfg.window_ms, i64::max)
+    }
+
+    /// The record a new grouper incident carries on: the same line's closed
+    /// incident that came back, or one still held open that the grouper no
+    /// longer knows (after a restart, or inside a playbook's longer window,
+    /// for the same value of its field).
+    fn earlier(
+        &self,
+        core_id: &str,
+        fingerprint: &str,
+        e: &Event,
+        matching: &[String],
+    ) -> Option<String> {
+        let grouped: BTreeSet<&str> = self
+            .grouper
+            .open()
+            .iter()
+            .filter(|i| i.id != core_id)
+            .map(|i| {
+                self.alias
+                    .get(&i.id)
+                    .map_or(i.id.as_str(), |a| a.id.as_str())
+            })
+            .collect();
+        let same_field = |r: &IncidentRecord| {
+            let quiet = e.time_ms.saturating_sub(r.last_ms);
+            self.planner.playbooks().iter().any(|p| {
+                matching.contains(&p.id)
+                    && p.incident
+                        .as_ref()
+                        .is_some_and(|i| e.field(&i.field).is_some() && quiet <= i.window.ms())
+                    && r.would_haves
+                        .iter()
+                        .filter_map(|id| self.would_have(id))
+                        .any(|w| w.plan.playbook == p.id && w.plan.key == plan_key(p, e))
+            })
+        };
+        self.incidents
+            .values()
+            .filter(|r| r.kind == IncidentKind::Events && r.devices.contains(&e.device))
+            .filter(|r| {
+                if !r.is_open() {
+                    return r.fingerprint == fingerprint;
+                }
+                !grouped.contains(r.id.as_str())
+                    && r.fingerprint.starts_with("dev:")
+                    && ((r.fingerprint == fingerprint
+                        && e.time_ms.saturating_sub(r.last_ms) <= self.hold_ms(&r.playbooks))
+                        || same_field(r))
+            })
+            .max_by(|a, b| {
+                (a.is_open(), a.closed_ms)
+                    .cmp(&(b.is_open(), b.closed_ms))
+                    .then(a.id.cmp(&b.id))
+            })
+            .map(|r| r.id.clone())
     }
 
     /// The unexplained-errors digest (FT-1360).
@@ -1530,14 +1633,25 @@ impl Engine {
                 .alias
                 .remove(&core.id)
                 .map_or_else(|| core.id.clone(), |a| a.id);
+            let held = self.incidents.get(&rid).is_some_and(|r| {
+                now_ms.saturating_sub(r.last_ms) <= self.hold_ms(&r.playbooks)
+                    && self.hold_ms(&r.playbooks) > self.cfg.window_ms
+            });
             if let Some(r) = self.incidents.get_mut(&rid)
                 && r.is_open()
+                && !held
             {
                 r.closed_ms = Some(now_ms);
                 closed.push(rid);
             }
         }
         let window = self.cfg.window_ms;
+        let holds: BTreeMap<String, i64> = self
+            .incidents
+            .values()
+            .filter(|r| r.is_open() && r.kind == IncidentKind::Events)
+            .map(|r| (r.id.clone(), self.hold_ms(&r.playbooks)))
+            .collect();
         for r in self.incidents.values_mut() {
             if r.kind == IncidentKind::Cross
                 && r.is_open()
@@ -1553,7 +1667,7 @@ impl Engine {
                 // a condition ends when the device says so, not by quiet
                 && !r.fingerprint.starts_with(condition::PREFIX)
                 && !r.fingerprint.starts_with("updater")
-                && now_ms.saturating_sub(r.last_ms) > window
+                && now_ms.saturating_sub(r.last_ms) > holds.get(&r.id).copied().unwrap_or(window)
             {
                 r.closed_ms = Some(now_ms);
                 closed.push(r.id.clone());
@@ -1601,6 +1715,7 @@ impl Engine {
             units: self.units.clone(),
             held_silence: self.held_silence.clone(),
             updater: self.updater.clone(),
+            problems: Some(self.problems.clone()),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

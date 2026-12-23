@@ -22,6 +22,7 @@ use crate::logging;
 use disc_store_file::FileStore;
 use flynnos_items::ids::display;
 use flynnos_platform::HomeZone;
+use flynnos_platform::signals::Shutdown;
 use flynnos_tron::interim::{ApplyErr, Done};
 use flynnos_tron::{Principal, Tron};
 use serde_json::{Value, json};
@@ -220,30 +221,86 @@ pub fn open(
     }
 }
 
+/// How long between two tries for a busy ingest port.
+const BIND_RETRY: Duration = Duration::from_secs(2);
+
+/// Serve the ingest port, trying for it until it is free (FT-1471). While it
+/// is not, Kora says "ingest off" in her health view. `first` is the outcome
+/// of the try made at start.
+fn ingest(
+    k: Arc<kora::Kora>,
+    addr: std::net::SocketAddr,
+    first: std::io::Result<std::net::TcpListener>,
+    stop: impl Fn(Duration) -> bool,
+) {
+    let mut tried = first;
+    let mut said = false;
+    loop {
+        match tried {
+            Ok(listener) => {
+                k.set_ingest(None);
+                if said {
+                    logging::info("kora ingest is listening", &[]);
+                }
+                kora::http::serve(listener, k, stop);
+                return;
+            }
+            Err(e) => {
+                let why = format!("cannot listen on {addr}: {e}");
+                k.set_ingest(Some(why.clone()));
+                if !said {
+                    said = true;
+                    logging::error("kora ingest off, trying again", &[("error", &why)]);
+                }
+            }
+        }
+        if stop(BIND_RETRY) {
+            return;
+        }
+        tried = std::net::TcpListener::bind(addr);
+    }
+}
+
 /// The ingest listener, the tick and the lab pull.
 pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let Some(k) = rt.kora.clone() else {
         return Ok(Vec::new());
     };
-    let cfg = &rt.config.kora;
+    spawn(k, &rt.config.kora, &rt.shutdown, Arc::clone(&rt.tron))
+}
+
+fn spawn<S>(
+    k: Arc<kora::Kora>,
+    cfg: &kora::KoraConfig,
+    shutdown: &Shutdown,
+    tron: Arc<Tron<S>>,
+) -> Result<Vec<JoinHandle<()>>, String>
+where
+    S: disc::Store + Send + Sync + 'static,
+    S::Error: std::fmt::Debug,
+{
     let mut handles = Vec::new();
     if !cfg.listen.ip().is_loopback() {
         return Err("kora.listen must be a loopback address".into());
     }
-    let listener = std::net::TcpListener::bind(cfg.listen)
-        .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
     {
-        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        let (k, stop, addr) = (Arc::clone(&k), shutdown.clone(), cfg.listen);
+        // a busy port holds back only the listener: the tick, the lab pull
+        // and the explain pass start all the same
+        let first = std::net::TcpListener::bind(addr);
+        if let Err(e) = &first {
+            k.set_ingest(Some(format!("cannot listen on {addr}: {e}")));
+        }
         handles.push(
             std::thread::Builder::new()
                 .name("kora-ingest".into())
-                .spawn(move || kora::http::serve(listener, k, |d| stop.sleep(d)))
+                .spawn(move || ingest(k, addr, first, |d| stop.sleep(d)))
                 .map_err(|e| format!("cannot start the kora listener: {e}"))?,
         );
     }
     {
-        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
-        let sink = Tickets::new(Arc::clone(&rt.tron));
+        let (k, stop) = (Arc::clone(&k), shutdown.clone());
+        let sink = Tickets::new(tron);
         let tickets = cfg.tickets;
         handles.push(
             std::thread::Builder::new()
@@ -259,7 +316,7 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         );
     }
     if let (Some(_), Some(token)) = (cfg.lab_repo.clone(), cfg.lab_token_file.clone()) {
-        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        let (k, stop) = (Arc::clone(&k), shutdown.clone());
         let every = Duration::from_secs(u64::from(cfg.lab_every_min) * 60);
         handles.push(
             std::thread::Builder::new()
@@ -281,7 +338,7 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         );
     }
     if let (true, Some(token)) = (cfg.explain, cfg.explain_token_file.clone()) {
-        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        let (k, stop) = (Arc::clone(&k), shutdown.clone());
         let (model, timeout) = (
             cfg.explain_model.clone(),
             Duration::from_secs(u64::from(cfg.explain_timeout_s)),
@@ -560,5 +617,52 @@ mod tests {
                 .and_then(|it| it.fields.get("subject").cloned())
         });
         assert_eq!(subject, Some(json!("Kora: synthetic again")));
+    }
+
+    /// FT-1471: a busy ingest port holds back the listener only. The tick
+    /// still starts, the health view says "ingest off", and the port is
+    /// taken as soon as it is free.
+    #[test]
+    fn a_busy_ingest_port_does_not_stop_the_rest_and_is_tried_again() {
+        struct NoDevices;
+        impl kora::DeviceDirectory for NoDevices {
+            fn device(&self, _: &str) -> Option<kora::DeviceInfo> {
+                None
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("kora-svc-{}-{}", std::process::id(), now_ms()));
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = kora::KoraConfig {
+            enabled: true,
+            listen: blocker.local_addr().unwrap(),
+            ..kora::KoraConfig::default()
+        };
+        let k = Arc::new(
+            kora::Kora::open(
+                cfg.clone(),
+                &dir,
+                Arc::new(NoDevices),
+                Arc::new(kora::store::utc_day),
+                Arc::new(|_, _| {}),
+                now_ms(),
+            )
+            .unwrap(),
+        );
+        let shutdown = Shutdown::new();
+        let handles = spawn(Arc::clone(&k), &cfg, &shutdown, boot()).expect("starts");
+        assert_eq!(handles.len(), 2, "the listener and the tick");
+        assert_eq!(k.health_view(now_ms())["ingest"], "off");
+        drop(blocker);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while k.health_view(now_ms())["ingest"] != "on" {
+            assert!(std::time::Instant::now() < until, "never bound");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        shutdown.request();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

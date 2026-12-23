@@ -659,6 +659,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone",
     ),
     (
+        "kora.off_on_purpose",
+        "list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says off on purpose; when it is on its events count as normal (what a watcher says about such a device is kept raw and makes no incident)",
+    ),
+    (
+        "kora.accepted_settings",
+        "table of device id to list of security settings (sip, filevault, firewall, gatekeeper), default empty; a setting that is off and accepted on that device makes no incident, plan or ticket (its events stay stored, the health view lists it); any other setting that goes off still counts",
+    ),
+    (
         "kora.batches_per_min",
         "integer 1 to 600, default 30; signed batches one device may send per minute (more are answered 429)",
     ),

@@ -1108,3 +1108,54 @@ fn the_http_listener_routes_the_grant_path() {
         404
     );
 }
+
+/// FT-1437: a watched device marked off on purpose. A watcher cannot say it
+/// is on, so what it says about it makes no incident; the row says why.
+#[test]
+fn a_watcher_raises_nothing_about_a_device_off_on_purpose() {
+    let t = Tmp::new("offwatched");
+    let log: kora::Log = Arc::new(|_: Level, _: &str| {});
+    let kora = Kora::open(
+        KoraConfig {
+            enabled: true,
+            off_on_purpose: vec!["DV-10".into()],
+            ..KoraConfig::default()
+        },
+        &t.path().join("kora"),
+        Arc::new(Dir),
+        Arc::new(kora::store::utc_day),
+        log,
+        T0,
+    )
+    .unwrap();
+    let k = granted(&kora, T0);
+    let mut off = about("DV-10", Source::App, T0);
+    off.severity = Severity::Critical;
+    let mut on = about("DV-11", Source::App, T0);
+    on.severity = Severity::Critical;
+    let r = post(
+        &kora,
+        &k,
+        &batch_of(W, "b-1", vec![off, on], vec![], T0),
+        T0,
+    );
+    assert_eq!(r.status, 200, "{r:?}");
+    let v = kora.unexplained_view(T0);
+    let devices: Vec<&str> = v["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["device"].as_str())
+        .collect();
+    assert_eq!(devices, ["DV-11"], "{v}");
+    let h = kora.health_view(T0);
+    let row = h["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "DV-10")
+        .unwrap()
+        .clone();
+    assert_eq!(row["state"], "off_on_purpose", "{row}");
+    assert_eq!(row["note"], "off on purpose");
+}
