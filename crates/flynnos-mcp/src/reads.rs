@@ -803,7 +803,7 @@ where
 
     /// One filter key against one item; the language is shared with a
     /// plan's `where` ([`flynnos_items::query::op_holds`]).
-    fn cond(
+    pub(crate) fn cond(
         have: Option<&Value>,
         want: &Value,
         rank: Option<&[String]>,
@@ -3535,7 +3535,7 @@ pub(crate) fn norm_time(
 /// A stored date field value (`2026-12-08`, `2026-12-08T09:00-05:00`,
 /// optionally with a `[zone]`) as ms since 1970 UTC: a bare date is the start
 /// of that home-zone day (FT-937).
-fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value> {
+pub(crate) fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value> {
     let s = x.as_str()?;
     let s = s.split('[').next().unwrap_or(s);
     time_ms("date", &json!(s), zone, false).ok()
