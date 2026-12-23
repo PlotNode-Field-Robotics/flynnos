@@ -12,19 +12,29 @@ export interface LinkPart {
   href?: string;
 }
 
-// an address first, so an id inside one stays part of it
-const FIND = /(https?:\/\/[^\s<>"'`]{1,2000})|(?<![\w-])((?:FT|F|D)-[0-9]{1,12})(?![\w-])/gi;
+// an address first, so an id inside one stays part of it (an over-long one is
+// taken whole and left as text, never linked cut short: safeHref)
+const FIND = /(https?:\/\/[^\s<>"'`]+)|(?<![\w-])((?:FT|F|D)-[0-9]{1,12})(?![\w-])/gi;
 
-/** An address without the punctuation of the sentence around it. */
+// what makes a link read like one site and go to another: a name before the
+// host (`name@host`), and characters that are not seen (direction marks, joiners)
+const USERINFO = /^https?:\/\/[^/?#\\]*@/i;
+const HIDDEN = /\p{Cf}/u;
+
+const OPENER: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+
+/** An address without the punctuation of the sentence around it. One pass: the text may be hostile. */
 function trimUrl(url: string): string {
-  let u = url;
-  for (;;) {
-    const last = u.at(-1)!;
-    const open = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : null;
-    const unpaired = open !== null && u.split(open).length < u.split(last).length;
-    if (!unpaired && !'.,;:!?*'.includes(last)) return u;
-    u = u.slice(0, -1);
+  const count: Record<string, number> = { '(': 0, ')': 0, '[': 0, ']': 0, '{': 0, '}': 0 };
+  for (const c of url) if (c in count) count[c]!++;
+  let end = url.length;
+  for (; end > 0; end--) {
+    const last = url[end - 1]!;
+    const open = OPENER[last];
+    if (open !== undefined && count[open]! < count[last]!) count[last]!--;
+    else if (!'.,;:!?*'.includes(last)) break;
   }
+  return url.slice(0, end);
 }
 
 export function linkParts(src: string): LinkPart[] {
@@ -33,9 +43,11 @@ export function linkParts(src: string): LinkPart[] {
   for (const m of src.matchAll(FIND)) {
     let part: LinkPart;
     if (m[1] !== undefined) {
+      // some hidden characters count as spaces and end the match: look just past it too
+      const after = String.fromCodePoint(src.codePointAt(m.index + m[1].length) ?? 32);
       const text = trimUrl(m[1]);
       const href = safeHref(text);
-      if (!href) continue;
+      if (!href || USERINFO.test(text) || HIDDEN.test(m[1] + after)) continue;
       part = { text, href };
     } else {
       // ids are written in capitals: `ft-12` in a branch name is not one

@@ -48,6 +48,17 @@ export function setHomeZone(name: unknown) {
   }
 }
 
+/** Signed out: where the home is leaves this device. */
+export function clearHomeZone() {
+  home = null;
+  changed();
+  try {
+    localStorage.removeItem(KEY);
+  } catch {
+    // storage is off: nothing was kept
+  }
+}
+
 /** `2026-12-09`: the day it is at `ms` in the home zone. */
 export function homeDay(ms: number): string {
   watch();

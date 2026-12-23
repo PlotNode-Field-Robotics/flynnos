@@ -2,7 +2,7 @@
 // starts "unknown" and changes only when the server (or the network) answers.
 
 import { ApiFailure, BUILD_ID, getBuild, getJson } from './api';
-import { setHomeZone } from './zone';
+import { clearHomeZone, setHomeZone } from './zone';
 
 export type Reach = 'unknown' | 'up' | 'down';
 export type Auth = 'checking' | 'signed_out' | 'signed_in' | 'unreachable';
@@ -55,6 +55,7 @@ export async function checkSession() {
     if (e instanceof ApiFailure && e.status === 401) {
       status.auth = 'signed_out';
       status.reach = 'up';
+      clearHomeZone();
     } else {
       if (status.auth !== 'signed_in') status.auth = 'unreachable';
       status.reach = 'down';

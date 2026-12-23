@@ -14,3 +14,26 @@ test('ticket ids, decision ids and web addresses are found, and the text is unch
 test('look-alikes stay text', () => {
   expect(links('ft-12 XFT-1 PR-F-1 FT-1a file-FT-2 javascript:alert(1) ftp://example.test https://')).toEqual([]);
 });
+
+test('an address that could read as another site stays text', () => {
+  const texts = [
+    'https://example.test@other.test/a',
+    'http://name:word@other.test',
+    'https://example.test/\u202Egpj.exe',
+    'https://exam\u200Bple.test/a',
+    'https://example.test\uFEFFother',
+    `https://example.test/${'a'.repeat(3000)}`,
+  ];
+  for (const t of texts) expect(links(t), JSON.stringify(t.slice(0, 60))).toEqual([]);
+  // an @ after the host is only part of the path
+  expect(links('https://example.test/@name?to=a@b')).toEqual(['https://example.test/@name?to=a@b']);
+});
+
+test('a large hostile text is cut up quickly', () => {
+  const many = `https://example.test/${')'.repeat(1900)} `.repeat(100);
+  const one = `https://example.test/${')'.repeat(200_000)}`;
+  const start = Date.now();
+  expect(links(many)).toHaveLength(100);
+  expect(links(one)).toEqual(['https://example.test/']);
+  expect(Date.now() - start).toBeLessThan(1000);
+});
