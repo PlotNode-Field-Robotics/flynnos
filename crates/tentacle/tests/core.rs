@@ -2862,3 +2862,17 @@ fn a_clock_stepped_back_does_not_stretch_a_wait() {
     assert!(tentacle::util::due(kora_now, kora_now + 48 * HOUR, 60_000));
     assert!(!tentacle::util::due(kora_now + 1, kora_now, 60_000));
 }
+
+/// The package check needs about 108 MB next to the Tentacle's own 30 or so:
+/// under a lower limit the kernel stalls every collector (FT-1768).
+#[test]
+fn the_service_leaves_room_for_the_package_check() {
+    let unit = include_str!("../dist/tentacle.service");
+    let nix = include_str!("../dist/nixos/tentacle.nix");
+    for line in ["MemoryHigh=224M", "MemoryMax=256M", "MemorySwapMax=0"] {
+        assert!(unit.lines().any(|l| l == line), "{line}");
+    }
+    for line in ["MemoryHigh = \"224M\";", "MemoryMax = \"256M\";"] {
+        assert!(nix.contains(line), "{line}");
+    }
+}

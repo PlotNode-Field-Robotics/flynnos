@@ -166,11 +166,13 @@ Memory also has a plain floor that needs no history: available memory under
 10% for five samples in a row (not on a Mac). At start the Tentacle logs a
 sampling setting that can never reach the samples a trend needs.
 
-**Limits of the service.** `dist/tentacle.service` allows 128 MB and no swap,
+**Limits of the service.** `dist/tentacle.service` allows 256 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
 works with about 80 MB resident and its CPU comes in bursts; at 64 MB and 10%
 it sat at its memory cap, in swap, and waited long enough that a `systemctl`
-it started could pass its own time limit. The PiKVM drop-in keeps its tighter
+it started could pass its own time limit. The programs it starts count too:
+`apt-get -s upgrade` alone took 108 MB on a media box, and at 112 MB it hung
+for minutes and slowed every collector down (FT-1768). The PiKVM drop-in keeps its tighter
 48 MB (with swap allowed there).
 
 ## When Kora refuses a batch (FT-1570)
