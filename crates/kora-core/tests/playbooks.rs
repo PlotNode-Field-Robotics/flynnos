@@ -408,6 +408,14 @@ case!(
 );
 // Security.
 case!(
+    sudo_denied,
+    ev(
+        Source::Journal,
+        "svc-demo : user NOT in sudoers ; USER=root ; COMMAND=/usr/bin/tee"
+    )
+    .with_field("sudo_user", "svc-demo")
+);
+case!(
     failed_login_burst,
     burst(
         ev(
@@ -1099,6 +1107,7 @@ fn the_restart_loop_cover_respects_the_track_limit() {
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
     "ha_supervisor_issue",
+    "sudo_denied",
     "usb_drive_dropped",
     "fs_readonly",
     "disk_filling_trend",
@@ -2120,6 +2129,7 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
             held_package_block::roles(),
         ),
         ("clock_jump", clock_jump::event(), clock_jump::roles()),
+        ("sudo_denied", sudo_denied::event(), sudo_denied::roles()),
     ]
 }
 

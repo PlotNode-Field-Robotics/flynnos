@@ -578,7 +578,7 @@ fn with_tickets_on_every_plan_keeps_its_own_row() {
 }
 
 #[test]
-fn an_escalated_plan_is_its_own_row() {
+fn an_escalation_is_said_on_the_row_that_is_there() {
     let t = Tmp::new("escalated");
     let kora = open_at(&t, T0);
     let k = enrol(&kora, "DV-4", T0);
@@ -594,7 +594,9 @@ fn an_escalated_plan_is_its_own_row() {
         );
     }
     let rows = listed(&kora, "unit_failed");
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 4, "{rows:?}");
+    assert_eq!(rows[0]["escalated"], true, "{rows:?}");
 }
 
 #[test]
@@ -757,4 +759,220 @@ fn said(row: &serde_json::Value) -> String {
 
 fn open_incidents(kora: &Kora) -> usize {
     kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count())
+}
+
+// ---- FT-1372: Kora counts the tries ----
+
+/// The line, then more than half an hour of quiet that closes its incident.
+fn back(kora: &Kora, k: &Ed25519KeyPair, at: i64) {
+    let e = unit_line("nightly-report.service", at);
+    send(kora, k, "DV-4", vec![e], at);
+    kora.tick(at + 45 * MIN, None);
+}
+
+fn only_row(kora: &Kora, playbook: &str) -> serde_json::Value {
+    let rows = listed(kora, playbook);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0].clone()
+}
+
+#[test]
+fn a_problem_that_keeps_coming_back_counts_up_on_one_row_and_asks_for_a_person() {
+    let t = Tmp::new("tries");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    back(&kora, &k, T0);
+    let first = only_row(&kora, "unit_failed");
+    assert_eq!(first["attempt"], 1);
+    back(&kora, &k, T0 + 2 * HOUR);
+    assert_eq!(only_row(&kora, "unit_failed")["attempt"], 2);
+    // the count is kept across a restart of the server
+    drop(kora);
+    let kora = open_at(&t, T0 + 3 * HOUR);
+    back(&kora, &k, T0 + 4 * HOUR);
+    let third = only_row(&kora, "unit_failed");
+    assert_eq!(third["attempt"], 3);
+    assert_eq!(third["escalated"], false);
+    back(&kora, &k, T0 + 6 * HOUR);
+    let asked = only_row(&kora, "unit_failed");
+    assert_eq!(asked["id"], first["id"]);
+    assert_eq!(asked["attempt"], 4);
+    assert_eq!(asked["escalated"], true);
+    assert!(
+        asked["issue"].as_str().unwrap().contains("a person"),
+        "{asked}"
+    );
+    let actions = asked["actions"].to_string();
+    assert!(
+        actions.contains("ticket") && !actions.contains("restart"),
+        "{actions}"
+    );
+    // asked once: it only counts from here
+    back(&kora, &k, T0 + 8 * HOUR);
+    let after = only_row(&kora, "unit_failed");
+    assert_eq!(after["attempt"], 4);
+    assert_eq!(after["seen_count"], 5, "{after}");
+    // over (nothing for more than eight days): the count starts again
+    back(&kora, &k, T0 + 20 * DAY);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|r| r["attempt"] == 1), "{rows:?}");
+}
+
+#[test]
+fn lines_that_keep_coming_are_one_try() {
+    let t = Tmp::new("onetry");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    for i in 0..12 {
+        let at = T0 + i * 5 * MIN;
+        let e = unit_line("nightly-report.service", at);
+        send(&kora, &k, "DV-4", vec![e], at);
+    }
+    assert_eq!(only_row(&kora, "unit_failed")["attempt"], 1);
+}
+
+#[test]
+fn a_return_right_after_a_recovery_is_the_next_try() {
+    let t = Tmp::new("recovered");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // the device's check says whether the unit is still failed
+    let said = |at: i64, failed: bool| {
+        let check = ("unit_failed:nightly-report.service".to_string(), failed);
+        let e = unit_line("nightly-report.service", at).with_field(
+            kora_core::reality::FIELD_CHECKS,
+            kora_core::reality::encode_checks(at, &[check]),
+        );
+        send(&kora, &k, "DV-4", vec![e], at);
+    };
+    said(T0, true);
+    said(T0 + 11 * MIN, false);
+    // one minute later: no quiet spell, yet it had recovered
+    said(T0 + 12 * MIN, true);
+    let rows = listed(&kora, "unit_failed");
+    let failing = rows
+        .iter()
+        .find(|r| !r["notes"].to_string().contains("already gone"))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(failing["attempt"], 2, "{rows:?}");
+}
+
+#[test]
+fn a_scored_row_is_left_alone_and_the_escalation_is_its_own() {
+    let t = Tmp::new("scoredtries");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    back(&kora, &k, T0);
+    let id = only_row(&kora, "unit_failed")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    kora.mark(
+        REAL,
+        &id,
+        Verdict::Noise,
+        "mine",
+        "flynn (portal)",
+        T0 + HOUR,
+    )
+    .unwrap();
+    for n in 1..4 {
+        back(&kora, &k, T0 + 2 * n * HOUR);
+    }
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let scored = rows.iter().find(|r| r["id"] == id.as_str()).unwrap();
+    assert_eq!(scored["attempt"], 1);
+    assert!(rows.iter().any(|r| r["escalated"] == true), "{rows:?}");
+}
+
+// ---- FT-1375: refused admin rights ----
+
+fn journal(at: i64, sev: Severity, message: &str) -> Event {
+    Event::new("DV-4", Source::Journal, at, sev, message)
+}
+
+const PAM_CADDY: &str = "pam_unix(sudo:auth): auth could not identify password for [caddy]";
+const CADDY: &str = "   caddy : user NOT in sudoers ; PWD=<secret> ; USER=root ; COMMAND=/usr/bin/tee /usr/local/share/ca-certificates/Example_CA.crt";
+
+#[test]
+fn a_refused_service_is_one_report_that_says_what_it_means() {
+    for pam_first in [true, false] {
+        let t = Tmp::new("sudocaddy");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        let start = |kora: &Kora, at: i64| {
+            let mut lines = vec![
+                journal(at, Severity::Critical, PAM_CADDY),
+                journal(at + 1, Severity::Critical, CADDY),
+            ];
+            if !pam_first {
+                lines.reverse();
+            }
+            send(kora, &k, "DV-4", lines, at);
+            kora.tick(at + 45 * MIN, None);
+        };
+        start(&kora, T0);
+        drop(kora);
+        let kora = open_at(&t, T0 + HOUR);
+        start(&kora, T0 + DAY);
+        let row = only_row(&kora, "sudo_denied");
+        let said = row["issue"].as_str().unwrap();
+        for want in ["caddy", "/usr/bin/tee", "harmless", "skip_install_trust"] {
+            assert!(said.contains(want), "{want}: {said}");
+        }
+        assert_eq!(row["urgency"], "low", "{row}");
+        assert_eq!(row["seen_count"], 2, "{row}");
+        assert!(listed(&kora, "open_ticket").is_empty());
+        assert_eq!(open_incidents(&kora), 0);
+    }
+}
+
+#[test]
+fn a_refused_person_is_normal_and_another_user_is_another_report() {
+    let t = Tmp::new("sudoperson");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let person = "someone : user NOT in sudoers ; TTY=pts/0 ; PWD=<secret> ; USER=root ; COMMAND=/usr/bin/apt update";
+    let other = "pam_unix(sudo:auth): auth could not identify password for [www-data]";
+    let lines = vec![
+        journal(T0, Severity::Critical, person),
+        journal(T0, Severity::Critical, other),
+    ];
+    send(&kora, &k, "DV-4", lines, T0);
+    let rows = listed(&kora, "sudo_denied");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let of = |who: &str| {
+        rows.iter()
+            .find(|r| r["issue"].as_str().unwrap().starts_with(who))
+            .unwrap_or_else(|| panic!("{who}: {rows:?}"))
+    };
+    assert_eq!(of("someone")["urgency"], "normal");
+    assert!(
+        of("someone")["issue"]
+            .as_str()
+            .unwrap()
+            .contains("/usr/bin/apt")
+    );
+    assert_eq!(of("www-data")["urgency"], "low");
+}
+
+#[test]
+fn the_sessions_of_our_own_logins_open_nothing() {
+    let t = Tmp::new("sessions");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let lines = [
+        "pam_unix(sshd:session): session opened for user agent(uid=1001) by (uid=0)",
+        "pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1001)",
+        "pam_unix(sudo:session): session closed for user root",
+        "agent : PWD=<secret> ; USER=root ; COMMAND=/usr/bin/true",
+    ]
+    .iter()
+    .map(|m| journal(T0, Severity::Info, m))
+    .collect();
+    send(&kora, &k, "DV-4", lines, T0);
+    assert_eq!(open_incidents(&kora), 0);
+    assert!(listed(&kora, "sudo_denied").is_empty());
 }

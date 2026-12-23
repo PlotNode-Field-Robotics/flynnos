@@ -414,6 +414,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("smart_unreadable", &[Smart]),
         ("updates_check_broken", &[Packages]),
         ("spool_near_full", &[App]),
+        ("sudo_denied", &[Journal]),
         // No producer yet.
         ("stream_stutter_io", &[App]),
         ("thermal_throttle", &[Kmsg]),

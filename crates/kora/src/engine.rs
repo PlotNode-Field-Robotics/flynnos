@@ -35,7 +35,9 @@ mod problems;
 mod repeats;
 mod rows;
 mod settings;
+mod sudo;
 mod supervisor;
+mod tries;
 
 use problems::UNIT_PLAYBOOKS;
 pub(crate) use problems::readable;
@@ -134,6 +136,9 @@ struct Saved {
     /// Planner tries used by repeats that have no row of their own.
     #[serde(default)]
     folded: Vec<rows::Folded>,
+    /// The tries Kora counted for each problem ([`tries`]).
+    #[serde(default)]
+    tries: BTreeMap<String, tries::Tries>,
     /// What each device's clock read lately ([`clock`]).
     #[serde(default)]
     clocks: BTreeMap<String, clock::ClockWatch>,
@@ -231,6 +236,8 @@ pub struct Engine {
     tickets_live: bool,
     /// Planner tries used by repeats that have no row of their own.
     folded: Vec<rows::Folded>,
+    /// The tries counted for each problem ([`tries`]).
+    tries: BTreeMap<String, tries::Tries>,
     clocks: BTreeMap<String, clock::ClockWatch>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
@@ -355,6 +362,7 @@ impl Engine {
         let mut rows = BTreeMap::new();
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
+        let mut tries = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -373,6 +381,7 @@ impl Engine {
             rows = saved.rows;
             folded = saved.folded;
             clocks = saved.clocks;
+            tries = saved.tries;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -421,6 +430,7 @@ impl Engine {
             rows,
             tickets_live: false,
             folded,
+            tries,
             clocks,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
@@ -956,6 +966,18 @@ impl Engine {
             self.collector_recovered(&e.device, c, now_ms);
             return Outcome::default();
         }
+        // a refused sudo, unless another playbook has something to say about
+        // the line (a refused command can itself be news)
+        if let Some(denial) = sudo::denial(e) {
+            let asked = e.clone().with_field("sudo_user", "x");
+            let others = self.planner.matching(&asked, &PlanContext::default());
+            if others
+                .iter()
+                .all(|m| *m == sudo::SUDO || OBSERVE_ONLY_CLASSES.contains(m))
+            {
+                return self.sudo_denied(e, denial, now_ms);
+            }
+        }
         let mut out = Outcome::default();
         let map = self.maps.get(&e.device).unwrap_or(&self.empty);
         let ctx = PlanContext {
@@ -972,7 +994,10 @@ impl Engine {
             .into_iter()
             .map(str::to_string)
             .collect();
-        let planned = self.planner.plan(e, &ctx);
+        let counted = self.recall_tries(e, &matching, now_ms);
+        let mut planned = self.planner.plan(e, &ctx);
+        self.note_tries(&counted, &mut planned, now_ms);
+        let map = self.maps.get(&e.device).unwrap_or(&self.empty);
         // FT-1356: a failed run of our own updater is only a record. The
         // count of runs in a row is what may raise an incident.
         if own_updater_failure(e) {
@@ -1945,6 +1970,7 @@ impl Engine {
             net: self.net.clone(),
             rows: self.rows.clone(),
             folded: self.folded.clone(),
+            tries: self.tries.clone(),
             clocks: self.clocks.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {

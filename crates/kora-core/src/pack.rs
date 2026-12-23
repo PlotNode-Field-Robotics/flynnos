@@ -51,6 +51,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         include_str!("../playbooks/pacman_mirror_unreachable.toml"),
     ),
     (
+        "sudo_denied.toml",
+        include_str!("../playbooks/sudo_denied.toml"),
+    ),
+    (
         "service_order_cycle.toml",
         include_str!("../playbooks/service_order_cycle.toml"),
     ),
