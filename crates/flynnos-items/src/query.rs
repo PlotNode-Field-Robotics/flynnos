@@ -2,8 +2,12 @@
 //!
 //! `{"kinds":["task"],"state":"open","filter":{"status":"todo"},"text":"fix"}`.
 //! It follows the `find` filter language (equality, `eq`, `ne`, `in`, `lt`,
-//! `lte`, `gt`, `gte`, `exists`, `contains`) so a `where` selects what the
-//! same `find` would show.
+//! `lte`, `gt`, `gte`, `exists`, `contains`, `len_gt`, `len_lt`), but it does
+//! not always select what the same `find` shows (FT-1586): date fields
+//! (`due`, `start`, `planned`) compare as the stored text, not as instants;
+//! `text` does not search comments, links or file names; `created_by`,
+//! `updated_by`, `prov` and the children counts cannot be filtered on; and an
+//! item that is only settled (done by its status) is still open here.
 
 use crate::model::{ItemState, View};
 use crate::schema::{FieldType, Problem, Schema};
@@ -152,6 +156,18 @@ impl Where {
         let mut links = Vec::new();
         for (k, w) in &filter {
             let p = format!("{path}/filter/{k}");
+            // no operator would hold for every item (FT-1585). An empty object
+            // on a link key is different: it asks for such a link
+            if !LINK_KEYS.contains(&k.as_str()) && w.as_object().is_some_and(Map::is_empty) {
+                errs.push(
+                    bad(
+                        &p,
+                        format!("{k} has an empty object, which would match every item"),
+                    )
+                    .fix(format!("name an operator or a value, or leave {k} out")),
+                );
+                continue;
+            }
             if LINK_KEYS.contains(&k.as_str()) {
                 match LinkWant::parse(k, w, &types) {
                     Ok(l) => links.push((k.clone(), l)),
@@ -189,6 +205,14 @@ impl Where {
             if let Some(ops) = w.as_object() {
                 for (op, arg) in ops {
                     match op.as_str() {
+                        // every text holds, contains and follows the empty
+                        // one: the same hole as {} (FT-1585)
+                        "ne" | "contains" | "gt" | "gte" if arg.as_str() == Some("") => errs.push(
+                            bad(&format!("{p}/{op}"), format!("{k} {op} \"\" narrows nothing"))
+                                .fix(format!(
+                                    "give {op} a value; if every item is meant, leave {k} out and use \"all\":true"
+                                )),
+                        ),
                         "eq" | "ne" | "contains" | "lt" | "lte" | "gt" | "gte" | "exists" | "len_gt"
                         | "len_lt" => {}
                         "in" if arg.is_array() => {}

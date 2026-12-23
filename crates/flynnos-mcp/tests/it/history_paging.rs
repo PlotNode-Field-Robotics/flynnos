@@ -80,3 +80,25 @@ fn get_view_history_stays_within_max_bytes_and_says_what_it_cut() {
         assert_eq!(g["partial_ids"], json!([Value::from(id.clone())]), "{g}");
     }
 }
+
+/// FT-1466: an item whose newest entry is over its share of the budget got no
+/// rows, no cursor and no place in `omitted_ids`.
+#[test]
+fn history_of_ids_names_an_item_it_could_not_give_a_row_for() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("desk"));
+    let big = d.capture("long one", "k-hp-big");
+    let small = d.capture("short one", "k-hp-small");
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"comment","id":big,"body": "word ".repeat(800)}],
+            "idempotency_key": "k-hp-big-comment"}),
+    );
+    let h = d.ok("history", json!({"ids":[big, small], "max_bytes": 1_000}));
+    assert_eq!(h["omitted_ids"], json!([big]), "{h}");
+    assert_eq!(h["truncated"], true, "{h}");
+    let items = h["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{h}");
+    assert_eq!(items[0]["id"], json!(small), "{h}");
+    assert!(!items[0]["entries"].as_array().unwrap().is_empty(), "{h}");
+}

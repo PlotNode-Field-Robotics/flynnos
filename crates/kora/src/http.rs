@@ -134,7 +134,7 @@ pub fn route(kora: &Kora, req: &Request, now_ms: i64) -> Reply {
     if req.target == GRANT_PATH {
         return kora.grant_request(key, sig, &req.body, now_ms);
     }
-    kora.ingest(key, sig, &req.body, now_ms)
+    kora.ingest_from(key, sig, &req.body, now_ms, req.one("user-agent"))
 }
 
 fn reason(status: u16) -> &'static str {
@@ -144,6 +144,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Content Too Large",
         429 => "Too Many Requests",
         503 => "Service Unavailable",

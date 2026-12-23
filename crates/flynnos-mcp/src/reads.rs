@@ -832,7 +832,7 @@ where
             match op_holds(op, have, w, rank) {
                 Some(r) => ok &= r,
                 None => {
-                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
+                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt")));
                     ok = false;
                 }
             }
@@ -953,7 +953,11 @@ where
 
     /// The keys of `filter` that are a date field (`due`, `start`,
     /// `planned`) in every kind in scope that has them (FT-937).
-    fn when_keys(&self, kinds: Option<&[String]>, filter: &Map<String, Value>) -> Vec<String> {
+    pub(crate) fn when_keys(
+        &self,
+        kinds: Option<&[String]>,
+        filter: &Map<String, Value>,
+    ) -> Vec<String> {
         use flynnos_items::schema::FieldType;
         let schema = self.store.schema();
         let computed = schema.computed_fields();
@@ -1368,9 +1372,19 @@ where
                 if op.starts_with('_') {
                     errs.push(aerr(
                         &format!("/filter/{k}/{op}"),
-                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"),
                     ));
                 }
+            }
+        }
+        // no operator would hold for every item (FT-1585). An empty object on
+        // a link key is different: it asks for such a link
+        for (k, w) in &filter {
+            if !LINK_KEYS.contains(&k.as_str()) && w.as_object().is_some_and(Map::is_empty) {
+                errs.push(aerr(
+                    &format!("/filter/{k}"),
+                    format!("{k} has an empty object, which would match every item: name an operator or a value, or leave {k} out"),
+                ));
             }
         }
         for key in ["updated", "created"] {
@@ -1508,8 +1522,10 @@ where
                 }
             }
         }
-        // a cursor holds the sort key of the last row sent, so a write
-        // between pages neither repeats nor skips rows (FT-620)
+        // a cursor holds the sort key of the last row sent (FT-620). Under id
+        // and created order a row's key never changes, so a write between
+        // pages neither repeats nor skips rows; under updated and urgency a
+        // row that changes can move across the cursor (FT-1466)
         let after: Option<SortKey> = match args.get("cursor").and_then(Value::as_str) {
             None => None,
             Some(c) => match c
@@ -2545,6 +2561,13 @@ where
                     used += sz;
                     rows.push(j);
                 }
+                // not even the newest row fits: with no cursor to go on from,
+                // the item is asked for again (FT-1466)
+                if rows.is_empty() && total > 0 {
+                    cut = true;
+                    omitted.push(json!(labels[k]));
+                    continue;
+                }
                 item_cut |= total > rows.len();
                 let oldest = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
@@ -3048,7 +3071,7 @@ where
                 // a later since would leave out the earlier entries of the
                 // items not shown, so the way on is a bigger answer
                 o["truncated"] = json!(true);
-                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest, or send a later since"});
+                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest"});
             }
             o
         });
@@ -3520,7 +3543,11 @@ fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value>
 
 /// Rewrite a date-field filter (`due`, `start`, `planned`) so every bound is
 /// ms, as [`norm_time`] does for `updated`; null and exists pass as they are.
-fn norm_when(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+pub(crate) fn norm_when(
+    key: &str,
+    f: &Value,
+    zone: &flynnos_platform::HomeZone,
+) -> Result<Value, String> {
     if f.is_null() {
         return Ok(Value::Null);
     }

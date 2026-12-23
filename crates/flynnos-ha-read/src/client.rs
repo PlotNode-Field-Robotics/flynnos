@@ -16,7 +16,7 @@ use crate::config::{HaRead, Token, read_token};
 use crate::store::{Link, Tiles};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -167,6 +167,33 @@ fn config() -> WebSocketConfig {
         .max_frame_size(Some(1 << 20))
 }
 
+/// The first address that answers, of those on the home network: the token
+/// goes nowhere else (as in `flynnos-ha`).
+fn connect(
+    all: impl IntoIterator<Item = SocketAddr>,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut last = "the host has no address".to_string();
+    for a in all {
+        if !at_home(a.ip()) {
+            last = "the host is not an address on the home network".into();
+            continue;
+        }
+        match TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = format!("cannot connect: {}", e.kind()),
+        }
+    }
+    Err(last)
+}
+
+fn at_home(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
+}
+
 /// One connection, from connect to close.
 fn session(
     host_name: &str,
@@ -178,13 +205,10 @@ fn session(
     t: &Timing,
 ) -> Result<Ended, String> {
     let deadline = Instant::now() + t.setup;
-    let addr = (host_name, port)
+    let all = (host_name, port)
         .to_socket_addrs()
-        .map_err(|e| format!("cannot resolve the host: {}", e.kind()))?
-        .next()
-        .ok_or("the host has no address")?;
-    let stream = TcpStream::connect_timeout(&addr, t.connect)
-        .map_err(|e| format!("cannot connect: {}", e.kind()))?;
+        .map_err(|e| format!("cannot resolve the host: {}", e.kind()))?;
+    let stream = connect(all, t.connect)?;
     let _ = stream.set_nodelay(true);
     stream
         .set_write_timeout(Some(t.setup))
@@ -367,4 +391,27 @@ pub fn start_with(
         })
         .map_err(|e| format!("cannot start the home assistant reader: {e}"))?;
     Ok(vec![handle])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_dead_address_is_passed_over_and_a_public_one_is_never_tried() {
+        // a port nothing listens on any more
+        let dead = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let s = connect([dead, live_addr], Duration::from_secs(5)).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), live_addr);
+        // a documentation address, so nothing real is named
+        let public: SocketAddr = "203.0.113.7:8123".parse().unwrap();
+        let e = connect([public], Duration::from_secs(5)).unwrap_err();
+        assert!(e.contains("home network"), "{e}");
+    }
 }

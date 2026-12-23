@@ -45,6 +45,7 @@
 //!
 //! Read-only: the [`Sink`] has no subscribe and the runner never subscribes.
 
+use crate::announced::AnnouncedFile;
 use crate::config::{ConfigError, Connection, Password, read_password, valid_host, valid_topic};
 use crate::mqtt::{Host, Level, now_epoch, spawn_link};
 use crate::publish::{OFFLINE, ONLINE, Sink};
@@ -342,6 +343,9 @@ pub struct RepoCi {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CiSnapshot {
     pub repos: Vec<RepoCi>,
+    /// Slugs of repositories that are listed but not fully read yet: they are
+    /// not gone, so nothing of theirs is removed.
+    pub unread: Vec<String>,
 }
 
 fn invisible(c: char) -> bool {
@@ -421,14 +425,25 @@ impl CiSnapshot {
             .as_object()
             .ok_or_else(|| "the PERISCOPE state has no repositories".to_string())?;
         let main = v["main"].as_object();
-        let mut names: Vec<&String> = state.keys().filter(|r| valid_repo(r)).collect();
-        names.sort();
-        names.truncate(MAX_REPOS);
+        // the configured repositories too: one not polled yet has no state
+        let configured = v["repos"].as_array().into_iter().flatten();
+        let names: BTreeSet<&str> = configured
+            .filter_map(|c| c["repo"].as_str())
+            .chain(state.keys().map(String::as_str))
+            .filter(|r| valid_repo(r))
+            .collect();
         let mut taken = BTreeSet::new();
         let mut repos = Vec::new();
-        for repo in names {
-            let s = &state[repo.as_str()];
+        let mut unread = Vec::new();
+        for repo in names.into_iter().take(MAX_REPOS) {
+            let id = unique(&mut taken, slug(repo, 60, "repo"));
+            // without main's colours no repository's workflows are known
+            if main.is_none() {
+                unread.push(id.clone());
+            }
+            let s = &v["state"][repo];
             let Some(polled_ms) = s["polled"].as_i64() else {
+                unread.push(id);
                 continue;
             };
             let (mut queued, mut in_progress) = (0u32, 0u32);
@@ -484,8 +499,8 @@ impl CiSnapshot {
                 })
                 .collect();
             repos.push(RepoCi {
-                repo: repo.clone(),
-                slug: unique(&mut taken, slug(repo, 60, "repo")),
+                repo: repo.to_string(),
+                slug: id,
                 queued,
                 in_progress,
                 workflows,
@@ -495,7 +510,7 @@ impl CiSnapshot {
                 polled_s: polled_ms.div_euclid(1000),
             });
         }
-        Ok(CiSnapshot { repos })
+        Ok(CiSnapshot { repos, unread })
     }
 
     /// The newest poll time of any repository, in epoch seconds.
@@ -752,15 +767,17 @@ pub struct CiPublisher<S: Sink> {
     host: Option<Arc<dyn Host>>,
     /// Discovery topic to the payload the broker accepted last (a config is
     /// listed only after its publish was accepted, so a refused one is sent
-    /// again on the next tick).
+    /// again on the next tick; an empty one means "to be sent again").
     announced: BTreeMap<String, String>,
     /// State topics that have had a state accepted (kept so they can be cleared).
     state_topics: BTreeSet<String>,
     /// Per-repository availability topic to what was accepted last.
-    repo_available: BTreeMap<String, bool>,
+    repo_available: BTreeMap<String, Option<bool>>,
     available: Option<bool>,
     failing: bool,
     problem: Option<String>,
+    /// The announced topics on disk (FT-1543).
+    file: Option<AnnouncedFile>,
 }
 
 impl<S: Sink> CiPublisher<S> {
@@ -776,6 +793,53 @@ impl<S: Sink> CiPublisher<S> {
             available: None,
             failing: false,
             problem: None,
+            file: None,
+        }
+    }
+
+    /// Keep the announced topics in `path`, and take over those an earlier
+    /// run left there, so that what is gone since is removed. Only topics of
+    /// this publisher's own repositories are taken over.
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        let file = AnnouncedFile::open(path);
+        let config = format!("{}/sensor/flynnos_ci_", self.cfg.discovery_prefix);
+        let own = format!("{}/", self.cfg.topic_prefix);
+        for t in file.topics() {
+            if t.starts_with(&config) && t.ends_with("/config") {
+                self.announced.insert(t.clone(), String::new());
+                continue;
+            }
+            match t.strip_prefix(&own).and_then(|r| r.split_once('/')) {
+                Some((_, "state")) => {
+                    self.state_topics.insert(t.clone());
+                }
+                Some((_, "availability")) => {
+                    self.repo_available.insert(t.clone(), None);
+                }
+                _ => {}
+            }
+        }
+        self.file = Some(file);
+        self
+    }
+
+    fn save_announced(&mut self) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        let now = self
+            .announced
+            .keys()
+            .chain(&self.state_topics)
+            .chain(self.repo_available.keys())
+            .cloned()
+            .collect();
+        if let Err(e) = file.save(now) {
+            let msg = format!(
+                "ci mqtt: cannot keep the list of announced topics ({})",
+                e.kind()
+            );
+            self.log(Level::Warn, &msg);
         }
     }
 
@@ -811,9 +875,10 @@ impl<S: Sink> CiPublisher<S> {
     /// Run on every (re)connect: everything is sent again, since the broker
     /// may have lost it.
     pub fn on_connect(&mut self, snap: Result<CiSnapshot, String>, now_s: i64) {
-        self.announced.clear();
-        self.state_topics.clear();
-        self.repo_available.clear();
+        // all is sent again; what was announced is remembered, so that what
+        // left meanwhile is removed
+        self.announced.values_mut().for_each(String::clear);
+        self.repo_available.values_mut().for_each(|v| *v = None);
         self.available = None;
         self.round(snap, now_s);
     }
@@ -865,15 +930,31 @@ impl<S: Sink> CiPublisher<S> {
                 s.repos.len()
             )));
         }
+        self.save_announced();
         self.set_available(true);
     }
 
     fn sync(&mut self, s: &CiSnapshot) {
         let want = discovery_messages(&self.cfg, s, self.version);
+        // topics of a repository not read yet stay, whatever `want` says
+        let kept: Vec<(String, String)> = s
+            .unread
+            .iter()
+            .map(|u| {
+                (
+                    format!("/flynnos_ci_{u}/"),
+                    format!("{}/{u}/", self.cfg.topic_prefix),
+                )
+            })
+            .collect();
+        let stays = |t: &str| {
+            kept.iter()
+                .any(|(node, own)| t.contains(node.as_str()) || t.starts_with(own.as_str()))
+        };
         let gone: Vec<String> = self
             .announced
             .keys()
-            .filter(|t| !want.contains_key(*t))
+            .filter(|t| !want.contains_key(*t) && !stays(t))
             .cloned()
             .collect();
         for t in gone {
@@ -889,7 +970,12 @@ impl<S: Sink> CiPublisher<S> {
         }
         // a repository left the list: its last values must not linger
         let now: BTreeSet<String> = s.repos.iter().map(|r| state_topic(&self.cfg, r)).collect();
-        let old: Vec<String> = self.state_topics.difference(&now).cloned().collect();
+        let old: Vec<String> = self
+            .state_topics
+            .difference(&now)
+            .filter(|t| !stays(t))
+            .cloned()
+            .collect();
         for t in old {
             if self.put(&t, "", true) {
                 self.state_topics.remove(&t);
@@ -907,7 +993,10 @@ impl<S: Sink> CiPublisher<S> {
             .cloned()
             .collect();
         for t in old {
-            if self.put(&t, "", true) {
+            if stays(&t) {
+                // kept, but its retained values must not show as live
+                self.set_repo_available(&t, false);
+            } else if self.put(&t, "", true) {
                 self.repo_available.remove(&t);
             }
         }
@@ -923,10 +1012,10 @@ impl<S: Sink> CiPublisher<S> {
     }
 
     fn set_repo_available(&mut self, topic: &str, on: bool) {
-        if self.repo_available.get(topic) != Some(&on)
+        if self.repo_available.get(topic) != Some(&Some(on))
             && self.put(topic, if on { ONLINE } else { OFFLINE }, true)
         {
-            self.repo_available.insert(topic.to_string(), on);
+            self.repo_available.insert(topic.to_string(), Some(on));
         }
     }
 
@@ -1016,6 +1105,9 @@ pub fn start(
         .spawn(move || {
             let disconnect = client.clone();
             let mut p = CiPublisher::new(cfg, MqttSink(client), version).with_host(host.clone());
+            if let Some(f) = crate::announced::service_file("ci-mqtt-announced.txt") {
+                p = p.with_state_file(f);
+            }
             let mut next = Instant::now();
             loop {
                 if connected.load(Ordering::SeqCst) {

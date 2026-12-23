@@ -149,6 +149,10 @@ pub struct Network {
     pub clients_count: u32,
     pub nodes: Vec<Node>,
     pub clients: Vec<Client>,
+    /// The reply held the node list and the device list. A list that is
+    /// missing is not an empty one: nothing may be removed on its account.
+    pub has_nodes: bool,
+    pub has_clients: bool,
 }
 
 pub fn parse_node(v: &Value) -> Option<Node> {
@@ -282,12 +286,15 @@ pub fn parse_network(link: &str, net: &Value, eeros: Option<&Value>, devices: &V
     let node_list = eeros
         .and_then(Value::as_array)
         .or_else(|| at(net, &["eeros", "data"]).and_then(Value::as_array));
+    let has_nodes = node_list.is_some();
     let nodes: Vec<Node> = node_list
         .map(|l| l.iter().filter_map(parse_node).collect())
         .unwrap_or_default();
-    let clients: Vec<Client> = devices
+    let client_list = devices
         .as_array()
-        .or_else(|| devices.get("data").and_then(Value::as_array))
+        .or_else(|| devices.get("data").and_then(Value::as_array));
+    let has_clients = client_list.is_some();
+    let clients: Vec<Client> = client_list
         .map(|l| l.iter().filter_map(parse_client).collect())
         .unwrap_or_default();
     let counted = clients.iter().filter(|c| c.connected == Some(true)).count() as u32;
@@ -303,6 +310,8 @@ pub fn parse_network(link: &str, net: &Value, eeros: Option<&Value>, devices: &V
         clients_count: counted,
         nodes,
         clients,
+        has_nodes,
+        has_clients,
     }
 }
 

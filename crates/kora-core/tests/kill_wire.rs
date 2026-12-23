@@ -163,6 +163,8 @@ fn heartbeat() -> Heartbeat {
         uptime_s: 1,
         spool_depth: 0,
         spool_dropped: 0,
+        parked: 0,
+        held: 0,
         collectors: Default::default(),
         units: None,
     }
