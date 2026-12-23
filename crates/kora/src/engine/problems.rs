@@ -48,8 +48,11 @@ pub struct Problem {
     keys: Vec<String>,
     /// Its incidents, oldest first.
     incidents: Vec<String>,
-    /// The incident that started it.
+    /// The incident that started it, and how often it had come back then:
+    /// a later return of the same record is another occurrence.
     born: String,
+    #[serde(default)]
+    born_reopens: u32,
     /// Its `open_ticket` would-have (none when act mode started it).
     #[serde(default)]
     wh: Option<String>,
@@ -182,10 +185,11 @@ impl Engine {
         p.incidents.contains(&rec.id)
             || p.keys.iter().any(|k| keys.contains(k))
             || (rec.kind == IncidentKind::Cross
-                && self
-                    .incidents
-                    .get(&p.born)
-                    .is_some_and(|b| b.is_open() && b.cross.as_deref() == Some(rec.id.as_str())))
+                && self.incidents.get(&p.born).is_some_and(|b| {
+                    b.is_open()
+                        && b.reopens == p.born_reopens
+                        && b.cross.as_deref() == Some(rec.id.as_str())
+                }))
     }
 
     /// Is `rec` a repeat of an open suggestion? Then count it there and give
@@ -261,6 +265,7 @@ impl Engine {
             keys,
             incidents,
             born: rec.id.clone(),
+            born_reopens: rec.reopens,
             wh,
             fingerprint: rec.fingerprint.clone(),
             count: 1,
