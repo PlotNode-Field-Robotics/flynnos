@@ -110,13 +110,16 @@ mod tests {
     use flynnos_auth::portal_session::AgentPrincipal;
 
     fn tmp() -> std::path::PathBuf {
+        // tests start together, and a Mac's clock counts whole microseconds
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "flynnosd-approvals-{}-{}",
+            "flynnosd-approvals-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
