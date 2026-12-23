@@ -141,6 +141,16 @@ case!(
     .to_event(DEV, T0)
 );
 case!(
+    updates_check_broken,
+    ev(
+        Source::Packages,
+        "this device can't check for updates (apt-get failed)"
+    )
+    .with_field("standing", "updates_check")
+    .with_field("state", "waiting")
+    .with_field("why", "apt-get -s upgrade failed (exit 100)")
+);
+case!(
     smart_unreadable,
     ev(
         Source::Smart,
@@ -1094,6 +1104,7 @@ const CASES: &[&str] = &[
     "disk_filling_trend",
     "smart_worsening",
     "smart_unreadable",
+    "updates_check_broken",
     "ext4_errors",
     "mount_missing",
     "disk_io_errors",
@@ -1861,6 +1872,11 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
             smart_worsening::roles(),
         ),
         ("ext4_errors", ext4_errors::event(), ext4_errors::roles()),
+        (
+            "updates_check_broken",
+            updates_check_broken::event(),
+            updates_check_broken::roles(),
+        ),
         (
             "smart_unreadable",
             smart_unreadable::event(),

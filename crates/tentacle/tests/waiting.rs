@@ -410,8 +410,11 @@ fn a_failed_simulation_ends_nothing_and_keeps_the_ages() {
             .any(|e| e.message == "apt-get -s upgrade failed (exit 100)"),
         "{failed:?}"
     );
+    // killed: the second failure in a row is said, and nothing else
     script(&root, "usr/bin/apt-get", "#!/bin/sh\nkill -9 $$\n");
-    assert!(standing(&poll(&mut c, T0 + 12 * HOUR)).is_empty());
+    let said = standing(&poll(&mut c, T0 + 12 * HOUR));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, "updates_check waiting");
     let _ = std::fs::remove_dir_all(&root);
 
     // and the 36 hours are not started again
@@ -502,6 +505,10 @@ fn dnf4_and_dnf5_advisories_name_their_packages_and_headers_are_not_counted() {
     };
     let p = packages::dnf_pending(&ran(0, ""), Ok(ran(0, dnf5)));
     assert_eq!(p.security, 2);
+    // an architecture nobody listed is still a package
+    let other = "FEDORA-2026-ef56 Low/Sec. pg-ssl-1.0-1.fc41.riscv64\n\
+                 FEDORA-2026-ef57 Low/Sec. pg-web-2.0-1.fc41.armv6hl\n";
+    assert_eq!(packages::parse_dnf_security(other), 2);
 }
 
 #[test]
@@ -522,4 +529,41 @@ fn a_drive_that_will_not_open_as_scsi_is_asked_as_sat() {
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].field("passed"), Some("true"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_check_is_one_report_and_the_open_ones_stay_open() {
+    let root = apt_root("broken");
+    let mut c = collector(&root);
+    let mut r = rig(&root);
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    r.feed(poll(&mut c, T0));
+    put(&root, "upgrade.code", "100");
+    // four days of failing checks, with the device reporting all along
+    let mut t = T0;
+    for n in 1..=16 {
+        while t < T0 + n * 6 * HOUR {
+            t += 10 * MIN;
+            r.kora.device_reported("DV-0", 0, t);
+        }
+        // the reason changes: still the same report
+        put(&root, "upgrade.txt", &format!("E: pg-reason-{n}\n"));
+        let events = poll(&mut c, t);
+        if n == 1 {
+            assert!(standing(&events).is_empty(), "one failure: {events:?}");
+        }
+        r.feed(events);
+    }
+    assert_eq!(r.of("security_updates_waiting"), (1, 1, 1));
+    assert!(r.title("security_updates_waiting").contains("pg-ssl"));
+    assert_eq!(r.of("updates_check_broken"), (1, 1, 1));
+    put(&root, "upgrade.code", "0");
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    r.feed(poll(&mut c, T0 + 102 * HOUR));
+    assert_eq!(r.of("updates_check_broken"), (1, 0, 1));
+    assert_eq!(r.of("security_updates_waiting"), (1, 1, 1));
+    let planned = |id: &str| r.local.iter().filter(|p| *p == id).count();
+    assert_eq!(planned("security_updates_waiting"), 1, "{:?}", r.local);
+    assert_eq!(planned("updates_check_broken"), 1, "{:?}", r.local);
+    let _ = std::fs::remove_dir_all(&root);
 }

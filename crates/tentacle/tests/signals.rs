@@ -418,6 +418,13 @@ fn signals() -> Vec<Signal> {
         s(
             Packages,
             Warning,
+            "this device can't check for updates (apt-get failed)",
+            Playbook("updates_check_broken"),
+        )
+        .with(&[("standing", "updates_check"), ("state", "waiting")]),
+        s(
+            Packages,
+            Warning,
             "2 security updates pending",
             Playbook("security_updates_waiting"),
         ),
@@ -519,7 +526,7 @@ const LEVELS: &[(&str, usize)] = &[
     ("collectors/mod.rs", 1),
     ("collectors/network.rs", 4),
     ("collectors/oslog.rs", 6),
-    ("collectors/packages.rs", 4),
+    ("collectors/packages.rs", 5),
     ("collectors/pi.rs", 2),
     ("collectors/quiet.rs", 2),
     ("collectors/rollup.rs", 2),

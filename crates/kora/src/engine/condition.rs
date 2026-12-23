@@ -48,6 +48,7 @@ pub(super) fn standing_of(e: &Event) -> Option<(&'static str, &str)> {
             (Source::Packages, "held") => ("held_packages", "held"),
             (Source::Packages, "reboot") => ("reboot_needed", "reboot"),
             (Source::Packages, "dpkg") => ("dpkg_interrupted", "dpkg"),
+            (Source::Packages, "updates_check") => ("updates_check_broken", "updates_check"),
             (Source::Smart, "smartctl") => ("smart_unreadable", "smartctl"),
             _ => return None,
         };

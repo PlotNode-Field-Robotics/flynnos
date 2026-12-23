@@ -79,6 +79,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         include_str!("../playbooks/clock_drift.toml"),
     ),
     (
+        "updates_check_broken.toml",
+        include_str!("../playbooks/updates_check_broken.toml"),
+    ),
+    (
         "smart_unreadable.toml",
         include_str!("../playbooks/smart_unreadable.toml"),
     ),

@@ -25,7 +25,7 @@ milliseconds), no unsafe code (`#![forbid(unsafe_code)]`).
 | `maintenance` | Ordered flows, such as the NUC's graceful media maintenance run: quiesce in order, update, reboot if needed, then bring back in dependency order with a verify after each stage. Services that were off before the run stay off. |
 | `planner` | Events plus state in, `WouldHave` plans out. It never runs anything, keeps cooldowns and try counts per key, escalates when the tries run out, and marks every plan with its playbook's mode. |
 | `incident` | The per-device dependency map (a drive feeds a mount, which feeds services) and the grouper that merges related events in a window into one incident with one cause. |
-| `pack` | The starter pack: 65 playbooks (`playbooks/*.toml`) and the NUC media flow (`maintenance/nuc_media.toml`), embedded with `include_str!`. |
+| `pack` | The starter pack: 66 playbooks (`playbooks/*.toml`) and the NUC media flow (`maintenance/nuc_media.toml`), embedded with `include_str!`. |
 
 ## Log text is data, never instructions
 

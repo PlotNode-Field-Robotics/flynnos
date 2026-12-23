@@ -147,12 +147,15 @@ fn add_security(list: &mut Vec<(String, String)>, name: &str, version: &str) {
 /// dnf4 puts `name-[epoch:]version-release.arch` last, dnf5 puts it before
 /// the date and time it was issued. A header names none.
 fn advisory_package(line: &str) -> Option<(&str, &str)> {
-    const ARCHES: [&str; 8] = [
-        "x86_64", "aarch64", "noarch", "i686", "armv7hl", "ppc64le", "s390x", "src",
-    ];
+    // any architecture: `riscv64`, `armv6hl`, `i586` and whatever comes next
+    let arch_like = |a: &str| {
+        a.starts_with(|c: char| c.is_ascii_lowercase())
+            && a.len() <= 16
+            && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
     line.split_whitespace().find_map(|word| {
         let (nevr, arch) = word.rsplit_once('.')?;
-        if !ARCHES.contains(&arch) {
+        if !arch_like(arch) {
             return None;
         }
         let release = nevr.rfind('-')?;
@@ -679,8 +682,8 @@ pub const DPKG_STUCK_MS: i64 = 10 * 60 * 1000;
 /// With automatic security updates on, one is reported only after it has
 /// waited this long: its daily run had its chance.
 pub const AUTO_GRACE_MS: i64 = 36 * 3600 * 1000;
-/// A failed full poll is tried again this soon, once.
-const FULL_RETRY_MS: i64 = 2 * 60 * 1000;
+/// Most characters of why a check failed.
+const WHY_MAX: usize = 120;
 
 /// How long a restarted Tentacle stays quiet about standing facts it already
 /// reported (FT-1385).
@@ -739,8 +742,8 @@ pub struct Packages {
     /// What is said and not yet taken back.
     standing: Standing,
     last_full_ms: Option<i64>,
-    /// Why the last full poll failed, and whether it was tried again.
-    failed: Option<(String, bool)>,
+    /// Why the last check of what waits failed, if it did.
+    degraded: Option<String>,
     /// Since when dpkg has been half done with no lock held, and the last
     /// look.
     unlocked_since_ms: Option<i64>,
@@ -759,7 +762,7 @@ impl Packages {
             first_poll: true,
             standing: Standing::default(),
             last_full_ms: None,
-            failed: None,
+            degraded: None,
             unlocked_since_ms: None,
             looked_ms: 0,
         }
@@ -963,6 +966,8 @@ impl Packages {
                     self.standing.holds(standing::SECURITY, line, out);
                 }
             }
+        } else {
+            self.standing.still(standing::SECURITY, now_ms, out);
         }
         if !p.updates_unknown {
             if p.kept_back > 0 {
@@ -972,12 +977,15 @@ impl Packages {
                 self.standing
                     .ended(standing::HELD, device, Source::Packages, now_ms, out);
             }
+        } else {
+            self.standing.still(standing::HELD, now_ms, out);
         }
         // apt's flag is looked at every few minutes, in `quick`
-        if mgr != Manager::Apt
-            && let Some((here, names)) = reboot
-        {
-            self.tell_reboot(device, now_ms, here, &names, out);
+        if mgr != Manager::Apt {
+            match reboot {
+                Some((here, names)) => self.tell_reboot(device, now_ms, here, &names, out),
+                None => self.standing.still(standing::REBOOT, now_ms, out),
+            }
         }
     }
 
@@ -1024,27 +1032,66 @@ impl Packages {
                     self.standing.holds(standing::DPKG, line, out);
                 }
             }
-            _ => self.unlocked_since_ms = None,
+            _ => {
+                self.unlocked_since_ms = None;
+                self.standing.still(standing::DPKG, now_ms, out);
+            }
         }
     }
 
     /// Is the package simulation due? Only an apt device is polled more
     /// often than that.
-    fn full_due(&mut self, mgr: Manager, now_ms: i64) -> bool {
-        let Some(last) = self.last_full_ms else {
-            return true;
-        };
+    fn full_due(&self, mgr: Manager, now_ms: i64) -> bool {
         let every = i64::try_from(self.interval.as_millis()).unwrap_or(i64::MAX);
-        if mgr != Manager::Apt || due(now_ms, last, every) {
-            return true;
-        }
-        match &mut self.failed {
-            Some((_, retried)) if !*retried && due(now_ms, last, FULL_RETRY_MS) => {
-                *retried = true;
-                true
+        mgr != Manager::Apt
+            || self
+                .last_full_ms
+                .is_none_or(|last| due(now_ms, last, every))
+    }
+
+    /// Say that the check itself is broken once two polls in a row failed
+    /// (one may be a held lock or the network), and take it back when a
+    /// check works.
+    fn tell_check(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+        mgr: Manager,
+        p: &Pending,
+        out: &mut Vec<Event>,
+    ) {
+        let unknown = p.updates_unknown || p.security_unknown;
+        // unknown with nothing to say (no `checkupdates`) is how that
+        // device is, not a check that broke
+        let why = p.problems.first().filter(|_| unknown);
+        self.degraded = why.map(|w| cut(w, WHY_MAX).to_string());
+        let Some(why) = self.degraded.clone() else {
+            if !unknown {
+                self.standing.check_worked();
+                self.standing
+                    .ended(standing::CHECK, device, Source::Packages, now_ms, out);
             }
-            _ => false,
+            return;
+        };
+        if self.standing.check_failed() < 2 && !self.standing.is_open(standing::CHECK) {
+            return;
         }
+        let tool = match mgr {
+            Manager::Apt => "apt-get",
+            Manager::Dnf => "dnf",
+            Manager::Pacman => "checkupdates",
+        };
+        // the tool's words stay out of the message: they change, and may
+        // be words another report is known by
+        let line = Event::new(
+            device,
+            Source::Packages,
+            now_ms,
+            Severity::Warning,
+            format!("this device can't check for updates ({tool} failed)"),
+        )
+        .with_field("why", why);
+        self.standing.holds(standing::CHECK, line, out);
     }
 }
 
@@ -1066,32 +1113,25 @@ impl Poll for Packages {
         };
         if self.full_due(mgr, now_ms) {
             self.last_full_ms = Some(now_ms);
-            let retried = self.failed.as_ref().is_some_and(|f| f.1);
-            self.failed = self
-                .full(mgr, device, now_ms, out)
-                .err()
-                .map(|e| (e, retried));
+            self.full(mgr, device, now_ms, out);
         }
         if mgr == Manager::Apt {
             self.quick(device, now_ms, out);
         }
         self.standing.save();
-        match &self.failed {
-            Some((e, _)) => Err(e.clone()),
-            None => Ok(()),
-        }
+        // a check that fails is reported as itself, not as a stall
+        Ok(())
+    }
+
+    fn degraded(&self) -> Option<String> {
+        self.degraded.clone()
     }
 }
 
 impl Packages {
-    /// Ask the package manager what an upgrade would do.
-    fn full(
-        &mut self,
-        mgr: Manager,
-        device: &str,
-        now_ms: i64,
-        out: &mut Vec<Event>,
-    ) -> Result<(), String> {
+    /// Ask the package manager what an upgrade would do. `Err`: it did not
+    /// run (not there, or out of time).
+    fn simulate(&self, mgr: Manager, now_ms: i64) -> Result<Pending, String> {
         let t = Duration::from_secs(300);
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
         let pending = match mgr {
@@ -1143,6 +1183,18 @@ impl Packages {
                 }
             }
         };
+        Ok(pending)
+    }
+
+    /// One full check, and everything it says.
+    fn full(&mut self, mgr: Manager, device: &str, now_ms: i64, out: &mut Vec<Event>) {
+        let t = Duration::from_secs(300);
+        let pending = self.simulate(mgr, now_ms).unwrap_or_else(|e| Pending {
+            updates_unknown: true,
+            security_unknown: true,
+            problems: vec![e],
+            ..Pending::default()
+        });
         if let Some(f) = &self.facts {
             if !pending.security_unknown {
                 f.set("security", now_ms, pending.security);
@@ -1166,6 +1218,6 @@ impl Packages {
         }
         out.extend(evs);
         self.standing_of_poll(device, now_ms, mgr, &pending, reboot, out);
-        Ok(())
+        self.tell_check(device, now_ms, mgr, &pending, out);
     }
 }

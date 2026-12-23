@@ -328,7 +328,12 @@ All report only: nothing is installed, restarted or repaired.
   applies), a security update is reported only after it has waited 36 hours of
   polls, counted by package name. A setting that cannot be read keeps its last
   answer (never read counts as off). An open report ends only when no security
-  update waits, and a failed `apt-get` or `dnf` ends nothing.
+  update waits.
+- A failed check (`apt-get`, `dnf`, `checkupdates`) ends nothing: the open
+  reports are said again daily as they last were. Failing on two polls in a
+  row (6 hours apart by default, not reported as a stalled collector) is its
+  own report, "this device can't check for updates", closed when a check
+  works.
 - What each manager can tell: apt names security, other and held packages and
   the reboot's packages (`/run/reboot-required.pkgs`); dnf names security and
   other updates and what `needs-restarting` lists, not holds; pacman names

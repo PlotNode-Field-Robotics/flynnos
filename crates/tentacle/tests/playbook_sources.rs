@@ -412,6 +412,7 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("service_order_cycle", &[Journal, Systemd]),
         ("smart_worsening", &[Smart]),
         ("smart_unreadable", &[Smart]),
+        ("updates_check_broken", &[Packages]),
         ("spool_near_full", &[App]),
         // No producer yet.
         ("stream_stutter_io", &[App]),

@@ -36,6 +36,8 @@ pub const HELD: &str = "held";
 pub const REBOOT: &str = "reboot";
 /// A half-done dpkg run nobody is working on.
 pub const DPKG: &str = "dpkg";
+/// The package manager cannot be asked what waits.
+pub const CHECK: &str = "updates_check";
 /// The drive health tool does not work.
 pub const SMARTCTL: &str = "smartctl";
 
@@ -46,6 +48,7 @@ pub fn playbook_of(kind: &str) -> Option<&'static str> {
         HELD => Some("held_packages"),
         REBOOT => Some("reboot_needed"),
         DPKG => Some("dpkg_interrupted"),
+        CHECK => Some("updates_check_broken"),
         SMARTCTL => Some("smart_unreadable"),
         _ => None,
     }
@@ -58,6 +61,7 @@ fn over(kind: &str) -> &'static str {
         HELD => "no package is held back any more",
         REBOOT => "no restart is waiting any more",
         DPKG => "the half finished dpkg run is done",
+        CHECK => "this device checks for updates again",
         _ => "smartctl reads the drives again",
     }
 }
@@ -70,10 +74,11 @@ const SETTLED_MS: i64 = 24 * 3600 * 1000;
 /// Largest memory file read back.
 const MAX_MEMORY: u64 = 256 * 1024;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Told {
-    message: String,
     said_ms: i64,
+    /// The line as said, to say again while nothing new is known.
+    line: Event,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -90,6 +95,9 @@ struct Kept {
     /// Whether automatic updates were on, the last time it could be read.
     #[serde(default)]
     auto: Option<bool>,
+    /// Update checks in a row that failed.
+    #[serde(default)]
+    failed_checks: u32,
 }
 
 /// What a collector has said and not yet taken back.
@@ -136,6 +144,32 @@ impl Standing {
         self.kept.auto.unwrap_or(false)
     }
 
+    /// An update check failed: how many in a row now have.
+    pub fn check_failed(&mut self) -> u32 {
+        self.kept.failed_checks = self.kept.failed_checks.saturating_add(1);
+        self.kept.failed_checks
+    }
+
+    /// An update check worked.
+    pub fn check_worked(&mut self) {
+        self.kept.failed_checks = 0;
+    }
+
+    /// Nothing is known either way: what is open is said again as it last
+    /// was once a day, so Kora does not take silence for "over".
+    pub fn still(&mut self, kind: &str, now_ms: i64, out: &mut Vec<Event>) {
+        let Some(t) = self.kept.open.get_mut(kind) else {
+            return;
+        };
+        if !due(now_ms, t.said_ms, REMIND_MS) {
+            return;
+        }
+        t.said_ms = now_ms;
+        let mut line = t.line.clone().with_field(FIELD_AGAIN, "yes");
+        line.time_ms = now_ms;
+        out.push(line);
+    }
+
     /// Is this said and not taken back?
     pub fn is_open(&self, kind: &str) -> bool {
         self.kept.open.contains_key(kind)
@@ -144,24 +178,22 @@ impl Standing {
     /// `line` holds now: say it if that is news or a day has passed.
     pub fn holds(&mut self, kind: &str, line: Event, out: &mut Vec<Event>) {
         let now = line.time_ms;
-        let mut line = line
+        let line = line
             .with_field(FIELD_STANDING, kind)
             .with_field("state", "waiting");
+        let mut said = line.clone();
         match self.kept.open.get(kind) {
-            Some(t) if t.message == line.message && !due(now, t.said_ms, REMIND_MS) => return,
-            Some(_) => line = line.with_field(FIELD_AGAIN, "yes"),
+            Some(t) if t.line.message == line.message && !due(now, t.said_ms, REMIND_MS) => return,
+            Some(_) => said = said.with_field(FIELD_AGAIN, "yes"),
             None => {
                 if (self.kept.cleared.get(kind)).is_none_or(|c| due(now, *c, SETTLED_MS)) {
-                    line = line.with_field(FIELD_FRESH, "yes");
+                    said = said.with_field(FIELD_FRESH, "yes");
                 }
             }
         }
-        let told = Told {
-            message: line.message.clone(),
-            said_ms: now,
-        };
+        let told = Told { said_ms: now, line };
         self.kept.open.insert(kind.to_string(), told);
-        out.push(line);
+        out.push(said);
     }
 
     /// It does not hold now: say so once, if it was said.
