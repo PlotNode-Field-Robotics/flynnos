@@ -1654,13 +1654,22 @@ impl Kora {
         Ok(fp)
     }
 
+    /// Flynn ends a device's key. It and its watcher grants stop at once,
+    /// even when that cannot be written (an error then, saying so).
     pub fn revoke(&self, device: &str, now_ms: i64) -> Result<String, String> {
         let mut g = lock(&self.inner);
-        let fp = g.enrol.revoke(device, now_ms)?;
+        let (fp, written) = g.enrol.revoke(device, now_ms)?;
         let ended = g.grants.end_for_watcher(device, now_ms);
         g.hb.remove(device);
         self.save(&g);
         drop(g);
+        if let Err(e) = written {
+            let m = format!(
+                "key {fp} for {device} is not trusted from now, and any watcher grant it had is ended, but the revoke could not be written ({e}): after a restart the key would be trusted again (and a grant whose ending was not written would be back). Run `owner kora revoke {device}` again once the disk can be written"
+            );
+            self.log(Level::Error, &format!("kora: {m}"));
+            return Err(m);
+        }
         self.log(
             Level::Info,
             &format!("kora: Tentacle key {fp} for {device} revoked"),

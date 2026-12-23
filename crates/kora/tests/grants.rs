@@ -1335,3 +1335,90 @@ fn the_grant_rate_window_slides_across_a_minute_boundary() {
     assert_eq!(ask_at(T0 + 118_999).status, 429);
     assert_eq!(ask_at(T0 + 119_000).status, 202);
 }
+
+/// Make the next write of the enrolment file fail (a folder where it
+/// goes); returns the file as it was.
+fn break_enrol_file(dir: &Path) -> Vec<u8> {
+    let p = dir.join("kora/enrol.json");
+    let was = std::fs::read(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir_all(p.join("x")).unwrap();
+    was
+}
+
+/// The disk works again, with `file` as the enrolment file.
+fn mend_enrol_file(dir: &Path, file: &[u8]) {
+    let p = dir.join("kora/enrol.json");
+    std::fs::remove_dir_all(&p).unwrap();
+    std::fs::write(p, file).unwrap();
+}
+
+#[test]
+fn an_accept_that_cannot_be_written_changes_nothing() {
+    let t = Tmp::new("accept-fail");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let new = keypair();
+    let hello = batch_of(W, "b-new", vec![], vec![], T0);
+    assert!(is_forbidden(&post(&kora, &new, &hello, T0)));
+    let before = kora.enrolments();
+    let on_disk = break_enrol_file(t.path());
+
+    let fp = fingerprint_of(&new);
+    for e in [
+        kora.accept(W, &fp[..8], T0 + 1).unwrap_err(),
+        kora.accept(W, &fp[..8], T0 + 1).unwrap_err(),
+        kora.refuse(W, &fp[..8], T0 + 1).unwrap_err(),
+    ] {
+        assert!(e.contains("nothing changed, now or after a restart"), "{e}");
+    }
+    assert_eq!(kora.enrolments(), before);
+    assert_eq!(kora.grants()[0].state, GrantState::Active);
+    assert_eq!(about_subject(&kora, &k, "b-1", T0 + 1), 200);
+
+    // and that is what is true after a restart
+    drop(kora);
+    mend_enrol_file(t.path(), &on_disk);
+    let kora = open(t.path());
+    assert_eq!(about_subject(&kora, &k, "b-2", T0 + 2), 200);
+    assert!(is_forbidden(&post(&kora, &new, &hello, T0 + 2)));
+}
+
+#[test]
+fn a_revoke_that_cannot_be_written_holds_at_once_and_says_to_run_it_again() {
+    let t = Tmp::new("revoke-fail");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let hello = batch_of(W, "b-hi", vec![], vec![], T0 + 5);
+    let on_disk = break_enrol_file(t.path());
+    // asked twice: it does not claim there is nothing left to revoke
+    for _ in 0..2 {
+        let e = kora.revoke(W, T0 + 1).unwrap_err();
+        assert!(e.contains("not trusted from now"), "{e}");
+        assert!(
+            e.contains("after a restart the key would be trusted again"),
+            "{e}"
+        );
+        assert!(e.contains("Run `owner kora revoke DV-6` again"), "{e}");
+    }
+    assert!(is_forbidden(&post(&kora, &k, &hello, T0 + 2)));
+    assert_eq!(kora.grants()[0].state, GrantState::Ended);
+
+    // not run again: the restart brings the key back, as the error said, but
+    // not the grant, whose ending was written
+    drop(kora);
+    mend_enrol_file(t.path(), &on_disk);
+    let kora = open(t.path());
+    assert_eq!(post(&kora, &k, &hello, T0 + 5).status, 200);
+    assert_eq!(kora.grants()[0].state, GrantState::Ended);
+
+    // run again once the disk works: written, and it stays
+    let on_disk = break_enrol_file(t.path());
+    assert!(kora.revoke(W, T0 + 6).is_err());
+    mend_enrol_file(t.path(), &on_disk);
+    kora.revoke(W, T0 + 7).unwrap();
+    drop(kora);
+    let kora = open(t.path());
+    let again = batch_of(W, "b-again", vec![], vec![], T0 + 8);
+    assert!(is_forbidden(&post(&kora, &k, &again, T0 + 8)));
+}
