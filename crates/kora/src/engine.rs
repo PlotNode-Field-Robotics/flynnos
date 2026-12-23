@@ -19,8 +19,8 @@ use kora_core::planner::{FLEET_EXIT_BAD_FILES, own_updater_failure};
 use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
-    Cause, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency, WOULD_HAVE_V,
-    WouldHave,
+    Cause, CheckOutcome, Event, Evidence, IncidentEvent, Mode, Severity, Source, Step, Urgency,
+    WOULD_HAVE_V, WouldHave,
 };
 use serde::{Deserialize, Serialize};
 
@@ -195,6 +195,15 @@ fn clean(s: &str, max: usize) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)
         .collect()
+}
+
+/// The collector the Tentacle's own "running again" line names.
+fn recovered_collector(e: &Event) -> Option<&str> {
+    if e.source != Source::App || e.unit.is_some() {
+        return None;
+    }
+    let c = e.field("collector")?;
+    (e.message == format!("collector {c} running again")).then_some(c)
 }
 
 /// Playbook classes that only record (observe mode): notes, not problems.
@@ -563,6 +572,9 @@ impl Engine {
     /// incident, as an `open_ticket` would-have with the subject she would
     /// have used. Nothing is written to FlynnOS.
     pub fn record_open_ticket(&mut self, rec: &IncidentRecord, subject: &str, now_ms: i64) {
+        if !self.wants_ticket(rec) {
+            return;
+        }
         let id = hash::id("wh-ticket-", &[&rec.id]);
         if self.would_have(&id).is_some() {
             return;
@@ -610,6 +622,77 @@ impl Engine {
         self.keep_would_have(w);
     }
 
+    /// FT-1563: would Kora file a ticket for this incident? Warn mode
+    /// records what this says and act mode files by it. Always for silence
+    /// and for a Critical incident; else one of its plans (for a
+    /// cross-device incident, or one of its members') must count.
+    pub fn wants_ticket(&self, rec: &IncidentRecord) -> bool {
+        let wants = |r: &IncidentRecord| {
+            r.kind == IncidentKind::Silence
+                || r.severity == Severity::Critical
+                || r.would_haves.iter().any(|id| {
+                    self.would_have(id)
+                        .is_some_and(|w| self.plan_wants_ticket(&w.plan))
+                })
+        };
+        wants(rec)
+            || (rec.kind == IncidentKind::Cross
+                && self
+                    .incidents
+                    .values()
+                    .any(|r| r.cross.as_deref() == Some(rec.id.as_str()) && wants(r)))
+    }
+
+    /// A plan counts when its problem is still there (no check failed) and
+    /// its playbook escalates to a ticket. A record-only plan counts, and so
+    /// does a blocked one: that is when a person is needed.
+    fn plan_wants_ticket(&self, p: &WouldHave) -> bool {
+        !p.preconditions
+            .iter()
+            .any(|c| c.outcome == CheckOutcome::Failed)
+            && self
+                .planner
+                .playbooks()
+                .iter()
+                .any(|b| b.id == p.playbook && b.escalate.iter().any(|s| s.verb == "ticket"))
+    }
+
+    /// FT-1564: the Tentacle says a collector runs again. Its stall is over:
+    /// close the incident that holds nothing else and forget the plan's
+    /// cooldown and tries.
+    fn collector_recovered(&mut self, device: &str, collector: &str, now_ms: i64) {
+        let stalled = format!("collector {collector} stalled");
+        self.planner.resolved(
+            "collector_stalled",
+            device,
+            &format!("collector={collector}"),
+        );
+        let mut crosses = Vec::new();
+        for r in self.incidents.values_mut() {
+            if r.kind == IncidentKind::Events
+                && r.is_open()
+                && r.devices.iter().any(|d| d == device)
+                && !r.events.is_empty()
+                && r.events.iter().all(|e| e.message.starts_with(&stalled))
+            {
+                r.closed_ms = Some(now_ms);
+                crosses.extend(r.cross.clone());
+                self.dirty.insert(r.id.clone());
+            }
+        }
+        // a cross-device incident with no open member left is over too
+        for x in crosses {
+            let open = |r: &IncidentRecord| r.is_open() && r.cross.as_deref() == Some(x.as_str());
+            if self.incidents.values().any(open) {
+                continue;
+            }
+            if let Some(r) = self.incidents.get_mut(&x) {
+                r.closed_ms = Some(now_ms);
+                self.dirty.insert(x);
+            }
+        }
+    }
+
     fn evidence_of(rec: &IncidentRecord) -> Vec<String> {
         rec.events
             .iter()
@@ -634,6 +717,10 @@ impl Engine {
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
         if let Some((condition, subject)) = Self::condition_of(e) {
             return self.condition(e, condition, subject, now_ms);
+        }
+        if let Some(c) = recovered_collector(e) {
+            self.collector_recovered(&e.device, c, now_ms);
+            return Outcome::default();
         }
         let mut out = Outcome::default();
         let map = self.maps.get(&e.device).unwrap_or(&self.empty);

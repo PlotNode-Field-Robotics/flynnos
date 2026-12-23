@@ -25,7 +25,8 @@
 //! is about; `min_severity`; and `min_count` for bursts (the deduplicated
 //! event's count). Two negative parts exclude: `not_unit`, a glob the unit
 //! must not match (an event with no unit passes), and `not_device_role`, a
-//! role the device and the things the event is about must not have.
+//! role the device and the things the event is about must not have; and
+//! `not_fields`, globs on fields of which none may match (FT-1565).
 //!
 //! `no_container = true` (FT-1383) refuses a line that came from a container;
 //! a tool's own words (dnf, apt) count only when no container wrote them.
@@ -391,6 +392,9 @@ pub struct Match {
     pub no_container: bool,
     /// Globs on fields (see [`Event::field`]).
     pub fields: BTreeMap<String, String>,
+    /// Globs on fields that exclude: an event with any one of them does not
+    /// match (a missing field excludes nothing).
+    pub not_fields: BTreeMap<String, String>,
     /// A role the device (or the thing it is about) must have.
     pub device_role: Option<String>,
     /// A glob the unit must not match (no unit passes).
@@ -477,6 +481,13 @@ impl Match {
             .fields
             .iter()
             .all(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
+        {
+            return false;
+        }
+        if self
+            .not_fields
+            .iter()
+            .any(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
         {
             return false;
         }
@@ -905,6 +916,8 @@ struct RawMatch {
     no_container: bool,
     #[serde(default)]
     fields: BTreeMap<String, String>,
+    #[serde(default)]
+    not_fields: BTreeMap<String, String>,
     device_role: Option<String>,
     not_unit: Option<String>,
     not_device_role: Option<String>,
@@ -1041,6 +1054,7 @@ fn build_match(raw: RawMatch, nested: bool) -> Result<Match, String> {
         container: raw.container,
         no_container: raw.no_container,
         fields: raw.fields,
+        not_fields: raw.not_fields,
         device_role: raw.device_role,
         not_unit: raw.not_unit,
         not_device_role: raw.not_device_role,

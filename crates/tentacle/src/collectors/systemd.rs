@@ -438,6 +438,8 @@ pub struct Systemd {
     /// Polls in a row that timed out.
     slow_in_a_row: u32,
     inventory: Option<UnitInventory>,
+    /// Where the restart counts seen are kept, for the probe's check.
+    facts: Option<crate::probe::Facts>,
     timers_looked_ms: i64,
     /// Looks at the timers that failed in a row.
     timers_failed: u32,
@@ -457,6 +459,7 @@ impl Systemd {
             tracker: Tracker::new(),
             slow_in_a_row: 0,
             inventory: None,
+            facts: None,
             timers_looked_ms: 0,
             timers_failed: 0,
             known_timers: BTreeSet::new(),
@@ -516,6 +519,11 @@ impl Systemd {
         }
         if let Some(inv) = &self.inventory {
             inv.set_oneshots(oneshots);
+        }
+        if let Some(f) = &self.facts {
+            for u in &states {
+                f.note_restarts(&u.id, now_ms, u.restarts);
+            }
         }
         Ok(states)
     }
@@ -624,6 +632,13 @@ impl Systemd {
                 Err(e)
             }
         }
+    }
+
+    /// Keep the restart counts of each poll in `facts` (FT-1566).
+    #[must_use]
+    pub fn with_facts(mut self, facts: crate::probe::Facts) -> Systemd {
+        self.facts = Some(facts);
+        self
     }
 
     /// Also publish every loaded unit to this inventory on each poll.

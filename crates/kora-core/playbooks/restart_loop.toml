@@ -12,9 +12,9 @@
 # supersedes unit_failed: the first plan covers the unit when the line itself proves the loop
 # (supersede_on: start-limit-hit, "too quickly", Tentacle's own "restart loop: N"); the
 # counter burst covers only once the plan escalates (a runner may also call Planner::confirmed).
-# confirm: unit_restarts_above:{unit}:3 is SPEC ONLY for the check runner (FT-1367), which does
-# not exist yet: >= 3 restarts within the last 10 minutes, not the lifetime NRestarts. Nothing
-# implements it today; in warn mode the plan is made regardless.
+# confirm: unit_restarts_above:{unit}:3 is >= 3 restarts within the last 10 minutes, not the
+# lifetime NRestarts (FT-1566). The Tentacle answers it from the counts its systemd collector
+# has seen; without enough history it does not answer, and the plan is made regardless.
 [playbook.restart_loop]
 match     = { source = "systemd", any = [
   { words = ["start$|start request|restart$", "too quickly|too rapidly|too frequently|too soon|too often|too fast"] },
