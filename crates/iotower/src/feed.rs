@@ -2,7 +2,7 @@
 //! the bus clock), so behaviour is a function of its inputs.
 
 use crate::entry::{Entry, Kind, Level, Record, Source};
-use crate::redact::{MASK, is_secret_key, redact_message};
+use crate::redact::{MASK, Redactor, is_secret_key, redact_message};
 use std::collections::{BTreeMap, VecDeque};
 
 /// The knobs, with the defaults F-018 asks for (floor info).
@@ -178,6 +178,8 @@ pub struct Feed {
     ring_bytes: usize,
     /// counts of sources retired while idle
     retired: SourceSummary,
+    /// open private key blocks, per source
+    redactor: Redactor,
 }
 
 const RETIRED: &str = "iotower.retired";
@@ -244,6 +246,7 @@ impl Feed {
             evicted: 0,
             pins_lost: 0,
             ring_bytes: 0,
+            redactor: Redactor::default(),
             retired: SourceSummary {
                 source: RETIRED.into(),
                 ..Default::default()
@@ -378,12 +381,12 @@ impl Feed {
     }
 
     /// Masks secrets and bounds sizes.
-    fn sanitize(&self, mut r: Record) -> Record {
+    fn sanitize(&mut self, mut r: Record) -> Record {
         // bound the work first: redaction runs on at most a few times the
         // kept size, then the result is cut to size
         let mut raw = std::mem::take(&mut r.message);
         cut(&mut raw, PRE_CUT * self.cfg.max_message_bytes);
-        let mut msg = clean_text(&redact_message(&raw));
+        let mut msg = clean_text(&self.redactor.message(r.source.as_str(), &raw));
         cut(&mut msg, self.cfg.max_message_bytes);
         r.message = msg;
         let mut fields = BTreeMap::new();

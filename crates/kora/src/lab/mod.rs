@@ -143,6 +143,18 @@ pub struct LabResult {
     pub scored_ms: i64,
 }
 
+/// Scrub a line of a unit or container: each is a writer of its own, as on a
+/// Tentacle (FT-1561).
+fn scrub_line(
+    sc: &mut Scrubber,
+    unit: Option<&str>,
+    container: Option<&str>,
+    message: &str,
+) -> String {
+    let writer = format!("{}\0{}", unit.unwrap_or(""), container.unwrap_or(""));
+    sc.scrub_stream(&writer, message).text
+}
+
 fn norm(p: &str) -> String {
     p.trim().to_ascii_lowercase().replace('-', "_")
 }
@@ -215,8 +227,8 @@ impl Kora {
             .take(80)
             .collect();
         let device = format!("lab/{scen}/{artifact_id}");
-        // one scrubber per log stream: it carries state across lines (an
-        // open private-key block), so streams must not share one
+        // one scrubber per source, which keeps each unit's and container's
+        // open private-key block to itself
         let mut streams: BTreeMap<String, Scrubber> = BTreeMap::new();
         let mut names = Scrubber::new();
         let mut drain = Drain::new(DrainConfig::default());
@@ -228,11 +240,12 @@ impl Kora {
         for chunk in b.lines.chunks(LAB_CHUNK) {
             let mut events: Vec<Event> = Vec::with_capacity(chunk.len());
             for l in chunk {
-                let clean = streams
-                    .entry(format!("{:?}", l.source))
-                    .or_default()
-                    .scrub(&l.message)
-                    .text;
+                let clean = scrub_line(
+                    streams.entry(format!("{:?}", l.source)).or_default(),
+                    l.unit.as_deref(),
+                    l.container.as_deref(),
+                    &l.message,
+                );
                 if clean.trim().is_empty() {
                     continue;
                 }
@@ -390,5 +403,25 @@ impl Kora {
             }
         }
         Ok(scored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_units_open_key_block_leaves_another_units_lines() {
+        let mut sc = Scrubber::new();
+        let marker = ["-----", "BEGIN PRIV", "ATE KEY-----"].concat();
+        scrub_line(&mut sc, Some("a.service"), None, &marker);
+        let line = "worker.service: Failed with result 'exit-code'.";
+        assert_eq!(scrub_line(&mut sc, Some("b.service"), None, line), line);
+        assert_eq!(scrub_line(&mut sc, None, Some("web"), line), line);
+        let body = ["Qm7xLp2z"; 8].concat();
+        assert_eq!(
+            scrub_line(&mut sc, Some("a.service"), None, &body),
+            "<private-key>"
+        );
     }
 }

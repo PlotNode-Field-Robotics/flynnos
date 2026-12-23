@@ -668,6 +668,7 @@ name = "flynnos-devices"
 version = "0.1.0"
 dependencies = [
  "disc-sha256",
+ "kora-core",
  "serde_json",
  "toml",
 ]
@@ -1300,6 +1301,7 @@ dependencies = [
 name = "iotower"
 version = "0.1.0"
 dependencies = [
+ "kora-core",
  "serde_json",
 ]
 
@@ -2173,7 +2175,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "tentacle"
-version = "0.3.53"
+version = "0.3.54"
 dependencies = [
  "kora",
  "kora-core",
@@ -2189,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "tentacle-act"
-version = "0.3.53"
+version = "0.3.54"
 dependencies = [
  "kora-core",
  "libc",

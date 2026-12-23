@@ -31,11 +31,19 @@
 //! **YAML block values:** after `secret: |` (or `>`), the following lines of
 //! the block are masked.
 //!
+//! **The device scrubber's rules** (kora-core, one list for both, FT-1806):
+//! a line of a private key block is hidden by it, also when the block's lines
+//! arrive in separate messages of one source ([`Redactor`]); and after the
+//! rules above, its password, secret flag and cookie rules take what they
+//! leave (`password=a,b` whole, every cookie pair).
+//!
 //! Limits: keys are matched as ASCII. A key spelled with Unicode look-alikes
 //! (fullwidth letters, Cyrillic `а`) is not recognised, and a secret with no
 //! key, no scheme word and no known format cannot be told from text. This is a
 //! backstop, not a licence: sources must not log secrets at all.
 
+use kora_core::Scrubber;
+use kora_core::scrub::cut_password_values;
 use std::borrow::Cow;
 
 /// What a masked value shows; the same mask the items layer uses.
@@ -820,8 +828,63 @@ fn yaml_block_key(line: &str) -> Option<usize> {
     (is_secret_key(key) && is_block_indicator(v)).then(|| indent(line))
 }
 
+/// The device scrubber's placeholders as this feed's mask.
+fn own_mask(s: &str) -> String {
+    ["<secret>", "<private-key>", "<cred>"]
+        .iter()
+        .fold(s.to_owned(), |s, p| s.replace(p, MASK))
+}
+
+/// What a reader can see of a line: not the mask, nor brackets around it.
+fn visible(s: &str) -> String {
+    s.replace(MASK, "")
+        .chars()
+        .filter(|c| !"[]{}<>|".contains(*c))
+        .collect()
+}
+
+/// The device scrubber's password and cookie rules over a masked line.
+fn shared_rules(line: Cow<'_, str>) -> Cow<'_, str> {
+    let cut = own_mask(&cut_password_values(&line.replace(MASK, "<secret>")));
+    if visible(&cut) == visible(&line) {
+        line
+    } else {
+        Cow::Owned(cut)
+    }
+}
+
+/// A redactor that remembers, per writer, an open private key block.
+#[derive(Clone, Debug, Default)]
+pub struct Redactor {
+    keys: Scrubber,
+}
+
+impl Redactor {
+    /// A line of a private key, as the device scrubber hides it.
+    fn key_line<'a>(&mut self, writer: &str, line: &'a str) -> Cow<'a, str> {
+        if !(line.contains("PRIVATE KEY") || self.keys.any_private_key_open()) {
+            return Cow::Borrowed(line);
+        }
+        let out = self.keys.scrub_stream(writer, line);
+        if out.redactions.counts.contains_key("private_key") {
+            Cow::Owned(own_mask(&out.text))
+        } else {
+            Cow::Borrowed(line)
+        }
+    }
+
+    /// The text of one writer with credentials masked, line by line.
+    pub fn message<'a>(&mut self, writer: &str, s: &'a str) -> Cow<'a, str> {
+        redact(self, writer, s)
+    }
+}
+
 /// The text with credentials masked, line by line. Idempotent.
 pub fn redact_message(s: &str) -> Cow<'_, str> {
+    Redactor::default().message("", s)
+}
+
+fn redact<'a>(keys: &mut Redactor, writer: &str, s: &'a str) -> Cow<'a, str> {
     let mut out = String::new();
     let mut changed = false;
     // (key indent, still on the block's first line)
@@ -830,6 +893,9 @@ pub fn redact_message(s: &str) -> Cow<'_, str> {
         if n > 0 {
             out.push('\n');
         }
+        let keyed = keys.key_line(writer, line);
+        let hid_key = matches!(keyed, Cow::Owned(_));
+        changed |= hid_key;
         if let Some((ind, first)) = block {
             let content = line.trim();
             if !content.is_empty() && (first || indent(line) > ind) {
@@ -845,7 +911,10 @@ pub fn redact_message(s: &str) -> Cow<'_, str> {
             }
             block = None;
         }
-        let r = line_redact(line);
+        let r = match &keyed {
+            Cow::Borrowed(line) => shared_rules(line_redact(line)),
+            Cow::Owned(hidden) => Cow::Owned(shared_rules(line_redact(hidden)).into_owned()),
+        };
         if matches!(r, Cow::Owned(_)) {
             changed = true;
         }
@@ -864,6 +933,92 @@ pub fn redact_message(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The shapes of kora-core's tests for FT-1560 and FT-1568, so the two
+    // stay in step. The halves of a fake password; neither may be left.
+    const A: &str = "Qm7x";
+    const B: &str = "Lp2z";
+
+    fn gone(line: &str) {
+        let out = redact_message(line);
+        assert!(!out.contains(A) && !out.contains(B), "{line} -> {out}");
+        assert_eq!(redact_message(&out), out, "not stable: {line}");
+    }
+
+    #[test]
+    fn shared_short_password_shapes() {
+        let v = [A, B].concat();
+        for key in [
+            "DB_PASS", "db_pass", "dbPass", "DBPASS", "pass", "PASS", "pw", "PW", "psk",
+            "wifi_psk", "wifi-psk", "passcode", "PASSCODE",
+        ] {
+            gone(&format!("{key}={v}"));
+            gone(&format!("start {key}: {v} done"));
+            gone(&format!("{{\"{key}\":\"{v}\",\"user\":\"bob\"}}"));
+        }
+        for flag in ["--pass", "--db-pass", "--psk", "--pw", "--passcode"] {
+            gone(&format!("tool {flag} {v} --verbose"));
+        }
+    }
+
+    #[test]
+    fn shared_punctuation_and_cookie_shapes() {
+        for c in [",", ";", "&", "}", ",;&}"] {
+            let v = format!("{A}{c}{B}");
+            for key in ["password", "db_pass", "client_secret", "PGPASSWORD", "psk"] {
+                gone(&format!("{key}={v}"));
+                gone(&format!("{key}: {v}"));
+                gone(&format!("login {key}={v} failed"));
+                gone(&format!("{key}={c}{A}{B} next"));
+            }
+        }
+        gone(&format!(
+            "{{\"msg\":\"login password={A},;}}{B}\",\"user\":\"bob\"}}"
+        ));
+        gone(&format!(
+            "GET /login?user=a&password={A};{B},x&next=home HTTP/1.1"
+        ));
+        gone(&format!("Password={A};{B};Database=app"));
+        for line in [
+            format!("Cookie: theme={A}; sid={B}"),
+            format!("Set-Cookie: sid={A}; Path=/{B}; HttpOnly"),
+            format!("> cookie: a={A}, b={B}"),
+            format!("headers: {{ 'set-cookie': [ 'a={A}; Path=/', 'b={B}' ] }}"),
+            format!("curl -H \"Cookie: a={A}; b={B}\" http://web.example/x"),
+        ] {
+            gone(&line);
+        }
+        assert_eq!(
+            redact_message(&format!("password={A},{B} user=bob")),
+            format!("password={MASK} user=bob")
+        );
+    }
+
+    /// A key block, in one message and one line per message.
+    #[test]
+    fn private_key_blocks_are_hidden() {
+        let marker = |w: &str| ["-----", w, " PRIV", "ATE KEY-----"].concat();
+        let body = [["Qm7xLp2z"; 8].concat(), ["Wx4R", "b8=="].concat()];
+        let lines = [
+            marker("BEGIN"),
+            body[0].clone(),
+            body[1].clone(),
+            marker("END"),
+        ];
+        let out = redact_message(&lines.join("\n")).into_owned();
+        for b in &body {
+            assert!(!out.contains(b.as_str()), "{out}");
+        }
+        let mut r = Redactor::default();
+        for line in &lines {
+            let out = r.message("a", line);
+            assert!(!body.iter().any(|b| out.contains(b.as_str())), "{out}");
+            // another writer's ordinary line stays
+            let other = "worker: request served";
+            assert_eq!(r.message("b", other), other);
+        }
+        assert_eq!(r.message("a", "restarted"), "restarted");
+    }
 
     #[test]
     fn short_password_names_are_whole_parts() {

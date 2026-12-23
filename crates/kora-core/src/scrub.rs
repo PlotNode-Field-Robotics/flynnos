@@ -35,7 +35,9 @@
 //!    user part (`redis://<base64>`, `https://<token>@host`); a plain host
 //!    name and the URL path are kept. In front of an `@`, every segment but
 //!    the last is part of the credential, a plain one too
-//!    (`<base64>/2dvdwp/<base64>@host`, FT-1350);
+//!    (`<base64>/2dvdwp/<base64>@host`, FT-1350). A user part holding a
+//!    character an e-mail address does not (`~ ! = ,`) goes whole
+//!    (FT-1445);
 //! 4. JSON Web Tokens, GitHub tokens, AWS access key ids, Slack tokens and
 //!    `sk-` style API keys, also when glued to a short option
 //!    (`mysql -pAKIA...`) or after `_`; base64 characters glued straight
@@ -63,7 +65,10 @@
 //!    (`v2.1.0`), a path or a plain word (FT-1338). `curl --user name:pass`,
 //!    `-u name:pass` and `--proxy-user name:pass` lose the password when it
 //!    reads as one (a digit with a letter, a symbol, both cases, a random
-//!    token; not `1000:1000` or `www-data:www-data`, FT-1351). A value a rule
+//!    token; not `1000:1000` or `www-data:www-data`, FT-1351). After a
+//!    container command `-u` is a user and a group, so mixed case alone is
+//!    no password there, except for a registry login or a `curl` or `wget`
+//!    that command runs (FT-1389). A value a rule
 //!    in this group or in 5 removed, of 12 or more characters, goes from the
 //!    rest of the line too: `"secret":"X"` and then `"header":"X"`, or
 //!    `WebSocket X ... session token X` (FT-1340, FT-1352);
@@ -75,7 +80,7 @@
 //!    `Cookie:` or `Set-Cookie:` value goes whole. A key that is exactly
 //!    `pass` keeps a counter or a status word (`pass=12`, `first pass: ok`)
 //!    (FT-1560);
-//! 7. e-mail addresses;
+//! 7. e-mail addresses (the whole local part, however long);
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
 //!    addresses (also with leading zeros, `010.000.002.001`), each replaced
@@ -337,6 +342,7 @@ struct Patterns {
     bare_userinfo: Regex,
     placeholder: Regex,
     email: Regex,
+    odd_userinfo: Regex,
     home: Regex,
     ipv6_candidate: Regex,
     ipv4: Regex,
@@ -503,7 +509,15 @@ fn patterns() -> &'static Patterns {
             placeholder: r(
                 r"\A<(?:secret|private-key|cred|jwt|github-token|aws-key|slack-token|api-key|email|user|mac|ip[46]:(?:\d+|many))>\z",
             ),
-            email: r(r"\b[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b"),
+            // No length limit and no `\b` in front of the local part: the
+            // whole run goes, so no front of a long token shows (FT-1445).
+            email: r(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b"),
+            // `scheme://<userinfo>@host.domain`, whatever the user part
+            // holds; judged in code (only what the e-mail rule cannot take
+            // whole).
+            odd_userinfo: r(
+                r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([^\s/?#@:"'<>\\]{1,1024})@([A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+)"#,
+            ),
             home: r(r"(/home/|/Users/|/var/home/|[A-Za-z]:\\Users\\)([^/\\\s:]+)"),
             // Groups of up to four hex digits joined by colons, optionally
             // ending in a dotted quad (`::ffff:192.0.2.1`) and a zone.
@@ -1024,6 +1038,13 @@ impl Scrubber {
         self.pem.is_some()
     }
 
+    /// Is any writer's private key block open, or was one forgotten a short
+    /// while ago? A caller that only asks the scrubber about key lines uses
+    /// this to know when to ask.
+    pub fn any_private_key_open(&self) -> bool {
+        self.pem.is_some() || self.lost > 0 || self.streams.values().any(|(_, s)| s.pem.is_some())
+    }
+
     /// Scrub raw bytes (they may be invalid UTF-8, huge, or full of escapes).
     pub fn scrub_bytes(&mut self, input: &[u8]) -> Scrubbed {
         let cap = self.config.max_bytes.min(input.len());
@@ -1327,6 +1348,25 @@ impl Scrubber {
             // Keep the host: `pass.end() + 1` is just past the `@`.
             let host = s.get(pass.end() + 1..m.end()).unwrap_or("");
             Scan::Replace(format!("{}<cred>@{host}", lead.as_str()))
+        });
+        // A user part with a character the e-mail rule does not know
+        // (`~`, `!`, `=`, `,`): that rule would take its end and leave the
+        // front, and a token rule its front and leave the end (FT-1445).
+        s = scan(&p.odd_userinfo, &s, |c| {
+            let (Some(m), Some(scheme), Some(user), Some(host)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            let email_takes_it = user
+                .as_str()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b));
+            if email_takes_it {
+                return Scan::Resume(m.start() + 1);
+            }
+            n += 1;
+            Scan::Replace(format!("{}<secret>@{}", scheme.as_str(), host.as_str()))
         });
         // A credential-like token straight after `scheme://`, in the
         // host or user part (`redis://<base64>`, `https://<token>@host`).
@@ -1818,7 +1858,7 @@ impl Scrubber {
         if depth == 0 {
             let mut n = 0u32;
             s = cut_carried(s, late_carry, &mut n);
-            s = cut_rest(p, s, extra, &mut n);
+            s = cut_rest(p, s, extra, &mut n, true);
             red.add("key_value", n);
             if self.carry.is_none() && truncated_bytes == 0 {
                 self.carry = ends_in_password(&s);
@@ -2025,10 +2065,25 @@ fn resume_after(s: &str, start: usize, end: usize, val: regex::Match) -> usize {
 /// Punctuation that may stand after a value without being part of it.
 const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'', '\\'];
 
+/// The password, secret flag and cookie rules alone, over one line, for a
+/// redactor on the server that has rules of its own for everything else
+/// (FT-1806): short password names (`db_pass`, `pw`, `psk`, `passcode`), a
+/// password up to the next white space whatever punctuation it holds, secret
+/// flags and whole `Cookie:` values. What it removes becomes `<secret>`; a
+/// `<secret>` already there takes along what is glued to it. No address,
+/// e-mail or random-token rule runs.
+pub fn cut_password_values(line: &str) -> String {
+    let p = patterns();
+    let (mut seen, mut n) = (Vec::new(), 0);
+    let s = cut_flags(p, line, &mut n, &mut seen);
+    cut_rest(p, s, seen, &mut n, false)
+}
+
 /// The last pass: what the other rules leave of a password or a cookie. An
-/// encoded run that holds one when decoded goes whole.
-fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> String {
-    let mut s = cut_plain(p, s, &mut seen, n);
+/// encoded run that holds one when decoded goes whole. `judged` says the
+/// key/value rules have run on the line.
+fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32, judged: bool) -> String {
+    let mut s = cut_plain(p, s, &mut seen, n, judged);
     if needs_decode(&s) {
         s = scan(&p.run, &s, |c| {
             let Some(m) = c.get(0) else {
@@ -2036,7 +2091,7 @@ fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> Stri
             };
             let mut found = 0u32;
             if let Some(decoded) = decode_run(m.as_str()) {
-                cut_plain(p, decoded, &mut Vec::new(), &mut found);
+                cut_plain(p, decoded, &mut Vec::new(), &mut found, judged);
             }
             if found == 0 {
                 return Scan::Resume(m.end());
@@ -2049,8 +2104,8 @@ fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> Stri
     s
 }
 
-fn cut_plain(p: &Patterns, s: String, seen: &mut Vec<String>, n: &mut u32) -> String {
-    let s = cut_pairs(p, &s, n, seen);
+fn cut_plain(p: &Patterns, s: String, seen: &mut Vec<String>, n: &mut u32, judged: bool) -> String {
+    let s = cut_pairs(p, &s, n, seen, judged);
     let s = cut_led(p, &s, n, seen);
     let s = cut_short_flags(p, &s, n, seen);
     cut_cookies(p, &s, n)
@@ -2117,7 +2172,7 @@ fn remember_forms(seen: &mut Vec<String>, bare: &str, whole: &str) {
 
 /// Password-type `name=value` pairs: a bare value goes up to white space,
 /// with whatever an earlier rule left glued to its placeholder.
-fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>, judged: bool) -> String {
     let mut walk = Walk::default();
     scan(&p.key_value, s, |c| {
         let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
@@ -2127,7 +2182,8 @@ fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
         let v = val.as_str();
         // For a name the rules above know, they have judged the value; only
         // what is glued to its placeholder is left to take.
-        if !password_name(key.as_str()) || (secret_name(key.as_str()) && !v.starts_with('<')) {
+        let done_before = judged && secret_name(key.as_str()) && !v.starts_with('<');
+        if !password_name(key.as_str()) || done_before {
             return Scan::Resume(resume_after(s, m.start(), m.end(), val));
         }
         let bare = quote_lead(v).is_none() && !v.starts_with(['"', '\'']);
@@ -2519,7 +2575,9 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
 /// Is the command the flag belongs to a container or user command
 /// (`docker run -u app:grp`, `sudo -u app:grp`)? The command is the first
 /// word of the part after the last `|`, `&`, `;` or `(` (a path or a
-/// leading `sudo` does not matter), not any earlier word on the line.
+/// leading `sudo` does not matter), not any earlier word on the line. Not a
+/// registry login (`docker login`) and not a command that runs `curl` or
+/// `wget` (`kubectl exec x -- curl`): there `-u` names a login (FT-1389).
 fn container_command(before: &str) -> bool {
     let part = before
         .rsplit(['|', '&', ';', '(', '\n'])
@@ -2537,6 +2595,22 @@ fn container_command(before: &str) -> bool {
     ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
         .iter()
         .any(|k| name.eq_ignore_ascii_case(k))
+        && !takes_login(part)
+}
+
+/// Does a command hold a registry login, or run an HTTP client?
+fn takes_login(command: &str) -> bool {
+    // `'curl`, `/usr/bin/wget`, the image `curlimages/curl:8` all count.
+    let mut words = command.split_whitespace().map(|w| {
+        let w = w.trim_matches(['"', '\'', '`', '$', '\\']);
+        let w = w.rsplit('/').next().unwrap_or("");
+        w.split(':').next().unwrap_or("").to_ascii_lowercase()
+    });
+    let mut engine = false;
+    words.any(|w| {
+        engine |= matches!(w.as_str(), "docker" | "podman" | "nerdctl" | "buildah");
+        matches!(w.as_str(), "curl" | "wget") || (engine && w == "login")
+    })
 }
 
 /// `--user name:password`, `-u name:password`, `--proxy-user name:password`

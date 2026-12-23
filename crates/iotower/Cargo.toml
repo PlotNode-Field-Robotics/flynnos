@@ -16,5 +16,8 @@ journald = ["dep:serde_json"]
 usb = []
 
 [dependencies]
+# The device scrubber: one list of secret rules for devices and the feed
+# (FT-1806). Pure Rust, in this workspace.
+kora-core = { path = "../kora-core" }
 # Only for the journald adapter (journalctl writes one JSON object per line).
 serde_json = { version = "1", optional = true }
