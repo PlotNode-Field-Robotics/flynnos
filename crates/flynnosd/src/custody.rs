@@ -257,6 +257,8 @@ pub struct Writer {
     key: Arc<CardKey>,
     tree: Tree,
     last: Option<Last>,
+    /// The newest signed note while its `checkpoint` copy is still owed.
+    uncopied: Option<String>,
     /// Set when the chain no longer extends the last checkpoint: nothing is
     /// signed again until a person looks.
     halted: Option<String>,
@@ -319,6 +321,7 @@ impl Writer {
             key,
             tree: Tree::new(),
             last,
+            uncopied: None,
             halted: None,
             max_leaves: MAX_LEAVES,
         })
@@ -450,13 +453,26 @@ impl Writer {
             time: ext.time_ms,
             root: p.cp.root,
         });
-        crate::sextant::write_atomic(&self.dir.join(LATEST), note.as_bytes(), 0o644)
-            .map_err(|e| format!("cannot write {}: {e}", self.dir.join(LATEST).display()))?;
+        self.uncopied = Some(note);
+        self.retry_copy()?;
+        Ok(path)
+    }
+
+    /// Write the `checkpoint` copy [`Writer::write`] still owes, from the note
+    /// it already signed: no new `.ckpt` file. `Ok(true)` when it wrote one.
+    pub fn retry_copy(&mut self) -> Result<bool, String> {
+        let Some(note) = &self.uncopied else {
+            return Ok(false);
+        };
+        let latest = self.dir.join(LATEST);
+        crate::sextant::write_atomic(&latest, note.as_bytes(), 0o644)
+            .map_err(|e| format!("cannot write {}: {e}", latest.display()))?;
         // the renames themselves must survive a power cut
         fs::File::open(&self.dir)
             .and_then(|d| d.sync_all())
             .map_err(|e| format!("cannot sync {}: {e}", self.dir.display()))?;
-        Ok(path)
+        self.uncopied = None;
+        Ok(true)
     }
 
     /// Add this key's vkey to `vkeys` unless it is there. The file is
@@ -534,7 +550,19 @@ pub fn spawn(
         .name("custody".into())
         .spawn(move || {
             let mut said = String::new();
+            let mut said_copy = String::new();
             loop {
+                match w.retry_copy() {
+                    Ok(true) => {
+                        said_copy.clear();
+                        logging::info("checkpoint copy written", &[]);
+                    }
+                    Err(e) if e != said_copy => {
+                        logging::warn("checkpoint copy not written", &[("error", &e)]);
+                        said_copy = e;
+                    }
+                    _ => {}
+                }
                 let now = logging::now_ms();
                 // copy under the lock, hash after it is let go
                 let snap = reader.read_chain(|v, s| w.snapshot(s, now, || skills_digest(v)));
@@ -1235,6 +1263,15 @@ mod tests {
             }
         }
         assert_eq!(ckpt_files(&dir), 1);
+        // FT-1779: once the copy can be written, it is, with no new file
+        w.retry_copy().unwrap_err();
+        fs::remove_dir(super::dir(&dir).join(LATEST)).unwrap();
+        assert!(w.retry_copy().unwrap());
+        assert!(!w.retry_copy().unwrap());
+        assert_eq!(ckpt_files(&dir), 1);
+        let copy = fs::read_to_string(super::dir(&dir).join(LATEST)).unwrap();
+        let stored = stored(&super::dir(&dir)).unwrap();
+        assert_eq!(copy, stored[0].1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

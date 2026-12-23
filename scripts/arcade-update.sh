@@ -377,6 +377,16 @@ wait_for() { # $@ = a command that succeeds when the service is right
   return 1
 }
 plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" status > /dev/null 2>&1; }
+# The store takes no writes: `flynnosd status` fails then (exit 4). This only
+# picks the words to say; it reads the health line, so an older flynnosd that
+# still exits 0 is named too.
+read_only() {
+  case "$("$BIN_DIR/flynnosd" status 2> /dev/null || true)" in
+    *'"status":"read_only"'*) return 0 ;;
+  esac
+  return 1
+}
+READ_ONLY="the store is READ-ONLY (a full disk, or a failed write); rolling back may not fix it: see the reason in flynnosd status, free disk space, then restart flynnosd"
 running_is() { # $1 = the file the service's process must be running
   pid=$(systemctl show -p MainPID --value "$SERVICE")
   [ -n "$pid" ] && [ "$pid" != 0 ] || return 1
@@ -599,6 +609,10 @@ undo_update() { # $1 = why, for the failed list
     return 0
   fi
   sudo rm -f "$PENDING"
+  if read_only; then
+    err "WARNING: after the rollback $READ_ONLY"
+    journal "WARNING: after the rollback of $p_sha $READ_ONLY"
+  fi
   if [ "$rollback_ok" = 1 ]; then
     err "Rolled back; the previous version is running"
     why=${1#rolled back: }
@@ -674,6 +688,7 @@ if [ "$AUTO" = 1 ]; then
   settle
   if ! { plain_ok && running_is "$BIN_DIR/flynnosd" && wait_for portal_ok "$(current_web_id)" ""; }; then
     sick=1
+    ! read_only || { err "WARNING: $READ_ONLY"; journal "WARNING: $READ_ONLY"; }
     if is_waiting "$build_sha"; then
       fail_again "the running install is NOT HEALTHY and build $build_sha did not fix it (rolled back); waiting for a newer build or a repair by hand"
     fi
@@ -935,6 +950,10 @@ if [ "$up" = 1 ] && [ -z "$soft" ]; then
   say "OK: $SERVICE is up and running the new binary"
 else
   err "the update did not come up cleanly"
+  if [ -z "$soft" ] && read_only; then
+    err "with the new build $READ_ONLY"
+    journal "$p_sha did not come up: $READ_ONLY"
+  fi
   if [ -n "$soft" ]; then
     undo_update "$(soft_why "$soft")"
   elif [ "$sick" = 1 ]; then

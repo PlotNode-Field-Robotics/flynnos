@@ -368,16 +368,23 @@ done
 EOF
 }
 
-daemon() { # $1 = version, $2 = ok, sick or HANG
-  local rc=0
+daemon() { # $1 = version, $2 = ok, sick, readonly or HANG
+  local rc=0 state=ok
   [ "$2" = ok ] || rc=1
+  # readonly: answers, but takes no writes, so status fails with 4 (FT-1779)
+  [ "$2" != readonly ] || { rc=0; state=read_only; }
   cat << EOF
 #!/usr/bin/env bash
 # $2
 case "\$1" in
   version) echo "flynnosd $1" ;;
   health) exit $rc ;;
-  status) "\$BOX/running" health || exit 1; echo "{\"version\":\"\$("\$BOX/running" version | cut -d' ' -f2)\"}" ;;
+  state) echo $state ;;
+  status)
+    "\$BOX/running" health || exit 1
+    s=\$("\$BOX/running" state)
+    echo "{\"status\":\"\$s\",\"version\":\"\$("\$BOX/running" version | cut -d' ' -f2)\"}"
+    [ "\$s" != read_only ] || exit 4 ;;
 esac
 EOF
 }
@@ -719,6 +726,14 @@ release bbbbbbb 2 sick
 box ok
 up && no "failed restart: exit 0"
 is_old "failed restart"
+# FT-1779: a build that comes up read-only is rolled back once, and says why
+release bbbbbbb 2 readonly
+box ok
+up && no "read-only build: exit 0"
+is_old "read-only build"
+says "read-only build" 'READ-ONLY'
+up || no "read-only build, next run: exit $?"
+grep -q 'restart flynnosd' "$x/log" && no "read-only build: it was tried again"
 # the disk is full while the new files are staged: nothing was replaced
 release bbbbbbb 2 ok
 box ok
