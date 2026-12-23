@@ -25,7 +25,7 @@
   // An epic is its group's heading, also with no tickets to show (FT-689): the
   // number (FT-n) opens the epic, anywhere else on the heading folds the group.
   // Its More menu holds the layouts, the ticket smart filters and saved views.
-  // Other kinds (Codex) are unchanged.
+  // Other kinds are unchanged (Codex has its own screen).
   //
   // Layouts (FT-668): List (the grouped list, the default), Table (sortable
   // columns), Timeline (by date on weeks, with a Today line) and Board (one

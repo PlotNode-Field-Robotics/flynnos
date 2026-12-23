@@ -2,7 +2,7 @@
   // The Notifications rows (FT-541): one row per waiting thing, each opening
   // its item or screen. Drawn on the Notifications page (a phone) and in the
   // centred Notifications box (a big screen, Sidebar.svelte).
-  import { noticesOpen, notices, type Notice } from './notifications.svelte';
+  import { noRowsText, noticesOpen, notices, type Notice } from './notifications.svelte';
   import { navigate, openItem } from './router.svelte';
 
   let { onopen }: { onopen?: () => void } = $props();
@@ -35,7 +35,7 @@
     {/each}
   </ul>
 {:else}
-  <p class="quiet">Nothing waiting.</p>
+  <p class="quiet">{noRowsText()}</p>
 {/if}
 </div>
 

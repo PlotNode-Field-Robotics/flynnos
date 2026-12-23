@@ -1,6 +1,7 @@
 <script lang="ts">
-  // Search, Capture and Assets are shells until sign-in and the data routes
-  // exist. Each says what it will be and why it is empty today.
+  // A screen with nothing of its own to list (Assets): it says so and why,
+  // with room for a way on.
+  import type { Snippet } from 'svelte';
   import Empty from '../lib/Empty.svelte';
 
   let {
@@ -8,7 +9,8 @@
     title,
     why,
     field,
-  }: { heading: string; title: string; why: string; field?: string } = $props();
+    children,
+  }: { heading: string; title: string; why: string; field?: string; children?: Snippet } = $props();
 </script>
 
 <div class="page">
@@ -20,6 +22,7 @@
     </label>
   {/if}
   <Empty {title} {why} />
+  {@render children?.()}
 </div>
 
 <style>

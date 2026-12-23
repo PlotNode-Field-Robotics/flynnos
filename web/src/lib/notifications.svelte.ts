@@ -81,6 +81,13 @@ export function notices(): Notice[] {
   return rows;
 }
 
+/** What the list says with no rows: nothing waits only when the last look really read both answers. */
+export function noRowsText(): string {
+  if (light.failed) return 'Could not check. Something may be waiting.';
+  if (!light.digest || !light.health) return 'Checking.';
+  return 'Nothing waiting.';
+}
+
 /** How many things wait: every row, counting the ones the digest names but does not list. */
 export function noticeCount(): number {
   const waiting = light.digest?.needs_flynn;

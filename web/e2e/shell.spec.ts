@@ -45,7 +45,7 @@ test('each view opens from the nav and says why it is empty', async ({ page }) =
   await openShell(page);
   // (Search and Capture are no longer in the menu: the top bar's icons, sidebar.spec.ts and capture-dialog.spec.ts)
   for (const [label, path, text] of [
-    ['Assets', '/assets', 'No assets to show'],
+    ['Assets', '/assets', 'Assets has no screen of its own yet'],
     ['All screens', '/more', 'This build'],
     ['Home', '/', 'Since you last looked'],
   ] as const) {
