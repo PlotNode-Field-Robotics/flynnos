@@ -302,7 +302,11 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
             if let Some(w) = cert_warning(&body) {
                 println!("warning:  {w}");
             }
-            Ok(0)
+            let code = health_exit(&body);
+            if code == EXIT_READ_ONLY {
+                println!("warning:  the store is read-only: nothing can be saved");
+            }
+            Ok(code)
         }
         Err(e) => {
             println!(
@@ -311,6 +315,19 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
             );
             Ok(3)
         }
+    }
+}
+
+/// `status` exit code when the service answers but takes no writes.
+const EXIT_READ_ONLY: u8 = 4;
+
+/// The `status` exit code for a `/health` answer: read-only is not healthy
+/// (FT-1779); `ok` and `starting` are 0.
+fn health_exit(body: &str) -> u8 {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok();
+    match v.as_ref().and_then(|v| v.get("status")?.as_str()) {
+        Some("read_only") => EXIT_READ_ONLY,
+        _ => 0,
     }
 }
 
@@ -578,6 +595,15 @@ mod tests {
     use super::*;
 
     const SYS: &str = "/etc/flynnos/flynnosd.toml";
+
+    /// FT-1779: a read-only store is not a healthy `status`.
+    #[test]
+    fn a_read_only_health_answer_fails_status() {
+        let body = r#"{"status":"read_only","reason":"a write failed","version":"1"}"#;
+        assert_eq!(health_exit(body), EXIT_READ_ONLY);
+        assert_eq!(health_exit(r#"{"status":"ok"}"#), 0);
+        assert_eq!(health_exit(r#"{"status":"starting"}"#), 0);
+    }
 
     #[test]
     fn cert_warning_speaks_only_when_something_is_wrong() {
