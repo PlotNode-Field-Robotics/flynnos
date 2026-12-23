@@ -239,6 +239,31 @@ fn create(t: &T, w: &Ident, sid: Option<&str>, title: &str, key: &str) {
     assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
 }
 
+// FT-1649: what only a brief sets out still says call brief, read or not
+#[test]
+fn a_safety_item_from_others_still_says_call_brief() {
+    let t = t_with(&[], true, 1);
+    let a = who("desk-a", Door::Local);
+    let b = who("desk-b", Door::Local);
+    let sid = t
+        .core
+        .call("brief", json!({}).as_object().cloned(), &a)
+        .structured_content
+        .unwrap()["session"]
+        .clone();
+    let p = json!({"ops":[{"op":"create","kind":"task",
+        "fields":{"title":"synthetic hazard","tags":["safety"]}}]});
+    let p = t.core.call("plan", p.as_object().cloned(), &b);
+    let pid = p.structured_content.unwrap()["plan_id"].clone();
+    let ap = json!({"plan_id":pid,"idempotency_key":"key-hazard-1"});
+    let r = t.core.call("apply", ap.as_object().cloned(), &b);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    let args = json!({"session":sid,"queries":[{"count_only":true}]});
+    let r = t.core.call("find", args.as_object().cloned(), &a);
+    let f = footer_text(&r);
+    assert!(f.ends_with(" · drift:1 · call brief"), "{f}");
+}
+
 fn footer_text(r: &rmcp::model::CallToolResult) -> String {
     let v = serde_json::to_value(&r.content).unwrap();
     v.as_array().unwrap().last().unwrap()["text"]
@@ -303,7 +328,52 @@ fn own_writes_do_not_make_the_footer_say_drift() {
         &a,
     );
     let f = footer_text(&r);
-    assert!(f.contains("drift:1") && f.ends_with("call brief"), "{f}");
+    // FT-1649: nothing this session read changed, and the footer says so
+    assert!(f.ends_with("drift:1(none read)"), "{f}");
+
+    // once they change an item this session read, the footer names it
+    let read = t.core.call(
+        "find",
+        json!({"queries":[{"filter":{"title":"theirs"}}],"session":sid})
+            .as_object()
+            .cloned(),
+        &a,
+    );
+    let theirs = read.structured_content.unwrap()["results"][0]["rows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let note = json!({"session":bsid,"idempotency_key":"key-foreign-2",
+        "ops":[{"op":"comment","id":theirs,"body":"stop"}]});
+    let r = t.core.call("apply", note.as_object().cloned(), &b);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    let r = t.core.call(
+        "find",
+        json!({"queries":[{"filter":{"title":"own 0"}}],"session":sid})
+            .as_object()
+            .cloned(),
+        &a,
+    );
+    let f = footer_text(&r);
+    assert!(f.ends_with(&format!(" · changed:{theirs}")), "{f}");
+
+    // a changed title retracts what was read: call brief; history only
+    // mentions the item, so it stays listed until a get reads it
+    let edit = json!({"session":bsid,"ops":[{"op":"update","id":theirs,
+        "expected_version":"v:1","set":{"title":"theirs, edited"}}]});
+    let p = t.core.call("plan", edit.as_object().cloned(), &b);
+    let pid = p.structured_content.unwrap()["plan_id"].clone();
+    let ap = json!({"session":bsid,"plan_id":pid,"idempotency_key":"key-foreign-3"});
+    let r = t.core.call("apply", ap.as_object().cloned(), &b);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    let history = json!({"session":sid,"id":theirs});
+    let r = t.core.call("history", history.as_object().cloned(), &a);
+    let f = footer_text(&r);
+    assert!(f.ends_with(&format!(" · call brief:{theirs}")), "{f}");
+    let get = json!({"session":sid,"ids":[theirs]});
+    let r = t.core.call("get", get.as_object().cloned(), &a);
+    let f = footer_text(&r);
+    assert!(!f.contains(&theirs), "{f}");
 }
 
 /// FT-369: `call brief` is only shown to callers that can get a session.
@@ -343,4 +413,34 @@ fn sessionless_footer_hint_is_for_session_capable_callers_only() {
         f.contains("session:none") && !f.contains("call brief"),
         "{f}"
     );
+}
+
+// ---- FT-1668: next_action hears a stop comment
+
+#[test]
+fn next_action_passes_over_work_told_to_stop() {
+    let t = t_with(&[], true, 20);
+    let a = who("desk-a", Door::Local);
+    create(&t, &a, None, "first", "key-first-01");
+    create(&t, &a, None, "second", "key-second-1");
+    let next = || {
+        let r = t.core.call("brief", json!({}).as_object().cloned(), &a);
+        r.structured_content.unwrap()["next_action"]["item"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = next();
+    let say = |body: &str, key: &str| {
+        let note = json!({"idempotency_key":key,
+            "ops":[{"op":"comment","id":first,"body":body}]});
+        let r = t.core.call("apply", note.as_object().cloned(), &a);
+        assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    };
+    say("Fix: stop the leak", "key-stop-001");
+    assert_eq!(next(), first);
+    say("stop this for now", "key-stop-002");
+    assert_ne!(next(), first);
+    say("go ahead", "key-stop-003");
+    assert_eq!(next(), first);
 }

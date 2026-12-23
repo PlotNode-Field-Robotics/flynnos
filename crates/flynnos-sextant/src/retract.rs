@@ -186,13 +186,33 @@ fn show_value(v: Option<&Value>) -> String {
     }
 }
 
-fn clip(s: String) -> String {
-    if s.chars().count() <= WAS_IS_MAX {
-        return s;
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
     }
-    let mut out: String = s.chars().take(WAS_IS_MAX - 1).collect();
+    let mut out: String = s.chars().take(max - 1).collect();
     out.push('…');
     out
+}
+
+/// The fewest characters a `name=value` part is cut to.
+const PART_MIN: usize = 24;
+
+/// Joins `name=value` parts, clipping per field so one long value cannot push
+/// another field's out (FT-1705): short parts stay whole and the long ones
+/// share what is left of [`WAS_IS_MAX`] (never under [`PART_MIN`] each).
+fn join_clipped(parts: &[String]) -> String {
+    let len: Vec<usize> = parts.iter().map(|p| p.chars().count()).collect();
+    let mut short_first: Vec<usize> = (0..parts.len()).collect();
+    short_first.sort_by_key(|&i| len[i]);
+    let mut left = WAS_IS_MAX.saturating_sub(2 * parts.len().saturating_sub(1));
+    let mut max = vec![0; parts.len()];
+    for (done, &i) in short_first.iter().enumerate() {
+        max[i] = len[i].min((left / (parts.len() - done)).max(PART_MIN));
+        left = left.saturating_sub(max[i]);
+    }
+    let cut: Vec<String> = parts.iter().zip(max).map(|(p, m)| clip(p, m)).collect();
+    cut.join("; ")
 }
 
 /// `name=value; name=value` for the changed labels of one folded state.
@@ -232,7 +252,7 @@ fn render(f: &Folded, labels: &[String]) -> String {
             }
         }
     }
-    clip(parts.join("; "))
+    join_clipped(&parts)
 }
 
 /// What the read log says about one item.
@@ -409,7 +429,7 @@ pub(crate) fn merge_open(old: &Retraction, new: &Retraction) -> Retraction {
                 parts.push(format!("{key}={v}"));
             }
         }
-        clip(parts.join("; "))
+        join_clipped(&parts)
     };
     let was = join(
         text_values(&old.was, &old.changed),
@@ -937,6 +957,30 @@ mod tests {
         assert_eq!(r.is.chars().count(), WAS_IS_MAX);
         assert!(r.is.ends_with('…'));
         assert_eq!(r.was, "title=short");
+    }
+
+    #[test]
+    fn a_long_field_does_not_push_another_fields_values_out() {
+        let it = item(
+            "task",
+            json!({"body":"b".repeat(300),"title":"old name"}),
+            vec![entry(
+                2,
+                20,
+                "desk-b",
+                "s-9-zzzz",
+                patched(json!({"body":"c".repeat(300),"title":"new name"})),
+            )],
+        );
+        let r = unwrap_r(evaluate("s-2-bbbb", &it, Shown { v: 1, m: 15 }));
+        assert!(r.was.ends_with("; title=old name"), "{}", r.was);
+        assert!(r.is.ends_with("; title=new name"), "{}", r.is);
+        assert!(
+            r.is.starts_with("body=cccc") && r.is.contains('…'),
+            "{}",
+            r.is
+        );
+        assert_eq!(r.is.chars().count(), WAS_IS_MAX);
     }
 
     #[test]
