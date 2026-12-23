@@ -1,7 +1,7 @@
 import { expect, test } from './fixtures';
 import { mockApi, newState } from './mockapi';
 
-// Home's top line and device tiles (FT-1669, FT-1670). Synthetic data only.
+// Home's top line and its one Devices line (FT-1669, FT-1670). Synthetic data only.
 
 test('when something needs a look the top line does not say there are no readings', async ({ page }) => {
   // the mock has a question waiting and one device down, with fresh readings
@@ -14,17 +14,27 @@ test('when something needs a look the top line does not say there are no reading
   await expect(line.locator('[data-phrase="state"]')).toHaveCount(0);
 });
 
-test('switched-off watches are counted as not shown, not as more devices', async ({ page }) => {
+test('Home shows one Devices line with the Devices screen numbers, and it leads there', async ({ page }) => {
+  // the mock's device records differ from its watch list (one watch is down)
+  await mockApi(page, newState({ signedIn: true }));
+  await page.goto('/');
+  const line = page.getByTestId('devices-line').getByRole('link');
+  await expect(line).toHaveText('Devices: 1 up, 1 off, 2 not known yet, 1 screen, 1 waiting.');
+  await expect(page.getByTestId('devices-line')).toHaveAttribute('data-needs', 'true');
+  await expect(page.locator('[data-tile^="device-"]')).toHaveCount(0);
+  await expect(page.getByRole('main')).not.toContainText('Synthetic router');
+  await line.click();
+  await expect(page).toHaveURL(/\/devices$/);
+  await expect(page.getByTestId('counts')).toHaveText('1 up, 1 off, 2 not known yet, 1 screen, 1 waiting.');
+});
+
+test('when the devices cannot be read Home says so instead of counting zero', async ({ page }) => {
   const state = newState({ signedIn: true });
-  // as the server sends it: switched-off watches are not among the targets
-  state.home.health = {
-    ...state.home.health,
-    devices: { ...(state.home.health.devices as object), off: 5 },
-  };
+  state.devicesStatus = 500;
+  state.devices = { error: 'internal' };
   await mockApi(page, state);
   await page.goto('/');
-  await expect(page.locator('[data-tile^="device-"]')).toHaveCount(2);
-  const main = page.getByRole('main');
-  await expect(main).toContainText('5 switched-off watches are not shown.');
-  await expect(main).not.toContainText('more switched off');
+  const line = page.getByTestId('devices-line');
+  await expect(line).toHaveText('Devices: cannot load them right now.');
+  await expect(line.getByRole('link')).toHaveAttribute('href', '/devices');
 });

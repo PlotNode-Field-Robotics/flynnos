@@ -27,7 +27,7 @@ test('Home leads to open loops, Work and Devices', async ({ page }) => {
   const main = page.getByRole('main');
   await expect(main.getByRole('link', { name: 'OL-1' })).toHaveAttribute('href', '/loops');
   await expect(main.getByRole('link', { name: 'And 2 more' })).toHaveAttribute('href', '/loops');
-  await expect(main.getByRole('link', { name: 'Open the Devices screen' })).toHaveAttribute('href', '/devices');
+  await expect(main.getByRole('link', { name: /^Devices:/ })).toHaveAttribute('href', '/devices');
   await expect(main.getByRole('link', { name: 'Checkpoints and open loops' })).toHaveAttribute('href', '/loops');
   await main.getByRole('link', { name: 'Work: who holds what' }).click();
   await expect(page).toHaveURL(/\/work$/);
@@ -37,7 +37,7 @@ test('after Back to devices or Escape, the browser Back does not reopen the devi
   await openShell(page, '/');
   const main = page.getByRole('main');
   for (const close of ['link', 'escape'] as const) {
-    await main.getByRole('link', { name: 'Open the Devices screen' }).click();
+    await main.getByRole('link', { name: /^Devices:/ }).click();
     await page.locator('[data-device="DV-1"] a').click();
     await expect(page).toHaveURL(/\/devices\?d=DV-1$/);
     if (close === 'link') await page.getByRole('link', { name: 'Back to devices' }).click();

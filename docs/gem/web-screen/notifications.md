@@ -32,4 +32,4 @@ The bubble says 3. You press the bell and see "Set Inverter A charge current to 
 
 - [Approve](../web-screen/approve.md): say yes or no to a power change
 - [Work](../web-screen/work.md): everything waiting on you, with the rest of the work
-- [Home](../web-screen/home.md): ARCADE and device health
+- [Home](../web-screen/home.md): ARCADE health and the Devices line

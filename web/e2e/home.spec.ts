@@ -83,7 +83,7 @@ test('looking back a day shows that window and back goes to the mark', async ({ 
   await expect(page.getByTestId('window')).toContainText('Since you marked caught up');
 });
 
-test('the health strip shows real readings, leaves out what was not collected, and lists devices worst first', async ({ page }) => {
+test('the health strip shows real readings, leaves out what was not collected, and draws no device tiles', async ({ page }) => {
   await openHome(page);
   const arcade = page.locator('[data-tile="arcade"]');
   await expect(arcade).toContainText('Up');
@@ -94,28 +94,26 @@ test('the health strip shows real readings, leaves out what was not collected, a
   await expect(arcade).not.toContainText('Temperature');
   await expect(arcade).not.toContainText('update');
   await expect(arcade).not.toContainText('Backup');
-  const devices = page.locator('[data-tile^="device-"]');
-  await expect(devices).toHaveCount(2);
-  await expect(devices.first()).toContainText('Synthetic router');
-  await expect(devices.first()).toContainText('Down');
-  await expect(devices.first()).toContainText('does not answer');
-  await expect(devices.nth(1)).toContainText('Up');
+  // the watched devices get no tiles: one line stands for the Devices screen (FT-1670)
+  await expect(page.locator('[data-tile^="device-"]')).toHaveCount(0);
+  await expect(page.getByRole('main')).not.toContainText('Synthetic router');
   await expect(page.locator('[data-tile="portal"]')).toContainText('Answering');
 });
 
-test('with no devices watched and no readings the strip says so instead of showing zeros', async ({ page }) => {
-  await openHome(page, (h) => {
-    h.health = {
-      ...h.health,
-      arcade: { ...(h.health.arcade as object), state: 'unknown', age_s: null, cpu_pct: null, memory_pct: null, disk_pct: null },
-      devices: { worst: null, checked: 0, off: 0, targets: [] },
-    };
-  });
+test('with no devices and no readings Home says so instead of showing zeros', async ({ page }) => {
+  const s = newState({ signedIn: true });
+  s.home.health = {
+    ...s.home.health,
+    arcade: { ...(s.home.health.arcade as object), state: 'unknown', age_s: null, cpu_pct: null, memory_pct: null, disk_pct: null },
+    devices: { worst: null, checked: 0, off: 0, targets: [] },
+  };
+  s.devices = { at_ms: Date.now(), reach: true, devices: [] };
+  await mockApi(page, s);
+  await page.goto('/');
   const arcade = page.locator('[data-tile="arcade"]');
   await expect(arcade).toContainText('No readings yet');
   await expect(arcade).not.toContainText('CPU');
-  await expect(page.getByRole('main')).toContainText('No devices are being watched yet');
-  await expect(page.locator('[data-tile^="device-"]')).toHaveCount(0);
+  await expect(page.getByTestId('devices-line')).toHaveText('Devices: none yet.');
 });
 
 test('a failing server shows plain errors and no numbers', async ({ page }) => {

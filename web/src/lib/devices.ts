@@ -101,6 +101,29 @@ export interface DevicesResponse {
   devices: Device[];
 }
 
+/**
+ * The counts line of the Devices screen ("5 up, 5 off, 3 screens"). Home shows
+ * the same words from the same answer, so the two cannot disagree (FT-1670).
+ */
+export function devicesSummary(devices: Device[]): string {
+  const ready = devices.filter((d): d is ReadyDevice => d.state === 'ready');
+  const machines = ready.filter((d) => d.reach !== 'screen');
+  const up = machines.filter((d) => d.up === true).length;
+  const off = machines.filter((d) => d.up === false).length;
+  const notKnown = machines.length - up - off;
+  const screens = ready.length - machines.length;
+  const waiting = devices.length - ready.length;
+  return [
+    `${up} up`,
+    `${off} off`,
+    notKnown ? `${notKnown} not known yet` : '',
+    `${screens} screen${screens === 1 ? '' : 's'}`,
+    waiting ? `${waiting} waiting` : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+}
+
 export function getDevices(signal?: AbortSignal): Promise<DevicesResponse> {
   return getJson<DevicesResponse>('/devices', signal);
 }
