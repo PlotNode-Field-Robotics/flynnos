@@ -361,30 +361,34 @@ pub fn check_live_block(
 }
 
 /// Whether a ticket's last comment tells whoever reads it to stop or wait
-/// (FT-1668): a `WAKE:` condition, or the comment or one of its sentences
-/// (or relayed quotes) opens with a stop or wait instruction.
+/// (FT-1668): a `WAKE:` condition, "do not restart" anywhere, or the comment
+/// or one of its sentences (or relayed quotes) opens with a stop or wait
+/// instruction, a short connective before it aside.
 fn says_wait(text: &str) -> bool {
-    const ORDERS: [&str; 6] = [
-        "stop",
-        "wait",
-        "hold",
-        "pause",
-        "do not restart",
-        "don't restart",
-    ];
+    const OPENERS: [&str; 4] = ["stop", "wait", "hold", "pause"];
+    const ANYWHERE: [&str; 2] = ["do not restart", "don't restart"];
+    const LEAD_INS: [&str; 6] = ["so", "then", "and", "but", "for now", "please"];
+    let joins = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
     if text.contains("WAKE:") {
         return true;
     }
     let lower = text.to_lowercase();
     let lower = lower.replace(": \"", "\n").replace(": “", "\n");
     lower.split(['.', '!', '?', '\n']).any(|s| {
-        let s = s.trim_start_matches([' ', '-', '*', '>', '"', '\'', '“']);
-        let s = s.strip_prefix("please ").unwrap_or(s);
-        ORDERS.iter().any(|w| {
-            s.strip_prefix(w).is_some_and(|r| {
-                !r.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
-            })
-        })
+        let mut s = s.trim_start_matches([' ', '-', '*', '>', '"', '\'', '“']);
+        let told = ANYWHERE.iter().any(|w| {
+            s.match_indices(w)
+                .any(|(i, _)| !s[..i].ends_with(joins) && !s[i + w.len()..].starts_with(joins))
+        });
+        for w in LEAD_INS {
+            let rest = s.strip_prefix(w);
+            if let Some(r) = rest.and_then(|r| r.strip_prefix(", ").or(r.strip_prefix(' '))) {
+                s = r;
+            }
+        }
+        told || OPENERS
+            .iter()
+            .any(|w| s.strip_prefix(w).is_some_and(|r| !r.starts_with(joins)))
     })
 }
 
@@ -3314,6 +3318,14 @@ mod tests {
             "Please hold this for now",
             "Done so far. Wait for the owner's yes.",
             "- do not restart until the quote is in",
+            "Lead 12-01 10:15, in the planning chat (relayed): \"I will ask the other \
+             crew to stop the Kiln for now and finish what we have.\" So do not restart \
+             Kiln rounds because the list shows this epic as stalled.",
+            "The lead said don't restart it",
+            "So, stop the run",
+            "Merged. Then wait for the part",
+            "for now, hold this",
+            "But pause after the first pass",
         ] {
             assert!(says_wait(yes), "{yes}");
         }
@@ -3324,6 +3336,8 @@ mod tests {
             "Stop-gate is fixed",
             "Holding up well, carry on",
             "go ahead",
+            "So we stopped using it",
+            "Sort the parts, then carry on",
         ] {
             assert!(!says_wait(no), "{no}");
         }
