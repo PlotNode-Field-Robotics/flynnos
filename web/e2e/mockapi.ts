@@ -2019,6 +2019,15 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           state.ownerPlans.set(id, op);
           return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: [{ op: 'answer', id: op.id }], step_up: requestOptions() });
         }
+        if (op.op === 'update' && typeof (op.set as { pinned?: unknown } | undefined)?.pinned === 'boolean') {
+          // FT-1557: pin or unpin an article, at the version that was shown
+          const d = state.detail[String(op.id)] as { v: string } | undefined;
+          if (!d) return json(route, 404, { error: 'not_found' });
+          if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict' });
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: [{ op: 'update', id: op.id }], step_up: requestOptions() });
+        }
         if (env.mode !== 'plan' || env.ops.length !== 1 || !isCategoryOp(op) || op.op === 'update' || String(op.code).includes('.')) {
           return json(route, 422, { error: 'not_permitted', problems: [{ message: 'a passkey step-up may not run this' }] });
         }
@@ -2058,6 +2067,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           d.fields.push({ name: 'status', type: 'enum', value: 'answered', prov: 'flynn' }, { name: 'answer', type: 'text', value: op.answer, prov: 'flynn' });
           d.closed = { t: T0 + 7_200_000, by: 'flynn' };
           d.v = `v:${Number(d.v.slice(2)) + 1}`;
+        } else if (op.op === 'update' && (op.set as { pinned?: boolean } | undefined)?.pinned !== undefined) {
+          const d = state.detail[String(op.id)] as { v: string; article: { pinned: boolean; current: number } };
+          d.article.pinned = (op.set as { pinned: boolean }).pinned;
+          d.article.current += 1;
+          d.v = `v:${d.article.current}`;
         } else categoryOp(state, op, false);
         state.ownerApplied.push(op);
         if (state.loseAnswer.delete(String(op.op))) return route.abort();
