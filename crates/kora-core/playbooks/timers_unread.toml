@@ -1,0 +1,15 @@
+# Playbook: timers_unread (Tentacle). FT-1562. The Tentacle cannot read its
+# systemd timers, so a scheduled job that stops is not noticed. Sent once,
+# again once a day while it lasts, and cleared when the timers are read
+# again. Record only.
+[playbook.timers_unread]
+match     = { source = "metrics", min_severity = "warning", fields = { condition = "timers_unread", state = "over" } }
+severity  = "normal"
+incident  = "group by subject for 1d"
+explain   = "Stopped jobs are not being noticed: {message}"
+remedy    = ["record:timers_unread"]
+expect    = "Flynn checks why systemctl show fails on the device"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

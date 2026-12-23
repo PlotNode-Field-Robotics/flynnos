@@ -28,6 +28,8 @@ use crate::digest::{Digest, Notice};
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
+mod condition;
+
 /// Would-haves kept in memory (all are on disk).
 pub const RECENT_WOULD_HAVES: usize = 5000;
 /// Closed incidents kept in memory (all are on disk).
@@ -630,6 +632,9 @@ impl Engine {
     /// is the planner's clock (receive time for real devices, the event's
     /// own time in a replay).
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        if let Some((condition, subject)) = Self::condition_of(e) {
+            return self.condition(e, condition, subject, now_ms);
+        }
         let mut out = Outcome::default();
         let map = self.maps.get(&e.device).unwrap_or(&self.empty);
         let ctx = PlanContext {
@@ -771,6 +776,7 @@ impl Engine {
                 ticket: None,
                 alerted_ms: None,
                 reopens: 0,
+                unheard: Default::default(),
             });
         if reopened {
             // it starts again with the weight of this occurrence, not the
@@ -1075,6 +1081,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         track.open = Some(id.clone());
         // the per-device incidents of this class join it
@@ -1192,6 +1199,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         let evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
@@ -1254,6 +1262,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -1375,6 +1384,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            unheard: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -1402,6 +1412,25 @@ impl Engine {
         }
         self.dirty.insert(id.clone());
         Some(id)
+    }
+
+    /// The problem of incident `id` is over: forget the planner's tries.
+    fn forget_tries(&mut self, id: &str) {
+        let keys: Vec<(String, String, String)> = self
+            .would_haves
+            .iter()
+            .filter(|w| w.incident.as_deref() == Some(id))
+            .map(|w| {
+                (
+                    w.plan.playbook.clone(),
+                    w.plan.device.clone(),
+                    w.plan.key.clone(),
+                )
+            })
+            .collect();
+        for (pb, device, key) in keys {
+            self.planner.resolved(&pb, &device, &key);
+        }
     }
 
     /// Close incidents that have been quiet for a whole window, and forget
@@ -1434,6 +1463,8 @@ impl Engine {
             // (not an updater incident: only a good run closes that)
             if r.kind == IncidentKind::Events
                 && r.is_open()
+                // a condition ends when the device says so, not by quiet
+                && !r.fingerprint.starts_with(condition::PREFIX)
                 && !r.fingerprint.starts_with("updater")
                 && now_ms.saturating_sub(r.last_ms) > window
             {
@@ -1444,21 +1475,7 @@ impl Engine {
         closed.sort();
         closed.dedup();
         for id in &closed {
-            let keys: Vec<(String, String, String)> = self
-                .would_haves
-                .iter()
-                .filter(|w| w.incident.as_deref() == Some(id.as_str()))
-                .map(|w| {
-                    (
-                        w.plan.playbook.clone(),
-                        w.plan.device.clone(),
-                        w.plan.key.clone(),
-                    )
-                })
-                .collect();
-            for (pb, device, key) in keys {
-                self.planner.resolved(&pb, &device, &key);
-            }
+            self.forget_tries(id);
             self.dirty.insert(id.clone());
         }
         // keep memory bounded: drop the oldest closed incidents
