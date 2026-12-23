@@ -28,6 +28,9 @@
 	# certificates only through the DNS challenge; no router port-forward, no
 	# Funnel; the redirect listener stays off, as on ARCADE today
 	auto_https disable_redirects
+	# never add Caddy's local root certificate to the system trust store: it
+	# only tries with sudo at each start, is refused and logs it (FT-1787)
+	skip_install_trust
 	servers {
 		protocols h1 h2
 	}
