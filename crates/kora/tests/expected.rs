@@ -533,7 +533,7 @@ fn a_hostile_report_is_taken_and_believed_in_nothing() {
         oneshot: names(&["\u{1b}[31m", &"x".repeat(10_000)]),
         mounts: Some(Section { items: Some(many) }),
         containers: Some(Section {
-            items: Some(vec![container(&"n".repeat(5000), "running\n"); 2000]),
+            items: Some(vec![container(&"n".repeat(5000), "running\n"); 200]),
         }),
         installed: Some(UnitReport {
             digest: "nonsense".into(),

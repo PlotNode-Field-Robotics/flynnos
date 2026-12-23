@@ -2230,8 +2230,18 @@ fn a_replaced_row_keeps_its_count_its_last_sighting_and_its_copies() {
     let t = Tmp::new("replaced");
     let kora = open_at(&t, T0);
     let k = enrol(&kora, "DV-4", T0);
-    // three runs on one row, each with the device's own copy
-    runs(&kora, &k, UPDATER, T0, 3);
+    // three runs on one row; the device's copy of the later two comes first,
+    // is listed, and is then taken off for the row
+    runs(&kora, &k, UPDATER, T0, 1);
+    for i in 1..3 {
+        let at = T0 + i * 30 * MIN;
+        let e = unit_line(UPDATER, at);
+        let mut copy = batch_of("DV-4", &format!("b-copy-{at}"), vec![], vec![], at);
+        copy.would_haves = own_copy(&e);
+        assert_eq!(post(&kora, &k, &copy, at).status, 200);
+        send(&kora, &k, "DV-4", vec![e], at);
+        kora.tick(at + 20 * MIN, None);
+    }
     let old = only_row(&kora, "unit_failed");
     assert_eq!(old["seen_count"], 3, "{old}");
     let old_id = old["id"].as_str().unwrap().to_string();
