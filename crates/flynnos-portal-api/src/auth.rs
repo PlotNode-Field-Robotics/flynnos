@@ -44,7 +44,7 @@ use flynnos_auth::{AuthDir, Rng};
 use flynnos_webauthn::{Issued, RelyingParty, VerifiedAssertion};
 use http::{HeaderMap, header};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -78,6 +78,15 @@ pub const DEFAULT_ABSOLUTE_DAYS: u32 = 90;
 
 /// Re-checks kept at most this many at once (one per live session anyway).
 const MAX_PROOFS: usize = 64;
+
+/// Signed-out calls on the blocking pool at once; one more waits its turn.
+/// There is one owner, so real sign-ins need a handful, and the pool (512
+/// threads by default) keeps nearly all of itself for file reads and the
+/// session gate (FT-1790).
+pub(crate) const MAX_SIGNED_OUT_CALLS: usize = 16;
+
+/// How long a signed-out call waits for a slot before it is answered 503.
+const SIGNED_OUT_WAIT_MS: u64 = 25_000;
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -116,6 +125,10 @@ pub struct PortalAuth {
     /// The largest lead of the wall clock over `mono` seen so far.
     lead: AtomicI64,
     proofs: Mutex<HashMap<String, VerifiedAssertion>>,
+    /// Slots for signed-out calls on the blocking pool (FT-1790).
+    pub(crate) signed_out: Arc<tokio::sync::Semaphore>,
+    /// [`SIGNED_OUT_WAIT_MS`]; a test shortens it.
+    pub(crate) signed_out_wait_ms: AtomicU64,
     audit: Audit,
 }
 
@@ -145,6 +158,8 @@ impl PortalAuth {
             mono: monotonic_clock(),
             lead: AtomicI64::new(i64::MIN),
             proofs: Mutex::new(HashMap::new()),
+            signed_out: Arc::new(tokio::sync::Semaphore::new(MAX_SIGNED_OUT_CALLS)),
+            signed_out_wait_ms: AtomicU64::new(SIGNED_OUT_WAIT_MS),
             audit,
         }
     }

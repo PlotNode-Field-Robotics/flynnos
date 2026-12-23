@@ -2,8 +2,10 @@
 //! authenticator (synthetic keys). The flows, the refusals, CSRF, the stream
 //! cap, the X-Forwarded-For handling and the stamp of a Portal write.
 
+use crate::auth::MAX_SIGNED_OUT_CALLS;
 use crate::test_support::{
-    COOKIE, HOST, ORIGIN, Rig, T0, challenge_of, get, laptop, phone, post, read_until, rq, send,
+    COOKIE, HOST, ORIGIN, Rig, T0, assertion_json, challenge_of, get, laptop, one_winner, phone,
+    post, race, read_until, rq, send,
 };
 use crate::{ApiState, CommandEnvelope, CommandReply, Commands, PeerAddr, router};
 use axum::body::Body;
@@ -1434,4 +1436,178 @@ async fn one_answer_sent_many_times_at_once_signs_in_once() {
         }
     }
     assert_eq!(ok, 1);
+}
+
+/// How many passkeys the signed-in security page lists.
+async fn passkey_count(app: &axum::Router, cookie: &str) -> usize {
+    let r = send(app, get("/api/v1/auth/passkeys", Some(cookie))).await;
+    r.json()["passkeys"].as_array().unwrap().len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_enrol_answer_sent_many_times_at_once_enrols_once() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let link = rig.link(LinkKind::First, true);
+    let begin = json!({"link": link});
+    let opts = send(&app, post("/api/v1/auth/enrol/begin", &begin, None))
+        .await
+        .json();
+    let r = phone().register(&rig.rp, &challenge_of(&opts), Fmt::None);
+    let body = json!({
+        "link": link,
+        "challenge_id": opts["challenge_id"],
+        "client_data_json": b64::encode(&r.client_data_json),
+        "attestation_object": b64::encode(&r.attestation_object),
+    });
+    let all = race(&app, || post("/api/v1/auth/enrol/finish", &body, None)).await;
+    let won = one_winner(all, StatusCode::BAD_REQUEST, "bad_link");
+    assert_eq!(passkey_count(&app, &won.cookie().unwrap()).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_reauth_answer_sent_many_times_at_once_passes_once() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut key = phone();
+    let c = rig.first_session(&app, &key).await;
+    let begin = post("/api/v1/auth/reauth/begin", &json!({}), Some(&c));
+    let opts = send(&app, begin).await.json();
+    let x = key.assert(&rig.rp, &challenge_of(&opts));
+    let body = assertion_json(opts["challenge_id"].as_str().unwrap(), &x);
+    let all = race(&app, || post("/api/v1/auth/reauth/finish", &body, Some(&c))).await;
+    one_winner(all, StatusCode::UNAUTHORIZED, "failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_new_passkey_answer_sent_many_times_at_once_adds_once() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut key = phone();
+    let c = rig.first_session(&app, &key).await;
+    assert_eq!(rig.reauth(&app, &c, &mut key).await.status, StatusCode::OK);
+    let begin = post("/api/v1/auth/passkeys/add/begin", &json!({}), Some(&c));
+    let opts = send(&app, begin).await.json();
+    let r = laptop().register(&rig.rp, &challenge_of(&opts), Fmt::None);
+    let body = json!({
+        "challenge_id": opts["challenge_id"],
+        "client_data_json": b64::encode(&r.client_data_json),
+        "attestation_object": b64::encode(&r.attestation_object),
+    });
+    let all = race(&app, || {
+        post("/api/v1/auth/passkeys/add/finish", &body, Some(&c))
+    })
+    .await;
+    // the losers find the fresh check already used up
+    one_winner(all, StatusCode::FORBIDDEN, "reauth_required");
+    assert_eq!(passkey_count(&app, &c).await, 2);
+}
+
+/// FT-1790: signed-out calls stuck on a held lock take only their own slots.
+/// The next one is refused when its wait runs out, a signed-in one is not, and
+/// the slots come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_out_calls_are_capped_and_signed_in_ones_are_not() {
+    use std::sync::mpsc::channel;
+
+    let rig = Rig::new();
+    let app = rig.app();
+    let cookie = rig.first_session(&app, &phone()).await;
+    let signin = || post("/api/v1/auth/signin/begin", &json!({}), None);
+    // a short wait for a slot, so the refusals come quickly
+    rig.auth
+        .signed_out_wait_ms
+        .store(200, std::sync::atomic::Ordering::Relaxed);
+
+    let (held_tx, held_rx) = channel();
+    let (release_tx, release_rx) = channel::<()>();
+    let dir = rig.auth_dir.clone();
+    let holder = std::thread::spawn(move || {
+        dir.update_file("held.json", |_| {
+            held_tx.send(()).unwrap();
+            // lets go by itself, so a failure cannot hang the test
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            Ok(((), None))
+        })
+        .unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let waiting: Vec<_> = (0..MAX_SIGNED_OUT_CALLS)
+        .map(|_| {
+            let (app, r) = (app.clone(), signin());
+            tokio::spawn(async move { send(&app, r).await.status })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.auth.signed_out.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every slot is taken");
+    // without the cap this one waits for the lock and then answers 200
+    let over = tokio::time::timeout(Duration::from_secs(20), send(&app, signin()))
+        .await
+        .expect("no deadlock");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        over.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        over.body
+    );
+    assert_eq!(over.json(), json!({"error": "busy"}));
+    for w in waiting {
+        let status = tokio::time::timeout(Duration::from_secs(20), w)
+            .await
+            .expect("no deadlock")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(send(&app, signin()).await.status, StatusCode::OK);
+
+    // every slot taken: a signed-in call still goes through
+    let all = u32::try_from(MAX_SIGNED_OUT_CALLS).unwrap();
+    let full = Arc::clone(&rig.auth.signed_out)
+        .try_acquire_many_owned(all)
+        .expect("the slots came back");
+    assert_eq!(
+        send(&app, signin()).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let begin = post("/api/v1/auth/reauth/begin", &json!({}), Some(&cookie));
+    assert_eq!(send(&app, begin).await.status, StatusCode::OK);
+    drop(full);
+    assert_eq!(send(&app, signin()).await.status, StatusCode::OK);
+}
+
+/// FT-1790: a call that finds every slot taken waits its turn and is served,
+/// so a busy flood cannot lock the owner out.
+#[tokio::test]
+async fn a_signed_out_call_waits_for_a_slot_and_is_served() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut held: Vec<_> = (0..MAX_SIGNED_OUT_CALLS)
+        .map(|_| {
+            Arc::clone(&rig.auth.signed_out)
+                .try_acquire_owned()
+                .expect("a free slot")
+        })
+        .collect();
+    let a = app.clone();
+    let call = tokio::spawn(async move {
+        send(&a, post("/api/v1/auth/signin/begin", &json!({}), None))
+            .await
+            .status
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!call.is_finished(), "it queues, it is not refused");
+    drop(held.pop());
+    // shorter than the wait for a slot: only the freed one can serve it
+    let status = tokio::time::timeout(Duration::from_secs(4), call)
+        .await
+        .expect("served when a slot frees")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
 }
