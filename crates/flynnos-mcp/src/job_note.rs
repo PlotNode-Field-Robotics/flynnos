@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::iter::Peekable;
 use std::str::Chars;
 
-use kora_core::reality::unit_name_ok;
+use kora::jobs::unit_ok;
 
 /// What a command text is certain to work on.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -226,7 +226,7 @@ fn systemctl(args: &[&str]) -> Option<Vec<String>> {
         "enable" | "disable" => now,
         _ => false,
     };
-    (works && units.iter().all(|u| unit_name_ok(u)))
+    (works && units.iter().all(|u| unit_ok(u)))
         .then(|| units.iter().map(|u| (*u).to_string()).collect())
 }
 
@@ -372,7 +372,7 @@ pub(crate) fn work_of(command: &str) -> Option<Work> {
             "systemctl" => work.units.extend(systemctl(&args).unwrap_or_default()),
             "service" => {
                 if let [unit, "start" | "stop" | "restart"] = args[..]
-                    && unit_name_ok(unit)
+                    && unit_ok(unit)
                 {
                     work.units.insert(unit.to_string());
                 }

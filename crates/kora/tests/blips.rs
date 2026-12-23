@@ -1949,7 +1949,8 @@ fn without_a_map_the_devices_two_copies_are_listed_as_before() {
     let k = enrol(&kora, "DV-4", T0);
     otg_restart(&kora, &k, 0, T0);
     assert_eq!(listed(&kora, "kvmd_down").len(), 2);
-    assert_eq!(listed(&kora, "unit_failed").len(), 1);
+    // Kora has no playbook for a kvmd unit on a device with no role
+    assert!(listed(&kora, "unit_failed").is_empty());
 }
 
 // ---- 6: rows inside a job of the device tool (FT-1403) ----

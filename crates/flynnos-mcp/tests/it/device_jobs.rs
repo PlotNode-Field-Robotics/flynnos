@@ -267,7 +267,9 @@ fn a_job_on_units_or_packages_leaves_a_note_without_the_command() {
     let command = "TOKEN=synthetic-secret true; echo hello-there; \
         sudo systemctl restart alpha beta.service && apt-get install -y thing";
     r.ok("device", run(command));
-    let text = std::fs::read_to_string(dir.join("J-2.job")).unwrap();
+    assert_eq!(count(), 1);
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
     for word in [
         "synthetic-secret",
         "hello-there",
@@ -278,7 +280,9 @@ fn a_job_on_units_or_packages_leaves_a_note_without_the_command() {
         assert!(!text.contains(word), "{word}: {text}");
     }
     let n: kora::jobs::JobNote = serde_json::from_str(&text).unwrap();
-    assert_eq!((n.job.as_str(), n.device.as_str()), ("J-2", "DV-1"));
+    let name = format!("{}.job", n.job);
+    assert_eq!(file.file_name().to_str(), Some(name.as_str()));
+    assert_eq!(n.device, "DV-1");
     assert_eq!(n.units, ["alpha", "beta.service"]);
     assert!(n.package);
     // the job's ten minutes and five more, however soon it ends

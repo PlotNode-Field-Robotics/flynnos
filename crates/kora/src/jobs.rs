@@ -65,6 +65,12 @@ fn job_ok(s: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A unit a note may name, as a command names it: `.service` is optional.
+pub fn unit_ok(unit: &str) -> bool {
+    use kora_core::reality::unit_name_ok;
+    unit_name_ok(unit) || unit_name_ok(&format!("{unit}.service"))
+}
+
 fn bare(unit: &str) -> &str {
     unit.strip_suffix(".service").unwrap_or(unit)
 }
@@ -76,10 +82,7 @@ impl JobNote {
             && plain_session(&self.session)
             && kora_core::batch::valid_device(&self.device)
             && self.units.len() <= MAX_UNITS
-            && self
-                .units
-                .iter()
-                .all(|u| kora_core::reality::unit_name_ok(u))
+            && self.units.iter().all(|u| unit_ok(u))
             && (self.package || !self.units.is_empty())
             && self.start_ms >= 0
             && self.end_ms > self.start_ms
