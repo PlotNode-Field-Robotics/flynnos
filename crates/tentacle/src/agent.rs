@@ -820,7 +820,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     let queue_full = Arc::new(AtomicU64::new(0));
     let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units, facts);
     let mut names = Vec::new();
+    let mut held = Vec::new();
     for (c, budget) in list {
+        held.extend(c.on_stop());
         let name = c.name();
         names.push(name);
         let sink = Sink::new(
@@ -952,6 +954,12 @@ pub fn run(opts: Options) -> Result<(), String> {
     // Take what is already queued, then close every window.
     if !lp.drain_now(&rx, &mut pipeline, &mut sinks, SHUTDOWN_DRAIN) {
         log("stop: events still queued; they are read again on the next start");
+    }
+    // FT-1565: a die held back for a recreate is sent now, not lost.
+    for e in held.iter().flat_map(|take| take()) {
+        for o in pipeline.process(e, now_ms()) {
+            sinks.put(&o);
+        }
     }
     for o in pipeline.flush(now_ms()) {
         sinks.put(&o);

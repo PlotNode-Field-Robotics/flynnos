@@ -8,12 +8,13 @@
 //! unhealthy*`).
 
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 
-use super::{Collector, Sink, cut};
+use super::{Collector, Sink, StopFlush, cut};
 
 /// The container actions reported.
 pub const ACTIONS: &[&str] = &[
@@ -321,7 +322,8 @@ impl Lines {
 /// The Docker collector.
 pub struct Docker {
     socket: String,
-    stops: StopFilter,
+    /// Shared with the agent, which takes what is held when it stops.
+    stops: Arc<Mutex<StopFilter>>,
 }
 
 impl Docker {
@@ -329,8 +331,12 @@ impl Docker {
     pub fn new(socket: String) -> Docker {
         Docker {
             socket,
-            stops: StopFilter::default(),
+            stops: Arc::default(),
         }
+    }
+
+    fn filter(stops: &Mutex<StopFilter>) -> MutexGuard<'_, StopFilter> {
+        stops.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -341,11 +347,21 @@ impl Collector for Docker {
 
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
         let res = self.stream(sink);
-        // the stream ended: what was held is sent as it is
-        for e in self.stops.due(i64::MAX) {
-            sink.emit(e);
+        // the stream ended: what was held is sent as it is. When the
+        // Tentacle is stopping the agent takes it instead: an event sent
+        // from here then may arrive after the queue was last read.
+        if !sink.stopped() {
+            let held = Self::filter(&self.stops).due(i64::MAX);
+            for e in held {
+                sink.emit(e);
+            }
         }
         res
+    }
+
+    fn on_stop(&self) -> Option<StopFlush> {
+        let stops = Arc::clone(&self.stops);
+        Some(Box::new(move || Self::filter(&stops).due(i64::MAX)))
     }
 }
 
@@ -418,12 +434,15 @@ impl Docker {
                 }
             });
             let now = crate::util::now_ms();
-            for e in events {
-                for e in self.stops.push(e, now) {
-                    sink.emit(e);
+            let mut out = Vec::new();
+            {
+                let mut stops = Self::filter(&self.stops);
+                for e in events {
+                    out.extend(stops.push(e, now));
                 }
+                out.extend(stops.due(now));
             }
-            for e in self.stops.due(now) {
+            for e in out {
                 sink.emit(e);
             }
             if chunked.done {

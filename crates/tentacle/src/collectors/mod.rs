@@ -375,6 +375,9 @@ impl CollectorWatch {
     }
 }
 
+/// Takes the events a collector still holds back.
+pub type StopFlush = Box<dyn Fn() -> Vec<Event> + Send>;
+
 /// A collector: runs until stopped, or returns an error (it is then
 /// restarted with a growing pause, and reported as stalled).
 pub trait Collector: Send {
@@ -382,6 +385,11 @@ pub trait Collector: Send {
     fn name(&self) -> &'static str;
     /// Run until `sink.stopped()`.
     fn run(&mut self, sink: &mut Sink) -> Result<(), String>;
+    /// How the agent takes, as it stops, the events this collector still
+    /// holds back.
+    fn on_stop(&self) -> Option<StopFlush> {
+        None
+    }
 }
 
 /// A polled collector.

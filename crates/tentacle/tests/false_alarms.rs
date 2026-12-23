@@ -161,6 +161,57 @@ fn a_crash_with_a_restart_policy_is_sent_at_once_unmarked() {
     assert!(!die_of(&out).fields.contains_key("recreated"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_die_held_when_the_tentacle_stops_is_handed_over() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    use tentacle::collectors::docker::Docker;
+    use tentacle::collectors::{Collector, Sink, States};
+
+    let dir = std::env::temp_dir().join(format!("tfa-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("d.sock");
+    let server = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = mpsc::sync_channel(16);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut sink = Sink::new(
+        "docker",
+        "DV-0",
+        100,
+        tx,
+        Arc::clone(&stop),
+        States::new(Mutex::default()),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut docker = Docker::new(path.to_string_lossy().into_owned());
+    let take = docker.on_stop().expect("docker holds events");
+    let t = std::thread::spawn(move || docker.run(&mut sink));
+    let (mut s, _) = server.accept().unwrap();
+    let line = |action: &str, attrs: serde_json::Value| {
+        serde_json::json!({
+            "Type": "container", "Action": action,
+            "Actor": {"Attributes": attrs}, "time": T0 / 1000,
+        })
+        .to_string()
+    };
+    let kill = line("kill", serde_json::json!({"name": "web", "signal": "9"}));
+    let die = line("die", serde_json::json!({"name": "web", "exitCode": "137"}));
+    write!(s, "HTTP/1.1 200 OK\r\n\r\n{kill}\n{die}\n").unwrap();
+    let first = rx.recv_timeout(Duration::from_secs(10)).expect("the kill");
+    assert_eq!(first.event.fields["action"], "kill");
+    stop.store(true, Ordering::Relaxed);
+    t.join().unwrap().unwrap();
+    assert!(rx.try_recv().is_err(), "not sent from a stopping collector");
+    let held = take();
+    assert_eq!(die_of(&held).fields["exit_code"], "137");
+    assert!(take().is_empty(), "handed over once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- FT-1566 ----------
 
 #[cfg(unix)]

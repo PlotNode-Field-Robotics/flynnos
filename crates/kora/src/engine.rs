@@ -197,19 +197,6 @@ fn clean(s: &str, max: usize) -> String {
         .collect()
 }
 
-/// Would this plan do something? Not one for a problem already gone, a
-/// blocked one, or a record.
-fn actionable(p: &WouldHave) -> bool {
-    p.blocked.is_empty()
-        && !p
-            .preconditions
-            .iter()
-            .any(|c| c.outcome == CheckOutcome::Failed)
-        && p.actions
-            .iter()
-            .any(|a| a.verb != "record" && a.verb != "verify")
-}
-
 /// The collector the Tentacle's own "running again" line names.
 fn recovered_collector(e: &Event) -> Option<&str> {
     if e.source != Source::App || e.unit.is_some() {
@@ -585,7 +572,7 @@ impl Engine {
     /// incident, as an `open_ticket` would-have with the subject she would
     /// have used. Nothing is written to FlynnOS.
     pub fn record_open_ticket(&mut self, rec: &IncidentRecord, subject: &str, now_ms: i64) {
-        if !self.worth_a_ticket(rec) {
+        if !self.wants_ticket(rec) {
             return;
         }
         let id = hash::id("wh-ticket-", &[&rec.id]);
@@ -635,23 +622,39 @@ impl Engine {
         self.keep_would_have(w);
     }
 
-    /// FT-1563: is there something a ticket could ask for? A Critical line,
-    /// or at least one plan that would act: not for a problem already gone,
-    /// not blocked, not a mere record. A cross-device incident has no plans
-    /// of its own, so its members' count.
-    fn worth_a_ticket(&self, rec: &IncidentRecord) -> bool {
-        let acts = |r: &IncidentRecord| {
-            r.severity == Severity::Critical
-                || r.would_haves
-                    .iter()
-                    .any(|id| self.would_have(id).is_some_and(|w| actionable(&w.plan)))
+    /// FT-1563: would Kora file a ticket for this incident? Warn mode
+    /// records what this says and act mode files by it. Always for silence
+    /// and for a Critical incident; else one of its plans (for a
+    /// cross-device incident, or one of its members') must count.
+    pub fn wants_ticket(&self, rec: &IncidentRecord) -> bool {
+        let wants = |r: &IncidentRecord| {
+            r.kind == IncidentKind::Silence
+                || r.severity == Severity::Critical
+                || r.would_haves.iter().any(|id| {
+                    self.would_have(id)
+                        .is_some_and(|w| self.plan_wants_ticket(&w.plan))
+                })
         };
-        acts(rec)
+        wants(rec)
             || (rec.kind == IncidentKind::Cross
                 && self
                     .incidents
                     .values()
-                    .any(|r| r.cross.as_deref() == Some(rec.id.as_str()) && acts(r)))
+                    .any(|r| r.cross.as_deref() == Some(rec.id.as_str()) && wants(r)))
+    }
+
+    /// A plan counts when its problem is still there (no check failed) and
+    /// its playbook escalates to a ticket. A record-only plan counts, and so
+    /// does a blocked one: that is when a person is needed.
+    fn plan_wants_ticket(&self, p: &WouldHave) -> bool {
+        !p.preconditions
+            .iter()
+            .any(|c| c.outcome == CheckOutcome::Failed)
+            && self
+                .planner
+                .playbooks()
+                .iter()
+                .any(|b| b.id == p.playbook && b.escalate.iter().any(|s| s.verb == "ticket"))
     }
 
     /// FT-1564: the Tentacle says a collector runs again. Its stall is over:
