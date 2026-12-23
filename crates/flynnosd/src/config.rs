@@ -436,25 +436,6 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_s = 600               # 60..=86400
 # state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
 
-# Publish live CI to Home Assistant over MQTT: per watched repository the queue
-# depth, the running jobs (name and runner label), and each workflow's colour
-# on main, from PERISCOPE's saved state (off while enabled is false). Only
-# measured values, retained, with an availability topic that goes offline when
-# the data is stale. Read-only. The password is never written here:
-# password_file names a file that holds it, owned by the service user
-# (flynnos) and mode 0600.
-# [ci_mqtt]
-# enabled = false
-# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
-# port = 1883
-# username = \"flynnos-ci\"
-# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
-# topic_prefix = \"flynnos/ci\"
-# discovery_prefix = \"homeassistant\"
-# interval_s = 60                   # 15..=3600
-# stale_after_s = 600               # 60..=86400
-# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
-
 # Notifications (F-063.5). The iPhone is told through Home Assistant's
 # Companion app: FlynnOS fires its HA alert event and one HA automation calls
 # this notify service. The service name is whatever Home Assistant calls the
@@ -1958,6 +1939,22 @@ verify_on_start = false
         assert_eq!(c.sync, SyncPolicy::Manual);
         assert_eq!(c.recovery, Recovery::Refuse);
         assert!(!c.verify_on_start);
+    }
+
+    /// FT-1472: a section pasted twice makes a file that will not load once
+    /// both are uncommented.
+    #[test]
+    fn the_template_has_each_section_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for line in TEMPLATE.lines() {
+            let line = line.strip_prefix("# ").unwrap_or(line);
+            let header = line.split_whitespace().next().unwrap_or("");
+            // `[[list]]` entries repeat by design
+            if header.starts_with('[') && !header.starts_with("[[") && header.ends_with(']') {
+                assert!(seen.insert(header.to_string()), "{header} is there twice");
+            }
+        }
+        assert!(seen.contains("[health]") && seen.contains("[ci_mqtt]"));
     }
 
     #[test]
