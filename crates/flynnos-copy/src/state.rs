@@ -132,6 +132,10 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The file that keeps the last write run that finished cleanly. A later
+/// failed or verify run replaces `last.json`, never this.
+pub const LAST_GOOD_FILE: &str = "last-good.json";
+
 /// `last.json`: how the last run went. Counts and a class, never contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastRun {
@@ -155,5 +159,28 @@ impl LastRun {
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         write_atomic(path, &serde_json::to_string_pretty(&self.to_json())?)
+    }
+
+    /// The record at `path`, without its counts; `None` when there is no file.
+    pub fn load(path: &Path) -> io::Result<Option<LastRun>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "last run file is not valid");
+        let v: Value = serde_json::from_str(&text).map_err(|_| bad())?;
+        if v["format"] != LAST_FORMAT {
+            return Err(bad());
+        }
+        let text_of = |k: &str| v[k].as_str().map(str::to_string);
+        Ok(Some(LastRun {
+            status: text_of("status").ok_or_else(bad)?,
+            mode: text_of("mode").ok_or_else(bad)?,
+            marker: text_of("marker").unwrap_or_default(),
+            counts: BTreeMap::new(),
+            error: text_of("error"),
+            at: v["at"].as_u64().ok_or_else(bad)?,
+        }))
     }
 }
