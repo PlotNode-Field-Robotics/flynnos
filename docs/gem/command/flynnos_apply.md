@@ -25,6 +25,10 @@ Nothing restarts unless you add `--restart`. If the change could cut you off (fo
 
 Where the change must be recorded, which means as root on Linux or when a file under `/etc/flynnos` is involved, the change is first written into the ledger with who made it and why, and `--why` is required. If the record fails, nothing is written. Who made it comes from the login user, even under `sudo`. A waiting `--try` blocks any other apply or rollback.
 
+## Going back restarts the service
+
+When a `--try` goes back (`revert-due`, `try-watch`, `revert-now`, or a late `keep`) and writes `flynnosd.toml`, it runs `systemctl try-restart flynnosd.service` (on a Mac, `launchctl kickstart -k` for a loaded agent). A service you stopped or never installed stays that way; one that failed on the trial setup is started again. If the restart fails, the files are still back and the command exits 1 saying so. The ledger record of the revert is made after the restart, except that `revert-now` records first when the ledger answers.
+
 ## Commands
 
 ### flynnos apply
@@ -156,7 +160,7 @@ Use: `--try` SECS: apply or rollback, go back by itself unless `flynnos keep` co
 
 Applies the change, and goes back by itself after SECS seconds unless you run `flynnos keep`. Use it whenever a change could cut you off, such as one made over ssh. SECS must be a whole number above 0.
 
-It needs a generation to go back to, so run a plain `flynnos apply` once first. The way back is owed before the first file is written, so a crash or reboot in the middle still ends in a revert. It cannot be combined with `--restart` (exit 2). When it starts, it prints the time it will go back by itself.
+It needs a generation to go back to, so run a plain `flynnos apply` once first. The way back is owed before the first file is written, so a crash or reboot in the middle still ends in a revert. Going back also restarts `flynnosd.service` when the revert writes `flynnosd.toml`, with or without `--restart`, so the service never stays on the trial setup. Add `--restart` to test a change that needs one. When it starts, it prints the time it will go back by itself.
 
 ```
 flynnos apply --yes --why "new health port" --try 120
@@ -186,13 +190,13 @@ flynnos apply --yes --why "text size"
 ```
 
 ### flynnos --restart
-<!-- gem: cli/flynnos --restart | c3128ca6d4489f9f -->
+<!-- gem: cli/flynnos --restart | 069c75850a9a11fc -->
 
-Use: `--restart`: apply or rollback, restart flynnosd.service afterwards if its file was written (not with --try)
+Use: `--restart`: apply or rollback, restart flynnosd.service afterwards if its file was written
 
 After the files are written, runs `systemctl try-restart flynnosd.service`, only if the `flynnosd.toml` file was written. A service that is not running is not started. Without it nothing restarts: the preview says which lines need a restart and you choose when. It prints `restarted flynnosd.service`.
 
-If the restart fails, the change stays applied and the command says so and points to `journalctl -u flynnosd.service`. It cannot be combined with `--try`, because a `--try` that goes back by itself would leave the service running the wrong setup.
+If the restart fails, the change stays applied and the command says so and points to `journalctl -u flynnosd.service`. With `--try`, the way back is already waiting when the restart runs.
 
 ```
 flynnos apply --yes --why "raise log level" --restart
