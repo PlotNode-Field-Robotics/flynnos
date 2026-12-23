@@ -83,6 +83,10 @@ struct Rec {
     mounts: String,
     fail: bool,
     stdout: String,
+    /// What systemd calls a unit, when it has other names.
+    aliases: std::collections::BTreeMap<String, Vec<String>>,
+    /// systemd cannot say.
+    blind: bool,
 }
 
 impl Runner for Rec {
@@ -101,6 +105,16 @@ impl Runner for Rec {
     fn sleep(&mut self, _d: Duration) {}
     fn mounts(&mut self) -> Result<String, String> {
         Ok(self.mounts.clone())
+    }
+    fn unit_names(&mut self, unit: &str) -> Result<Vec<String>, String> {
+        if self.blind {
+            return Err("systemctl show failed".into());
+        }
+        Ok(self
+            .aliases
+            .get(unit)
+            .cloned()
+            .unwrap_or_else(|| vec![unit.to_string()]))
     }
 }
 
@@ -1379,4 +1393,137 @@ fn plan_builds_every_verify_check() {
     assert!(v("mount_missing", "/etc").is_err());
     assert!(v("container_stopped", "radarr").is_err());
     assert!(v("container_healthy", "radarr").is_err());
+}
+
+/// FT-830: a unit on the list cannot be reached by another of its names, and
+/// a unit whose names cannot be read is left alone. Every step is judged
+/// before the first one runs.
+#[test]
+fn an_alias_of_a_never_touch_unit_is_refused() {
+    for (real, verb) in [
+        ("ssh.service", "stop_unit"),
+        ("reboot.target", "start_unit"),
+        ("kvmd-otg.service", "restart_unit"),
+        ("tentacle.service", "reset_failed_unit"),
+    ] {
+        let o = sign(
+            order(vec![
+                Step::new("restart_container", &["sonarr"]),
+                Step::new(verb, &["fine.service"]),
+            ]),
+            &kora_key(),
+        );
+        let mut rec = Rec::default();
+        rec.aliases.insert(
+            "fine.service".into(),
+            vec![real.to_string(), "fine.service".into()],
+        );
+        let mut n = NonceStore::in_memory();
+        let r = run_with(&o, &cfg("enabled"), &mut n, &mut rec, false);
+        assert!(r.refused.unwrap().contains("never-touch"), "{verb} {real}");
+        assert!(rec.argvs.is_empty(), "{:?}", rec.argvs);
+    }
+    let o = sign(
+        order(vec![Step::new("pause", &["unit", "fine.service"])]),
+        &kora_key(),
+    );
+    let mut rec = Rec {
+        blind: true,
+        ..Rec::default()
+    };
+    let mut n = NonceStore::in_memory();
+    let r = run_with(&o, &cfg("enabled"), &mut n, &mut rec, false);
+    assert!(r.refused.unwrap().contains("cannot tell"));
+    assert!(rec.argvs.is_empty());
+}
+
+#[test]
+fn the_names_of_a_unit_are_asked_and_read_strictly() {
+    use tentacle_act::alias;
+    assert_eq!(
+        alias::show_argv("a.service"),
+        [
+            "/usr/bin/systemctl",
+            "--no-ask-password",
+            "show",
+            "--property=Id",
+            "--property=Names",
+            "--",
+            "a.service"
+        ]
+    );
+    let names = alias::parse_names("Id=ssh.service\nNames=ssh.service other.service\n").unwrap();
+    assert!(alias::check("other.service", Ok(names)).is_err());
+    let names = alias::parse_names("Names=a.service\nId=a.service\n").unwrap();
+    assert!(alias::check("a.service", Ok(names)).is_ok());
+    for text in ["", "Id=a.service\n", "Names=a.service\n", "Id=\nNames=\n"] {
+        assert!(alias::parse_names(text).is_none(), "{text:?}");
+    }
+    assert!(alias::check("a.service", Ok(Vec::new())).is_err());
+}
+
+/// FT-830: not one of them is run for anybody.
+#[test]
+fn the_pikvm_unsafe_verbs_are_refused() {
+    for verb in kora_core::allow::PIKVM_UNSAFE_VERBS {
+        assert!(!allow::VERBS.contains(verb), "{verb}");
+        let o = sign(order(vec![Step::new(*verb, &[])]), &kora_key());
+        assert!(refused(&o).contains("PiKVM"), "{verb}");
+    }
+}
+
+/// FT-1371: every playbook's fix is one the helper accepts, or it is record
+/// only. The order goes through the whole of `handle`, so the time limit of
+/// one order counts too.
+#[test]
+fn every_playbook_remedy_is_accepted_by_the_helper_or_record_only() {
+    use kora_core::Event;
+    use kora_core::wire::{Severity, Source};
+
+    let planner = kora_core::Planner::starter().unwrap();
+    let event = Event::new(DEVICE, Source::App, NOW, Severity::Error, "synthetic")
+        .with_unit("fine.service")
+        .with_container("sonarr")
+        .with_field("mount", "/mnt/media")
+        .with_field("uuid", "0000-TEST");
+    let text = cfg_text("enabled").replace(
+        "containers = [\"sonarr\", \"qbittorrent\"]",
+        "containers = [\"sonarr\", \"radarr\", \"bazarr\", \"qbittorrent\"]",
+    );
+    let pk = hex::encode(kora_key().public_key().as_ref());
+    let c = config::parse(&text, |_p: &Path| Ok(pk.clone())).unwrap();
+    let mut runs = Vec::new();
+    for pb in planner.playbooks() {
+        let mut steps = Vec::new();
+        for t in pb.pause.iter().chain(&pb.remedy) {
+            if t.verb == "run_maintenance" {
+                let flow = planner.flow(&t.args[0]).expect("the flow");
+                steps.extend(flow.expand(&Default::default()).steps);
+                continue;
+            }
+            let (step, problems) = t.render(&event);
+            assert!(problems.is_empty(), "{}: {problems:?}", pb.id);
+            steps.push(step);
+        }
+        if steps.iter().all(|s| s.verb == "record") {
+            continue;
+        }
+        let o = sign(order(steps), &kora_key());
+        let mut rec = Rec::default();
+        let mut n = NonceStore::in_memory();
+        let r = run_with(&o, &c, &mut n, &mut rec, true);
+        assert!(r.refused.is_none(), "{}: {:?}", pb.id, r.refused);
+        runs.push(pb.id.as_str());
+    }
+    runs.sort_unstable();
+    assert_eq!(
+        runs,
+        [
+            "container_died",
+            "container_unhealthy",
+            "mount_missing",
+            "unit_failed",
+            "vpn_down_qbittorrent",
+        ]
+    );
 }

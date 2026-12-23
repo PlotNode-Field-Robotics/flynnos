@@ -17,7 +17,8 @@
 //!    ([`allow`]) with per-verb argument checks: unit names match a fixed
 //!    pattern, mount points lie under a configured list, container names
 //!    are on a configured list, and nothing else runs; and the actions'
-//!    worst-case time together is at most [`MAX_ORDER_RUN`];
+//!    worst-case time together is at most [`MAX_ORDER_RUN`]; a unit a step
+//!    changes is also asked for its other names ([`alias`]), read only;
 //! 7. the nonce was never seen before ([`nonce`]); it is stored before
 //!    anything runs, so a crash cannot turn into a replay.
 //!
@@ -35,6 +36,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod alias;
 pub mod allow;
 pub mod config;
 pub mod hex;
@@ -180,6 +182,16 @@ pub fn handle(input: &[u8], ctx: Ctx<'_>) -> ActResult {
         match allow::plan(step, ctx.config) {
             Ok(p) => plans.push((step.to_string(), p)),
             Err(why) => return ActResult::refuse(&id, format!("{step}: {why}"), dry),
+        }
+    }
+    // A unit a step changes is also judged by its other names (`Alias=`).
+    for (step, p) in &plans {
+        if let Action::Exec(argv) = p
+            && argv.first().is_some_and(|a| a == allow::SYSTEMCTL)
+            && let Some(unit) = argv.last()
+            && let Err(why) = alias::check(unit, ctx.runner.unit_names(unit))
+        {
+            return ActResult::refuse(&id, format!("{step}: {why}"), dry);
         }
     }
     let worst: std::time::Duration = plans.iter().map(|(_, p)| p.budget()).sum();

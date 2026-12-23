@@ -1031,9 +1031,13 @@ fn a_devices_request_for_a_users_unit_does_not_raise_the_systems_row() {
     let k = enrol(&kora, "DV-4", T0);
     fails(&kora, &k, T0);
     // a user's unit of the same name, as a device sends it: the line says its
-    // scope, which Kora's playbook does not match; the plan says none
+    // scope, the plan says none
     let plain = unit_line("nightly-report.service", T0 + MIN);
     let users = plain.clone().with_field("unit_scope", "user:1000");
+    // Kora's own planner: does `unit_failed` take the user's line?
+    let planner = Planner::starter().unwrap();
+    let taken = planner.matching(&users, &PlanContext::default());
+    assert!(!taken.contains(&"unit_failed"), "{taken:?}");
     let mut b = batch_of("DV-4", "b-user", vec![users], vec![], T0 + MIN);
     b.would_haves = asking_copy(&plain);
     assert_eq!(post(&kora, &k, &b, T0 + MIN).status, 200);
@@ -1470,4 +1474,45 @@ fn the_shared_report_shows_the_latest_command_even_after_a_score() {
         run(n);
     }
     assert_eq!(shared().len(), 5);
+}
+
+/// FT-1871: with real tickets on no row counts up, so a unit that asked and
+/// fails again a day later has to show as a new suggestion.
+#[test]
+fn with_tickets_on_a_unit_back_a_day_after_an_ask_shows() {
+    let t = Tmp::new("dayafter");
+    let kora = open_at(&t, T0);
+    kora.set_act_mode(true);
+    let k = enrol(&kora, "DV-4", T0);
+    for i in 0..7 {
+        fails(&kora, &k, T0 + i * 5 * MIN);
+    }
+    let before = listed(&kora, "unit_failed");
+    assert!(before.iter().any(|r| r["escalated"] == true), "{before:?}");
+    kora.with_real_mut(|e| e.close_stale(T0 + 3 * HOUR));
+    fails(&kora, &k, T0 + DAY);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), before.len() + 1, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
+    assert_eq!(rows[0]["escalated"], false, "{rows:?}");
+}
+
+/// FT-1371: a record only problem is still counted and still asks for a
+/// person, in words that claim no try.
+#[test]
+fn a_record_only_problem_asks_for_a_person_without_speaking_of_tries() {
+    let t = Tmp::new("recordonly");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    for i in 0..12 {
+        let at = T0 + i * 5 * MIN;
+        let msg = "jellyfin http check failed: connection refused";
+        let e = Event::new("DV-4", Source::App, at, Severity::Error, msg);
+        send(&kora, &k, "DV-4", vec![e], at);
+    }
+    let rows = listed(&kora, "jellyfin_down");
+    let asked = rows.iter().find(|r| r["escalated"] == true).expect("asks");
+    let said = format!("{} {}", asked["issue"], asked["notes"]);
+    assert!(said.contains("a person needs to look"), "{said}");
+    assert!(!said.contains("tries") && !said.contains("try "), "{said}");
 }

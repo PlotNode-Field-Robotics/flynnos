@@ -1,11 +1,13 @@
 # Starter playbook: stream_stutter_io (Media). Design v2 section 4.
+# FT-1371: record only. The helper cannot pause torrents.
 [playbook.stream_stutter_io]
 match     = { source = "app", template = "jellyfin playback stalled*" }
 confirm   = ["psi_io_above:40", "torrents_active:qbittorrent"]
 severity  = "normal"
 explain   = "A stream stutters while disk pressure is high: {message}"
-remedy    = ["pause_torrents:qbittorrent", "verify:jellyfin_stream_ok"]
-expect    = "the stream plays smoothly; torrents resume after playback"
+remedy    = ["record:stream_stutter_io"]
+count_returns = true
+expect    = "Flynn pauses torrents if streams keep stuttering; Kora changes nothing"
 cooldown  = "30m"
 max_tries = 2
 escalate  = ["ticket:fingerprint"]

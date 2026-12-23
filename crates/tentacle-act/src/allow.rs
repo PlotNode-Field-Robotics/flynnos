@@ -20,7 +20,8 @@
 //!   be on the config's `units` list and must not start with one of
 //!   [`DENIED_UNITS`] (`sshd`, `ssh.`, `tentacle`, `systemd-`, `kvmd`, and
 //!   the power, rescue and sleep units such as `reboot.`, `runlevel6.`,
-//!   `shutdown.` and `suspend.`);
+//!   `shutdown.` and `suspend.`), nor may any other name systemd gives it
+//!   ([`crate::alias`]);
 //! * a **container** matches [`CONTAINER_PATTERN`] and is on the config's
 //!   `containers` list;
 //! * a **mount point** is a plain absolute path (no `..`, no `//`, no
@@ -63,23 +64,8 @@ pub const APT_GET: &str = "/usr/bin/apt-get";
 /// `chronyc`.
 pub const CHRONYC: &str = "/usr/bin/chronyc";
 
-/// Every verb this helper runs.
-pub const VERBS: &[&str] = &[
-    "restart_unit",
-    "start_unit",
-    "stop_unit",
-    "reset_failed_unit",
-    "restart_container",
-    "start_container",
-    "stop_container",
-    "pause",
-    "mount",
-    "wait_for_device",
-    "dpkg_configure",
-    "apt_simulate",
-    "time_sync",
-    "verify",
-];
+/// Every verb this helper runs: kora-core's shared list (FT-1371).
+pub use kora_core::allow::HELPER_VERBS as VERBS;
 
 /// A read-only check `verify:` can run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,46 +131,11 @@ pub fn unit_ok(s: &str) -> bool {
     re(&R, UNIT_PATTERN).is_match(s)
 }
 
-/// Units the helper never touches, whatever the config says: anything
-/// whose name starts with one of these. `kvmd` (FT-829): restarting or
-/// stopping kvmd-otg drops the USB keyboard, mouse and drive of the machine
-/// a PiKVM controls.
-pub const DENIED_UNITS: &[&str] = &[
-    "sshd",
-    "ssh.",
-    "ssh@",
-    "tentacle",
-    "systemd-",
-    "dbus",
-    "init.",
-    "kvmd",
-    // FT-1443: the power targets. Starting or restarting one reboots, halts
-    // or powers off the machine. (`systemd-reboot`, `-poweroff`, `-halt`,
-    // `-kexec` and the rest are already covered by `systemd-`.)
-    "reboot.",
-    "poweroff.",
-    "halt.",
-    "kexec.",
-    "ctrl-alt-del.",
-    "soft-reboot.",
-    // Their old runlevel aliases, and everything else that takes the box
-    // down or off the network: shutdown, rescue, emergency and sleep.
-    "runlevel0.",
-    "runlevel6.",
-    "shutdown.",
-    "rescue.",
-    "emergency.",
-    "suspend.",
-    "hibernate.",
-    "hybrid-sleep.",
-    "suspend-then-hibernate.",
-    "sleep.",
-];
-
-/// Is this unit on the never-touch list?
-pub fn unit_denied(s: &str) -> bool {
-    DENIED_UNITS.iter().any(|p| s.starts_with(p))
-}
+/// Units the helper never touches, whatever the config says: anything whose
+/// name, or other name (`Alias=`, [`crate::alias`]), starts with one of these.
+/// The list is kora-core's, so the planner holds back the same units.
+pub use kora_core::allow::NEVER_TOUCH_UNITS as DENIED_UNITS;
+pub use kora_core::allow::unit_never_touched as unit_denied;
 
 /// Is this a well-formed container name (list membership is separate)?
 pub fn container_name_ok(s: &str) -> bool {
@@ -303,6 +254,11 @@ pub fn plan(step: &Step, cfg: &ActConfig) -> Result<Action, String> {
     // this function is safe on its own.
     if step.args.iter().any(|a| !kora_core::wire::safe_arg(a)) {
         return Err("unsafe argument".into());
+    }
+    // FT-830: the helper runs none of these anywhere. Said here by name, so
+    // that adding one below cannot reach a PiKVM unnoticed.
+    if kora_core::allow::PIKVM_UNSAFE_VERBS.contains(&step.verb.as_str()) {
+        return Err("verb is not on the helper's allowlist (unsafe on a PiKVM)".into());
     }
     let a = &step.args;
     match step.verb.as_str() {

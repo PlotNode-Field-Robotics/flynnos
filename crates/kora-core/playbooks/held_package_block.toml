@@ -1,10 +1,12 @@
 # Starter playbook: held_package_block (Updates). FT-1171. Adopted from the Forge draft (run 50357638467); apt_upgrade was dropped because it would upgrade held packages. The match is the start of apt's own words.
+# FT-1371: record only. The helper has no check for a clean simulation.
 [playbook.held_package_block]
 match     = { source = "journal", words = ["held package|changed while held|altered while held|modified while held", "allow-change-held"] }
 severity  = "normal"
 explain   = "apt stopped because a held package would change: {message}"
-remedy    = ["apt_simulate", "verify:simulation_clean"]
-expect    = "Flynn decides whether to release the hold"
+remedy    = ["record:held_package_block"]
+count_returns = true
+expect    = "Flynn sorts out the packages; Kora changes nothing"
 cooldown  = "7d"
 max_tries = 1
 escalate  = ["ticket:fingerprint"]

@@ -249,6 +249,7 @@ impl Engine {
         let ctx = PlanContext {
             now_ms,
             roles: map.roles_for(e),
+            device_roles: map.all_roles(),
             units: self.units_of(&e.device, now_ms),
             checks: decode_checks(e.field(FIELD_CHECKS), now_ms),
             ..PlanContext::default()

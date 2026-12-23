@@ -1,11 +1,13 @@
 # Starter playbook: clock_drift (Network). Design v2 section 4.
+# FT-1371: record only. The helper has no check for a synced clock.
 [playbook.clock_drift]
 match     = { source = "network", template = "clock offset * exceeds *" }
 confirm   = ["clock_offset_above:1s"]
 severity  = "normal"
 explain   = "The clock has drifted: {message}"
-remedy    = ["time_sync", "verify:clock_synced"]
-expect    = "the clock is within a second"
+remedy    = ["record:clock_drift"]
+count_returns = true
+expect    = "Flynn checks time sync on the device; Kora changes nothing"
 cooldown  = "1h"
 max_tries = 3
 escalate  = ["ticket:fingerprint"]

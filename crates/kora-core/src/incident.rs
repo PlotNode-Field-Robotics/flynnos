@@ -164,6 +164,14 @@ impl DependencyMap {
             .map(|(name, _)| name.as_str())
     }
 
+    /// Every role any node of this map (one device's) holds.
+    pub fn all_roles(&self) -> BTreeSet<String> {
+        self.nodes
+            .values()
+            .flat_map(|n| n.roles.iter().cloned())
+            .collect()
+    }
+
     /// The roles an event gets from its node and everything upstream of it.
     pub fn roles_for(&self, e: &Event) -> BTreeSet<String> {
         let mut out = BTreeSet::new();

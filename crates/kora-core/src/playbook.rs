@@ -885,6 +885,10 @@ pub struct Playbook {
     /// restart loop), the cover starts at the first plan; without a proof it
     /// starts only once the plan escalates or its check passes.
     pub supersede_on: Option<Match>,
+    /// Record only, though the problem has a fix (FT-1371): the helper cannot
+    /// run it, so the remedy is a `record`. Kora still counts the returns of
+    /// the problem and asks for a person after `max_tries`.
+    pub count_returns: bool,
 }
 
 impl Playbook {
@@ -958,6 +962,8 @@ struct RawPlaybook {
     #[serde(default)]
     supersedes: Vec<String>,
     supersede_on: Option<RawMatch>,
+    #[serde(default)]
+    count_returns: bool,
 }
 
 #[derive(Deserialize)]
@@ -1180,5 +1186,6 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
         mode: r.mode.unwrap_or(Mode::Warn),
         supersedes: r.supersedes,
         supersede_on,
+        count_returns: r.count_returns,
     })
 }

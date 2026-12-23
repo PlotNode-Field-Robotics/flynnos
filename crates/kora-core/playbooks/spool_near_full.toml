@@ -1,11 +1,13 @@
 # Starter playbook: spool_near_full (Tentacle). Design v2 section 4.
+# FT-1371: record only. The helper cannot compact the spool.
 [playbook.spool_near_full]
 match     = { source = "app", template = "spool at * full*" }
 confirm   = ["spool_above:80"]
 severity  = "normal"
 explain   = "The offline spool is nearly full: {message}"
-remedy    = ["spool_compact"]
-expect    = "the spool has room; critical events are never dropped"
+remedy    = ["record:spool_near_full"]
+count_returns = true
+expect    = "the spool drains once Kora is reachable; critical events are never dropped"
 cooldown  = "1h"
 max_tries = 3
 escalate  = ["alert:portal", "ticket:fingerprint"]

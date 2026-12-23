@@ -31,9 +31,11 @@
 //!
 //! **Some units are never touched**, whatever a playbook says: a systemd
 //! step (`restart_unit`, `start_unit`, `stop_unit`, `reset_failed_unit`,
-//! `pause:unit`) on a unit starting with one of [`NEVER_TOUCH_UNITS`] marks
-//! the plan blocked (FT-829: restarting kvmd-otg drops the USB keyboard,
-//! mouse and drive of the machine a PiKVM controls).
+//! `pause:unit`) on a unit starting with one of [`NEVER_TOUCH_UNITS`] is
+//! taken out of the plan and marks it blocked (FT-829: restarting kvmd-otg
+//! drops the USB keyboard, mouse and drive of the machine a PiKVM controls).
+//! So is a reboot or package upgrade on a PiKVM (FT-830). A step the root
+//! helper does not know ([`crate::allow`]) marks the plan blocked.
 //!
 //! **A Mac is never acted on** (FT-821): for an event with `os = "macos"`
 //! every step but `record`, `alert` and `ticket` is taken out of the plan,
@@ -45,6 +47,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::allow::{NEVER_TOUCH_UNITS, unit_never_touched};
+use crate::allow::{PIKVM_ROLE, PIKVM_UNSAFE_VERBS, step_can_run};
 use crate::hash;
 use crate::maintenance::Flow;
 use crate::planned::{FIELD_PLANNED, Window, explained_by};
@@ -61,6 +65,10 @@ pub struct PlanContext {
     /// Roles of the device and of the things the event is about (from the
     /// dependency map), for `device_role` matches.
     pub roles: BTreeSet<String>,
+    /// Roles the device has anywhere in its map, whatever this event is
+    /// about. Only used to hold back what is unsafe on the whole device
+    /// (FT-830); playbooks match on [`PlanContext::roles`] alone.
+    pub device_roles: BTreeSet<String>,
     /// Results of confirm checks already run, by rendered check
     /// (`mount_missing:/mnt/media`).
     pub checks: BTreeMap<String, bool>,
@@ -248,10 +256,8 @@ fn own_error_timer_job(e: &Event) -> bool {
             .contains("result 'exit-code'")
 }
 
-/// Unit name prefixes no plan may restart, start, stop, reset or pause.
-/// Hard-coded so that editing a playbook cannot lift it. tentacle-act
-/// refuses the same units on its side.
-pub const NEVER_TOUCH_UNITS: &[&str] = &["kvmd"];
+/// The note on the plan of a problem whose fix the helper cannot run.
+pub const RECORD_ONLY_NOTE: &str = "record only: Kora's helper cannot run a fix for this";
 
 /// The systemd verbs that change a unit.
 const UNIT_VERBS: &[&str] = &[
@@ -265,11 +271,6 @@ const UNIT_VERBS: &[&str] = &[
 /// pause step.
 pub fn from_mac(e: &Event) -> bool {
     e.field("os") == Some("macos")
-}
-
-/// Is this unit one no plan may change?
-pub fn unit_never_touched(unit: &str) -> bool {
-    NEVER_TOUCH_UNITS.iter().any(|p| unit.starts_with(p))
 }
 
 /// The unit a step would change, if it changes one.
@@ -885,15 +886,52 @@ fn build_plan(
             actions.clear();
         }
     }
-    for step in &actions {
+    // FT-830, FT-1371: what may never run is taken out, so no text of the
+    // plan promises it
+    let pikvm = ctx.roles.contains(PIKVM_ROLE) || ctx.device_roles.contains(PIKVM_ROLE);
+    let mut held: BTreeSet<String> = BTreeSet::new();
+    let before = actions.len();
+    actions.retain(|step| {
         if let Some(u) = changed_unit(step)
             && unit_never_touched(u)
         {
             blocked.push(format!("{step}: {u} is on the never-touch list"));
+            held.insert(u.to_string());
+            return false;
+        }
+        if pikvm && PIKVM_UNSAFE_VERBS.contains(&step.verb.as_str()) {
+            blocked.push(format!(
+                "{step}: never on a PiKVM (it can drop the USB keyboard, mouse and drive of the computer it controls)"
+            ));
+            return false;
+        }
+        if !step_can_run(step) {
+            blocked.push(format!("{step}: Kora's helper cannot run this"));
+        }
+        true
+    });
+    actions.retain(|s| {
+        !(s.verb == "verify"
+            && s.args.first().is_some_and(|k| k == "unit_active")
+            && s.args.get(1).is_some_and(|u| held.contains(u)))
+    });
+    if actions.len() < before {
+        notes.push(format!(
+            "{} steps removed: report only",
+            before - actions.len()
+        ));
+        if actions.iter().all(|s| s.verb == "verify") {
+            actions.clear();
         }
     }
     if escalated {
-        notes.push(format!("tried {max_tries} times without a fix; escalating"));
+        notes.push(if pb.count_returns {
+            format!("reported {max_tries} times and still happening; escalating")
+        } else {
+            format!("tried {max_tries} times without a fix; escalating")
+        });
+    } else if pb.count_returns {
+        notes.push(RECORD_ONLY_NOTE.into());
     }
     if !gone.is_empty() {
         // FT-1367: the problem went away before Kora looked. A record, no fix.

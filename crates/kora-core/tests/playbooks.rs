@@ -1257,15 +1257,8 @@ fn usb_drop_plan_is_exactly_the_design() {
     let actions: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
     assert_eq!(
         actions,
-        [
-            "pause:docker:sonarr",
-            "pause:docker:radarr",
-            "pause:docker:bazarr",
-            "wait_for_device:0000-TEST:5m",
-            "mount:/mnt/media",
-            "verify:mount_present:/mnt/media",
-            "resume_paused",
-        ]
+        // FT-1371: the helper cannot run the whole fix, so it is record only
+        ["record:usb_drive_dropped"]
     );
     assert_eq!(w.mode, Mode::Warn);
     assert_eq!(w.key, "uuid=0000-TEST");
@@ -1475,14 +1468,11 @@ fn media_maintenance_plan_is_report_only() {
         .find(|w| w.playbook == "media_maintenance")
         .expect("plan");
     assert!(w.actions.iter().all(|a| a.verb != "run_maintenance"));
-    // FT-1444: report only. A dry run and a record, nothing that changes the box.
+    // FT-1444: report only. A record, nothing that changes the box.
     let acts: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
     assert_eq!(
         acts,
-        vec![
-            "apt_simulate".to_string(),
-            "record:check_updates_and_reboot_Flynn_picks_the_time".to_string(),
-        ]
+        vec!["record:check_updates_and_reboot_Flynn_picks_the_time".to_string()]
     );
     assert!(w.blocked.is_empty());
 }
@@ -2180,17 +2170,17 @@ fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
         }
     }
     assert!(
-        refused >= 10,
+        refused >= 5,
         "the walk covers playbooks with remedies: {refused}"
     );
     // The same events from Linux keep their steps (the guard is only for
     // macOS).
-    let (_, usb, roles) = all_cases()
+    let (_, mount, roles) = all_cases()
         .into_iter()
-        .find(|(i, _, _)| *i == "usb_drive_dropped")
+        .find(|(i, _, _)| *i == "mount_missing")
         .unwrap();
     let mut p = planner();
-    let out = p.plan(&usb, &ctx_at(T0, roles));
+    let out = p.plan(&mount, &ctx_at(T0, roles));
     assert!(
         out.plans
             .iter()

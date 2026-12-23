@@ -31,6 +31,8 @@
 //! * [`policy`]: the per-device update policy (design v2 section 6).
 //! * [`maintenance`]: ordered maintenance flows such as the NUC's graceful
 //!   media maintenance run.
+//! * [`allow`]: what may run at all, shared by the planner and the root
+//!   helper.
 //! * [`planner`]: turns events into [`WouldHave`] plans. It never runs
 //!   anything, keeps cooldowns and try counts, and only ever proposes actions
 //!   from a playbook's fixed lists.
@@ -43,6 +45,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod allow;
 pub mod batch;
 pub mod detect;
 pub mod drain;

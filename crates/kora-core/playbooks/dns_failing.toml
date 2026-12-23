@@ -1,11 +1,13 @@
 # Starter playbook: dns_failing (Network). Design v2 section 4.
+# FT-1371: record only. The helper never touches systemd-resolved.
 [playbook.dns_failing]
 match     = { source = "network", template = "dns probe failed*" }
 confirm   = ["dns_fails:yes", "gateway_reachable:yes"]
 severity  = "normal"
 explain   = "DNS lookups fail: {message}"
-remedy    = ["restart_unit:systemd-resolved.service", "verify:dns_fails:no"]
-expect    = "DNS answers again"
+remedy    = ["record:dns_failing"]
+count_returns = true
+expect    = "Flynn looks at the resolver or the router; Kora changes nothing"
 cooldown  = "15m"
 max_tries = 2
 escalate  = ["alert:portal", "ticket:fingerprint"]
