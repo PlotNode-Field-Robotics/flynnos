@@ -6,17 +6,23 @@
 #
 # Tests COMMIT-OR-TAG (it must be in this clone: `git fetch --tags` first) of
 # the crates tentacle, kora-core and kora, or with --all of the whole
-# workspace. Everything it makes is in WORK-FOLDER and is reused next time:
+# workspace. WORK-FOLDER must be outside the repo. What the script makes is in
+# it and is reused next time:
 #   src/     a detached git worktree of this repo (reset on every run)
 #   target/  its own cargo build folder
 #   home/    the HOME the tests see
 #   logs/    one log per run
-# Cargo and rustup are the real user's (CARGO_HOME, RUSTUP_HOME). Nothing is
-# installed, sudo is never used and the real HOME's settings are not read.
+# One run at a time per work folder (.lock/).
+# Cargo and rustup are the real user's: CARGO_HOME and RUSTUP_HOME are not
+# moved, so cargo reads its real config and credentials and downloads crates
+# there. The tests get the HOME above, without FLYNNOS_*, TENTACLE_*, XDG_* and
+# the usual token variables; this is not a sandbox. Nothing is installed and
+# sudo is never used.
 # MAC_TESTS_JOBS sets the number of compile jobs (default 4).
 #
 # Exit code: 0 all passed; 1 a test failed, the build failed or no test ran;
-# 2 it did not start (bad arguments, not a Mac, low disk, no toolchain).
+# 2 it did not start (bad arguments, not a Mac, low disk, no toolchain, the
+# work folder is refused or in use).
 set -euo pipefail
 
 MIN_FREE_GB=30
@@ -56,7 +62,15 @@ done
 [ "$(uname -s)" = Darwin ] || die "this is not a Mac"
 [ "$(id -u)" != 0 ] || die "do not run this as root"
 
+# git must go by the folder it is given, not by an inherited setting.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel) || die "this script is not in a git clone"
+# The folder with the clone's .git, which every worktree of it shares.
+common_dir() {
+  (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
+}
+common=$(common_dir "$repo") || die "cannot find the git folder of $repo"
 sha=$(git -C "$repo" rev-parse --verify --quiet "$ref^{commit}") \
   || die "no commit or tag '$ref' in this clone (git fetch --tags first)"
 
@@ -64,12 +78,27 @@ case "$work" in
   /*) ;;
   *) work=$PWD/$work ;;
 esac
+case "$work/" in
+  */../*) die "give the work folder without '..'" ;;
+esac
 
 # Free space where the work folder is, or will be.
 at=$work
 while [ ! -d "$at" ]; do
   at=$(dirname "$at")
 done
+# Not the repo and not inside it: this checkout, or the clone's main one. -ef
+# compares the folders themselves, whatever the spelling or the links.
+p=$(cd "$at" && pwd -P)
+while :; do
+  if [ "$p" -ef "$repo" ] || [ "$p" -ef "$common" ] \
+    || { [ "${common##*/}" = .git ] && [ "$p" -ef "${common%/.git}" ]; }; then
+    die "the work folder must be outside the repo"
+  fi
+  [ "$p" != / ] || break
+  p=$(dirname "$p")
+done
+
 free_kb=$(df -Pk "$at" | awk 'NR == 2 { print $4 }')
 [ "$free_kb" -ge $((MIN_FREE_GB * 1024 * 1024)) ] \
   || die "only $((free_kb / 1024 / 1024)) GB free at $at, need $MIN_FREE_GB"
@@ -95,14 +124,66 @@ if [ "$dry" = 1 ]; then
   exit 0
 fi
 
-# The marker says this folder is ours: only then is src/ reset and cleaned.
-if [ -e "$src" ]; then
+mkdir -p "$work" || die "cannot make $work"
+work=$(cd "$work" && pwd -P)
+src=$work/src
+
+# One run at a time: two would check out under each other.
+lock=$work/.lock
+beat=
+held=0
+# wait takes bash's "Terminated" notice with it.
+stop_beat() {
+  [ -n "$beat" ] || return 0
+  kill "$beat" 2> /dev/null || true
+  wait "$beat" 2> /dev/null || true
+  beat=
+}
+cleanup() {
+  stop_beat
+  [ "$held" = 0 ] || rm -rf "$lock"
+}
+trap cleanup EXIT
+if ! mkdir "$lock" 2> /dev/null; then
+  pid=$(cat "$lock/pid" 2> /dev/null) || pid=
+  # No pid yet means another run is just starting.
+  if [ -z "$pid" ] || kill -0 "$pid" 2> /dev/null; then
+    die "another run holds $lock (pid ${pid:-unknown})"
+  fi
+  # Its owner is gone. Only one run may take it over.
+  mkdir "$lock.takeover" 2> /dev/null || die "another run is taking over $lock (or remove $lock.takeover)"
+  if [ "$(cat "$lock/pid" 2> /dev/null)" != "$pid" ]; then
+    rmdir "$lock.takeover"
+    die "another run holds $lock"
+  fi
+  echo "$$" > "$lock/pid"
+  rmdir "$lock.takeover"
+else
+  echo "$$" > "$lock/pid"
+fi
+held=1
+
+# Before anything in src/ is reset or cleaned: the marker says the work folder
+# is ours, and src is its own folder and a linked worktree of this repo.
+if [ -e "$src" ] || [ -L "$src" ]; then
   [ -f "$work/.mac-tests" ] || die "$src exists and $work was not made by this script"
+  [ ! -L "$src" ] || die "$src is a symlink"
+  top=$(git -C "$src" rev-parse --show-toplevel 2> /dev/null) || die "$src is not a git worktree"
+  [ "$(cd "$top" && pwd -P)" = "$(cd "$src" && pwd -P)" ] || die "$src is not the top of its own worktree"
+  [ "$(common_dir "$src")" -ef "$common" ] || die "$src is a worktree of another repo"
+  own=$(cd "$src" && cd "$(git rev-parse --git-dir)" && pwd -P)
+  [ ! "$own" -ef "$common" ] || die "$src is a main checkout, not a linked worktree"
   git -C "$src" checkout --quiet --force --detach "$sha" || die "cannot check out $sha in $src"
   git -C "$src" clean --quiet -fd
 else
-  mkdir -p "$work"
-  git -C "$repo" worktree add --quiet --detach "$src" "$sha" || die "cannot make the worktree $src"
+  # A deleted work folder leaves git's entry for this one path: replace that
+  # entry only (no prune, which would touch other worktrees).
+  list=$(git -C "$repo" worktree list --porcelain)
+  force=
+  if grep -Fxq "worktree $src" <<< "$list"; then
+    force=--force
+  fi
+  git -C "$repo" worktree add --quiet ${force:+"$force"} --detach "$src" "$sha" || die "cannot make the worktree $src"
   : > "$work/.mac-tests"
 fi
 mkdir -p "$work/home" "$work/target" "$work/logs"
@@ -117,8 +198,11 @@ if [ -n "$channel" ]; then
 fi
 
 # Settings of the real user must not reach the tests.
-for v in $(env | sed -n 's/^\(FLYNNOS_[A-Za-z0-9_]*\)=.*/\1/p;s/^\(XDG_[A-Za-z0-9_]*\)=.*/\1/p'); do
-  unset "$v"
+for v in $(compgen -e); do
+  case "$v" in
+    FLYNNOS_* | TENTACLE_* | XDG_* | AWS_* | *_API_KEY | GITHUB_TOKEN | GH_TOKEN | \
+      CARGO_REGISTRY_TOKEN | CARGO_REGISTRIES_*_TOKEN | SSH_AUTH_SOCK) unset "$v" ;;
+  esac
 done
 export HOME=$work/home
 export CARGO_HOME=$real_cargo_home
@@ -137,17 +221,25 @@ echo "testing $sha (tentacle $version); log: $log"
 
 # A line a minute, so a long build or test is seen to move.
 (
-  while sleep 60; do
+  # sleep outlives the kill below: it must not hold our output open.
+  while sleep 60 > /dev/null 2>&1; do
     echo "  still running: $(grep -c '^test result:' "$log" || true) test programs done, $(wc -l < "$log" | tr -d ' ') log lines"
   done
 ) &
 beat=$!
-trap 'kill "$beat" 2> /dev/null || true' EXIT
 
 status=0
 (cd "$src" && nice -n 10 cargo test "$@" --locked --no-fail-fast) > "$log" 2>&1 < /dev/null || status=$?
 
-kill "$beat" 2> /dev/null || true
+stop_beat
+
+# What was tested must still be what was asked for.
+changed=
+if [ "$(git -C "$src" rev-parse HEAD)" != "$sha" ]; then
+  changed="src/ is no longer at $sha"
+elif ! dirty=$(git -C "$src" status --porcelain --untracked-files=no) || [ -n "$dirty" ]; then
+  changed="tracked files in src/ changed during the run"
+fi
 
 read -r passed failed ignored << COUNTS
 $(awk '/^test result: / { p += $4; f += $6; i += $8 } END { print p + 0, f + 0, i + 0 }' "$log")
@@ -168,6 +260,10 @@ if [ -n "$names" ]; then
 fi
 echo "log:     $log"
 
+if [ -n "$changed" ]; then
+  echo "result:  FAILED ($changed)"
+  exit 1
+fi
 if [ "$failed" -gt 0 ]; then
   echo "result:  FAILED"
   exit 1

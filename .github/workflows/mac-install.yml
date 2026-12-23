@@ -5,8 +5,9 @@
 # queue is slow, and a job it cancelled counted as a failure on main. The Mac
 # tests before a Tentacle release are run by hand with scripts/mac-tests.sh.
 # The live install needs passwordless sudo and changes the machine, so it runs
-# only here, never on the owner's Macs. A failure on main opens or updates one
-# issue labelled `nightly`.
+# only here, never on the owner's Macs. A run on main that fails or is
+# cancelled (a time limit looks the same as a queue cancellation) opens or
+# updates one issue labelled `nightly`.
 name: mac-install
 
 on:
@@ -108,7 +109,7 @@ jobs:
   # The only job here with issues: write.
   issue:
     needs: install
-    if: ${{ always() && github.ref == 'refs/heads/main' && needs.install.result == 'failure' }}
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.install.result == 'failure' || needs.install.result == 'cancelled') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -117,13 +118,14 @@ jobs:
       - name: File or update the issue
         env:
           GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.install.result }}
         run: |
           set -uo pipefail
           repo="$GITHUB_REPOSITORY"
           run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
-          title="mac-install: the Tentacle checks on a Mac are failing"
+          title="mac-install: the Tentacle checks on a Mac did not pass"
           gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
-          body=$(printf 'The mac-install workflow (Tentacle checks and live install on a GitHub Mac) failed.\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          body=$(printf 'The mac-install workflow (Tentacle checks and live install on a GitHub Mac) did not pass: %s. "cancelled" means a time limit was hit, no Mac runner came, or someone cancelled it; the run page says which.\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$RESULT" "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
           num=$(gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ -n "$num" ]; then
             gh issue comment "$num" --repo "$repo" --body "$body"

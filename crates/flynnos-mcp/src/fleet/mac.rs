@@ -929,7 +929,7 @@ mod tests {
             }
         }
         assert!(
-            // The Linux CI legs install shellcheck; the macOS runner has none
+            // The Linux CI legs have shellcheck; a Mac may have none
             // (FT-1407). Require it only on Linux CI; `bash -n` runs everywhere.
             have_shellcheck || std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
             "shellcheck must exist in CI"
