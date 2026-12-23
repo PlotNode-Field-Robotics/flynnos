@@ -28,6 +28,7 @@ use crate::digest::{Digest, Notice};
 use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
+mod clock;
 mod condition;
 mod probes;
 mod problems;
@@ -133,6 +134,9 @@ struct Saved {
     /// Planner tries used by repeats that have no row of their own.
     #[serde(default)]
     folded: Vec<rows::Folded>,
+    /// What each device's clock read lately ([`clock`]).
+    #[serde(default)]
+    clocks: BTreeMap<String, clock::ClockWatch>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -227,6 +231,7 @@ pub struct Engine {
     tickets_live: bool,
     /// Planner tries used by repeats that have no row of their own.
     folded: Vec<rows::Folded>,
+    clocks: BTreeMap<String, clock::ClockWatch>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -349,6 +354,7 @@ impl Engine {
         let mut net = BTreeMap::new();
         let mut rows = BTreeMap::new();
         let mut folded = Vec::new();
+        let mut clocks = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -366,6 +372,7 @@ impl Engine {
             net = saved.net;
             rows = saved.rows;
             folded = saved.folded;
+            clocks = saved.clocks;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -414,6 +421,7 @@ impl Engine {
             rows,
             tickets_live: false,
             folded,
+            clocks,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -779,7 +787,11 @@ impl Engine {
                 fingerprint: rec.cause.fingerprint.clone(),
                 source: Source::Metrics,
                 template: None,
-                message: rec.cause.message.clone(),
+                message: evidence
+                    .first()
+                    .filter(|_| repeating)
+                    .unwrap_or(&rec.cause.message)
+                    .clone(),
                 time_ms: rec.last_ms,
                 count: if repeating { 1 } else { rec.count },
                 unit: None,
@@ -814,6 +826,7 @@ impl Engine {
     pub fn wants_ticket(&self, rec: &IncidentRecord) -> bool {
         let wants = |r: &IncidentRecord| {
             r.kind == IncidentKind::Silence
+                || Self::is_clock(r)
                 || r.severity == Severity::Critical
                 || Self::is_repeating(r)
                 || r.would_haves.iter().any(|id| {
@@ -1932,6 +1945,7 @@ impl Engine {
             net: self.net.clone(),
             rows: self.rows.clone(),
             folded: self.folded.clone(),
+            clocks: self.clocks.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

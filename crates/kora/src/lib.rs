@@ -713,7 +713,8 @@ impl Kora {
                 return forbidden();
             }
             let message = "sent_ms is too far from Kora's clock";
-            let reply = if understands_clock_skew(user_agent) {
+            let stamps = understands_clock_skew(user_agent);
+            let reply = if stamps {
                 Reply::new(
                     409,
                     json!({"error": "clock_skew", "message": message, "kora_ms": now_ms}),
@@ -721,7 +722,21 @@ impl Kora {
             } else {
                 Reply::new(400, json!({"error": "bad_batch", "message": message}))
             };
-            return self.refused(&mut g, &b.device, now_ms, reply);
+            let reply = self.refused(&mut g, &b.device, now_ms, reply);
+            // it stamps the send time anew each time: a reading, unless the
+            // device is over its rate, and at most one a minute
+            if stamps
+                && reply.status != 429
+                && let Some(raised) = g.real.note_refused_clock(&b.device, b.sent_ms, now_ms)
+            {
+                for id in raised {
+                    self.consider(&mut g, &id, now_ms);
+                }
+                if let Err(e) = g.real.flush() {
+                    self.log(Level::Warn, &e);
+                }
+            }
+            return reply;
         }
         // the subjects come from the stored, accepted grant only
         let grant = lock(&self.inner).effective_grant(&b.device, &key);
@@ -963,6 +978,11 @@ impl Kora {
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
         }
+        // after the lines: what chrony said in this batch counts
+        let clocks = g
+            .real
+            .note_clock(&b.device, b.sent_ms, &b.heartbeats, &b.events, now_ms);
+        touched.extend(clocks);
         for id in &touched {
             self.consider(&mut g, id, now_ms);
         }
@@ -1033,6 +1053,7 @@ impl Kora {
             IncidentKind::Cross => rec.urgency >= Urgency::Normal,
             IncidentKind::Events => {
                 Engine::is_repeating(&rec)
+                    || Engine::is_clock(&rec)
                     || (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
                     || rec.severity == kora_core::Severity::Critical
             }

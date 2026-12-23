@@ -73,6 +73,10 @@ pub(super) struct NetWatch {
     /// Failure lines waiting, by name.
     #[serde(default)]
     held: BTreeMap<String, Event>,
+    /// When DNS was last seen failing here: only to tell whether a held
+    /// line's outage is near another device's failure.
+    #[serde(default)]
+    failing_ms: i64,
     /// The device's own suggestions for those lines.
     #[serde(default)]
     copies: Vec<WouldHave>,
@@ -153,6 +157,7 @@ impl Engine {
         }
         let others = self.failing_elsewhere(&e.device, e.time_ms);
         let n = self.net.entry(e.device.clone()).or_default();
+        n.failing_ms = n.failing_ms.max(e.time_ms);
         if n.blamed() {
             n.raised_ms = e.time_ms;
             return None;
@@ -164,6 +169,11 @@ impl Engine {
             self.release(&e.device, now_ms, &mut out);
             for device in others {
                 self.release(&device, now_ms, &mut out);
+                // still failing since its line: as near as when last seen
+                let at = self.net.get(&device).map_or(0, |n| n.failing_ms);
+                if let Some(c) = self.cross.get_mut(DNS_PLAYBOOK) {
+                    c.devices.entry(device).and_modify(|t| *t = (*t).max(at));
+                }
             }
             let one = self.process(e, now_ms);
             out.plans.extend(one.plans);
@@ -210,7 +220,7 @@ impl Engine {
         let held = self
             .net
             .iter()
-            .filter(|(_, n)| n.held.values().any(|e| near(e.time_ms)))
+            .filter(|(_, n)| !n.held.is_empty() && near(n.failing_ms))
             .map(|(d, _)| d);
         let said = self
             .cross
@@ -287,6 +297,7 @@ impl Engine {
             return out;
         }
         n.probed |= gateway.is_some();
+        n.failing_ms = n.failing_ms.max(e.time_ms);
         n.gateway_down = (n.down == 0 || n.gateway_down) && gateway == Some("false");
         n.down = n.down.saturating_add(1);
         if gateway == Some("false") {

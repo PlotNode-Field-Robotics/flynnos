@@ -468,6 +468,58 @@ fn a_router_outage_is_still_one_urgent_incident_for_all_the_devices() {
     assert_eq!(kora.take_alerts(), 1);
 }
 
+/// A line of another name than [`dns_line`]'s.
+fn dns_line_for(device: &str, at: i64, name: &str) -> Event {
+    let message = format!("dns probe failed for {name}");
+    Event::new(device, Source::Network, at, Severity::Error, message).with_field("name", name)
+}
+
+fn down_sample(device: &str, at: i64) -> Event {
+    Event::new(
+        device,
+        Source::Network,
+        at,
+        Severity::Info,
+        "network sample",
+    )
+    .with_field("sample", "network")
+    .with_field("gateway_ok", "false")
+    .with_field("dns_ok", "false")
+}
+
+fn cross_incidents(kora: &Kora, now: i64) -> usize {
+    kora.incidents_view(true, REAL, 20, now)["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "cross")
+        .count()
+}
+
+#[test]
+fn a_second_device_failing_much_later_in_one_outage_still_makes_it_shared() {
+    let t = Tmp::new("longrouter");
+    let kora = open_at(&t, T0);
+    let ka = enrol(&kora, "DV-4", T0);
+    let kb = enrol(&kora, "DV-6", T0);
+    let first = vec![
+        dns_line_for("DV-4", T0, "example.org"),
+        down_sample("DV-4", T0),
+    ];
+    send(&kora, &ka, "DV-4", first, T0);
+    for n in 1..5 {
+        let at = T0 + n * 10 * MIN;
+        send(&kora, &ka, "DV-4", vec![down_sample("DV-4", at)], at);
+    }
+    let at = T0 + 42 * MIN;
+    let second = vec![
+        dns_line_for("DV-6", at, "example.org"),
+        down_sample("DV-6", at),
+    ];
+    send(&kora, &kb, "DV-6", second, at);
+    assert_eq!(cross_incidents(&kora, at), 1);
+}
+
 // ---- 3: one unit failing again and again ----
 
 const UPDATER: &str = "flynnos-tentacle-fleet.service";
@@ -683,8 +735,9 @@ fn an_open_row_follows_the_error_failing_now_until_it_is_scored() {
     hourly(25, 7 * 24, "bravo");
     let rows = listed(&kora, "open_ticket");
     assert_eq!(rows.len(), 1, "{rows:?}");
+    // the error failing now comes first
     assert!(
-        rows[0]["evidence"].to_string().contains("trouble bravo"),
+        rows[0]["evidence"][0].to_string().contains("trouble bravo"),
         "{rows:?}"
     );
     let id = rows[0]["id"].as_str().unwrap().to_string();
