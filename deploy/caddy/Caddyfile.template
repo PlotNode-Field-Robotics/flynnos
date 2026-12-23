@@ -94,11 +94,17 @@
 	# one the daemon has already dropped.
 
 	# the API: JSON, never cached (the daemon sends no-store itself; this only
-	# makes sure of it, without a second copy)
+	# makes sure of it, without a second copy). The one exception is under
+	# /api/v1/blob/: thumbnails and PDF pages send their own one-hour private
+	# cache (FT-1476), which reaches the browser unchanged; `?` only fills in
+	# an answer that says nothing.
 	@api path /api/v1 /api/v1/*
 	handle @api {
 		import api_csp
-		header >Cache-Control "no-store"
+		@not_blob not path /api/v1/blob/*
+		header @not_blob >Cache-Control "no-store"
+		@blob path /api/v1/blob/*
+		header @blob ?Cache-Control "no-store"
 		reverse_proxy {$PORTAL_UPSTREAM} {
 			transport http {
 				keepalive 5s

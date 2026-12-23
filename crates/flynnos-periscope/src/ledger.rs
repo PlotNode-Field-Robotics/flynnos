@@ -4,20 +4,24 @@
 //! (`state.json`). Only two kinds of write ever reach the ledger, and both
 //! go through the normal MCP write path as PERISCOPE's own agent:
 //!
-//! - **a link** `FT-n references gh:owner/repo#N` when a pull request names
-//!   `FT-n` (auto-link; checked first, so it is never linked twice). An open
+//! - **a link** `FT-n references gh:owner/repo#N` when a pull request is
+//!   about `FT-n` (auto-link; checked first, so it is never linked twice): the
+//!   id ends its title in brackets or starts it as `FT-n:`, is on a
+//!   `Closes`/`Fixes`/`Resolves`/`Part of FT-n` body line outside code fences,
+//!   or names its branch. Other mentions do not link (FT-1667). An open
 //!   pull request links only when its branch is in the repository itself or
 //!   its author is the owner or a collaborator; a fork PR from anyone
 //!   links nothing until it is merged;
-//! - **a comment**: on each ticket a merged pull request names ("merged in
+//! - **a comment**: on each ticket a merged pull request links ("merged in
 //!   #N, sha X"), and, when the config names an events ticket, one
 //!   line there per meaningful event (merged, main red, main green again, a
 //!   release). Comments are append-only and close nothing.
 //!
-//! - **a move** (FT-1123): a ticket a merged pull request closes (named in its
-//!   title or on a `Closes`/`Fixes`/`Resolves FT-n` line; a passing mention
-//!   only links) goes to its kind's "merged, check live" state, only from an early status and never
-//!   to a done one (see [`calls::move_set`]).
+//! - **a move** (FT-1123): a ticket a merged pull request is about (by its
+//!   title or a body line as above, not by its branch alone; a title starting
+//!   `Revert` counts for nothing) goes to its kind's "merged, check live"
+//!   state, only from an early status and never to a done one (see
+//!   [`calls::move_set`]).
 //!
 //! PERISCOPE never closes a ticket and edits nothing else: a human or an
 //! agent closes it after the live check. Every write has a stable key; the [`Outbox`] remembers which keys

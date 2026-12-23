@@ -25,6 +25,7 @@ Its parent is a live stage (rule `PJ-001`). Worked out on every read: `finished`
 
 - A step is finished when every ticket or epic (`FT-n`) it tracks is closed. A step that tracks none, or only an article or an asset, is finished by its own `done` flag.
 - A step is dropped when every ticket it tracks is closed and none of them as done (as won't do, duplicate or obsolete). A dropped step counts toward neither done nor total, so work that will never happen does not hold progress back. A stage whose steps are all dropped weighs like a stage with no steps.
+- To `find`, a finished or dropped step is closed for `state`; any other step is open.
 - An article or an asset that a step tracks is shown beside it and never counted.
 
 Only a step tracks, and never itself (rule `PJ-003`).

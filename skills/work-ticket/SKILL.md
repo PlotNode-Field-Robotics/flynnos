@@ -6,7 +6,7 @@ metadata:
 ---
 # Work a ticket
 
-Rests on: RL-5, RL-9, RL-15, RL-25, RL-28, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-72, RL-86, RL-88, FT-284, CLAUDE.md (PR flow, rules 1-3). Draft from CLAUDE.md and the MCP tool help: Flynn to check it against the bg-agent operator prompt it replaces.
+Rests on: RL-5, RL-9, RL-15, RL-25, RL-28, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-72, RL-86, RL-88, FT-284, CLAUDE.md (PR flow, rules 1-3). Draft from CLAUDE.md and the MCP tool help: Flynn to check it.
 
 One ticket, one claim, one PR. Keep the ticket current as you go (RL-88).
 

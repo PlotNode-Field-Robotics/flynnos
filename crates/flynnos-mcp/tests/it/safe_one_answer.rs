@@ -443,4 +443,11 @@ fn next_action_passes_over_work_told_to_stop() {
     assert_ne!(next(), first);
     say("go ahead", "key-stop-003");
     assert_eq!(next(), first);
+    // the order sits after a relayed quote and a connective
+    say(
+        "Lead, in the planning chat (relayed): \"I will ask them to stop the \
+         Kiln for now.\" So do not restart Kiln rounds.",
+        "key-stop-004",
+    );
+    assert_ne!(next(), first);
 }

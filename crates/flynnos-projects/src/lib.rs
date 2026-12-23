@@ -181,14 +181,15 @@ impl Schema for ProjectSchema {
     fn listed(&self, _kind: &str) -> bool {
         false
     }
-    /// A done or deferred stage, a done or dropped project and a done step
-    /// count as closed in a read's state (FT-904).
-    fn settled(&self, it: &ItemState) -> bool {
+    /// A done or deferred stage, a done or dropped project and a finished or
+    /// dropped step count as closed in a read's state (FT-904). A step is
+    /// finished by its tracked tickets when it has any (FT-1592).
+    fn settled(&self, view: &View, it: &ItemState) -> bool {
         let status = it.fields.get("status").and_then(Value::as_str);
         match it.kind.as_str() {
             STAGE => matches!(status, Some("done" | "deferred")),
             PROJECT => matches!(status, Some("done" | "dropped")),
-            STEP => it.fields.get("done").and_then(Value::as_bool) == Some(true),
+            STEP => computed::step_finished(view, it) || computed::step_dropped(view, it),
             _ => false,
         }
     }

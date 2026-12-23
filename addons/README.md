@@ -22,13 +22,17 @@ plus a `sha-<commit>` tag for each. Each app's `config.yaml` has
 `{arch}` and pulls the tag equal to `version`. With `image:` set the Supervisor
 never builds on the device.
 
-- **Pull requests** build only the apps whose inputs changed (the app's folder
-  here, its crate under `crates/`, any crate that one names with `path =`; a change
-  to the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.dockerignore` or
-  the workflow builds every app), for both architectures, and push nothing. The
-  amd64 image is kept as the workflow artifact `addon-image-<app>-amd64` (a
-  `docker save` tarball, 7 days) for other workflows (`docker load -i image.tar`).
-- **Push to main** builds and pushes. The `publish` job is the only one with
+- **Pull requests** start the workflow only when something under `addons/` or the
+  workflow file changes. They build the apps whose inputs changed, for both
+  architectures, and push nothing. An app's inputs are its folder here,
+  `.dockerignore` and the workflow; an app with a crate under `crates/` also has
+  that crate, any crate it reaches through `path =`, the root `Cargo.toml`,
+  `Cargo.lock`, `rust-toolchain.toml` and `.cargo/`. The amd64 image is kept as
+  the workflow artifact `addon-image-<app>-amd64` (a `docker save` tarball, 7
+  days) for other workflows (`docker load -i image.tar`).
+- **Push to main** builds and pushes the apps whose inputs changed since the last
+  successful run on main (every app if there is none to compare with). The
+  `publish` job is the only one with
   `packages: write`; it uses `GITHUB_TOKEN` and no other secret. It also attaches a
   GitHub build provenance attestation (keyless, `gh attestation verify
   oci://ghcr.io/... --repo PlotNode-Field-Robotics/flynnos`). Home Assistant itself
@@ -56,8 +60,8 @@ the job fails rather than risk re-pushing a released version. HA only looks at
      (`docker build -f addons/<app>/Dockerfile .`), so copy from `addons/<app>/` and
      build from the checkout. Do not fetch source at build time. Pin base images
      by tag and digest in a plain `FROM` line (Dependabot updates them).
-2. Add `<app>` to the `apps` list in the `changes` job and to the `app:` list of
-   the `publish` matrix in `addon-images.yml`. That is the only workflow change.
+2. Add `<app>` to the `apps` list in the `changes` job of `addon-images.yml`
+   (both build matrices come from it). That is the only workflow change.
 3. Open a PR: the build proves the image builds on arm64 and amd64.
 4. After the first publish on main, make the new packages public (below).
 

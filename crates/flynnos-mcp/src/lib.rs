@@ -66,7 +66,7 @@ pub use server::FlynnServer;
 /// work; without it they answer `not_supported`), and the Codex. `flynnos-mcp` and `flynnosd` both
 /// register these, once, at start (kernel spec §2.4).
 pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron::Plugins, String> {
-    let (z1, z2) = (zone.clone(), zone.clone());
+    let (z1, z2, z3) = (zone.clone(), zone.clone(), zone.clone());
     let mut b = flynnos_tron::Plugins::builder();
     b.add(flynnos_tickets::plugin(std::sync::Arc::new(move |ms| {
         z1.date(ms)
@@ -77,7 +77,9 @@ pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron
     b.add(flynnos_tickets::blobs_plugin())?;
     b.add(flynnos_codex::plugin())?;
     b.add(flynnos_projects::plugin())?;
-    b.add(flynnos_records::plugin())?;
+    b.add(flynnos_records::plugin_in(std::sync::Arc::new(move |ms| {
+        z3.offset_seconds(ms)
+    })))?;
     let plugins = b.build();
     // every registered kind belongs to one of the fifteen record types
     flynnos_records::check_registry(&**plugins.schema())?;
