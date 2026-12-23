@@ -2938,3 +2938,92 @@ fn a_release_whose_files_do_not_check_out_is_told_at_the_first_run() {
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.subject.contains("do not check out"));
 }
+
+// ---- FT-1563: a would-be ticket only for something to do ----
+
+fn open_ticket_rows(kora: &Kora) -> u64 {
+    kora.would_haves_view(&kora::views::WouldHaveQuery {
+        playbook: Some("open_ticket".into()),
+        ..Default::default()
+    })["total"]
+        .as_u64()
+        .unwrap()
+}
+
+/// One failed unit, with the device's own answer to the check.
+fn rows_for_failed_unit(tag: &str, sev: Severity, still_failed: bool) -> u64 {
+    let t = Tmp::new(tag);
+    let kora = open(t.path(), None);
+    kora.set_act_mode(false);
+    kora.with_real_mut(|e| {
+        e.set_device_units(
+            "DV-13",
+            std::collections::BTreeSet::from(["jellyfin.service".to_string()]),
+        );
+    });
+    let k = enrol(&kora, "DV-13", T0);
+    let mut e = failed_unit_event("jellyfin.service", T0);
+    e.severity = sev;
+    let e = e.with_field(
+        kora_core::reality::FIELD_CHECKS,
+        kora_core::reality::encode_checks(
+            T0,
+            &[("unit_failed:jellyfin.service".to_string(), still_failed)],
+        ),
+    );
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-1", vec![e], vec![], T0),
+        T0,
+    );
+    assert!(unit_failed_plan(&kora).is_some(), "the plan is still kept");
+    open_ticket_rows(&kora)
+}
+
+#[test]
+fn no_open_ticket_row_for_a_unit_that_is_no_longer_failed() {
+    assert_eq!(rows_for_failed_unit("ot-gone", Severity::Error, false), 0);
+    assert_eq!(rows_for_failed_unit("ot-there", Severity::Error, true), 1);
+    assert_eq!(
+        rows_for_failed_unit("ot-crit", Severity::Critical, false),
+        1
+    );
+}
+
+// ---- FT-1564: "running again" ends the stall ----
+
+#[test]
+fn a_collector_that_runs_again_ends_its_incident_and_its_plan() {
+    let t = Tmp::new("runsagain");
+    let kora = open(t.path(), None);
+    kora.set_act_mode(false);
+    let k = enrol(&kora, "DV-4", T0);
+    let said = |id: &str, at: i64, sev, msg: &str| {
+        let e = Event::new("DV-4", Source::App, at, sev, msg).with_field("collector", "docker");
+        post(&kora, &k, &batch_of("DV-4", id, vec![e], vec![], at), at);
+    };
+    let open_now = || kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count());
+    let plans = || {
+        kora.with_real(|e| {
+            e.would_haves()
+                .filter(|w| w.plan.playbook == "collector_stalled")
+                .count()
+        })
+    };
+    let stalled = "collector docker stalled: docker socket: not found";
+    said("b-1", T0, Severity::Error, stalled);
+    assert_eq!((open_now(), plans()), (1, 1));
+    assert_eq!(open_ticket_rows(&kora), 0, "a record asks for no ticket");
+    let t1 = T0 + 60_000;
+    said(
+        "b-2",
+        t1,
+        Severity::Notice,
+        "collector docker running again",
+    );
+    assert_eq!(open_now(), 0);
+    // broken again inside the old cooldown: a new stall, planned again
+    said("b-3", t1 + 60_000, Severity::Error, stalled);
+    assert_eq!((open_now(), plans()), (1, 2));
+}

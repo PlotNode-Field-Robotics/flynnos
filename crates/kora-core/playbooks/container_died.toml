@@ -2,8 +2,11 @@
 # Matches on the stable words, not one wording (FT-1168): a die, exit, terminated or
 # crashed word in a docker line ("container die x (exit 137)", "Container exited with
 # status 137"). exec_die, start, stop, kill and health lines stay out.
+# FT-1565: not a clean exit (0), a 143 after somebody's stop or kill, or a die that a
+# compose recreate replaced (the Tentacle marks those two). An exit code that is missing
+# is not a clean one.
 [playbook.container_died]
-match     = { source = "docker", words = ["die|died|dies|exit|terminated|crashed"], not_words = ["container exec_die", "container exec_start", "container exec_create"] }
+match     = { source = "docker", words = ["die|died|dies|exit|terminated|crashed"], not_words = ["container exec_die", "container exec_start", "container exec_create"], not_fields = { exit_code = "0", requested_stop = "yes", recreated = "yes" } }
 confirm   = ["container_stopped:{container}"]
 severity  = "normal"
 explain   = "Container {container} died: {message}"

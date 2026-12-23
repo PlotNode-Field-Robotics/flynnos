@@ -288,6 +288,93 @@ fn note_failure(sink: &Sink, err: &str) {
     }
 }
 
+/// A collector is reported stalled only after it has not been ok for this
+/// long: longer than a failed poll's early retry and the retry itself
+/// (FT-1564).
+pub const STALL_AFTER_MS: i64 = 10 * 60 * 1000;
+/// ...and it runs again only after it has been ok this long, so one that
+/// starts and fails over and over is still the same stall.
+pub const RECOVERED_AFTER_MS: i64 = 2 * 60 * 1000;
+/// Looks further apart than this are a device that slept: the time between
+/// says nothing about a collector.
+const LOOK_GAP_MS: i64 = 5 * 60 * 1000;
+/// A failed poll is tried again this soon, once, when the interval is longer.
+const RETRY_AFTER: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Default)]
+struct Watched {
+    down_since: Option<i64>,
+    ok_since: Option<i64>,
+    said: bool,
+}
+
+/// What [`CollectorWatch::look`] has to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectorChange {
+    /// Not ok for [`STALL_AFTER_MS`]; said once.
+    Stalled {
+        /// The collector.
+        name: String,
+        /// Its latest error.
+        why: String,
+    },
+    /// Ok again, after it was said to be stalled.
+    Running {
+        /// The collector.
+        name: String,
+    },
+}
+
+/// Turns the collectors' states into "stalled" and "running again".
+#[derive(Debug, Default)]
+pub struct CollectorWatch {
+    seen: BTreeMap<String, Watched>,
+    looked_ms: i64,
+}
+
+impl CollectorWatch {
+    /// One look at every collector's state.
+    pub fn look(
+        &mut self,
+        states: &BTreeMap<String, CollectorState>,
+        now_ms: i64,
+    ) -> Vec<CollectorChange> {
+        let hole = now_ms < self.looked_ms || now_ms - self.looked_ms > LOOK_GAP_MS;
+        self.looked_ms = now_ms;
+        let mut out = Vec::new();
+        for (name, st) in states {
+            if name == "push" {
+                continue;
+            }
+            let w = self.seen.entry(name.clone()).or_default();
+            if hole {
+                w.down_since = None;
+                w.ok_since = None;
+            }
+            if st.ok {
+                let since = *w.ok_since.get_or_insert(now_ms);
+                if now_ms - since >= RECOVERED_AFTER_MS {
+                    w.down_since = None;
+                    if std::mem::take(&mut w.said) {
+                        out.push(CollectorChange::Running { name: name.clone() });
+                    }
+                }
+            } else {
+                w.ok_since = None;
+                let since = *w.down_since.get_or_insert(now_ms);
+                if !w.said && now_ms - since >= STALL_AFTER_MS {
+                    w.said = true;
+                    out.push(CollectorChange::Stalled {
+                        name: name.clone(),
+                        why: st.error.clone().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
 /// A collector: runs until stopped, or returns an error (it is then
 /// restarted with a growing pause, and reported as stalled).
 pub trait Collector: Send {
@@ -329,6 +416,7 @@ impl<P: Poll> Collector for Polled<P> {
         if !first.is_zero() && !sink.sleep(first) {
             return Ok(());
         }
+        let mut failed_before = false;
         loop {
             if sink.stopped() {
                 return Ok(());
@@ -338,6 +426,7 @@ impl<P: Poll> Collector for Polled<P> {
             for e in out {
                 sink.emit(e);
             }
+            let failed = res.is_err();
             match res {
                 Ok(()) => match self.0.degraded() {
                     Some(why) => sink.set_idle(&why),
@@ -345,7 +434,14 @@ impl<P: Poll> Collector for Polled<P> {
                 },
                 Err(e) => note_failure(sink, &e),
             }
-            if !sink.sleep(self.0.interval()) {
+            // one early retry, so a single failed read of a collector that
+            // polls hourly is over before it would be reported
+            let mut wait = self.0.interval();
+            if failed && !failed_before {
+                wait = wait.min(RETRY_AFTER);
+            }
+            failed_before = failed;
+            if !sink.sleep(wait) {
                 return Ok(());
             }
         }
