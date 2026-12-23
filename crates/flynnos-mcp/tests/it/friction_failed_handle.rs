@@ -1,6 +1,7 @@
 //! FT-1013: a refused create is reported once at its own op; later ops
 //! that use its handle add no "not defined" echo, and a field rule on a new
-//! item points at its create, not at a later link. Synthetic data only.
+//! item points at its create, not at a later link. FT-1644: a handle error
+//! hides no field error. Synthetic data only.
 
 use crate::common::{RecordingDoor, agent};
 use disc_store_file::MemStore;
@@ -106,4 +107,38 @@ fn the_fix_for_a_rule_on_a_create_says_fields_not_set() {
     let fix = p["fix"].as_str().unwrap_or_default();
     assert!(fix.contains("\"fields\":{"), "{fix}");
     assert!(!fix.contains("\"set\""), "{fix}");
+}
+
+#[test]
+fn a_handle_error_hides_no_field_error() {
+    let core = core();
+    let a = RecordingDoor::new(&core, agent("a"));
+    let long = "x".repeat(81);
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"build","as":"$b","fields":{"subject":long,"acceptance":["torqued"]}},
+            {"op":"comment","id":"$b","body":"too early"},
+            {"op":"record_meter","where":{"all":true},"meter":"hours","value":1},
+            {"op":"create","kind":"task","fields":{"subject":long}}
+        ]}),
+    );
+    assert!(err, "{sc}");
+    let problems = sc["error"]["problems"].as_array().unwrap();
+    let paths: Vec<&str> = problems
+        .iter()
+        .map(|p| p["path"].as_str().unwrap_or(""))
+        .collect();
+    for want in [
+        "/ops/0/fields/subject",
+        "/ops/0/fields/acceptance/0",
+        "/ops/1/id",
+        "/ops/3/fields/subject",
+    ] {
+        assert!(paths.contains(&want), "{want}: {sc}");
+    }
+    // the plugin op is refused for its own reason, not as an unknown op
+    assert!(paths.iter().any(|p| p.starts_with("/ops/2")), "{sc}");
+    assert!(!sc.to_string().contains("unknown op"), "{sc}");
+    assert!(!sc.to_string().contains("not defined"), "{sc}");
 }
