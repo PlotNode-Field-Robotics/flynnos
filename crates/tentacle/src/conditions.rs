@@ -94,6 +94,9 @@ struct Level {
     /// (disks). Two disks may share it.
     #[serde(default)]
     subject: String,
+    /// Figures of a whole ZFS pool were seen for it (disks).
+    #[serde(default)]
+    pooled: bool,
 }
 
 /// One watched timer.
@@ -116,6 +119,9 @@ struct Job {
 /// What is saved across restarts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Conditions {
+    /// This sampling round's list of disks was cut short.
+    #[serde(default)]
+    list_cut: bool,
     /// By a hash of the mount point as the device has it, never sent.
     #[serde(default)]
     disks: BTreeMap<String, Level>,
@@ -195,6 +201,15 @@ pub struct DiskSample<'a> {
     pub used_pct: f64,
     /// Mounted read-only.
     pub read_only: bool,
+    /// Figures that can show a disk is full but not that it has room: a ZFS
+    /// dataset whose pool could not be read. They only hold back the end of
+    /// a report that pool figures had a part in.
+    pub partial: bool,
+    /// Figures of a whole ZFS pool.
+    pub pool: bool,
+    /// The other mount point the fill is from, when a pool's sample says a
+    /// dataset's. Said in the report, which stays about `mount`.
+    pub fullest: Option<&'a str>,
 }
 
 impl Conditions {
@@ -245,6 +260,9 @@ impl Conditions {
             key,
             used_pct,
             read_only,
+            partial,
+            pool,
+            fullest,
         } = d;
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
@@ -267,9 +285,11 @@ impl Conditions {
         l.subject.clone_from(&subject);
         l.round_ms = t;
         l.missed = 0;
+        l.pooled |= pool;
         // a disk that turned read-only is left as it was: its errors have
         // their own playbook
-        if !watched || !used_pct.is_finite() {
+        if !watched || !used_pct.is_finite() || (partial && l.pooled && l.over && used_pct < limit)
+        {
             return;
         }
         let severity = if used_pct >= 98.0 {
@@ -280,9 +300,16 @@ impl Conditions {
         // not "is N% full": that is the old collector's line, which
         // msd_filling still matches, and one problem is one suggestion
         let full = || {
-            let msg = format!("disk {subject} nearly full: {used_pct}% used");
-            disk_event(device, t, &subject, severity, "over", msg)
-                .with_field("used_pct", used_pct.to_string())
+            let mut msg = format!("disk {subject} nearly full: {used_pct}% used");
+            if let Some(at) = fullest {
+                msg = format!("{msg} (in {at})");
+            }
+            let e = disk_event(device, t, &subject, severity, "over", msg)
+                .with_field("used_pct", used_pct.to_string());
+            match fullest {
+                Some(at) => e.with_field("fullest", at),
+                None => e,
+            }
         };
         let clear_below = limit - DISK_CLEAR_MARGIN_PCT;
         if !l.over {
@@ -318,6 +345,33 @@ impl Conditions {
         }
     }
 
+    /// A figure for a mount that has no sample of its own in this round (a
+    /// ZFS dataset beside its pool): only for one already watched.
+    pub fn disk_if_known(
+        &mut self,
+        device: &str,
+        t: i64,
+        key: &str,
+        used_pct: f64,
+        limit: f64,
+        out: &mut Vec<Said>,
+    ) {
+        let Some(l) = self.disks.get(&kora_core::hash::id("mnt-", &[key])) else {
+            return;
+        };
+        let subject = l.subject.clone();
+        let d = DiskSample {
+            mount: &subject,
+            key,
+            used_pct,
+            read_only: false,
+            partial: false,
+            pool: false,
+            fullest: None,
+        };
+        self.disk(device, t, d, limit, out);
+    }
+
     /// Is another disk with this sent name reported as full?
     fn twin(&self, key: &str, subject: &str) -> bool {
         self.disks
@@ -325,14 +379,21 @@ impl Conditions {
             .any(|(k, l)| k != key && l.over && l.subject == subject)
     }
 
+    /// The round's list was cut short: a disk that is not in it may still
+    /// be mounted, so none counts as gone for it.
+    pub fn disk_list_was_cut(&mut self) {
+        self.list_cut = true;
+    }
+
     /// A new round of disk samples: a full disk that stopped appearing is
     /// no longer mounted, so it is over.
     fn new_disk_round(&mut self, device: &str, t: i64, out: &mut Vec<Said>) {
         let last = self.disk_round_ms;
         self.disk_round_ms = t;
+        let cut_short = std::mem::take(&mut self.list_cut);
         let mut gone = Vec::new();
         self.disks.retain(|_, l| {
-            if l.round_ms == last {
+            if l.round_ms == last || cut_short {
                 return true;
             }
             l.missed += 1;

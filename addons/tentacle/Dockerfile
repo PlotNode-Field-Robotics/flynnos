@@ -13,7 +13,8 @@
 # Debian 13's systemd 257 reads (FT-821 H3). Both images are pinned by digest
 # (multi-arch indexes: amd64 and arm64). No BUILD_FROM argument: a plain FROM
 # line is what Dependabot (docker, /addons/tentacle) can update.
-FROM docker.io/library/rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+# The tag is the workspace's Rust (rust-toolchain.toml); a test keeps it so.
+FROM docker.io/library/rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS build
 # build-base: `ring` (the device key and rustls) compiles a little C and assembly.
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /src

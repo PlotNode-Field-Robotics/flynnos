@@ -107,14 +107,30 @@ fn plain(s: &str) -> Result<&str, String> {
 }
 
 impl Github for GhCli {
+    /// Every page: the repository has other releases too, and the newest
+    /// Tentacle must not drop off the first one.
     fn release_tags(&self) -> Result<Vec<String>, String> {
-        let j = self.json(&["api", &format!("repos/{}/releases?per_page=50", self.repo)])?;
-        Ok(j.as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| r["draft"] == false && r["prerelease"] == false)
-            .filter_map(|r| r["tag_name"].as_str().map(str::to_owned))
-            .collect())
+        const PER_PAGE: usize = 100;
+        let mut tags = Vec::new();
+        for page in 1..=50 {
+            let j = self.json(&[
+                "api",
+                &format!(
+                    "repos/{}/releases?per_page={PER_PAGE}&page={page}",
+                    self.repo
+                ),
+            ])?;
+            let list = j.as_array().ok_or("the release list is not a list")?;
+            tags.extend(
+                list.iter()
+                    .filter(|r| r["draft"] == false && r["prerelease"] == false)
+                    .filter_map(|r| r["tag_name"].as_str().map(str::to_owned)),
+            );
+            if list.len() < PER_PAGE {
+                return Ok(tags);
+            }
+        }
+        Err("the release list does not end".into())
     }
 
     fn resolve_tag(&self, tag: &str) -> Result<String, String> {
@@ -671,6 +687,7 @@ impl Flynn for McpFlynn {
             answer,
             ours,
             subject,
+            closed: it["state"] == "closed",
         }))
     }
 
@@ -821,6 +838,37 @@ mod planned_tests {
         assert!(write_planned(&d, &window("DV-13", 90)).is_err(), "too long");
         assert!(write_planned(&d, &window("not a device", 10)).is_err());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// FT-1582: a release past the first page is seen.
+    #[test]
+    fn every_page_of_releases_is_read() {
+        let d = std::env::temp_dir().join(format!("fleet-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let entry = |t: &str| json!({"tag_name": t, "draft": false, "prerelease": false});
+        let first: Vec<Value> = (0..100).map(|i| entry(&format!("other-v{i}"))).collect();
+        std::fs::write(d.join("1"), Value::from(first).to_string()).unwrap();
+        std::fs::write(d.join("2"), json!([entry("tentacle-v0.3.51")]).to_string()).unwrap();
+        let gh = d.join("gh");
+        std::fs::write(
+            &gh,
+            format!("#!/bin/sh\ncat '{}'/\"${{2##*page=}}\"\n", d.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tags = GhCli::new(gh.to_str().unwrap(), "o/r", None)
+            .release_tags()
+            .unwrap();
+        assert_eq!(tags.len(), 101);
+        assert_eq!(tags.last().map(String::as_str), Some("tentacle-v0.3.51"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

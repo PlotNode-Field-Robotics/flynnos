@@ -84,9 +84,9 @@ pub const VERBS: &[&str] = &[
 /// A read-only check `verify:` can run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
-    /// The mount point is in /proc/self/mounts.
+    /// The mount point is in /proc/1/mounts.
     MountPresent(String),
-    /// The mount point is not in /proc/self/mounts.
+    /// The mount point is not in /proc/1/mounts.
     MountMissing(String),
     /// `systemctl is-active --quiet -- <unit>` exits 0.
     UnitActive(String),

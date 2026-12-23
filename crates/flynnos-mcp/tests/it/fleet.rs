@@ -347,6 +347,7 @@ struct Fx {
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
     q_subject: &'static str,
+    q_closed: bool,
 }
 impl Fx {
     fn new(nodes: Vec<Node>) -> Fx {
@@ -365,6 +366,7 @@ impl Fx {
             windows: vec![],
             answer: None,
             q_ours: true,
+            q_closed: false,
             q_subject: "HA Tentacle app 0.1.8? [0123456789abcdef0123456789abcdef]",
         }
     }
@@ -379,6 +381,10 @@ impl Fx {
         self.cmds(name).iter().any(|c| c.contains(what))
     }
 }
+
+/// What only a Linux rollback says: its refusal of a `tentacle.prev` that is
+/// not the version from before the install.
+const LINUX_ROLLBACK: &str = "echo 'tentacle.prev is not ";
 
 thread_local! {
     /// Planned work the updater said (FT-1367): device id, kind, minutes.
@@ -478,9 +484,13 @@ impl Flynn for Fx {
             answer: a,
             ours: self.q_ours,
             subject: self.q_subject.into(),
+            closed: self.q_closed,
         }))
     }
     fn retire_question(&mut self, _k: &str, id: &str, reason: &str) -> Result<(), String> {
+        if self.q_closed {
+            return Err("it is closed already".into());
+        }
         self.retired.push((id.into(), reason.into()));
         Ok(())
     }
@@ -620,7 +630,9 @@ impl Fx {
             }
             return ok(saved);
         }
-        if cmd.contains("tentacle.prev /usr/local/bin/tentacle") || cmd.contains("kickstart -k") {
+        // a rollback: the Linux one by its guard, the Mac one by launchd. The
+        // guard is what is matched, so a rollback without it is not one.
+        if cmd.contains(LINUX_ROLLBACK) || cmd.contains("kickstart -k") {
             let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
             let want = cmd
                 .split("= 'tentacle ")
@@ -993,7 +1005,7 @@ fn a_broken_canary_is_rolled_back_ticketed_and_stops_the_rollout() {
     );
     assert!(r.halted);
     assert!(
-        fx.touched("ARCADE", "tentacle.prev /usr/local/bin/tentacle"),
+        fx.touched("ARCADE", LINUX_ROLLBACK),
         "restored tentacle.prev"
     );
     assert_eq!(*fx.nodes[1].now.borrow(), OLD);
@@ -1842,6 +1854,25 @@ fn only_the_updaters_own_unanswered_question_is_retired() {
     assert!(fx.retired.is_empty(), "an unrelated question was touched");
 }
 
+/// FT-1612: somebody closed it without an answer. Nothing is left to retire,
+/// so the kept id goes, and the heartbeat alone speaks for the app again.
+#[test]
+fn a_leftover_question_closed_without_an_answer_is_forgotten() {
+    let mut fx = with_ha();
+    fx.answer = Some(None);
+    fx.q_closed = true;
+    fx.nodes[1].hb_tentacle = "0.3.22";
+    let (cfg, st, clk) = setup("ha-closed-ask");
+    st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(st.ha_ask("DV-9", "0.1.8").is_none());
+    assert!(fx.retired.is_empty());
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.done(), 2, "{}", r.line());
+    assert!(fx.log.is_empty(), "{:?}", fx.log);
+}
+
 #[test]
 fn an_approve_on_a_lookalike_question_changes_nothing() {
     // there is no approval step any more: an item that says approve does not
@@ -2161,7 +2192,7 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
 // ---- review fixes: rollback only when it is safe ----
 
 fn rolled_back(fx: &Fx, name: &str) -> bool {
-    fx.touched(name, "tentacle.prev /usr/local/bin/tentacle")
+    fx.touched(name, LINUX_ROLLBACK)
 }
 
 #[test]
@@ -4909,4 +4940,58 @@ fn a_mac_download_ticket_that_failed_to_file_is_filed_later() {
         run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
         assert_eq!(fx.tickets.len(), filed, "run {run}");
     }
+}
+
+/// FT-1582: a record of an unfinished install that cannot be read is not
+/// "no record": nothing is installed over it.
+#[test]
+fn an_unreadable_pending_record_stops_only_its_device() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("unreadable-record");
+    let state_dir = cfg.work_dir.parent().unwrap().join("state");
+    let record = state_dir.join("installing-DV-5");
+    std::fs::write(&record, "0.3").unwrap();
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(r.refused.is_none(), "{}", r.line());
+        assert!(
+            matches!(out(&r, "NUC"), Outcome::Waiting(_)),
+            "{}",
+            r.line()
+        );
+        assert!(matches!(
+            out(&r, "SAW"),
+            Outcome::Updated(_) | Outcome::Current
+        ));
+    }
+    assert!(fx.cmds("NUC").is_empty(), "not touched");
+    assert_eq!(fx.tickets.len(), 1, "{:?}", fx.tickets);
+    assert!(
+        fx.tickets[0].1.contains("delete installing-DV-5"),
+        "{:?}",
+        fx.tickets
+    );
+    assert!(fx.tickets[0].1.contains("other devices are updated"));
+    // gone, then unreadable again: a new ticket
+    std::fs::remove_file(&record).unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    std::fs::write(&record, "0.3").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.tickets.len(), 2, "{:?}", fx.tickets);
+}
+
+#[test]
+fn an_unreadable_record_on_the_canary_stops_the_rollout_and_says_so() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("unreadable-canary");
+    let state_dir = cfg.work_dir.parent().unwrap().join("state");
+    std::fs::write(state_dir.join("installing-DV-1"), "0.3").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(r.refused.is_some(), "{}", r.line());
+    assert!(fx.log.is_empty(), "no device was touched: {:?}", fx.log);
+    assert!(
+        fx.tickets[0].1.contains("no device is updated"),
+        "{:?}",
+        fx.tickets
+    );
 }

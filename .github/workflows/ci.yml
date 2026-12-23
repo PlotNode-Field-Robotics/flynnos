@@ -584,6 +584,36 @@ jobs:
           done
           bash -e "$s"
 
+  # FT-1572: a mount sent through tentacle-act's socket must be on the machine.
+  # The runner is a throwaway VM with systemd as PID 1, so the shipped units
+  # are installed on it and the mount is checked in /proc/1/mountinfo. The test
+  # binary runs under sudo; the key and the tmpfs are made in the run.
+  # aarch64, as the pre-merge test leg is (FT-1616): ARCADE is aarch64.
+  act-vm:
+    needs: rust-changes
+    if: ${{ needs.rust-changes.outputs.rust == 'true' && github.event_name != 'push' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-test
+          save-if: false
+      - name: Mount through the socket and look from the host
+        env:
+          TENTACLE_ACT_VM: "1"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: |
+          set -o pipefail
+          cargo test -p tentacle-act --locked --test vm -- --ignored --nocapture | tee "$RUNNER_TEMP/act-vm.log"
+          # it must have run, not been filtered out
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/act-vm.log"
+
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
   # skipped: the web jobs when web-changes says nothing web changed or on a push
@@ -592,7 +622,8 @@ jobs:
   # documentation changed, warm-cache on anything but a push to main, and
   # firetv when firetv-changes says the TV app did not change or on a push to
   # main, and updater-test when updater-changes says nothing of the updater
-  # changed or on a push to main.
+  # changed or on a push to main. act-vm is skipped as the Linux test legs are,
+  # and on a push to main.
   # A job cancelled with nothing failed (a newer push replaced the run, someone
   # cancelled it, a runner queue timeout or a job timeout-minutes) is reported
   # as "cancelled, nothing failed" (a notice and a step summary line); the check
@@ -600,7 +631,7 @@ jobs:
   # cancelled run (FT-1788): GitHub lets a skipped required check merge.
   ci:
     if: always()
-    needs: [clippy, checks, test, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv, updater-changes, updater-test]
+    needs: [clippy, checks, test, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv, updater-changes, updater-test, act-vm]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -617,6 +648,7 @@ jobs:
               ($k == "web" and ($web == "false" or $ev == "push"))
               or ($k == "firetv" and ($firetv == "false" or $ev == "push"))
               or ($k == "updater-test" and ($updater == "false" or $ev == "push"))
+              or ($k == "act-vm" and ($rust == "false" or $ev == "push"))
               or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "warm-cache" and $ev != "push");

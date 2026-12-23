@@ -34,7 +34,7 @@ pub trait Runner {
     fn path_exists(&mut self, path: &str) -> bool;
     /// Wait.
     fn sleep(&mut self, d: Duration);
-    /// The text of /proc/self/mounts.
+    /// The text of /proc/1/mounts.
     fn mounts(&mut self) -> Result<String, String>;
 }
 
@@ -131,12 +131,13 @@ impl Runner for SystemRunner {
     }
 
     fn mounts(&mut self) -> Result<String, String> {
-        std::fs::read_to_string("/proc/self/mounts")
+        // the machine's mounts (PID 1's), not whatever this process sees
+        std::fs::read_to_string("/proc/1/mounts")
             .map_err(|e| format!("cannot read mounts: {}", e.kind()))
     }
 }
 
-/// Undo the octal escapes in /proc/self/mounts (`\040` is a space).
+/// Undo the octal escapes in a mounts file (`\040` is a space).
 pub fn unescape_mount(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());

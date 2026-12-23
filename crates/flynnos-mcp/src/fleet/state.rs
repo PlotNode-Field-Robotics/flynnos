@@ -3,6 +3,7 @@
 
 use super::release::Version;
 use super::script;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// An install that was started on a device.
@@ -41,6 +42,44 @@ pub struct State {
     dir: PathBuf,
 }
 
+/// Replace a state file in one step: a temporary file beside it, synced,
+/// renamed over it, and the folder synced. A crash leaves the old text or the
+/// new, never part of one. The temporary name starts with a dot, so no list
+/// of records by prefix takes it for one.
+fn put(file: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        name.to_string_lossy()
+    ));
+    let done = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(text.as_ref())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, file))
+        .and_then(|()| std::fs::File::open(dir)?.sync_all());
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Whether anything at all is at this path (also when that cannot be told).
+fn there(file: &Path) -> bool {
+    !std::fs::symlink_metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The text of a halt file. One that is there and cannot be read halts too.
+fn halt_text(file: &Path) -> Option<String> {
+    there(file).then(|| {
+        std::fs::read_to_string(file).unwrap_or_else(|_| "the halt file cannot be read".into())
+    })
+}
+
 /// The reason a hold file gives. Only a plain file is read: a FIFO or a
 /// device there would hang the run. Anything else gives no text (the caller
 /// still holds).
@@ -68,21 +107,21 @@ impl State {
     /// A halted version is never tried again by itself (the next release is).
     /// Delete the file `halted-<version>` to try it again.
     pub fn halted(&self, v: Version) -> Option<String> {
-        std::fs::read_to_string(self.file("halted", v)).ok()
+        halt_text(&self.file("halted", v))
     }
 
     pub fn halt(&self, v: Version, why: &str) -> Result<(), String> {
-        std::fs::write(self.file("halted", v), why).map_err(|e| format!("halt file: {e}"))
+        put(&self.file("halted", v), why).map_err(|e| format!("halt file: {e}"))
     }
 
     /// The Macs only are halted on this version (a Mac failed it). The Linux
     /// devices are not: only `halted-<version>` stops everyone.
     pub fn halted_mac(&self, v: Version) -> Option<String> {
-        std::fs::read_to_string(self.file("halted-mac", v)).ok()
+        halt_text(&self.file("halted-mac", v))
     }
 
     pub fn halt_mac(&self, v: Version, why: &str) -> Result<(), String> {
-        std::fs::write(self.file("halted-mac", v), why).map_err(|e| format!("halt file: {e}"))
+        put(&self.file("halted-mac", v), why).map_err(|e| format!("halt file: {e}"))
     }
 
     /// The standing Mac hold (FT-1446): while the file `hold-mac` exists, no
@@ -165,13 +204,11 @@ impl State {
         let hold = self.dir.join(MAC_HOLD);
         if std::fs::symlink_metadata(&hold).is_err()
             && let Some(t) = self.migration_candidate()
+            && put(&hold, t).is_err()
         {
-            let tmp = self.dir.join("hold-mac.tmp");
-            if std::fs::write(&tmp, t).is_err() || std::fs::rename(&tmp, &hold).is_err() {
-                return; // try again next run: never lose the hold
-            }
+            return; // try again next run: never lose the hold
         }
-        let _ = std::fs::write(marker, "done");
+        let _ = put(&marker, "done");
     }
 
     /// Count one more time that a failure that may never fix itself happened
@@ -185,7 +222,7 @@ impl State {
             .and_then(|t| t.trim().parse::<u32>().ok())
             .unwrap_or(0)
             + 1;
-        let _ = std::fs::write(f, n.to_string());
+        let _ = put(&f, n.to_string());
         n
     }
 
@@ -209,12 +246,11 @@ impl State {
     /// (it was settled while GitHub could not be asked). Applied and cleared
     /// by the next run that knows the version.
     pub fn halt_pending(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join("halt-pending")).ok()
+        halt_text(&self.dir.join("halt-pending"))
     }
 
     pub fn set_halt_pending(&self, why: &str) -> Result<(), String> {
-        std::fs::write(self.dir.join("halt-pending"), why)
-            .map_err(|e| format!("halt-pending file: {e}"))
+        put(&self.dir.join("halt-pending"), why).map_err(|e| format!("halt-pending file: {e}"))
     }
 
     pub fn clear_halt_pending(&self) {
@@ -227,7 +263,7 @@ impl State {
     }
 
     pub fn set_recorded(&self, v: Version, key: &str) -> Result<(), String> {
-        std::fs::write(self.file("recorded", v), key).map_err(|e| format!("record file: {e}"))
+        put(&self.file("recorded", v), key).map_err(|e| format!("record file: {e}"))
     }
 
     /// Have the tickets of the PRs this release carries been told?
@@ -236,7 +272,7 @@ impl State {
     }
 
     pub fn set_commented(&self, v: Version) -> Result<(), String> {
-        std::fs::write(self.file("commented", v), "").map_err(|e| format!("comment file: {e}"))
+        put(&self.file("commented", v), "").map_err(|e| format!("comment file: {e}"))
     }
 
     /// A device is "install started": the install may have replaced the
@@ -254,8 +290,7 @@ impl State {
             None if p.pikvm => "pikvm".into(),
             None => "linux".into(),
         };
-        std::fs::write(f, format!("{} {} {kind}", p.target, p.prev))
-            .map_err(|e| format!("pending file: {e}"))
+        put(&f, format!("{} {} {kind}", p.target, p.prev)).map_err(|e| format!("pending file: {e}"))
     }
 
     pub fn pending(&self, dev: &str) -> Option<Pending> {
@@ -282,6 +317,12 @@ impl State {
             mac: kind == "mac",
             generation,
         })
+    }
+
+    /// Is an install recorded as started on this device? Also true for a
+    /// record that cannot be read: that is not "none".
+    pub fn has_pending(&self, dev: &str) -> bool {
+        self.dev_file("installing", dev).is_ok_and(|f| there(&f))
     }
 
     pub fn clear_pending(&self, dev: &str) {
@@ -351,7 +392,7 @@ impl State {
             })
             .unwrap_or(0)
             + 1;
-        let _ = std::fs::write(f, format!("{v} {n}"));
+        let _ = put(&f, format!("{v} {n}"));
         n
     }
 
@@ -371,7 +412,7 @@ impl State {
         if self.had(dev) != Some(v)
             && let Ok(f) = self.dev_file("had", dev)
         {
-            let _ = std::fs::write(f, v.to_string());
+            let _ = put(&f, v.to_string());
         }
     }
 
@@ -387,7 +428,7 @@ impl State {
         {
             return t;
         }
-        let _ = std::fs::write(f, now_ms.to_string());
+        let _ = put(&f, now_ms.to_string());
         now_ms
     }
 
@@ -407,7 +448,7 @@ impl State {
             .and_then(|t| t.trim().parse::<u32>().ok())
             .unwrap_or(0)
             + 1;
-        let _ = std::fs::write(f, n.to_string());
+        let _ = put(&f, n.to_string());
         n
     }
 
@@ -431,7 +472,24 @@ impl State {
 
     pub fn set_told(&self, key: &str) {
         if let Ok(f) = self.dev_file("told", key) {
-            let _ = std::fs::write(f, "");
+            let _ = put(&f, "");
+        }
+    }
+
+    /// Forget that a record could not be read, once it reads again or is
+    /// gone, so that the next time is ticketed too.
+    pub fn forget_readable_records(&self) {
+        for key in self.ids("told-unreadable-") {
+            let over = if let Some(id) = key.strip_prefix("installing-") {
+                !self.has_pending(id) || self.pending(id).is_some()
+            } else if let Some(id) = key.strip_prefix("ha-pending-") {
+                !self.has_ha_pending(id) || self.ha_pending(id).is_some()
+            } else {
+                false
+            };
+            if over && let Ok(f) = self.dev_file("told", &format!("unreadable-{key}")) {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
 
@@ -444,7 +502,7 @@ impl State {
 
     pub fn set_behind_told(&self, dev: &str, kind: &str, line: &str) {
         if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{kind}-{line}")) {
-            let _ = std::fs::write(f, "");
+            let _ = put(&f, "");
         }
     }
 
@@ -472,7 +530,7 @@ impl State {
         if self.kind(dev).as_deref() != Some(kind)
             && let Ok(f) = self.dev_file("kind", dev)
         {
-            let _ = std::fs::write(f, kind);
+            let _ = put(&f, kind);
         }
     }
 
@@ -496,7 +554,7 @@ impl State {
 
     pub fn set_ha_ask(&self, dev: &str, latest: &str, id: &str) -> Result<(), String> {
         let f = self.dev_file("ha-ask", &format!("{dev}-{latest}"))?;
-        std::fs::write(f, id).map_err(|e| format!("ask file: {e}"))
+        put(&f, id).map_err(|e| format!("ask file: {e}"))
     }
 
     /// Every kept question id of a device: (app version, item id).
@@ -533,7 +591,7 @@ impl State {
 
     pub fn set_ha_bad(&self, dev: &str, version: &str, why: &str) -> Result<(), String> {
         let f = self.dev_file("ha-bad", &format!("{dev}-{version}"))?;
-        std::fs::write(f, why).map_err(|e| format!("bad-version file: {e}"))
+        put(&f, why).map_err(|e| format!("bad-version file: {e}"))
     }
 
     /// The backups this updater made on a device, newest first. A line that
@@ -566,9 +624,7 @@ impl State {
             .iter()
             .map(|b| format!("{}\t{}\t{}\n", b.slug, b.at_ms, b.name))
             .collect();
-        let tmp = f.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("backup record: {e}"))?;
-        std::fs::rename(&tmp, &f).map_err(|e| format!("backup record: {e}"))
+        put(&f, text).map_err(|e| format!("backup record: {e}"))
     }
 
     /// Remember a backup this updater made.
@@ -615,8 +671,8 @@ impl State {
 
     pub fn set_ha_attempt(&self, dev: &str, latest: &str, a: &HaAttempt) -> Result<(), String> {
         let f = self.dev_file("ha-attempt", &format!("{dev}-{latest}"))?;
-        std::fs::write(
-            f,
+        put(
+            &f,
             format!(
                 "{}\n{}\n{}\n{}\n{}\n",
                 a.nonce, a.attempts, a.last_ms, a.starts, a.start_ms
@@ -642,8 +698,7 @@ impl State {
             })
             .unwrap_or((now_ms, 0u32));
         let runs = runs + 1;
-        std::fs::write(&f, format!("{cause}\n{first}\n{runs}\n"))
-            .map_err(|e| format!("wait file: {e}"))?;
+        put(&f, format!("{cause}\n{first}\n{runs}\n")).map_err(|e| format!("wait file: {e}"))?;
         Ok((first, runs))
     }
 
@@ -735,9 +790,12 @@ impl State {
             why,
             p.hb_before.as_deref().unwrap_or("-"),
         );
-        let tmp = f.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("pending marker: {e}"))?;
-        std::fs::rename(&tmp, &f).map_err(|e| format!("pending marker: {e}"))
+        put(&f, text).map_err(|e| format!("pending marker: {e}"))
+    }
+
+    /// Like [`State::has_pending`], for the app update.
+    pub fn has_ha_pending(&self, dev: &str) -> bool {
+        self.dev_file("ha-pending", dev).is_ok_and(|f| there(&f))
     }
 
     pub fn clear_ha_pending(&self, dev: &str) {
@@ -821,6 +879,43 @@ pub struct HaBackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_not_none_and_a_write_replaces_the_file() {
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("fleet-state-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let s = State::open(&d).unwrap();
+        let v = Version(0, 3, 22);
+        // cut off in the middle of the old kind of write: an empty file
+        std::fs::write(d.join("installing-DV-9"), "").unwrap();
+        std::fs::write(d.join("ha-pending-DV-9"), "").unwrap();
+        assert!(s.pending("DV-9").is_none() && s.has_pending("DV-9"));
+        assert!(s.has_ha_pending("DV-9"));
+        assert!(!s.has_pending("DV-7") && !s.has_ha_pending("DV-7"));
+        // a halt file that cannot be read halts
+        std::fs::create_dir(d.join("halted-0.3.22")).unwrap();
+        std::fs::write(d.join("halted-mac-0.3.22"), [0xff, 0xfe]).unwrap();
+        assert!(s.halted(v).is_some() && s.halted_mac(v).is_some());
+        assert!(s.halted(Version(0, 3, 23)).is_none());
+        // a new file is renamed over the old one, never rewritten in place
+        let f = d.join("recorded-0.3.22");
+        s.set_recorded(v, "one").unwrap();
+        let first = std::fs::File::open(&f).unwrap();
+        s.set_recorded(v, "two").unwrap();
+        assert_ne!(
+            first.metadata().unwrap().ino(),
+            std::fs::metadata(&f).unwrap().ino()
+        );
+        assert_eq!(std::io::read_to_string(first).unwrap(), "one");
+        assert_eq!(s.recorded(v).as_deref(), Some("two"));
+        let left = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-"));
+        assert!(!left);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn files_round_trip() {

@@ -36,13 +36,19 @@
 # writes the device key once with `tentacle keygen --out
 # /etc/tentacle/device.key` if there is none (owner tentacle, mode 0600).
 #
-# It never installs or enables tentacle-act, and never touches kvmd.
+# Every file is replaced in one step (a copy beside it, synced, then `mv`),
+# the programs last, so a power cut leaves a whole old or new file, and the
+# Tentacle's version moves only when the rest is in place. The files it
+# replaces are kept as FILE.prev.
+#
+# It never installs or enables tentacle-act (one that is already installed is
+# updated with the rest), and never touches kvmd.
 # Needs: bash, sha256sum, tar, systemctl, and (without --tarball) curl and gh
 # signed in.
 set -euo pipefail
 
 # Pinned: equal to crates/tentacle/Cargo.toml's version (a test checks it).
-VERSION=0.3.50
+VERSION=0.3.51
 REPO=PlotNode-Field-Robotics/flynnos
 WORKFLOW=.github/workflows/tentacle-release.yml
 
@@ -50,6 +56,10 @@ PREFIX=/usr/local/bin
 ETC=/etc/tentacle
 UNIT_DIR=/etc/systemd/system
 KEY=$ETC/device.key
+ACT=/usr/libexec/tentacle-act
+# Holds the version being installed, from the first unit replaced until the
+# programs are: the .prev units of an install that did not finish are kept.
+UNFINISHED=$ETC/install-unfinished
 
 usage() {
   echo "usage: sudo bash install.sh [--pikvm] [--config FILE] [--kora-pub FILE] [--version V]" >&2
@@ -158,9 +168,34 @@ for c in $needs; do
   command -v "$c" > /dev/null || die "needs $c"
 done
 
+# put MODE SRC DEST [install options]: replace DEST in one step.
+put() {
+  pending_new+=("$3.new")
+  install -m "$1" "${@:4}" "$2" "$3.new"
+  sync "$3.new"
+  mv -f "$3.new" "$3"
+  sync "$(dirname "$3")"
+  # SELinux: the label the path should have, where there is such a thing.
+  if command -v restorecon > /dev/null 2>&1; then
+    restorecon "$3" || true
+  fi
+}
+
+# keep MODE FILE: FILE.prev becomes FILE, or goes when there is no FILE.
+keep() {
+  if [ -f "$2" ]; then
+    put "$1" "$2" "$2.prev"
+  else
+    rm -f "$2.prev"
+  fi
+}
+
 work=$(mktemp -d)
+# The .new files this run has not moved into place yet.
+pending_new=()
 cleanup() {
   rm -rf "$work"
+  [ "${#pending_new[@]}" -eq 0 ] || rm -f "${pending_new[@]}" 2>/dev/null || true
 }
 trap cleanup EXIT
 # A signal exits through the EXIT trap too (on a PiKVM that runs ro).
@@ -221,21 +256,35 @@ fi
 if [ "$pikvm" -eq 1 ]; then
   ro_at_exit() {
     local rc=$?
+    # first: the .new files are on the root that ro closes
+    cleanup || true
     ro || echo "install.sh: ro failed; run ro by hand" >&2
-    cleanup
     exit "$rc"
   }
   trap ro_at_exit EXIT
   rw
 fi
 
-install -m 0755 "$bin" "$PREFIX/tentacle"
-install -m 0644 "$unit_src" "$UNIT_DIR/tentacle.service"
+# What is about to be replaced is kept, when it is another version.
+if [ -x "$PREFIX/tentacle" ]; then
+  have=$("$PREFIX/tentacle" --version 2>/dev/null | head -n 1) || have=""
+  if [ "$have" != "tentacle $VERSION" ]; then
+    keep 0755 "$PREFIX/tentacle"
+    # act and the units go in before the program: after an install that did
+    # not finish they are not the running version's
+    if [ ! -f "$UNFINISHED" ] || [ "$have" = "tentacle $(cat "$UNFINISHED")" ]; then
+      keep 0755 "$ACT"
+      for x in tentacle.service tentacle.service.d/pikvm.conf tentacle-act@.service tentacle-act.socket; do
+        keep 0644 "$UNIT_DIR/$x"
+      done
+    fi
+  fi
+fi
+
+# Before the user is made: systemd-sysusers reads it.
 if [ "$pikvm" -eq 1 ]; then
-  install -d -m 0755 "$UNIT_DIR/tentacle.service.d"
-  install -m 0644 "$dropin_src" "$UNIT_DIR/tentacle.service.d/pikvm.conf"
   install -d -m 0755 /etc/sysusers.d
-  install -m 0644 "$sysusers_src" /etc/sysusers.d/tentacle.conf
+  put 0644 "$sysusers_src" /etc/sysusers.d/tentacle.conf
 fi
 
 # FT-1377: a hand-made SMART drop-in left 0600 makes systemd warn "marked
@@ -261,14 +310,14 @@ install -d -m 0755 "$ETC"
 if [ -e "$ETC/tentacle.toml" ]; then
   echo "Kept the existing $ETC/tentacle.toml"
 else
-  install -m 0640 -o root -g tentacle "$config_src" "$ETC/tentacle.toml"
+  put 0640 "$config_src" "$ETC/tentacle.toml" -o root -g tentacle
   echo "Installed $ETC/tentacle.toml from $(basename "$config_src")"
 fi
 if [ -n "$kora_pub_src" ]; then
   if [ -e "$ETC/kora.pub" ]; then
     echo "Kept the existing $ETC/kora.pub"
   else
-    install -m 0644 "$kora_pub_src" "$ETC/kora.pub"
+    put 0644 "$kora_pub_src" "$ETC/kora.pub"
   fi
 fi
 
@@ -277,15 +326,32 @@ if [ "$pikvm" -eq 1 ]; then
   if [ -e "$KEY" ]; then
     echo "Kept the existing device key $KEY"
   else
-    "$PREFIX/tentacle" keygen --out "$KEY"
+    "$bin" keygen --out "$KEY"
   fi
   chown tentacle:tentacle "$KEY"
   chmod 0600 "$KEY"
 fi
 
+# ---- The units, then the programs. ----
+# The config the service will run with must pass before anything changes.
+"$bin" check-config --config "$ETC/tentacle.toml"
+printf '%s\n' "$VERSION" > "$UNFINISHED"
+sync "$UNFINISHED"
+put 0644 "$unit_src" "$UNIT_DIR/tentacle.service"
+if [ "$pikvm" -eq 1 ]; then
+  install -d -m 0755 "$UNIT_DIR/tentacle.service.d"
+  put 0644 "$dropin_src" "$UNIT_DIR/tentacle.service.d/pikvm.conf"
+fi
+# tentacle-act only where someone installed it; nothing is enabled or started.
+for x in tentacle-act@.service tentacle-act.socket; do
+  [ ! -f "$UNIT_DIR/$x" ] || put 0644 "$here/$x" "$UNIT_DIR/$x"
+done
+[ ! -f "$ACT" ] || put 0755 "$act_bin" "$ACT"
+# Last: from here `tentacle --version` says the new version.
+put 0755 "$bin" "$PREFIX/tentacle"
+rm -f "$UNFINISHED"
+
 # ---- 5. Enable (not start). ----
-# The config the service will run with must pass before any restart.
-"$PREFIX/tentacle" check-config --config "$ETC/tentacle.toml"
 systemctl daemon-reload
 systemctl enable tentacle.service
 # FT-1356: tell the running Tentacle an update is going on (unix seconds).
