@@ -215,14 +215,18 @@ for minutes and slowed every collector down (FT-1768). The PiKVM drop-in keeps i
 - **Full disk, or a spool that cannot be written.** Reading the logs pauses:
   what could not be spooled waits in memory (at most 512 items), the journal
   and unified-log positions stay where they are, and the spool is tried once a
-  second. The log says so, and an event says how long it lasted. A restart in
-  the meantime reads those lines again. Events from other collectors that do
+  second. The log says so, the heartbeat names `spool` as failing (a stall
+  after 10 minutes), and an event says how long it lasted. A restart in the
+  meantime reads those lines again. The catch-up afterwards is still cut by
+  each collector's per-minute budget: that is flood protection, and what is
+  over it is dropped and counted. Events from other collectors that do
   not fit their queue meanwhile are dropped and counted. A batch is not sent
   while its id cannot be recorded in the spool, so Kora may hear nothing.
 - **Positions** are saved only after the spool is synced to disk, at most 5 s
-  behind, so a power cut repeats a few lines and skips none.
-- **A damaged spool** loses the damaged lines only. A file that cannot be read
-  to its end is kept beside the new one as `spool.jsonl.damaged`.
+  behind, so a power cut repeats a few lines rather than passing any.
+- **The queue** to the pipeline holds at most about 8 MB of events.
+- **A damaged spool** loses the damaged lines only. The file as it was is
+  kept for 30 days as `spool.jsonl.damaged`, and an event says so.
 - **A collector or the push thread that panics** is started again, and an
   event says so.
 

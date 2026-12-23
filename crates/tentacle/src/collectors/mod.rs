@@ -31,7 +31,7 @@ pub mod udev;
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,6 +64,18 @@ pub struct Raw {
     pub event: Event,
     /// The stream position after this event.
     pub cursor: Option<Cursor>,
+}
+
+/// Most bytes of events waiting in the queue to the pipeline, all
+/// collectors together: the slots alone would let 16 KB lines pile up past a
+/// small device's memory limit.
+pub const QUEUE_MAX_BYTES: usize = 8 << 20;
+
+/// About what one queued event takes.
+pub fn event_bytes(e: &Event) -> usize {
+    let fields: usize = e.fields.iter().map(|(k, v)| k.len() + v.len() + 64).sum();
+    let ids = e.unit.as_ref().map_or(0, String::len) + e.container.as_ref().map_or(0, String::len);
+    256 + e.message.len() + fields + ids
 }
 
 /// The collector states every heartbeat carries.
@@ -120,6 +132,8 @@ pub struct Sink {
     worked: AtomicBool,
     /// Events handed to the pipeline since the start.
     sent: u64,
+    /// Bytes waiting in the queue, shared by every sink of one queue.
+    queued: Arc<AtomicUsize>,
     /// An event with a position to keep was not handed over (the Tentacle
     /// was stopping): no later one may be, or the position would pass it.
     lost_place: bool,
@@ -146,8 +160,15 @@ impl Sink {
             queue_full,
             worked: AtomicBool::new(false),
             sent: 0,
+            queued: Arc::default(),
             lost_place: false,
         }
+    }
+
+    /// Count this sink's queued bytes together with the other sinks'. Whoever
+    /// takes an event off the queue subtracts its [`event_bytes`].
+    pub fn share_queue(&mut self, queued: Arc<AtomicUsize>) {
+        self.queued = queued;
     }
 
     /// Events handed to the pipeline since the start.
@@ -231,8 +252,20 @@ impl Sink {
             event,
             cursor,
         };
+        let size = event_bytes(&raw.event);
         loop {
-            match self.tx.try_send(raw) {
+            // Counted before it is sent, so the taker cannot subtract first.
+            // An empty queue takes any one event.
+            let before = self.queued.fetch_add(size, Ordering::Relaxed);
+            let tried = if before > 0 && before + size > QUEUE_MAX_BYTES {
+                Err(TrySendError::Full(raw))
+            } else {
+                self.tx.try_send(raw)
+            };
+            if tried.is_err() {
+                self.queued.fetch_sub(size, Ordering::Relaxed);
+            }
+            match tried {
                 Ok(()) => {
                     self.sent += 1;
                     self.worked.store(true, Ordering::Relaxed);

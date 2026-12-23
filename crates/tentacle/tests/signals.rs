@@ -299,7 +299,20 @@ fn signals() -> Vec<Signal> {
             "gateway probe failed: no answer",
             Ignored("no playbook yet: it is counted in the unexplained digest"),
         ),
-        // the agent's own trouble (FT-1577, FT-1582)
+        // the agent's own trouble (FT-1577, FT-1578, FT-1582)
+        s(
+            App,
+            Warning,
+            "the spool file was damaged: 1 lines were skipped; a copy is kept as spool.jsonl.damaged for 30 days",
+            Ignored("nothing to do on the device; the copy is there to look at"),
+        ),
+        s(
+            App,
+            Error,
+            "collector spool stalled: cannot be written",
+            Playbook("collector_stalled"),
+        )
+        .with(&[("component", "tentacle"), ("collector", "spool")]),
         s(
             App,
             Warning,
@@ -488,7 +501,7 @@ fn docker_signals() -> Vec<Signal> {
 /// not events of their own: reading a log line's level, ordering, tests of
 /// a level.)
 const LEVELS: &[(&str, usize)] = &[
-    ("agent.rs", 11),
+    ("agent.rs", 12),
     ("collectors/apps.rs", 3),
     ("collectors/docker.rs", 4),
     ("collectors/journal.rs", 14),

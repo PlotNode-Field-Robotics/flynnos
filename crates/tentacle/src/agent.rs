@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use kora_core::wire::{CollectorState, HEARTBEAT_V, Mode, Urgency};
 use kora_core::{DependencyMap, Event, Heartbeat, Severity, Source};
@@ -289,6 +289,27 @@ impl Sinks {
 
 fn self_event(device: &str, sev: Severity, msg: String) -> Event {
     Event::new(device, Source::App, now_ms(), sev, msg).with_field("component", "tentacle")
+}
+
+/// Says, without quoting any of it, that the spool file was damaged when it
+/// was read at the start (FT-1578).
+fn damage_event(device: &str, sinks: &Sinks) -> Option<Event> {
+    let Sinks::Live { spool, .. } = sinks else {
+        return None;
+    };
+    let damage = spool.lock().ok()?.damage()?;
+    let what = if damage.unread {
+        "it could not be read to its end".to_string()
+    } else {
+        format!("{} lines were skipped", damage.lines)
+    };
+    let kept = if damage.kept {
+        "a copy is kept as spool.jsonl.damaged for 30 days"
+    } else {
+        "no copy could be kept"
+    };
+    let msg = format!("the spool file was damaged: {what}; {kept}");
+    Some(self_event(device, Severity::Warning, msg))
 }
 
 fn read_cursors(dir: &Path) -> (Option<String>, Option<(String, u64)>) {
@@ -933,6 +954,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let (tx, rx) = sync_channel::<Raw>(4096);
     let queue_full = Arc::new(AtomicU64::new(0));
+    let queued = Arc::new(AtomicUsize::new(0));
     let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units, facts);
     let mut names = Vec::new();
     let mut held = Vec::new();
@@ -942,7 +964,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         oslog = oslog.or_else(|| c.positions());
         let name = c.name();
         names.push(name);
-        let sink = Sink::new(
+        let mut sink = Sink::new(
             name,
             &cfg.device,
             budget,
@@ -951,6 +973,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             Arc::clone(&states),
             Arc::clone(&queue_full),
         );
+        sink.share_queue(Arc::clone(&queued));
         sink.set_ok();
         collectors::spawn(c, sink).map_err(|e| format!("collector {name}: {}", e.kind()))?;
     }
@@ -985,6 +1008,11 @@ pub fn run(opts: Options) -> Result<(), String> {
     ) {
         sinks.put(&o);
     }
+    if let Some(e) = damage_event(&cfg.device, &sinks) {
+        for o in pipeline.process(e, now_ms()) {
+            sinks.put(&o);
+        }
+    }
 
     let mut lp = Loop {
         device: cfg.device.clone(),
@@ -1010,7 +1038,9 @@ pub fn run(opts: Options) -> Result<(), String> {
         stuck_since: None,
         stuck_edge: Edge::default(),
         last_retry_ms: 0,
+        queued,
     };
+    let mut pruned_ms = now_ms();
     let proc_root = cfg.proc_root.clone();
     while !stop.load(Ordering::Relaxed) {
         if sinks.stuck() > 0 {
@@ -1023,7 +1053,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         }
         let now = now_ms();
         for o in lp
-            .watch_spool(&mut sinks, now)
+            .watch_spool(&mut sinks, &states, now)
             .into_iter()
             .flat_map(|e| pipeline.process(e, now))
         {
@@ -1075,6 +1105,10 @@ pub fn run(opts: Options) -> Result<(), String> {
                 "{} events in, {} would-haves, spool {depth}",
                 pipeline.stats.events_in, pipeline.stats.would_haves
             ));
+        }
+        if !out_mode && due(now, pruned_ms, 24 * 3_600_000) {
+            crate::spool::prune_damaged(&state_dir.join("spool"), SystemTime::now());
+            pruned_ms = now;
         }
         if !out_mode && lp.positions_waiting() && due(now, lp.last_cursor_save_ms, 5000) {
             lp.checkpoint(&state_dir, &mut sinks);
@@ -1164,10 +1198,18 @@ struct Loop {
     stuck_since: Option<i64>,
     stuck_edge: Edge,
     last_retry_ms: i64,
+    /// Bytes waiting in the queue from the collectors.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Loop {
     fn take(&mut self, raw: Raw, pipeline: &mut Pipeline, sinks: &mut Sinks) {
+        let size = collectors::event_bytes(&raw.event);
+        let _ = self
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+                Some(q.saturating_sub(size))
+            });
         if raw.collector == "oslog" {
             self.oslog_handled += 1;
         }
@@ -1207,8 +1249,19 @@ impl Loop {
     }
 
     /// Try a spool that could not be written again, and say when it began
-    /// and ended.
-    fn watch_spool(&mut self, sinks: &mut Sinks, now: i64) -> Option<Event> {
+    /// and ended. While it lasts the heartbeat names "spool" as failing, so
+    /// Kora does not read an empty spool as all well.
+    fn watch_spool(&mut self, sinks: &mut Sinks, states: &States, now: i64) -> Option<Event> {
+        let state = |ok: bool| {
+            if let Ok(mut m) = states.lock() {
+                let s = CollectorState {
+                    ok,
+                    last_event_ms: None,
+                    error: (!ok).then(|| "cannot be written".to_string()),
+                };
+                m.insert("spool".to_string(), s);
+            }
+        };
         if sinks.stuck() > 0 && due(now, self.last_retry_ms, HELD_RETRY_MS) {
             self.last_retry_ms = now;
             sinks.retry();
@@ -1216,6 +1269,7 @@ impl Loop {
         let waiting = sinks.stuck();
         if waiting > 0 {
             self.stuck_since.get_or_insert(now);
+            state(false);
             if self.stuck_edge.bad(now, STUCK_REMIND_MS) {
                 log(&format!(
                     "the spool cannot be written (is the disk full?): reading the logs is \
@@ -1226,6 +1280,7 @@ impl Loop {
         }
         let since = self.stuck_since.take()?;
         self.stuck_edge.good();
+        state(true);
         let lost = sinks.take_lost();
         Some(self_event(
             &self.device,
@@ -1451,6 +1506,7 @@ mod data_loss_tests {
             stuck_since: None,
             stuck_edge: Edge::default(),
             last_retry_ms: 0,
+            queued: Arc::default(),
         }
     }
 
@@ -1493,12 +1549,35 @@ mod data_loss_tests {
             .unwrap();
         assert!(!lp.drain_now(&rx, &mut pipeline, &mut sinks, Duration::from_secs(1)));
         assert!(rx.try_recv().is_ok(), "still queued");
-        assert!(lp.watch_spool(&mut sinks, 1_000).is_none());
+        let states: States = Arc::default();
+        assert!(lp.watch_spool(&mut sinks, &states, 1_000).is_none());
+        // the heartbeat's states say so, and a long one is a stall
+        let spool_state = || states.lock().unwrap()["spool"].clone();
+        assert!(!spool_state().ok);
+        assert_eq!(spool_state().error.as_deref(), Some("cannot be written"));
+        let quiet = AtomicU64::new(0);
+        let mut said = Vec::new();
+        for minute in 0..=11 {
+            let now = 1_000 + minute * 60_000;
+            said.extend(lp.self_checks(&states, &sinks, &quiet, now));
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            said[0].message,
+            "collector spool stalled: cannot be written"
+        );
 
         // Room again.
         std::fs::remove_dir(&file).unwrap();
         std::fs::write(&file, kept).unwrap();
-        let said = lp.watch_spool(&mut sinks, 9_000).expect("said so");
+        let said = lp.watch_spool(&mut sinks, &states, 9_000).expect("said so");
+        assert!(spool_state().ok);
+        let mut again = Vec::new();
+        for minute in 12..=15 {
+            again.extend(lp.self_checks(&states, &sinks, &quiet, 1_000 + minute * 60_000));
+        }
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].message, "collector spool running again");
         assert!(
             said.message.contains("could not be written for 8 s"),
             "{}",
@@ -1508,6 +1587,69 @@ mod data_loss_tests {
         assert_eq!(saved().as_deref(), Some("s=2"));
         let on_disk = std::fs::read_to_string(&file).unwrap();
         assert!(on_disk.contains("stopped answering"), "{on_disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_cannot_be_spooled_is_held_up_to_a_limit() {
+        let dir = tmp("held");
+        let spool = Mutex::new(Spool::open(&dir, 1 << 20).unwrap());
+        let file = dir.join("spool.jsonl");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut held = Held::default();
+        for n in 0..HELD_MAX + 3 {
+            held.put(&spool, Kind::Event, Severity::Error, n.into());
+        }
+        assert_eq!((held.items.len(), held.lost), (HELD_MAX, 3));
+        // the oldest are the ones kept
+        assert_eq!(held.items[0].2, serde_json::Value::from(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An fsync that fails (that of /dev/null does, on Linux) keeps the
+    /// cursor back; the next try writes the whole file again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_fsync_keeps_the_cursor_back() {
+        let dir = tmp("fsync");
+        let spool_dir = dir.join("spool");
+        let spool = Arc::new(Mutex::new(Spool::open(&spool_dir, 1 << 20).unwrap()));
+        let file = spool_dir.join("spool.jsonl");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        let mut sinks = Sinks::Live {
+            spool,
+            warn_log: None,
+            held: Held::default(),
+        };
+        let mut pipeline = Pipeline::new(Settings::new("DV-0"), now_ms()).unwrap();
+        let mut lp = lp();
+        lp.take(raw("disk gone", "s=1"), &mut pipeline, &mut sinks);
+        assert!(!lp.checkpoint(&dir, &mut sinks));
+        assert!(!dir.join("journal.cursor").exists());
+        assert!(lp.checkpoint(&dir, &mut sinks));
+        assert!(dir.join("journal.cursor").exists());
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk.contains("disk gone"), "{on_disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_spool_is_said_without_its_words() {
+        let dir = tmp("damage");
+        std::fs::write(dir.join("spool.jsonl"), "secret words, half a li").unwrap();
+        let sinks = Sinks::Live {
+            spool: Arc::new(Mutex::new(Spool::open(&dir, 1 << 20).unwrap())),
+            warn_log: None,
+            held: Held::default(),
+        };
+        let e = damage_event("DV-0", &sinks).expect("said");
+        assert_eq!(
+            e.message,
+            "the spool file was damaged: 1 lines were skipped; a copy is kept as \
+             spool.jsonl.damaged for 30 days"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use kora_core::{Event, Severity, Source};
 use tentacle::collectors::mac_system::MacSystem;
@@ -18,7 +18,7 @@ use tentacle::collectors::{
 use tentacle::keys::DeviceKey;
 use tentacle::pipeline::{Out, Pipeline, Settings};
 use tentacle::push;
-use tentacle::spool::{Kind, Spool};
+use tentacle::spool::{Kind, Spool, prune_damaged};
 use tentacle::sys::FsStat;
 use tentacle::util::CmdOutput;
 
@@ -376,43 +376,102 @@ fn the_kernel_log_follows_a_clock_that_is_set() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A `smartctl` that reports `count` reallocated sectors.
+/// A `smartctl` that answers for `/dev/x` with what `dir/x.json` holds.
 #[cfg(unix)]
-fn smartctl(dir: &Path, count: u64) -> String {
+fn smartctl(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
-    let p = dir.join(format!("smartctl-{count}"));
-    let json = format!(
-        "{{\"device\":{{\"name\":\"/dev/sda\"}},\"model_name\":\"SYNTHETIC\",\
-         \"smart_status\":{{\"passed\":true}},\
-         \"ata_smart_attributes\":{{\"table\":[{{\"id\":5,\"name\":\"Reallocated_Sector_Ct\",\
-         \"raw\":{{\"value\":{count}}},\"flags\":{{\"prefailure\":true}}}}]}}}}"
+    let p = dir.join("smartctl");
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do d=\"$a\"; done\ncat \"{}/${{d#/dev/}}.json\"\n",
+        dir.display()
     );
-    std::fs::write(&p, format!("#!/bin/sh\necho '{json}'\n")).unwrap();
+    std::fs::write(&p, script).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     p.display().to_string()
+}
+
+/// The disk `serial` sits at `/dev/name`.
+#[cfg(unix)]
+fn disk(dir: &Path, name: &str, serial: &str, realloc: u64, cycles: u64) {
+    let json = format!(
+        "{{\"device\":{{\"name\":\"/dev/{name}\"}},\"model_name\":\"SYNTHETIC\",\
+         \"serial_number\":\"{serial}\",\"power_cycle_count\":{cycles},\
+         \"smart_status\":{{\"passed\":true}},\
+         \"ata_smart_attributes\":{{\"table\":[{{\"id\":5,\"name\":\"Reallocated_Sector_Ct\",\
+         \"raw\":{{\"value\":{realloc}}},\"flags\":{{\"prefailure\":true}}}}]}}}}"
+    );
+    std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+}
+
+/// A new `Smart` over the two disks, as after a restart.
+#[cfg(unix)]
+fn smart(dir: &Path) -> Smart {
+    Smart::new(
+        smartctl(dir),
+        vec!["/dev/sda".into(), "/dev/sdb".into()],
+        Duration::from_secs(60),
+    )
+    .with_memory(dir.join("smart.json"))
+}
+
+/// One poll's messages about changes.
+#[cfg(unix)]
+fn changes(s: &mut Smart) -> Vec<String> {
+    let mut out = Vec::new();
+    s.poll("DV-0", T0, &mut out).unwrap();
+    out.into_iter()
+        .map(|e| e.message)
+        .filter(|m| m.contains("changed"))
+        .collect()
 }
 
 #[cfg(unix)]
 #[test]
 fn a_smart_counter_that_rose_while_stopped_is_seen() {
     let dir = tmp("smart");
-    let poll = |count| {
-        let mut s = Smart::new(
-            smartctl(&dir, count),
-            vec!["/dev/sda".into()],
-            Duration::from_secs(60),
-        )
-        .with_memory(dir.join("smart.json"));
-        let mut out = Vec::new();
-        s.poll("DV-0", T0, &mut out).unwrap();
-        out.into_iter().map(|e| e.message).collect::<Vec<_>>()
-    };
-    assert!(!poll(0).iter().any(|m| m.contains("changed")));
-    let after = poll(8);
-    assert!(
-        after.iter().any(|m| m.contains("changed from 0 to 8")),
-        "{after:?}"
-    );
+    disk(&dir, "sda", "SYN-A", 0, 1);
+    disk(&dir, "sdb", "SYN-B", 0, 1);
+    assert!(changes(&mut smart(&dir)).is_empty());
+    disk(&dir, "sda", "SYN-A", 8, 1);
+    let after = changes(&mut smart(&dir));
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].contains("changed from 0 to 8"), "{after:?}");
+    // the serial number is kept only as a hash
+    let kept = std::fs::read_to_string(dir.join("smart.json")).unwrap();
+    assert!(!kept.contains("SYN-"), "{kept}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_equal_disks_that_swap_names_raise_nothing() {
+    let dir = tmp("swap");
+    disk(&dir, "sda", "SYN-A", 0, 1);
+    disk(&dir, "sdb", "SYN-B", 8, 1);
+    let mut running = smart(&dir);
+    assert!(changes(&mut running).is_empty());
+    disk(&dir, "sda", "SYN-B", 8, 1);
+    disk(&dir, "sdb", "SYN-A", 0, 1);
+    // while running, and after a restart
+    assert!(changes(&mut running).is_empty());
+    assert!(changes(&mut smart(&dir)).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reboot_is_not_a_power_cycle_to_report() {
+    let dir = tmp("cycles");
+    disk(&dir, "sda", "SYN-A", 0, 5);
+    disk(&dir, "sdb", "SYN-B", 0, 5);
+    assert!(changes(&mut smart(&dir)).is_empty());
+    disk(&dir, "sda", "SYN-A", 0, 6);
+    let mut after = smart(&dir);
+    assert!(changes(&mut after).is_empty());
+    // one that happens while running still is
+    disk(&dir, "sda", "SYN-A", 0, 7);
+    let seen = changes(&mut after);
+    assert_eq!(seen, ["Device: /dev/sda, power cycles changed from 6 to 7"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -524,4 +583,129 @@ fn two_mac_volumes_on_one_pool_give_one_disk_sample() {
     assert_eq!(mounts(fs(20_100)), ["/System/Volumes/Data"]);
     // another story: both are kept, and both judged
     assert_eq!(mounts(fs(900_000)), ["/", "/System/Volumes/Data"]);
+}
+
+// ---------- the review round ----------
+
+fn real_kora(dir: &Path) -> (kora::Kora, DeviceKey) {
+    let log: kora::Log = Arc::new(|_: kora::Level, _: &str| {});
+    let k = kora::Kora::open(
+        kora::KoraConfig {
+            enabled: true,
+            ..kora::KoraConfig::default()
+        },
+        dir,
+        Arc::new(OneDevice),
+        Arc::new(kora::store::utc_day),
+        log,
+        T0,
+    )
+    .unwrap();
+    (k, DeviceKey::from_seed([9; 32]))
+}
+
+#[test]
+fn a_stuck_spool_is_one_incident_that_running_again_closes() {
+    let dir = tmp("stall");
+    let (k, key) = real_kora(&dir);
+    let post = |id: &str, events: Vec<Event>| {
+        let batch = kora_core::batch::Batch {
+            v: kora_core::batch::BATCH_V,
+            device: "DV-13".into(),
+            batch_id: id.into(),
+            sent_ms: T0,
+            events,
+            heartbeats: vec![],
+            would_haves: vec![],
+        };
+        let (body, sig) = push::seal(&batch, &key).unwrap();
+        k.ingest(&key.public_hex(), &sig, &body, T0)
+    };
+    post("b-0", vec![event("hello")]);
+    k.accept("DV-13", &key.fingerprint()[..8], T0).unwrap();
+    let own = |sev, msg: &str| {
+        Event::new("DV-13", Source::App, T0, sev, msg).with_field("component", "tentacle")
+    };
+    let open = || k.with_real(|e| e.incidents().filter(|r| r.is_open()).count());
+    let all = || k.with_real(|e| e.incidents().count());
+    let stalled = own(
+        Severity::Error,
+        "collector spool stalled: cannot be written",
+    )
+    .with_field("collector", "spool");
+    assert_eq!(post("b-1", vec![stalled]).status, 200);
+    assert_eq!((all(), open()), (1, 1));
+    let over = own(
+        Severity::Warning,
+        "the spool could not be written for 700 s; reading the logs was paused \
+         (0 of the Tentacle's own items lost)",
+    );
+    let again =
+        own(Severity::Notice, "collector spool running again").with_field("collector", "spool");
+    assert_eq!(post("b-2", vec![over, again]).status, 200);
+    assert_eq!((all(), open()), (1, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_lines_cannot_fill_the_queue_past_its_bytes() {
+    use tentacle::collectors::{QUEUE_MAX_BYTES, event_bytes};
+    let (mut s, rx, _) = sink("metrics", 4096);
+    let big = "x".repeat(16 * 1024);
+    for _ in 0..600 {
+        s.emit(event(&big));
+    }
+    let queued: Vec<Raw> = rx.try_iter().collect();
+    let bytes: usize = queued.iter().map(|r| event_bytes(&r.event)).sum();
+    assert!(bytes <= QUEUE_MAX_BYTES, "{bytes}");
+    assert!(bytes > QUEUE_MAX_BYTES / 2, "{bytes}");
+    assert_eq!(
+        s.queue_full.load(Ordering::Relaxed),
+        600 - queued.len() as u64
+    );
+}
+
+#[test]
+fn stop_ends_a_reader_that_waits_on_a_full_queue() {
+    let (mut s, rx, stop) = sink("journal", 1);
+    let done = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&done);
+    let t = std::thread::spawn(move || {
+        for n in 0..3 {
+            s.emit_kept(event(&format!("line {n}")));
+        }
+        ended.store(true, Ordering::Relaxed);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!done.load(Ordering::Relaxed), "it waits");
+    stop.store(true, Ordering::Relaxed);
+    for _ in 0..40 {
+        if done.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(done.load(Ordering::Relaxed), "stop did not end the wait");
+    t.join().unwrap();
+    assert_eq!(rx.try_iter().count(), 1);
+}
+
+#[test]
+fn the_copy_of_a_damaged_spool_is_kept_30_days() {
+    let dir = tmp("kept");
+    std::fs::write(dir.join("spool.jsonl"), "half a li").unwrap();
+    let copy = dir.join("spool.jsonl.damaged");
+    let s = Spool::open(&dir, 1 << 20).unwrap();
+    let damage = s.damage().expect("noticed");
+    assert_eq!((damage.lines, damage.unread, damage.kept), (1, false, true));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "half a li");
+    // nothing wrong the next time
+    drop(s);
+    assert_eq!(Spool::open(&dir, 1 << 20).unwrap().damage(), None);
+    let day = Duration::from_secs(24 * 3600);
+    prune_damaged(&dir, SystemTime::now() + day * 29);
+    assert!(copy.exists());
+    prune_damaged(&dir, SystemTime::now() + day * 31);
+    assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use kora_core::Severity;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,39 @@ pub const HARD_FACTOR: u64 = 4;
 
 /// Longest line read back; a longer one is damage (a record is far smaller).
 const MAX_SPOOL_LINE: u64 = 16 * 1024 * 1024;
+
+/// How long the copy of a damaged file is kept.
+const DAMAGED_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+const DAMAGED_FILE: &str = "spool.jsonl.damaged";
+
+/// What was wrong with the file when it was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Damage {
+    /// Lines that were skipped.
+    pub lines: u64,
+    /// The file could not be read to its end.
+    pub unread: bool,
+    /// A copy of the file as it was is kept.
+    pub kept: bool,
+}
+
+/// Date the copy from now, not from the last write to the file.
+fn date_now(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// Remove the copy of a damaged file in `dir` once it is over 30 days old.
+pub fn prune_damaged(dir: &Path, now: SystemTime) {
+    let copy = dir.join(DAMAGED_FILE);
+    let old = std::fs::metadata(&copy)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > DAMAGED_KEPT));
+    if old {
+        let _ = std::fs::remove_file(copy);
+    }
+}
 
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -150,6 +184,10 @@ pub struct Spool {
     torn: bool,
     /// An fsync failed: the next sync writes the whole file again.
     resync: bool,
+    /// Lines skipped, and whether the file could not be read, at the open.
+    skipped: u64,
+    unread: bool,
+    damage: Option<Damage>,
 }
 
 impl Spool {
@@ -171,6 +209,9 @@ impl Spool {
             shapes: BTreeMap::new(),
             torn: false,
             resync: false,
+            skipped: 0,
+            unread: false,
+            damage: None,
         }
     }
 
@@ -180,12 +221,15 @@ impl Spool {
         let path = dir.join("spool.jsonl");
         let mut s = Spool::in_memory(cap);
         s.path = Some(path.clone());
+        prune_damaged(dir, SystemTime::now());
+        let copy = dir.join(DAMAGED_FILE);
         match File::open(&path) {
             Ok(f) => {
                 if let Err(e) = s.read_back(BufReader::new(f)) {
                     // Rewriting now would delete what was not read.
-                    let kept = dir.join("spool.jsonl.damaged");
-                    std::fs::rename(&path, &kept).map_err(|e| format!("spool: {}", e.kind()))?;
+                    std::fs::rename(&path, &copy).map_err(|e| format!("spool: {}", e.kind()))?;
+                    date_now(&copy);
+                    s.unread = true;
                     eprintln!(
                         "tentacle: spool: cannot read it all ({}); kept as spool.jsonl.damaged",
                         e.kind()
@@ -196,10 +240,37 @@ impl Spool {
             Err(e) => return Err(format!("spool: {}", e.kind())),
         }
         s.settle_batch();
+        if s.unread {
+            s.damage = Some(Damage {
+                lines: s.skipped,
+                unread: true,
+                kept: true,
+            });
+        } else if s.skipped > 0 {
+            // A second name for the old file: it costs no room, and the
+            // rewrite below puts a new file in its place.
+            let _ = std::fs::remove_file(&copy);
+            let kept = std::fs::hard_link(&path, &copy)
+                .or_else(|_| std::fs::copy(&path, &copy).map(|_| ()))
+                .is_ok();
+            if kept {
+                date_now(&copy);
+            }
+            s.damage = Some(Damage {
+                lines: s.skipped,
+                unread: false,
+                kept,
+            });
+        }
         // Start clean: rewrite what was read (drops torn lines and dead items).
         s.compact()?;
         s.enforce_cap();
         Ok(s)
+    }
+
+    /// What was wrong with the file when it was opened, if anything.
+    pub fn damage(&self) -> Option<Damage> {
+        self.damage
     }
 
     /// Take in the lines of a spool file, skipping the damaged ones.
@@ -217,17 +288,22 @@ impl Spool {
                 if n as u64 == MAX_SPOOL_LINE {
                     r.skip_until(b'\n')?;
                 }
+                self.skipped += 1;
                 continue;
             }
             // A torn sector can leave NULs in front of a good line.
             let start = line.iter().position(|b| *b != 0).unwrap_or(line.len());
-            if let Ok(text) = std::str::from_utf8(&line[start..]) {
-                self.read_record(text.trim_end(), (line.len() - start) as u64);
+            match std::str::from_utf8(&line[start..]).map(str::trim_end) {
+                // an empty line closes a half one; zeros alone are a loss
+                Ok("") if start == 0 => {}
+                Ok(text) if self.read_record(text, (line.len() - start) as u64) => {}
+                _ => self.skipped += 1,
             }
         }
     }
 
-    fn read_record(&mut self, text: &str, bytes: u64) {
+    /// False for a line that is no record at all.
+    fn read_record(&mut self, text: &str, bytes: u64) -> bool {
         if let Ok(a) = serde_json::from_str::<AckLine>(text) {
             for seq in a.ack {
                 self.remove(seq);
@@ -241,10 +317,10 @@ impl Spool {
             self.shapes = r.shapes;
         } else if let Ok(b) = serde_json::from_str::<BatchLine>(text) {
             self.batch = Some((b.batch, b.seqs));
-        } else if let Ok(l) = serde_json::from_str::<Line>(text)
-            && l.seq != u64::MAX
-            && !self.items.contains_key(&l.seq)
-        {
+        } else if let Ok(l) = serde_json::from_str::<Line>(text) {
+            if l.seq == u64::MAX || self.items.contains_key(&l.seq) {
+                return true;
+            }
             self.next_seq = self.next_seq.max(l.seq.saturating_add(1));
             self.insert(Item {
                 seq: l.seq,
@@ -254,7 +330,10 @@ impl Spool {
                 body: l.body,
                 bytes,
             });
+        } else {
+            return false;
         }
+        true
     }
 
     fn insert(&mut self, it: Item) {
