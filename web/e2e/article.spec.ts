@@ -302,15 +302,16 @@ test('hostile link forms never become links', async ({ page }) => {
   expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
 });
 
-test('a large hostile body renders quickly', async ({ page }) => {
+// how fast it must be is checked without a stopwatch limit, in markdown.chromium.spec.ts
+test('a large hostile body draws and the page still answers', async ({ page }) => {
   // 64 KB of unmatched markers, in one paragraph and in many lines
   const one = '[`*'.repeat(21_000);
   const many = Array.from({ length: 2_000 }, () => '[x `y *z').join('\n');
-  const start = Date.now();
-  await open(page, withBody(`${one}\n\n${many}`));
-  await expect(page.getByTestId('article-body')).toBeVisible();
+  await open(page, withBody(`${one}\n\n${many}\n\nthe last line`));
+  await expect(page.getByTestId('article-body').getByText('the last line')).toBeVisible();
   await expect(page.getByTestId('claim')).toHaveCount(5);
-  expect(Date.now() - start).toBeLessThan(5_000);
+  // a frame is still drawn: the main thread is not stuck
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
 });
 
 const PHOTO = (name: string, hex: string) => ({
