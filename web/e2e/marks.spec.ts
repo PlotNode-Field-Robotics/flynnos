@@ -598,6 +598,47 @@ test('two tabs send a waiting change once', async ({ page }) => {
   await other.close();
 });
 
+test('a tab with a pre-send copy does not change a create another tab has sent', async ({ page }) => {
+  const s = await open(page);
+  // the first tab's send waits for the queue lock, so the second tab loads the create unsent
+  await page.evaluate(
+    () =>
+      new Promise<void>((granted) => {
+        void navigator.locks.request('flynnos-marks-queue', () => new Promise<void>((release) => {
+          (window as unknown as { release: () => void }).release = release;
+          granted();
+        }));
+      }),
+  );
+  let answer = () => {};
+  const held = new Promise<void>((r) => (answer = r));
+  let asked = 0;
+  await page.route('**/api/v1/command', async (route) => {
+    asked += 1;
+    await held;
+    await route.fallback();
+  });
+  const first = await notes(page);
+  await first.getByLabel('Note on this page').fill('first words');
+  await first.getByLabel('Note on this page').blur();
+  await expect.poll(() => queued(page).then((q) => q.length)).toBe(1);
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await other.goto('/help?p=item-kind/demo_marks');
+  const second = await notes(other);
+  await expect(second.getByLabel('Note on this page')).toHaveValue('first words');
+  await page.evaluate(() => (window as unknown as { release: () => void }).release());
+  await expect.poll(() => asked).toBe(1);
+  await second.getByLabel('Note on this page').fill('second words');
+  await second.getByLabel('Note on this page').blur();
+  await expect.poll(() => queued(other).then((q) => q.map((e) => e.op))).toEqual(['create', 'update']);
+  answer();
+  // the create went out with its own words; the later words followed as a change
+  await expect.poll(() => stored(s)).toEqual(['page_note:second words']);
+  expect(s.marks.writes.map((w) => w.op)).toEqual(['create', 'update']);
+  await other.close();
+});
+
 test('Undo in one tab wins over a delete another tab loaded', async ({ page }) => {
   const s = await open(page, (st) => {
     markRow(st, { target: TARGET, style: 'yellow', quote: 'Use a mark' });

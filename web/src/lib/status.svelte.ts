@@ -2,6 +2,7 @@
 // starts "unknown" and changes only when the server (or the network) answers.
 
 import { ApiFailure, BUILD_ID, getBuild, getJson } from './api';
+import { setHomeZone } from './zone';
 
 export type Reach = 'unknown' | 'up' | 'down';
 export type Auth = 'checking' | 'signed_out' | 'signed_in' | 'unreachable';
@@ -46,7 +47,8 @@ export async function checkBuild() {
  */
 export async function checkSession() {
   try {
-    await getJson('/auth/security');
+    const s = await getJson<{ time_zone?: unknown }>('/auth/security');
+    setHomeZone(s?.time_zone);
     status.auth = 'signed_in';
     status.reach = 'up';
   } catch (e) {

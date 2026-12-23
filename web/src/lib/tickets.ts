@@ -75,6 +75,14 @@ export function isOpen(i: IndexItem): boolean {
   return !CLOSED.has(i.status ?? '');
 }
 
+/** `home` is that category alone; `home.*` is the area and everything under it (FT-1677). */
+export function inCategory(category: string | null, want: string): boolean {
+  const c = category ?? 'unsorted';
+  if (!want.endsWith('.*')) return c === want;
+  const top = want.slice(0, -2);
+  return c === top || c.startsWith(`${top}.`);
+}
+
 /** Whether a ticket passes the filters (the words are applied before this). */
 export function passes(i: IndexItem, f: TicketFilter): boolean {
   if (f.status === '' && !isOpen(i)) return false;
@@ -84,10 +92,11 @@ export function passes(i: IndexItem, f: TicketFilter): boolean {
     if (isStatusGroup(f.status) ? statusGroup(i.kind, i.status) !== f.status : i.status !== f.status) return false;
   }
   if (f.priority !== '' && (i.priority ?? 'none') !== f.priority) return false;
-  if (f.category !== '' && i.category !== f.category) return false;
+  if (f.category !== '' && !inCategory(i.category, f.category)) return false;
   if (f.kind !== '' && i.kind !== f.kind) return false;
   // the switch never hides what waits on Flynn (FT-1674): Needs you and its count stay whole
-  if (f.hideFlynnos && isFlynnos(i.category) && needsYou(i) !== true) return false;
+  // and asking for a FlynnOS area by name shows it
+  if (f.hideFlynnos && isFlynnos(i.category) && !isFlynnos(f.category) && needsYou(i) !== true) return false;
   return true;
 }
 

@@ -9,6 +9,7 @@
   //    replaced it.
   // All text is shown as text. Nothing here is rendered as HTML.
   import { onMount } from 'svelte';
+  import Linked from '../lib/Linked.svelte';
   import { hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
   import {
     STATUS_FILTERS,
@@ -192,7 +193,7 @@
       {#if one.question}
         <section>
           <h2>The question</h2>
-          <p class="text">{one.question}</p>
+          <p class="text"><Linked text={one.question} /></p>
         </section>
       {/if}
 
@@ -202,7 +203,7 @@
           <h2 id="w-h">{one.words && !one.words.confirmed ? 'Words as relayed (not confirmed by Flynn)' : "Flynn's exact words"}</h2>
           {#if one.words}
             <p class="label" class:warn={!one.words.confirmed} role={one.words.confirmed ? undefined : 'note'}>{wordsLabel(one.words)}</p>
-            <blockquote class="verbatim">{one.words.text}</blockquote>
+            <blockquote class="verbatim"><Linked text={one.words.text} /></blockquote>
           {:else}
             <p class="dim">No exact words are recorded for this decision.</p>
           {/if}
@@ -212,7 +213,7 @@
           <h2 id="r-h">Claude's reading</h2>
           <p class="label">Claude's interpretation of the words above. It is not Flynn's own wording.</p>
           {#if one.reading}
-            <p class="text">{one.reading}</p>
+            <p class="text"><Linked text={one.reading} /></p>
           {:else}
             <p class="dim">No reading is recorded.</p>
           {/if}
@@ -223,7 +224,7 @@
           <p class="label">Copied as written when it was recorded. It is kept as it was and never edited.</p>
           {#if one.heading}<p class="dim">{one.heading}</p>{/if}
           {#if one.recorded_text}
-            <blockquote class="verbatim">{one.recorded_text}</blockquote>
+            <blockquote class="verbatim"><Linked text={one.recorded_text} /></blockquote>
           {:else}
             <p class="dim">No text is recorded.</p>
           {/if}
@@ -234,7 +235,7 @@
         <section>
           <h2>Options</h2>
           <ul class="plain">
-            {#each one.options as o, i (i)}<li>{o}</li>{/each}
+            {#each one.options as o, i (i)}<li><Linked text={o} /></li>{/each}
           </ul>
         </section>
       {/if}
@@ -242,14 +243,14 @@
       {#if one.outcome}
         <section>
           <h2>Outcome</h2>
-          <p class="text">{one.outcome}</p>
+          <p class="text"><Linked text={one.outcome} /></p>
         </section>
       {/if}
 
       {#if one.body}
         <section>
           <h2>As written</h2>
-          <p class="text">{one.body}</p>
+          <p class="text"><Linked text={one.body} /></p>
         </section>
       {/if}
 
@@ -260,7 +261,7 @@
             {#each one.addenda as a, i (i)}
               <li>
                 <strong>{a.title ?? 'Note'}</strong>{a.at ? `, ${a.at}` : ''}
-                {#if a.body}<span class="text">{a.body}</span>{/if}
+                {#if a.body}<span class="text"><Linked text={a.body} /></span>{/if}
               </li>
             {/each}
           </ul>

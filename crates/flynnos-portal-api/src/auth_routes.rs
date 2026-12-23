@@ -436,7 +436,8 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
         return reply(StatusCode::NOT_FOUND, json!({"error": "not_found"}));
     };
     let addr = addr_key(&parts.headers, parts.extensions.get::<PeerAddr>().copied());
-    authed(&auth, route, &access, &parts.headers, body, &addr).await
+    let zone = s.time_zone.as_deref();
+    authed(&auth, route, &access, &parts.headers, body, &addr, zone).await
 }
 
 async fn signin_begin(auth: &Arc<PortalAuth>, addr: &str) -> Response {
@@ -526,6 +527,7 @@ async fn authed(
     h: &HeaderMap,
     body: Body,
     addr: &str,
+    zone: Option<&str>,
 ) -> Response {
     let who = access.principal.clone();
     let addr = addr.to_string();
@@ -665,6 +667,10 @@ async fn authed(
                         Authed::ExtTokens => json!({"extensions": p.extensions}),
                         _ => json!(p),
                     };
+                    // signed in only: where the home is says something about it
+                    if let (Authed::Security, Some(z)) = (&route, zone) {
+                        v["time_zone"] = json!(z);
+                    }
                     // a tripwire: nothing token-shaped leaves in a list. The
                     // field is hidden, not the page: this is where passkeys,
                     // sessions and tokens are revoked (FT-1513)

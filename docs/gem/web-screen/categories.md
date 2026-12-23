@@ -14,6 +14,7 @@ Categories shows the areas that tickets are filed under, and the sub-categories 
 ## What you can do
 
 - **Read the list.** Each area is a card with its sub-categories under it, by name. A number such as "3 open" counts open tickets. An area's number includes the ones under it, hidden ones too. A line at the end says how many open tickets are in no category.
+- **Open the tickets behind a count.** Press a count above zero. Tickets opens showing those tickets: an area's count shows its sub-categories' tickets too, and the line at the end shows the ones in no category. A FlynnOS area shows even when Hide FlynnOS is on.
 - **Add an area.** Press Add area, type a name, and press Add with passkey. The code is made from the name and shown, for example "Research & Development" gives `research-development`. Accents are dropped, anything that is not a letter or digit becomes a dash, and 40 characters is the most. A code already in use says so, and says when the one that has it is hidden.
 - **Add a sub-category.** Press Add sub-category under an area, name it, and press Add.
 - **Rename.** Rename changes the name people read. The code stays, so no ticket changes.

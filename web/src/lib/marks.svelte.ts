@@ -37,7 +37,8 @@
 // only when the person signs out on purpose, like the capture queue. Two tabs
 // share the queue: a pass runs under a Web Lock and reads the queue from the
 // disk first, so a change another tab sent, took back (Undo) or wiped is not
-// sent from here. Words still being typed are also kept as a draft in
+// sent from here. A create another tab already sent is not changed here: the
+// change becomes one of its own (FT-1781). Words still being typed are also kept as a draft in
 // localStorage (lib/markHook.ts), for a page that closes before the disk
 // write is done.
 //
@@ -281,6 +282,88 @@ function forget(n: number): Promise<void> {
   return store(QUEUE, (s) => void s.delete(n)).finally(() => dropping.delete(n));
 }
 
+// the server id of each create that went out, for another tab that still holds the create
+const SENT = 'flynnos.marks.sent';
+const SENT_MAX = 20;
+
+function sentIds(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem(SENT) ?? '{}') as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function noteSent(local: string, id: string) {
+  try {
+    localStorage.setItem(SENT, JSON.stringify(Object.fromEntries([...Object.entries(sentIds()), [local, id]].slice(-SENT_MAX))));
+  } catch {
+    // no room or no storage: the other tab's change is then refused by the server, and kept
+  }
+}
+
+/**
+ * A change to a create this tab believes is unsent. Another tab may have sent
+ * it meanwhile, and one key must always stand for the same words: the disk is
+ * asked in the same transaction, and if the create has left, this change
+ * becomes an update of its own.
+ */
+async function amend(e: Entry, set: Change, unset: Unset[], was: string | null): Promise<void> {
+  let sent: { later: Entry; create?: Entry } | null = null;
+  await store(QUEUE, (s) => {
+    const q = s.get(e.n);
+    q.onsuccess = () => {
+      const create = q.result as Entry | undefined;
+      const id = create ? (create.tried ? create.id : undefined) : sentIds()[e.id];
+      if (id === undefined) {
+        if (e.held) s.delete(e.n);
+        else s.put(plain(e));
+        return;
+      }
+      const later: Entry = { n: nextN(), key: newKey(), op: 'update', id, set, unset: unset.length > 0 ? unset : undefined, was, state: 'waiting', why: null };
+      s.put(JSON.parse(JSON.stringify(later)));
+      sent = { later, create };
+    };
+  });
+  const out = sent as { later: Entry; create?: Entry } | null;
+  if (!out) {
+    if (!e.held) e.saved = true;
+    return;
+  }
+  const at = marks.entries.findIndex((i) => i.n === e.n);
+  // the create as it was sent, or nothing when it is done with
+  if (out.create && at >= 0) marks.entries[at] = { ...out.create, saved: true };
+  else if (at >= 0) marks.entries.splice(at, 1);
+  marks.entries.push({ ...out.later, saved: true });
+  if (!out.create) {
+    refs[out.later.id] = e.id;
+    void refresh();
+  }
+}
+
+/**
+ * The last look before an entry leaves: it goes as the disk has it (another
+ * tab may have changed it), marked as sent in the same transaction. False when
+ * another tab has taken it away.
+ */
+async function claim(e: Entry): Promise<boolean> {
+  let there = true;
+  await store(QUEUE, (s) => {
+    const q = s.get(e.n);
+    q.onsuccess = () => {
+      const disk = q.result as Entry | undefined;
+      if (!disk && e.saved) {
+        there = false;
+        return;
+      }
+      if (disk) Object.assign(e, { key: disk.key, fields: disk.fields, set: disk.set, unset: disk.unset, was: disk.was });
+      s.put(plain(e));
+    };
+  });
+  if (there) e.saved = true;
+  return there;
+}
+
 /** Everything queued writes are done. */
 const settled = () => chain.then(() => undefined);
 
@@ -429,7 +512,7 @@ async function drop(e: Entry) {
 /** The mark's version as the server last said it (null until it is read). */
 async function versionOf(id: string): Promise<Mark | null | undefined> {
   let m = marks.server.find((x) => x.id === id);
-  if (m && m.v === null) {
+  if (!m || m.v === null) {
     await refresh();
     m = marks.server.find((x) => x.id === id);
   }
@@ -502,7 +585,10 @@ async function sendOne(e: Entry): Promise<boolean> {
   e.tried = true;
   try {
     // on the disk before it leaves: after a lost answer and a reload it is still known as sent (FT-1525)
-    await save(e);
+    if (!(await claim(e))) {
+      await drop(e);
+      return true;
+    }
     if (e.op === 'create') {
       const r = await send<{ created?: string[] }>({
         v: 1,
@@ -524,16 +610,27 @@ async function sendOne(e: Entry): Promise<boolean> {
       if (at >= 0) marks.entries.splice(at, 1);
       // one transaction: the entries that hang on the new mark are stored under its id and the create goes, so a crash cannot leave them with a local id and no create
       dropping.add(e.n);
+      noteSent(e.id, id);
       await store(QUEUE, (st) => {
-        for (const o of deps) {
-          if (o.held) st.delete(o.n);
-          else st.put(plain(o));
-        }
-        st.delete(e.n);
+        // changes another tab hung on this create are on the disk only: they get the id too
+        const q = st.getAll();
+        q.onsuccess = () => {
+          for (const o of q.result as Entry[]) if (o.id === e.id && o.n !== e.n) st.put({ ...o, id });
+          for (const o of deps) {
+            if (o.held) st.delete(o.n);
+            else st.put(plain(o));
+          }
+          st.delete(e.n);
+        };
       }).finally(() => dropping.delete(e.n));
       return true;
     }
     const m = await versionOf(e.id);
+    // a list that could not be read proves nothing about a mark it lacks
+    if (!m && marks.unread) {
+      marks.trouble = 'server';
+      return false;
+    }
     if (!m) {
       // not on the server (gone from another device): nothing to do
       await drop(e);
@@ -686,7 +783,16 @@ async function reloadQueue() {
     changed = true;
   }
   for (const e of disk) {
-    if (dropping.has(e.n) || typeof e.key !== 'string' || !e.id || marks.entries.some((i) => i.n === e.n)) continue;
+    if (dropping.has(e.n) || typeof e.key !== 'string' || !e.id) continue;
+    const mine = marks.entries.find((i) => i.n === e.n);
+    if (mine) {
+      // another tab sent the create this change hangs on, and gave it the server's id
+      if (isLocal(mine.id) && !isLocal(e.id)) {
+        mine.id = e.id;
+        changed = true;
+      }
+      continue;
+    }
     marks.entries.push({ ...e, state: e.state ?? 'waiting', why: e.why ?? null, held: false, saved: true });
     changed = true;
   }
@@ -829,7 +935,7 @@ function edit(which: string, set: Change, unset: Unset[] = []) {
     Object.assign(create.fields, set);
     for (const k of unset) create.fields[k] = null;
     create.held = isNoteStyle(create.fields.style) && (create.fields.note ?? '').trim() === '';
-    void save(create).then(() => flush());
+    void amend(create, set, unset, m.note).then(() => flush());
     return;
   }
   const open = marks.entries.find((e) => e.op === 'update' && e.id === id && e !== inflight && !e.tried);
@@ -969,6 +1075,11 @@ export async function clearMarks(): Promise<void> {
   marks.trouble = null;
   await store(QUEUE, (s) => void s.clear());
   writeDrafts([]);
+  try {
+    localStorage.removeItem(SENT);
+  } catch {
+    // storage is off: nothing was kept
+  }
   await clearMarkCopy();
 }
 
