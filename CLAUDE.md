@@ -41,10 +41,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Tests run on GitHub (pull requests and the merge queue run Linux x86_64 only; a push
-to main runs Linux aarch64; a manual run does both; a pull request or merge-queue
-run that changes only root `*.md` files, or text and images under `docs/` (not
-`docs/gem`) and `skills/`, skips the test legs). Locally, `cargo build`,
+Tests run on GitHub (pull requests and the merge queue run Linux aarch64 only; a
+push to main runs Linux x86_64; a manual run does both; a pull request or
+merge-queue run that changes only root `*.md` files, or text and images under
+`docs/` (not `docs/gem`) and `skills/`, skips the test legs). Locally,
+`cargo build`,
 `cargo fmt --check` and `cargo clippy` are enough. Commit `Cargo.lock` changes;
 CI uses `--locked`.
 
