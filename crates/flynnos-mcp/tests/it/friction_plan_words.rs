@@ -213,7 +213,10 @@ fn tag_filters_as_tags() {
         "plan",
         json!({"ops": [{"op": "close", "where": {"filter": {"tag": "solar"}}}]}),
     );
-    assert_eq!(p["preview"].as_array().unwrap().len(), 1, "{p}");
+    let rows = p["preview"].as_array().unwrap();
+    let bulk = rows.iter().find(|r| r["op"] == "bulk").unwrap();
+    assert_eq!(bulk["count"], 1, "{p}");
+    assert_eq!(bulk["targets"], json!({"FT-1": "v:1"}), "{p}");
 }
 
 /// FT-1653: a two-way link, stored lower id first, is answered as sent.
