@@ -1,7 +1,7 @@
 //! claim, release, comment, and the INTERIM plan/apply tools.
 
 use crate::core::{Core, Ident, arg_refused, id_str, vtok};
-use crate::result::{CODES, error, write_done, write_refused};
+use crate::result::{CODES, error, with_fresh_plan, write_done, write_refused};
 use flynnos_items::model::{Actor, Event};
 use flynnos_items::plan::{Conflict, Presented, Refused};
 use flynnos_items::query::{State, Where};
@@ -231,16 +231,13 @@ where
                 true,
             );
         }
+        // what the plan would do now, when it differs from the preview: the
+        // problems say to look at it, so every such reply carries it, in the
+        // text too, also when nothing the plan read moved (FT-1666)
+        let fresh = f.details.get("fresh_plan").cloned();
         if !f.conflicts.is_empty() {
-            let mut r =
-                self.conflict_result(op, &f.message, &f.conflicts, &problems, ops, presented);
-            // what the plan would do now, when it differs from the preview
-            if let Some(fresh) = f.details.get("fresh_plan")
-                && let Some(sc) = r.structured_content.as_mut()
-            {
-                sc["fresh_plan"] = fresh.clone();
-            }
-            return r;
+            let r = self.conflict_result(op, &f.message, &f.conflicts, &problems, ops, presented);
+            return with_fresh_plan(r, fresh);
         }
         let mut extra = json!({"problems": problems});
         if !f.details.is_null() {
@@ -281,7 +278,7 @@ where
         };
         // the message says a lock's end in the home zone too (FT-945)
         let message = humanize_until(&f.message, now, |ms| self.local(ms)).unwrap_or(f.message);
-        write_refused(op, code, message, extra, mws_extra)
+        with_fresh_plan(write_refused(op, code, message, extra, mws_extra), fresh)
     }
 
     /// Replace the value of every Sensitive field in the ops' `set` and

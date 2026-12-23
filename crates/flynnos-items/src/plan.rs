@@ -16,8 +16,7 @@ use crate::canon::hash_value;
 use crate::model::{Actor, FieldMap, ItemState, Link, View, id_of_ref, ref_of_id};
 use crate::query::{State, Where};
 use crate::schema::{
-    FieldType, KindSpec, Problem, Schema, Warning, check_value, overlap, similarity,
-    validate_fields,
+    DupText, FieldType, KindSpec, Problem, Schema, Warning, check_value, validate_fields,
 };
 use flynnos_links::check::Extras;
 use flynnos_links::{Change, LinkExtra, LinkTable, Namespaces, Ref as LRef};
@@ -3561,7 +3560,7 @@ struct Sim<'a> {
     link_src: BTreeMap<usize, u64>,
     /// per kind, the open items' subjects as word sets, built at the first
     /// create of that kind: the view does not change during a plan
-    open_words: BTreeMap<String, Vec<(u64, BTreeSet<String>)>>,
+    open_words: BTreeMap<String, Vec<(u64, DupText)>>,
     /// stale ops planned again on the head
     replanned: Vec<Replanned>,
     /// the caller is the owner (TRON's verified principal, never the ops)
@@ -4728,7 +4727,7 @@ impl<'a> Sim<'a> {
         // warnings: duplicates (against open items and earlier creates), schema notes
         if let Some(key) = self.schema.text_key(&ks, fields) {
             let mut best: Option<(f64, String)> = None;
-            let words = crate::schema::words(&key);
+            let text = DupText::new(&key, fields);
             if !self.open_words.contains_key(kind) {
                 let open = self
                     .view
@@ -4737,13 +4736,13 @@ impl<'a> Sim<'a> {
                     .filter(|x| x.kind == kind && x.closed.is_none() && !x.voided)
                     .filter_map(|it| {
                         let k2 = self.schema.text_key(&ks, &it.fields)?;
-                        Some((it.id, crate::schema::words(&k2)))
+                        Some((it.id, DupText::new(&k2, &it.fields)))
                     })
                     .collect();
                 self.open_words.insert(kind.to_owned(), open);
             }
-            for (id, w2) in self.open_words.get(kind).into_iter().flatten() {
-                let s = overlap(&words, w2);
+            for (id, other) in self.open_words.get(kind).into_iter().flatten() {
+                let s = text.score(other);
                 if s >= DUPLICATE_THRESHOLD && best.as_ref().is_none_or(|b| s > b.0) {
                     best = Some((s, self.id_s(*id)));
                 }
@@ -4752,7 +4751,7 @@ impl<'a> Sim<'a> {
                 if n.kind == kind
                     && let Some(k2) = self.schema.text_key(&ks, &n.fields)
                 {
-                    let s = similarity(&key, &k2);
+                    let s = text.score(&DupText::new(&k2, &n.fields));
                     if s >= DUPLICATE_THRESHOLD && best.as_ref().is_none_or(|b| s > b.0) {
                         best = Some((s, self.name_t(Tgt::New(j))));
                     }
@@ -7973,6 +7972,110 @@ pub fn recheck_bound(
         r.lead = Some("conflict");
         Err(r)
     }
+}
+
+/// The previewed effects of `planned` less what the live `view` already holds
+/// of its tags, untags and links by id (FT-1666): another writer doing part of
+/// one of those first is a merge, not a conflict. Every other effect, and one
+/// of an op sent with `expected_version`, stays as previewed.
+pub(crate) fn effects_still_to_do(
+    schema: &dyn Schema,
+    view: &View,
+    planned: &Planned,
+) -> Vec<Effect> {
+    let table = schema.link_table();
+    let mut tags: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    // links the batch itself added or removed by the time of a later effect
+    let mut links: BTreeMap<(u64, String, String), bool> = BTreeMap::new();
+    let tags_now = |id: u64| -> BTreeSet<String> {
+        let list = view.items.get(&id).and_then(|i| i.fields.get("tags"));
+        tag_list(list).into_iter().collect()
+    };
+    let mut out = Vec::new();
+    for (k, e) in planned.effects.iter().enumerate() {
+        let op = planned.effect_op.get(k).and_then(|&i| planned.ops.get(i));
+        let merges = op.is_some_and(|o| {
+            matches!(
+                o.op,
+                Op::Tag {
+                    expected: None | Some(0),
+                    ..
+                } | Op::Link {
+                    expected: None | Some(0),
+                    ..
+                }
+            )
+        });
+        match e {
+            Effect::Tag { id, add, remove } => {
+                let have = tags.entry(*id).or_insert_with(|| tags_now(*id));
+                let (mut add, mut remove) = (add.clone(), remove.clone());
+                if merges {
+                    add.retain(|t| !have.contains(t));
+                    remove.retain(|t| have.contains(t));
+                }
+                have.retain(|t| !remove.contains(t));
+                have.extend(add.iter().cloned());
+                if !(add.is_empty() && remove.is_empty()) {
+                    out.push(Effect::Tag {
+                        id: *id,
+                        add,
+                        remove,
+                    });
+                }
+                continue;
+            }
+            Effect::Patch { id, set, unset } => {
+                if set.contains_key("tags") || unset.iter().any(|f| f == "tags") {
+                    let new = tag_list(set.get("tags")).into_iter().collect();
+                    tags.insert(*id, new);
+                }
+            }
+            Effect::Unlink { id, ty, to, .. } => {
+                links.insert((*id, ty.clone(), crate::ids::display(*to)), false);
+                if table.get(ty).is_some_and(|r| r.symmetric) {
+                    links.insert((*to, ty.clone(), crate::ids::display(*id)), false);
+                }
+            }
+            Effect::Link {
+                from: Tgt::Item(from),
+                ty,
+                to,
+                extra,
+            } => {
+                let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
+                let has = |a: u64, b: u64| {
+                    view.items
+                        .get(&a)
+                        .is_some_and(|s| s.links.iter().any(|l| l.ty == *ty && l.to == b))
+                };
+                let (key, there) = match (&extra.to_ext, to) {
+                    (Some(ext), _) => {
+                        let there = ref_of_id(*from)
+                            .zip(LRef::parse(ext).ok())
+                            .is_some_and(|(f, t)| view.links.find(&f, ty, &t).is_some());
+                        (Some(ext.clone()), there)
+                    }
+                    (None, Tgt::Item(to)) => (
+                        Some(crate::ids::display(*to)),
+                        has(*from, *to) || (symmetric && has(*to, *from)),
+                    ),
+                    (None, Tgt::New(_)) => (None, false),
+                };
+                if let Some(key) = key {
+                    let key = (*from, ty.clone(), key);
+                    let there = links.get(&key).copied().unwrap_or(there);
+                    if merges && there {
+                        continue;
+                    }
+                    links.insert(key, true);
+                }
+            }
+            _ => {}
+        }
+        out.push(e.clone());
+    }
+    out
 }
 
 /// Plan a batch against `view`. Changes nothing.

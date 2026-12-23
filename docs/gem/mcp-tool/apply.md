@@ -44,7 +44,7 @@ If an id the plan showed in `would_assign` was taken first, `data.would_assign_m
 Nothing is written. `error.code`, `error.message`, `error.problems` and `error.legal_next` say what to do.
 
 - `plan_not_found` or `plan_expired`: the plan was never made, was used already, ran out (10 minutes) or the server restarted. Plan again. `cause: "applied"` or `"spent"` says the plan was used (applied, or refused); a plan refused only because an item is `locked` stays usable until it expires. With `cause: "other_session"` the plan is still there but was made in another session of yours: send apply again with the session you planned with.
-- `conflict`: a version is stale. `error.conflicts` has one row per item with who changed what, `current_state` and a `replan` when it is safe. Read, then plan again.
+- `conflict`: a version is stale. `error.conflicts` has one row per item with who changed what, `current_state` and a `replan` when it is safe. Read, then plan again. A planned `tag`, `untag` or `link` by id with no version does not conflict because another writer did it, or part of it, first: only what is left is written. When the plan would now do something else than its preview, `fresh_plan` shows what.
 - `not_supported`: `ops` held something that is not merge-safe. `legal_next` holds the exact `plan` call with the same ops.
 - `locked`, `stale_generation`, `claim_expired`: a claim is in the way, see [claim](../mcp-tool/claim.md).
 - `idempotency_key_reused`: the key belongs to another request. Use a new one.

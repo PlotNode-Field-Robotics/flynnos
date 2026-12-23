@@ -280,3 +280,33 @@ fn a_replay_without_stored_handles_gives_ids_only() {
     );
     assert_eq!(again["data"]["created_ids"].as_array().unwrap().len(), 2);
 }
+
+/// FT-1666: a conflict that says "look at fresh_plan" carries it, in the
+/// structured content and in the text, also when no item the plan read moved.
+#[test]
+fn a_conflict_that_names_a_fresh_plan_carries_it() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = task(&d, "tagged twice", "k-rp-0801");
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"tag","id":id,"tags":["one"]}],"idempotency_key":"k-rp-0802"}),
+    );
+    // the preview says the first tag op changes nothing
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"tag","id":id,"tags":["one"]},{"op":"tag","id":id,"tags":["two"]}]}),
+    );
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"untag","id":id,"tags":["one"]}],"idempotency_key":"k-rp-0803"}),
+    );
+    // now it would put the tag back, which the preview did not show
+    let (r, failed) = d.call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-rp-0804"}),
+    );
+    assert!(failed, "{r}");
+    assert_eq!(r["error"]["code"], "conflict", "{r}");
+    assert!(r["fresh_plan"]["preview"].is_array(), "{r}");
+}

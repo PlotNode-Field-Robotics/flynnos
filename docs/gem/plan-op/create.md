@@ -25,7 +25,9 @@ A plan may hold at most 50 creates and 100 links.
 
 `plan` gives a row with the `fields` (secret values masked), `parent`, `handle` and `would_assign`, the id it expects to give. That id is advisory: another writer may take it first. After `apply`, `created` maps each `$handle` to its id and `created_ids` lists every new id.
 
-A warning `likely_duplicate` names an open item of the same kind whose text is at least 60 percent alike. Check before you apply.
+A warning `likely_duplicate` names an open item of the same kind, or an earlier create of the plan, that looks like the new one (similarity 0.6 or more). The subject's words are compared; when both have a body of 5 words or more, bodies that differ outweigh shared subject words (unless the subjects match or the bodies name the same files), and bodies that name the same files and mostly agree can find a reworded twin. It is only advice: check before you apply.
+
+A ticket of any kind created with the tag `security` and no `due` gets a `due` 48 hours out, and the plan warns `security_due_set`. Tagging an existing ticket sets no date.
 
 ## When it fails
 

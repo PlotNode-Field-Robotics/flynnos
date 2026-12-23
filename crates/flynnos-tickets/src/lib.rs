@@ -684,6 +684,7 @@ impl Schema for TicketSchema {
                     "base_fields": ["subject*", "status", "category", "tags", "priority", "body", "origin_note", "start", "planned", "due", "waiting_on"],
                     "resolutions": kinds::RESOLUTIONS,
                     "priorities": kinds::PRIORITIES,
+                    "security_due": "any ticket created with the tag security and no due gets due 48 hours out (Bosun); the plan warns security_due_set",
                     "computed": computed::NAMES,
                     "lanes": computed::LANES,
                     "kinds": ks

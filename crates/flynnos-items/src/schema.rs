@@ -1751,6 +1751,68 @@ pub(crate) fn overlap(
     inter / union
 }
 
+/// A body shorter than this many words says too little to judge by.
+const BODY_MIN_WORDS: usize = 5;
+/// Bodies sharing fewer words than this are about different things.
+const BODY_DIFFERS: f64 = 0.3;
+
+/// What a create is compared by when looking for likely duplicates (FT-1648):
+/// its subject, its body and the file paths the body names.
+pub(crate) struct DupText {
+    subject: std::collections::BTreeSet<String>,
+    body: std::collections::BTreeSet<String>,
+    paths: std::collections::BTreeSet<String>,
+}
+
+impl DupText {
+    pub(crate) fn new(subject: &str, fields: &FieldMap) -> Self {
+        let body = fields.get("body").and_then(Value::as_str).unwrap_or("");
+        DupText {
+            subject: words(subject),
+            body: words(body),
+            paths: file_paths(body),
+        }
+    }
+
+    /// 0..=1, advisory. The subjects' word overlap, except that two bodies
+    /// that differ outweigh the words a templated subject shares, and two
+    /// that agree (or name the same files) find a reworded twin.
+    pub(crate) fn score(&self, other: &Self) -> f64 {
+        let subject = overlap(&self.subject, &other.subject);
+        if self.body.len() < BODY_MIN_WORDS || other.body.len() < BODY_MIN_WORDS {
+            return subject;
+        }
+        let body = overlap(&self.body, &other.body);
+        let paths = overlap(&self.paths, &other.paths);
+        let same_files = paths >= 0.5;
+        if subject < 1.0 && body < BODY_DIFFERS && !same_files {
+            0.0
+        } else if body >= crate::plan::DUPLICATE_THRESHOLD && same_files {
+            subject.max(body)
+        } else if same_files && subject >= BODY_DIFFERS {
+            subject.max((subject + paths) / 2.0)
+        } else {
+            subject
+        }
+    }
+}
+
+/// The file paths a text names: `a/b.rs`, `plan.rs`.
+fn file_paths(s: &str) -> std::collections::BTreeSet<String> {
+    s.split(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)))
+        .map(|t| t.trim_matches(['.', '/']))
+        .filter(|t| {
+            let name = t.rsplit('/').next().unwrap_or("");
+            name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                stem.len() >= 2
+                    && (1..=5).contains(&ext.len())
+                    && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+            })
+        })
+        .map(str::to_lowercase)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1817,6 +1879,48 @@ mod tests {
             "/ops/0/fields/priority",
         );
         assert_eq!(p[0].fix.as_deref(), Some("use \"urgent\""));
+    }
+
+    /// FT-1648: a templated subject is not a twin when the bodies differ; a
+    /// reworded twin with the same body and files is.
+    #[test]
+    fn duplicates_weigh_the_body_and_its_files() {
+        let text = |subject: &str, body: &str| {
+            let mut f = FieldMap::new();
+            f.insert("body".into(), serde_json::json!(body));
+            DupText::new(subject, &f)
+        };
+        let web = text(
+            "Audit 12-22: small fixes in web",
+            "the lamp list in web/src/lamps.ts sorts wrong and loses the filter",
+        );
+        let mcp = text(
+            "Audit 12-22: small fixes in mcp",
+            "a refused claim in src/claims.rs says nothing about who holds it",
+        );
+        assert!(web.score(&mcp) < 0.6, "{}", web.score(&mcp));
+        // the subjects alone would have been flagged
+        assert!(
+            similarity(
+                "Audit 12-22: small fixes in web",
+                "Audit 12-22: small fixes in mcp"
+            ) >= 0.6
+        );
+        let one = text(
+            "Brief preview drops the status",
+            "brief_preview in src/writes.rs removes the new status of an update row",
+        );
+        let two = text(
+            "Short plan answer loses what a row changes to",
+            "brief_preview in src/writes.rs removes the new status of each update row",
+        );
+        assert!(one.score(&two) >= 0.6, "{}", one.score(&two));
+        // the same subject stays a likely duplicate whatever the bodies say
+        let again = text(
+            "Audit 12-22: small fixes in web",
+            "something else entirely was written down here this time",
+        );
+        assert!(web.score(&again) >= 0.6);
     }
 
     #[test]

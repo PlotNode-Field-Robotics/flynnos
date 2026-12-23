@@ -1759,3 +1759,77 @@ fn notes_count_against_the_size_of_a_plan() {
     run(&t, &a, close(127), "k-bulk-close");
     assert!(closed(&t, 127) && !closed(&t, 128));
 }
+
+// -------------------------------------------- FT-1666 tags and links merge
+
+/// Two open tasks, FT-1 and FT-2.
+fn two_tasks<S: disc::Store>(t: &Tron<S>)
+where
+    S::Error: std::fmt::Debug,
+{
+    seed(t);
+    run(
+        t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Order the cable"}}]),
+        "second",
+    );
+}
+
+#[test]
+fn a_planned_tag_and_link_merge_with_what_another_writer_did_first() {
+    let (t, _) = mem();
+    two_tasks(&t);
+    let a = agent();
+    let b = Principal::mcp("claude", "s2");
+    let p = plan(
+        &t,
+        &a,
+        json!([
+            {"op": "tag", "id": "FT-1", "tags": ["audit", "roof"]},
+            {"op": "tag", "id": "FT-2", "tags": ["audit"]},
+            {"op": "link", "from": "FT-1", "type": "relates", "to": "FT-2"}
+        ]),
+    );
+    run(
+        &t,
+        &b,
+        json!([
+            {"op": "tag", "id": "FT-1", "tags": ["audit"]},
+            {"op": "tag", "id": "FT-2", "tags": ["audit"]},
+            {"op": "link", "from": "FT-2", "type": "relates", "to": "FT-1"}
+        ]),
+        "other",
+    );
+    apply(&t, &a, &p, "merge");
+    assert_eq!(fields(&t, 1)["tags"], json!(["audit", "roof"]));
+    assert_eq!(fields(&t, 2)["tags"], json!(["audit"]));
+}
+
+#[test]
+fn a_stale_update_beside_a_merged_tag_still_conflicts() {
+    let (t, _) = mem();
+    two_tasks(&t);
+    let a = agent();
+    let b = Principal::mcp("claude", "s2");
+    let p = plan(
+        &t,
+        &a,
+        json!([
+            {"op": "tag", "id": "FT-2", "tags": ["audit"]},
+            {"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"priority": 3}}
+        ]),
+    );
+    run(
+        &t,
+        &b,
+        json!([
+            {"op": "tag", "id": "FT-2", "tags": ["audit"]},
+            {"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"priority": 2}}
+        ]),
+        "other",
+    );
+    let f = apply_err(&t, &a, &p, "stale");
+    assert_eq!(f.code, "conflict");
+    assert_eq!(fields(&t, 1)["priority"], 2);
+}
