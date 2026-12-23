@@ -3,6 +3,8 @@
 // The URL fragment is never read here: the enrol page reads it once and
 // clears it (views/Enrol.svelte).
 
+import { splitWide } from './ticketSplit.svelte';
+
 /**
  * Every screen is one file in web/src/screens/<id>.json: its address, its
  * line on the index page, the view that draws it, where the navigation lights
@@ -201,8 +203,28 @@ function stepNow(): number {
 /** Add a step to history, numbered one past the current one; anything ahead of it is gone. */
 function push(state: { menu?: string } | null, url: string) {
   const n = stepNow() + 1;
+  const fresh = isNewScreen(url);
   history.pushState({ ...(state ?? {}), n }, '', url);
   saveTop(n);
+  // after the push, so the step left behind keeps its position for Back
+  if (fresh) toTop();
+}
+
+/**
+ * Does `url` show another screen than the one on now? The same path with
+ * another query is the same screen (a sheet, a picked row), except Views'
+ * `kind` (Tickets, Codex). The Tickets split keeps its list where it is.
+ */
+function isNewScreen(url: string): boolean {
+  const to = new URL(url, location.href);
+  const split = (p: string) => p === '/views' || /^\/i\/FT-\d+$/.test(p);
+  if (splitWide.current && split(location.pathname) && split(to.pathname)) return false;
+  const kind = (q: string) => new URLSearchParams(q).get('kind');
+  return to.pathname !== location.pathname || (to.pathname === '/views' && kind(to.search) !== kind(location.search));
+}
+
+function toTop() {
+  scrollTo({ top: 0, left: 0, behavior: 'instant' });
 }
 
 /** Replace this step's address (and state), keeping its number. */
@@ -279,9 +301,9 @@ export function hrefFor(view: ViewId, sheet: string | null = null, id: string | 
   return d.path + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
 }
 
-/** The permanent address of an item. */
+/** The permanent address of an item; a device (DV-n) opens on the Devices screen. */
 export function itemHref(id: string): string {
-  return `/i/${id}`;
+  return /^DV-\d{1,12}$/.test(id) ? `/devices?d=${id}` : `/i/${id}`;
 }
 
 /** For <a href={itemHref(id)}> links: plain left-clicks open the item in place. */
@@ -372,6 +394,7 @@ export function goBack() {
     // up a level replaces this entry, the way Home Assistant's arrow does: Back again does not return here
     replace(up.menu ? { menu: up.menu } : null, up.href);
     sync();
+    toTop();
   }
 }
 
@@ -434,7 +457,9 @@ function appLink(e: MouseEvent) {
   if (to === 'views' && route.view === 'item') return;
   if (!dispatchEvent(new Event('beforeunload', { cancelable: true }))) return;
   e.preventDefault();
-  push(null, a.pathname + a.search);
+  // a plain link to a device's record goes to the device, like itemHref
+  const id = itemIdOf(a.pathname);
+  push(null, id?.startsWith('DV-') ? itemHref(id) : a.pathname + a.search);
   sync();
 }
 

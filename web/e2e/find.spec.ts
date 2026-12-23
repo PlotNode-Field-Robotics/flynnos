@@ -80,7 +80,7 @@ test('prefixes narrow the search: t: tickets, n: notes, > commands', async ({ pa
   await expect(dlg.locator('[data-find-capture]')).toHaveCount(0);
 });
 
-test('a result row becomes the card, and arrow keys move between rows', async ({ page }) => {
+test('a result row opens its item, and arrow keys move between rows', async ({ page }) => {
   await openShell(page, '/');
   const { dlg, box } = await openFind(page);
   await box.fill('generator');
@@ -90,8 +90,11 @@ test('a result row becomes the card, and arrow keys move between rows', async ({
   const first = await card.getAttribute('data-find-card');
   await box.press('ArrowDown');
   await expect(dlg.locator('[data-find-item]')).toBeFocused();
+  const other = await dlg.locator('[data-find-item]').getAttribute('data-find-item');
+  expect(other).not.toBe(first);
   await dlg.locator('[data-find-item]').click();
-  await expect(card).not.toHaveAttribute('data-find-card', first ?? '');
+  await expect(page).toHaveURL(new RegExp(`/i/${other}$`));
+  await expect(dlg).toBeHidden();
 });
 
 test('capture this: one press files it with no kind', async ({ page }) => {
