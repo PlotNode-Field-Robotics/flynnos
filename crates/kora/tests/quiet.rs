@@ -651,20 +651,20 @@ fn other_units_on_other_devices_are_another_problem() {
     fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
     assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
     let next = T0 + 2 * DAY;
-    kora.tick(next - HOUR, None);
+    kora.with_real_mut(|e| e.close_stale(next - HOUR));
     fail(&kora, &c, "DV-6", "b.service", next);
     fail(&kora, &d, "DV-12", "b.service", next + MIN);
     assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
     // the first set again is a repeat
     let again = T0 + 4 * DAY;
-    kora.tick(again - HOUR, None);
+    kora.with_real_mut(|e| e.close_stale(again - HOUR));
     fail(&kora, &a, "DV-4", "a.service", again);
     fail(&kora, &b, "DV-13", "a.service", again + MIN);
     assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
     // one of the second set with another device: that set is new, also when
     // its first member is itself a repeat
     let other = T0 + 6 * DAY;
-    kora.tick(other - HOUR, None);
+    kora.with_real_mut(|e| e.close_stale(other - HOUR));
     fail(&kora, &c, "DV-6", "b.service", other);
     fail(&kora, &a, "DV-4", "b.service", other + MIN);
     assert_eq!(rows(&kora).len(), 3, "{:?}", rows(&kora));
@@ -680,7 +680,7 @@ fn a_unit_that_shared_one_incident_later_gets_its_own_row() {
     fail(&kora, &b, "DV-13", "b.service", T0 + MIN);
     assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
     let next = T0 + 2 * DAY;
-    kora.tick(next - HOUR, None);
+    kora.with_real_mut(|e| e.close_stale(next - HOUR));
     fail(&kora, &a, "DV-4", "a.service", next);
     assert_eq!(rows(&kora).len(), 1, "a counts on its row");
     fail(&kora, &b, "DV-13", "b.service", next + HOUR);
@@ -700,7 +700,7 @@ fn a_users_unit_is_not_the_system_unit_of_the_same_name() {
     };
     send(&kora, &k, "DV-4", vec![crashed("system", T0)], T0);
     let next = T0 + DAY;
-    kora.tick(next - HOUR, None);
+    kora.with_real_mut(|e| e.close_stale(next - HOUR));
     send(&kora, &k, "DV-4", vec![crashed("user:1000", next)], next);
     assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
 }
