@@ -898,34 +898,53 @@ const CADDY: &str = "   caddy : user NOT in sudoers ; PWD=<secret> ; USER=root ;
 
 #[test]
 fn a_refused_service_is_one_report_that_says_what_it_means() {
+    // the two lines in either order: together, minutes apart, and so far
+    // apart that the incident closed in between
     for pam_first in [true, false] {
-        let t = Tmp::new("sudocaddy");
-        let kora = open_at(&t, T0);
-        let k = enrol(&kora, "DV-4", T0);
-        let start = |kora: &Kora, at: i64| {
-            let mut lines = vec![
-                journal(at, Severity::Critical, PAM_CADDY),
-                journal(at + 1, Severity::Critical, CADDY),
-            ];
+        for gap in [0, 5 * MIN, 2 * HOUR] {
+            let t = Tmp::new("sudocaddy");
+            let kora = open_at(&t, T0);
+            let k = enrol(&kora, "DV-4", T0);
+            let mut lines = [PAM_CADDY, CADDY];
             if !pam_first {
                 lines.reverse();
             }
-            send(kora, &k, "DV-4", lines, at);
-            kora.tick(at + 45 * MIN, None);
-        };
-        start(&kora, T0);
-        drop(kora);
-        let kora = open_at(&t, T0 + HOUR);
-        start(&kora, T0 + DAY);
-        let row = only_row(&kora, "sudo_denied");
-        let said = row["issue"].as_str().unwrap();
-        for want in ["caddy", "/usr/bin/tee", "harmless", "skip_install_trust"] {
-            assert!(said.contains(want), "{want}: {said}");
+            // not `tick`: this device sends no heartbeat, so a day later
+            // she would rightly say it went silent
+            let close = |kora: &Kora, at: i64| {
+                kora.with_real_mut(|e| e.close_stale(at));
+            };
+            let start = |kora: &Kora, at: i64| {
+                let line = |m: &str, at: i64| journal(at, Severity::Critical, m);
+                if gap == 0 {
+                    let both = vec![line(lines[0], at), line(lines[1], at + 1)];
+                    send(kora, &k, "DV-4", both, at);
+                } else {
+                    send(kora, &k, "DV-4", vec![line(lines[0], at)], at);
+                    close(kora, at + gap - 1);
+                    let later = at + gap;
+                    send(kora, &k, "DV-4", vec![line(lines[1], later)], later);
+                }
+                close(kora, at + gap + 45 * MIN);
+            };
+            start(&kora, T0);
+            drop(kora);
+            let kora = open_at(&t, T0 + DAY - HOUR);
+            start(&kora, T0 + DAY);
+            let case = format!("pam first {pam_first}, gap {gap}");
+            let row = only_row(&kora, "sudo_denied");
+            let said = row["issue"].as_str().unwrap();
+            for want in ["caddy", "/usr/bin/tee", "harmless", "skip_install_trust"] {
+                assert!(said.contains(want), "{case}: {want}: {said}");
+            }
+            assert_eq!(row["urgency"], "low", "{case}: {row}");
+            if gap == 0 {
+                assert_eq!(row["seen_count"], 2, "{case}: {row}");
+            }
+            let other = listed(&kora, "open_ticket");
+            assert!(other.is_empty(), "{case}: {other:?}");
+            assert_eq!(open_incidents(&kora), 0, "{case}");
         }
-        assert_eq!(row["urgency"], "low", "{row}");
-        assert_eq!(row["seen_count"], 2, "{row}");
-        assert!(listed(&kora, "open_ticket").is_empty());
-        assert_eq!(open_incidents(&kora), 0);
     }
 }
 
@@ -956,6 +975,8 @@ fn a_refused_person_is_normal_and_another_user_is_another_report() {
             .contains("/usr/bin/apt")
     );
     assert_eq!(of("www-data")["urgency"], "low");
+    // a normal report still makes no ticket row beside it
+    assert!(listed(&kora, "open_ticket").is_empty());
 }
 
 #[test]
