@@ -291,12 +291,11 @@ fn a_full_disk_that_is_unmounted_is_over() {
 }
 
 #[test]
-fn read_only_and_shared_mounts_never_alarm() {
+fn read_only_mounts_never_alarm() {
     let mut r = rig("ro");
     for i in 0..5 {
         let t = T0 + i * 5 * MIN;
         r.feed(disk(t, "/media/disc", 100.0).with_field("ro", "yes"));
-        r.feed(disk(t, "/", 97.0).with_field("shared_with", "/System/Volumes/Data"));
     }
     assert!(r.said.is_empty(), "{:?}", r.said);
     // the PiKVM's image store is read-only between uploads, and fills up

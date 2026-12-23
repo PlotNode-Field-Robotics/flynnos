@@ -111,7 +111,7 @@ fn spool_survives_restart_and_torn_line() {
             .unwrap();
         c = s.push(Kind::Event, Severity::Error, body(10)).unwrap();
         s.ack(&[a]).unwrap();
-        s.sync();
+        s.sync().unwrap();
     }
     // A power cut mid-write leaves half a line.
     {
@@ -627,7 +627,7 @@ fn the_batch_id_survives_a_restart() {
             .as_str()
             .unwrap()
             .to_string();
-        sp.lock().unwrap().sync();
+        sp.lock().unwrap().sync().unwrap();
     }
     let s = Spool::open(&dir, 1 << 20).unwrap();
     assert_eq!(s.batch().map(|b| b.0), Some(id.clone()));

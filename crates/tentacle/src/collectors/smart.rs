@@ -3,13 +3,16 @@
 //! and reports a counter that climbed since the last poll in smartd's own
 //! words (`Device: /dev/sda, SMART Prefailure Attribute: 5
 //! Reallocated_Sector_Ct changed from 0 to 8`). Serial numbers and WWNs
-//! are never read into an event.
+//! are never read into an event; a hash of them, which stays on the device,
+//! tells one disk from another across restarts.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Poll, cut};
 use crate::util::run_cmd;
@@ -93,6 +96,8 @@ struct Report {
     #[serde(default)]
     device: DeviceInfo,
     model_name: Option<String>,
+    serial_number: Option<String>,
+    wwn: Option<serde_json::Value>,
     #[serde(default)]
     smart_status: Status,
     #[serde(default)]
@@ -112,6 +117,8 @@ pub struct Reading {
     pub device: String,
     /// The model, if known.
     pub model: Option<String>,
+    /// A hash of the serial number or WWN. Never put in an event.
+    pub identity: Option<String>,
     /// SMART overall health passed.
     pub passed: Option<bool>,
     /// Temperature, Celsius.
@@ -127,6 +134,20 @@ pub struct Reading {
     pub nvme_critical: Option<u64>,
     /// NVMe percentage used.
     pub nvme_used_pct: Option<u64>,
+}
+
+/// Which disk this is, as a hash of what only it has. None when it names
+/// neither a serial number nor a WWN.
+fn identity(r: &Report) -> Option<String> {
+    let serial = r.serial_number.as_deref().unwrap_or_default();
+    let wwn = r.wwn.as_ref().map(ToString::to_string).unwrap_or_default();
+    if serial.is_empty() && wwn.is_empty() {
+        return None;
+    }
+    let model = r.model_name.as_deref().unwrap_or_default();
+    let text = format!("tentacle-smart\0{model}\0{serial}\0{wwn}");
+    let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    Some(crate::util::hex(hash.as_ref()))
 }
 
 /// Parse `smartctl -j -a <dev>`.
@@ -147,6 +168,7 @@ pub fn parse_report(json: &[u8]) -> Result<Reading, String> {
     let mut out = Reading {
         device: r.device.name.clone(),
         model: r.model_name.clone(),
+        identity: identity(&r),
         passed: r.smart_status.passed,
         temp_c: r.temperature.current,
         power_cycles: r.power_cycle_count,
@@ -313,12 +335,51 @@ pub fn events(device: &str, now_ms: i64, r: &Reading, prev: Option<&Reading>) ->
     out
 }
 
+/// What is kept of a reading across restarts, so that a counter that rose
+/// while the Tentacle was down is still seen (FT-1582). Health verdicts are
+/// left out: a failing disk is said again after a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    model: Option<String>,
+    power_on_hours: Option<u64>,
+    counters: BTreeMap<String, (u32, String, bool, u64)>,
+}
+
+/// Largest memory file read back.
+const MAX_MEMORY: u64 = 256 * 1024;
+
+impl Kept {
+    /// The earlier reading of the same disk this stands for. One with
+    /// fewer hours now than then is not compared.
+    fn before(&self, now: &Reading) -> Option<Reading> {
+        (self.model == now.model && now.power_on_hours >= self.power_on_hours).then(|| Reading {
+            device: now.device.clone(),
+            model: self.model.clone(),
+            identity: now.identity.clone(),
+            // A reboot raises it: not a thing to report.
+            power_cycles: None,
+            power_on_hours: self.power_on_hours,
+            counters: self.counters.clone(),
+            // unknown, so that a verdict now is said
+            passed: None,
+            temp_c: None,
+            nvme_critical: None,
+            nvme_used_pct: None,
+        })
+    }
+}
+
 /// The SMART poller.
 pub struct Smart {
     smartctl: String,
     devices: Vec<String>,
     interval: Duration,
     last: BTreeMap<String, Reading>,
+    /// Where the counters are kept, what they are by disk identity, and
+    /// what the file holds.
+    memory: Option<PathBuf>,
+    kept: BTreeMap<String, Kept>,
+    written: BTreeMap<String, Kept>,
 }
 
 impl Smart {
@@ -329,6 +390,33 @@ impl Smart {
             devices,
             interval,
             last: BTreeMap::new(),
+            memory: None,
+            kept: BTreeMap::new(),
+            written: BTreeMap::new(),
+        }
+    }
+
+    /// Keep the counters in `path` across restarts.
+    #[must_use]
+    pub fn with_memory(mut self, path: PathBuf) -> Smart {
+        let mut text = Vec::new();
+        if std::fs::File::open(&path)
+            .is_ok_and(|f| f.take(MAX_MEMORY).read_to_end(&mut text).is_ok())
+        {
+            self.kept = serde_json::from_slice(&text).unwrap_or_default();
+            self.written.clone_from(&self.kept);
+        }
+        self.memory = Some(path);
+        self
+    }
+
+    fn remember(&mut self) {
+        let Some(path) = &self.memory else { return };
+        if self.kept != self.written
+            && let Ok(text) = serde_json::to_vec(&self.kept)
+            && crate::util::write_atomic(path, &text, 0o600).is_ok()
+        {
+            self.written.clone_from(&self.kept);
         }
     }
 }
@@ -392,12 +480,31 @@ impl Poll for Smart {
             }
             match res {
                 Ok(r) => {
-                    out.extend(events(device, now_ms, &r, self.last.get(&dev)));
+                    // By the disk, not the name: two can swap names.
+                    let prev = self
+                        .last
+                        .get(&dev)
+                        .filter(|p| p.identity == r.identity)
+                        .cloned()
+                        .or_else(|| {
+                            let kept = self.kept.get(r.identity.as_ref()?)?;
+                            kept.before(&r)
+                        });
+                    out.extend(events(device, now_ms, &r, prev.as_ref()));
+                    if let Some(id) = &r.identity {
+                        let kept = Kept {
+                            model: r.model.clone(),
+                            power_on_hours: r.power_on_hours,
+                            counters: r.counters.clone(),
+                        };
+                        self.kept.insert(id.clone(), kept);
+                    }
                     self.last.insert(dev, r);
                 }
                 Err(e) => errors.push(format!("{dev}: {e}")),
             }
         }
+        self.remember();
         if errors.is_empty() {
             Ok(())
         } else {

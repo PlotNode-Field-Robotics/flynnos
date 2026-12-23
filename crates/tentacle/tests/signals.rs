@@ -299,6 +299,39 @@ fn signals() -> Vec<Signal> {
             "gateway probe failed: no answer",
             Ignored("no playbook yet: it is counted in the unexplained digest"),
         ),
+        // the agent's own trouble (FT-1577, FT-1578, FT-1582)
+        s(
+            App,
+            Warning,
+            "the spool file was damaged: 1 lines were skipped; a copy is kept as spool.jsonl.damaged for 30 days",
+            Ignored("nothing to do on the device; the copy is there to look at"),
+        ),
+        s(
+            App,
+            Error,
+            "collector spool stalled: cannot be written",
+            Playbook("collector_stalled"),
+        )
+        .with(&[("component", "tentacle"), ("collector", "spool")]),
+        s(
+            App,
+            Warning,
+            "the spool could not be written for 9 s; reading the logs was paused (0 of the Tentacle's own items lost)",
+            Ignored("said once it is over; nothing is left to do on the device"),
+        ),
+        s(
+            App,
+            Error,
+            "the push thread panicked and is started again",
+            Ignored("a bug to fix in code; the thread is already started again"),
+        ),
+        s(
+            App,
+            Error,
+            "collector x panicked and is started again",
+            Ignored("a bug to fix in code; the collector is already started again"),
+        )
+        .with(&[("component", "tentacle"), ("collector", "x")]),
         s(
             Network,
             Error,
@@ -468,7 +501,7 @@ fn docker_signals() -> Vec<Signal> {
 /// not events of their own: reading a log line's level, ordering, tests of
 /// a level.)
 const LEVELS: &[(&str, usize)] = &[
-    ("agent.rs", 9),
+    ("agent.rs", 12),
     ("collectors/apps.rs", 3),
     ("collectors/docker.rs", 4),
     ("collectors/journal.rs", 14),
@@ -476,6 +509,7 @@ const LEVELS: &[(&str, usize)] = &[
     ("collectors/mac_power.rs", 1),
     ("collectors/mac_system.rs", 4),
     ("collectors/metrics.rs", 1),
+    ("collectors/mod.rs", 1),
     ("collectors/network.rs", 4),
     ("collectors/oslog.rs", 6),
     ("collectors/packages.rs", 4),
