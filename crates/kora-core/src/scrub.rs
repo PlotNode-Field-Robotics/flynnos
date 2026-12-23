@@ -1640,6 +1640,11 @@ impl Scrubber {
             .address_run
             .replace_all(&s, |c: &Captures| {
                 let (run, host) = (&c[1], &c[2]);
+                // `pw=x!y@host.de/more` is the last pass's: cut here, the
+                // key would go and the rest of the value would stay.
+                if password_key_at(&s[..c.get(1).map_or(0, |m| m.start())], run) {
+                    return c[0].to_string();
+                }
                 let name = p.key_prefix.find(run).map_or("", |m| m.as_str());
                 // A random run in front of `=` is no key name.
                 let name = if name.split(['_', '.', '-', '=']).any(random_run) {
@@ -2481,6 +2486,23 @@ fn plain_pass(before: &str, name: &str, val: &str) -> bool {
                     .split_once('=')
                     .is_some_and(|(k, v)| !password_name(k) && plain(v))
         })
+}
+
+/// Does a password key take `run`: one inside it, followed by `=`, or one at
+/// the end of `before`, followed by `=` or `:`?
+fn password_key_at(before: &str, run: &str) -> bool {
+    let key = |t: &str| {
+        let name = t
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
+            .next();
+        password_name(name.unwrap_or(""))
+    };
+    let quoting = [' ', '\t', '"', '\'', '\\'];
+    before
+        .trim_end_matches(quoting)
+        .strip_suffix([':', '='])
+        .is_some_and(|t| key(t.trim_end_matches(quoting)))
+        || run.match_indices('=').any(|(i, _)| key(&run[..i]))
 }
 
 /// Is the last part of a name a short password name?

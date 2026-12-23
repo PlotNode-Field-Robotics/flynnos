@@ -366,3 +366,23 @@ fn ordinary_text_before_an_address_stays() {
         assert_eq!(clean(line), want, "{line}");
     }
 }
+
+/// A password key inside the run in front of `@host` leaves the whole value
+/// to the password rule, the part after the domain too.
+#[test]
+fn a_password_key_before_a_host_takes_the_whole_value() {
+    let (a, b) = (["zq7vk", "2mt"].concat(), ["4xp", "wgc"].concat());
+    for key in ["pw", "pass", "psk"] {
+        for sep in [";", "&", ","] {
+            for tail in ["/TailPart", ""] {
+                for eq in ["=", ":"] {
+                    let line = format!("db=1{sep}{key}{eq}{a}!{b}@x.de{tail}");
+                    let out = clean(&line);
+                    for part in [a.as_str(), b.as_str(), "TailPart"] {
+                        assert!(!out.contains(part), "{line} -> {out}");
+                    }
+                }
+            }
+        }
+    }
+}
