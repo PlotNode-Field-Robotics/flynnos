@@ -300,14 +300,19 @@ impl Interim {
 
     fn prune(&mut self, now: i64) {
         self.plans.retain(|_, p| p.expires_ms > now);
-        // at most 32 live plans per agent: drop the oldest
-        let mut per: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        // at most 32 live plans per agent: drop the oldest. Plan numbers are
+        // random, so age is the expiry; the number only settles plans made
+        // in the same millisecond
+        let mut per: BTreeMap<String, Vec<(i64, u64)>> = BTreeMap::new();
         for (n, p) in &self.plans {
-            per.entry(p.who.agent().to_owned()).or_default().push(*n);
+            per.entry(p.who.agent().to_owned())
+                .or_default()
+                .push((p.expires_ms, *n));
         }
-        for (_, ns) in per {
+        for (_, mut ns) in per {
             if ns.len() > 32 {
-                for n in &ns[..ns.len() - 32] {
+                ns.sort_unstable();
+                for (_, n) in &ns[..ns.len() - 32] {
                     self.plans.remove(n);
                 }
             }
