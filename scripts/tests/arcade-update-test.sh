@@ -286,6 +286,8 @@ case "$*" in
     echo "$(($(cat "$BOX/invocation" 2> /dev/null || echo 0) + 1))" > "$BOX/invocation"
     # CADDY_BLIPS: once, at the first restart
     if [ -n "${CADDY_BLIPS:-}" ] && [ ! -e "$BOX/blip" ]; then echo "$CADDY_BLIPS" > "$BOX/blip"; fi
+    # CADDY_BACK: a Portal that was down answers again from the restart on
+    [ -z "${CADDY_BACK:-}" ] || rm -f "$BOX/caddy-down"
     # BREAKS: from here on no build is healthy
     [ -z "${BREAKS:-}" ] || touch "$BOX/broken"
     ! grep -q HANG "$BOX/running" || exec /usr/bin/sleep 60
@@ -331,7 +333,12 @@ cat > "$x/stub/stat" << 'EOF'
 #!/usr/bin/env bash
 if [ "$2" = %u ]; then echo 0; else echo 755; fi
 EOF
-printf '#!/usr/bin/env bash\nexit 0\n' > "$x/stub/sleep"
+# DIES_IN_WAIT: the daemon turns unhealthy while the Portal is asked again (the
+# Portal stub still hears its version)
+cat > "$x/stub/sleep" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = 10 ] && [ -n "${DIES_IN_WAIT:-}" ]; then printf '#!/bin/sh\n[ "$1" != version ] || { echo "flynnosd 2"; exit 0; }\nexit 1\n' > "$BOX/running"; fi
+EOF
 # the MCP door: runs the command as given (nobody is flynnos here)
 cat > "$x/stub/systemd-run" << 'EOF'
 #!/usr/bin/env bash
@@ -864,6 +871,52 @@ rm "$x/broken"
 up || no "unhealthy rollback, repaired: exit $? $(cat "$x/out")"
 [ ! -s "$x/out" ] || no "unhealthy rollback, repaired: not quiet: $(cat "$x/out")"
 grep -q 'restart flynnosd' "$x/log" && no "unhealthy rollback, repaired: restarted"
+
+# FT-1708: a run by hand with the Portal down still requires MCP of the new build
+MCP_NEW=dead release bbbbbbb 2 ok
+box ok
+echo "last good one" > "$x/bin/flynnosd.prev"
+touch "$x/caddy-down"
+up AUTO=0 CADDY_BACK=1 && no "by hand, Portal down, MCP dead: exit 0"
+is_old "by hand, Portal down, MCP dead"
+grep -q '^bbbbbbb [^ ]* soft-fail: the MCP check' "$x/state/arcade-failed" || no "by hand, Portal down, MCP dead: not listed"
+[ "$(cat "$x/bin/flynnosd.prev")" = "last good one" ] || no "by hand, Portal down, MCP dead: .prev was overwritten"
+
+# FT-1708: the daemon dies while a blip is waited out: rolled back
+release bbbbbbb 2 ok
+box ok
+up CADDY_BLIPS=3 DIES_IN_WAIT=1 && no "dies in the wait: exit 0"
+is_old "dies in the wait"
+
+# FT-1708: the disk is full when the third try notes the flynnosd start
+box ok
+for t in 1 2; do up CADDY_DIES=1; rm "$x/caddy-down"; done
+up CADDY_DIES=1 FAIL='sed -i *run *' && no "cap, full disk: exit 0"
+rm "$x/caddy-down"
+[ "$(grep -c '\[run ' "$x/state/arcade-failed")" = 2 ] || no "cap, full disk: the test did not stop the third note"
+up && no "cap, disk freed: tried without a restart"
+grep -q 'restart flynnosd' "$x/log" && no "cap, disk freed: restarted"
+echo 300 > "$x/invocation"
+up || no "cap, disk freed and restarted: exit $? $(cat "$x/out" "$x/err")"
+is_new "cap, disk freed and restarted"
+
+# FT-1708: a line that a full disk cut off is not read as a refusal
+release bbbbbbb 2 ok
+for f in none 'sed -i *'; do
+  box ok
+  printf 'bbbbbbb 2026-01-01T00:00:00Z unheal' > "$x/state/arcade-failed"
+  up FAIL="$f" || no "cut-off line ($f): exit $? $(cat "$x/out" "$x/err")"
+  is_new "cut-off line ($f)"
+done
+# and it does not swallow the next line
+release bbbbbbb 2 sick
+box ok
+printf 'ccccccc 2026-01-01T00:00:00Z rol' > "$x/state/arcade-failed"
+up && no "after a cut-off line: exit 0"
+grep -q '^bbbbbbb [^ ]* rolled back:' "$x/state/arcade-failed" || no "after a cut-off line: listed as $(cat "$x/state/arcade-failed")"
+grep -q ccccccc "$x/state/arcade-failed" && no "after a cut-off line: it was kept"
+up || no "after a cut-off line, next run: exit $?"
+grep -q 'restart flynnosd' "$x/log" && no "after a cut-off line: tried again"
 
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"

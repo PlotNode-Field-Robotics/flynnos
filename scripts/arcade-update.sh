@@ -68,9 +68,11 @@
 # nothing, until a newer build is there or flynnosd was restarted by somebody
 # (the owner's repair, a reboot, the nightly backup): each restart gives one
 # more try. "[run <id>]" on the line is the flynnosd start the rollback left.
-# A "rollback-unhealthy:" line says the previous build was not healthy after the
-# rollback either: while that build is the newest and the install is not
-# healthy, every run fails and says so.
+# An empty file STATE_DIR/arcade-rollback-unhealthy-<sha> says the previous
+# build was not healthy after the rollback either: while that build is the
+# newest and the install is not healthy, every run fails and says so.
+# A last line of arcade-failed with no newline is a write that a full disk cut
+# off: it is not read, and it is dropped before the next line is added.
 #
 # While files are being replaced, STATE_DIR/arcade-pending says so (what is
 # going in and how to undo it). It goes away only when the new build is proven
@@ -256,17 +258,29 @@ if [ "$AUTO" = 1 ]; then
 fi
 
 # Builds that failed or were rolled back: "<short sha> <UTC time> <why>" per line.
+failed_lines() { # the complete lines of the failed list
+  [ -r "$FAILED" ] || return 0
+  if [ -n "$(tail -c 1 "$FAILED")" ]; then sed '$d' "$FAILED"; else cat "$FAILED"; fi
+}
+add_failed() { # $1 = sha, rest = why. A cut-off last line must not swallow this one.
+  s=$1
+  shift
+  if [ -s "$FAILED" ] && [ -n "$(tail -c 1 "$FAILED")" ]; then
+    # dropped; where that cannot be written, at least ended
+    sudo sed -i '$d' "$FAILED" || echo | sudo tee -a "$FAILED" > /dev/null
+  fi
+  printf '%s %s %s\n' "$s" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | sudo tee -a "$FAILED" > /dev/null
+}
 is_failed() {
-  [ -r "$FAILED" ] && awk -v s="$1" '
-    $1 != s || $3 == "unhealthy-box:" || $3 == "rollback-unhealthy:" {next}
+  failed_lines | awk -v s="$1" '
+    $1 != s || $3 == "unhealthy-box:" {next}
     $3 == "interrupted:" {n++; next}
     $3 == "soft-fail:" {m++; next}
     {f = 1}
-    END {exit !(f || n > 1 || m > 2)}' "$FAILED"
+    END {exit !(f || n > 1 || m > 2)}'
 }
 soft_try() { # which try of a soft-failing build this one is: 1, 2 or 3
-  [ -r "$FAILED" ] || { echo 1; return; }
-  awk -v s="$1" '$1 == s && $3 == "soft-fail:" {n++} END {print n + 1}' "$FAILED"
+  failed_lines | awk -v s="$1" '$1 == s && $3 == "soft-fail:" {n++} END {print n + 1}'
 }
 # $1 = which check: the line for the failed list
 soft_why() {
@@ -275,33 +289,41 @@ soft_why() {
     "$p_sides" "$([ "$p_mcp" != 1 ] || printf ' mcp')"
 }
 soft_needs() { # what any try of a soft-failing build required: side units, mcp
-  [ -r "$FAILED" ] || return 0
-  awk -v s="$1" '$1 == s && $3 == "soft-fail:" && match($0, /\[needs[^]]*\]/) {print substr($0, RSTART + 6, RLENGTH - 7)}' "$FAILED"
+  failed_lines | awk -v s="$1" '$1 == s && $3 == "soft-fail:" && match($0, /\[needs[^]]*\]/) {print substr($0, RSTART + 6, RLENGTH - 7)}'
 }
 # rolled back on a box that was unhealthy before it: waits for a healthy box
-is_waiting() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {f = 1} END {exit !f}' "$FAILED"; }
+is_waiting() { failed_lines | awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {f = 1} END {exit !f}'; }
 # which start of flynnosd is running: it changes with every restart
 run_id() { systemctl show -p InvocationID --value "$SERVICE" 2> /dev/null || true; }
 sick_tries() {
-  [ -r "$FAILED" ] || { echo 0; return; }
-  awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {n++} END {print n + 0}' "$FAILED"
+  failed_lines | awk -v s="$1" '$1 == s && $3 == "unhealthy-box:" {n++} END {print n + 0}'
 }
 # out of tries, and nobody has restarted flynnosd since the last one (an id that
 # cannot be read counts as no restart)
 sick_capped() {
-  [ -r "$FAILED" ] || return 1
-  awk -v s="$1" -v r="$(run_id)" -v max="$SICK_TRIES" '
+  failed_lines | awk -v s="$1" -v r="$(run_id)" -v max="$SICK_TRIES" '
     $1 == s && $3 == "unhealthy-box:" {
       n++
       last = match($0, /\[run [0-9a-f]+\]$/) ? substr($0, RSTART + 5, RLENGTH - 6) : ""
     }
-    END {exit !(n >= max && (last == "" || r == "" || last == r))}' "$FAILED"
+    END {exit !(n >= max && (last == "" || r == "" || last == r))}'
 }
-left_sick() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s && $3 == "rollback-unhealthy:" {f = 1} END {exit !f}' "$FAILED"; }
+# Write on the unhealthy-box lines of a build which start of flynnosd they are
+# from (sed -i renames a whole new file over the old one, so a full disk leaves
+# the list as it was). A line that has its note keeps it.
+stamp_run() {
+  id=$(run_id)
+  case "$id" in
+    "" | *[!0-9a-f]*) ;;
+    *) sudo sed -i "/^$1 [^ ]* unhealthy-box:/{/\[run [0-9a-f]*\]\$/!s/\$/ [run $id]/}" "$FAILED" \
+      || err "could not note the flynnosd start in $FAILED" ;;
+  esac
+}
+LEFT_SICK="$STATE_DIR/arcade-rollback-unhealthy" # -<sha>: an empty file, which even a full disk can take
 bad_build() { # $1 = short sha, rest = why. Never try this build again by itself.
   b=$1
   shift
-  printf '%s %s %s\n' "$b" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | sudo tee -a "$FAILED" > /dev/null || true
+  add_failed "$b" "$*" || true
   err "error: $*"
   err "build $b is now listed in $FAILED and is not tried again by itself (FORCE=1, or delete its line, to retry)"
   journal "refused $b: $* (not retried)"
@@ -505,6 +527,12 @@ current_web_id() { # the build id `current` names now, or nothing
 
 # A short Caddy blip must not roll back and list a good build: when only the
 # Portal check failed, ask 3 more times, 10 s apart, before giving up.
+# Against the unit's TimeoutStartSec=10min: a Portal that never answers costs
+# three rounds of checks (new build, these 3, previous build), at most about
+# 170 + 75 + 170 s even if each of a check's 3 requests takes its full 5 s,
+# which leaves 3 minutes for the download and two restarts (seconds each on
+# ARCADE). Restarts that take RESTART_TIMEOUT do not fit: systemd then stops the
+# run, the TERM trap rolls back, and $PENDING lets the next run finish.
 portal_again() {
   i=0
   while [ "$i" -lt 3 ]; do
@@ -581,6 +609,7 @@ commit_update() { # the new build is proven healthy: nothing to undo from here o
   printf '%s %s\n' "$p_sha" "$p_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
   sudo sync
   sudo rm -f "$PENDING"
+  sudo rm -f "$LEFT_SICK"-* || true # about an install that is gone now
 }
 put_back() { # $1 = folder, $2 = file
   # a full disk has no room for a copy: then the kept file itself is linked in
@@ -598,7 +627,7 @@ undo_update() { # $1 = why, for the failed list
   # first of all: never install this build again by itself (else the timer
   # would install it and roll it back every minute)
   if [ "$p_listed" != 1 ]; then
-    printf '%s %s %s\n' "$p_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" | sudo tee -a "$FAILED" > /dev/null
+    add_failed "$p_sha" "$1"
     echo "listed=1" | sudo tee -a "$PENDING" > /dev/null
   fi
   if [ -z "$p_saved" ]; then
@@ -647,10 +676,7 @@ undo_update() { # $1 = why, for the failed list
     return 0
   fi
   sudo rm -f "$PENDING"
-  # appended, not rewritten: that works on a disk too full for a new file
-  [ "$rollback_ok" = 1 ] \
-    || printf '%s %s rollback-unhealthy: the previous build is not healthy either\n' "$p_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    | sudo tee -a "$FAILED" > /dev/null || err "could not note the unhealthy rollback in $FAILED"
+  [ "$rollback_ok" = 1 ] || sudo touch "$LEFT_SICK-$p_sha" || err "could not note the unhealthy rollback in $STATE_DIR"
   # read-only with the previous build too: the box, not this build, so it is
   # listed as for any unhealthy box and tried again once the box is healthy
   if read_only; then
@@ -659,14 +685,7 @@ undo_update() { # $1 = why, for the failed list
     err "WARNING: after the rollback $READ_ONLY"
     journal "WARNING: after the rollback of $p_sha $READ_ONLY"
   fi
-  # which start of flynnosd this try left behind (sed -i renames a whole new
-  # file over the old one, so a full disk leaves the list as it was)
-  id=$(run_id)
-  case "$id" in
-    "" | *[!0-9a-f]*) ;;
-    *) sudo sed -i "/^$p_sha [^ ]* unhealthy-box:/{/\[run [0-9a-f]*\]\$/!s/\$/ [run $id]/}" "$FAILED" \
-      || err "could not note the flynnosd start in $FAILED" ;;
-  esac
+  stamp_run "$p_sha" # which start of flynnosd this try left behind
   capped=""
   n=$(sick_tries "$p_sha")
   [ "$n" -lt "$SICK_TRIES" ] \
@@ -737,7 +756,7 @@ if [ "$FORCE" != 1 ]; then
     net_ok
     if [ "$AUTO" = 1 ]; then
       # the rollback left the box unhealthy: keep saying so until it is well
-      if left_sick "$build_sha" && [ "$(service_state)" != activating ] \
+      if [ -e "$LEFT_SICK-$build_sha" ] && [ "$(service_state)" != activating ] \
         && ! { plain_ok && running_is "$BIN_DIR/flynnosd" && wait_for portal_ok "$(current_web_id)" ""; }; then
         fail_again "the install is NOT HEALTHY after the rollback of $build_sha; waiting for a newer build or a repair by hand"
       fi
@@ -773,6 +792,9 @@ fi
 # a healthy box, but this build has used its tries
 if [ "$FORCE" != 1 ] && [ "$sick" = 0 ] && sick_capped "$build_sha"; then
   net_ok
+  # a note that a full disk kept from being written is written now, so that the
+  # next restart is seen as one
+  stamp_run "$build_sha"
   why="build $build_sha was rolled back $(sick_tries "$build_sha") times with the box unhealthy: NOT INSTALLED, the previous build stays; waiting for a newer build or a restart of $SERVICE (sudo systemctl restart $SERVICE gives one more try)"
   [ "$AUTO" != 1 ] || fail_again "$why"
   die "$why"
@@ -945,13 +967,16 @@ fi
 CORE="flynnosd flynnos-mcp"
 have_current=1
 for b in $CORE; do [ -f "$BIN_DIR/$b" ] || have_current=0; done
-# (sick: a check at the start of this run failed, the Portal through Caddy included.
-# A run by hand has had no such check yet: the same one is made here)
-if [ "$have_current" = 1 ] && { [ "$sick" = 1 ] || ! { plain_ok && running_is "$BIN_DIR/flynnosd" \
-  && { [ "$AUTO" = 1 ] || wait_for portal_ok "$(current_web_id)" ""; }; }; }; then
+# (sick: a check at the start of this run failed, the Portal through Caddy included)
+if [ "$have_current" = 1 ] && { [ "$sick" = 1 ] || ! { plain_ok && running_is "$BIN_DIR/flynnosd"; }; }; then
   err "note: the current install is not healthy, so $BIN_DIR/*.prev is left as it was"
   p_undo=undo
   sick=1
+elif [ "$have_current" = 1 ] && [ "$AUTO" != 1 ] && ! wait_for portal_ok "$(current_web_id)" ""; then
+  # A run by hand has had no Portal check yet. Only .prev is spared: the side
+  # units and MCP are still required of the new build.
+  err "note: the Portal through Caddy does not answer, so $BIN_DIR/*.prev is left as it was"
+  p_undo=undo
 fi
 p_sha=$new_sha p_epoch=$new_epoch p_ver=$new_ver p_web_id=$web_id
 for b in $BINS; do
@@ -1024,7 +1049,8 @@ web_ok() { [ "$WEB" != 1 ] || [ -f "$WEB_ROOT/current/index.html" ]; }
 up=0
 soft="" # set when every other check passed and only this one did not
 if restart_service && wait_for check_up "$src/flynnosd" "$new_ver" && web_ok \
-  && { wait_for portal_ok "$web_id" "$new_ver" || portal_again "$web_id" "$new_ver" || { err "the Portal through Caddy ($PORTAL_URL) does not serve this build"; false; }; }; then
+  && { wait_for portal_ok "$web_id" "$new_ver" \
+    || { portal_again "$web_id" "$new_ver" && wait_for check_up "$src/flynnosd" "$new_ver"; } || { err "the Portal through Caddy ($PORTAL_URL) does not serve this build"; false; }; }; then
   up=1
   if ! sides_good; then soft="the side unit check"; elif ! mcp_good; then soft="the MCP check"; fi
 fi
