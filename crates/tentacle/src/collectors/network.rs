@@ -165,6 +165,7 @@ impl Poll for Network {
         )
         .with_field("sample", "network");
         // Gateway.
+        let mut gateway = None;
         let route = std::fs::read_to_string(self.proc_root.join("net/route")).unwrap_or_default();
         if let Some(gw) = parse_route(&route) {
             let ok = self
@@ -173,6 +174,7 @@ impl Poll for Network {
                 .take(4)
                 .any(|p| answers(SocketAddr::from((gw, *p)), Duration::from_secs(2)));
             sample = sample.with_field("gateway_ok", ok.to_string());
+            gateway = Some(ok);
             if ok {
                 if self.gw_edge.good() {
                     out.push(Event::new(
@@ -215,16 +217,19 @@ impl Poll for Network {
                     );
                 }
             } else if edge.bad(now_ms, REMIND_MS) {
-                out.push(
-                    Event::new(
-                        device,
-                        Source::Network,
-                        now_ms,
-                        Severity::Error,
-                        format!("dns probe failed for {name}"),
-                    )
-                    .with_field("name", cut(name, 128)),
-                );
+                let mut e = Event::new(
+                    device,
+                    Source::Network,
+                    now_ms,
+                    Severity::Error,
+                    format!("dns probe failed for {name}"),
+                )
+                .with_field("name", cut(name, 128));
+                // known only where there is a gateway to ask
+                if let Some(g) = gateway {
+                    e = e.with_field("gateway_ok", g.to_string());
+                }
+                out.push(e);
             }
         }
         if !self.dns_names.is_empty() {

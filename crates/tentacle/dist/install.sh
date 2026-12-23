@@ -48,7 +48,7 @@
 set -euo pipefail
 
 # Pinned: equal to crates/tentacle/Cargo.toml's version (a test checks it).
-VERSION=0.3.53
+VERSION=0.3.55
 REPO=PlotNode-Field-Robotics/flynnos
 WORKFLOW=.github/workflows/tentacle-release.yml
 

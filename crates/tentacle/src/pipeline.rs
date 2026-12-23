@@ -47,6 +47,7 @@ use kora_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::collectors::metrics::{FIELD_DISK_HOLD, FIELD_LIST_CUT, FIELD_ZFS_QUIET};
+use crate::collectors::standing;
 use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
 
@@ -612,6 +613,10 @@ impl Pipeline {
             self.emit(e, now_ms, &mut outs);
             return outs;
         }
+        if self.standing_line(&e) {
+            self.say_standing(e, now_ms, &mut outs);
+            return outs;
+        }
         let m = self.drain.add(&e.message);
         let e = e.with_template(m.id.clone());
         let verdict = self.rarity.observe(&m.id);
@@ -633,6 +638,35 @@ impl Pipeline {
             self.admit(f, now_ms, &mut outs);
         }
         outs
+    }
+
+    /// A line a collector keeps as standing ([`standing`]). Only the
+    /// collectors' own sources can carry one, never a log line.
+    fn standing_line(&self, e: &Event) -> bool {
+        matches!(e.source, Source::Packages | Source::Smart)
+            && e.fields.contains_key(standing::FIELD_STANDING)
+    }
+
+    /// Send a standing line. Its words change (names, counts), so what it is
+    /// comes from its kind and state; one already said is sent and not
+    /// planned again.
+    fn say_standing(&mut self, e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+        let field = |k: &str| e.fields.get(k).cloned().unwrap_or_default();
+        let (kind, state) = (field(standing::FIELD_STANDING), field("state"));
+        let mut e = e.with_template(detector_template(&["standing", &kind, &state]));
+        if e.fields.contains_key(standing::FIELD_AGAIN) {
+            self.stamp(&mut e, now_ms);
+            self.answer_checks(&mut e, now_ms);
+            outs.push(Out::Event(e));
+            return;
+        }
+        if e.fields.contains_key(standing::FIELD_FRESH)
+            && let Some(playbook) = standing::playbook_of(&kind)
+        {
+            self.planner
+                .resolved(playbook, &self.s.device, &e.fingerprint);
+        }
+        self.emit(e, now_ms, outs);
     }
 
     /// FT-1356: remember a unit whose stop timed out (systemd says so in its
