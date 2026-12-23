@@ -187,6 +187,8 @@ pub struct ApiState {
     pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
+    /// The home time zone's IANA name, sent with the signed-in security list.
+    pub(crate) time_zone: Option<String>,
     streams: Arc<Semaphore>,
     session_streams: Arc<SessionStreams>,
     per_session: usize,
@@ -235,6 +237,7 @@ impl ApiState {
             review: None,
             hub,
             build,
+            time_zone: None,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             session_streams: Arc::new(SessionStreams::default()),
             per_session: MAX_STREAMS_PER_SESSION,
@@ -327,6 +330,12 @@ impl ApiState {
         s: Arc<dyn crate::status_updates::StatusSource>,
     ) -> ApiState {
         self.status_updates = Some(s);
+        self
+    }
+
+    /// The home time zone, for the web app's day maths (FT-1781).
+    pub fn with_time_zone(mut self, name: &str) -> ApiState {
+        self.time_zone = Some(name.to_string());
         self
     }
 

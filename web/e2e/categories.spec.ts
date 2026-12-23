@@ -222,3 +222,19 @@ test('a ticket page picks its category from the live ones the server sent', asyn
   await expect(pick).toHaveValue('synthetic.power');
   await expect(pick.locator('option')).toHaveText(['(not set)', 'Synthetic', 'Synthetic › Synthetic Power']);
 });
+
+test('an open count opens those tickets, an area with its sub-categories (FT-1677)', async ({ page }) => {
+  const rows = [...items(), row(13, 'Oil the synthetic lathe', { category: 'shop', category_label: 'Workshop' }), row(14, 'File the synthetic thing')];
+  await openShell(page, '/categories', { items: rows, head: 30, categories: CATEGORIES() });
+  await expect(cat(page, 'home.roof').getByRole('link')).toHaveCount(0);
+  await cat(page, 'home').getByRole('link', { name: '6 open' }).click();
+  await expect(page).toHaveURL(/\/views\?kind=task&category=home\.\*/);
+  const main = page.getByRole('main');
+  await expect(main.getByText('Water the synthetic tomatoes')).toBeVisible();
+  await expect(main.getByText('Sort the synthetic attic')).toBeVisible();
+  await expect(main.getByText('Oil the synthetic lathe')).toHaveCount(0);
+  await page.goBack();
+  await page.locator('[data-unsorted]').getByRole('link', { name: '4 open' }).click();
+  await expect(main.getByText('File the synthetic thing')).toBeVisible();
+  await expect(main.getByText('Water the synthetic tomatoes')).toHaveCount(0);
+});

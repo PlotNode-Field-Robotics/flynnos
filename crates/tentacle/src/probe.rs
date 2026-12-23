@@ -57,9 +57,28 @@ pub const FACT_MAX_AGE_MS: i64 = 24 * 3600 * 1000;
 /// Most bytes read from the Docker socket for one container.
 const DOCKER_MAX_BYTES: u64 = 256 * 1024;
 
-/// What the packages collector last saw, for the update checks.
+/// The window of `unit_restarts_above` (the playbook dialect's ten minutes).
+pub const RESTART_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// History this much short of the window still answers "no": a poll is never
+/// on the second.
+const RESTART_SLACK_MS: i64 = 60_000;
+/// A sample older than the newest by more than this means the clock went
+/// back; by less, two readers crossed and it is left out.
+const RESTART_CLOCK_BACK_MS: i64 = 2 * 60 * 1000;
+/// Most samples kept for one unit, and most units.
+const RESTART_SAMPLES: usize = 64;
+const RESTART_UNITS: usize = 1024;
+
+/// `(time ms, NRestarts)`, oldest first.
+type Restarts = VecDeque<(i64, u64)>;
+
+/// What the collectors last saw, for the checks: the packages collector's
+/// update counts and the systemd collector's restart counts.
 #[derive(Debug, Clone, Default)]
-pub struct Facts(Arc<Mutex<BTreeMap<&'static str, (i64, u64)>>>);
+pub struct Facts(
+    Arc<Mutex<BTreeMap<&'static str, (i64, u64)>>>,
+    Arc<Mutex<BTreeMap<String, Restarts>>>,
+);
 
 impl Facts {
     /// Remember a value seen at `at_ms`.
@@ -67,6 +86,57 @@ impl Facts {
         if let Ok(mut g) = self.0.lock() {
             g.insert(key, (at_ms, value));
         }
+    }
+
+    /// Remember a unit's restart counter as read at `at_ms`. A clock that
+    /// went back starts the history again.
+    pub fn note_restarts(&self, unit: &str, at_ms: i64, count: u64) {
+        let Ok(mut g) = self.1.lock() else {
+            return;
+        };
+        if !g.contains_key(unit) && g.len() >= RESTART_UNITS {
+            let cutoff = at_ms - RESTART_WINDOW_MS - RESTART_SLACK_MS;
+            g.retain(|_, h| h.back().is_some_and(|(t, _)| *t >= cutoff));
+            if g.len() >= RESTART_UNITS {
+                return;
+            }
+        }
+        let h = g.entry(unit.to_string()).or_default();
+        if let Some(&(t, _)) = h.back()
+            && t > at_ms
+        {
+            if t - at_ms <= RESTART_CLOCK_BACK_MS {
+                return;
+            }
+            h.clear();
+        }
+        h.push_back((at_ms, count));
+        while h.len() > RESTART_SAMPLES
+            || h.front()
+                .is_some_and(|(t, _)| at_ms - *t > RESTART_WINDOW_MS + RESTART_SLACK_MS)
+        {
+            h.pop_front();
+        }
+    }
+
+    /// Were there at least `n` restarts of `unit` in the ten minutes before
+    /// `now_ms`? A counter that went down was reset and counted from zero.
+    /// `None` while the history is too short to say no.
+    pub fn restarted_at_least(&self, unit: &str, n: u64, now_ms: i64) -> Option<bool> {
+        let g = self.1.lock().ok()?;
+        let h = g.get(unit)?;
+        let cutoff = now_ms - RESTART_WINDOW_MS - RESTART_SLACK_MS;
+        let mut recent = h.iter().filter(|(t, _)| *t >= cutoff);
+        let &(first_ms, mut last) = recent.next()?;
+        let mut climbed = 0u64;
+        for &(_, c) in recent {
+            climbed = climbed.saturating_add(if c >= last { c - last } else { c });
+            last = c;
+        }
+        if climbed >= n {
+            return Some(true);
+        }
+        (now_ms - first_ms >= RESTART_WINDOW_MS - RESTART_SLACK_MS).then_some(false)
     }
 
     /// The value, when it was seen within `max_age_ms` before `now_ms`.
@@ -237,9 +307,11 @@ impl Prober {
                 _ => None,
             },
             "unit_restarts_above" => {
+                let unit = arg(0)?;
                 let n: u64 = arg(1)?.parse().ok()?;
-                let r: u64 = self.unit_prop(arg(0)?, "NRestarts")?.parse().ok()?;
-                Some(r > n)
+                let r: u64 = self.unit_prop(unit, "NRestarts")?.parse().ok()?;
+                self.facts.note_restarts(unit, now_ms, r);
+                self.facts.restarted_at_least(unit, n, now_ms)
             }
             // a missing container, one that is starting, restarting or
             // paused, or one with no health check is not answered

@@ -18,6 +18,7 @@ Decisions is the register of what was decided. Open it when you ask "what did I 
 - **Filter by status.** The Status menu has All statuses, Decided, Being discussed, Suggested, Rejected, Withdrawn, Recorded earlier and Superseded.
 - **Trust the status.** A suggestion is never shown as a decision: the row says "A suggestion, not decided" or "Being discussed, not decided". A decision that a later one replaced stays in the list, greyed, marked Superseded, with "Replaced by" and a link.
 - **Open one.** You get the question, then "Flynn's exact words" as one block, and "Claude's reading" as a separate block. The words are shown exactly as stored, with who stands behind them: typed by Flynn, written by an agent and confirmed by Flynn, or "Said in chat, relayed by Claude. Flynn has not confirmed these words yet." Then come the options, the outcome, what it supersedes or amends, and its links. All Decisions goes back to the list.
+- **Follow what it names.** Ticket ids, decision ids and web addresses in an open decision are links. The words themselves are not changed.
 
 Fields marked sensitive and person records are never shown here.
 

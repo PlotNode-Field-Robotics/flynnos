@@ -173,6 +173,20 @@ async fn an_unreadable_store_fails_closed() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+// ----------------------------------------------------------- home zone
+
+#[tokio::test]
+async fn the_security_list_names_the_home_zone_to_a_signed_in_browser_only() {
+    let rig = Rig::new();
+    let app = router(rig.state().with_time_zone("Europe/Berlin"));
+    let out = send(&app, get("/api/v1/auth/security", None)).await;
+    assert_eq!(out.status, StatusCode::UNAUTHORIZED);
+    assert!(!out.body.contains("Europe/Berlin"));
+    let c = rig.first_session(&app, &phone()).await;
+    let sec = send(&app, get("/api/v1/auth/security", Some(&c))).await;
+    assert_eq!(sec.json()["time_zone"], "Europe/Berlin");
+}
+
 // ---------------------------------------------------- enrol and sign in
 
 #[tokio::test]

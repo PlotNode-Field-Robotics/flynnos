@@ -131,6 +131,8 @@ export interface MockState {
   ownerPlans: Map<string, Record<string, unknown>>;
   ownerApplied: Record<string, unknown>[];
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
+  /** The home time zone the security list names; absent, the device's zone is used. */
+  timeZone?: string;
   /** Flynn's marks on GEM pages (FT-716): the server's list, and how it misbehaves (synthetic). */
   marks: MockMarks;
   loseAnswer: Set<string>;
@@ -2072,7 +2074,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         return json(route, state.githubStatus, state.github);
       case 'GET /auth/security':
         if (await deny()) return;
-        return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });
+        return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens, time_zone: state.timeZone });
       case 'POST /auth/signin/begin':
         return json(route, 200, requestOptions());
       case 'POST /auth/signin/finish': {

@@ -3,6 +3,7 @@
   // that shows some (tickets, files, articles, help, status updates): no HTML is built from the text, and a link
   // is kept only when its address is http, https or one of our own pages.
   import { blocks, type Block, type Figure, type Span } from './markdown';
+  import Linked from './Linked.svelte';
   import { groupKey, type Layout, type Leaf, type Piece } from './markPlace';
   import Picture from './Picture.svelte';
   import type { Pictures } from './codex';
@@ -15,6 +16,7 @@
     marking,
     pictures,
     wide = false,
+    ids = false,
   }: {
     source: string;
     /** Gives each heading the id `anchor` + its place, for links to it. */
@@ -38,6 +40,8 @@
     pictures?: Pictures;
     /** No 640 px cap: the article reader sets the measure itself. */
     wide?: boolean;
+    /** Ticket ids, decision ids and bare web addresses in the words are links (FT-1677). */
+    ids?: boolean;
   } = $props();
   const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
   const list = $derived(blocks(source, { figures: pictures !== undefined }));
@@ -83,9 +87,10 @@
       {:else if s.t === 'link'}<a href={s.href} rel="noopener noreferrer" data-o={leaf.o}>{@render runs(ps, false)}</a>{@render after(ps)}
       {:else}<span data-o={leaf.o}>{@render runs(ps, true)}</span>{/if}
     {:else if s.t === 'code'}<code>{s.text}</code>
-    {:else if s.t === 'strong'}<strong>{s.text}</strong>
-    {:else if s.t === 'em'}<em>{s.text}</em>
+    {:else if s.t === 'strong'}<strong>{#if ids}<Linked text={s.text} />{:else}{s.text}{/if}</strong>
+    {:else if s.t === 'em'}<em>{#if ids}<Linked text={s.text} />{:else}{s.text}{/if}</em>
     {:else if s.t === 'link'}<a href={s.href} rel="noopener noreferrer">{s.text}</a>
+    {:else if ids}<Linked text={s.text} />
     {:else}{s.text}{/if}
   {/each}
 {/snippet}

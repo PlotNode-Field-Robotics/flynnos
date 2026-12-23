@@ -226,3 +226,13 @@ test('GEM is reachable from All screens', async ({ page }) => {
   await expect(page).toHaveURL(/\/help$/);
   await expect(page.getByTestId('help-count')).toBeVisible();
 });
+
+test('a page about a screen links to the screen (FT-1677)', async ({ page }) => {
+  const about = { kind: 'web-screen', slug: 'categories', id: 'categories', summary: 'A synthetic page', stub: false, body: '# categories\n\nAddress: `/categories`\n' };
+  await openShell(page, '/help?p=web-screen/categories', { gem: [about] });
+  const link = page.getByRole('link', { name: 'Open Categories' });
+  await expect(link).toHaveAttribute('href', '/categories');
+  await link.click();
+  await expect(page).toHaveURL(/\/categories$/);
+  await expect(page.getByRole('heading', { name: 'Categories', level: 1 }).last()).toBeVisible();
+});

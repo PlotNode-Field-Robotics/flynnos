@@ -4,6 +4,7 @@
   // answers (/api/v1/home/*): a value nobody collected is left out, and a
   // part with nothing to show says why it is empty (RL-16). The greeting is
   // worked out from this device's clock when the page runs.
+  import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { sayError } from '../lib/auth';
@@ -290,7 +291,7 @@
         {:else}
           <ul class="rows">
             {#each digest.open_loops.rows as r (r.id)}
-              <li><a class="mono" href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>{r.id}</a> {r.text}</li>
+              <li><a class="mono" href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>{r.id}</a> <Linked text={r.text ?? ''} /></li>
             {/each}
           </ul>
           {#if digest.open_loops.total > digest.open_loops.rows.length}

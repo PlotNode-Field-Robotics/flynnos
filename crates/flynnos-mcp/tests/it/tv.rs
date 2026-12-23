@@ -136,12 +136,27 @@ fn rig_with(ha: Option<u16>) -> Rig {
 
 const HA_KEY: &str = "synthetic-home-assistant-key";
 
+/// The key in a folder of its own: the file that names its device lands
+/// beside it, so no two tests share that one (FT-1718).
 fn ha_key_file() -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let p = std::env::temp_dir().join(format!("fmtv-ha-{}", std::process::id()));
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "fmtv-ha-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("ha-token");
     std::fs::write(&p, HA_KEY).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
     p
+}
+
+#[test]
+fn each_home_assistant_key_has_a_folder_of_its_own() {
+    assert_ne!(ha_key_file().parent(), ha_key_file().parent());
 }
 
 /// A Home Assistant that gives each HTTP request the next answer and hands

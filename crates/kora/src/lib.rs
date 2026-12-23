@@ -1005,7 +1005,11 @@ impl Kora {
             // that she WOULD have, in the would-haves view
             let subject = format!("Kora: {}", enrol_safe(&rec.title, 150));
             g.real.record_open_ticket(&rec, &subject, now_ms);
-        } else if self.cfg.tickets {
+        } else if self.cfg.tickets
+            // a new ticket only for what wants one; one that has a ticket
+            // (or a write queued) keeps being updated
+            && (g.tickets.contains_key(&rec.fingerprint) || g.real.wants_ticket(&rec))
+        {
             let t = g.tickets.entry(rec.fingerprint.clone()).or_default();
             t.last_ms = t.last_ms.max(now_ms);
             t.incidents.insert(rec.id.clone(), rec.count);
