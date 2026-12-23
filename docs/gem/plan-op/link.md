@@ -20,7 +20,7 @@ No version is needed: a link commutes with other writers. "FT-1 is blocked by FT
 
 ## What comes back
 
-A plan row with `from`, `type` and `to` (and `unverified` for something outside). Asking for a link that is already there is not an error: the row says `no_change` and nothing is written. After `apply`, `get` lists the link under the item with its `LK-n`.
+A plan row with `from`, `type` and `to` (and `unverified` for something outside). Asking for a link that is already there is not an error: the row says `no_change` and nothing is written. After `apply`, the answer names the link as sent (`linked FT-1 -> FT-2 (LK-3) as blocks`); where the order sent is not known, as on a replay, a two-way `relates` link reads `<->`. `get` lists the link under the item with its `LK-n`.
 
 ## When it fails
 

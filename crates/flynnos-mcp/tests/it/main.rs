@@ -63,6 +63,7 @@ mod friction_move_handle;
 mod friction_plan_hints;
 mod friction_plan_keys;
 mod friction_plan_limits;
+mod friction_plan_words;
 mod friction_preview_body;
 mod friction_read_batch3;
 mod friction_read_batch3b;

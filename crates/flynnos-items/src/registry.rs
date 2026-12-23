@@ -391,6 +391,7 @@ impl Schema for Registry {
                     }
                 }
             }
+            add_field_types(&mut base, self.plugins.iter().flat_map(|p| p.kinds()));
             return Some(base);
         }
         self.plugins
@@ -424,6 +425,77 @@ impl Schema for Registry {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// A field's type in words, with its limits and enum values.
+fn shape(t: &crate::schema::FieldType) -> String {
+    use crate::schema::FieldType as T;
+    match t {
+        T::Text { max } => format!("text<={max}"),
+        T::Markdown { max } => format!("markdown<={max}"),
+        T::Int { min, max } => format!("int {min}..{max}"),
+        T::Number { min, max } => format!("number {min}..{max}"),
+        T::Bool => "bool".into(),
+        T::Enum(v) => v.join("|"),
+        T::TextList { max_items, max_len } => format!("list<={max_items} of text<={max_len}"),
+        T::SlugList { max_items } => format!("list<={max_items} of slug"),
+        T::Slug => "slug".into(),
+        T::When => "date or datetime".into(),
+        T::Money => "{amount,currency}".into(),
+        T::Checklist { max_items } => format!("list<={max_items} of {{text<=200,done:bool}}"),
+        T::Ref { namespaces } => format!("id {}", namespaces.join("|")),
+        T::Object { fields } => {
+            let f: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}:{}", f.name, shape(&f.ty)))
+                .collect();
+            format!("{{{}}}", f.join(","))
+        }
+        T::Sensitive(inner) => format!("{} (sensitive)", shape(inner)),
+        T::List { item, max_items } => format!("list<={max_items} of {}", shape(item)),
+        T::OneOf(v) => v.iter().map(shape).collect::<Vec<_>>().join(" or "),
+    }
+}
+
+/// FT-1646: `@kinds` says each field's type. A name's commonest type is
+/// listed once in `field_types`; a row's own `field_types` holds only where
+/// its kind differs (and its status values, where the row lists none).
+fn add_field_types<'a>(base: &mut serde_json::Value, kinds: impl Iterator<Item = &'a KindSpec>) {
+    let kinds: Vec<&KindSpec> = kinds.collect();
+    let mut seen: BTreeMap<&str, BTreeMap<String, usize>> = BTreeMap::new();
+    for f in kinds.iter().flat_map(|k| &k.fields) {
+        if f.name != "status" {
+            let shapes = seen.entry(&f.name).or_default();
+            *shapes.entry(shape(&f.ty)).or_default() += 1;
+        }
+    }
+    let common: BTreeMap<&str, String> = seen
+        .into_iter()
+        .filter_map(|(name, shapes)| {
+            let top = shapes.into_iter().max_by_key(|(_, n)| *n)?;
+            Some((name, top.0))
+        })
+        .collect();
+    if let Some(rows) = base.get_mut("kinds").and_then(|k| k.as_array_mut()) {
+        for row in rows {
+            let Some(k) = kinds.iter().find(|k| row["kind"] == k.name.as_str()) else {
+                continue;
+            };
+            let listed = row.get("statuses").is_some();
+            let own: serde_json::Map<String, serde_json::Value> = k
+                .fields
+                .iter()
+                .filter(|f| !(listed && f.name == "status"))
+                .map(|f| (f.name.clone(), shape(&f.ty)))
+                .filter(|(name, s)| common.get(name.as_str()) != Some(s))
+                .map(|(name, s)| (name, s.into()))
+                .collect();
+            if !own.is_empty() {
+                row["field_types"] = own.into();
+            }
+        }
+    }
+    base["field_types"] = serde_json::json!(common);
 }
 
 /// The `@kinds` row of a kind from its spec alone: its model, id prefix,

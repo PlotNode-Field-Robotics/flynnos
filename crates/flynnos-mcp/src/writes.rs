@@ -1781,6 +1781,20 @@ where
         if !bad.is_empty() {
             return arg_refused(self.def(op), &bad);
         }
+        // `medium` and `tag` are taken as the words they mean
+        let worded = args.get("ops").and_then(crate::op_words::read);
+        let mut mapped = Vec::new();
+        let respelled;
+        let args = match worded {
+            None => args,
+            Some(w) => {
+                mapped = w.mapped;
+                let mut a = args.clone();
+                a["ops"] = w.ops;
+                respelled = a;
+                &respelled
+            }
+        };
         // a where takes created and updated as find does (FT-890)
         let timed;
         let args = match self.where_times(args) {
@@ -1820,6 +1834,7 @@ where
                 let counts = json!(p.counts);
                 let warnings: Vec<Value> = p.warnings.iter().map(|w| w.to_json()).collect();
                 let mut pv = p.preview;
+                crate::op_words::note(&mut pv, &mapped);
                 let mut omitted = 0;
                 if args["preview"].as_str() != Some("full") {
                     compact_preview(&mut pv);
@@ -2140,7 +2155,8 @@ where
             Err(r) => return r,
         };
         let key = Self::key_of(args);
-        let inline = args.get("ops");
+        let worded = args.get("ops").and_then(crate::op_words::read);
+        let inline = worded.as_ref().map(|w| &w.ops).or_else(|| args.get("ops"));
         if inline.is_some() == args.get("plan_id").is_some() {
             return arg_refused(
                 self.def(op),
@@ -2202,6 +2218,11 @@ where
                     token: c["token"].as_str().unwrap_or("").to_owned(),
                 })
             });
+        // FT-1653: the ops as sent, read before the apply spends the plan
+        let sent = match inline {
+            Some(_) => None,
+            None => self.tron.step_up_ops(&self.principal(&actor), n),
+        };
         let result = match inline {
             Some(ops) => self.tron.apply_inline_claimed(
                 &if form_answered {
@@ -2370,12 +2391,24 @@ where
                 // the link records it added or removed (a link or attach
                 // moves no item's version, FT-602): `LK-n`, the item ends,
                 // and the words for the answer
+                let table = self.store.schema().link_table();
                 let linked = self.store.read(|v, _| {
+                    let handles: Vec<(&str, String)> = c
+                        .handles
+                        .iter()
+                        .map(|(h, i)| (h.as_str(), id_str(self, v, *i)))
+                        .collect();
                     c.links
                         .iter()
                         .filter_map(|s| flynnos_items::ids::split_id(*s))
                         .filter_map(|(_, n)| v.links.get(n))
-                        .map(|r| link_written(r, c.first_seq, c.count))
+                        .map(|r| {
+                            let mut l = link_written(r, c.first_seq, c.count);
+                            if table.get(&r.ty).is_some_and(|t| t.symmetric) {
+                                l.words = two_way_words(r, l.gone, sent.as_ref(), &handles);
+                            }
+                            l
+                        })
                         .collect::<Vec<_>>()
                 });
                 // every op was a no-op (a tag already there): nothing was
@@ -3067,12 +3100,7 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         .filter(|e| matches!(e, flynnos_links::Ref::Item { .. }))
         .map(ToString::to_string)
         .collect();
-    let words = format!(
-        "{} {} -> {} ({label})",
-        if gone { "unlinked" } else { "linked" },
-        r.from,
-        r.to
-    );
+    let words = link_words(r, gone, &r.from.to_string(), "->", &r.to.to_string());
     let file_on = (r.ty == flynnos_items::model::ATTACHMENT
         && matches!(r.from, flynnos_links::Ref::Item { .. }))
     .then(|| r.from.to_string());
@@ -3083,6 +3111,56 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         gone,
         file_on,
     }
+}
+
+/// "linked FT-1 -> FT-2 (LK-3) as blocks".
+fn link_words(
+    r: &flynnos_links::LinkRecord,
+    gone: bool,
+    from: &str,
+    arrow: &str,
+    to: &str,
+) -> String {
+    let verb = if gone { "unlinked" } else { "linked" };
+    format!("{verb} {from} {arrow} {to} (LK-{}) as {}", r.no, r.ty)
+}
+
+/// FT-1653: a two-way link is stored lower id first, so its record does not
+/// say which end the writer named first. Echo the order of the sent link or
+/// unlink op; with no op to go by (a replay, a link on a create), claim no
+/// direction.
+fn two_way_words(
+    r: &flynnos_links::LinkRecord,
+    gone: bool,
+    sent: Option<&Value>,
+    handles: &[(&str, String)],
+) -> String {
+    let (low, high) = (r.from.to_string(), r.to.to_string());
+    let id = |v: &Value| -> Option<String> {
+        let s = v.as_str()?;
+        Some(match handles.iter().find(|(h, _)| *h == s) {
+            Some((_, id)) => id.clone(),
+            None => s.trim().to_ascii_uppercase(),
+        })
+    };
+    let ops = sent.and_then(Value::as_array).into_iter().flatten();
+    for op in ops {
+        if op["type"].as_str() != Some(r.ty.as_str()) {
+            continue;
+        }
+        let from = op.get("from").or_else(|| op.get("id")).and_then(id);
+        let to = op.get("to").and_then(id);
+        match (from, to) {
+            (Some(f), Some(t)) if f == low && t == high => {
+                return link_words(r, gone, &low, "->", &high);
+            }
+            (Some(f), Some(t)) if f == high && t == low => {
+                return link_words(r, gone, &high, "->", &low);
+            }
+            _ => {}
+        }
+    }
+    link_words(r, gone, &low, "<->", &high)
 }
 
 /// The link records a batch added or removed, in ledger order: a replay
