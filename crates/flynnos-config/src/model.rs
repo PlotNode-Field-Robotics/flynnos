@@ -506,8 +506,8 @@ fn render(name: &'static str, merged: &Table, machine: &str) -> Result<Component
 /// Build the device hub the way `flynnosd` does at start (plugin names,
 /// device checks), against a throwaway data dir, so a config the service
 /// would refuse is refused here. `linux-host` devices are left out: that
-/// plugin needs the box's CA and is off without it, and building it would
-/// only log.
+/// plugin was removed (FT-1723), and building one would only log that it
+/// is ignored.
 fn dry_start(cfg: &flynnosd::config::Config) -> Result<(), String> {
     let mut c = cfg.clone();
     c.devices.retain(|d| d.plugin != "linux-host");

@@ -32,7 +32,7 @@ This part can be built now. The ticket model (section 4) plugs into it.
 - **SDK:** Rust with official **rmcp** 3.x (Tier 1), default `chrono` feature off.
 - **Transports:** stdio for local agents, Streamable HTTP for remote use and the web view.
 - **Storage:** every write is a DISC ledger entry; reads come from projections that TRAIL rebuilds.
-- **Mac and ARCADE:** both arm64, macOS versus Linux. The OS-specific parts (service start, paths) sit behind one small platform module, and CI tests both.
+- **Mac and ARCADE:** both arm64, macOS versus Linux. The OS-specific parts (service start, paths) sit behind one small platform module. CI tests Linux; the Mac side is tested by hand with `scripts/mac-tests.sh` (FT-1693).
 
 ### 2.2 The loop: orient, read, plan, commit, wait
 | Step | Tool (draft name) | What it does |

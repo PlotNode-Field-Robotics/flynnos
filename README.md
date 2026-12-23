@@ -147,16 +147,19 @@ checks, and the MCP conformance suite for both spec revisions. `clippy`
 (`cargo clippy --workspace --all-targets --locked -- -D warnings`) is its own job
 on Linux x86_64 (the `cargo build` line above is not a separate CI job). `cargo
 test --workspace --locked` runs on Linux x86_64 on every pull request and in
-the merge queue, and on Linux aarch64 and macOS arm64 on pushes to main and by
-hand (`workflow_dispatch`). A push to main is a commit the merge queue already
+the merge queue, and on Linux aarch64 on pushes to main and by hand
+(`workflow_dispatch`). A push to main is a commit the merge queue already
 tested, so it skips the x86_64 tests, clippy, `checks` and the web jobs and runs
 `warm-cache` instead, which keeps the x86_64 Rust cache warm for pull requests.
 A pull request that changes only documentation text (`docs/` outside
 `docs/gem/`, `skills/`, top-level `*.md`) skips the test legs (`rust-changes`);
 the web jobs run only when `web/` or the Caddy template changed. The single
-required check `ci` treats those skips as passes. A red macOS test on main opens or updates an issue labelled
-`nightly`. ARCADE is aarch64 Debian and the development machines are arm64
-Macs, so both are covered.
+required check `ci` treats those skips as passes. ARCADE is aarch64 Debian.
+The development machines are arm64 Macs: CI does not test there (FT-1693).
+Before each Tentacle release the Mac tests are run by hand on a Mac with
+`scripts/mac-tests.sh`, and `mac-install.yml` (weekly and by hand, not
+required) runs the Tentacle checks and the live install on a GitHub Mac; a
+failure on main opens or updates an issue labelled `nightly`.
 
 The add-on image builds (`addon-images.yml`) build only the apps a pull request
 touches (see `addons/README.md`), and `arcade-build.yml` (the shipping build and

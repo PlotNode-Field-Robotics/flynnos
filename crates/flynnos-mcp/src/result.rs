@@ -688,6 +688,19 @@ pub fn write_refused(
     r
 }
 
+/// Add `fresh_plan` to a [`write_refused`] reply, in the structured content
+/// and in its text mirror (FT-1666).
+pub fn with_fresh_plan(mut r: CallToolResult, fresh: Option<Value>) -> CallToolResult {
+    let (Some(fresh), Some(sc)) = (fresh, r.structured_content.as_mut()) else {
+        return r;
+    };
+    sc["fresh_plan"] = fresh;
+    let code = sc["mws"]["code"].as_str().unwrap_or("conflict");
+    let text = format!("Not applied ({code}); nothing was written.\n{}", mirror(sc));
+    r.content = vec![ContentBlock::text(text)];
+    r
+}
+
 /// A gated write refused by the freshness gate (`enforce`): the same
 /// write-result/0.2 shape as [`write_refused`], with the briefing attached.
 /// The briefing already counted as the caller's orient, so a retry with

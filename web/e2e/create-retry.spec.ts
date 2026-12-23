@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import { expect, openShell, test } from './fixtures';
+import { expect, openShell, pickByEnter, test } from './fixtures';
 import type { MockItem, MockState } from './mockapi';
 
 // FT-694: Create on the New ticket form when the answer is lost. The same try
@@ -25,8 +25,7 @@ async function filled(page: Page, over: Partial<MockState> = {}) {
   const state = await openShell(page, '/views?kind=task&new=1', { items, detail: Object.fromEntries(items.map((i) => [i.id, page_(i)])), head: 100, ...over });
   await subject(page).fill(SUBJECT);
   const by = form(page).getByRole('group', { name: 'Blocked by' });
-  await by.getByRole('searchbox').fill('ft-31');
-  await page.keyboard.press('Enter');
+  await pickByEnter(by.getByRole('searchbox'), 'ft-31');
   await expect(by.locator('[data-blocker="FT-31"]')).toBeVisible();
   return state;
 }

@@ -50,6 +50,7 @@ checksum. Nothing is built on the device.
   of the same commit checks the Mac config. `dist/macos/install.sh` runs the
   file's `--version` and `check-config` on the Mac before installing it. No
   CI job runs the released Mac file: run it on a real Mac before each release.
+  Mac tests are not in CI either (FT-1693): see the release steps below.
 - A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
   release with one tarball per target, `SHA256SUMS` and a build provenance
   attestation. A release that already exists is never replaced: fix a release
@@ -59,8 +60,13 @@ checksum. Nothing is built on the device.
   builds all three targets; one that changes only the shipped crates,
   `Cargo.lock` or the toolchain builds the Mac file alone.
 
-To cut a release: bump `version` in `Cargo.toml` through a normal PR, then push
-the tag `tentacle-v<version>` on the merged commit.
+To cut a release:
+
+1. Bump `version` in `Cargo.toml` through a normal PR.
+2. On a Mac, in a clone that has the merged commit, run the Mac tests (tentacle,
+   kora-core, kora) on it: `scripts/mac-tests.sh <merged commit> <work folder>`.
+   It must end with `result:  ok`. The work folder keeps the build for next time.
+3. Push the tag `tentacle-v<version>` on that commit.
 
 Each tarball `tentacle-<version>-<target>.tar.gz` holds `tentacle`,
 `tentacle-act` and the `dist/` folder (units and example config). The installer
@@ -530,5 +536,5 @@ with a new version upgrades (the key and config are kept; the log job is
 reloaded only if its plist changed). `sudo bash dist/macos/uninstall.sh`
 removes the jobs, the newsyslog entry and the binary and keeps the key;
 `--purge` also removes the config, key, spool, logs and the user. The
-`tentacle-macos` CI job runs the whole install, the append, rotation and
-size checks, and the uninstall on a GitHub macOS runner.
+`mac-install.yml` workflow (weekly and by hand) runs the whole install, the
+append, rotation and size checks, and the uninstall on a GitHub macOS runner.
