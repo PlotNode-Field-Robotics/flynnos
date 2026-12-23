@@ -254,10 +254,10 @@ volume still shows.
 | Linux | `sudo` session opened and closed for root | the `COMMAND=` line, refusals, other users |
 | Linux | `systemd-user` and `cron` PAM sessions; `mpris-proxy` found and lost lines | the cron `CMD` line, their errors |
 | Linux | a user manager's start-up and exit lines, its `session.slice` | the same text from PID 1 |
-| Linux | "Deactivated successfully" and "Consumed ... CPU time" of a service or scope; "Started" of a `systemd-run` unit | failed units and results, restart loops, mounts, the fleet updater's unit |
+| Linux | "Consumed ... CPU time"; "Starting" of a `systemd-run` unit; "Deactivated successfully" of a scope, a `systemd-run` unit, a oneshot or a timer's job | the clean end of any other service (it may be the only record), sockets, timers, mounts, "Started" with the command, failures, the fleet updater |
 | Mac, counted | `powerd` assertion lines; four repeating kernel lines; `sshd`'s resolver "send failed" | sleep, wake, shutdown cause, faults |
-| Mac, counted | sandbox and System Policy denials of a few chatty Apple daemons, for reads and lookups | other processes and operations |
-| HA app, counted | audit `BPF`, `NETFILTER_CFG`, `PROCTITLE`; `dockerd` and `containerd` `level=info` | other audit records, warnings and errors |
+| Mac, counted | sandbox and System Policy denials of a few chatty Apple daemons, lookups, and reads of Apple's system paths | other processes, operations and paths |
+| HA app, counted | audit `BPF` and netfilter additions; `dockerd` and `containerd` `level=info` | netfilter removals, `PROCTITLE`, other audit records, warnings and errors |
 
 In the Home Assistant app Docker logs every container line at error. An
 `Accepted` SSH login, a clean disconnect and `s6-rc: info:` are stored as

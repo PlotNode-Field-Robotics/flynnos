@@ -2,13 +2,16 @@
 //! every near miss is kept. Synthetic data only.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use kora_core::{Event, Severity};
 use serde_json::{Value, json};
 use tentacle::collectors::quiet::Quiet;
 use tentacle::collectors::rollup::Rollup;
+use tentacle::collectors::systemd::{UnitInventory, parse_oneshots};
 use tentacle::collectors::{journal, oslog};
 use tentacle::config::{Config, Platform};
+use tentacle::update_quiet::TimerJobs;
 
 fn linux_quiet() -> Quiet {
     let c = Config::parse("device = \"DV-0\"").unwrap();
@@ -194,29 +197,59 @@ fn a_user_managers_start_up_lines_are_quiet() {
     );
 }
 
+/// The filter with a timer-run job (`example-job`) and a oneshot
+/// (`example-once`) known, as the agent learns them.
+fn linux_quiet_knowing_jobs() -> Quiet {
+    let dir = std::env::temp_dir().join(format!("tentacle-routine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("example-job.timer"), "[Timer]\nOnCalendar=daily\n").unwrap();
+    let inventory = UnitInventory::new(60_000);
+    inventory.set_oneshots(parse_oneshots(
+        "Id=example-once.service\nType=oneshot\n\nId=example.service\nType=simple\n",
+    ));
+    linux_quiet()
+        .with_timer_jobs(TimerJobs::new(vec![dir], Duration::from_secs(60)))
+        .with_inventory(inventory)
+}
+
+fn ended(unit: &str) -> Event {
+    pid1(unit, &format!("{unit}: Deactivated successfully."))
+}
+
+fn consumed(unit: &str) -> Event {
+    pid1(
+        unit,
+        &format!("{unit}: Consumed 1.2s CPU time, 3.0M memory peak."),
+    )
+}
+
+const UPDATER: &str = "flynnos-tentacle-fleet.service";
+
 #[test]
-fn a_units_clean_end_is_quiet_and_its_failure_is_not() {
-    let q = linux_quiet();
+fn a_units_clean_end_is_quiet_only_when_it_is_meant_to_end() {
+    let q = linux_quiet_knowing_jobs();
     let run = "run-p123-i456.service";
     assert_quiet(
         &q,
         &[
-            pid1(
-                "example.service",
-                "example.service: Deactivated successfully.",
-            ),
-            pid1(
-                "example.service",
-                "example.service: Consumed 1.2s CPU time, 3.0M memory peak.",
-            ),
-            pid1(run, "Started run-p123-i456.service - /usr/bin/true."),
-            pid1(run, "run-p123-i456.service: Deactivated successfully."),
+            ended("example-job.service"),
+            ended("example-once.service"),
+            ended("example.scope"),
+            ended(run),
+            consumed("example.service"),
+            pid1(run, "Starting run-p123-i456.service - /usr/bin/true..."),
         ],
     );
-    let updater = "flynnos-tentacle-fleet.service";
     assert_kept(
         &q,
         &[
+            // a long-running daemon, and one nothing is known about
+            ended("example.service"),
+            ended("unknown.service"),
+            ended("example.socket"),
+            ended("example-job.timer"),
+            // the only record of what systemd-run ran
+            pid1(run, "Started run-p123-i456.service - /usr/bin/true."),
             pid1(
                 "example.service",
                 "example.service: Failed with result 'exit-code'.",
@@ -229,19 +262,22 @@ fn a_units_clean_end_is_quiet_and_its_failure_is_not() {
             pid1("example.service", "Started example.service - Example."),
             pid1(
                 "run-nightly.service",
-                "Started run-nightly.service - Example.",
+                "Starting run-nightly.service - Example...",
             ),
-            // Kora closes the updater's incidents on this line
-            pid1(updater, &format!("{updater}: Deactivated successfully.")),
+            // Kora closes the updater's incidents on these
+            ended(UPDATER),
+            consumed(UPDATER),
             // a drive going away
-            pid1(
-                "mnt-media.mount",
-                "mnt-media.mount: Deactivated successfully.",
-            ),
+            ended("mnt-media.mount"),
             // a program that only says so
-            line("my-script", "example.service: Deactivated successfully."),
+            line(
+                "my-script",
+                "example-job.service: Deactivated successfully.",
+            ),
         ],
     );
+    // Without that knowledge a job's end stays too.
+    assert_kept(&linux_quiet(), &[ended("example-job.service")]);
 }
 
 fn mac_with(process: &str, category: &str, kind: &str, msg: &str) -> Event {
@@ -267,6 +303,7 @@ const QUIC: &str = "necp_request_quic_netstats: req quic stats, necp_client flow
 const VM: &str = "vm: host_statistics64() count is larger than expected (actual:40 > expected:38). This is most likely a synthetic tail";
 const SID: &str =
     "SID: 0x1f task: <decode: mismatch for [%p] got [SCALAR private sz:8]> buffer: 0x0";
+const SEARCHPARTY: &str = "System Policy: findmydeviced(5) deny(1) file-read-data /private/var/db/searchparty/example.plist";
 const RESOLVER: &str = "send failed: Invalid argument";
 
 fn mac_rollup() -> Rollup {
@@ -287,9 +324,11 @@ fn mac_chatter_is_counted() {
         power("Process example.202 Summary NoIdleSleepAssertion \"x\" 00:00:05"),
         kernel("Sandbox: parsecd(5) deny(1) mach-lookup com.apple.coreservices.example"),
         kernel("Sandbox: locationd(5) deny(1) user-preference-read com.apple.example"),
-        kernel("System Policy: findmybeaconingd(5) deny(1) file-read-data /private/x"),
+        kernel("System Policy: findmybeaconingd(5) deny(1) file-read-data /Library/Apple/x"),
+        kernel(SEARCHPARTY),
+        kernel(&format!("4 duplicate reports for {SEARCHPARTY}")),
         kernel(
-            "3 duplicate reports for System Policy: UserEventAgent(5) deny(1) file-read-metadata /x",
+            "3 duplicate reports for System Policy: UserEventAgent(5) deny(1) file-read-metadata /System/Library/x",
         ),
     ] {
         assert!(r.add(&e, 1_000), "not counted: {}", e.message);
@@ -358,7 +397,21 @@ fn mac_near_misses_are_sent_on_their_own() {
         kernel("Sandbox: example(5) deny(1) mach-lookup com.apple.coreservices.example"),
         kernel("Sandbox: parsecd(5) deny(1) network-outbound /private/x"),
         kernel("Sandbox: parsecd(5) deny(1) mach-lookup com.apple.example then failed"),
-        kernel("System Policy: parsecd(5) deny(1) file-write-data /private/x"),
+        kernel("System Policy: parsecd(5) deny(1) file-write-data /private/var/db/x"),
+        // a read outside Apple's system places, the user's files included
+        kernel("System Policy: findmydeviced(5) deny(1) file-read-data /Users/example/x"),
+        kernel(
+            "System Policy: findmydeviced(5) deny(1) file-read-data /System/Volumes/Data/Users/example/x",
+        ),
+        kernel("System Policy: parsecd(5) deny(1) file-read-metadata /private/x"),
+        kernel("Sandbox: findmydeviced(5) deny(1) mach-lookup com.apple.example"),
+        // powerd above notice
+        mac_with(
+            "powerd",
+            "assertions",
+            "Error",
+            "Process x.1 Summary UserIsActive \"x\"",
+        ),
     ] {
         assert!(!r.add(&e, 1_000), "swallowed: {}", e.message);
     }
@@ -430,6 +483,17 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
     ] {
         assert!(container(ident, msg).severity >= Severity::Warning, "{msg}");
     }
+    // The SSH branch of the same: a login with no container name is info,
+    // the same text under another app stays at the stream's level.
+    let unnamed = |ident: &str| {
+        parse(json!({
+            "MESSAGE": "Accepted publickey for root from 192.0.2.10 port 5000 ssh2",
+            "PRIORITY": "3", "SYSLOG_IDENTIFIER": ident,
+            "_SYSTEMD_UNIT": "docker.service", "_TRANSPORT": "journal",
+        }))
+    };
+    assert_eq!(unnamed("app_core_ssh").severity, Severity::Info);
+    assert_eq!(unnamed("app_example").severity, Severity::Error);
     // Somebody else's program with the same text, outside Docker.
     let e = parse(json!({
         "MESSAGE": "s6-rc: info: x", "PRIORITY": "3",
@@ -467,7 +531,6 @@ fn ha_container_start_lines_are_counted() {
             "5",
             "NETFILTER_CFG table=nat family=2 entries=1 op=nft_register_rule pid=9",
         ),
-        host("audit", "5", "PROCTITLE proctitle=69707461626C6573"),
         host(
             "dockerd",
             "6",
@@ -484,6 +547,17 @@ fn ha_container_start_lines_are_counted() {
     for e in [
         host("audit", "5", "AVC apparmor=\"DENIED\" operation=\"open\""),
         host("audit", "5", "BPF prog-id=12 op=OTHER"),
+        host(
+            "audit",
+            "5",
+            "NETFILTER_CFG table=nat family=2 entries=1 op=nft_unregister_rule pid=9",
+        ),
+        host(
+            "audit",
+            "5",
+            "NETFILTER_CFG table=filter family=2 entries=0 op=xt_replace pid=9",
+        ),
+        host("audit", "5", "PROCTITLE proctitle=69707461626C6573"),
         host("example", "5", "BPF prog-id=12 op=LOAD"),
         host(
             "dockerd",
@@ -514,8 +588,9 @@ fn a_mixed_linux_sample_keeps_only_what_matters() {
     let command = "someone : PWD=/tmp ; USER=root ; COMMAND=/usr/bin/true";
     let failed = "example.service: Failed with result 'exit-code'.";
     let cmd = "(root) CMD (/usr/local/bin/example-job)";
+    let daemon_end = "example.service: Deactivated successfully.";
     let got = left(
-        &linux_quiet(),
+        &linux_quiet_knowing_jobs(),
         &mut Rollup::default(),
         vec![
             line("sudo", command),
@@ -529,14 +604,12 @@ fn a_mixed_linux_sample_keeps_only_what_matters() {
             ),
             line("CRON", cmd),
             user_manager(None, "Startup finished in 150ms."),
-            pid1(
-                "example.service",
-                "example.service: Deactivated successfully.",
-            ),
+            ended("example-job.service"),
+            ended("example.service"),
             pid1("example.service", failed),
         ],
     );
-    assert_eq!(got, [command, cmd, failed]);
+    assert_eq!(got, [command, cmd, daemon_end, failed]);
 }
 
 #[test]

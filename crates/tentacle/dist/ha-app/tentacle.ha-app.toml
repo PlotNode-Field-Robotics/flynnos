@@ -91,12 +91,12 @@ extra_quiet_lines = [
 rollup_window_s = 300
 rollup_lines = [
   { name = "bluetooth no matching connection", identifier = "bluetoothd", message = "No matching connection for device*", upto = "error", level = "warning" },
-  # What every container start logs (FT-1432), counted: the audit records
-  # and the Docker daemons' own info lines.
-  { name = "container start audit", identifier = "audit", message = "BPF prog-id=* op=LOAD" },
-  { name = "container start audit", identifier = "audit", message = "BPF prog-id=* op=UNLOAD" },
-  { name = "container start audit", identifier = "audit", message = "NETFILTER_CFG table=* family=* entries=* op=*" },
-  { name = "container start audit", identifier = "audit", message = "PROCTITLE proctitle=*" },
+  # What every container start logs (FT-1432), counted: BPF programs loaded
+  # and unloaded, netfilter rules added, and the Docker daemons' own info
+  # lines. A netfilter removal or flush stays on its own.
+  { name = "audit BPF and netfilter additions", identifier = "audit", message = "BPF prog-id=* op=LOAD" },
+  { name = "audit BPF and netfilter additions", identifier = "audit", message = "BPF prog-id=* op=UNLOAD" },
+  { name = "audit BPF and netfilter additions", identifier = "audit", message = "NETFILTER_CFG table=* family=* entries=* op=nft_register_*" },
   { name = "docker info lines", identifier = "dockerd", message = "time=\"*\" level=info msg=*", upto = "error" },
   { name = "docker info lines", identifier = "containerd", message = "time=\"*\" level=info msg=*", upto = "error" },
 ]

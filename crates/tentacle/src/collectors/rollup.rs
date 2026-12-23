@@ -76,6 +76,8 @@ pub struct Shape {
     pub subsystem: Option<&'static str>,
     /// The unified log's category the line must have.
     pub category: Option<&'static str>,
+    /// A text the line must not hold.
+    pub without: Option<&'static str>,
     /// The part of the line that the failure words do not count in.
     pub excuse: Excuse,
 }
@@ -236,6 +238,7 @@ impl Rollup {
                     && matches(&r.message, &e.message)
                     && is("subsystem", r.shape.subsystem)
                     && is("category", r.shape.category)
+                    && r.shape.without.is_none_or(|t| !e.message.contains(t))
                     && !r.shape.excuse.names_a_failure(&lower)
                 {
                     // Rules that share a name count together, under the

@@ -32,13 +32,19 @@
 //! Real warnings and errors, and anything in [`NEVER_DROP`], still pass.
 //!
 //! A few routine shapes are not in the lists (FT-1377), and are on in the
-//! agent's filter ([`Quiet::with_routine_shapes`]): a unit's clean end
-//! ("x.service: Deactivated successfully.", "Consumed ... CPU time", never
-//! the fleet updater's, which Kora reads), the start lines of a
-//! `systemd-run` unit (`run-p*-i*.service`), and a user manager's start-up
-//! and shutdown lines.
+//! agent's filter ([`Quiet::with_routine_shapes`]): "Consumed ... CPU time",
+//! the "Starting" line of a `systemd-run` unit (its "Started" line stays, it
+//! names the command), a user manager's start-up and shutdown lines, and
+//! "x: Deactivated successfully." of a unit that is meant to end: a scope, a
+//! `run-p*-i*` unit, a oneshot or a job a timer starts. For any other
+//! service that line may be the only record that it stopped, so it stays,
+//! and so does everything about the fleet updater, which Kora reads.
+
+use std::sync::Arc;
 
 use super::journal::level_word;
+use super::systemd::UnitInventory;
+use crate::update_quiet::TimerJobs;
 use kora_core::glob::matches;
 use kora_core::planner::{FLEET_UNIT, transient_unit};
 use kora_core::{Event, Severity, Source};
@@ -196,6 +202,8 @@ pub struct Quiet {
     warn_only_apps: Vec<String>,
     ha_app: bool,
     routine_shapes: bool,
+    timer_jobs: Option<Arc<TimerJobs>>,
+    inventory: Option<UnitInventory>,
 }
 
 /// Routine Home Assistant Supervisor lines (identifier `hassio_supervisor`),
@@ -290,26 +298,28 @@ fn after_unit<'a>(msg: &'a str, unit: &str) -> &'a str {
         .unwrap_or(msg)
 }
 
-/// A lifecycle line of a unit that says only that it began or ended well
-/// (FT-1377): the clean end of any service or scope, and the start of a
-/// `systemd-run` unit (`run-p<pid>-i<id>.service`). A failed unit, a failed
-/// result and a restart loop are other texts. The fleet updater's clean end
-/// stays: Kora closes its incidents on it. A mount or swap that goes away
-/// stays too.
-fn is_routine_unit_line(unit: &str, msg: &str) -> bool {
+/// A unit `systemd-run` made: `run-p<pid>-i<id>.service`.
+fn is_run_unit(unit: &str) -> bool {
+    unit.starts_with("run-p")
+        && unit.contains("-i")
+        && unit.ends_with(".service")
+        && transient_unit(unit)
+}
+
+/// A routine lifecycle line of a unit (FT-1377): what CPU it used, the
+/// "Starting" of a `systemd-run` unit, and the clean end of a unit that is
+/// `meant_to_end`. A failed unit, a failed result and a restart loop are
+/// other texts. The fleet updater's lines stay: Kora closes its incidents on
+/// them.
+fn is_routine_unit_line(unit: &str, msg: &str, meant_to_end: bool) -> bool {
     if unit == FLEET_UNIT {
         return false;
     }
     let msg = after_unit(msg, unit);
-    let ended = (unit.ends_with(".service") || unit.ends_with(".scope"))
-        && (msg == "Deactivated successfully."
-            || (msg.starts_with("Consumed ") && msg.contains(" CPU time")));
-    let run_started = unit.starts_with("run-p")
-        && unit.contains("-i")
-        && unit.ends_with(".service")
-        && transient_unit(unit)
-        && (msg.starts_with("Starting ") || msg.starts_with("Started "));
-    ended || run_started
+    let service_or_scope = unit.ends_with(".service") || unit.ends_with(".scope");
+    (service_or_scope && msg.starts_with("Consumed ") && msg.contains(" CPU time"))
+        || (meant_to_end && msg == "Deactivated successfully.")
+        || (is_run_unit(unit) && msg.starts_with("Starting "))
 }
 
 /// What a user's own systemd manager says around every login and logout
@@ -417,7 +427,33 @@ impl Quiet {
             warn_only_apps: Vec::new(),
             ha_app: false,
             routine_shapes: false,
+            timer_jobs: None,
+            inventory: None,
         }
+    }
+
+    /// Learn which services a timer starts, from the unit files.
+    pub fn with_timer_jobs(mut self, jobs: TimerJobs) -> Quiet {
+        self.timer_jobs = Some(Arc::new(jobs));
+        self
+    }
+
+    /// Learn which services are oneshot, from the systemd collector.
+    pub fn with_inventory(mut self, inventory: UnitInventory) -> Quiet {
+        self.inventory = Some(inventory);
+        self
+    }
+
+    /// Is `unit` one that is meant to end? Unknown is no.
+    fn is_meant_to_end(&self, e: &Event, unit: &str) -> bool {
+        if unit.ends_with(".scope") || is_run_unit(unit) {
+            return true;
+        }
+        // the timers and oneshots known are the system's, not a user's
+        e.fields.get("unit_scope").map(String::as_str) == Some("system")
+            && unit.ends_with(".service")
+            && (self.timer_jobs.as_ref().is_some_and(|j| j.is_job(unit))
+                || self.inventory.as_ref().is_some_and(|i| i.is_oneshot(unit)))
     }
 
     /// Also drop the fixed routine shapes of the module text (FT-1377).
@@ -566,7 +602,7 @@ impl Quiet {
         if self.routine_shapes
             && e.source == Source::Systemd
             && let Some(unit) = e.unit.as_deref()
-            && is_routine_unit_line(unit, msg)
+            && is_routine_unit_line(unit, msg, self.is_meant_to_end(e, unit))
         {
             return true;
         }

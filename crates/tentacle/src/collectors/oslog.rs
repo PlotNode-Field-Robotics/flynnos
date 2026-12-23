@@ -105,15 +105,17 @@ const CHATTY_SANDBOX_DAEMONS: &[&str] = &[
     "UserEventAgent",
 ];
 
+/// The places of Apple's own system files whose refused reads are chatter.
+const SYSTEM_PATHS: &[&str] = &["/private/var/db/", "/Library/Apple/", "/System/"];
+
 /// One built-in rule: identifier and message globs, and what else it asks.
-fn rule(name: &str, identifier: &str, message: &str, shape: Shape) -> RollupLine {
+/// It takes lines up to `upto`, never a fault (error).
+fn rule(name: &str, identifier: &str, message: &str, upto: Severity, shape: Shape) -> RollupLine {
     RollupLine {
         name: name.into(),
         identifier: identifier.into(),
         message: message.into(),
-        // The kernel logs its chatter at "Error", which the oslog collector
-        // reads as a warning. A fault (error) is never taken.
-        upto: Severity::Warning,
+        upto,
         level: Severity::Info,
         shape,
     }
@@ -129,8 +131,9 @@ fn rule(name: &str, identifier: &str, message: &str, shape: Shape) -> RollupLine
 ///   notification display wake";
 /// - a sandbox or System Policy denial from one of
 ///   [`CHATTY_SANDBOX_DAEMONS`] for a `mach-lookup` of a `com.apple.*`
-///   service, a `user-preference-read/write` of a `com.apple.*` domain, or
-///   (System Policy) a file read, with or without the kernel's "N duplicate
+///   service or a `user-preference-read/write` of a `com.apple.*` domain, and
+///   a System Policy file read, by one of them or `findmydeviced`, of a path
+///   in [`SYSTEM_PATHS`], with or without the kernel's "N duplicate
 ///   report(s) for" prefix. The summary names the processes;
 /// - four kernel lines that repeat all day (network statistics, QUIC flow
 ///   statistics, `host_statistics64` size, an `SID` task line);
@@ -152,7 +155,14 @@ pub fn quiet_rules() -> Vec<RollupLine> {
         ("Process * Released *Assertion *", Excuse::ProcessName),
         ("Cancelling notification display wake*", Excuse::None),
     ] {
-        v.push(rule("mac power assertions", "powerd", msg, excused(excuse)));
+        let shape = excused(excuse);
+        v.push(rule(
+            "mac power assertions",
+            "powerd",
+            msg,
+            Severity::Notice,
+            shape,
+        ));
     }
     for msg in [
         "Process * Summary Prevent*",
@@ -163,24 +173,53 @@ pub fn quiet_rules() -> Vec<RollupLine> {
             category: Some("assertions"),
             ..excused(Excuse::ProcessName)
         };
-        v.push(rule("mac power assertions", "powerd", msg, shape));
+        v.push(rule(
+            "mac power assertions",
+            "powerd",
+            msg,
+            Severity::Notice,
+            shape,
+        ));
     }
+    // The kernel logs its chatter at "Error", which the oslog collector reads
+    // as a warning.
+    let mut denial = |line: String, without: Option<&'static str>| {
+        for pre in ["", "* duplicate report* for "] {
+            let shape = Shape {
+                without,
+                ..excused(Excuse::AppleService)
+            };
+            v.push(rule(
+                "mac sandbox denials",
+                "kernel",
+                &format!("{pre}{line}"),
+                Severity::Warning,
+                shape,
+            ));
+        }
+    };
     for d in CHATTY_SANDBOX_DAEMONS {
-        for (kind, op) in [
-            ("Sandbox", "mach-lookup com.apple.*"),
-            ("Sandbox", "user-preference-read com.apple.*"),
-            ("Sandbox", "user-preference-write com.apple.*"),
-            ("System Policy", "mach-lookup com.apple.*"),
-            ("System Policy", "file-read-data /*"),
-            ("System Policy", "file-read-metadata /*"),
+        for op in [
+            "mach-lookup com.apple.*",
+            "user-preference-read com.apple.*",
+            "user-preference-write com.apple.*",
         ] {
-            for pre in ["", "* duplicate report* for "] {
-                v.push(rule(
-                    "mac sandbox denials",
-                    "kernel",
-                    &format!("{pre}{kind}: {d}(*) deny(1) {op}"),
-                    excused(Excuse::AppleService),
-                ));
+            denial(format!("Sandbox: {d}(*) deny(1) {op}"), None);
+        }
+        denial(
+            format!("System Policy: {d}(*) deny(1) mach-lookup com.apple.*"),
+            None,
+        );
+    }
+    // File reads: only of Apple's own system places. The data volume, with
+    // the user's files, is also under /System/.
+    for d in CHATTY_SANDBOX_DAEMONS.iter().chain(&["findmydeviced"]) {
+        for op in ["file-read-data", "file-read-metadata"] {
+            for path in SYSTEM_PATHS {
+                denial(
+                    format!("System Policy: {d}(*) deny(1) {op} {path}*"),
+                    Some("/System/Volumes/"),
+                );
             }
         }
     }
@@ -207,15 +246,23 @@ pub fn quiet_rules() -> Vec<RollupLine> {
             Excuse::None,
         ),
     ] {
-        v.push(rule(name, "kernel", msg, excused(excuse)));
+        v.push(rule(
+            name,
+            "kernel",
+            msg,
+            Severity::Warning,
+            excused(excuse),
+        ));
     }
     v.push(rule(
         "mac ssh resolver lines",
         "sshd",
         "send failed: Invalid argument",
+        Severity::Warning,
         Shape {
             subsystem: Some("com.apple.network.libinfo"),
             category: Some("si_destination_compare"),
+            without: None,
             excuse: Excuse::Phrase("send failed: invalid argument"),
         },
     ));
