@@ -15,9 +15,10 @@
 #            "nightly: GEM audit".
 #   report   the only job with issues: write. Files the issues above.
 #
-# The macOS, Linux aarch64 and Playwright runs are not here: every push to main
-# runs the aarch64 and macOS legs (ci.yml) and the merge queue runs all four
-# Playwright projects, on the same commits this would test again.
+# The Linux aarch64 and Playwright runs are not here: every push to main runs
+# the aarch64 leg (ci.yml) and the merge queue runs all four Playwright
+# projects, on the same commits this would test again. Mac tests: FT-1693,
+# scripts/mac-tests.sh and mac-install.yml.
 name: nightly
 
 on:

@@ -3,7 +3,7 @@
 New list for the `flynnos` repo, started 2026-12-05. Older decisions in the private design repo are history; only those that shape the code carried over here are restated below.
 
 ## F-001 (2026-12-05): normal repo and what carries over
-- FlynnOS is a normal Rust repo: CI on every PR (format, lint, tests on Linux x86, Linux arm64 and macOS, dependency and license check), merge when green, one review per PR.
+- FlynnOS is a normal Rust repo: CI on every PR (format, lint, tests on Linux x86, Linux arm64 and macOS, dependency and license check), merge when green, one review per PR. (Since then macOS tests left CI: FT-1693, `scripts/mac-tests.sh`.)
 - Background testing on free runners never blocks a merge: the virtual ARCADE, mutation testing, proofs, a nightly private-data check, and the Smoke bots.
 - Commits are under Joshua's name, in UTC. No private data on GitHub. Free Actions only. Rust first. The GitHub Project is kept current, and every PR is linked to it.
 - Carried over from the old code: the DISC ledger (envelope header, hash chain, append, replay, Store trait), DISC's SHA-256, the append-only file store, and TRAIL (upcasters and projections).

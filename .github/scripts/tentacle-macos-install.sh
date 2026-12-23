@@ -1,6 +1,8 @@
 #!/bin/bash
 # The live test of the macOS install (FT-821 M6), on a GitHub macos-15
-# runner (a real Mac with passwordless sudo; never on Flynn's Macs).
+# runner (a real Mac with passwordless sudo; never on Flynn's Macs), run by
+# .github/workflows/mac-install.yml. It refuses to run anywhere else: it
+# installs and purges the real launchd jobs.
 #
 #   bash .github/scripts/tentacle-macos-install.sh target/debug/tentacle
 #
@@ -23,6 +25,10 @@
 # Every wait has a wall-clock deadline. Synthetic data only.
 set -euo pipefail
 
+if [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "tentacle-macos-install.sh: only on a GitHub runner (it installs and purges the real Tentacle)" >&2
+  exit 2
+fi
 bin=${1:?usage: tentacle-macos-install.sh PATH-TO-TENTACLE}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 dist=$root/crates/tentacle/dist
