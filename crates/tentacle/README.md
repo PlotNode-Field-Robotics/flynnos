@@ -77,7 +77,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.45
+v=0.3.46
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -153,7 +153,8 @@ Known limits, with no code to change them: containers run by **podman**
 (conmon), by **snap**'s docker, or by **rootless Docker** are not trusted, so
 their lines keep no container name and stay ordinary journal lines of the
 unit that wrote them; the sender-set `SYSLOG_IDENTIFIER` is still used by the
-quiet rules, which only ever hide lines below warning that name no failure.
+quiet rules, which only ever hide lines below warning that name no
+failure, apart from the exact shapes under "What is quiet" below.
 
 **Trends.** A disk or memory trend needs 24 hours of samples (100 or more in
 the last day, one every 10 minutes), the value at 85% or more, and a steady
@@ -240,6 +241,28 @@ versions always did on a 400.
 **Older Tentacles** (before 0.3.43) also get the old answer from a new Kora,
 a 400 for a wrong clock, and delete that batch.
 
+## What is quiet, and why (FT-838, FT-1377, FT-1432)
+
+Routine lines are matched by their exact shape: who wrote it and the fixed
+text. A warning, an error and a line naming a failure pass, apart from the
+fixed part of a shape listed here. **Counted** means one summary line per five
+minutes with the number (and, on a Mac, the process names), so a change in
+volume still shows.
+
+| Where | Quiet | Still sent |
+| --- | --- | --- |
+| Linux | `sudo` session opened and closed for root | the `COMMAND=` line, refusals, other users |
+| Linux | `systemd-user` and `cron` PAM sessions; `mpris-proxy` found and lost lines | the cron `CMD` line, their errors |
+| Linux | a user manager's start-up and exit lines, its `session.slice` | the same text from PID 1 |
+| Linux | "Deactivated successfully" and "Consumed ... CPU time" of a service or scope; "Started" of a `systemd-run` unit | failed units and results, restart loops, mounts, the fleet updater's unit |
+| Mac, counted | `powerd` assertion lines; four repeating kernel lines; `sshd`'s resolver "send failed" | sleep, wake, shutdown cause, faults |
+| Mac, counted | sandbox and System Policy denials of a few chatty Apple daemons, for reads and lookups | other processes and operations |
+| HA app, counted | audit `BPF`, `NETFILTER_CFG`, `PROCTITLE`; `dockerd` and `containerd` `level=info` | other audit records, warnings and errors |
+
+In the Home Assistant app Docker logs every container line at error. An
+`Accepted` SSH login, a clean disconnect and `s6-rc: info:` are stored as
+info. A failed login keeps its level.
+
 ## PiKVM
 
 The PiKVM runs the normal Tentacle with a PiKVM profile. Its root file system is
@@ -307,12 +330,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.45-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.46-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.45-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.46-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

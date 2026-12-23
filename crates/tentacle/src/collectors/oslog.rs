@@ -43,7 +43,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
-use super::rollup::{Rollup, RollupLine};
+use super::rollup::{Excuse, Rollup, RollupLine, Shape};
 use super::{Collector, Sink, cut};
 use crate::util::now_ms;
 
@@ -95,60 +95,130 @@ pub const QUIET_WINDOW_S: u64 = 300;
 /// The Apple daemons whose own sandbox denials are known chatter on a
 /// Mac in daily use (seen on a real MacBook: thousands a day, never a
 /// problem). A denial from any other process stays.
-const CHATTY_SANDBOX_DAEMONS: &[&str] = &["contactsd", "imagent", "duetexpertd"];
+const CHATTY_SANDBOX_DAEMONS: &[&str] = &[
+    "contactsd",
+    "imagent",
+    "duetexpertd",
+    "parsecd",
+    "locationd",
+    "findmybeaconingd",
+    "UserEventAgent",
+];
 
-/// The quiet rules for the Mac's sleep and sandbox chatter (FT-1377), as
-/// roll-up rules: each matching line is **counted** and one summary event
-/// per window says how many came ([`Rollup`]), so nothing is dropped
-/// unseen. Only these are taken:
+/// One built-in rule: identifier and message globs, and what else it asks.
+fn rule(name: &str, identifier: &str, message: &str, shape: Shape) -> RollupLine {
+    RollupLine {
+        name: name.into(),
+        identifier: identifier.into(),
+        message: message.into(),
+        // The kernel logs its chatter at "Error", which the oslog collector
+        // reads as a warning. A fault (error) is never taken.
+        upto: Severity::Warning,
+        level: Severity::Info,
+        shape,
+    }
+}
+
+/// The quiet rules for the Mac's routine chatter (FT-1377), as roll-up
+/// rules: each matching line is **counted** and one summary event per window
+/// says how many came ([`Rollup`]), so nothing is dropped unseen. Only these
+/// are taken:
 /// - `powerd` assertion bookkeeping ("Process X Created/Released ...
-///   Assertion ...") and "Cancelling notification display wake";
-/// - a sandbox denial from one of [`CHATTY_SANDBOX_DAEMONS`] for a
-///   `mach-lookup` of a `com.apple.*` service, or a
-///   `user-preference-read/write` of a `com.apple.*` domain, with or
-///   without the kernel's "N duplicate report(s) for" prefix.
+///   Assertion ...", and in the `assertions` category "Process X Summary
+///   Prevent.../UserIsActive/NoIdleSleepAssertion ...") and "Cancelling
+///   notification display wake";
+/// - a sandbox or System Policy denial from one of
+///   [`CHATTY_SANDBOX_DAEMONS`] for a `mach-lookup` of a `com.apple.*`
+///   service, a `user-preference-read/write` of a `com.apple.*` domain, or
+///   (System Policy) a file read, with or without the kernel's "N duplicate
+///   report(s) for" prefix. The summary names the processes;
+/// - four kernel lines that repeat all day (network statistics, QUIC flow
+///   statistics, `host_statistics64` size, an `SID` task line);
+/// - `sshd`'s "send failed: Invalid argument" from the name resolver, which
+///   comes with every login.
 ///
 /// Real sleep and wake lines ("Entering Sleep", the wake reason, the
-/// shutdown cause), every other sandbox denial (another process, another
-/// operation, a `forbidden-exec-sugid`) and any line that mentions a
-/// failure ([`super::quiet::NEVER_DROP`]) are not taken.
+/// shutdown cause), every other denial, every fault and any line that
+/// mentions a failure ([`super::quiet::NEVER_DROP`]) outside the excused
+/// part of its own shape ([`Excuse`]) are not taken.
 pub fn quiet_rules() -> Vec<RollupLine> {
     let mut v = Vec::new();
-    for (name, msg) in [
-        ("mac power assertions", "Process * Created *Assertion *"),
-        ("mac power assertions", "Process * Released *Assertion *"),
-        (
-            "mac power assertions",
-            "Cancelling notification display wake*",
-        ),
+    let excused = |excuse| Shape {
+        excuse,
+        ..Shape::default()
+    };
+    for (msg, excuse) in [
+        ("Process * Created *Assertion *", Excuse::ProcessName),
+        ("Process * Released *Assertion *", Excuse::ProcessName),
+        ("Cancelling notification display wake*", Excuse::None),
     ] {
-        v.push(RollupLine {
-            name: name.into(),
-            identifier: "powerd".into(),
-            message: msg.into(),
-            upto: Severity::Notice,
-            level: Severity::Info,
-        });
+        v.push(rule("mac power assertions", "powerd", msg, excused(excuse)));
+    }
+    for msg in [
+        "Process * Summary Prevent*",
+        "Process * Summary UserIsActive *",
+        "Process * Summary NoIdleSleepAssertion *",
+    ] {
+        let shape = Shape {
+            category: Some("assertions"),
+            ..excused(Excuse::ProcessName)
+        };
+        v.push(rule("mac power assertions", "powerd", msg, shape));
     }
     for d in CHATTY_SANDBOX_DAEMONS {
-        for op in [
-            "mach-lookup com.apple.*",
-            "user-preference-read com.apple.*",
-            "user-preference-write com.apple.*",
+        for (kind, op) in [
+            ("Sandbox", "mach-lookup com.apple.*"),
+            ("Sandbox", "user-preference-read com.apple.*"),
+            ("Sandbox", "user-preference-write com.apple.*"),
+            ("System Policy", "mach-lookup com.apple.*"),
+            ("System Policy", "file-read-data /*"),
+            ("System Policy", "file-read-metadata /*"),
         ] {
             for pre in ["", "* duplicate report* for "] {
-                v.push(RollupLine {
-                    name: "mac sandbox denials".into(),
-                    identifier: "kernel".into(),
-                    message: format!("{pre}Sandbox: {d}(*) deny(1) {op}"),
-                    // The kernel logs these at error, which the oslog
-                    // collector reads as a warning.
-                    upto: Severity::Warning,
-                    level: Severity::Info,
-                });
+                v.push(rule(
+                    "mac sandbox denials",
+                    "kernel",
+                    &format!("{pre}{kind}: {d}(*) deny(1) {op}"),
+                    excused(Excuse::AppleService),
+                ));
             }
         }
     }
+    for (name, msg, excuse) in [
+        (
+            "mac kernel network statistics",
+            "progress_indicators_for_interface - nstat get ifflags and progressdigest resulted in Skywalk error, ifflags=*",
+            Excuse::Phrase("resulted in skywalk error"),
+        ),
+        (
+            "mac kernel quic statistics",
+            "necp_request_quic_netstats: req quic stats, necp_client flow_registration flow_stats missing for pid *",
+            // what follows is process ids and names
+            Excuse::After("flow_stats missing for pid "),
+        ),
+        (
+            "mac kernel vm statistics size",
+            "vm: host_statistics64() count is larger than expected (actual:* > *). This is most likely a *",
+            Excuse::After("this is most likely a "),
+        ),
+        (
+            "mac kernel SID task lines",
+            "SID: 0x* task: <decode: mismatch for [%p] got [SCALAR private sz:*]> buffer: *",
+            Excuse::None,
+        ),
+    ] {
+        v.push(rule(name, "kernel", msg, excused(excuse)));
+    }
+    v.push(rule(
+        "mac ssh resolver lines",
+        "sshd",
+        "send failed: Invalid argument",
+        Shape {
+            subsystem: Some("com.apple.network.libinfo"),
+            category: Some("si_destination_compare"),
+            excuse: Excuse::Phrase("send failed: invalid argument"),
+        },
+    ));
     v
 }
 
@@ -608,7 +678,7 @@ impl Tailer {
 pub struct Oslog {
     tailer: Tailer,
     interval: Duration,
-    /// Sleep and sandbox chatter, counted into summaries (FT-1377).
+    /// Routine chatter, counted into summaries (FT-1377).
     rollup: Rollup,
 }
 

@@ -471,7 +471,7 @@ const LEVELS: &[(&str, usize)] = &[
     ("agent.rs", 9),
     ("collectors/apps.rs", 3),
     ("collectors/docker.rs", 4),
-    ("collectors/journal.rs", 13),
+    ("collectors/journal.rs", 14),
     ("collectors/mac_metrics.rs", 3),
     ("collectors/mac_power.rs", 1),
     ("collectors/mac_system.rs", 4),

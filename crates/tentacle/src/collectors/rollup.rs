@@ -8,7 +8,8 @@
 //! - anything at critical;
 //! - a line above its rule's `upto` (default notice);
 //! - a line whose text mentions a failure ([`NEVER_DROP`]), for the named
-//!   rules.
+//!   rules. The built-in Mac rules excuse one fixed part of their own exact
+//!   shape ([`Excuse`]); a configured rule cannot.
 //!
 //! Every other line passes through unchanged, so a new kind of error still
 //! arrives as its own event.
@@ -63,6 +64,71 @@ pub struct RollupLine {
     /// The summary event's severity (default info).
     #[serde(default = "default_level")]
     pub level: Severity,
+    /// What a built-in rule asks beyond the two globs (never configured).
+    #[serde(skip)]
+    pub shape: Shape,
+}
+
+/// The extra conditions of a built-in rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// The unified log's subsystem the line must have.
+    pub subsystem: Option<&'static str>,
+    /// The unified log's category the line must have.
+    pub category: Option<&'static str>,
+    /// The part of the line that the failure words do not count in.
+    pub excuse: Excuse,
+}
+
+/// A part of one exact shape that is not a report of a failure, though it
+/// may hold a [`NEVER_DROP`] word. The rest of the line is still checked.
+/// The phrases are lower case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Excuse {
+    /// Nothing is excused.
+    #[default]
+    None,
+    /// This fixed phrase.
+    Phrase(&'static str),
+    /// Everything after this fixed phrase.
+    After(&'static str),
+    /// The service a sandbox denial names, when it is the last word and an
+    /// Apple one (`com.apple.coreservices...` holds "core").
+    AppleService,
+    /// The process name in powerd's `Process <name>.<pid> ...`
+    /// (`coreaudiod` holds "core").
+    ProcessName,
+}
+
+impl Excuse {
+    /// `lower` without the excused part.
+    fn rest(self, lower: &str) -> &str {
+        match self {
+            Excuse::None | Excuse::Phrase(_) => lower,
+            Excuse::After(p) => lower.find(p).map_or(lower, |i| &lower[..i + p.len()]),
+            Excuse::AppleService => match lower.rsplit_once(' ') {
+                Some((head, last)) if last.starts_with("com.apple.") => head,
+                _ => lower,
+            },
+            Excuse::ProcessName => lower
+                .strip_prefix("process ")
+                .and_then(|r| r.split_once(' '))
+                .map_or(lower, |(_, rest)| rest),
+        }
+    }
+
+    /// Does the line, less the excused part, mention a failure?
+    fn names_a_failure(self, lower: &str) -> bool {
+        let without;
+        let rest = match self {
+            Excuse::Phrase(p) => {
+                without = lower.replacen(p, " ", 1);
+                &without
+            }
+            _ => self.rest(lower),
+        };
+        NEVER_DROP.iter().any(|w| rest.contains(w))
+    }
 }
 
 /// The name of the traceback rule in summaries.
@@ -103,12 +169,15 @@ const MAX_WHO_KEPT: usize = 16;
 const MAX_WHO_SHOWN: usize = 5;
 
 /// The process a line names: the kernel's `Sandbox: <name>(<pid>) deny...`
-/// (with or without "N duplicate reports for" before it), or `Process
+/// or `System Policy: <name>(<pid>) deny...` (with or without "N duplicate
+/// reports for" before it), or `Process
 /// <name>.<pid> Created ...` from powerd. A summary lists them so a program
 /// that hides behind a quiet rule's name still shows (FT-1377).
 pub fn who_of(msg: &str) -> Option<String> {
-    let raw = if let Some(i) = msg.find("Sandbox: ") {
-        let rest = &msg[i + "Sandbox: ".len()..];
+    let denial = ["Sandbox: ", "System Policy: "]
+        .iter()
+        .find_map(|p| msg.find(p).map(|i| &msg[i + p.len()..]));
+    let raw = if let Some(rest) = denial {
         rest.split('(').next().filter(|_| rest.contains('('))?
     } else {
         msg.strip_prefix("Process ")?.split_whitespace().next()?
@@ -158,12 +227,16 @@ impl Rollup {
         let ident = e.fields.get("identifier").map(String::as_str);
         if let Some(ident) = ident {
             let lower = e.message.to_ascii_lowercase();
-            let never = NEVER_DROP.iter().any(|w| lower.contains(w));
+            let is = |k: &str, want: Option<&str>| {
+                want.is_none_or(|w| e.fields.get(k).map(String::as_str) == Some(w))
+            };
             for (i, r) in self.lines.iter().enumerate() {
-                if !never
-                    && e.severity <= r.upto
+                if e.severity <= r.upto
                     && matches(&r.identifier, ident)
                     && matches(&r.message, &e.message)
+                    && is("subsystem", r.shape.subsystem)
+                    && is("category", r.shape.category)
+                    && !r.shape.excuse.names_a_failure(&lower)
                 {
                     // Rules that share a name count together, under the
                     // first of them (one summary per name and source).
