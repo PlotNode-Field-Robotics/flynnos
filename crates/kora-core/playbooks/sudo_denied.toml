@@ -1,0 +1,15 @@
+# Starter playbook: sudo_denied (Security, FT-1375). Report only.
+# A service or a person was refused admin rights. Kora reads the user from the
+# scrubbed line (sudo's own, or PAM's "could not identify password") into
+# `sudo_user`; a log line cannot set it and the Tentacle does not, so only
+# Kora plans this. She keeps one report per device and user, names the
+# program, and words it (crates/kora/src/engine/sudo.rs).
+[playbook.sudo_denied]
+match     = { source = "journal", no_container = true, fields = { sudo_user = "*" } }
+severity  = "normal"
+explain   = "{sudo_user} was refused admin rights (sudo): {message}"
+remedy    = ["record:sudo_denied"]
+expect    = "nothing is changed; whoever looks decides if it should have the right"
+cooldown  = "1m"
+max_tries = 1
+mode      = "warn"

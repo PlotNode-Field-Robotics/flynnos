@@ -578,7 +578,7 @@ fn with_tickets_on_every_plan_keeps_its_own_row() {
 }
 
 #[test]
-fn an_escalated_plan_is_its_own_row() {
+fn an_escalation_is_said_on_the_row_that_is_there() {
     let t = Tmp::new("escalated");
     let kora = open_at(&t, T0);
     let k = enrol(&kora, "DV-4", T0);
@@ -594,7 +594,9 @@ fn an_escalated_plan_is_its_own_row() {
         );
     }
     let rows = listed(&kora, "unit_failed");
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 4, "{rows:?}");
+    assert_eq!(rows[0]["escalated"], true, "{rows:?}");
 }
 
 #[test]
@@ -757,4 +759,715 @@ fn said(row: &serde_json::Value) -> String {
 
 fn open_incidents(kora: &Kora) -> usize {
     kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count())
+}
+
+// ---- FT-1372: Kora counts the tries ----
+
+/// The line, then more than half an hour of quiet that closes its incident.
+fn back(kora: &Kora, k: &Ed25519KeyPair, at: i64) {
+    let e = unit_line("nightly-report.service", at);
+    send(kora, k, "DV-4", vec![e], at);
+    kora.tick(at + 45 * MIN, None);
+}
+
+fn only_row(kora: &Kora, playbook: &str) -> serde_json::Value {
+    let rows = listed(kora, playbook);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0].clone()
+}
+
+#[test]
+fn a_problem_that_keeps_coming_back_counts_up_on_one_row_and_asks_for_a_person() {
+    let t = Tmp::new("tries");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    back(&kora, &k, T0);
+    let first = only_row(&kora, "unit_failed");
+    assert_eq!(first["attempt"], 1);
+    back(&kora, &k, T0 + 2 * HOUR);
+    assert_eq!(only_row(&kora, "unit_failed")["attempt"], 2);
+    // the count is kept across a restart of the server
+    drop(kora);
+    let kora = open_at(&t, T0 + 3 * HOUR);
+    back(&kora, &k, T0 + 4 * HOUR);
+    let third = only_row(&kora, "unit_failed");
+    assert_eq!(third["attempt"], 3);
+    assert_eq!(third["escalated"], false);
+    back(&kora, &k, T0 + 6 * HOUR);
+    let asked = only_row(&kora, "unit_failed");
+    assert_eq!(asked["id"], first["id"]);
+    assert_eq!(asked["attempt"], 4);
+    assert_eq!(asked["escalated"], true);
+    assert!(
+        asked["issue"].as_str().unwrap().contains("a person"),
+        "{asked}"
+    );
+    let actions = asked["actions"].to_string();
+    assert!(
+        actions.contains("ticket") && !actions.contains("restart"),
+        "{actions}"
+    );
+    // asked once: it only counts from here
+    back(&kora, &k, T0 + 8 * HOUR);
+    let after = only_row(&kora, "unit_failed");
+    assert_eq!(after["attempt"], 4);
+    assert_eq!(after["seen_count"], 5, "{after}");
+    // the ask ended that episode: after two quiet days a return is new
+    back(&kora, &k, T0 + 4 * DAY);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
+    assert_eq!(rows[0]["escalated"], false, "{rows:?}");
+}
+
+/// The unit's line, sent on its own.
+fn fails(kora: &Kora, k: &Ed25519KeyPair, at: i64) {
+    let e = unit_line("nightly-report.service", at);
+    send(kora, k, "DV-4", vec![e], at);
+}
+
+#[test]
+fn a_fault_that_never_stops_is_one_row_that_asks_for_a_person() {
+    let t = Tmp::new("goeson");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let mut said = Vec::new();
+    for i in 0..7 {
+        fails(&kora, &k, T0 + i * 5 * MIN);
+        if i == 0 {
+            // a newer row of another unit
+            let other = unit_line("other.service", T0 + MIN);
+            send(&kora, &k, "DV-4", vec![other], T0 + MIN);
+        }
+        let rows = listed(&kora, "unit_failed");
+        let row = rows
+            .iter()
+            .find(|r| r["issue"].as_str().unwrap().contains("nightly-report"))
+            .unwrap();
+        said.push(row["attempt"].as_u64().unwrap());
+    }
+    assert_eq!(said, [1, 1, 2, 2, 3, 3, 4]);
+    // asking for a person, it is new: its own time, and listed first
+    let first = |kora: &Kora| listed(kora, "unit_failed")[0].clone();
+    let asked = first(&kora);
+    assert_eq!(asked["escalated"], true, "{asked}");
+    assert_eq!(asked["time_ms"], T0 + 30 * MIN, "{asked}");
+    drop(kora);
+    let kora = open_at(&t, T0 + 31 * MIN);
+    assert_eq!(first(&kora)["id"], asked["id"]);
+    // two days of it: still the one row
+    for i in 7..(2 * DAY / (5 * MIN)) {
+        fails(&kora, &k, T0 + i * 5 * MIN);
+    }
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let asked = rows.iter().find(|r| r["id"] == asked["id"]).unwrap();
+    assert_eq!(asked["escalated"], true, "{asked}");
+    assert_eq!(asked["attempt"], 4, "{asked}");
+}
+
+/// The device's copy of a line, saying a person must look.
+fn asking_copy(e: &Event) -> Vec<WouldHave> {
+    let mut copies = own_copy(e);
+    for p in &mut copies {
+        p.escalated = true;
+        p.attempt = 4;
+    }
+    copies
+}
+
+fn send_with_copy(kora: &Kora, k: &Ed25519KeyPair, at: i64, line: bool) {
+    let e = unit_line("nightly-report.service", at);
+    let events = if line { vec![e.clone()] } else { Vec::new() };
+    let mut b = batch_of("DV-4", &format!("b-{at}"), events, vec![], at);
+    b.would_haves = asking_copy(&e);
+    assert_eq!(post(kora, k, &b, at).status, 200);
+}
+
+#[test]
+fn a_devices_request_for_a_person_is_never_lost() {
+    // with the line it was made from, and without it
+    for line in [true, false] {
+        let t = Tmp::new("deviceasks");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        fails(&kora, &k, T0);
+        assert_eq!(only_row(&kora, "unit_failed")["escalated"], false);
+        // Kora's count is behind the device's
+        send_with_copy(&kora, &k, T0 + 2 * MIN, line);
+        let rows = listed(&kora, "unit_failed");
+        // without the line it is not known to be the row's unit
+        assert_eq!(rows.len(), if line { 1 } else { 2 }, "{line}: {rows:?}");
+        let row = rows[0].clone();
+        assert_eq!(row["escalated"], true, "{line}: {row}");
+        assert_eq!(row["time_ms"], T0 + 2 * MIN, "{line}: {row}");
+        if line {
+            // the row asks: the next one adds nothing
+            send_with_copy(&kora, &k, T0 + 4 * MIN, line);
+            assert_eq!(only_row(&kora, "unit_failed")["id"], row["id"]);
+        }
+    }
+}
+
+#[test]
+fn a_devices_request_after_a_scored_row_is_listed() {
+    for line in [true, false] {
+        let t = Tmp::new("devicescored");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        fails(&kora, &k, T0);
+        let id = only_row(&kora, "unit_failed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        kora.mark(
+            REAL,
+            &id,
+            Verdict::Noise,
+            "mine",
+            "flynn (portal)",
+            T0 + MIN,
+        )
+        .unwrap();
+        send_with_copy(&kora, &k, T0 + 2 * MIN, line);
+        let rows = listed(&kora, "unit_failed");
+        assert_eq!(rows.len(), 2, "{line}: {rows:?}");
+        assert_eq!(rows[0]["escalated"], true, "{line}: {rows:?}");
+    }
+}
+
+#[test]
+fn a_row_that_is_gone_while_the_problem_goes_on_is_made_again() {
+    let t = Tmp::new("gonerow");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let drop_row = |kora: &Kora| {
+        let id = only_row(kora, "unit_failed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        kora.with_real_mut(|e| e.forget_would_have(&id));
+        assert!(listed(kora, "unit_failed").is_empty());
+    };
+    fails(&kora, &k, T0);
+    drop_row(&kora);
+    fails(&kora, &k, T0 + MIN);
+    assert_eq!(only_row(&kora, "unit_failed")["attempt"], 1);
+    // and after she has asked for a person
+    for i in 1..9 {
+        fails(&kora, &k, T0 + i * 5 * MIN);
+    }
+    assert_eq!(only_row(&kora, "unit_failed")["escalated"], true);
+    drop_row(&kora);
+    fails(&kora, &k, T0 + 50 * MIN);
+    assert_eq!(only_row(&kora, "unit_failed")["escalated"], true);
+}
+
+#[test]
+fn a_users_line_and_the_systems_do_not_share_a_count() {
+    let t = Tmp::new("scopecount");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let line = |scope: &str, at: i64| {
+        let msg = "E: Error, pkgProblemResolver: conflicting packages - not installing pg-b";
+        let e = Event::new("DV-4", Source::Journal, at, Severity::Error, msg)
+            .with_unit("x.service")
+            .with_field("unit_scope", scope);
+        send(&kora, &k, "DV-4", vec![e], at);
+    };
+    line("system", T0);
+    line("user:1000", T0 + HOUR);
+    line("system", T0 + 2 * HOUR);
+    let rows = listed(&kora, "conflicting_packages");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r["attempt"] == 1), "{rows:?}");
+}
+
+#[test]
+fn an_ask_ends_the_episode_so_a_later_return_is_seen() {
+    let jellyfin = |at: i64| {
+        let msg = "jellyfin http check failed: connection refused";
+        Event::new("DV-4", Source::App, at, Severity::Error, msg)
+    };
+    let unit = |at: i64| unit_line("nightly-report.service", at);
+    type Line<'a> = &'a dyn Fn(i64) -> Event;
+    let cases: [(&str, Line); 2] = [("unit_failed", &unit), ("jellyfin_down", &jellyfin)];
+    for (playbook, line) in cases {
+        let t = Tmp::new("episode");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        // an hour of it: she asks
+        for i in 0..12 {
+            let at = T0 + i * 5 * MIN;
+            send(&kora, &k, "DV-4", vec![line(at)], at);
+        }
+        let before = listed(&kora, playbook);
+        assert_eq!(before[0]["escalated"], true, "{playbook}: {before:?}");
+        // fixed, closed, and back three days later
+        kora.with_real_mut(|e| e.close_stale(T0 + 3 * HOUR));
+        let at = T0 + 3 * DAY;
+        send(&kora, &k, "DV-4", vec![line(at)], at);
+        let rows = listed(&kora, playbook);
+        assert_eq!(rows.len(), before.len() + 1, "{playbook}: {rows:?}");
+        assert_eq!(rows[0]["attempt"], 1, "{playbook}: {rows:?}");
+        assert_eq!(rows[0]["escalated"], false, "{playbook}: {rows:?}");
+        // a fault that goes on for two days asks once
+        for i in 1..(2 * DAY / (5 * MIN)) {
+            let at = at + i * 5 * MIN;
+            send(&kora, &k, "DV-4", vec![line(at)], at);
+        }
+        let asked = listed(&kora, playbook)
+            .iter()
+            .filter(|r| r["escalated"] == true)
+            .count();
+        assert_eq!(asked, 2, "{playbook}");
+    }
+}
+
+#[test]
+fn a_devices_request_for_a_users_unit_does_not_raise_the_systems_row() {
+    let t = Tmp::new("devicescope");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    fails(&kora, &k, T0);
+    // a user's unit of the same name, as a device sends it: the line says its
+    // scope, which Kora's playbook does not match; the plan says none
+    let plain = unit_line("nightly-report.service", T0 + MIN);
+    let users = plain.clone().with_field("unit_scope", "user:1000");
+    let mut b = batch_of("DV-4", "b-user", vec![users], vec![], T0 + MIN);
+    b.would_haves = asking_copy(&plain);
+    assert_eq!(post(&kora, &k, &b, T0 + MIN).status, 200);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let asked: Vec<bool> = rows.iter().map(|r| r["escalated"] == true).collect();
+    assert_eq!(asked, [true, false], "{rows:?}");
+    // dated by the server, in Kora's words
+    assert_eq!(rows[0]["time_ms"], T0 + MIN, "{rows:?}");
+    assert!(
+        rows[0]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("a person needs to look"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_fault_that_keeps_on_at_any_pace_is_one_row() {
+    for (step, span) in [(5 * MIN, 2 * DAY), (HOUR, 3 * DAY), (DAY, 7 * DAY)] {
+        let t = Tmp::new("pace");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        for i in 0..span / step {
+            let at = T0 + i * step;
+            fails(&kora, &k, at);
+            if step > 45 * MIN {
+                kora.with_real_mut(|e| e.close_stale(at + 45 * MIN));
+            }
+        }
+        let row = only_row(&kora, "unit_failed");
+        assert_eq!(row["escalated"], true, "every {step}: {row}");
+    }
+}
+
+#[test]
+fn a_dns_fault_now_and_then_makes_no_more_than_a_row_a_line() {
+    let t = Tmp::new("dnspace");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // no probe name, so no network samples hold the line back
+    let line = |at: i64| {
+        let e = net(at, Severity::Error, "dns probe failed for example.org");
+        send(&kora, &k, "DV-4", vec![e], at);
+        kora.with_real_mut(|e| e.close_stale(at + 35 * MIN));
+    };
+    (0..36).for_each(|i| line(T0 + i * 40 * MIN));
+    let day = listed(&kora, "dns_failing").len();
+    assert!((1..=36).contains(&day), "{day}");
+    line(T0 + 4 * DAY);
+    let rows = listed(&kora, "dns_failing");
+    assert_eq!(rows.len(), day + 1, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
+}
+
+#[test]
+fn a_problem_that_had_asked_before_the_upgrade_shows_when_it_returns() {
+    let t = Tmp::new("upgrade");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    for i in 0..7 {
+        fails(&kora, &k, T0 + i * 5 * MIN);
+    }
+    let asked = only_row(&kora, "unit_failed");
+    assert_eq!(asked["escalated"], true, "{asked}");
+    drop(kora);
+    // as main saved it: the planner's count, and none of Kora's own
+    let file = t.path().join("kora").join(REAL).join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(state.as_object_mut().unwrap().remove("tries").is_some());
+    std::fs::write(&file, state.to_string()).unwrap();
+    let kora = open_at(&t, T0 + 3 * DAY);
+    fails(&kora, &k, T0 + 3 * DAY);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
+}
+
+#[test]
+fn a_pair_stored_before_this_version_stays_one_row() {
+    let t = Tmp::new("oldpair");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let e = unit_line("nightly-report.service", T0);
+    let mut b = batch_of("DV-4", "b-pair", vec![e.clone()], vec![], T0);
+    b.would_haves = own_copy(&e);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    drop(kora);
+    // as main stored it when the device's copy asked: no note on either
+    let file = t.path().join("kora").join(REAL).join("would_haves.jsonl");
+    let lines: Vec<String> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let mut w: serde_json::Value = serde_json::from_str(l).unwrap();
+            if w["origin"] == "tentacle" {
+                w["plan"]["escalated"] = true.into();
+            }
+            w.to_string()
+        })
+        .collect();
+    std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+    let kora = open_at(&t, T0 + HOUR);
+    assert_eq!(only_row(&kora, "unit_failed")["copies"], 2);
+}
+
+#[test]
+fn a_maintenance_flow_alone_is_not_counted_as_a_try() {
+    let t = Tmp::new("maintenance");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    for n in 0..6 {
+        let at = T0 + n * 2 * DAY;
+        let msg = "maintenance window open";
+        let e = Event::new("DV-4", Source::App, at, Severity::Warning, msg)
+            .with_template(msg)
+            .with_field("flow", "nuc_media");
+        send(&kora, &k, "DV-4", vec![e], at);
+        kora.with_real_mut(|e| e.close_stale(at + HOUR));
+    }
+    let rows = listed(&kora, "media_maintenance");
+    assert!(!rows.is_empty(), "no plan");
+    assert!(
+        rows.iter()
+            .all(|r| r["attempt"] == 1 && r["escalated"] == false),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_return_right_after_a_recovery_is_the_next_try() {
+    let t = Tmp::new("recovered");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // the device's check says whether the unit is still failed
+    let said = |at: i64, failed: bool| {
+        let check = ("unit_failed:nightly-report.service".to_string(), failed);
+        let e = unit_line("nightly-report.service", at).with_field(
+            kora_core::reality::FIELD_CHECKS,
+            kora_core::reality::encode_checks(at, &[check]),
+        );
+        send(&kora, &k, "DV-4", vec![e], at);
+    };
+    said(T0, true);
+    said(T0 + 11 * MIN, false);
+    // one minute later: no quiet spell, yet it had recovered
+    said(T0 + 12 * MIN, true);
+    let rows = listed(&kora, "unit_failed");
+    let failing = rows
+        .iter()
+        .find(|r| !r["notes"].to_string().contains("already gone"))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(failing["attempt"], 2, "{rows:?}");
+}
+
+#[test]
+fn a_scored_row_is_left_alone_and_the_escalation_is_its_own() {
+    let t = Tmp::new("scoredtries");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    back(&kora, &k, T0);
+    let id = only_row(&kora, "unit_failed")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    kora.mark(
+        REAL,
+        &id,
+        Verdict::Noise,
+        "mine",
+        "flynn (portal)",
+        T0 + HOUR,
+    )
+    .unwrap();
+    for n in 1..4 {
+        back(&kora, &k, T0 + 2 * n * HOUR);
+    }
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let scored = rows.iter().find(|r| r["id"] == id.as_str()).unwrap();
+    assert_eq!(scored["attempt"], 1);
+    assert!(rows.iter().any(|r| r["escalated"] == true), "{rows:?}");
+}
+
+// ---- FT-1375: refused admin rights ----
+
+fn journal(at: i64, sev: Severity, message: &str) -> Event {
+    Event::new("DV-4", Source::Journal, at, sev, message).with_field("identifier", "sudo")
+}
+
+const PAM_CADDY: &str = "pam_unix(sudo:auth): auth could not identify password for [caddy]";
+const CADDY: &str = "   caddy : user NOT in sudoers ; PWD=<secret> ; USER=root ; COMMAND=/usr/bin/tee /usr/local/share/ca-certificates/Example_CA.crt";
+
+#[test]
+fn a_refused_service_is_one_report_that_says_what_it_means() {
+    // the two lines in either order: together, minutes apart, and so far
+    // apart that the incident closed in between
+    for pam_first in [true, false] {
+        for gap in [0, 5 * MIN, 2 * HOUR] {
+            let t = Tmp::new("sudocaddy");
+            let kora = open_at(&t, T0);
+            let k = enrol(&kora, "DV-4", T0);
+            let mut lines = [PAM_CADDY, CADDY];
+            if !pam_first {
+                lines.reverse();
+            }
+            // not `tick`: this device sends no heartbeat, so a day later
+            // she would rightly say it went silent
+            let close = |kora: &Kora, at: i64| {
+                kora.with_real_mut(|e| e.close_stale(at));
+            };
+            let start = |kora: &Kora, at: i64| {
+                let line = |m: &str, at: i64| journal(at, Severity::Critical, m);
+                if gap == 0 {
+                    let both = vec![line(lines[0], at), line(lines[1], at + 1)];
+                    send(kora, &k, "DV-4", both, at);
+                } else {
+                    send(kora, &k, "DV-4", vec![line(lines[0], at)], at);
+                    close(kora, at + gap - 1);
+                    let later = at + gap;
+                    send(kora, &k, "DV-4", vec![line(lines[1], later)], later);
+                }
+                close(kora, at + gap + 45 * MIN);
+            };
+            start(&kora, T0);
+            drop(kora);
+            let kora = open_at(&t, T0 + DAY - HOUR);
+            start(&kora, T0 + DAY);
+            let case = format!("pam first {pam_first}, gap {gap}");
+            let row = only_row(&kora, "sudo_denied");
+            let said = row["issue"].as_str().unwrap();
+            for want in ["caddy", "/usr/bin/tee", "harmless", "skip_install_trust"] {
+                assert!(said.contains(want), "{case}: {want}: {said}");
+            }
+            assert_eq!(row["urgency"], "low", "{case}: {row}");
+            if gap == 0 {
+                assert_eq!(row["seen_count"], 2, "{case}: {row}");
+            }
+            let other = listed(&kora, "open_ticket");
+            assert!(other.is_empty(), "{case}: {other:?}");
+            assert_eq!(open_incidents(&kora), 0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_hidden_certificate_name_is_explained_and_not_called_harmless() {
+    let t = Tmp::new("sudohidden");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // the line as the scrubber leaves a long certificate name
+    let line = CADDY.replace("Example_CA.crt", "<secret>.crt");
+    let lines = vec![
+        journal(T0, Severity::Critical, PAM_CADDY),
+        journal(T0 + 1, Severity::Critical, &line),
+    ];
+    send(&kora, &k, "DV-4", lines, T0);
+    let row = only_row(&kora, "sudo_denied");
+    let said = row["issue"].as_str().unwrap();
+    for want in [
+        "installs its own certificate",
+        "skip_install_trust",
+        "deserves a look",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
+    assert!(!said.contains("harmless"), "{said}");
+}
+
+#[test]
+fn a_refused_person_is_normal_and_another_user_is_another_report() {
+    let t = Tmp::new("sudoperson");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let person = "someone : user NOT in sudoers ; TTY=pts/0 ; PWD=<secret> ; USER=root ; COMMAND=/usr/bin/apt update";
+    let other = "pam_unix(sudo:auth): auth could not identify password for [www-data]";
+    let lines = vec![
+        journal(T0, Severity::Critical, person),
+        journal(T0, Severity::Critical, other),
+    ];
+    send(&kora, &k, "DV-4", lines, T0);
+    let rows = listed(&kora, "sudo_denied");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let of = |who: &str| {
+        rows.iter()
+            .find(|r| r["issue"].as_str().unwrap().starts_with(who))
+            .unwrap_or_else(|| panic!("{who}: {rows:?}"))
+    };
+    assert_eq!(of("someone")["urgency"], "normal");
+    assert!(
+        of("someone")["issue"]
+            .as_str()
+            .unwrap()
+            .contains("/usr/bin/apt")
+    );
+    assert_eq!(of("www-data")["urgency"], "low");
+    // a normal report still makes no ticket row beside it
+    assert!(listed(&kora, "open_ticket").is_empty());
+}
+
+#[test]
+fn the_sessions_of_our_own_logins_open_nothing() {
+    let t = Tmp::new("sessions");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let lines = [
+        "pam_unix(sshd:session): session opened for user agent(uid=1001) by (uid=0)",
+        "pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1001)",
+        "pam_unix(sudo:session): session closed for user root",
+        "agent : PWD=<secret> ; USER=root ; COMMAND=/usr/bin/true",
+    ]
+    .iter()
+    .map(|m| journal(T0, Severity::Info, m))
+    .collect();
+    send(&kora, &k, "DV-4", lines, T0);
+    assert_eq!(open_incidents(&kora), 0);
+    assert!(listed(&kora, "sudo_denied").is_empty());
+}
+
+fn refused(user: &str, program: &str, at: i64) -> Event {
+    let line = format!(
+        "{user} : user NOT in sudoers ; TTY=pts/0 ; PWD=<secret> ; USER=root ; COMMAND={program}"
+    );
+    journal(at, Severity::Critical, &line)
+}
+
+#[test]
+fn a_line_that_sudo_did_not_write_makes_no_sudo_report() {
+    let t = Tmp::new("notsudo");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let other = Event::new("DV-4", Source::Journal, T0, Severity::Critical, CADDY)
+        .with_field("identifier", "some-app");
+    let none = Event::new("DV-4", Source::Journal, T0, Severity::Critical, PAM_CADDY);
+    send(&kora, &k, "DV-4", vec![other, none], T0);
+    assert!(listed(&kora, "sudo_denied").is_empty());
+}
+
+#[test]
+fn many_different_names_share_one_report_after_five() {
+    let t = Tmp::new("manynames");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    for n in 0..20 {
+        let at = T0 + n * MIN;
+        let e = refused(&format!("name{n}"), "/usr/bin/id", at);
+        send(&kora, &k, "DV-4", vec![e], at);
+    }
+    let rows = listed(&kora, "sudo_denied");
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    let many = rows
+        .iter()
+        .find(|r| {
+            r["issue"]
+                .as_str()
+                .unwrap()
+                .starts_with("Many different names")
+        })
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(many["urgency"], "normal", "{many}");
+}
+
+#[test]
+fn a_new_program_still_shows_after_four_and_after_a_score() {
+    let t = Tmp::new("programs");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let run = |n: i64, program: &str| {
+        let at = T0 + n * MIN;
+        let e = refused("someone", program, at);
+        send(&kora, &k, "DV-4", vec![e], at);
+    };
+    for (n, p) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+        run(n as i64, &format!("/usr/bin/{p}"));
+    }
+    let row = only_row(&kora, "sudo_denied");
+    let said = row["issue"].as_str().unwrap();
+    assert!(
+        said.contains("and 2 more (the newest: /usr/bin/f)"),
+        "{said}"
+    );
+    let id = row["id"].as_str().unwrap().to_string();
+    kora.mark(
+        REAL,
+        &id,
+        Verdict::Noise,
+        "mine",
+        "flynn (portal)",
+        T0 + HOUR,
+    )
+    .unwrap();
+    run(120, "/usr/bin/g");
+    let rows = listed(&kora, "sudo_denied");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let said = rows[0]["issue"].as_str().unwrap();
+    assert!(said.contains("(the newest: /usr/bin/g)"), "{said}");
+}
+
+#[test]
+fn the_shared_report_shows_the_latest_command_even_after_a_score() {
+    let t = Tmp::new("shared");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let run = |n: i64| {
+        let at = T0 + n * MIN;
+        let e = refused(&format!("name{n}"), &format!("/usr/bin/tool{n}"), at);
+        send(&kora, &k, "DV-4", vec![e], at);
+    };
+    let shared = || {
+        let mut rows = listed(&kora, "sudo_denied");
+        rows.retain(|r| r["issue"].as_str().unwrap().starts_with("Many different"));
+        rows
+    };
+    (0..8).for_each(run);
+    let rows = shared();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let said = format!("{}{}", rows[0]["issue"], rows[0]["evidence"][0]);
+    assert!(said.contains("name7 ran /usr/bin/tool7"), "{said}");
+    assert!(said.contains("COMMAND=/usr/bin/tool7"), "{said}");
+    // each scored row is followed by a new one, up to five a day
+    for n in 8..20 {
+        let id = shared()[0]["id"].as_str().unwrap().to_string();
+        kora.mark(
+            REAL,
+            &id,
+            Verdict::Noise,
+            "mine",
+            "flynn (portal)",
+            T0 + n * MIN,
+        )
+        .unwrap();
+        run(n);
+    }
+    assert_eq!(shared().len(), 5);
 }

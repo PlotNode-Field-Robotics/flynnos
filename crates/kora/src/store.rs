@@ -353,21 +353,26 @@ impl Store {
     }
 
     /// Every would-have, in the order first written; a later line with the
-    /// same id takes its place.
+    /// same id takes its place. One that started to ask for a person there is
+    /// listed where that line is.
     pub fn load_would_haves(&self) -> Vec<StoredWouldHave> {
         let lines: Vec<StoredWouldHave> = files::read_lines(&self.root.join("would_haves.jsonl"));
         let mut at: BTreeMap<String, usize> = BTreeMap::new();
-        let mut out: Vec<StoredWouldHave> = Vec::with_capacity(lines.len());
+        let mut out: Vec<Option<StoredWouldHave>> = Vec::with_capacity(lines.len());
         for w in lines {
-            match at.get(&w.plan.id) {
-                Some(i) => out[*i] = w,
-                None => {
-                    at.insert(w.plan.id.clone(), out.len());
-                    out.push(w);
+            if let Some(i) = at.get(&w.plan.id).copied()
+                && let Some(old) = &mut out[i]
+            {
+                if old.plan.escalated || !w.plan.escalated {
+                    *old = w;
+                    continue;
                 }
+                out[i] = None;
             }
+            at.insert(w.plan.id.clone(), out.len());
+            out.push(Some(w));
         }
-        out
+        out.into_iter().flatten().collect()
     }
 
     pub fn load_marks(&self) -> Vec<Mark> {

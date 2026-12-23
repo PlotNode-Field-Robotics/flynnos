@@ -9,10 +9,15 @@
 //! (a user's `x.service` is not the system's). The device's copy of an event
 //! counted here is dropped; any other copy of it is stored as sent.
 //!
-//! Only what is stored changes. The planner has already run, so cooldowns,
-//! tries and escalation are as before. An escalated plan keeps its own row,
-//! and so does every plan in `enforce` or `ask`, any plan while tickets are
-//! on, and every one in the lab.
+//! Only what is stored changes: the planner has already run. A later try or
+//! the escalation (FT-1372) is said on the row that is there. A row that
+//! starts to ask for a person takes the escalation's time and urgency and is
+//! listed first again. A scored row is not changed, so an escalation then
+//! gets its own. A device's own request for a person is dropped only when the
+//! row already asks for one.
+//!
+//! Every plan in `enforce` or `ask`, any plan while tickets are on, and every
+//! one in the lab, is kept as a row of its own.
 //!
 //! Rows stored before this version are not taken over: a stored plan says no
 //! scope. A unit still failing gets one new row, once.
@@ -38,15 +43,21 @@ pub(super) type Folded = (String, String, String, String);
 pub(super) struct Row {
     /// Its would-have.
     #[serde(default)]
-    wh: String,
+    pub(super) wh: String,
     #[serde(default)]
-    count: u64,
+    pub(super) count: u64,
     #[serde(default)]
-    last_ms: i64,
+    pub(super) last_ms: i64,
     #[serde(default)]
-    urgency: Option<Urgency>,
+    pub(super) urgency: Option<Urgency>,
     #[serde(default)]
-    incidents: Vec<String>,
+    pub(super) incidents: Vec<String>,
+    /// A refused sudo's row ([`sudo`]): the programs it names.
+    #[serde(default)]
+    pub(super) programs: Vec<String>,
+    /// And whether they are Caddy's certificate one.
+    #[serde(default)]
+    pub(super) caddy: sudo::CaddyTee,
     /// [`pair_key`]s of sightings counted here without a row, so the
     /// device's copy of one is not listed either.
     #[serde(default)]
@@ -62,7 +73,7 @@ fn keep_newest<T: PartialEq>(list: &mut Vec<T>, item: T, most: usize) {
 
 /// The row of `playbook` for a unit. A record that the unit was already fine
 /// (`gone`) is its own row, never the row of a unit that is failing.
-fn row_key(playbook: &str, gone: bool, unit: &str) -> String {
+pub(super) fn row_key(playbook: &str, gone: bool, unit: &str) -> String {
     format!("{playbook}|{}|{unit}", u8::from(gone))
 }
 
@@ -86,14 +97,19 @@ impl Engine {
         self.cfg.ns == crate::model::REAL
             && !self.tickets_live
             && p.mode == Mode::Warn
-            && !p.escalated
             && UNIT_PLAYBOOKS.contains(&p.playbook.as_str())
     }
 
     /// The row of `key`, while its problem is not over.
-    fn open_row(&self, key: &str, incident: Option<&str>, now_ms: i64) -> Option<&Row> {
+    pub(super) fn open_row(&self, key: &str, incident: Option<&str>, now_ms: i64) -> Option<&Row> {
         let row = self.rows.get(key)?;
-        self.would_have(&row.wh)?;
+        let w = self.would_have(&row.wh)?;
+        // an ask for a person ends the episode: after a long enough quiet,
+        // what comes next is new
+        let quiet = self.episode_quiet_ms(&w.plan.playbook);
+        if w.plan.escalated && now_ms.saturating_sub(row.last_ms) > quiet {
+            return None;
+        }
         let others = || {
             row.incidents
                 .iter()
@@ -123,7 +139,34 @@ impl Engine {
             urgency: Some(w.plan.urgency),
             incidents: w.incident.iter().cloned().collect(),
             counted,
+            ..Row::default()
         };
+        self.insert_row(key, row);
+    }
+
+    /// The row of a new report of a refused sudo.
+    pub(super) fn new_sudo_row(
+        &mut self,
+        key: String,
+        plan: &WouldHave,
+        incident: &str,
+        programs: Vec<String>,
+        caddy: sudo::CaddyTee,
+    ) {
+        let row = Row {
+            wh: plan.id.clone(),
+            count: 1,
+            last_ms: plan.at_ms,
+            urgency: Some(plan.urgency),
+            incidents: vec![incident.to_string()],
+            programs,
+            caddy,
+            ..Row::default()
+        };
+        self.insert_row(key, row);
+    }
+
+    fn insert_row(&mut self, key: String, row: Row) {
         self.rows.insert(key, row);
         while self.rows.len() > MAX_ROWS {
             let Some(oldest) = self
@@ -149,7 +192,9 @@ impl Engine {
         let pair = pair_key(&w);
         // a device's copy says no scope, so it never picks a row
         if w.origin == Origin::Tentacle {
-            if !self.rows.values().any(|r| r.counted.contains(&pair)) {
+            if w.plan.escalated {
+                self.device_asks(w, pair);
+            } else if !self.rows.values().any(|r| r.counted.contains(&pair)) {
                 self.keep_would_have(w);
             }
             return id;
@@ -163,8 +208,9 @@ impl Engine {
         let now_ms = w.received_ms;
         let open = self
             .open_row(&key, w.incident.as_deref(), now_ms)
-            .filter(|r| r.urgency.is_some_and(|u| w.plan.urgency <= u))
-            .map(|r| r.wh.clone());
+            .filter(|r| w.plan.escalated || r.urgency.is_some_and(|u| w.plan.urgency <= u))
+            .map(|r| r.wh.clone())
+            .filter(|wh| !w.plan.escalated || self.mark_history(wh).is_empty());
         match open {
             Some(row) if !pairs => {
                 if let Some(r) = self.rows.get_mut(&key) {
@@ -173,7 +219,7 @@ impl Engine {
                     keep_newest(&mut r.counted, pair, MAX_KEPT);
                     if let Some(i) = w.incident {
                         keep_newest(&mut r.incidents, i.clone(), MAX_KEPT);
-                        let p = w.plan;
+                        let p = w.plan.clone();
                         keep_newest(
                             &mut self.folded,
                             (i, p.playbook, p.device, p.key),
@@ -181,16 +227,118 @@ impl Engine {
                         );
                     }
                 }
+                self.say_on_row(&row, &w.plan, now_ms);
                 row
             }
             open => {
                 if open.is_none() {
                     self.new_row(key, &w);
+                } else if w.plan.escalated
+                    && let Some(r) = self.rows.get_mut(&key)
+                {
+                    // the row is the one that asks
+                    r.wh.clone_from(&id);
+                    r.urgency = r.urgency.max(Some(w.plan.urgency));
                 }
                 self.keep_would_have(w);
                 id
             }
         }
+    }
+
+    /// A device's own plan asks for a person. It is dropped only when Kora's
+    /// row for the problem already does; else that row is raised, or one is
+    /// made when there is none or it was scored.
+    fn device_asks(&mut self, mut w: StoredWouldHave, pair: String) {
+        // the row it raises or makes is dated by this server's clock, and
+        // says what Kora's own ask says
+        w.plan.at_ms = w.received_ms;
+        tries::say_tries(&mut w.plan);
+        let counted = self
+            .rows
+            .iter()
+            .find(|(_, r)| r.counted.contains(&pair))
+            .map(|(k, _)| k.clone());
+        // Kora's own plan for the same event, listed with this one
+        let own = self
+            .would_haves
+            .iter()
+            .find(|o| o.origin == Origin::Kora && pair_key(o) == pair)
+            .map(|o| o.plan.id.clone());
+        let key = counted.clone().or_else(|| {
+            let own = own.as_ref()?;
+            self.rows
+                .iter()
+                .find(|(_, r)| r.wh == *own)
+                .map(|(k, _)| k.clone())
+        });
+        // a plan says no scope, so a unit's name alone never picks a row: the
+        // ask for a line Kora neither counted nor planned is listed by itself
+        let Some(key) = key else {
+            self.keep_would_have(w);
+            return;
+        };
+        let row = self
+            .open_row(&key, None, w.received_ms)
+            .and_then(|r| self.would_have(&r.wh))
+            .map(|o| (o.plan.id.clone(), o.plan.escalated));
+        match row {
+            Some((_, true)) => {}
+            Some((wh, false)) if self.mark_history(&wh).is_empty() => {
+                self.say_on_row(&wh, &w.plan, w.received_ms);
+                if let Some(r) = self.rows.get_mut(&key) {
+                    r.last_ms = r.last_ms.max(w.received_ms);
+                    keep_newest(&mut r.counted, pair, MAX_KEPT);
+                }
+            }
+            _ => {
+                self.new_row(key, &w);
+                self.keep_would_have(w);
+                return;
+            }
+        }
+        // the row asks; this copy is kept only to be listed with Kora's plan
+        // of the same event, where that one asks too
+        if own
+            .and_then(|id| self.would_have(&id))
+            .is_some_and(|o| o.plan.escalated)
+        {
+            self.keep_would_have(w);
+        }
+    }
+
+    /// A later try, or the escalation, is said on the row that is there (same
+    /// id). A scored row is left as scored. A row that starts to ask for a
+    /// person is new again: the escalation's time and urgency, listed first.
+    fn say_on_row(&mut self, row: &str, plan: &WouldHave, now_ms: i64) {
+        let Some(mut w) = self.would_have(row).cloned() else {
+            return;
+        };
+        let asks = plan.escalated && !w.plan.escalated;
+        let later = asks || (!w.plan.escalated && plan.attempt > w.plan.attempt);
+        if !later || !self.mark_history(row).is_empty() {
+            return;
+        }
+        w.plan.attempt = plan.attempt;
+        w.plan.escalated = plan.escalated;
+        w.plan.explain.clone_from(&plan.explain);
+        w.plan.expected.clone_from(&plan.expected);
+        w.plan.actions.clone_from(&plan.actions);
+        w.plan.preconditions.clone_from(&plan.preconditions);
+        w.plan.blocked.clone_from(&plan.blocked);
+        w.plan.notes.clone_from(&plan.notes);
+        if !asks {
+            self.replace_would_have(w);
+            return;
+        }
+        w.plan.at_ms = plan.at_ms;
+        w.plan.urgency = w.plan.urgency.max(plan.urgency);
+        w.received_ms = now_ms;
+        if let Some(r) = self.rows.values_mut().find(|r| r.wh == row) {
+            r.urgency = r.urgency.max(Some(w.plan.urgency));
+        }
+        self.would_haves.retain(|o| o.plan.id != row);
+        self.keep_would_have(w);
     }
 
     /// A line of a unit the planner made nothing for (its cooldown, or it has

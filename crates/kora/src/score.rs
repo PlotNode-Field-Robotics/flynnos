@@ -85,6 +85,10 @@ pub struct Pairing {
     pub notes_left_out: u64,
 }
 
+/// The note of a copy that is not merged with the other one of its event:
+/// only the device's asks for a person.
+pub(crate) const APART: &str = "kept apart: only one copy of this event asks for a person";
+
 /// The key two copies of one event share: the device, the playbook, the
 /// triggering event's fingerprint and the event's own time. The attempt and
 /// the id differ between the copies (each side counts its own).
@@ -129,9 +133,12 @@ pub fn groups(eng: &Engine) -> (Vec<Group<'_>>, Pairing) {
         if w.origin != Origin::Tentacle {
             continue;
         }
-        let free = by_key
-            .get(&pair_key(w))
-            .and_then(|v| v.iter().copied().find(|gi| !gs[*gi].2));
+        let apart = |w: &StoredWouldHave| w.plan.notes.iter().any(|n| n == APART);
+        let free = by_key.get(&pair_key(w)).and_then(|v| {
+            v.iter()
+                .copied()
+                .find(|gi| !gs[*gi].2 && !apart(gs[*gi].1.head) && !apart(w))
+        });
         match free {
             Some(gi) => {
                 gs[gi].1.ids.push(w.plan.id.as_str());
