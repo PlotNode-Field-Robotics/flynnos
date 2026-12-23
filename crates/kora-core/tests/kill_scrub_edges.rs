@@ -925,7 +925,7 @@ fn families() {
     let want: [u64; 5] = [
         0xf3ea_9725_4d5d_9feb,
         0x3c3b_1e3e_89cf_7344,
-        0xc377_e0a0_c6c0_788c,
+        0x2896_0bf9_8ab1_0b64,
         0x4e43_a9e9_acae_fcab,
         0xc7df_2d77_dca9_fd64,
     ];

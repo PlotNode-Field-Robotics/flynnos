@@ -1,40 +1,40 @@
-// Temporary: does the new output show any word the old one hid?
-use std::collections::BTreeMap;
+// Temporary: does the new output show anything the old one hid? Every visible
+// piece of the new output must appear, in order, in the old visible output.
+const HIDDEN: [&str; 11] = [
+    "<secret>",
+    "<private-key>",
+    "<cred>",
+    "<jwt>",
+    "<github-token>",
+    "<aws-key>",
+    "<slack-token>",
+    "<api-key>",
+    "<email>",
+    "<user>",
+    "<mac>",
+];
 
-fn words(s: &str) -> BTreeMap<String, usize> {
-    let mut m = BTreeMap::new();
-    let mut rest = s.to_string();
-    for ph in [
-        "<secret>",
-        "<private-key>",
-        "<cred>",
-        "<jwt>",
-        "<github-token>",
-        "<aws-key>",
-        "<slack-token>",
-        "<api-key>",
-        "<email>",
-        "<user>",
-        "<mac>",
-    ] {
-        rest = rest.replace(ph, " ");
+fn within(was: &str, now: &str) -> bool {
+    let (mut old, mut new) = (was.to_string(), now.to_string());
+    for ph in HIDDEN {
+        old = old.replace(ph, "\u{1}");
+        new = new.replace(ph, "\u{2}");
     }
-    for w in rest.split(|c: char| !c.is_alphanumeric()) {
-        if w.len() >= 2 {
-            *m.entry(w.to_string()).or_insert(0) += 1;
+    let mut at = 0;
+    new.split('\u{2}').all(|piece| match old[at..].find(piece) {
+        Some(i) => {
+            at += i + piece.len();
+            true
         }
-    }
-    m
+        None => false,
+    })
 }
 
 pub fn compare(line: &str, was: &str, now: &str, all: bool) {
     if was == now {
         return;
     }
-    let old = words(was);
-    let shown = words(now)
-        .into_iter()
-        .any(|(w, n)| n > old.get(&w).copied().unwrap_or(0));
+    let shown = !within(was, now);
     let tag = if shown { "SHOWN" } else { "MOVED" };
     if all || shown {
         let p = |t: &str| {
