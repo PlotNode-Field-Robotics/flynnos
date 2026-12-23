@@ -32,6 +32,14 @@ use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, R
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Test builds only: run once by the next `plan` on this thread, after the op
+// handlers and before the planner, to land a write in that window.
+#[cfg(feature = "conformance")]
+thread_local! {
+    pub static BEFORE_PLANNER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Text per op index (reasons, plugin op names).
 type ByOp = BTreeMap<usize, String>;
 
@@ -182,27 +190,27 @@ fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes:
 }
 
 /// The owner's confirm of a rule or instruction, judged again under the
-/// writer lock: the record must still be at the version the plan read. The
-/// re-plan there merges a change to a field confirm does not write, and
+/// writer lock: the record must still be at the version the confirm op names
+/// (the one the owner typed), not the one the planner read, which may already
+/// be newer. The planner and the re-plan here merge a change to a field confirm does not write, and
 /// `goes_live` is not in the content hash either, so the owner would confirm a
 /// start time he did not read (FT-1786). It only ever refuses.
 fn confirm_still_as_read(view: &View, planned: &Planned, plugin_ops: &ByOp) -> Result<(), Failure> {
     for (i, _) in plugin_ops.iter().filter(|(_, name)| *name == "confirm") {
         let src = format!("/ops/{i}");
         for so in planned.ops.iter().filter(|so| so.src == src) {
-            let Op::Update { id, .. } = &so.op else {
+            let Op::Update { id, expected, .. } = &so.op else {
                 continue;
             };
             let Some(it) = view.items.get(id) else {
                 continue;
             };
-            if !["rule", "instruction"].contains(&it.kind.as_str())
-                || planned.reads.get(id) == Some(&it.version)
+            if !["rule", "instruction"].contains(&it.kind.as_str()) || *expected == Some(it.version)
             {
                 continue;
             }
             let message = format!(
-                "{} changed since the confirm was planned: it is at v:{} now; nothing was confirmed",
+                "{} changed since it was read: it is at v:{} now; nothing was confirmed",
                 flynnos_items::ids::display(*id),
                 it.version
             );
@@ -1012,6 +1020,10 @@ where
                 problems: f.problems,
                 ..Default::default()
             })?;
+        #[cfg(feature = "conformance")]
+        if let Some(write) = BEFORE_PLANNER.take() {
+            write();
+        }
         let mut planned = self
             .reader
             .plan_as(
