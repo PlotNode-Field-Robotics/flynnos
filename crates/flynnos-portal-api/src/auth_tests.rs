@@ -1504,7 +1504,8 @@ async fn one_new_passkey_answer_sent_many_times_at_once_adds_once() {
 }
 
 /// FT-1790: signed-out calls stuck on a held lock take only their own slots.
-/// The next one is refused, a signed-in one is not, and the slots come back.
+/// The next one is refused when its wait runs out, a signed-in one is not, and
+/// the slots come back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_out_calls_are_capped_and_signed_in_ones_are_not() {
     use std::sync::mpsc::channel;
@@ -1513,6 +1514,10 @@ async fn signed_out_calls_are_capped_and_signed_in_ones_are_not() {
     let app = rig.app();
     let cookie = rig.first_session(&app, &phone()).await;
     let signin = || post("/api/v1/auth/signin/begin", &json!({}), None);
+    // a short wait for a slot, so the refusals come quickly
+    rig.auth
+        .signed_out_wait_ms
+        .store(200, std::sync::atomic::Ordering::Relaxed);
 
     let (held_tx, held_rx) = channel();
     let (release_tx, release_rx) = channel::<()>();
@@ -1575,4 +1580,34 @@ async fn signed_out_calls_are_capped_and_signed_in_ones_are_not() {
     assert_eq!(send(&app, begin).await.status, StatusCode::OK);
     drop(full);
     assert_eq!(send(&app, signin()).await.status, StatusCode::OK);
+}
+
+/// FT-1790: a call that finds every slot taken waits its turn and is served,
+/// so a busy flood cannot lock the owner out.
+#[tokio::test]
+async fn a_signed_out_call_waits_for_a_slot_and_is_served() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut held: Vec<_> = (0..MAX_SIGNED_OUT_CALLS)
+        .map(|_| {
+            Arc::clone(&rig.auth.signed_out)
+                .try_acquire_owned()
+                .expect("a free slot")
+        })
+        .collect();
+    let a = app.clone();
+    let call = tokio::spawn(async move {
+        send(&a, post("/api/v1/auth/signin/begin", &json!({}), None))
+            .await
+            .status
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!call.is_finished(), "it queues, it is not refused");
+    drop(held.pop());
+    // shorter than the wait for a slot: only the freed one can serve it
+    let status = tokio::time::timeout(Duration::from_secs(4), call)
+        .await
+        .expect("served when a slot frees")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
 }

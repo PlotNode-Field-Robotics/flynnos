@@ -44,6 +44,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// The largest body an auth route reads.
 pub const MAX_AUTH_BYTES: usize = 16 * 1024;
@@ -307,13 +309,18 @@ pub(crate) async fn off_thread<T: Send + 'static>(
 
 /// [`off_thread`] for a caller who is not signed in: at most
 /// [`crate::auth::MAX_SIGNED_OUT_CALLS`] run at once, so a flood of them
-/// waiting on a held lock cannot fill the blocking pool (FT-1790). The slot
-/// goes with the work: a client that hangs up does not free it early.
+/// waiting on a held lock cannot fill the blocking pool (FT-1790). The rest
+/// wait in arrival order (the semaphore is fair), so a flood that keeps the
+/// slots busy does not lock the owner out; 503 only when the wait runs out.
+/// The slot goes with the work: a client that hangs up does not free it early.
 pub(crate) async fn off_thread_signed_out<T: Send + 'static>(
     auth: &Arc<PortalAuth>,
     f: impl FnOnce(&PortalAuth) -> T + Send + 'static,
 ) -> Result<T, Response> {
-    let Ok(slot) = Arc::clone(&auth.signed_out).try_acquire_owned() else {
+    let wait = Duration::from_millis(auth.signed_out_wait_ms.load(Ordering::Relaxed));
+    let turn = Arc::clone(&auth.signed_out).acquire_owned();
+    // the semaphore is never closed, so only the wait running out ends here
+    let Ok(Ok(slot)) = tokio::time::timeout(wait, turn).await else {
         return Err(reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "busy"}),
