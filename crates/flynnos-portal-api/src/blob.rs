@@ -20,6 +20,8 @@
 //! * The body is streamed from the file in small chunks, never read whole,
 //!   and a file over [`MAX_BLOB_BYTES`] is refused (413). At most
 //!   [`MAX_BLOB_STREAMS`] downloads run at once; the next gets 503 `busy`.
+//!   A client that takes no chunk for [`DOWNLOAD_STALL`] is cut off, so it
+//!   does not keep a slot.
 //!
 //! **Size variants (Codex C1, FT-1028).** `?w=400` or `?w=1200` (the only
 //! query this route takes, see [`VARIANT_WIDTHS`]) asks for a picture scaled
@@ -43,6 +45,7 @@ use http::{HeaderValue, Method, StatusCode, header};
 use serde_json::json;
 use std::fs::File;
 use std::io::Read;
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -50,6 +53,8 @@ use tokio_stream::wrappers::ReceiverStream;
 pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// At most this many downloads stream at once, in all.
 pub const MAX_BLOB_STREAMS: usize = 8;
+/// A download whose client takes nothing for this long is cut off.
+pub const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
 /// How much is read from the file at a time.
 const CHUNK: usize = 64 * 1024;
 /// The longest file name sent, in characters.
@@ -383,7 +388,7 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
         }
     } else {
         match tokio::task::spawn_blocking(move || source.blob(&hex)).await {
-            Ok(BlobAnswer::Found(f)) => stream(f, permit),
+            Ok(BlobAnswer::Found(f)) => stream(f, permit, DOWNLOAD_STALL),
             Ok(BlobAnswer::NotFound) => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
             Err(_) => reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -439,7 +444,7 @@ fn variant_reply(png: Vec<u8>) -> Response {
     r
 }
 
-fn stream(f: BlobFile, permit: OwnedSemaphorePermit) -> Response {
+fn stream(f: BlobFile, permit: OwnedSemaphorePermit, stall: Duration) -> Response {
     if f.size > MAX_BLOB_BYTES {
         return reply(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -457,9 +462,12 @@ fn stream(f: BlobFile, permit: OwnedSemaphorePermit) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let BlobFile { file, size, .. } = f;
     // a blocking reader feeds a small channel: memory stays at a few chunks,
-    // and a client that goes away ends the read at the next send
+    // and a client that goes away (or takes nothing for `stall`) ends the read
+    // at the next send
+    let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        // the slot is held until the last byte is read or the client is gone
+        // the slot is held until the last byte is read, or the client is gone
+        // or stalled
         let _permit = permit;
         let mut src = file.take(size);
         let mut buf = vec![0u8; CHUNK];
@@ -467,10 +475,12 @@ fn stream(f: BlobFile, permit: OwnedSemaphorePermit) -> Response {
             match src.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx
-                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                        .is_err()
-                    {
+                    // short of Content-Length, so a cut-off body reads as
+                    // failed, never as the whole file
+                    let chunk = Ok(Bytes::copy_from_slice(&buf[..n]));
+                    let sent =
+                        rt.block_on(async { tokio::time::timeout(stall, tx.send(chunk)).await });
+                    if !matches!(sent, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -513,6 +523,27 @@ fn stream(f: BlobFile, permit: OwnedSemaphorePermit) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_download_nobody_reads_gives_its_slot_back() {
+        let path = std::env::temp_dir().join(format!("portal-api-stall-{}", std::process::id()));
+        // far more than the channel holds, so the reader has to wait
+        std::fs::write(&path, vec![7u8; CHUNK * 32]).unwrap();
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let file = BlobFile {
+            file: File::open(&path).unwrap(),
+            size: (CHUNK * 32) as u64,
+            media_type: "text/plain".into(),
+            filename: "synthetic.txt".into(),
+            show: true,
+        };
+        // the response is kept (the client is still there) but never read
+        let _held = stream(file, permit, Duration::from_millis(100));
+        let again = tokio::time::timeout(Duration::from_secs(10), slots.acquire()).await;
+        let _ = std::fs::remove_file(&path);
+        assert!(again.is_ok(), "the stalled download kept its slot");
+    }
 
     #[test]
     fn the_hash_shape() {

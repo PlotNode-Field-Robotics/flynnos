@@ -1,6 +1,7 @@
 //! Tests for "I've read it" on a Codex article (FT-1031). Synthetic data only.
 
 use crate::codex_review::MAX_REVIEWED_BYTES;
+use crate::item::{ItemAnswer, ItemSource};
 use crate::test_support::{Rig, phone, post, rq, send};
 use crate::{CommandEnvelope, CommandReply, Commands, Mode, StatusCode, router};
 use axum::Router;
@@ -149,4 +150,48 @@ async fn signed_out_or_with_an_agent_token_it_is_401_and_writes_nothing() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert!(r.rec.seen.lock().unwrap().is_empty());
+}
+
+/// Refuses every plan as stale: the article has moved since the version read.
+struct Stale;
+
+impl Commands for Stale {
+    fn run(&self, _who: &Stamp, _env: CommandEnvelope) -> CommandReply {
+        CommandReply {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: json!({"problems": [{"code": "conflict"}]}),
+        }
+    }
+}
+
+/// CDX-3 with Flynn's receipt at v:7.
+struct ReadAtSeven;
+
+impl ItemSource for ReadAtSeven {
+    fn item(&self, _id: &str) -> ItemAnswer {
+        ItemAnswer::Found(json!({"id": "CDX-3", "article": {"review": {"read": 7}}}))
+    }
+}
+
+/// FT-1476: the first press wrote the receipt and moved the article on, and
+/// its answer was lost. The retry is a success; any other version is still a
+/// conflict.
+#[tokio::test]
+async fn a_retry_of_a_press_that_worked_is_answered_200() {
+    let rig = Rig::new();
+    let app = router(
+        rig.state()
+            .with_commands(Arc::new(Stale))
+            .with_items(Arc::new(ReadAtSeven)),
+    );
+    let cookie = rig.first_session(&app, &phone()).await;
+    for (version, want) in [
+        (7, StatusCode::OK),
+        (6, StatusCode::CONFLICT),
+        (8, StatusCode::CONFLICT),
+    ] {
+        let body = json!({"idempotency_key": "review-0004", "version": version});
+        let resp = send(&app, mark("CDX-3", &body, Some(&cookie))).await;
+        assert_eq!(resp.status, want, "v:{version} {}", resp.body);
+    }
 }
