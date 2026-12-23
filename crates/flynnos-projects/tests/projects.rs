@@ -696,3 +696,40 @@ fn a_hand_done_tracking_step_and_a_need_on_a_deferred_stage_warn() {
     let w = format!("{:?}", p.planned.warnings);
     assert!(w.contains("PJ-005"), "{w}");
 }
+
+/// FT-1592: `dropped` is computed, so a filter on it finds the dropped step.
+#[test]
+fn the_dropped_filter_finds_the_dropped_step() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"close","id":"FT-1","expected_version":t.v("FT-1"),"resolution":"wont_do"}]),
+    );
+    let schema = t.tron.reader().schema().clone();
+    let q = flynnos_items::query::Where::parse(
+        &*schema,
+        &json!({"kinds":["step"],"filter":{"dropped":true}}),
+        "/q",
+        flynnos_items::query::State::Any,
+    )
+    .unwrap();
+    let found: Vec<String> = t.tron.reader().read(|v, now| {
+        q.select_in(&*schema, v, now)
+            .into_iter()
+            .map(|(id, _)| flynnos_items::ids::display(id))
+            .collect()
+    });
+    assert_eq!(found, ["SP-3"]);
+}
+
+/// FT-1594: an id as typed names the same stage (FT-940).
+#[test]
+fn depend_takes_an_id_as_typed() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    t.run(&o, json!([{"op":"depend","stage":"st-2","on":" st-1 "}]));
+    assert_eq!(t.computed("ST-2")["needs"], json!(["ST-1"]));
+}

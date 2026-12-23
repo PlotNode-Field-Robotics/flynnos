@@ -165,7 +165,7 @@ Promoting an idea is a kind change in place (`update kind=build`), so the FT num
 - `ready`: group `todo`, no open `blocks` inward, `start` passed or absent, no live claim by someone else.
 - `overdue`: `due` < now and group not done/canceled; or the series meter point passed (§5.2).
 - `due_soon`: within the warn window (default 3 days; series may set its own, in days or meter units).
-- `urgency` (Taskwarrior-style, weights in config): overdue +12 (scaled down to +6 at 14 days out), priority urgent +6 / high +4 / normal +2, blocking others +8, blocked −5, active +4, age up to +2, idea −3.
+- `urgency` (Taskwarrior-style, weights in config): overdue, priority, blocking others, blocked (negative), active, age and idea (negative). The numbers are `Weights::default()` in `flynnos-tickets` (`computed.rs`); priority dominates and blocking only breaks ties within a priority (FT-888).
 
 Every computed field can be filtered, sorted and grouped like a stored one.
 

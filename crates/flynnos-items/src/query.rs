@@ -595,6 +595,27 @@ pub fn normalize_filter(schema: &dyn Schema, filter: &mut Map<String, Value>) {
             each(v, &id);
         }
     }
+    // a link filter's far end reads the same way (`ft-5`, `F-058`); it is
+    // left as typed when it names no item (`gh:...`, a blob)
+    let end = |v: &mut Value| {
+        if let Value::String(s) = v
+            && let Ok(n) = crate::plan::parse_id(schema, s)
+            && let Some(r) = crate::model::ref_of_id(n)
+        {
+            *s = r.to_string();
+        }
+    };
+    for (k, far) in [("link", "to"), ("linked_from", "from")] {
+        match filter.get_mut(k) {
+            Some(Value::Object(o)) => {
+                if let Some(v) = o.get_mut(far) {
+                    end(v);
+                }
+            }
+            Some(v) => end(v),
+            None => {}
+        }
+    }
     if let Some(v) = filter.get_mut("category") {
         each(v, &|s: &str| s.trim().to_lowercase());
     }

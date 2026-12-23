@@ -168,7 +168,7 @@ impl Schema for ProjectSchema {
                 "steps",
             ]
             .contains(&field),
-            STEP => ["finished", "tracks"].contains(&field),
+            STEP => ["finished", "dropped", "tracks"].contains(&field),
             _ => false,
         }
     }

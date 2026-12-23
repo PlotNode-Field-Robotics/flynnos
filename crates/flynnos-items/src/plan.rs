@@ -16,7 +16,8 @@ use crate::canon::hash_value;
 use crate::model::{Actor, FieldMap, ItemState, Link, View, id_of_ref, ref_of_id};
 use crate::query::{State, Where};
 use crate::schema::{
-    FieldType, KindSpec, Problem, Schema, Warning, check_value, similarity, validate_fields,
+    FieldType, KindSpec, Problem, Schema, Warning, check_value, overlap, similarity,
+    validate_fields,
 };
 use flynnos_links::check::Extras;
 use flynnos_links::{Change, LinkExtra, LinkTable, Namespaces, Ref as LRef};
@@ -3323,6 +3324,16 @@ fn op_handle(op: &Op) -> Option<&str> {
 
 // ------------------------------------------------------------- simulation
 
+/// What a batch last wrote into an item's history, as far as the FT-1063
+/// pairing cares ([`crate::model::rides_with`], over effects).
+#[derive(Clone, Copy)]
+enum Half {
+    Patch,
+    Close,
+    Reopen,
+    Other,
+}
+
 struct Sim<'a> {
     schema: &'a dyn Schema,
     view: &'a View,
@@ -3370,6 +3381,12 @@ struct Sim<'a> {
     /// links removed by id, type and target so far (FT-971): the same one
     /// twice is one unlink with a warning, not a refusal
     unlinked_pairs: BTreeSet<(u64, String, u64)>,
+    /// for each link effect (by index), the existing item whose history gets
+    /// the record; a new item's is not kept (it has no version to hint)
+    link_src: BTreeMap<usize, u64>,
+    /// per kind, the open items' subjects as word sets, built at the first
+    /// create of that kind: the view does not change during a plan
+    open_words: BTreeMap<String, Vec<(u64, BTreeSet<String>)>>,
     /// stale ops planned again on the head
     replanned: Vec<Replanned>,
     /// the caller is the owner (TRON's verified principal, never the ops)
@@ -4165,6 +4182,8 @@ impl<'a> Sim<'a> {
         // engine overlay included), for the batch checks at the end
         self.base_items = self.cur.clone();
         self.base_new = self.new.iter().map(|n| n.links.clone()).collect();
+        // what each item's history last got, for the FT-1063 pairing
+        let mut tail: BTreeMap<u64, Half> = BTreeMap::new();
         for (i, so) in ops.iter().enumerate() {
             let path = so.src.as_str();
             self.strict = so.bound.is_some();
@@ -4242,20 +4261,32 @@ impl<'a> Sim<'a> {
                 } => self.answer(i, path, *id, *expected, answer),
             }
             self.effect_op.resize(self.effects.len(), i);
-            // one version per write on an item this plan has guarded
-            for e in &self.effects[first_effect..] {
-                let id = match e {
-                    Effect::Patch { id, .. }
-                    | Effect::Move { id, .. }
-                    | Effect::Close { id, .. }
-                    | Effect::Reopen { id }
+            // one version per write on an item this plan has guarded, counted
+            // as the fold counts it: a status patch with its close or reopen
+            // is one, unless a link record of the item lies between
+            for (k, e) in self.effects.iter().enumerate().skip(first_effect) {
+                let (id, half) = match e {
+                    Effect::Patch { id, .. } => (*id, Half::Patch),
+                    Effect::Close { id, .. } => (*id, Half::Close),
+                    Effect::Reopen { id } => (*id, Half::Reopen),
+                    Effect::Move { id, .. }
                     | Effect::KindChange { id, .. }
                     | Effect::Tag { id, .. }
                     | Effect::Void { id }
-                    | Effect::Unvoid { id } => *id,
+                    | Effect::Unvoid { id } => (*id, Half::Other),
+                    Effect::Link { .. } | Effect::Unlink { .. } => {
+                        if let Some(src) = self.link_src.get(&k) {
+                            tail.insert(*src, Half::Other);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
-                if let Some(v) = self.inplan.get_mut(&id) {
+                let rides = matches!(
+                    (tail.insert(id, half), half),
+                    (Some(Half::Patch), Half::Close) | (Some(Half::Reopen), Half::Patch)
+                );
+                if !rides && let Some(v) = self.inplan.get_mut(&id) {
                     *v += 1;
                 }
             }
@@ -4522,17 +4553,24 @@ impl<'a> Sim<'a> {
         // warnings: duplicates (against open items and earlier creates), schema notes
         if let Some(key) = self.schema.text_key(&ks, fields) {
             let mut best: Option<(f64, String)> = None;
-            for it in self
-                .view
-                .items
-                .values()
-                .filter(|x| x.kind == kind && x.closed.is_none() && !x.voided)
-            {
-                if let Some(k2) = self.schema.text_key(&ks, &it.fields) {
-                    let s = similarity(&key, &k2);
-                    if s >= DUPLICATE_THRESHOLD && best.as_ref().is_none_or(|b| s > b.0) {
-                        best = Some((s, self.id_s(it.id)));
-                    }
+            let words = crate::schema::words(&key);
+            if !self.open_words.contains_key(kind) {
+                let open = self
+                    .view
+                    .items
+                    .values()
+                    .filter(|x| x.kind == kind && x.closed.is_none() && !x.voided)
+                    .filter_map(|it| {
+                        let k2 = self.schema.text_key(&ks, &it.fields)?;
+                        Some((it.id, crate::schema::words(&k2)))
+                    })
+                    .collect();
+                self.open_words.insert(kind.to_owned(), open);
+            }
+            for (id, w2) in self.open_words.get(kind).into_iter().flatten() {
+                let s = overlap(&words, w2);
+                if s >= DUPLICATE_THRESHOLD && best.as_ref().is_none_or(|b| s > b.0) {
+                    best = Some((s, self.id_s(*id)));
                 }
             }
             for (j, n) in self.new.iter().enumerate() {
@@ -5970,14 +6008,33 @@ impl<'a> Sim<'a> {
     /// A symmetric type counts both orders.
     fn link_exists(&self, f: Tgt, ty: &str, t: Tgt, ext: Option<&str>) -> bool {
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
-        let in_batch = self.effects.iter().any(|e| {
-            matches!(e, Effect::Link { from, ty: t2, to, extra }
+        // the batch's last word on this pair wins: a link added and then
+        // unlinked is not there, and can be linked again
+        let in_batch = self.effects.iter().rev().find_map(|e| match e {
+            Effect::Link {
+                from,
+                ty: t2,
+                to,
+                extra,
+            } if t2 == ty
+                && extra.to_ext.as_deref() == ext
+                && ((*from == f && *to == t)
+                    || (ext.is_none() && symmetric && *from == t && *to == f)) =>
+            {
+                Some(true)
+            }
+            Effect::Unlink { id, ty: t2, to, .. }
                 if t2 == ty
-                    && extra.to_ext.as_deref() == ext
-                    && ((*from == f && *to == t) || (ext.is_none() && symmetric && *from == t && *to == f)))
+                    && ext.is_none()
+                    && ((Tgt::Item(*id) == f && Tgt::Item(*to) == t)
+                        || (symmetric && Tgt::Item(*id) == t && Tgt::Item(*to) == f)) =>
+            {
+                Some(false)
+            }
+            _ => None,
         });
-        if in_batch {
-            return true;
+        if let Some(there) = in_batch {
+            return there;
         }
         let has = |id: u64, other: u64| {
             self.cur
@@ -6214,6 +6271,18 @@ impl<'a> Sim<'a> {
                 to: t,
             });
         }
+        // a symmetric link's record goes on the lower end (as above)
+        let symmetric = ext.is_none() && self.table.get(ty).is_some_and(|r| r.symmetric);
+        if let Tgt::Item(src) = if symmetric && to_ref < from_ref { t } else { f } {
+            self.link_src.insert(self.effects.len(), src);
+        }
+        // linked again: a later unlink of this pair is not a repeat
+        if let (Tgt::Item(fid), Tgt::Item(tid), None) = (f, t, ext) {
+            self.unlinked_pairs.remove(&(fid, ty.to_owned(), tid));
+            if symmetric {
+                self.unlinked_pairs.remove(&(tid, ty.to_owned(), fid));
+            }
+        }
         self.effects.push(Effect::Link {
             from: f,
             ty: ty.to_owned(),
@@ -6335,7 +6404,12 @@ impl<'a> Sim<'a> {
                 .links
                 .out_of(&r)
                 .into_iter()
-                .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
+                .find(|l| {
+                    l.live()
+                        && !self.unlinked.contains(&l.no)
+                        && l.ty == ty
+                        && id_of_ref(&l.to) == Some(dst)
+                })
                 .map(|l| (l.no, l.display()))
         });
         self.unlinked_pairs.insert((id, ty.to_owned(), to));
@@ -6343,6 +6417,7 @@ impl<'a> Sim<'a> {
             self.unlinked.insert(*no);
         }
         let lk = found.map(|(_, d)| d);
+        self.link_src.insert(self.effects.len(), src);
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
@@ -6601,6 +6676,7 @@ impl<'a> Sim<'a> {
                 to: Tgt::Item(tid),
             });
         }
+        self.link_src.insert(self.effects.len(), fid);
         self.effects.push(Effect::Unlink {
             id: fid,
             ty: rec.ty.clone(),
@@ -7799,6 +7875,8 @@ fn plan_inner(
         base_new: Vec::new(),
         unlinked: BTreeSet::new(),
         unlinked_pairs: BTreeSet::new(),
+        link_src: BTreeMap::new(),
+        open_words: BTreeMap::new(),
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),

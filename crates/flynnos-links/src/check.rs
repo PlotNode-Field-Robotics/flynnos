@@ -279,9 +279,12 @@ impl<N: Clone + Ord> Net<N> {
                 Change::Remove {
                     from, ty: t, to, ..
                 } if t == ty => {
-                    // removing what the batch itself added cancels it
+                    // removing what the batch itself added cancels it; the
+                    // removal still stands, as the edge may have been live
+                    // before the batch added it back
                     let key = (from.clone(), to.clone());
-                    let _ = n.added.remove(&key) || n.removed.insert(key);
+                    n.added.remove(&key);
+                    n.removed.insert(key);
                 }
                 _ => {}
             }
@@ -790,5 +793,24 @@ mod tests {
         // self link
         let p = check_shape(&t, &ns, "/x", "relates", &ft1, &ft1, Extras::default());
         assert_eq!(p[0].code, "cycle");
+    }
+
+    /// FT-1594: an edge added back and removed again stays removed.
+    #[test]
+    fn a_removal_after_an_add_back_still_removes_the_live_edge() {
+        let t = LinkTable::standard();
+        static LIVE: [(u32, &str, u32); 1] = [(1, "blocks", 2)];
+        let p = check_cycles(
+            &t,
+            &live(&LIVE),
+            &[
+                rm("/a", 1, "blocks", 2),
+                add("/b", 1, "blocks", 2),
+                rm("/c", 1, "blocks", 2),
+                add("/d", 2, "blocks", 1),
+            ],
+            &nm,
+        );
+        assert!(p.is_empty(), "{p:?}");
     }
 }
