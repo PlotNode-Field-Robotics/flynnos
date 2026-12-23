@@ -2238,6 +2238,10 @@ fn a_replaced_row_keeps_its_count_its_last_sighting_and_its_copies() {
         let e = unit_line(UPDATER, at);
         let mut copy = batch_of("DV-4", &format!("b-copy-{at}"), vec![], vec![], at);
         copy.would_haves = own_copy(&e);
+        // an id `mark` takes, as a device's real ones are
+        for (n, w) in copy.would_haves.iter_mut().enumerate() {
+            w.id = format!("wh-copy-{i}-{n}");
+        }
         assert_eq!(post(&kora, &k, &copy, at).status, 200);
         send(&kora, &k, "DV-4", vec![e], at);
         kora.tick(at + 20 * MIN, None);
