@@ -9,7 +9,7 @@ spec_hash: b91807d07fe3a7bb
 
 Writes: yes
 
-Stores files as blobs. Each file comes back as a blob id (`blob:sha256:<hex>`) with its size and type. Uploading does not attach: attach afterwards with the `attach` op.
+Stores files as blobs. A stored file cannot be removed or erased yet, so do not upload what may have to be erased. `get @system` shows the store's use against its quota. Each file comes back as a blob id (`blob:sha256:<hex>`) with its size and type. Uploading does not attach: attach afterwards with the `attach` op.
 
 ## What it needs
 
