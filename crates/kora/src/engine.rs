@@ -550,6 +550,7 @@ impl Engine {
             for plan in plans {
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
+                    on_row: false,
                     origin: Origin::Kora,
                     received_ms: now_ms,
                     before_ms: None,
@@ -723,6 +724,7 @@ impl Engine {
         }
         let w = StoredWouldHave {
             ns: self.cfg.ns.to_string(),
+            on_row: false,
             origin: Origin::Tentacle,
             received_ms: now_ms,
             before_ms: None,
@@ -848,6 +850,7 @@ impl Engine {
         };
         let w = StoredWouldHave {
             ns: self.cfg.ns.to_string(),
+            on_row: false,
             origin: Origin::Kora,
             received_ms: now_ms,
             before_ms: None,
@@ -1038,6 +1041,7 @@ impl Engine {
                 out.plans.push(plan.id.clone());
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
+                    on_row: false,
                     origin: Origin::Kora,
                     received_ms: now_ms,
                     before_ms: None,
@@ -1071,6 +1075,7 @@ impl Engine {
                 out.plans.push(plan.id.clone());
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
+                    on_row: false,
                     origin: Origin::Kora,
                     received_ms: now_ms,
                     before_ms: None,
@@ -1210,6 +1215,7 @@ impl Engine {
             out.plans.push(plan.id.clone());
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
+                on_row: false,
                 origin: Origin::Kora,
                 received_ms: now_ms,
                 before_ms: None,
@@ -1290,6 +1296,7 @@ impl Engine {
         };
         self.keep_would_have(StoredWouldHave {
             ns: self.cfg.ns.to_string(),
+            on_row: false,
             origin: Origin::Kora,
             received_ms: now_ms,
             before_ms: None,
@@ -1673,6 +1680,7 @@ impl Engine {
             rec.would_haves.push(plan.id.clone());
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
+                on_row: false,
                 origin: Origin::Kora,
                 received_ms: now_ms,
                 before_ms: None,

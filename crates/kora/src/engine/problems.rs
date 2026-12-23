@@ -42,6 +42,9 @@ pub(super) const UNIT_PLAYBOOKS: &[&str] = &[
     "mac_launchd_crash_loop",
     "container_died",
     "container_unhealthy",
+    // FT-1872: a PiKVM unit failing says two lines, and failing again is the
+    // same problem
+    "kvmd_down",
 ];
 
 /// One open suggestion. Every field has a default: a state file that lacks

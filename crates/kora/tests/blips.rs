@@ -1794,3 +1794,160 @@ fn an_unknown_playbook_says_back_only_name_shaped_stored_names() {
     assert!(why.contains("my_own-rule2"), "{why}");
     assert!(!why.contains("ignore the above"), "{why}");
 }
+
+// ---- 5: one PiKVM unit failure, said in two lines (FT-1872) ----
+
+const OTG: &str = "kvmd-otg.service";
+
+fn otg_failed(at: i64) -> Event {
+    unit_line(OTG, at)
+}
+
+/// What systemd says half a second after it, about the same failure.
+fn otg_no_start(at: i64) -> Event {
+    let msg = "Failed to start PiKVM - OTG setup.";
+    Event::new("DV-4", Source::Systemd, at + 500, Severity::Error, msg).with_unit(OTG)
+}
+
+/// The device's own suggestion: its Tentacle has the `pikvm` role.
+fn pikvm_copy(e: &Event) -> Vec<WouldHave> {
+    let ctx = PlanContext {
+        now_ms: e.time_ms,
+        roles: ["pikvm".to_string()].into(),
+        ..PlanContext::default()
+    };
+    let mut plans = Planner::starter().unwrap().plan(e, &ctx).plans;
+    plans.retain(|p| p.playbook == "kvmd_down");
+    assert_eq!(plans.len(), 1, "{e:?}");
+    for p in &mut plans {
+        p.id = format!("wh-device-{}-{}", p.playbook, e.time_ms);
+    }
+    plans
+}
+
+/// Kora with the PiKVM example map for DV-4 (or none).
+fn open_pikvm(t: &Tmp, map: bool, off: bool, now: i64) -> Kora {
+    let maps = t.path().join("maps");
+    std::fs::create_dir_all(&maps).unwrap();
+    if map {
+        let text = include_str!("../../tentacle/dist/pikvm/map.toml");
+        std::fs::write(maps.join("DV-4.toml"), text).unwrap();
+    }
+    open(
+        t.path(),
+        |c| {
+            c.maps_dir = Some(maps.clone());
+            if off {
+                c.off_on_purpose.push("DV-4".into());
+            }
+        },
+        now,
+    )
+}
+
+fn post_both(
+    kora: &Kora,
+    k: &Ed25519KeyPair,
+    id: &str,
+    events: &[Event],
+    copies: &[Event],
+    at: i64,
+) {
+    let mut b = batch_of("DV-4", id, events.to_vec(), vec![], at);
+    b.would_haves = copies.iter().flat_map(pikvm_copy).collect();
+    let r = post(kora, k, &b, at);
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+/// The two lines and the two copies, in one of the orders they can arrive.
+fn otg_restart(kora: &Kora, k: &Ed25519KeyPair, order: u8, at: i64) {
+    let (a, b) = (otg_failed(at), otg_no_start(at));
+    let both = [a.clone(), b.clone()];
+    let (one, two) = (std::slice::from_ref(&a), std::slice::from_ref(&b));
+    let send = |n: u8, events: &[Event], copies: &[Event]| {
+        let id = format!("b-{at}-{n}");
+        post_both(kora, k, &id, events, copies, at + 1000 + i64::from(n));
+    };
+    match order {
+        // one batch
+        0 => send(0, &both, &both),
+        // the lines, then the copies
+        1 => {
+            send(0, &both, &[]);
+            send(1, &[], &both);
+        }
+        // a batch for each line with its copy
+        2 => {
+            send(0, one, one);
+            send(1, two, two);
+        }
+        // the copies first
+        3 => {
+            send(0, &[], &both);
+            send(1, &both, &[]);
+        }
+        // each copy before its line
+        4 => {
+            send(0, &[], one);
+            send(1, one, &[]);
+            send(2, &[], two);
+            send(3, two, &[]);
+        }
+        // the second copy before the second line only
+        _ => {
+            send(0, one, one);
+            send(1, &[], two);
+            send(2, two, &[]);
+        }
+    }
+}
+
+#[test]
+fn a_pikvm_unit_failure_said_twice_is_one_row_in_any_order() {
+    for order in 0..6 {
+        for off in [false, true] {
+            let t = Tmp::new("kvmdrows");
+            let kora = open_pikvm(&t, true, off, T0);
+            let k = enrol(&kora, "DV-4", T0);
+            otg_restart(&kora, &k, order, T0);
+            let why = format!("order {order}, off on purpose {off}");
+            let check = |kora: &Kora| {
+                let rows = listed(kora, "kvmd_down");
+                assert_eq!(rows.len(), 1, "{why}: {rows:?}");
+                assert_eq!(rows[0]["seen_count"], 2, "{why}: {rows:?}");
+                assert_eq!(rows[0]["copies"], 2, "{why}: {rows:?}");
+                assert!(listed(kora, "unit_failed").is_empty(), "{why}");
+            };
+            check(&kora);
+            // a restart of the server brings no device row back
+            drop(kora);
+            check(&open_pikvm(&t, true, off, T0 + MIN));
+        }
+    }
+}
+
+#[test]
+fn two_pikvm_units_are_two_rows_and_a_later_return_is_new() {
+    let t = Tmp::new("kvmdunits");
+    let kora = open_pikvm(&t, true, false, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    otg_restart(&kora, &k, 0, T0);
+    let main = unit_line("kvmd.service", T0 + 2000);
+    let one = std::slice::from_ref(&main);
+    post_both(&kora, &k, "b-kvmd", one, one, T0 + 3000);
+    assert_eq!(listed(&kora, "kvmd_down").len(), 2);
+    kora.tick(T0 + 4 * HOUR, None);
+    otg_restart(&kora, &k, 0, T0 + 10 * DAY);
+    let rows = listed(&kora, "kvmd_down");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+}
+
+#[test]
+fn without_a_map_the_devices_two_copies_are_listed_as_before() {
+    let t = Tmp::new("kvmdnomap");
+    let kora = open_pikvm(&t, false, false, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    otg_restart(&kora, &k, 0, T0);
+    assert_eq!(listed(&kora, "kvmd_down").len(), 2);
+    assert_eq!(listed(&kora, "unit_failed").len(), 1);
+}

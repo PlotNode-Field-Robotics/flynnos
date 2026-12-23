@@ -129,6 +129,10 @@ pub struct StoredWouldHave {
     /// scrubbed, at the time of planning.
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// A device's copy that was counted on a unit's row after it was
+    /// stored (FT-1872): kept on disk, not listed and not counted again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_row: bool,
     pub plan: WouldHave,
 }
 

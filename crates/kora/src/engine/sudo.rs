@@ -430,6 +430,7 @@ impl Engine {
             self.list_plan(&id, plan.id.clone());
             self.keep_would_have(StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
+                on_row: false,
                 origin: Origin::Kora,
                 received_ms: now_ms,
                 before_ms: None,
