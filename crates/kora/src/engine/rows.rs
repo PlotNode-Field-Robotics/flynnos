@@ -55,9 +55,9 @@ pub(super) struct Row {
     /// A refused sudo's row ([`sudo`]): the programs it names.
     #[serde(default)]
     pub(super) programs: Vec<String>,
-    /// And whether it calls them Caddy's harmless one.
+    /// And whether they are Caddy's certificate one.
     #[serde(default)]
-    pub(super) caddy_trust: bool,
+    pub(super) caddy: sudo::CaddyTee,
     /// [`pair_key`]s of sightings counted here without a row, so the
     /// device's copy of one is not listed either.
     #[serde(default)]
@@ -145,7 +145,7 @@ impl Engine {
         plan: &WouldHave,
         incident: &str,
         programs: Vec<String>,
-        caddy_trust: bool,
+        caddy: sudo::CaddyTee,
     ) {
         let row = Row {
             wh: plan.id.clone(),
@@ -154,7 +154,7 @@ impl Engine {
             urgency: Some(plan.urgency),
             incidents: vec![incident.to_string()],
             programs,
-            caddy_trust,
+            caddy,
             ..Row::default()
         };
         self.insert_row(key, row);

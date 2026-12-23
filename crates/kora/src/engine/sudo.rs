@@ -30,6 +30,8 @@ const MANY: &str = "*";
 /// The one command that is known to be harmless, and where it writes.
 const TEE: &str = "/usr/bin/tee";
 const CA_DIR: &str = "/usr/local/share/ca-certificates/";
+/// The certificate's file name as the scrubber leaves it.
+const HIDDEN_NAME: &str = "<secret>.crt";
 /// A longer line is not that command (it may have been cut).
 const MAX_HARMLESS_LINE: usize = 300;
 const PAM: &str = "pam_unix(sudo:auth): auth could not identify password for [";
@@ -61,13 +63,24 @@ const SERVICE_USERS: &[&str] = &[
     "vaultwarden",
 ];
 
+/// Is a command Caddy installing its own certificate authority?
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum CaddyTee {
+    /// No, or it cannot be told at all.
+    #[default]
+    No,
+    /// The exact command: known to be harmless.
+    Exact,
+    /// That command, but the scrubber hid the file's name.
+    NameHidden,
+}
+
 /// What one refusal line says.
 pub(super) struct Denial {
     user: String,
     /// The program's path; none on PAM's line.
     program: Option<String>,
-    /// Caddy installing its own certificate authority.
-    caddy_trust: bool,
+    caddy: CaddyTee,
     /// Typed at a terminal.
     terminal: bool,
 }
@@ -79,28 +92,36 @@ fn name_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
 }
 
-/// Is it exactly Caddy writing its own certificate authority: user `caddy`,
-/// as root, `tee` with one file directly in the certificate folder? Anything
-/// else, or a line that cannot be told, is not.
-fn caddy_trust(user: &str, line: &str) -> bool {
+/// Is it Caddy writing its own certificate authority: user `caddy`, as root,
+/// `tee` with one file directly in the certificate folder? Only a name that
+/// can be read makes it [`CaddyTee::Exact`]. Anything else is not it.
+fn caddy_tee(user: &str, line: &str) -> CaddyTee {
     let Some((head, command)) = line.split_once(" ; COMMAND=") else {
-        return false;
+        return CaddyTee::No;
     };
     let mut as_user = head.split(" ; ").filter(|s| s.starts_with("USER="));
     let as_root = as_user.next() == Some("USER=root") && as_user.next().is_none();
     let mut words = command.trim_end().split(' ');
     let (Some(TEE), Some(file), None) = (words.next(), words.next(), words.next()) else {
-        return false;
+        return CaddyTee::No;
     };
-    let name_ok = file.strip_prefix(CA_DIR).is_some_and(|name| {
-        name.ends_with(".crt")
-            && name.len() > ".crt".len()
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.+".contains(&b))
-    });
-    user == "caddy" && line.len() <= MAX_HARMLESS_LINE && as_root && name_ok
+    if user != "caddy" || !as_root || line.len() > MAX_HARMLESS_LINE {
+        return CaddyTee::No;
+    }
+    match file.strip_prefix(CA_DIR) {
+        Some(HIDDEN_NAME) => CaddyTee::NameHidden,
+        Some(name)
+            if name.ends_with(".crt")
+                && name.len() > ".crt".len()
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.+".contains(&b)) =>
+        {
+            CaddyTee::Exact
+        }
+        _ => CaddyTee::No,
+    }
 }
 
 /// The refusal in a journal line that sudo wrote, outside any container.
@@ -117,7 +138,7 @@ pub(super) fn denial(e: &Event) -> Option<Denial> {
         return name_ok(user).then(|| Denial {
             user: user.to_string(),
             program: None,
-            caddy_trust: false,
+            caddy: CaddyTee::No,
             terminal: false,
         });
     }
@@ -133,11 +154,11 @@ pub(super) fn denial(e: &Event) -> Option<Denial> {
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b))
     });
-    let caddy_trust = caddy_trust(user, line);
+    let caddy = caddy_tee(user, line);
     Some(Denial {
         user: user.to_string(),
         program: program.map(str::to_string),
-        caddy_trust,
+        caddy,
         terminal: rest.contains("TTY="),
     })
 }
@@ -147,7 +168,7 @@ fn service_user(user: &str) -> bool {
 }
 
 /// The report's text.
-fn words(user: &str, programs: &[String], service: bool, caddy_trust: bool) -> String {
+fn words(user: &str, programs: &[String], service: bool, caddy: CaddyTee) -> String {
     if user == MANY {
         return format!(
             "Many different names (more than {MAX_USERS} in a day) were refused admin rights (sudo) here: nothing ran. That is itself worth a look."
@@ -163,7 +184,7 @@ fn words(user: &str, programs: &[String], service: bool, caddy_trust: bool) -> S
         }
         format!("{user} was refused admin rights (sudo): {named} did not run.")
     };
-    if caddy_trust {
+    if caddy == CaddyTee::Exact {
         s.push_str(
             " Known to be harmless: Caddy tries to add its own local certificate authority to the system's trust store at each start. Its global option skip_install_trust stops this.",
         );
@@ -172,6 +193,11 @@ fn words(user: &str, programs: &[String], service: bool, caddy_trust: bool) -> S
     } else {
         s.push_str(
             " If this was meant to work, the account needs the right; if not, look at what asked.",
+        );
+    }
+    if caddy == CaddyTee::NameHidden {
+        s.push_str(
+            " Caddy does this when it installs its own certificate, and its global option skip_install_trust stops it; if that is already set, this deserves a look (the file name was hidden, so it cannot be confirmed).",
         );
     }
     s
@@ -205,7 +231,7 @@ impl Engine {
             d = Denial {
                 user: MANY.to_string(),
                 program: None,
-                caddy_trust: false,
+                caddy: CaddyTee::No,
                 terminal: true,
             };
         }
@@ -291,11 +317,14 @@ impl Engine {
             programs.remove(MAX_PROGRAMS);
         }
         programs.extend(new_program.clone());
-        // harmless only while every command seen was Caddy's certificate one
-        let was_caddy = row.as_ref().is_some_and(|r| r.caddy_trust);
+        // said only while every command seen was Caddy's certificate one, and
+        // harmless only while every file name could be read
+        let was_caddy = row.as_ref().map_or(CaddyTee::No, |r| r.caddy);
         let first = row.as_ref().is_none_or(|r| r.programs.is_empty());
-        let caddy_trust = match d.program {
-            Some(_) => d.caddy_trust && (first || was_caddy),
+        let caddy = match d.program {
+            Some(_) if first || was_caddy == d.caddy => d.caddy,
+            Some(_) if was_caddy == CaddyTee::No || d.caddy == CaddyTee::No => CaddyTee::No,
+            Some(_) => CaddyTee::NameHidden,
             None => was_caddy,
         };
         if let Some(row) = &row {
@@ -304,7 +333,7 @@ impl Engine {
             // completes it, whatever it says about how urgent it is
             let completes = row.programs.is_empty();
             let worse = !completes && row.urgency.is_some_and(|u| urgency > u);
-            let news = new_program.is_some() || was_caddy != caddy_trust;
+            let news = new_program.is_some() || was_caddy != caddy;
             if !worse && !(scored && news) {
                 let again = now_ms.saturating_sub(row.last_ms) >= SAME_REFUSAL_MS;
                 let shown = row.urgency.map_or(urgency, |u| u.max(urgency));
@@ -312,7 +341,7 @@ impl Engine {
                     && !scored
                     && let Some(mut w) = self.would_have(&row.wh).cloned()
                 {
-                    w.plan.explain = words(&d.user, &programs, service, caddy_trust);
+                    w.plan.explain = words(&d.user, &programs, service, caddy);
                     w.plan.urgency = shown;
                     w.evidence = evidence;
                     self.replace_would_have(w);
@@ -323,7 +352,7 @@ impl Engine {
                     r.last_ms = r.last_ms.max(now_ms);
                     r.urgency = Some(shown);
                     r.programs = programs;
-                    r.caddy_trust = caddy_trust;
+                    r.caddy = caddy;
                     if !r.incidents.contains(&id) {
                         r.incidents.push(id.clone());
                         let over = r.incidents.len().saturating_sub(EVIDENCE_LINES);
@@ -346,10 +375,10 @@ impl Engine {
             if plan.playbook != SUDO {
                 continue;
             }
-            plan.explain = words(&d.user, &programs, service, caddy_trust);
+            plan.explain = words(&d.user, &programs, service, caddy);
             plan.urgency = urgency;
             out.plans.push(plan.id.clone());
-            self.new_sudo_row(key.clone(), &plan, &id, programs.clone(), caddy_trust);
+            self.new_sudo_row(key.clone(), &plan, &id, programs.clone(), caddy);
             self.list_plan(&id, plan.id.clone());
             self.keep_would_have(StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
@@ -366,16 +395,17 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::caddy_trust;
+    use super::{CaddyTee, caddy_tee};
 
     const HEAD: &str = "caddy : user NOT in sudoers ; PWD=<secret> ; USER=root ; COMMAND=";
     const FILE: &str = "/usr/local/share/ca-certificates/Example_CA.crt";
 
     #[test]
     fn only_the_exact_command_is_called_harmless() {
+        let harmless = |user, line: &str| caddy_tee(user, line) == CaddyTee::Exact;
         let good = format!("{HEAD}/usr/bin/tee {FILE}");
-        assert!(caddy_trust("caddy", &good));
-        assert!(!caddy_trust("www-data", &good));
+        assert!(harmless("caddy", &good));
+        assert!(!harmless("www-data", &good));
         let dir = "/usr/local/share/ca-certificates";
         for command in [
             "/usr/bin/tee".to_string(),
@@ -394,17 +424,31 @@ mod tests {
             format!("/usr/bin/tee {dir}/<secret>.crt"),
             format!("/usr/bin/tee {dir}/{}.crt", "a".repeat(300)),
         ] {
-            assert!(
-                !caddy_trust("caddy", &format!("{HEAD}{command}")),
-                "{command}"
-            );
+            assert!(!harmless("caddy", &format!("{HEAD}{command}")), "{command}");
         }
         for line in [
             good.replace("USER=root", "USER=postgres"),
             good.replace("USER=root", "USER=root ; USER=other"),
             good.replace(" ; USER=root", ""),
         ] {
-            assert!(!caddy_trust("caddy", &line), "{line}");
+            assert!(!harmless("caddy", &line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_file_name_is_told_apart_from_another_command() {
+        let line = |c: &str| format!("{HEAD}{c}");
+        let dir = "/usr/local/share/ca-certificates";
+        let hidden = line(&format!("/usr/bin/tee {dir}/<secret>.crt"));
+        assert_eq!(caddy_tee("caddy", &hidden), CaddyTee::NameHidden);
+        assert_eq!(caddy_tee("www-data", &hidden), CaddyTee::No);
+        for c in [
+            format!("/tmp/tee {dir}/<secret>.crt"),
+            format!("/usr/bin/tee {dir}/<secret>.crt /etc/passwd"),
+            format!("/usr/bin/tee {dir}/sub/<secret>.crt"),
+            "/usr/bin/tee <secret>".to_string(),
+        ] {
+            assert_eq!(caddy_tee("caddy", &line(&c)), CaddyTee::No, "{c}");
         }
     }
 }

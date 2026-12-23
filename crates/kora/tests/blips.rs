@@ -1117,6 +1117,30 @@ fn a_refused_service_is_one_report_that_says_what_it_means() {
 }
 
 #[test]
+fn a_hidden_certificate_name_is_explained_and_not_called_harmless() {
+    let t = Tmp::new("sudohidden");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // the line as the scrubber leaves a long certificate name
+    let line = CADDY.replace("Example_CA.crt", "<secret>.crt");
+    let lines = vec![
+        journal(T0, Severity::Critical, PAM_CADDY),
+        journal(T0 + 1, Severity::Critical, &line),
+    ];
+    send(&kora, &k, "DV-4", lines, T0);
+    let row = only_row(&kora, "sudo_denied");
+    let said = row["issue"].as_str().unwrap();
+    for want in [
+        "installs its own certificate",
+        "skip_install_trust",
+        "deserves a look",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
+    assert!(!said.contains("harmless"), "{said}");
+}
+
+#[test]
 fn a_refused_person_is_normal_and_another_user_is_another_report() {
     let t = Tmp::new("sudoperson");
     let kora = open_at(&t, T0);
