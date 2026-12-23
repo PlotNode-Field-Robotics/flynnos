@@ -382,6 +382,10 @@ impl Fx {
     }
 }
 
+/// What only a Linux rollback says: its refusal of a `tentacle.prev` that is
+/// not the version from before the install.
+const LINUX_ROLLBACK: &str = "echo 'tentacle.prev is not ";
+
 thread_local! {
     /// Planned work the updater said (FT-1367): device id, kind, minutes.
     static PLANNED: RefCell<Vec<(String, String, u32)>> = const { RefCell::new(Vec::new()) };
@@ -626,7 +630,9 @@ impl Fx {
             }
             return ok(saved);
         }
-        if cmd.contains("tentacle.prev /usr/local/bin/tentacle") || cmd.contains("kickstart -k") {
+        // a rollback: the Linux one by its guard, the Mac one by launchd. The
+        // guard is what is matched, so a rollback without it is not one.
+        if cmd.contains(LINUX_ROLLBACK) || cmd.contains("kickstart -k") {
             let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
             let want = cmd
                 .split("= 'tentacle ")
@@ -999,7 +1005,7 @@ fn a_broken_canary_is_rolled_back_ticketed_and_stops_the_rollout() {
     );
     assert!(r.halted);
     assert!(
-        fx.touched("ARCADE", "tentacle.prev /usr/local/bin/tentacle"),
+        fx.touched("ARCADE", LINUX_ROLLBACK),
         "restored tentacle.prev"
     );
     assert_eq!(*fx.nodes[1].now.borrow(), OLD);
@@ -2186,7 +2192,7 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
 // ---- review fixes: rollback only when it is safe ----
 
 fn rolled_back(fx: &Fx, name: &str) -> bool {
-    fx.touched(name, "tentacle.prev /usr/local/bin/tentacle")
+    fx.touched(name, LINUX_ROLLBACK)
 }
 
 #[test]

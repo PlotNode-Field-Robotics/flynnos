@@ -183,7 +183,8 @@ fn file_checks_mounts_reboot_devices_memory_and_heat() {
         "proc/self/mountinfo",
         "36 1 8:1 / /mnt/media rw,relatime - ext4 /dev/sdb1 rw\n\
          37 1 8:2 / /mnt/ro\\040dir ro,relatime - ext4 /dev/sdc1 ro\n\
-         38 1 8:3 / /mnt/safe ro,relatime - ext4 /dev/sdd1 rw\n",
+         38 1 8:3 / /mnt/safe ro,relatime - ext4 /dev/sdd1 rw\n\
+         39 1 8:4 / /mnt/dead rw,relatime - ext4 /dev/sde1 ro\n",
     );
     put(
         &d,
@@ -200,7 +201,7 @@ fn file_checks_mounts_reboot_devices_memory_and_heat() {
     assert_eq!(p.answer("mount_readonly:/mnt/media", T0), Some(false));
     // read-only only on the mount, as the sandbox makes every disk (FT-1574)
     assert_eq!(p.answer("mount_readonly:/mnt/safe", T0), Some(false));
-    assert_eq!(p.answer("mount_readonly:/mnt/ro dir", T0), Some(true));
+    assert_eq!(p.answer("mount_readonly:/mnt/dead", T0), Some(true));
     assert_eq!(p.answer("memory_used_above:70", T0), Some(true));
     assert_eq!(p.answer("memory_used_above:90", T0), Some(false));
     assert_eq!(p.answer("temperature_above:70", T0), Some(true));

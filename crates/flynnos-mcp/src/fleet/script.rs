@@ -320,8 +320,17 @@ const ROOT: &str = "";
 /// The programs an update replaces (`tentacle-act` only where someone
 /// installed it).
 const PROGRAMS: &str = "usr/local/bin/tentacle usr/libexec/tentacle-act";
-/// The units it replaces.
-const UNITS: &str = "etc/systemd/system/tentacle.service etc/systemd/system/tentacle.service.d/pikvm.conf etc/systemd/system/tentacle-act@.service etc/systemd/system/tentacle-act.socket";
+/// The units it replaces, and the one only a PiKVM has.
+const UNITS: &str = "etc/systemd/system/tentacle.service etc/systemd/system/tentacle-act@.service etc/systemd/system/tentacle-act.socket";
+const PIKVM_DROPIN: &str = "etc/systemd/system/tentacle.service.d/pikvm.conf";
+
+fn units(pikvm: bool) -> String {
+    if pikvm {
+        format!("{UNITS} {PIKVM_DROPIN}")
+    } else {
+        UNITS.to_owned()
+    }
+}
 
 /// Replace `$3` by `$2` (mode `$1`) in one step: a copy beside it, synced,
 /// then `mv`.
@@ -335,7 +344,8 @@ const PUT: &str = r#"put() {
 /// `.prev` of a file that is not there. The units of an install that did not
 /// finish are not taken for the running version's (install.sh notes that in
 /// `install-unfinished`). Nothing is announced unless every copy was made.
-pub fn keep_previous(root: &str) -> String {
+pub fn keep_previous(root: &str, pikvm: bool) -> String {
+    let units = units(pikvm);
     format!(
         r#"R={root}
 {PUT}keep() {{
@@ -347,7 +357,7 @@ if [ -x "$R/usr/local/bin/tentacle" ]; then
   done
   note="$R/etc/tentacle/install-unfinished"
   if [ ! -f "$note" ] || [ "$("$R/usr/local/bin/tentacle" --version 2>/dev/null | head -n 1)" = "tentacle $(cat "$note")" ]; then
-    for u in {UNITS}; do
+    for u in {units}; do
       keep 0644 "$R/$u" || {{ echo 'the unit could not be copied: is the disk full?' >&2; exit {DISK_FULL}; }}
     done
   fi
@@ -361,14 +371,15 @@ fi
 /// Put the `.prev` files back, each in one step and only where it differs,
 /// units first and the programs last. An update made before units were kept
 /// left none: then only the program goes back.
-pub fn restore_previous(root: &str) -> String {
+pub fn restore_previous(root: &str, pikvm: bool) -> String {
+    let units = units(pikvm);
     format!(
         r#"R={root}
 {PUT}back() {{
   [ -f "$2.prev" ] || return 0
   cmp -s "$2.prev" "$2" || put "$1" "$2.prev" "$2"
 }}
-for u in {UNITS}; do back 0644 "$R/$u"; done
+for u in {units}; do back 0644 "$R/$u"; done
 for p in {PROGRAMS}; do back 0755 "$R/$p"; done
 sudo -n rm -f "$R/etc/tentacle/install-unfinished"
 "#,
@@ -380,7 +391,7 @@ sudo -n rm -f "$R/etc/tentacle/install-unfinished"
 /// PiKVM (`pikvm = true`: `rw` first, and `ro` again on every exit).
 pub fn install(i: &Install, pikvm: bool) -> String {
     let mut s = fetch_and_check(i, pikvm);
-    s.push_str(&keep_previous(ROOT));
+    s.push_str(&keep_previous(ROOT, pikvm));
     s.push_str(
         r#"cd /etc/tentacle
 args=(--tarball "$W/$F" --sums "$W/SHA256SUMS" --attested-elsewhere)
@@ -431,6 +442,10 @@ pub fn parse_health(out: &str) -> Health {
 /// that was running before the install: an older file left from some other
 /// update is never put over a working binary.
 pub fn rollback(pikvm: bool, expect: Version) -> String {
+    rollback_in(ROOT, pikvm, expect)
+}
+
+fn rollback_in(root: &str, pikvm: bool, expect: Version) -> String {
     let (rw, ro) = if pikvm {
         ("rw\ntrap 'ro' EXIT\n", "")
     } else {
@@ -440,13 +455,13 @@ pub fn rollback(pikvm: bool, expect: Version) -> String {
     format!(
         r#"set -euo pipefail
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-[ -x /usr/local/bin/tentacle.prev ] || {{ echo 'no tentacle.prev to go back to' >&2; exit 5; }}
-[ "$(/usr/local/bin/tentacle.prev --version 2>/dev/null | head -n 1)" = 'tentacle {expect}' ] || {{ echo 'tentacle.prev is not {expect}: not restoring it' >&2; exit 6; }}
+[ -x {root}/usr/local/bin/tentacle.prev ] || {{ echo 'no tentacle.prev to go back to' >&2; exit 5; }}
+[ "$({root}/usr/local/bin/tentacle.prev --version 2>/dev/null | head -n 1)" = 'tentacle {expect}' ] || {{ echo 'tentacle.prev is not {expect}: not restoring it' >&2; exit 6; }}
 {rw}{planned}{restore}sudo -n systemctl daemon-reload
 sudo -n systemctl reset-failed tentacle 2>/dev/null || true
 sudo -n systemctl restart tentacle
 {ro}"#,
-        restore = restore_previous(ROOT),
+        restore = restore_previous(root, pikvm),
     )
 }
 
@@ -1095,14 +1110,14 @@ mod tests {
         // left from long ago: there is no such program now, so it goes
         std::fs::create_dir_all(d.join("usr/libexec")).unwrap();
         std::fs::write(d.join("usr/libexec/tentacle-act.prev"), "stale").unwrap();
-        assert_eq!(run(&keep_previous(&root)).trim(), PREV_SAVED);
+        assert_eq!(run(&keep_previous(&root, true)).trim(), PREV_SAVED);
         assert!(!d.join("usr/libexec/tentacle-act.prev").exists());
 
         // the install puts the units in, and stops before the program
         std::fs::write(d.join("etc/tentacle/install-unfinished"), "0.3.2\n").unwrap();
         std::fs::write(&unit, "bad unit").unwrap();
         std::fs::write(&dropin, "bad dropin").unwrap();
-        run(&keep_previous(&root));
+        run(&keep_previous(&root, true));
         assert_eq!(
             read(&d.join("etc/systemd/system/tentacle.service.prev")),
             "old unit"
@@ -1112,7 +1127,7 @@ mod tests {
         std::fs::write(d.join("etc/tentacle/install-unfinished"), "0.3.3\n").unwrap();
         let held = std::fs::File::open(&unit).unwrap();
         let ino = std::fs::metadata(&bin).unwrap().ino();
-        run(&restore_previous(&root));
+        run(&restore_previous(&root, true));
         assert_eq!(read(&unit), "old unit");
         assert_eq!(read(&dropin), "old dropin");
         assert!(read(&bin).contains("0.3.1"));
@@ -1128,7 +1143,7 @@ mod tests {
         std::fs::remove_file(d.join("etc/systemd/system/tentacle.service.prev")).unwrap();
         program("0.3.2");
         std::fs::write(&unit, "new unit").unwrap();
-        run(&restore_previous(&root));
+        run(&restore_previous(&root, true));
         assert_eq!(read(&unit), "new unit");
         assert!(read(&bin).contains("0.3.1"));
         let left = |p: &str| {
@@ -1138,6 +1153,48 @@ mod tests {
                 .any(|e| e.file_name().to_string_lossy().ends_with(".new"))
         };
         assert!(!left("usr/local/bin") && !left("etc/systemd/system"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The whole rollback, run: a `tentacle.prev` that is not the version
+    /// from before the install changes no file at all (#983).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stale_prev_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fleet-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("usr/local/bin")).unwrap();
+        std::fs::create_dir_all(d.join("etc/systemd/system")).unwrap();
+        let write = |p: &str, text: &str| {
+            std::fs::write(d.join(p), text).unwrap();
+            std::fs::set_permissions(d.join(p), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let files = [
+            (
+                "usr/local/bin/tentacle",
+                "#!/bin/sh\necho 'tentacle 0.3.22'\n",
+            ),
+            (
+                "usr/local/bin/tentacle.prev",
+                "#!/bin/sh\necho 'tentacle 0.3.10'\n",
+            ),
+            ("etc/systemd/system/tentacle.service", "new unit"),
+            ("etc/systemd/system/tentacle.service.prev", "stale unit"),
+        ];
+        for (p, text) in files {
+            write(p, text);
+        }
+        let s = rollback_in(&d.to_string_lossy(), false, Version(0, 3, 21));
+        let s = format!("sudo() {{ shift; \"$@\"; }}\nsystemctl() {{ :; }}\n{s}");
+        let o = std::process::Command::new("bash")
+            .args(["-c", &s])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(6), "{o:?}");
+        for (p, text) in files {
+            assert_eq!(std::fs::read_to_string(d.join(p)).unwrap(), text, "{p}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
