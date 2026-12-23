@@ -63,6 +63,8 @@ pub(crate) struct DevicePlan {
     steps: Vec<Step>,
     digest: String,
     expires_ms: i64,
+    /// creation order ([`Interim::next_made`]), what a full table trims by
+    made: u64,
 }
 
 /// A new device plan.
@@ -484,13 +486,12 @@ where
         im.prune(now);
         im.device_plans.retain(|_, p| p.expires_ms > now);
         // at most 32 live plans per agent: drop the oldest. Plan numbers are
-        // random, so age is the expiry; the number only settles plans made
-        // in the same millisecond
-        let mut mine: Vec<(i64, u64)> = im
+        // random and the clock can step back, so age is the creation number
+        let mut mine: Vec<(u64, u64)> = im
             .device_plans
             .iter()
             .filter(|(_, p)| p.who.agent() == who.agent())
-            .map(|(n, p)| (p.expires_ms, *n))
+            .map(|(n, p)| (p.made, *n))
             .collect();
         if mine.len() >= 32 {
             mine.sort_unstable();
@@ -498,7 +499,8 @@ where
                 im.device_plans.remove(n);
             }
         }
-        let n = self.plan_number(&im)?;
+        let n = self.plan_number(&mut im)?;
+        let made = im.next_made();
         im.device_plans.insert(
             n,
             DevicePlan {
@@ -506,6 +508,7 @@ where
                 steps,
                 digest: digest.clone(),
                 expires_ms: now + PLAN_TTL_MS,
+                made,
             },
         );
         Ok(DevicePlanOut {
