@@ -3,10 +3,11 @@
 //! A problem is the incident's **own** problem: the device with the unit,
 //! disk, container or setting and the playbook (the playbooks about one
 //! unit's health share one problem per unit), or, when there is none, the
-//! incident's fingerprint. A cross-device incident's problem is the class
-//! with that set of devices and their own problems: the same set again is a
-//! repeat, another set is a new problem. What else an incident happens to
-//! touch never becomes part of its row.
+//! incident's fingerprint. A row names one problem, or, for a cross-device
+//! incident, the problems of all its members. A cross-device incident counts
+//! on a row only when that row already names every one of them; else it
+//! gets a row that does. So no problem goes without a row naming its device
+//! and unit.
 //!
 //! The same problem again counts on the open suggestion (how often, last
 //! seen) and makes no new row, in warn and act mode alike; in act mode the
@@ -41,26 +42,60 @@ const UNIT_PLAYBOOKS: &[&str] = &[
     "container_unhealthy",
 ];
 
-/// One open suggestion.
+/// One open suggestion. Every field has a default: a state file that lacks
+/// one must still load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Problem {
-    /// The problems it stands for, oldest first.
-    keys: Vec<String>,
-    /// Its incidents, oldest first.
-    incidents: Vec<String>,
-    /// The incident that started it, and how often it had come back then:
-    /// a later return of the same record is another occurrence.
-    born: String,
+    /// The problems it names.
     #[serde(default)]
-    born_reopens: u32,
+    names: Vec<String>,
+    /// The fingerprints of the incidents it was started or counted for (not
+    /// for a cross-device one), oldest first.
+    #[serde(default)]
+    lines: Vec<String>,
+    /// Its incidents, oldest first.
+    #[serde(default)]
+    incidents: Vec<String>,
     /// Its `open_ticket` would-have (none when act mode started it).
     #[serde(default)]
     wh: Option<String>,
     /// The fingerprint its ticket is filed under.
+    #[serde(default)]
     fingerprint: String,
+    #[serde(default)]
     pub count: u64,
+    #[serde(default)]
     pub last_ms: i64,
+    #[serde(default = "low")]
     urgency: Urgency,
+}
+
+fn low() -> Urgency {
+    Urgency::Low
+}
+
+/// What an incident is about, to find its row by.
+struct About {
+    /// The problems that a row must name: the incident's own, or all the
+    /// members' of a cross-device one.
+    names: Vec<String>,
+    /// Its fingerprint (not for a cross-device one).
+    line: Option<String>,
+    incidents: Vec<String>,
+}
+
+impl Problem {
+    fn holds(&self, a: &About) -> bool {
+        a.names.iter().all(|n| self.names.contains(n))
+            || a.line.as_ref().is_some_and(|l| self.lines.contains(l))
+    }
+
+    /// Is this the row that `a` replaces: the same problems, or one single
+    /// problem seen as the same line?
+    fn same_as(&self, a: &About) -> bool {
+        (self.names.len() == a.names.len() && a.names.iter().all(|n| self.names.contains(n)))
+            || (self.names.len() == 1 && a.line.as_ref().is_some_and(|l| self.lines.contains(l)))
+    }
 }
 
 /// Add `item` as the newest, dropping the oldest past the cap.
@@ -91,6 +126,16 @@ fn unit_key(
 
 /// The problem one plan is about.
 fn plan_problem(p: &WouldHave, scope: Option<&str>) -> String {
+    // a standing Mac line is a condition now: a record from before must give
+    // the name its condition has, or it would be suggested once more
+    let subject = match p.playbook.as_str() {
+        condition::POSTURE => p.key.strip_prefix("setting="),
+        condition::UPDATES => Some("macos"),
+        _ => None,
+    };
+    if let Some(s) = subject {
+        return format!("{}{}:{}:{s}", condition::PREFIX, p.device, p.playbook);
+    }
     let unit = UNIT_PLAYBOOKS
         .contains(&p.playbook.as_str())
         .then(|| {
@@ -158,38 +203,55 @@ impl Engine {
         format!("cross|{class}|{}", set.join(" + "))
     }
 
-    fn members(&self, cross: &str) -> Vec<&IncidentRecord> {
+    /// The members of a cross-device incident.
+    pub(super) fn members(&self, cross: &str) -> Vec<&IncidentRecord> {
         self.incidents
             .values()
             .filter(|r| r.cross.as_deref() == Some(cross))
             .collect()
     }
 
-    fn problem_keys(&self, rec: &IncidentRecord) -> Vec<String> {
-        if rec.kind == IncidentKind::Cross {
-            let class = rec.playbooks.first().map_or("", String::as_str);
-            return vec![self.set_problem(class, &self.members(&rec.id))];
-        }
-        let own = self.own_problem(rec);
-        let mut keys = vec![rec.fingerprint.clone()];
-        if own != rec.fingerprint {
-            keys.push(own);
-        }
-        keys
+    /// Each member of a cross-device incident as "device unit" (or disk,
+    /// setting, line), for people.
+    pub(crate) fn member_names(&self, cross: &str) -> Vec<String> {
+        let names: BTreeSet<String> = self
+            .members(cross)
+            .into_iter()
+            .map(|r| {
+                let own = self.own_problem(r);
+                match own.split_once('|') {
+                    Some((device, what)) => {
+                        let what = what.strip_prefix("unit:").unwrap_or(what);
+                        let what = what.strip_prefix("container:").unwrap_or(what);
+                        format!("{device} {what}")
+                    }
+                    None => r.title.clone(),
+                }
+            })
+            .collect();
+        names.into_iter().collect()
     }
 
-    /// Is this suggestion about `rec`: the same incident, the same problem,
-    /// or (for a cross-device incident) the row its first member has just
-    /// started for this same trouble?
-    fn is_about(&self, p: &Problem, rec: &IncidentRecord, keys: &[String]) -> bool {
-        p.incidents.contains(&rec.id)
-            || p.keys.iter().any(|k| keys.contains(k))
-            || (rec.kind == IncidentKind::Cross
-                && self.incidents.get(&p.born).is_some_and(|b| {
-                    b.is_open()
-                        && b.reopens == p.born_reopens
-                        && b.cross.as_deref() == Some(rec.id.as_str())
-                }))
+    fn about(&self, rec: &IncidentRecord) -> About {
+        let mut incidents = vec![rec.id.clone()];
+        if rec.kind == IncidentKind::Cross {
+            let members = self.members(&rec.id);
+            let mut names: BTreeSet<String> = members.iter().map(|r| self.own_problem(r)).collect();
+            if names.is_empty() {
+                names.insert(rec.fingerprint.clone());
+            }
+            incidents.extend(members.iter().map(|r| r.id.clone()));
+            return About {
+                names: names.into_iter().collect(),
+                line: None,
+                incidents,
+            };
+        }
+        About {
+            names: vec![self.own_problem(rec)],
+            line: Some(rec.fingerprint.clone()),
+            incidents,
+        }
     }
 
     /// Is `rec` a repeat of an open suggestion? Then count it there and give
@@ -201,13 +263,14 @@ impl Engine {
         act: bool,
         now_ms: i64,
     ) -> Option<String> {
-        let keys = self.problem_keys(rec);
+        let about = self.about(rec);
+        // the row about the fewest other things, then the newest
         let (i, p) = self
             .problems
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.is_about(p, rec, &keys))
-            .max_by_key(|(_, p)| (p.incidents.contains(&rec.id), p.last_ms))?;
+            .filter(|(_, p)| p.holds(&about))
+            .max_by_key(|(_, p)| (std::cmp::Reverse(p.names.len()), p.last_ms))?;
         if rec.urgency > p.urgency {
             return None;
         }
@@ -226,46 +289,43 @@ impl Engine {
         let p = &mut self.problems[i];
         p.count = p.count.saturating_add(1);
         p.last_ms = now_ms;
-        for k in keys {
-            push_bounded(&mut p.keys, k);
+        if let Some(line) = about.line {
+            push_bounded(&mut p.lines, line);
         }
-        push_bounded(&mut p.incidents, rec.id.clone());
+        for id in about.incidents {
+            push_bounded(&mut p.incidents, id);
+        }
         Some(p.fingerprint.clone())
     }
 
-    /// A new suggestion for `rec`'s problem, in place of any older one.
+    /// A new suggestion for `rec`'s problem, in place of an older one for the
+    /// same.
     pub(crate) fn start_problem(&mut self, rec: &IncidentRecord, wh: Option<String>, now_ms: i64) {
-        let new_keys = self.problem_keys(rec);
-        let about: Vec<bool> = self
-            .problems
-            .iter()
-            .map(|p| self.is_about(p, rec, &new_keys))
-            .collect();
-        let mut keys = Vec::new();
+        let about = self.about(rec);
+        let mut lines = Vec::new();
         let mut incidents = Vec::new();
-        let mut kept = Vec::new();
-        for (p, about) in std::mem::take(&mut self.problems).into_iter().zip(about) {
-            if about {
-                for k in p.keys {
-                    push_bounded(&mut keys, k);
-                }
-                for i in p.incidents {
-                    push_bounded(&mut incidents, i);
-                }
-            } else {
-                kept.push(p);
+        let (old, kept): (Vec<Problem>, Vec<Problem>) = std::mem::take(&mut self.problems)
+            .into_iter()
+            .partition(|p| p.same_as(&about));
+        for p in old {
+            for l in p.lines {
+                push_bounded(&mut lines, l);
+            }
+            for i in p.incidents {
+                push_bounded(&mut incidents, i);
             }
         }
-        for k in new_keys {
-            push_bounded(&mut keys, k);
+        if let Some(line) = about.line {
+            push_bounded(&mut lines, line);
         }
-        push_bounded(&mut incidents, rec.id.clone());
+        for id in about.incidents {
+            push_bounded(&mut incidents, id);
+        }
         self.problems = kept;
         self.problems.push(Problem {
-            keys,
+            names: about.names,
+            lines,
             incidents,
-            born: rec.id.clone(),
-            born_reopens: rec.reopens,
             wh,
             fingerprint: rec.fingerprint.clone(),
             count: 1,
@@ -334,5 +394,30 @@ mod tests {
         assert_eq!(list.len(), MAX_PARTS);
         assert_eq!(list.first().map(String::as_str), Some("063"));
         assert_eq!(list.last().map(String::as_str), Some("000"));
+    }
+
+    #[test]
+    fn a_state_file_lacking_any_one_field_still_loads() {
+        let problem = serde_json::json!({
+            "names": ["DV-4|unit:x.service"], "lines": ["dev:DV-4:x"], "incidents": ["inc-1"],
+            "wh": "wh-1", "fingerprint": "dev:DV-4:x", "count": 2, "last_ms": 1, "urgency": "high",
+        });
+        let whole = serde_json::json!({
+            "updater": {}, "planner": null, "units": {"by": {}}, "held_silence": {},
+            "problems": [problem.clone()], "own": {}, "listed": {},
+        });
+        let loads =
+            |v: &serde_json::Value| serde_json::from_value::<super::super::Saved>(v.clone());
+        loads(&whole).expect("whole");
+        for field in whole.as_object().unwrap().keys() {
+            let mut v = whole.clone();
+            v.as_object_mut().unwrap().remove(field);
+            assert!(loads(&v).is_ok(), "without {field}");
+        }
+        for field in problem.as_object().unwrap().keys() {
+            let mut v = whole.clone();
+            v["problems"][0].as_object_mut().unwrap().remove(field);
+            assert!(loads(&v).is_ok(), "without problems.{field}");
+        }
     }
 }

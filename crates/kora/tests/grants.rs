@@ -1161,6 +1161,32 @@ fn a_watcher_saying_a_device_off_on_purpose_is_unreachable_raises_nothing() {
     let text = v.to_string();
     assert!(text.contains("keeps crashing"), "{v}");
     assert_eq!(text.matches("not answering").count(), 1, "{v}");
+    // only the device's own reachability is dropped: these are news
+    let news = [
+        "array offline",
+        "battery status unavailable",
+        "Offline uncorrectable sector count 8",
+        "jellyfin service unavailable",
+    ];
+    let events = news
+        .iter()
+        .enumerate()
+        .map(|(n, msg)| {
+            let source = if n == 0 { Source::Network } else { Source::App };
+            Event::new("DV-10", source, T0 + 1, Severity::Critical, *msg)
+        })
+        .collect();
+    let r = post(
+        &kora,
+        &k,
+        &batch_of(W, "b-2", events, vec![], T0 + 1),
+        T0 + 1,
+    );
+    assert_eq!(r.status, 200, "{r:?}");
+    let text = kora.unexplained_view(T0 + 1).to_string();
+    for msg in news {
+        assert!(text.contains(msg), "{msg}: {text}");
+    }
     let h = kora.health_view(T0);
     let row = h["devices"]
         .as_array()

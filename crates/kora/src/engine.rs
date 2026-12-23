@@ -636,8 +636,25 @@ impl Engine {
             return;
         }
         let mut id = hash::id("wh-ticket-", &[&rec.id]);
+        // a cross-device row names every member: its device and unit
+        let mut subject = subject.to_string();
+        let mut evidence = Self::evidence_of(rec);
+        let mut names = Vec::new();
+        if rec.kind == IncidentKind::Cross {
+            names = self.member_names(&rec.id);
+            subject = format!("{subject} [{}]", clean(&names.join(", "), 300));
+            evidence.extend(
+                self.members(&rec.id)
+                    .iter()
+                    .take(EVIDENCE_LINES)
+                    .map(|r| clean(&r.title, 300)),
+            );
+        }
         if self.would_have(&id).is_some() {
-            id = hash::id("wh-ticket-", &[&rec.id, &now_ms.to_string()]);
+            id = hash::id(
+                "wh-ticket-",
+                &[&rec.id, &now_ms.to_string(), &names.join(",")],
+            );
         }
         self.start_problem(rec, Some(id.clone()), now_ms);
         let device = rec.devices.first().cloned().unwrap_or_default();
@@ -677,7 +694,7 @@ impl Engine {
             origin: Origin::Kora,
             received_ms: now_ms,
             incident: Some(rec.id.clone()),
-            evidence: Self::evidence_of(rec),
+            evidence,
             plan,
         };
         self.keep_would_have(w);
@@ -1301,6 +1318,12 @@ impl Engine {
             .filter(|r| joins_cross(r, class, &devices))
             .collect();
         let set = self.set_problem(class, &members);
+        // as urgent as its most urgent member: one of them may have no row
+        // of its own yet, and this one must then be worth one
+        let urgency = members
+            .iter()
+            .map(|r| r.urgency)
+            .fold(cross_urgency(class, own), Urgency::max);
         let fp = format!("cross:{class}:{}", hash::id("", &[&set]));
         let rec = IncidentRecord {
             id: id.clone(),
@@ -1308,7 +1331,7 @@ impl Engine {
             kind: IncidentKind::Cross,
             devices: devices.clone(),
             title: title.clone(),
-            urgency: cross_urgency(class, own),
+            urgency,
             severity: sev,
             opened_ms: first,
             last_ms: t,

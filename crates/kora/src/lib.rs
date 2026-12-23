@@ -1140,6 +1140,10 @@ impl Kora {
         let mut body = String::new();
         body.push_str("Kora incident, warn mode: nothing was changed on any device.\n\n");
         body.push_str(&format!("- Devices: {}\n", names.join(", ")));
+        if rec.kind == IncidentKind::Cross {
+            let what = g.real.member_names(&rec.id).join(", ");
+            body.push_str(&format!("- What: {}\n", enrol_safe(&what, 300)));
+        }
         body.push_str(&format!("- Kind: {kind}\n"));
         body.push_str(&format!("- Urgency: {:?}\n", rec.urgency).to_lowercase());
         body.push_str(&format!(
@@ -1898,10 +1902,12 @@ pub fn enrol_safe(s: &str, max: usize) -> String {
         .to_string()
 }
 
-/// Does a watcher's report say only that the device cannot be reached? A
-/// network probe is about reachability; any other report when it says so.
+/// Does a watcher's report say only that the device itself cannot be
+/// reached? The probe's own "down" report, or a line that says just that.
+/// When in doubt the report is kept: "array offline" or "jellyfin service
+/// unavailable" are news about a device that answers.
 fn says_unreachable(e: &kora_core::Event) -> bool {
-    const WORDS: &[&str] = &[
+    const PHRASES: &[&str] = &[
         "unreachable",
         "not reachable",
         "not answering",
@@ -1911,7 +1917,26 @@ fn says_unreachable(e: &kora_core::Event) -> bool {
         "unavailable",
     ];
     let m = e.message.to_ascii_lowercase();
-    e.source == kora_core::Source::Network || WORDS.iter().any(|w| m.contains(w))
+    let m = m.trim().trim_end_matches('.');
+    if e.source == kora_core::Source::Network
+        && (e.field("state") == Some("down") || m.starts_with("probe failed"))
+    {
+        return true;
+    }
+    // without the words naming the device in front
+    let device = e.device.to_ascii_lowercase();
+    let mut rest = m;
+    for subject in [device.as_str(), "the device", "device", "the host", "host"] {
+        if let Some(r) = rest.strip_prefix(subject) {
+            rest = r.trim_start_matches([':', ' ']);
+            break;
+        }
+    }
+    let rest = rest.strip_prefix("is ").unwrap_or(rest);
+    PHRASES.iter().any(|p| {
+        rest.strip_prefix(p)
+            .is_some_and(|after| after.is_empty() || after.starts_with(" on port "))
+    })
 }
 
 /// `YYYY-MM-DD HH:MM` in UTC.

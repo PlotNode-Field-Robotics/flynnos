@@ -208,6 +208,17 @@ fn rows(kora: &Kora) -> Vec<serde_json::Value> {
         .clone()
 }
 
+/// There are `n` rows, and one of them names all of `what`.
+fn named(kora: &Kora, n: usize, what: &[&str]) {
+    let all = rows(kora);
+    assert_eq!(all.len(), n, "{all:?}");
+    assert!(
+        all.iter()
+            .any(|r| what.iter().all(|w| r["issue"].to_string().contains(w))),
+        "no row names {what:?}: {all:?}"
+    );
+}
+
 fn open_incidents(kora: &Kora) -> usize {
     kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count())
 }
@@ -440,7 +451,7 @@ fn a_failed_unit_the_next_day_and_a_changed_update_list_are_the_same_problem() {
 }
 
 #[test]
-fn the_copies_of_one_cross_device_incident_are_one_suggestion() {
+fn the_copies_of_one_cross_device_incident_add_one_row_naming_both() {
     let t = Tmp::new("crossone");
     let kora = open(t.path(), |_| {}, T0);
     let a = enrol(&kora, "DV-4", T0);
@@ -454,7 +465,17 @@ fn the_copies_of_one_cross_device_incident_are_one_suggestion() {
         vec![failed("DV-13", at, "exit-code")],
         at,
     );
-    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    named(&kora, 2, &["DV-4 x.service", "DV-13 x.service"]);
+    // said again, they count and add nothing
+    let later = T0 + 2 * MIN;
+    send(
+        &kora,
+        &b,
+        "DV-13",
+        vec![failed("DV-13", later, "exit-code")],
+        later,
+    );
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
 }
 
 #[test]
@@ -649,42 +670,115 @@ fn other_units_on_other_devices_are_another_problem() {
     let d = enrol(&kora, "DV-12", T0);
     fail(&kora, &a, "DV-4", "a.service", T0);
     fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
-    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    named(&kora, 2, &["DV-4 a.service", "DV-13 a.service"]);
     let next = T0 + 2 * DAY;
     kora.with_real_mut(|e| e.close_stale(next - HOUR));
     fail(&kora, &c, "DV-6", "b.service", next);
     fail(&kora, &d, "DV-12", "b.service", next + MIN);
-    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    named(&kora, 4, &["DV-6 b.service", "DV-12 b.service"]);
     // the first set again is a repeat
     let again = T0 + 4 * DAY;
     kora.with_real_mut(|e| e.close_stale(again - HOUR));
     fail(&kora, &a, "DV-4", "a.service", again);
     fail(&kora, &b, "DV-13", "a.service", again + MIN);
-    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    assert_eq!(rows(&kora).len(), 4, "{:?}", rows(&kora));
     // one of the second set with another device: that set is new, also when
     // its first member is itself a repeat
     let other = T0 + 6 * DAY;
     kora.with_real_mut(|e| e.close_stale(other - HOUR));
     fail(&kora, &c, "DV-6", "b.service", other);
     fail(&kora, &a, "DV-4", "b.service", other + MIN);
-    assert_eq!(rows(&kora).len(), 3, "{:?}", rows(&kora));
+    named(&kora, 5, &["DV-6 b.service", "DV-4 b.service"]);
 }
 
 #[test]
-fn a_unit_that_shared_one_incident_later_gets_its_own_row() {
-    let t = Tmp::new("ownrow");
+fn the_second_member_of_a_cross_incident_is_named_and_counts_there() {
+    let t = Tmp::new("secondmember");
     let kora = open(t.path(), |_| {}, T0);
     let a = enrol(&kora, "DV-4", T0);
     let b = enrol(&kora, "DV-13", T0);
     fail(&kora, &a, "DV-4", "a.service", T0);
     fail(&kora, &b, "DV-13", "b.service", T0 + MIN);
-    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    named(&kora, 2, &["DV-4 a.service", "DV-13 b.service"]);
+    // later, each alone: one has its own row, the other the cross row
     let next = T0 + 2 * DAY;
     kora.with_real_mut(|e| e.close_stale(next - HOUR));
     fail(&kora, &a, "DV-4", "a.service", next);
-    assert_eq!(rows(&kora).len(), 1, "a counts on its row");
     fail(&kora, &b, "DV-13", "b.service", next + HOUR);
     assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+}
+
+#[test]
+fn a_disk_that_starts_failing_beside_a_held_one_is_named() {
+    let t = Tmp::new("diskjoins");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    // DV-4's disk since this morning, held open by its playbook's window
+    for n in 0..4 {
+        let at = T0 + n * 50 * MIN;
+        let e = disk_error("DV-4", Severity::Error, at);
+        send(&kora, &a, "DV-4", vec![e], at);
+    }
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    let at = T0 + 160 * MIN;
+    let e = disk_error("DV-13", Severity::Error, at);
+    send(&kora, &b, "DV-13", vec![e], at);
+    named(&kora, 2, &["DV-4 ", "DV-13 disk_io_errors"]);
+}
+
+#[test]
+fn a_third_device_joining_an_open_cross_incident_is_named_once() {
+    let t = Tmp::new("thirdjoins");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    let c = enrol(&kora, "DV-6", T0);
+    fail(&kora, &a, "DV-4", "a.service", T0);
+    fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
+    fail(&kora, &c, "DV-6", "c.service", T0 + 5 * MIN);
+    named(&kora, 3, &["DV-6 c.service"]);
+    fail(&kora, &c, "DV-6", "c.service", T0 + 6 * MIN);
+    assert_eq!(rows(&kora).len(), 3, "{:?}", rows(&kora));
+}
+
+/// A state file from before standing lines were conditions: the incident
+/// was grouped by its line, and its plan was keyed by the setting.
+#[test]
+fn a_setting_already_off_before_the_update_gets_no_second_row() {
+    let t = Tmp::new("oldsetting");
+    let kora = open(t.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    send(
+        &kora,
+        &k,
+        "DV-4",
+        vec![setting_off("DV-4", "firewall", T0)],
+        T0,
+    );
+    assert_eq!(rows(&kora).len(), 1);
+    drop(kora);
+    let dir = t.path().join("kora").join(REAL);
+    let incidents = dir.join("incidents.jsonl");
+    let old = std::fs::read_to_string(&incidents)
+        .unwrap()
+        .replace("cond:DV-4:mac_posture_off:firewall", "dev:DV-4:fp-old");
+    std::fs::write(&incidents, old).unwrap();
+    let path = dir.join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(state.as_object_mut().unwrap().remove("problems").is_some());
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let at = T0 + HOUR;
+    let kora = open(t.path(), |_| {}, at);
+    send(
+        &kora,
+        &k,
+        "DV-4",
+        vec![setting_off("DV-4", "firewall", at)],
+        at,
+    );
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
 }
 
 #[test]
@@ -716,12 +810,20 @@ fn a_member_held_open_speaks_for_itself_once_the_cross_incident_closed() {
     };
     say(&a, "DV-4", Severity::Error, T0);
     say(&b, "DV-13", Severity::Error, T0 + MIN);
-    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    let seen = |kora: &Kora| {
+        rows(kora)
+            .iter()
+            .filter(|r| r["issue"].to_string().contains("DV-13 disk_io_errors"))
+            .map(|r| r["seen_count"].as_u64().unwrap_or(0))
+            .sum::<u64>()
+    };
     // the cross incident closes, the members are held for an hour
     kora.with_real_mut(|e| e.close_stale(T0 + 45 * MIN));
     assert_eq!(open_incidents(&kora), 2);
+    let before = seen(&kora);
     say(&b, "DV-13", Severity::Critical, T0 + 46 * MIN);
-    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    assert_eq!(seen(&kora), before + 1, "{:?}", rows(&kora));
 }
 
 #[test]
