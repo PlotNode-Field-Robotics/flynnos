@@ -112,6 +112,7 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         held: 0,
         collectors: BTreeMap::new(),
         units: None,
+        state: None,
     }
 }
 
@@ -2220,4 +2221,63 @@ fn a_scored_or_asking_copy_stays_listed() {
     let kora = copy_first(&t, true, |_| {});
     let rows = listed(&kora, "unit_failed");
     assert_eq!(row_of(&rows, "wh-copy-1")["escalated"], true, "{rows:?}");
+}
+
+// ---- FT-1873: what a newer row must not take from the old one ----
+
+#[test]
+fn a_replaced_row_keeps_its_count_its_last_sighting_and_its_copies() {
+    let t = Tmp::new("replaced");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // three runs on one row; the device's copy of the later two comes first,
+    // is listed, and is then taken off for the row
+    runs(&kora, &k, UPDATER, T0, 1);
+    for i in 1..3 {
+        let at = T0 + i * 30 * MIN;
+        let e = unit_line(UPDATER, at);
+        let mut copy = batch_of("DV-4", &format!("b-copy-{at}"), vec![], vec![], at);
+        copy.would_haves = own_copy(&e);
+        // an id `mark` takes, as a device's real ones are
+        for (n, w) in copy.would_haves.iter_mut().enumerate() {
+            w.id = format!("wh-copy-{i}-{n}");
+        }
+        assert_eq!(post(&kora, &k, &copy, at).status, 200);
+        send(&kora, &k, "DV-4", vec![e], at);
+        kora.tick(at + 20 * MIN, None);
+    }
+    let old = only_row(&kora, "unit_failed");
+    assert_eq!(old["seen_count"], 3, "{old}");
+    let old_id = old["id"].as_str().unwrap().to_string();
+    let hidden = kora
+        .with_real(|e| {
+            e.would_haves()
+                .find(|w| w.on_row)
+                .map(|w| w.plan.id.clone())
+        })
+        .expect("a hidden copy");
+    // over, and a new row takes its place
+    kora.tick(T0 + 4 * HOUR, None);
+    let later = T0 + 10 * DAY;
+    runs(&kora, &k, UPDATER, later, 1);
+    let check = |kora: &Kora| {
+        let rows = listed(kora, "unit_failed");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let row = rows.iter().find(|r| r["id"] == old_id.as_str()).unwrap();
+        assert_eq!(row["seen_count"], 3, "{row}");
+        // seen again since it was stored: `since` still finds it
+        let since = kora.would_haves_view(&kora::views::WouldHaveQuery {
+            playbook: Some("unit_failed".into()),
+            since_ms: Some(T0 + 45 * MIN),
+            ..Default::default()
+        });
+        assert!(since.to_string().contains(&old_id), "{since}");
+        let refused = kora
+            .mark(REAL, &hidden, Verdict::Noise, "", "flynn", later + HOUR)
+            .unwrap_err();
+        assert!(refused.ends_with(&old_id), "{refused}");
+    };
+    check(&kora);
+    drop(kora);
+    check(&open_at(&t, later + 2 * HOUR));
 }

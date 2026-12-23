@@ -89,7 +89,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.58
+v=0.3.59
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -412,12 +412,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.58-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.59-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.58-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.59-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 
@@ -441,6 +441,33 @@ id>.toml`. Two starter playbooks need that role:
 - `kvmd_down`: a kvmd unit failed or is looping. Record only; Kora never
   restarts kvmd, since a kvmd-otg restart drops the target's USB devices.
 - `msd_filling`: the MSD partition crossed the disk warning. Record only.
+
+### What should be running (FT-1374)
+
+On Linux the heartbeat carries a state report every two minutes: the active
+services, sockets and timers, the one-shot services, the mount targets, the
+containers (name, state and health, nothing else) and, when changed, the list
+of installed unit files. Each part says what it is: read, unknown (no `items`:
+it could not be read) or left out (this device has no such thing: the
+collector is off). Nothing is ever turned from unknown into empty. A name the
+scrubber would change is left out, and Kora does not call it missing. macOS
+and the Home Assistant app send none.
+
+Containers are read with `GET /containers/json?all=1` from the Docker
+collector's own socket, once a minute, only when that collector is on. A
+socket proxy has to allow that as well as `GET /events`, or containers stay
+unknown.
+
+The list of what should run is in the device's dependency map on the server
+(`dist/expected.map.toml` is an example): `expect = "running"` or `"off"`.
+Kora records an `expected_missing` would-have when an item expected running
+is missing, not active or not installed in every report for 10 minutes,
+closes it when the item is back, and changes nothing. A plain one-shot service
+is not watched (list its timer); one with `RemainAfterExit=yes` is. A mount
+behind an automount counts while its automount point is there. For a
+socket-activated service list its `.socket`. Before going back to an older
+server, remove the `expect` and `why` lines: it refuses a map that has them. A device that is silent, just booted or in
+a planned window is not judged.
 
 ### Planned work (FT-1367)
 

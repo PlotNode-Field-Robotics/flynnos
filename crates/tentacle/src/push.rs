@@ -590,6 +590,17 @@ pub struct Pusher {
     pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
 }
 
+/// Only the newest state report of the queue is kept (FT-1374): an older one
+/// says what was, is judged by nobody, and sixteen would not fit a batch.
+fn keep_newest_state(queue: &mut [Heartbeat]) {
+    let newest = queue.iter().rposition(|h| h.state.is_some());
+    for (i, h) in queue.iter_mut().enumerate() {
+        if Some(i) != newest {
+            h.state = None;
+        }
+    }
+}
+
 /// A self-event from the sending side.
 pub fn push_event(device: &str, sev: Severity, msg: String) -> Event {
     Event::new(device, Source::App, crate::util::now_ms(), sev, msg)
@@ -639,6 +650,7 @@ impl Pusher {
             v.push(hb);
             let extra = v.len().saturating_sub(MAX_HEARTBEATS);
             v.drain(..extra);
+            keep_newest_state(&mut v);
         }
     }
 
@@ -653,6 +665,7 @@ impl Pusher {
             old.append(&mut v);
             let extra = old.len().saturating_sub(MAX_HEARTBEATS);
             old.drain(..extra);
+            keep_newest_state(&mut old);
             *v = old;
         }
     }

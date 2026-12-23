@@ -143,6 +143,7 @@ fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
         held: 0,
         collectors: BTreeMap::new(),
         units: None,
+        state: None,
     }
 }
 

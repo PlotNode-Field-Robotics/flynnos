@@ -50,6 +50,7 @@ pub mod batch;
 pub mod detect;
 pub mod drain;
 pub mod dur;
+pub mod expect;
 pub mod glob;
 pub mod grant;
 pub mod hash;

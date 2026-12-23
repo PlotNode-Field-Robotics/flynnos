@@ -79,6 +79,11 @@ pub(super) fn row_key(playbook: &str, gone: bool, unit: &str) -> String {
 }
 
 fn plan_row(p: &WouldHave, scope: Option<&str>) -> Option<String> {
+    // an expected item is a row by itself (a mount has no unit to name it)
+    if p.playbook == kora_core::expect::PLAYBOOK {
+        let item = format!("{}|{}", p.device, p.key);
+        return Some(row_key(&p.playbook, false, &item));
+    }
     let t = &p.trigger;
     let unit = unit_key(&p.device, t.unit.as_deref(), scope, t.container.as_deref())?;
     let gone = p
@@ -135,7 +140,10 @@ impl Engine {
 
     fn new_row(&mut self, key: String, w: &StoredWouldHave) {
         // a replaced row's sightings still have their device copies coming
-        let counted = self.rows.remove(&key).map_or_else(Vec::new, |r| r.counted);
+        let counted = self.rows.remove(&key).map_or_else(Vec::new, |r| {
+            self.keep_seen(&r.wh, r.count, r.last_ms);
+            r.counted
+        });
         let row = Row {
             wh: w.plan.id.clone(),
             count: 1,
@@ -170,8 +178,24 @@ impl Engine {
         self.insert_row(key, row);
     }
 
+    /// A row is about to lose its would-have: write on it how often, and
+    /// when last, it was seen (FT-1873).
+    pub(super) fn keep_seen(&mut self, wh: &str, count: u64, last_ms: i64) {
+        let Some(mut w) = self.would_have(wh).cloned() else {
+            return;
+        };
+        let seen = Some((count, last_ms));
+        if w.seen == seen || (count <= 1 && last_ms <= w.received_ms) {
+            return;
+        }
+        w.seen = seen;
+        self.replace_would_have(w);
+    }
+
     fn insert_row(&mut self, key: String, row: Row) {
-        self.rows.insert(key, row);
+        if let Some(old) = self.rows.insert(key, row) {
+            self.keep_seen(&old.wh, old.count, old.last_ms);
+        }
         while self.rows.len() > MAX_ROWS {
             let Some(oldest) = self
                 .rows
@@ -181,7 +205,9 @@ impl Engine {
             else {
                 break;
             };
-            self.rows.remove(&oldest);
+            if let Some(old) = self.rows.remove(&oldest) {
+                self.keep_seen(&old.wh, old.count, old.last_ms);
+            }
         }
     }
 
@@ -218,7 +244,9 @@ impl Engine {
             .filter(|wh| !w.plan.escalated || self.mark_history(wh).is_empty());
         // a later one whose device copy came first counts too, and that
         // copy is taken off the list (FT-1872)
-        let count_it = open.is_some() && (!pairs || self.take_off_copy(&pair));
+        let count_it = open
+            .as_deref()
+            .is_some_and(|row| !pairs || self.take_off_copy(&pair, row));
         match open {
             Some(row) if count_it => {
                 if let Some(r) = self.rows.get_mut(&key) {
@@ -244,11 +272,14 @@ impl Engine {
                 if open.is_none() {
                     self.new_row(key, &w);
                 } else if w.plan.escalated
-                    && let Some(r) = self.rows.get_mut(&key)
+                    && let Some(old) = self.rows.get(&key).cloned()
                 {
                     // the row is the one that asks
-                    r.wh.clone_from(&id);
-                    r.urgency = r.urgency.max(Some(w.plan.urgency));
+                    self.keep_seen(&old.wh, old.count, old.last_ms);
+                    if let Some(r) = self.rows.get_mut(&key) {
+                        r.wh.clone_from(&id);
+                        r.urgency = r.urgency.max(Some(w.plan.urgency));
+                    }
                 }
                 self.keep_would_have(w);
                 id
@@ -259,7 +290,7 @@ impl Engine {
     /// The device's copy of a sighting just counted on a row was stored
     /// before Kora had its line: take it off the list. One that asks for a
     /// person, or was scored, stays.
-    fn take_off_copy(&mut self, pair: &str) -> bool {
+    fn take_off_copy(&mut self, pair: &str, row: &str) -> bool {
         let copy = self
             .would_haves
             .iter()
@@ -275,6 +306,7 @@ impl Engine {
             return false;
         };
         w.on_row = true;
+        w.on_row_of = Some(row.to_string());
         self.replace_would_have(w);
         true
     }
@@ -429,9 +461,9 @@ impl Engine {
             }
             if let Some(row) = row {
                 self.note_repeat(&row, &e.device, e.unit.as_deref(), e.time_ms);
-            }
-            if !self.stored(&pair, Origin::Kora) {
-                self.take_off_copy(&pair);
+                if !self.stored(&pair, Origin::Kora) {
+                    self.take_off_copy(&pair, &row);
+                }
             }
         }
     }

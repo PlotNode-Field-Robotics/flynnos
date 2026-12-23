@@ -183,6 +183,7 @@ fn hb(device: &str) -> Heartbeat {
         held: 0,
         collectors: BTreeMap::new(),
         units: None,
+        state: None,
     }
 }
 

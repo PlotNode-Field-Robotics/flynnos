@@ -190,7 +190,9 @@ impl Engine {
             return None;
         }
         // Kora's own conditions are not a device's to say
-        let condition = e.field("condition").filter(|c| *c != clock::CONDITION)?;
+        let condition = e
+            .field("condition")
+            .filter(|c| *c != clock::CONDITION && *c != kora_core::expect::PLAYBOOK)?;
         Some((condition, e.field("subject")?))
     }
 
@@ -373,6 +375,8 @@ impl Engine {
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
                 on_row: false,
+                on_row_of: None,
+                seen: None,
                 job_notes: Vec::new(),
                 origin: Origin::Kora,
                 received_ms: now_ms,
@@ -412,7 +416,11 @@ impl Engine {
             .any(|r| r.is_open() && r.fingerprint.starts_with(&unread));
         let mut over = Vec::new();
         for r in self.incidents.values_mut() {
-            if !r.is_open() || !r.fingerprint.starts_with(&prefix) {
+            // an expected item closes by what its reports say, never by age
+            if !r.is_open()
+                || !r.fingerprint.starts_with(&prefix)
+                || expected::is_expected(&r.fingerprint)
+            {
                 continue;
             }
             let gap = now_ms.saturating_sub(r.unheard.beat_ms);

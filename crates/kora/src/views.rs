@@ -221,7 +221,7 @@ impl Kora {
                     (Some(_), None) => "never_heard",
                 };
                 let name = names.get(d).cloned().unwrap_or_default();
-                json!({
+                let mut row = json!({
                     "device": d,
                     "name": name,
                     "state": state,
@@ -244,7 +244,12 @@ impl Kora {
                     "collectors_failing": hb.map(|h| h.collectors_failing.clone()).unwrap_or_default(),
                     "events_today": g.events_today.get(d).filter(|(day, _)| *day == today).map_or(0, |(_, n)| *n),
                     "open_incidents": open,
-                })
+                });
+                // FT-1374: only where the device's map expects something
+                if let Some(x) = g.real.expected_health(d, now_ms) {
+                    row["expected"] = x;
+                }
+                row
             })
             .collect();
         let waiting: Vec<Value> = g
@@ -563,7 +568,7 @@ impl Kora {
             };
             let scored = crate::score::verdict_of(eng, grp).is_some();
             // a row that counts up is found by when it was last seen too
-            let last = eng.seen_of(&w.plan.id).map(|(_, l)| l);
+            let last = eng.seen_of(&w.plan.id).or(w.seen).map(|(_, l)| l);
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
                 || q.day.as_deref().is_some_and(|d| {
@@ -597,7 +602,7 @@ impl Kora {
             row["copies"] = json!(grp.ids.len());
             // FT-1436, FT-1864: the repeats of one problem count here
             row["seen_count"] = json!(w.plan.trigger.count);
-            if let Some((count, last_ms)) = eng.seen_of(&w.plan.id) {
+            if let Some((count, last_ms)) = eng.seen_of(&w.plan.id).or(w.seen) {
                 row["seen_count"] = json!(count);
                 row["last_seen_ms"] = json!(last_ms);
             }

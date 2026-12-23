@@ -397,6 +397,8 @@ fn every_playbook_names_the_sources_tentacle_gives() {
         ("new_ssh_key", &[App]),
         ("new_sudo_user", &[Journal]),
         ("new_template", &[Metrics]),
+        // Kora makes it herself from the state reports (FT-1374).
+        ("expected_missing", &[App]),
         ("oom_kill", &[Kmsg]),
         ("openrc_respawn_loop", &[Journal]),
         ("openrc_service_crashed", &[Journal]),

@@ -133,6 +133,15 @@ pub struct StoredWouldHave {
     /// stored (FT-1872): kept on disk, not listed and not counted again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_row: bool,
+    /// The row that counted it, when `on_row` (FT-1873): a newer row for
+    /// the same unit does not take it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_row_of: Option<String>,
+    /// How often, and when last, its problem was seen: written when a newer
+    /// row takes its place (FT-1873). While it is the open row, its row
+    /// says this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<(u64, i64)>,
     /// What a job of the device tool was doing at the time of the row's
     /// line, or of a later one (FT-1403). Shown with the plan's notes and
     /// used for nothing else.

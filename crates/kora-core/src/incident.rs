@@ -51,6 +51,85 @@ pub struct Node {
     pub feeds: Vec<String>,
     /// Roles this node gives a matching event (for playbook `device_role`).
     pub roles: Vec<String>,
+    /// Whether its units, containers and mounts should be running (FT-1374).
+    /// `None`: the node is topology only.
+    pub expect: Option<Expect>,
+    /// Why, in the owner's words.
+    pub why: Option<String>,
+}
+
+/// What `expect = ` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// It should be running.
+    Running,
+    /// It is off on purpose.
+    Off,
+}
+
+/// What kind of thing an expected item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ItemKind {
+    Unit,
+    Container,
+    Mount,
+}
+
+impl ItemKind {
+    /// The word, as a `match` entry's field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Unit => "unit",
+            ItemKind::Container => "container",
+            ItemKind::Mount => "mount",
+        }
+    }
+}
+
+/// One thing a map says should, or should not, be running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub kind: ItemKind,
+    /// The unit (with its suffix), container or mount target.
+    pub name: String,
+    pub expect: Expect,
+    pub why: Option<String>,
+}
+
+/// Longest `why`.
+const MAX_WHY: usize = 200;
+/// The unit suffixes `expect` can judge: what a report's units are.
+const EXPECT_SUFFIXES: &[&str] = &[".service", ".socket", ".timer"];
+
+/// The `match` entries of a node that name a thing to watch.
+fn items_of(n: &Node) -> impl Iterator<Item = (ItemKind, String)> + '_ {
+    n.matches.iter().filter_map(|(k, v)| {
+        let kind = match k.as_str() {
+            "unit" => ItemKind::Unit,
+            "container" => ItemKind::Container,
+            "mount" => ItemKind::Mount,
+            _ => return None,
+        };
+        Some((kind, v.clone()))
+    })
+}
+
+/// A unit as `expect` watches it: `.service` when no suffix is written,
+/// `None` for another kind of unit.
+fn unit_item(name: &str) -> Option<String> {
+    if EXPECT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+        return Some(name.to_string());
+    }
+    (!crate::planner::plausible_unit(name)).then(|| format!("{name}.service"))
+}
+
+fn item_name(kind: ItemKind, v: &str) -> String {
+    match kind {
+        ItemKind::Unit => unit_item(v).unwrap_or_else(|| v.to_string()),
+        // as the mount table writes it
+        ItemKind::Mount if v.len() > 1 => v.trim_end_matches('/').to_string(),
+        _ => v.to_string(),
+    }
 }
 
 /// A device's dependency map.
@@ -69,6 +148,10 @@ struct RawNode {
     feeds: Vec<String>,
     #[serde(default)]
     roles: Vec<String>,
+    #[serde(default)]
+    expect: Option<String>,
+    #[serde(default)]
+    why: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,17 +184,57 @@ impl DependencyMap {
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            map.add(
-                &name,
-                Node {
-                    kind: r.kind,
-                    matches,
-                    feeds: r.feeds,
-                    roles: r.roles,
-                },
-            )?;
+            let bad = |m: &str| Error::new(format!("node {name}"), m.to_string());
+            let expect = match r.expect.as_deref() {
+                None => None,
+                Some("running") => Some(Expect::Running),
+                Some("off") => Some(Expect::Off),
+                Some(_) => return Err(bad("expect is \"running\" or \"off\"")),
+            };
+            if let Some(why) = &r.why {
+                if expect.is_none() {
+                    return Err(bad("why goes with expect"));
+                }
+                if why.len() > MAX_WHY || why.chars().any(char::is_control) {
+                    return Err(bad("why is one line of at most 200 bytes"));
+                }
+            }
+            let node = Node {
+                kind: r.kind,
+                matches,
+                feeds: r.feeds,
+                roles: r.roles,
+                expect,
+                why: r.why,
+            };
+            if expect.is_some() && items_of(&node).next().is_none() {
+                return Err(bad("expect needs a unit=, container= or mount= match"));
+            }
+            if expect.is_some()
+                && items_of(&node).any(|(k, v)| k == ItemKind::Unit && unit_item(&v).is_none())
+            {
+                return Err(bad("expect watches .service, .socket and .timer units"));
+            }
+            map.add(&name, node)?;
         }
         map.check()?;
+        // one thing cannot be both
+        let mut seen: BTreeMap<(ItemKind, String), Expect> = BTreeMap::new();
+        for n in map.nodes.values() {
+            let Some(expect) = n.expect else { continue };
+            for (kind, v) in items_of(n) {
+                let v = item_name(kind, &v);
+                if seen
+                    .insert((kind, v.clone()), expect)
+                    .is_some_and(|o| o != expect)
+                {
+                    return Err(Error::new(
+                        "dependency map",
+                        format!("{} {v} is expected both running and off", kind.as_str()),
+                    ));
+                }
+            }
+        }
         Ok(map)
     }
 
@@ -140,6 +263,25 @@ impl DependencyMap {
             }
         }
         Ok(())
+    }
+
+    /// Every unit, container and mount the map expects running or off, once
+    /// each.
+    pub fn expected(&self) -> Vec<Expected> {
+        let mut out: BTreeMap<(ItemKind, String), Expected> = BTreeMap::new();
+        for n in self.nodes.values() {
+            let Some(expect) = n.expect else { continue };
+            for (kind, v) in items_of(n) {
+                let name = item_name(kind, &v);
+                out.entry((kind, name.clone())).or_insert(Expected {
+                    kind,
+                    name,
+                    expect,
+                    why: n.why.clone(),
+                });
+            }
+        }
+        out.into_values().collect()
     }
 
     /// The node names.

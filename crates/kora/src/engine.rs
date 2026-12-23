@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use kora_core::expect::{FIELD_EXPECTED, PLAYBOOK as EXPECTED_PLAYBOOK};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planned::Window;
@@ -31,6 +32,7 @@ use crate::store::Store;
 
 mod clock;
 mod condition;
+mod expected;
 mod job_notes;
 mod probes;
 mod problems;
@@ -41,9 +43,10 @@ mod sudo;
 mod supervisor;
 mod tries;
 
-use problems::UNIT_PLAYBOOKS;
+pub use expected::StateTaken;
 pub(crate) use problems::readable;
 pub use problems::{PROBLEM_QUIET_MS, Problem};
+use problems::{UNIT_PLAYBOOKS, unit_key};
 pub use repeats::{RAISE_HOURS, THIN_HOURS};
 
 /// Would-haves kept in memory (all are on disk).
@@ -144,6 +147,9 @@ struct Saved {
     /// What each device's clock read lately ([`clock`]).
     #[serde(default)]
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The unit files installed on each device (FT-1374).
+    #[serde(default)]
+    installed: DeviceUnits,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -204,6 +210,12 @@ pub struct Engine {
     /// FT-1367). A device with no fresh list is `Units::Unknown`: Kora
     /// makes no unit step for it.
     units: DeviceUnits,
+    /// The unit files installed on each device, from its state reports.
+    installed: DeviceUnits,
+    /// What the state reports said of each device's list ([`expected`]).
+    watch: BTreeMap<String, expected::Watch>,
+    /// Log lines about a list already said.
+    said: BTreeSet<String>,
     /// Planned work registered on ARCADE ([`crate::windows`], FT-1367):
     /// only used to keep a silence plan quiet while the device's Tentacle
     /// is being replaced. Set by the caller before it processes anything.
@@ -371,6 +383,7 @@ impl Engine {
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
         let mut tries = BTreeMap::new();
+        let mut installed = DeviceUnits::default();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -390,6 +403,7 @@ impl Engine {
             folded = saved.folded;
             clocks = saved.clocks;
             tries = saved.tries;
+            installed = saved.installed;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -447,6 +461,9 @@ impl Engine {
             maps: BTreeMap::new(),
             empty: DependencyMap::default(),
             units,
+            installed,
+            watch: BTreeMap::new(),
+            said: BTreeSet::new(),
             windows: Vec::new(),
             jobs: Vec::new(),
             user_lines: VecDeque::new(),
@@ -561,6 +578,8 @@ impl Engine {
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
                     on_row: false,
+                    on_row_of: None,
+                    seen: None,
                     job_notes: Vec::new(),
                     origin: Origin::Kora,
                     received_ms: now_ms,
@@ -731,12 +750,15 @@ impl Engine {
     /// Store a would-have a Tentacle sent (its own local rules).
     pub fn take_tentacle_plan(&mut self, mut plan: WouldHave, now_ms: i64) {
         plan.trigger.time_ms = settings::not_ahead(plan.trigger.time_ms, now_ms);
-        if self.would_have(&plan.id).is_some() {
+        // only Kora judges the list of what should run (FT-1374)
+        if plan.playbook == EXPECTED_PLAYBOOK || self.would_have(&plan.id).is_some() {
             return;
         }
         let w = StoredWouldHave {
             ns: self.cfg.ns.to_string(),
             on_row: false,
+            on_row_of: None,
+            seen: None,
             job_notes: Vec::new(),
             origin: Origin::Tentacle,
             received_ms: now_ms,
@@ -864,6 +886,8 @@ impl Engine {
         let w = StoredWouldHave {
             ns: self.cfg.ns.to_string(),
             on_row: false,
+            on_row_of: None,
+            seen: None,
             job_notes: Vec::new(),
             origin: Origin::Kora,
             received_ms: now_ms,
@@ -978,13 +1002,16 @@ impl Engine {
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
         let time_ms = settings::not_ahead(e.time_ms, now_ms);
         let held;
-        let e = if time_ms == e.time_ms {
+        // only Kora says that an expected item is missing (FT-1374)
+        let e = if time_ms == e.time_ms && !e.fields.contains_key(FIELD_EXPECTED) {
             e
         } else {
-            held = Event {
+            let mut own = Event {
                 time_ms,
                 ..e.clone()
             };
+            own.fields.remove(FIELD_EXPECTED);
+            held = own;
             &held
         };
         self.note_scope(e);
@@ -1057,6 +1084,8 @@ impl Engine {
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
                     on_row: false,
+                    on_row_of: None,
+                    seen: None,
                     job_notes: Vec::new(),
                     origin: Origin::Kora,
                     received_ms: now_ms,
@@ -1092,6 +1121,8 @@ impl Engine {
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
                     on_row: false,
+                    on_row_of: None,
+                    seen: None,
                     job_notes: Vec::new(),
                     origin: Origin::Kora,
                     received_ms: now_ms,
@@ -1233,6 +1264,8 @@ impl Engine {
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
                 on_row: false,
+                on_row_of: None,
+                seen: None,
                 job_notes: Vec::new(),
                 origin: Origin::Kora,
                 received_ms: now_ms,
@@ -1315,6 +1348,8 @@ impl Engine {
         self.keep_would_have(StoredWouldHave {
             ns: self.cfg.ns.to_string(),
             on_row: false,
+            on_row_of: None,
+            seen: None,
             job_notes: Vec::new(),
             origin: Origin::Kora,
             received_ms: now_ms,
@@ -1700,6 +1735,8 @@ impl Engine {
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
                 on_row: false,
+                on_row_of: None,
+                seen: None,
                 job_notes: Vec::new(),
                 origin: Origin::Kora,
                 received_ms: now_ms,
@@ -2041,6 +2078,7 @@ impl Engine {
             folded: self.folded.clone(),
             tries: self.tries.clone(),
             clocks: self.clocks.clone(),
+            installed: self.installed.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

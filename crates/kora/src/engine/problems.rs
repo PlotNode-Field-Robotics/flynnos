@@ -45,6 +45,8 @@ pub(super) const UNIT_PLAYBOOKS: &[&str] = &[
     // FT-1872: a PiKVM unit failing says two lines, and failing again is the
     // same problem
     "kvmd_down",
+    // FT-1374: not running is the same unit's trouble
+    "expected_missing",
 ];
 
 /// One open suggestion. Every field has a default: a state file that lacks
@@ -442,6 +444,9 @@ impl Engine {
             .into_iter()
             .partition(|p| p.same_as(&about));
         for p in old {
+            if let Some(w) = &p.wh {
+                self.keep_seen(w, p.count, p.last_ms);
+            }
             for l in p.lines {
                 push_bounded(&mut lines, l);
             }
@@ -471,7 +476,10 @@ impl Engine {
             let Some(i) = (0..self.problems.len()).min_by_key(|i| self.problems[*i].last_ms) else {
                 break;
             };
-            self.problems.remove(i);
+            let old = self.problems.remove(i);
+            if let Some(w) = &old.wh {
+                self.keep_seen(w, old.count, old.last_ms);
+            }
         }
         about.names
     }

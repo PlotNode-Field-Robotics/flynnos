@@ -167,6 +167,7 @@ fn heartbeat() -> Heartbeat {
         held: 0,
         collectors: Default::default(),
         units: None,
+        state: None,
     }
 }
 

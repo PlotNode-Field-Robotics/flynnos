@@ -366,6 +366,7 @@ fn build_collectors(
     journal_cursor: Option<String>,
     kmsg_resume: Option<(String, u64)>,
     units: Option<UnitInventory>,
+    state: Option<crate::state_report::StateInventory>,
     facts: crate::probe::Facts,
 ) -> Vec<(Box<dyn Collector>, u32)> {
     let c = &cfg.collectors;
@@ -419,6 +420,10 @@ fn build_collectors(
                     Duration::from_secs(c.systemd.restart_window_s.max(60)),
                 );
                 let sd = sd.with_facts(facts.clone());
+                let sd = match &state {
+                    Some(st) => sd.with_state(st.clone()),
+                    None => sd,
+                };
                 match units {
                     Some(inv) => sd.with_inventory(inv),
                     None => sd,
@@ -429,7 +434,13 @@ fn build_collectors(
     }
     if c.docker.enabled {
         v.push((
-            Box::new(collectors::docker::Docker::new(c.docker.socket.clone())),
+            Box::new({
+                let d = collectors::docker::Docker::new(c.docker.socket.clone());
+                match &state {
+                    Some(st) => d.with_inventory(st.clone()),
+                    None => d,
+                }
+            }),
             c.docker.max_events_per_min,
         ));
     }
@@ -816,6 +827,21 @@ pub fn run(opts: Options) -> Result<(), String> {
         )
     });
     let mut unit_reporter = units.clone().map(crate::unit_report::UnitReporter::new);
+    // FT-1374: what is active here, for Kora's list of what should be. Linux
+    // only: a Mac has no systemd, and an app sees its container, not the host
+    let state = (cfg.platform == crate::config::Platform::Linux).then(|| {
+        let poll_s =
+            i64::try_from(cfg.collectors.systemd.interval_s.unwrap_or(30).max(1)).unwrap_or(30);
+        crate::state_report::StateInventory::new(((poll_s * 3 + 60).max(300)) * 1000)
+    });
+    let mut state_reporter = state.clone().map(|inv| {
+        crate::state_report::StateReporter::new(
+            inv,
+            cfg.collectors.systemd.enabled,
+            cfg.collectors.docker.enabled,
+            cfg.proc_root.join("1/mounts"),
+        )
+    });
     let settings = Settings {
         device: cfg.device.clone(),
         roles: cfg.roles.clone(),
@@ -958,7 +984,15 @@ pub fn run(opts: Options) -> Result<(), String> {
     let (tx, rx) = sync_channel::<Raw>(4096);
     let queue_full = Arc::new(AtomicU64::new(0));
     let queued = Arc::new(AtomicUsize::new(0));
-    let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units, facts);
+    let list = build_collectors(
+        &cfg,
+        &state_dir,
+        journal_cursor,
+        kmsg_resume,
+        units,
+        state,
+        facts,
+    );
     let mut names = Vec::new();
     let mut held = Vec::new();
     let mut oslog = None;
@@ -1102,6 +1136,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                 held,
                 collectors: states.lock().map(|m| m.clone()).unwrap_or_default(),
                 units: unit_reporter.as_mut().and_then(|r| r.report(now)),
+                state: state_reporter.as_mut().and_then(|r| r.report(now)),
             };
             sinks.heartbeat(&hb, &hb_slot);
             notify.status(&format!(

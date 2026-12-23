@@ -1891,6 +1891,7 @@ fn heartbeat_checks() {
         held: 0,
         collectors: Default::default(),
         units: None,
+        state: None,
     };
     assert!(hb.check().is_ok());
     let json = serde_json::to_string(&hb).expect("json");

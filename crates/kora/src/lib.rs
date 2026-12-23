@@ -399,16 +399,27 @@ impl Inner {
     }
 }
 
+/// How old a heartbeat may be when sent for its state report to judge
+/// anything: one that waited says what was, not what is.
+const LIVE_REPORT_MS: std::ops::RangeInclusive<i64> = -5_000..=90_000;
+
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Load `<maps_dir>/<DV-n>.toml` for every file there.
 pub fn load_maps(dir: &Path, log: &Log) -> BTreeMap<String, DependencyMap> {
+    read_maps(dir, log).0
+}
+
+/// [`load_maps`], and the devices whose map file is there but was not loaded;
+/// `None` when the folder cannot be read at all.
+fn read_maps(dir: &Path, log: &Log) -> (BTreeMap<String, DependencyMap>, Option<BTreeSet<String>>) {
     let mut out = BTreeMap::new();
+    let mut kept = BTreeSet::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         log(Level::Warn, "kora: the maps folder cannot be read");
-        return out;
+        return (out, None);
     };
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
@@ -425,17 +436,23 @@ pub fn load_maps(dir: &Path, log: &Log) -> BTreeMap<String, DependencyMap> {
             Some(Ok(m)) => {
                 out.insert(dev.to_string(), m);
             }
-            Some(Err(e)) => log(
-                Level::Warn,
-                &format!("kora: dependency map {name} refused: {e}"),
-            ),
-            None => log(
-                Level::Warn,
-                &format!("kora: dependency map {name} cannot be read"),
-            ),
+            Some(Err(e)) => {
+                kept.insert(dev.to_string());
+                log(
+                    Level::Warn,
+                    &format!("kora: dependency map {name} refused: {e}"),
+                );
+            }
+            None => {
+                kept.insert(dev.to_string());
+                log(
+                    Level::Warn,
+                    &format!("kora: dependency map {name} cannot be read"),
+                );
+            }
         }
     }
-    out
+    (out, Some(kept))
 }
 
 impl Kora {
@@ -487,9 +504,18 @@ impl Kora {
             real_store,
             planner()?,
         );
-        if let Some(m) = &cfg.maps_dir {
-            for (dev, map) in load_maps(m, &log) {
-                real.set_map(&dev, map);
+        let (maps, kept) = cfg.maps_dir.as_deref().map_or_else(
+            || (BTreeMap::new(), Some(BTreeSet::new())),
+            |m| read_maps(m, &log),
+        );
+        for (dev, map) in maps {
+            real.set_map(&dev, map);
+        }
+        // FT-1374: what a map no longer expects is over
+        if let Some(kept) = kept {
+            real.close_dropped_expected(&kept, now_ms);
+            if let Err(e) = real.flush() {
+                log(Level::Warn, &format!("kora: {e}"));
             }
         }
         let lab = Engine::open(
@@ -898,10 +924,14 @@ impl Kora {
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
         for h in &b.heartbeats {
+            // the state report is judged, not kept: it is big and says the
+            // same thing over and over
+            let mut h = h.clone();
+            h.state = None;
             raw.push(RawLine::Heartbeat {
                 batch: b.batch_id.clone(),
                 at_ms: now_ms,
-                h: h.clone(),
+                h,
             });
         }
         for e in &b.events {
@@ -1006,6 +1036,27 @@ impl Kora {
         }
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
+        }
+        // FT-1374: after the lines, so that a unit's own row of this batch
+        // is there to speak for its outage
+        for h in &b.heartbeats {
+            let Some(report) = &h.state else { continue };
+            let live = LIVE_REPORT_MS.contains(&b.sent_ms.saturating_sub(h.time_ms));
+            if live {
+                g.real.set_windows(windows::read_all(&self.dir, now_ms));
+            }
+            let taken = g.real.take_state_report(
+                &b.device,
+                report,
+                h.uptime_s,
+                h.interval_ms.clamp(1000, 24 * 3_600_000),
+                live,
+                now_ms,
+            );
+            for line in taken.notes {
+                self.log(Level::Info, &line);
+            }
+            touched.extend(taken.touched);
         }
         // after the lines: what chrony said in this batch counts
         let clocks = g
