@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
-use super::quiet::{NEVER_DROP, Quiet};
+use super::quiet::{NEVER_DROP, Quiet, ha_line_is_info};
 use super::rollup::Rollup;
 use super::{Collector, Cursor, Sink, cut};
 use crate::util::now_ms;
@@ -434,6 +434,19 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
         // as info, and marked so the count of such lines stays visible.
         severity = Severity::Info;
         guessed = true;
+    }
+    // FT-1432: a Home Assistant app's routine line that Docker logged at
+    // error and that did not come through as a named container's line (the
+    // guess above already makes those info, and marks them). `_SYSTEMD_UNIT` is journald's own, so only the Docker daemon's
+    // entries count.
+    if severity >= Severity::Warning
+        && source == Source::Journal
+        && field(obj, "_SYSTEMD_UNIT").as_deref() == Some("docker.service")
+        && identifier
+            .as_deref()
+            .is_some_and(|i| ha_line_is_info(i, &message))
+    {
+        severity = Severity::Info;
     }
     let mut e = Event::new(
         device,

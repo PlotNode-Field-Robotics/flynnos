@@ -1321,6 +1321,12 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
+        // FT-1652: the tool text says `tag`; the field is `tags`
+        if let Some(t) = filter.remove("tag")
+            && filter.insert("tags".into(), t).is_some()
+        {
+            errs.push(aerr("/filter/tag", "tag means tags: send one of the two"));
+        }
         // ids and codes in any case, as get takes them (FT-940)
         flynnos_items::query::normalize_filter(&**self.store.schema(), &mut filter);
         // FT-861: notes. `about` is an about link out of the item (the notes

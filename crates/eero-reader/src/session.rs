@@ -180,6 +180,29 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_takes_no_new_file_is_overwritten_in_place() {
+        let dir = tmp("locked");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("eero-session");
+        let st = FileStore::new(&p);
+        st.save(&Secret::new("tok-OLD-SYNTHETIC-and-much-longer"))
+            .unwrap();
+        let ino = fs::metadata(&p).unwrap().ino();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let saved = st.save(&Secret::new("tok-NEW-SYNTHETIC"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        saved.unwrap();
+        let meta = fs::metadata(&p).unwrap();
+        assert_eq!(meta.ino(), ino, "not the in-place path (run as non-root)");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // nothing of the longer old token is left behind
+        assert_eq!(fs::read_to_string(&p).unwrap(), "tok-NEW-SYNTHETIC\n");
+        assert_eq!(st.load().unwrap().expose(), "tok-NEW-SYNTHETIC");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn refuses_a_readable_file_without_printing_it() {
         let p = tmp("open");
         fs::write(&p, "tok-SYNTHETIC\n").unwrap();

@@ -197,8 +197,9 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         };
         if self.health.consecutive_errors() > 0 {
             log::info(&format!("{}: reading again", self.cfg.name));
-            // Settings lost to the same outage are not left for a slow interval.
-            self.slow_retry |= self.settings_failures.iter().any(|n| *n > 0);
+            // A setting may have been changed on the unit while it was not
+            // being read, whether or not a settings read fell in the outage.
+            self.slow_retry = true;
         }
         self.health.ok(now);
         let faults = self.read_flags(decode::FAULT_START);
@@ -353,12 +354,16 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             refuse_command(&self.cfg.name, key, payload, &why);
             return;
         }
-        self.handle_command(key, payload);
+        self.run_command(key, payload, Some(*received + MAX_COMMAND_AGE));
     }
 
     /// Run one command from `.../set/<key>`. Refusals and failures are logged
     /// and change nothing; a write that went out is logged with old and new.
     pub fn handle_command(&mut self, key: &str, payload: &str) {
+        self.run_command(key, payload, None);
+    }
+
+    fn run_command(&mut self, key: &str, payload: &str, not_after: Option<Instant>) {
         let Some(reg) = registers::by_key(key) else {
             log::warn(&format!(
                 "{}: command for unknown setting `{key}` ignored",
@@ -369,13 +374,14 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         let text = discovery::command_text(reg, payload);
         let name = self.cfg.name.clone();
         let mut out = |line: String| log::info(&line);
-        let result = registers::perform_write(
+        let result = registers::perform_write_by(
             &mut self.client,
             self.policy,
             &name,
             reg.reg,
             &text,
             "mqtt",
+            not_after,
             &mut out,
         );
         match result {
@@ -764,6 +770,42 @@ mod tests {
         p.handle_queued(&("eq_time".into(), "30".into(), t0), late);
         p.handle_queued(&("remote_switch".into(), "OFF".into(), t0), late);
         assert!(p.client.into_transport().written.is_empty());
+    }
+
+    #[test]
+    fn a_command_that_ages_out_during_the_reads_is_not_written() {
+        let policy = Policy {
+            allow_writes: true,
+            allow_power_control: false,
+        };
+        let mut p = poller(vec![reply(1, 3, &[10])], policy);
+        // Fresh when taken off the queue, too old by the time of the write.
+        let received = Instant::now()
+            .checked_sub(MAX_COMMAND_AGE + Duration::from_secs(1))
+            .unwrap();
+        p.handle_queued(&("eq_time".into(), "30".into(), received), received);
+        let written = p.client.into_transport().written;
+        assert_eq!(written.len(), 1, "the old value was read, nothing written");
+    }
+
+    #[test]
+    fn settings_are_read_again_after_an_outage_that_missed_the_slow_read() {
+        let mut replies = first_cycle_replies();
+        replies.push(vec![]); // one failed live read, settings not due
+        replies.extend(live_replies());
+        let mut changed = first_cycle_replies();
+        let mut settings = vec![0u16; 38];
+        settings[24] = 550;
+        changed[1] = reply(1, 3, &settings);
+        replies.extend(changed);
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        for s in [0, 5, 10, 15] {
+            p.cycle(t0 + Duration::from_secs(s), 0);
+        }
+        let s = states(&p);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[2]["cfg_max_charging_voltage"], 55.0);
     }
 
     #[test]

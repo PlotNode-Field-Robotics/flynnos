@@ -427,7 +427,7 @@
          "sub": "Gateway WAN",
          "icon": "eero",
          "mesh": "eero",
-         "entity": "binary_sensor.eero_wan_status"
+         "entity": "binary_sensor.eero_network_wan_up"
         },
         {
          "name": "Other systems",

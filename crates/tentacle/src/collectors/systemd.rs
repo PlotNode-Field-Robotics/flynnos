@@ -4,8 +4,8 @@
 //! messages).
 //!
 //! Each poll lists the service units (`systemctl list-units --all
-//! --output=json`) and reads `Id`, `ActiveState`, `Result` and `NRestarts`
-//! for them (`systemctl show`). A unit that turns `failed` gives an error
+//! --output=json`) and reads `Id`, `ActiveState`, `Result`, `NRestarts` and
+//! `Type` for them (`systemctl show`). A unit that turns `failed` gives an error
 //! event in systemd's own words (`Failed with result '<result>'`); a unit
 //! whose restart counter climbs by the threshold inside the window gives a
 //! restart loop warning.
@@ -147,6 +147,8 @@ pub struct UnitInventory {
     timers: Arc<Mutex<Option<TimerLook>>>,
     /// Whether reading the timers keeps failing; `None` until known.
     unread: Arc<Mutex<Option<bool>>>,
+    /// The loaded services of `Type=oneshot`, as the last poll saw them.
+    oneshots: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl UnitInventory {
@@ -157,7 +159,20 @@ impl UnitInventory {
             max_age_ms,
             timers: Arc::default(),
             unread: Arc::default(),
+            oneshots: Arc::default(),
         }
+    }
+
+    /// Replace the oneshot services.
+    pub fn set_oneshots(&self, units: BTreeSet<String>) {
+        if let Ok(mut g) = self.oneshots.lock() {
+            *g = units;
+        }
+    }
+
+    /// Is this a service the last poll saw as `Type=oneshot`?
+    pub fn is_oneshot(&self, unit: &str) -> bool {
+        self.oneshots.lock().is_ok_and(|g| g.contains(unit))
     }
 
     /// Replace the timers (a look made at `at_ms`).
@@ -285,6 +300,15 @@ pub fn parse_show(text: &str) -> Vec<UnitState> {
         }
     }
     out
+}
+
+/// The units `systemctl show -p Id,...,Type` gives as `Type=oneshot`.
+pub fn parse_oneshots(text: &str) -> BTreeSet<String> {
+    text.split("\n\n")
+        .filter(|b| b.lines().any(|l| l == "Type=oneshot"))
+        .filter_map(|b| b.lines().find_map(|l| l.strip_prefix("Id=")))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What the poller remembers between polls.
@@ -475,17 +499,23 @@ impl Systemd {
             .filter(|u| u.ends_with(".service"))
             .collect();
         let mut states = Vec::new();
+        let mut oneshots = BTreeSet::new();
         for chunk in units.chunks(100) {
             let mut argv = vec![
                 self.systemctl.clone(),
                 "show".into(),
                 "--no-pager".into(),
-                "--property=Id,ActiveState,Result,NRestarts".into(),
+                "--property=Id,ActiveState,Result,NRestarts,Type".into(),
                 "--".into(),
             ];
             argv.extend(chunk.iter().cloned());
             let o = run_cmd(&argv, CALL_TIMEOUT)?;
-            states.extend(parse_show(&String::from_utf8_lossy(&o.stdout)));
+            let text = String::from_utf8_lossy(&o.stdout);
+            states.extend(parse_show(&text));
+            oneshots.extend(parse_oneshots(&text));
+        }
+        if let Some(inv) = &self.inventory {
+            inv.set_oneshots(oneshots);
         }
         Ok(states)
     }
