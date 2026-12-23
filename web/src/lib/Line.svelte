@@ -22,7 +22,7 @@
     if (l.state === 'ok') add('state', 'All quiet.', 'h-health');
     // "needs": no words here; what needs a look is listed under Notifications (FT-541 audit 2)
     else if (l.state === 'stale') add('state', 'Readings are old.', 'h-health');
-    else add('state', 'No readings yet.', 'h-health');
+    else if (l.state === 'unknown') add('state', 'No readings yet.', 'h-health');
 
     // the machines, only when the server said so
     if (l.arcadeNeeds) add('arcade', 'ARCADE needs a look.', 'h-health');
@@ -112,10 +112,6 @@
 
   a:hover {
     text-decoration-color: var(--live);
-  }
-
-  .line[data-light='needs'] a[data-phrase='state'] {
-    color: var(--needs);
   }
 
   .line[data-light='stale'] a[data-phrase='state'],

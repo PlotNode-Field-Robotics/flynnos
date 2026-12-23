@@ -336,7 +336,9 @@
           {/each}
         </ul>
         {#if health.devices.off > 0}
-          <p class="hint">{health.devices.off} more switched off.</p>
+          <p class="hint">
+            {health.devices.off === 1 ? '1 switched-off watch is' : `${health.devices.off} switched-off watches are`} not shown.
+          </p>
         {/if}
       {/if}
     </section>

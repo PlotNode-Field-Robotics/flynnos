@@ -472,19 +472,17 @@ pub fn arcade_json(snap: &Value, now_ms: i64) -> Value {
     })
 }
 
-/// Every watched device, worst first, as the Up board has them.
+/// Every watched device that is switched on, worst first, as the Up board has
+/// them. A switched-off watch (the shipped examples are) is only counted in
+/// `off`: Home must not draw it as a device that is off (FT-1670).
 pub fn devices_json(board: &Board, now_ms: i64) -> Value {
     let mut all = board.snapshot();
-    all.sort_by(|a, b| {
-        (a.state == State::Off, a.state, &a.name).cmp(&(b.state == State::Off, b.state, &b.name))
-    });
-    let checked = all.iter().filter(|s| s.state != State::Off).count();
-    let off = all.len() - checked;
-    let worst = all
-        .iter()
-        .map(|s| s.state)
-        .filter(|s| *s != State::Off)
-        .min();
+    let total = all.len();
+    all.retain(|s| s.state != State::Off);
+    all.sort_by(|a, b| (a.state, &a.name).cmp(&(b.state, &b.name)));
+    let checked = all.len();
+    let off = total - checked;
+    let worst = all.first().map(|s| s.state);
     let targets: Vec<Value> = all
         .iter()
         .map(|s| {
@@ -982,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn devices_are_worst_first_off_last_and_only_the_strips_fields_go_out() {
+    fn devices_are_worst_first_off_left_out_and_only_the_strips_fields_go_out() {
         let b = Board::new();
         assert_eq!(devices_json(&b, 10_000)["targets"], json!([]));
         b.publish(vec![
@@ -998,7 +996,7 @@ mod tests {
             .iter()
             .map(|t| t["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["d", "s", "a", "o"]);
+        assert_eq!(ids, ["d", "s", "a"]);
         assert_eq!(d["worst"], "down");
         assert_eq!(d["checked"], 3);
         assert_eq!(d["off"], 1);

@@ -65,6 +65,7 @@ level = "warn"
 
 fn env(t: &Tmp, machine: &str) -> Env {
     Env {
+        restart: |_| Ok(()),
         master: t.path("flynnos.toml"),
         state_dir: t.path("state"),
         targets: Targets {
@@ -603,6 +604,94 @@ fn keep_too_late_reverts() {
     assert!(read(&e.targets.flynnosd).contains("info"));
 }
 
+thread_local! {
+    static RESTARTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn a_try_that_reverts_restarts_the_service_on_the_old_files() {
+    let (_t, mut e) = two_generations();
+    e.restart = |unit| {
+        RESTARTED.with_borrow_mut(|r| r.push(unit.to_string()));
+        Ok(())
+    };
+    let mut o = opts(200);
+    o.try_secs = Some(120);
+    apply::apply(&e, &o).unwrap();
+    assert_eq!(apply::revert_due(&e, 300).unwrap(), None);
+    assert!(
+        RESTARTED.take().is_empty(),
+        "an apply or a wait restarts nothing"
+    );
+    assert_eq!(apply::revert_due(&e, 320).unwrap(), Some(3));
+    assert_eq!(RESTARTED.take(), ["flynnosd.service"]);
+
+    // a restart that fails is said, and does not leave the try waiting
+    e.restart = |_| Err("synthetic".into());
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"debug\"")).unwrap();
+    let mut o = opts(400);
+    o.try_secs = Some(120);
+    apply::apply(&e, &o).unwrap();
+    let err = apply::revert_now(&e, 410).unwrap_err().to_string();
+    assert!(err.contains("did not restart: synthetic"), "{err}");
+    assert!(read(&e.targets.flynnosd).contains("info"));
+    assert!(Store::new(&e.state_dir).pending().is_none());
+}
+
+/// The real hook, through the CLI, with a stand-in `systemctl` on PATH.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_try_with_restart_restarts_again_when_it_goes_back() {
+    let t = Tmp::new();
+    let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bin");
+    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
+    let log = t.path("systemctl.log");
+    let run = |args: &[&str], failed: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_flynnos"))
+            .args(args)
+            .arg("--config")
+            .arg(t.path("flynnos.toml"))
+            .arg("--state-dir")
+            .arg(t.path("state"))
+            .arg("--flynnosd-target")
+            .arg(t.path("out/flynnosd.toml"))
+            .args(["--machine", "arcade"])
+            .env("PATH", &path)
+            .env("FAKE_SYSTEMCTL_LOG", &log)
+            .env("FAKE_SYSTEMCTL_FAILED", failed)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    std::fs::write(t.path("flynnos.toml"), BASE).unwrap();
+    run(&["apply", "--yes"], "");
+    let trial = BASE.replace("\"info\"", "\"debug\"");
+    for (failed, back) in [
+        (
+            "",
+            "try-restart flynnosd.service\nis-active --quiet flynnosd.service\n",
+        ),
+        (
+            "1",
+            "reset-failed flynnosd.service\nrestart flynnosd.service\n",
+        ),
+    ] {
+        std::fs::write(t.path("flynnos.toml"), &trial).unwrap();
+        run(&["apply", "--yes", "--try", "600", "--restart"], "");
+        assert_eq!(read(&log), "try-restart flynnosd.service\n");
+        std::fs::remove_file(&log).unwrap();
+        run(&["revert-now"], failed);
+        assert_eq!(
+            read(&log),
+            format!(
+                "show -p LoadState --value flynnosd.service\nis-failed --quiet flynnosd.service\n{back}"
+            )
+        );
+        std::fs::remove_file(&log).unwrap();
+    }
+}
+
 // ---- migrate ----
 
 const OLD_FLYNNOSD: &str = r#"
@@ -648,6 +737,7 @@ fn migrate_builds_a_file_that_resolves_to_the_same_files() {
     // and the first apply over the old files changes nothing
     let t = Tmp::new();
     let e = Env {
+        restart: |_| Ok(()),
         master: t.path("flynnos.toml"),
         state_dir: t.path("state"),
         targets: Targets {
@@ -893,6 +983,7 @@ fn migrate_carries_every_table_and_round_trips() {
     // and the first apply over the old file changes nothing
     let t = Tmp::new();
     let e = Env {
+        restart: |_| Ok(()),
         master: t.path("flynnos.toml"),
         state_dir: t.path("state"),
         targets: Targets {
