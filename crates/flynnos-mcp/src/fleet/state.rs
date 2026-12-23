@@ -276,6 +276,15 @@ impl State {
 
     /// Device ids that have an install started and not finished.
     pub fn pending_devices(&self) -> Vec<String> {
+        self.ids("installing-")
+    }
+
+    /// Device ids whose half-done install is set aside.
+    pub fn parked_devices(&self) -> Vec<String> {
+        self.ids("parked-")
+    }
+
+    fn ids(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
@@ -283,12 +292,113 @@ impl State {
             .filter_map(|e| {
                 e.file_name()
                     .to_str()
-                    .and_then(|n| n.strip_prefix("installing-"))
+                    .and_then(|n| n.strip_prefix(prefix))
                     .map(str::to_owned)
             })
             .collect();
         v.sort();
         v
+    }
+
+    /// A device that left the list in the middle of an install: its record is
+    /// set aside (`parked-<device>`) so that it blocks nobody, and comes back
+    /// if the device is listed again.
+    pub fn park_pending(&self, dev: &str) {
+        if let (Ok(a), Ok(b)) = (
+            self.dev_file("installing", dev),
+            self.dev_file("parked", dev),
+        ) {
+            let _ = std::fs::rename(a, b);
+        }
+    }
+
+    pub fn unpark_pending(&self, dev: &str) {
+        if let (Ok(a), Ok(b)) = (
+            self.dev_file("parked", dev),
+            self.dev_file("installing", dev),
+        ) {
+            let _ = std::fs::rename(a, b);
+        }
+    }
+
+    /// One more run in a row in which a download for this version did not go
+    /// through on this device. Returns the count.
+    pub fn note_net_fail(&self, dev: &str, v: Version) -> u32 {
+        let Ok(f) = self.dev_file("netfail", dev) else {
+            return 0;
+        };
+        let n = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| {
+                let (ver, n) = t.trim().split_once(' ')?;
+                (ver == v.to_string()).then(|| n.parse::<u32>().ok())?
+            })
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(f, format!("{v} {n}"));
+        n
+    }
+
+    pub fn clear_net_fail(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("netfail", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// The last Tentacle version a device was seen with.
+    pub fn had(&self, dev: &str) -> Option<Version> {
+        let f = self.dev_file("had", dev).ok()?;
+        Version::parse(std::fs::read_to_string(f).ok()?.trim())
+    }
+
+    pub fn note_had(&self, dev: &str, v: Version) {
+        if self.had(dev) != Some(v)
+            && let Ok(f) = self.dev_file("had", dev)
+        {
+            let _ = std::fs::write(f, v.to_string());
+        }
+    }
+
+    /// Since when a device has been behind the newest release: the time of
+    /// the first run that saw it, kept until it is seen current.
+    pub fn behind_since(&self, dev: &str, now_ms: i64) -> i64 {
+        let Ok(f) = self.dev_file("behind", dev) else {
+            return now_ms;
+        };
+        if let Some(t) = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            return t;
+        }
+        let _ = std::fs::write(f, now_ms.to_string());
+        now_ms
+    }
+
+    pub fn clear_behind(&self, dev: &str) {
+        if let Ok(f) = self.dev_file("behind", dev) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Was the ticket about this device being behind already filed for this
+    /// release line (`0.3`)?
+    pub fn behind_told(&self, dev: &str, line: &str) -> bool {
+        self.dev_file("behind-told", &format!("{dev}-{line}"))
+            .is_ok_and(|f| f.exists())
+    }
+
+    pub fn set_behind_told(&self, dev: &str, line: &str) {
+        if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{line}")) {
+            let _ = std::fs::write(f, "");
+        }
+    }
+
+    /// Is there a hold file for this one device (FT-1380)?
+    pub fn has_device_hold(&self, dev: &str) -> bool {
+        self.dev_file(MAC_HOLD, dev).is_ok_and(|f| {
+            !std::fs::symlink_metadata(f).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
     }
 
     /// The question an earlier updater asked Flynn about a device and a
