@@ -91,6 +91,17 @@ pub fn ident_in(default: &Option<Actor>, door: Door, ext: &rmcp::model::Extensio
 /// its front matter, and every file with its `sha256:` digest and size.
 /// `_meta` carries the FlynnOS digest, version and record, so a client can
 /// pin the version with `get @skill/<name>@<digest>`.
+/// `serverInfo.version`: the crate version and, in an ARCADE build (which sets
+/// `FLYNNOS_BUILD_SHA`), the commit as semver build metadata, so two releases
+/// can be told apart.
+fn server_version(sha: Option<&str>) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match sha.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        Some(sha) => format!("{version}+{sha}"),
+        None => version.into(),
+    }
+}
+
 fn to_skill(e: &crate::skills::SkillEntry) -> Skill {
     use crate::skills::skill_uri;
     let files = e
@@ -133,7 +144,7 @@ where
                 .build(),
         );
         info.server_info.name = "flynnos-mcp".into();
-        info.server_info.version = env!("CARGO_PKG_VERSION").into();
+        info.server_info.version = server_version(option_env!("FLYNNOS_BUILD_SHA"));
         info.instructions = Some(self.core.instructions());
         info
     }
@@ -508,5 +519,19 @@ where
             .iter()
             .find(|t| t.name == name)
             .map(|t| t.to_tool())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_version;
+
+    #[test]
+    fn server_version_names_the_commit_of_a_release_build() {
+        let v = env!("CARGO_PKG_VERSION");
+        assert_eq!(server_version(Some("abc1234")), format!("{v}+abc1234"));
+        assert_eq!(server_version(None), v);
+        assert_eq!(server_version(Some("")), v);
+        assert_eq!(server_version(Some("not a sha")), v);
     }
 }
