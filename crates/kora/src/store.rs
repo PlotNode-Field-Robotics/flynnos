@@ -367,6 +367,8 @@ impl Store {
                 }
             }
         }
+        // a row that started to ask for a person was received again
+        out.sort_by_key(|w| w.received_ms);
         out
     }
 

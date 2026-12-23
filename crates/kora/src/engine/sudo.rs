@@ -3,6 +3,10 @@
 //! Kora keeps one report per device and user for both, report only, and says
 //! it again only when the problem was really over ([`rows`]).
 //!
+//! Only lines sudo itself wrote count (the journal's `sudo` identifier).
+//! After [`MAX_USERS`] new names on a device in a day, the rest share one
+//! report that says so.
+//!
 //! The user and the program are read here, from the scrubbed line, into the
 //! fields the `sudo_denied` playbook asks for. The Tentacle does not set them,
 //! so only Kora makes this report.
@@ -14,8 +18,20 @@ use kora_core::logprefix;
 pub(super) const SUDO: &str = "sudo_denied";
 /// The two lines of one refusal come this close together.
 const SAME_REFUSAL_MS: i64 = 60 * 1000;
-/// Most programs named on one report.
+/// Most programs named on one report, before "and N more".
 const MAX_PROGRAMS: usize = 4;
+/// Most programs remembered for it.
+const MAX_SEEN_PROGRAMS: usize = 32;
+/// Most new names of a device with a report of their own, in a day.
+const MAX_USERS: usize = 5;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// The one report of all further names. No real name has this character.
+const MANY: &str = "*";
+/// The one command that is known to be harmless, and where it writes.
+const TEE: &str = "/usr/bin/tee";
+const CA_DIR: &str = "/usr/local/share/ca-certificates/";
+/// A longer line is not that command (it may have been cut).
+const MAX_HARMLESS_LINE: usize = 300;
 const PAM: &str = "pam_unix(sudo:auth): auth could not identify password for [";
 /// What sudo says when it refuses.
 const REFUSALS: &[&str] = &[
@@ -63,9 +79,34 @@ fn name_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
 }
 
-/// The refusal in a journal line that no container wrote.
+/// Is it exactly Caddy writing its own certificate authority: user `caddy`,
+/// as root, `tee` with one file directly in the certificate folder? Anything
+/// else, or a line that cannot be told, is not.
+fn caddy_trust(user: &str, line: &str) -> bool {
+    let Some((head, command)) = line.split_once(" ; COMMAND=") else {
+        return false;
+    };
+    let mut as_user = head.split(" ; ").filter(|s| s.starts_with("USER="));
+    let as_root = as_user.next() == Some("USER=root") && as_user.next().is_none();
+    let mut words = command.trim_end().split(' ');
+    let (Some(TEE), Some(file), None) = (words.next(), words.next(), words.next()) else {
+        return false;
+    };
+    let name_ok = file.strip_prefix(CA_DIR).is_some_and(|name| {
+        name.ends_with(".crt")
+            && name.len() > ".crt".len()
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.+".contains(&b))
+    });
+    user == "caddy" && line.len() <= MAX_HARMLESS_LINE && as_root && name_ok
+}
+
+/// The refusal in a journal line that sudo wrote, outside any container.
 pub(super) fn denial(e: &Event) -> Option<Denial> {
-    if e.source != Source::Journal || e.container.is_some() {
+    if e.source != Source::Journal || e.container.is_some() || e.field("identifier") != Some("sudo")
+    {
         return None;
     }
     let line = logprefix::strip(&e.message)
@@ -86,16 +127,13 @@ pub(super) fn denial(e: &Event) -> Option<Denial> {
         return None;
     }
     let command = rest.split_once("COMMAND=").map_or("", |(_, c)| c);
-    let mut words = command.split_whitespace();
-    let program = words.next().filter(|p| {
+    let program = command.split_whitespace().next().filter(|p| {
         p.starts_with('/')
             && p.len() <= 128
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b))
     });
-    let caddy_trust = user == "caddy"
-        && program.is_some_and(|p| p.ends_with("/tee"))
-        && words.any(|w| w.starts_with("/usr/local/share/ca-certificates/"));
+    let caddy_trust = caddy_trust(user, line);
     Some(Denial {
         user: user.to_string(),
         program: program.map(str::to_string),
@@ -110,13 +148,20 @@ fn service_user(user: &str) -> bool {
 
 /// The report's text.
 fn words(user: &str, programs: &[String], service: bool, caddy_trust: bool) -> String {
+    if user == MANY {
+        return format!(
+            "Many different names (more than {MAX_USERS} in a day) were refused admin rights (sudo) here: nothing ran. That is itself worth a look."
+        );
+    }
     let mut s = if programs.is_empty() {
         format!("{user} asked for admin rights (sudo) with no password it could give: nothing ran.")
     } else {
-        format!(
-            "{user} was refused admin rights (sudo): {} did not run.",
-            programs.join(", ")
-        )
+        let mut named = programs[..programs.len().min(MAX_PROGRAMS)].join(", ");
+        if let Some(newest) = programs.last().filter(|_| programs.len() > MAX_PROGRAMS) {
+            let more = programs.len() - MAX_PROGRAMS;
+            named = format!("{named} and {more} more (the newest: {newest})");
+        }
+        format!("{user} was refused admin rights (sudo): {named} did not run.")
     };
     if caddy_trust {
         s.push_str(
@@ -133,9 +178,37 @@ fn words(user: &str, programs: &[String], service: bool, caddy_trust: bool) -> S
 }
 
 impl Engine {
+    /// Would this be one new name too many on the device today?
+    fn too_many_names(&self, device: &str, user: &str, now_ms: i64) -> bool {
+        let prefix = format!("sudo:{device}:");
+        let own = format!("{prefix}{user}");
+        let many = format!("{prefix}{MANY}");
+        let mut today = 0usize;
+        for r in self.incidents.values() {
+            if r.fingerprint == own {
+                return false;
+            }
+            if r.fingerprint.starts_with(&prefix)
+                && r.fingerprint != many
+                && now_ms.saturating_sub(r.opened_ms) < DAY_MS
+            {
+                today += 1;
+            }
+        }
+        today >= MAX_USERS
+    }
+
     /// One refusal line: count it on the open report of its user, or make one.
-    pub(super) fn sudo_denied(&mut self, e: &Event, d: Denial, now_ms: i64) -> Outcome {
+    pub(super) fn sudo_denied(&mut self, e: &Event, mut d: Denial, now_ms: i64) -> Outcome {
         let mut out = Outcome::default();
+        if self.too_many_names(&e.device, &d.user, now_ms) {
+            d = Denial {
+                user: MANY.to_string(),
+                program: None,
+                caddy_trust: false,
+                terminal: true,
+            };
+        }
         let fingerprint = format!("sudo:{}:{}", e.device, d.user);
         let key = format!("{SUDO}|0|{}|{}", e.device, d.user);
         let service = service_user(&d.user) && !d.terminal;
@@ -191,7 +264,11 @@ impl Engine {
         rec.last_ms = rec.last_ms.max(e.time_ms);
         rec.count = rec.count.saturating_add(1);
         rec.urgency = rec.urgency.max(urgency);
-        rec.title = format!("{}: {} was refused admin rights", e.device, d.user);
+        rec.title = if d.user == MANY {
+            format!("{}: many names were refused admin rights", e.device)
+        } else {
+            format!("{}: {} was refused admin rights", e.device, d.user)
+        };
         if rec.events.iter().all(|x| x.fingerprint != e.fingerprint)
             && rec.events.len() < EVIDENCE_LINES
         {
@@ -209,10 +286,10 @@ impl Engine {
         self.dirty.insert(id.clone());
 
         let mut programs = row.as_ref().map(|r| r.programs.clone()).unwrap_or_default();
-        let new_program = d
-            .program
-            .clone()
-            .filter(|p| !programs.contains(p) && programs.len() < MAX_PROGRAMS);
+        let new_program = d.program.clone().filter(|p| !programs.contains(p));
+        if new_program.is_some() && programs.len() >= MAX_SEEN_PROGRAMS {
+            programs.remove(MAX_PROGRAMS);
+        }
         programs.extend(new_program.clone());
         // harmless only while every command seen was Caddy's certificate one
         let was_caddy = row.as_ref().is_some_and(|r| r.caddy_trust);
@@ -284,5 +361,50 @@ impl Engine {
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caddy_trust;
+
+    const HEAD: &str = "caddy : user NOT in sudoers ; PWD=<secret> ; USER=root ; COMMAND=";
+    const FILE: &str = "/usr/local/share/ca-certificates/Example_CA.crt";
+
+    #[test]
+    fn only_the_exact_command_is_called_harmless() {
+        let good = format!("{HEAD}/usr/bin/tee {FILE}");
+        assert!(caddy_trust("caddy", &good));
+        assert!(!caddy_trust("www-data", &good));
+        let dir = "/usr/local/share/ca-certificates";
+        for command in [
+            "/usr/bin/tee".to_string(),
+            format!("/tmp/tee {FILE}"),
+            format!("/usr/bin/tee {FILE} /etc/passwd"),
+            format!("/usr/bin/tee /etc/passwd {FILE}"),
+            format!("/usr/bin/tee -a {FILE}"),
+            format!("/usr/bin/tee {dir}/../../../etc/x.crt"),
+            format!("/usr/bin/tee {dir}/sub/x.crt"),
+            format!("/usr/bin/tee {dir}/x.sh"),
+            format!("/usr/bin/tee {dir}/.crt"),
+            format!("/usr/bin/tee {dir}/x.crt;id"),
+            format!("/usr/bin/tee {dir}/$(id).crt"),
+            format!("/usr/bin/tee {dir}/<high_entropy>"),
+            // the scrubber took the name out: it cannot be told
+            format!("/usr/bin/tee {dir}/<secret>.crt"),
+            format!("/usr/bin/tee {dir}/{}.crt", "a".repeat(300)),
+        ] {
+            assert!(
+                !caddy_trust("caddy", &format!("{HEAD}{command}")),
+                "{command}"
+            );
+        }
+        for line in [
+            good.replace("USER=root", "USER=postgres"),
+            good.replace("USER=root", "USER=root ; USER=other"),
+            good.replace(" ; USER=root", ""),
+        ] {
+            assert!(!caddy_trust("caddy", &line), "{line}");
+        }
     }
 }

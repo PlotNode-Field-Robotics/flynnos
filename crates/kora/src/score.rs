@@ -129,9 +129,13 @@ pub fn groups(eng: &Engine) -> (Vec<Group<'_>>, Pairing) {
         if w.origin != Origin::Tentacle {
             continue;
         }
-        let free = by_key
-            .get(&pair_key(w))
-            .and_then(|v| v.iter().copied().find(|gi| !gs[*gi].2));
+        // a device's request for a person is never hidden behind a plan of
+        // Kora's that makes none
+        let free = by_key.get(&pair_key(w)).and_then(|v| {
+            v.iter()
+                .copied()
+                .find(|gi| !gs[*gi].2 && (gs[*gi].1.head.plan.escalated || !w.plan.escalated))
+        });
         match free {
             Some(gi) => {
                 gs[gi].1.ids.push(w.plan.id.as_str());

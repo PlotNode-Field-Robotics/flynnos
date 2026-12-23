@@ -725,6 +725,13 @@ impl Engine {
         }
     }
 
+    /// Drop a would-have from memory, as the cap on recent ones does. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn forget_would_have(&mut self, id: &str) {
+        self.would_haves.retain(|w| w.plan.id != id);
+    }
+
     /// Set the mode of every would-have in memory. For tests: no playbook
     /// the starter pack ships runs in `enforce` or `ask`.
     #[doc(hidden)]

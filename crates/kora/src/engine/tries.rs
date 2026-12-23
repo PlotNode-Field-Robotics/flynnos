@@ -5,18 +5,22 @@
 //! the line said), saved with her state, and hands it to the planner.
 //!
 //! Only for a playbook that would change something (a record has nothing to
-//! try twice). In warn mode nothing is run, so there is no result to count:
-//! a try is a problem that **came back**, after the playbook's cooldown with
-//! nothing seen of it, or after its check said it was gone. Lines that keep
-//! coming are one try. Past `max_tries` the planner escalates once (asks for
-//! a person) and then stays quiet. The count starts over after
-//! [`PROBLEM_QUIET_MS`] with nothing seen, when the problem is over.
+//! try twice). In warn mode nothing is run, so there is no result to count. A
+//! try is counted when the playbook's cooldown since the **last counted try**
+//! has passed and the problem is still seen, or when it returns after its
+//! check said it was gone. A line inside the cooldown moves nothing, so a
+//! fault that goes on reaches `max_tries`: the planner then escalates once
+//! (asks for a person) and stays quiet. The count starts over after
+//! [`PROBLEM_QUIET_MS`] with nothing seen, when the problem is over. If the
+//! unit's row is gone while the problem goes on, the same try is planned
+//! again, so there is a row.
 //!
 //! Action mode: a try will be counted by what its remedy did. That result
 //! belongs in [`Engine::note_tries`]; today only warn-mode playbooks of real
 //! devices are counted here.
 
 use super::problems::{UNIT_PLAYBOOKS, unit_key};
+use super::rows::row_key;
 use super::*;
 use kora_core::planner::{PlanOutcome, Track, plan_key};
 use kora_core::playbook::Playbook;
@@ -24,7 +28,7 @@ use kora_core::playbook::Playbook;
 /// Most problems counted; the one unseen longest goes first.
 const MAX_TRIES: usize = 2000;
 /// Verbs that change nothing.
-const RECORD_VERBS: &[&str] = &["record", "alert", "ticket", "verify"];
+const RECORD_VERBS: &[&str] = &["record", "alert", "ticket", "verify", "run_maintenance"];
 
 /// What Kora counted for one problem.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -32,12 +36,18 @@ pub(super) struct Tries {
     /// The planner's count: plans made, the escalation one of them.
     #[serde(default)]
     tries: u32,
+    /// When the last try was counted.
+    #[serde(default)]
+    tried_ms: i64,
     /// When a line of it was last seen.
     #[serde(default)]
     seen_ms: i64,
     /// Its check said it was gone: the next line is a return.
     #[serde(default)]
     recovered: bool,
+    /// The planner's key, which a unit of another scope can share.
+    #[serde(default)]
+    track: String,
 }
 
 /// One playbook's problem, for one event.
@@ -47,6 +57,8 @@ pub(super) struct Counted {
     name: String,
     /// The planner's key for it ([`kora_core::planner`]'s own format).
     track: String,
+    /// The key of its unit's row, where it has one.
+    row: Option<String>,
 }
 
 fn changes_something(pb: &Playbook) -> bool {
@@ -80,14 +92,23 @@ impl Engine {
             .filter(|p| matching.contains(&p.id) && p.mode == Mode::Warn && changes_something(p))
             .map(|p| {
                 let key = plan_key(p, e);
-                let what = unit
+                let unit = unit
                     .clone()
-                    .filter(|_| UNIT_PLAYBOOKS.contains(&p.id.as_str()))
-                    .unwrap_or_else(|| format!("{}|{key}", e.device));
+                    .filter(|_| UNIT_PLAYBOOKS.contains(&p.id.as_str()));
+                let row = unit
+                    .as_ref()
+                    .filter(|_| !self.tickets_live)
+                    .map(|u| row_key(&p.id, false, u));
+                let scope = e.field("unit_scope").filter(|s| *s != "system");
+                let what = unit.unwrap_or_else(|| match scope {
+                    Some(s) => format!("{}|{s}|{key}", e.device),
+                    None => format!("{}|{key}", e.device),
+                });
                 let c = Counted {
                     playbook: p.id.clone(),
                     name: format!("{}|{what}", p.id),
                     track: format!("{}|{}|{key}", p.id, e.device),
+                    row,
                 };
                 (c, p.cooldown.ms())
             })
@@ -99,26 +120,32 @@ impl Engine {
         let mut changed = false;
         for (c, cooldown) in &counted {
             let Some(t) = self.tries.get(&c.name) else {
-                // a count the planner holds from before this version stands
+                // a user's unit and the system's of one name share the
+                // planner's key: neither takes the other's count. A count
+                // from before this version, which nobody claims, stands.
+                if self.tries.values().any(|o| o.track == c.track) {
+                    changed |= state.tracks.remove(&c.track).is_some();
+                }
                 continue;
             };
-            let unseen = now_ms.saturating_sub(t.seen_ms);
-            if unseen > PROBLEM_QUIET_MS {
+            if now_ms.saturating_sub(t.seen_ms) > PROBLEM_QUIET_MS {
                 changed |= state.tracks.remove(&c.track).is_some();
                 self.tries.remove(&c.name);
                 continue;
             }
+            let row_gone = t.tries > 0
+                && c.row
+                    .as_deref()
+                    .is_some_and(|k| self.open_row(k, None, now_ms).is_none());
             // the planner plans again once `last_ms` is a cooldown old
-            let last_ms = if t.recovered {
+            let last_ms = if t.recovered || row_gone {
                 now_ms.saturating_sub(*cooldown)
-            } else if unseen >= *cooldown {
-                t.seen_ms
             } else {
-                now_ms
+                t.tried_ms
             };
             let track = Track {
                 last_ms,
-                tries: t.tries,
+                tries: t.tries.saturating_sub(u32::from(row_gone)),
             };
             changed |= state.tracks.insert(c.track.clone(), track) != Some(track);
         }
@@ -132,7 +159,7 @@ impl Engine {
     /// After planning: keep the counts, and say them on the plans.
     pub(super) fn note_tries(&mut self, counted: &[Counted], out: &mut PlanOutcome, now_ms: i64) {
         for c in counted {
-            let tries = self.planner.state().tracks.get(&c.track).map(|t| t.tries);
+            let track = self.planner.state().tracks.get(&c.track).copied();
             let plan = out.plans.iter_mut().find(|p| p.playbook == c.playbook);
             let gone = plan.as_ref().is_some_and(|p| {
                 p.preconditions
@@ -159,15 +186,18 @@ impl Engine {
                 // planned work explains it: not a sighting
                 continue;
             }
-            let Some(tries) = tries.filter(|t| *t > 0) else {
+            let Some(track) = track.filter(|t| t.tries > 0) else {
                 continue;
             };
             self.tries.insert(
                 c.name.clone(),
                 Tries {
-                    tries,
+                    tries: track.tries,
+                    // the planner moves it only when it makes a plan
+                    tried_ms: track.last_ms,
                     seen_ms: now_ms,
                     recovered: false,
+                    track: c.track.clone(),
                 },
             );
         }
@@ -191,14 +221,14 @@ fn say_tries(p: &mut WouldHave) {
     if p.escalated {
         let times = if before == 1 { "try" } else { "tries" };
         p.explain = format!(
-            "{} It is back after {before} {times}: a person needs to look, the same fix is not planned again.",
+            "{} It is still happening after {before} {times}: a person needs to look, the same fix is not planned again.",
             p.explain
         );
         p.notes.retain(|n| !n.ends_with("; escalating"));
         p.notes.push(format!(
-            "came back after {before} counted {times}; asks for a person (warn mode: nothing was run)"
+            "still happening after {before} counted {times}; asks for a person (warn mode: nothing was run)"
         ));
     } else if p.attempt > 1 {
-        p.explain = format!("{} It came back: try {}.", p.explain, p.attempt);
+        p.explain = format!("{} It happened again: try {}.", p.explain, p.attempt);
     }
 }
