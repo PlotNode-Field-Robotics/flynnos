@@ -427,6 +427,11 @@ pub struct Heartbeat {
     /// nothing about its units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<crate::reality::UnitReport>,
+    /// What is active on the device, every few minutes (FT-1374). Absent
+    /// from an old Tentacle, and between reports: Kora judges only what a
+    /// report says. An old server ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::expect::StateReport>,
 }
 
 impl Heartbeat {

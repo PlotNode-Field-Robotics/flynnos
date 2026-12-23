@@ -167,6 +167,11 @@ fn commands(text: &str) -> Option<Vec<Simple>> {
             '&' if chars.peek() == Some(&'>') => l.redirect(&mut chars),
             '&' => {
                 let and = chars.next_if_eq(&'&').is_some();
+                l.end_word();
+                // `>f && x`: whether x runs hangs on a redirection alone
+                if and && l.words.is_empty() {
+                    return None;
+                }
                 l.end_command()?;
                 if and {
                     if let Some(c) = l.commands.last_mut() {
@@ -540,6 +545,7 @@ mod tests {
             "if false; then systemctl restart alpha; fi",
             "(systemctl restart alpha)",
             "true || systemctl restart alpha",
+            "true; >f && systemctl restart alpha",
             "true ||\n systemctl restart alpha",
             "true || # so\n\n systemctl restart alpha",
             "grep -q k f && systemctl restart alpha",

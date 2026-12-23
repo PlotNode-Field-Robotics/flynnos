@@ -449,6 +449,7 @@ fn batches_pass_koras_real_ingest_checks() {
         held: 0,
         collectors: Default::default(),
         units: None,
+        state: None,
     });
     let sp = spool_with(2);
     let mut ev = Vec::new();
@@ -506,6 +507,7 @@ fn batches_match_koras_ingest_shape() {
         held: 0,
         collectors: Default::default(),
         units: None,
+        state: None,
     });
     let sp = spool_with(2);
     let mut ev = Vec::new();
@@ -774,6 +776,7 @@ fn batches_respect_koras_caps() {
             held: 0,
             collectors: Default::default(),
             units: None,
+            state: None,
         });
     }
     let empty = std::sync::Mutex::new(Spool::in_memory(1 << 20));
@@ -1289,6 +1292,7 @@ fn hb(seq: u64) -> kora_core::Heartbeat {
         held: 0,
         collectors: Default::default(),
         units: None,
+        state: None,
     }
 }
 
@@ -1382,6 +1386,27 @@ fn heartbeats_survive_a_413() {
     let seqs: Vec<u64> = b.heartbeats.iter().map(|h| h.seq).collect();
     assert_eq!(seqs, vec![1, 2, 3]);
     assert!(p.heartbeats.lock().unwrap().is_empty());
+}
+
+/// FT-1374: only the newest state report waits in the queue.
+#[test]
+fn an_older_state_report_is_dropped_from_the_queue() {
+    let (p, _) = pusher(Vec::new());
+    for seq in 1..=16 {
+        let mut h = hb(seq);
+        // every other heartbeat carries one
+        h.state = (seq % 2 == 1).then(Default::default);
+        p.heartbeat(h);
+    }
+    let with: Vec<u64> = p
+        .heartbeats
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| h.state.is_some())
+        .map(|h| h.seq)
+        .collect();
+    assert_eq!(with, vec![15]);
 }
 
 /// Heartbeats taken for a batch come back when it cannot be sealed.
@@ -1905,6 +1930,15 @@ fn poll_with_a_failing_checkupdates_reports_the_db_age() {
 fn pikvm_example_keeps_packages_off() {
     let c = Config::load(&dist("pikvm/tentacle.pikvm.toml")).unwrap();
     assert!(!c.collectors.packages.enabled);
+}
+
+#[test]
+fn the_expected_example_map_is_a_good_one() {
+    use kora_core::incident::{DependencyMap, Expect};
+    let text = std::fs::read_to_string(dist("expected.map.toml")).unwrap();
+    let list = DependencyMap::parse(&text).unwrap().expected();
+    assert_eq!(list.len(), 5);
+    assert_eq!(list.iter().filter(|x| x.expect == Expect::Off).count(), 1);
 }
 
 #[test]

@@ -377,7 +377,8 @@ collector_cfg!(
     /// Docker events over the unix socket. Off by default: membership of
     /// the `docker` group is root-equivalent. To turn it on, point
     /// `socket` at a read-only Docker socket proxy that allows only
-    /// `GET /events` (and give the Tentacle access to that socket only),
+    /// `GET /events` and `GET /containers/json` (and give the Tentacle access to
+    /// that socket only),
     /// rather than adding the Tentacle to the `docker` group.
     DockerCfg (on: false) {
         /// The socket.

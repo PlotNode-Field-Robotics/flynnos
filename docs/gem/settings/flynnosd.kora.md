@@ -229,6 +229,8 @@ Value: absolute path, optional; a folder of dependency maps, one <device id>.tom
 
 A folder of dependency maps, one `<device id>.toml` per device (for example `DV-13.toml`), that tell Kora which drive feeds which mount and which service, so follow-on errors join the cause's incident. Without it each problem stands alone.
 
+A node with a `unit=`, `container=` or `mount=` match may also say `expect = "running"` (Kora records `expected_missing` when it has not been running for 10 minutes, and changes nothing) or `expect = "off"` (off on purpose, never reported), with an optional one-line `why`. Any other value refuses that whole map, and the log says why.
+
 ```toml
 [kora]
 maps_dir = "/etc/flynnos/kora-maps"

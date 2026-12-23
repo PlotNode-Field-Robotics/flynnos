@@ -431,6 +431,8 @@ impl Engine {
             self.keep_would_have(StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
                 on_row: false,
+                on_row_of: None,
+                seen: None,
                 job_notes: Vec::new(),
                 origin: Origin::Kora,
                 received_ms: now_ms,

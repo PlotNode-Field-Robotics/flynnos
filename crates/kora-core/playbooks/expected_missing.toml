@@ -1,0 +1,15 @@
+# Playbook: expected_missing (FT-1374). Something the device's map says should
+# be running (a node with expect = "running") was missing or not active in
+# every state report for 10 minutes. Kora makes this event herself from the
+# Tentacle's reports; `expected` is taken off every event a device sends.
+# Record only: a person looks, Kora changes nothing and starts nothing.
+[playbook.expected_missing]
+match     = { source = "app", fields = { expected = "missing" } }
+severity  = "normal"
+incident  = "group by item for 1d"
+explain   = "Should be running and is not: {item}. {message}"
+remedy    = ["record:expected_missing"]
+expect    = "a person looks; Kora changes nothing"
+cooldown  = "1m"
+max_tries = 1
+mode      = "warn"

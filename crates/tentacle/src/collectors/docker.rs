@@ -11,10 +11,12 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use kora_core::expect::ContainerState;
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 
 use super::{Collector, Sink, StopFlush, cut};
+use crate::state_report::StateInventory;
 
 /// The container actions reported.
 pub const ACTIONS: &[&str] = &[
@@ -319,6 +321,93 @@ impl Lines {
     }
 }
 
+/// How often the container list is read for the state report.
+const LIST_EVERY_MS: i64 = 60_000;
+/// Longest one read of the container list may take.
+const LIST_LIMIT: Duration = Duration::from_secs(5);
+/// Longest reply read.
+const LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The list request: every container, running or not.
+pub const LIST_REQUEST: &str = "GET /containers/json?all=1 HTTP/1.0\r\nHost: docker\r\nUser-Agent: tentacle\r\nAccept: application/json\r\n\r\n";
+
+/// One row of the list. Only these three are ever read: labels, the command,
+/// the image and the rest are dropped by the parser.
+#[derive(Deserialize)]
+struct Listed {
+    #[serde(rename = "Names", default)]
+    names: Vec<String>,
+    #[serde(rename = "State", default)]
+    state: String,
+    #[serde(rename = "Status", default)]
+    status: String,
+}
+
+/// The containers in a `/containers/json` body; `None` when it is not one.
+pub fn parse_containers(body: &[u8]) -> Option<Vec<ContainerState>> {
+    let rows: Vec<Listed> = serde_json::from_slice(body).ok()?;
+    Some(
+        rows.into_iter()
+            .filter_map(|r| {
+                // the container's own name has one slash; a link alias more
+                let name = r
+                    .names
+                    .iter()
+                    .filter_map(|n| n.strip_prefix('/'))
+                    .find(|n| !n.contains('/'))?;
+                let health = if r.status.contains("(healthy)") {
+                    "healthy"
+                } else if r.status.contains("(unhealthy)") {
+                    "unhealthy"
+                } else if r.status.contains("(health: starting)") {
+                    "starting"
+                } else {
+                    ""
+                };
+                let state = match r.state.as_str() {
+                    s @ ("created" | "running" | "paused" | "restarting" | "removing"
+                    | "exited" | "dead") => s,
+                    _ => "other",
+                };
+                Some(ContainerState {
+                    name: cut(name, 128).to_string(),
+                    state: state.to_string(),
+                    health: health.to_string(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Ask Docker for every container; `None` when it could not be read.
+#[cfg(unix)]
+pub fn list_containers(socket: &str) -> Option<Vec<ContainerState>> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(socket).ok()?;
+    s.set_read_timeout(Some(LIST_LIMIT)).ok()?;
+    s.set_write_timeout(Some(LIST_LIMIT)).ok()?;
+    s.write_all(LIST_REQUEST.as_bytes()).ok()?;
+    let started = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if started.elapsed() >= LIST_LIMIT || buf.len() > LIST_MAX_BYTES {
+            return None;
+        }
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
+    let i = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = parse_head(&buf[..i]).ok()?;
+    if head.status != 200 || head.chunked {
+        return None;
+    }
+    parse_containers(&buf[i + 4..])
+}
+
 /// What the collector shares with the agent, which takes what is held when
 /// it stops.
 #[derive(Default)]
@@ -355,6 +444,9 @@ impl Shared {
 pub struct Docker {
     socket: String,
     shared: Arc<Shared>,
+    /// Where the container list goes for the state report (FT-1374).
+    inventory: Option<StateInventory>,
+    listed_ms: i64,
 }
 
 impl Docker {
@@ -363,7 +455,28 @@ impl Docker {
         Docker {
             socket,
             shared: Arc::default(),
+            inventory: None,
+            listed_ms: 0,
         }
+    }
+
+    /// Also read the container list every minute, into `inventory`.
+    #[must_use]
+    pub fn with_inventory(mut self, inventory: StateInventory) -> Docker {
+        self.inventory = Some(inventory);
+        self
+    }
+
+    #[cfg(unix)]
+    fn look_at_containers(&mut self, now_ms: i64) {
+        let Some(inv) = &self.inventory else {
+            return;
+        };
+        if (0..LIST_EVERY_MS).contains(&(now_ms - self.listed_ms)) {
+            return;
+        }
+        self.listed_ms = now_ms;
+        inv.set_containers(list_containers(&self.socket), now_ms);
     }
 }
 
@@ -467,6 +580,7 @@ impl Docker {
                 }
             });
             let now = crate::util::now_ms();
+            self.look_at_containers(now);
             let mut out = Vec::new();
             {
                 let mut stops = self.shared.filter();

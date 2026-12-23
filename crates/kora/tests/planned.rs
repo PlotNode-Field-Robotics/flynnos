@@ -126,6 +126,7 @@ fn hb(
         held: 0,
         collectors: BTreeMap::new(),
         units,
+        state: None,
     }
 }
 

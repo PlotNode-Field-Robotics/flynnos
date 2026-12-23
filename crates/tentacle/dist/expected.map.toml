@@ -1,0 +1,32 @@
+# Example of a map that also says what should be running (FT-1374). Kora reads
+# it from its maps folder as <device id>.toml. Every name here is made up.
+#
+# A node with a unit=, container= or mount= match may say:
+#   expect = "running"  Kora records it (and changes nothing) when it is
+#                       missing or not active in every report for 10 minutes;
+#   expect = "off"      it is off on purpose and is never reported.
+# No expect: the node is topology only. A unit with no suffix is a .service;
+# for a one-shot service list its timer. `why` is one line for people.
+
+[node.data_disk]
+kind   = "mount"
+match  = ["mount=/mnt/example-data"]
+feeds  = ["web"]
+expect = "running"
+
+[node.web]
+kind   = "service"
+match  = ["unit=example-web.service", "container=example-proxy"]
+expect = "running"
+why    = "the example site"
+
+[node.nightly]
+kind   = "service"
+match  = ["unit=example-backup.timer"]
+expect = "running"
+
+[node.old]
+kind   = "service"
+match  = ["unit=example-old.service"]
+expect = "off"
+why    = "replaced by example-web"

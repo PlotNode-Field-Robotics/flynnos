@@ -111,7 +111,7 @@ restart_window_s = 600
 [collectors.docker]
 # Off by default. The docker group is root-equivalent, so never add the
 # tentacle user to it. To collect Docker events, run a read-only socket
-# proxy that allows only GET /events, give the tentacle user access to the
+# proxy that allows only GET /events and GET /containers/json, give the tentacle user access to the
 # proxy's socket alone, and point `socket` at it.
 enabled = false
 socket = "/run/docker-events-proxy.sock"

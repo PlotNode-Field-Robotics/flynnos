@@ -15,11 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kora_core::planner::Units;
+use kora_core::reality::MAX_UNITS;
 
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 
 use super::Poll;
+use crate::state_report::{StateInventory, UnitsSeen};
 use crate::util::run_cmd;
 
 /// A list of units and when it was made, unix ms.
@@ -250,6 +252,8 @@ pub struct UnitState {
 #[derive(Deserialize)]
 struct ListedUnit {
     unit: String,
+    #[serde(default)]
+    active: String,
 }
 
 /// Parse `systemctl list-units --output=json`: the unit names.
@@ -261,6 +265,46 @@ pub fn parse_list(json: &[u8]) -> Result<Vec<String>, String> {
         .map(|u| u.unit)
         .filter(|u| crate::collectors::systemd::unit_name_ok(u))
         .collect())
+}
+
+/// The services, sockets and timers that `list-units --output=json` shows
+/// as active.
+pub fn parse_active(json: &[u8]) -> BTreeSet<String> {
+    let units: Vec<ListedUnit> = serde_json::from_slice(json).unwrap_or_default();
+    units
+        .into_iter()
+        .filter(|u| matches!(u.active.as_str(), "active" | "reloading") && watched(&u.unit))
+        .map(|u| u.unit)
+        .collect()
+}
+
+fn watched(unit: &str) -> bool {
+    [".service", ".socket", ".timer"]
+        .iter()
+        .any(|s| unit.ends_with(s))
+}
+
+/// Every name of each block of `systemctl show -p Id,Names,...` that `keep`
+/// takes: a unit is also asked for by its other names (`sshd.service`).
+pub fn names_where(text: &str, keep: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    text.split("\n\n")
+        .filter(|b| b.lines().any(&keep))
+        .flat_map(|b| {
+            b.lines()
+                .filter_map(|l| l.strip_prefix("Id=").or_else(|| l.strip_prefix("Names=")))
+                .flat_map(str::split_whitespace)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The unit files in `systemctl list-unit-files --no-legend`.
+pub fn parse_unit_files(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|u| watched(u) && unit_name_ok(u))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Only plain unit names are passed back to systemctl.
@@ -428,6 +472,18 @@ pub const STALL_AFTER: u32 = 3;
 /// polls, the second restart of a rollout).
 pub const STARTUP_DELAY: Duration = Duration::from_secs(20);
 
+/// How often the installed unit files are looked at.
+const INSTALLED_LOOK_MS: i64 = 10 * 60 * 1000;
+/// Most unloaded services asked about their type.
+const MAX_UNLOADED: usize = 1000;
+
+/// The unit files, and the one-shot names among the services not loaded.
+#[derive(Debug, Default)]
+struct Installed {
+    units: BTreeSet<String>,
+    oneshot: BTreeSet<String>,
+}
+
 /// The systemd poller.
 pub struct Systemd {
     systemctl: String,
@@ -438,6 +494,10 @@ pub struct Systemd {
     /// Polls in a row that timed out.
     slow_in_a_row: u32,
     inventory: Option<UnitInventory>,
+    /// Where the active units go for the state report (FT-1374).
+    state: Option<StateInventory>,
+    installed: Option<Installed>,
+    installed_looked_ms: i64,
     /// Where the restart counts seen are kept, for the probe's check.
     facts: Option<crate::probe::Facts>,
     timers_looked_ms: i64,
@@ -459,6 +519,9 @@ impl Systemd {
             tracker: Tracker::new(),
             slow_in_a_row: 0,
             inventory: None,
+            state: None,
+            installed: None,
+            installed_looked_ms: 0,
             facts: None,
             timers_looked_ms: 0,
             timers_failed: 0,
@@ -483,12 +546,15 @@ impl Systemd {
             ],
             CALL_TIMEOUT,
         )
-        .and_then(|l| parse_list(&l.stdout));
-        let all = match listed {
+        .and_then(|l| Ok((parse_list(&l.stdout)?, parse_active(&l.stdout))));
+        let (all, mut active) = match listed {
             Ok(v) => v,
             Err(e) => {
                 if let Some(inv) = &self.inventory {
                     inv.clear();
+                }
+                if let Some(state) = &self.state {
+                    state.set_units(None, now_ms);
                 }
                 return Err(e);
             }
@@ -503,20 +569,35 @@ impl Systemd {
             .collect();
         let mut states = Vec::new();
         let mut oneshots = BTreeSet::new();
+        // by every name, for the state report
+        let mut oneshot_names = BTreeSet::new();
         for chunk in units.chunks(100) {
             let mut argv = vec![
                 self.systemctl.clone(),
                 "show".into(),
                 "--no-pager".into(),
-                "--property=Id,ActiveState,Result,NRestarts,Type".into(),
+                "--property=Id,ActiveState,Result,NRestarts,Type,Names".into(),
                 "--".into(),
             ];
             argv.extend(chunk.iter().cloned());
-            let o = run_cmd(&argv, CALL_TIMEOUT)?;
+            let o = match run_cmd(&argv, CALL_TIMEOUT) {
+                Ok(o) => o,
+                Err(e) => {
+                    if let Some(state) = &self.state {
+                        state.set_units(None, now_ms);
+                    }
+                    return Err(e);
+                }
+            };
             let text = String::from_utf8_lossy(&o.stdout);
             states.extend(parse_show(&text));
             oneshots.extend(parse_oneshots(&text));
+            oneshot_names.extend(names_where(&text, |l| l == "Type=oneshot"));
+            active.extend(names_where(&text, |l| {
+                matches!(l, "ActiveState=active" | "ActiveState=reloading")
+            }));
         }
+        self.publish_state(now_ms, &units, active, oneshot_names);
         if let Some(inv) = &self.inventory {
             inv.set_oneshots(oneshots);
         }
@@ -526,6 +607,85 @@ impl Systemd {
             }
         }
         Ok(states)
+    }
+
+    /// Hand the state report this poll's active units, and every few
+    /// minutes the installed unit files.
+    fn publish_state(
+        &mut self,
+        now_ms: i64,
+        loaded: &[String],
+        active: BTreeSet<String>,
+        mut oneshot: BTreeSet<String>,
+    ) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        if self.installed.is_none()
+            || !(0..INSTALLED_LOOK_MS).contains(&(now_ms - self.installed_looked_ms))
+        {
+            self.installed_looked_ms = now_ms;
+            self.installed = self.look_at_installed(loaded);
+        }
+        match &self.installed {
+            Some(i) => {
+                oneshot.extend(i.oneshot.iter().cloned());
+                // one too long to send whole is not sent: what it left out
+                // would read as "not installed"
+                if i.units.len() <= MAX_UNITS {
+                    state.installed.set(i.units.clone(), now_ms);
+                } else {
+                    state.installed.clear();
+                }
+            }
+            None => state.installed.clear(),
+        }
+        state.set_units(Some(UnitsSeen { active, oneshot }), now_ms);
+    }
+
+    /// The unit files, and which of the services not loaded are one-shots.
+    /// `None` when either could not be read.
+    fn look_at_installed(&self, loaded: &[String]) -> Option<Installed> {
+        let argv = [
+            self.systemctl.as_str(),
+            "list-unit-files",
+            "--type=service,socket,timer",
+            "--no-legend",
+            "--no-pager",
+        ]
+        .map(String::from);
+        let o = run_cmd(&argv, CALL_TIMEOUT)
+            .ok()
+            .filter(|o| o.code == Some(0))?;
+        let units = parse_unit_files(&String::from_utf8_lossy(&o.stdout));
+        if units.is_empty() {
+            return None;
+        }
+        let loaded: BTreeSet<&String> = loaded.iter().collect();
+        let unloaded: Vec<String> = units
+            .iter()
+            .filter(|u| u.ends_with(".service") && !u.ends_with("@.service"))
+            .filter(|u| !loaded.contains(u))
+            .take(MAX_UNLOADED)
+            .cloned()
+            .collect();
+        let mut oneshot = BTreeSet::new();
+        for chunk in unloaded.chunks(100) {
+            let mut argv: Vec<String> = [
+                self.systemctl.as_str(),
+                "show",
+                "--no-pager",
+                "--property=Id,Type,Names",
+                "--",
+            ]
+            .map(String::from)
+            .to_vec();
+            argv.extend(chunk.iter().cloned());
+            let o = run_cmd(&argv, CALL_TIMEOUT).ok()?;
+            let text = String::from_utf8_lossy(&o.stdout);
+            oneshot.extend(names_where(&text, |l| l == "Type=oneshot"));
+        }
+        Some(Installed { units, oneshot })
     }
 
     /// Every few minutes, when each timer last fired. A call that keeps
@@ -638,6 +798,13 @@ impl Systemd {
     #[must_use]
     pub fn with_facts(mut self, facts: crate::probe::Facts) -> Systemd {
         self.facts = Some(facts);
+        self
+    }
+
+    /// Also publish the active and installed units, for the state report.
+    #[must_use]
+    pub fn with_state(mut self, state: StateInventory) -> Systemd {
+        self.state = Some(state);
         self
     }
 

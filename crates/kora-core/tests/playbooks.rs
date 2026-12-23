@@ -323,6 +323,15 @@ case!(
     ev(Source::Docker, "container health_status: unhealthy").with_container("sonarr")
 );
 case!(
+    expected_missing,
+    ev(
+        Source::App,
+        "unit x.service has not been running for 10 minutes"
+    )
+    .with_field("expected", "missing")
+    .with_field("item", "unit x.service")
+);
+case!(
     container_died,
     ev(Source::Docker, "container die exitCode=137").with_container("radarr")
 );
@@ -1106,6 +1115,7 @@ fn the_restart_loop_cover_respects_the_track_limit() {
 
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
+    "expected_missing",
     "ha_supervisor_issue",
     "sudo_denied",
     "usb_drive_dropped",
@@ -1849,6 +1859,11 @@ fn fuzz_scrubber_drain_planner_glob() {
 /// Every case's event, with the roles it needs.
 fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
     vec![
+        (
+            "expected_missing",
+            expected_missing::event(),
+            expected_missing::roles(),
+        ),
         (
             "ha_supervisor_issue",
             ha_supervisor_issue::event(),

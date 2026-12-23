@@ -399,6 +399,10 @@ impl Inner {
     }
 }
 
+/// How old a heartbeat may be when sent for its state report to judge
+/// anything: one that waited says what was, not what is.
+const LIVE_REPORT_MS: std::ops::RangeInclusive<i64> = -5_000..=90_000;
+
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -898,10 +902,14 @@ impl Kora {
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
         for h in &b.heartbeats {
+            // the state report is judged, not kept: it is big and says the
+            // same thing over and over
+            let mut h = h.clone();
+            h.state = None;
             raw.push(RawLine::Heartbeat {
                 batch: b.batch_id.clone(),
                 at_ms: now_ms,
-                h: h.clone(),
+                h,
             });
         }
         for e in &b.events {
@@ -1006,6 +1014,27 @@ impl Kora {
         }
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
+        }
+        // FT-1374: after the lines, so that a unit's own row of this batch
+        // is there to speak for its outage
+        for h in &b.heartbeats {
+            let Some(report) = &h.state else { continue };
+            let live = LIVE_REPORT_MS.contains(&b.sent_ms.saturating_sub(h.time_ms));
+            if live {
+                g.real.set_windows(windows::read_all(&self.dir, now_ms));
+            }
+            let taken = g.real.take_state_report(
+                &b.device,
+                report,
+                h.uptime_s,
+                h.interval_ms.clamp(1000, 24 * 3_600_000),
+                live,
+                now_ms,
+            );
+            for line in taken.notes {
+                self.log(Level::Info, &line);
+            }
+            touched.extend(taken.touched);
         }
         // after the lines: what chrony said in this batch counts
         let clocks = g

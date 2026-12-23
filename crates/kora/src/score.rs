@@ -653,8 +653,12 @@ impl Kora {
             // a device's copy counted on a row is not listed: a mark on it
             // would be seen nowhere
             if let Some(w) = eng.would_have(target).filter(|w| w.on_row) {
-                let row = eng
-                    .row_holding(&pair_key(w))
+                // the row that counted it; a copy stored before FT-1873
+                // does not say, so the row holding its sighting is named
+                let row = w
+                    .on_row_of
+                    .as_deref()
+                    .or_else(|| eng.row_holding(&pair_key(w)))
                     .map_or_else(String::new, |r| format!(" {r}"));
                 return Err(format!(
                     "{target} is a device's copy counted on another row: mark that row{row}"

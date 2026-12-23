@@ -39,6 +39,7 @@ pub mod probe;
 pub mod push;
 pub mod sdnotify;
 pub mod spool;
+pub mod state_report;
 pub mod sys;
 pub mod unit_report;
 pub mod update_quiet;
