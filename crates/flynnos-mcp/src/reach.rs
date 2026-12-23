@@ -546,6 +546,14 @@ where
         Some(kora::jobs::dir_of(self.planned_dir.as_ref()?.parent()?))
     }
 
+    /// FT-1403: the job is known to be over, so its note ends soon after.
+    /// Best effort, nothing about the job changes.
+    fn end_job_note(&self, no: u64) {
+        if let Some(dir) = self.job_note_dir() {
+            kora::jobs::ended(&dir, &job_id(no), now_ms());
+        }
+    }
+
     fn device_run(&self, args: &Value, who: &Ident) -> CallToolResult {
         let actor = match self.writer("device", who, true) {
             Ok(a) => a,
@@ -607,7 +615,8 @@ where
                 units: work.units.into_iter().collect(),
                 package: work.package,
                 start_ms: now,
-                // it ends by itself, whoever looks at the job or not
+                // it ends by itself, whoever looks at the job or not;
+                // sooner once the job is seen to be over
                 end_ms: now + i64::from(limit.min(30) + 5) * 60_000,
             };
             // best effort: no note is never an error for the job
@@ -632,6 +641,11 @@ where
             && !went_down(f)
         {
             kora::jobs::remove(dir, &job_id(*no));
+        }
+        if let Ok((no, Ok(j))) = &ran
+            && j.state != JobState::Running
+        {
+            self.end_job_note(*no);
         }
         match ran {
             Err(e) => error(
@@ -703,6 +717,9 @@ where
         };
         match r {
             Ok(j) => {
+                if j.state != JobState::Running {
+                    self.end_job_note(no);
+                }
                 let mut o = job_json(&m.id, no, &j);
                 o["command"] = json!(job.command.chars().take(500).collect::<String>());
                 read_ok(o)
@@ -714,6 +731,7 @@ where
                     && job.state == "running"
                     && job.past_limit(self.tron.reader().now_ms()) =>
             {
+                self.end_job_note(no);
                 read_ok(
                     json!({"device": m.id, "job": job_id(no), "state": "lost", "exit": null,
                     "ok": false, "command": job.command.chars().take(500).collect::<String>(),

@@ -2,8 +2,9 @@
 //! container ([`UNIT_PLAYBOOKS`]), a repeat counts on the row already there,
 //! while the problem is open. A new row comes when the problem was really
 //! over (no incident of it open and nothing seen of it for
-//! [`PROBLEM_QUIET_MS`]) or the urgency went up. Every other playbook keeps a
-//! row per plan: a second login or a new sudo user is never an old row.
+//! [`PROBLEM_QUIET_MS`]) or the urgency went up. For a unit playbook that only
+//! records, two quiet days are enough, as after an ask. Every other playbook
+//! keeps a row per plan: a second login or a new sudo user is never an old row.
 //!
 //! Only Kora's own plans start and count on rows: she knows the unit's scope
 //! (a user's `x.service` is not the system's). The device's copy of an event
@@ -105,10 +106,12 @@ impl Engine {
         let row = self.rows.get(key)?;
         let w = self.would_have(&row.wh)?;
         // an ask for a person ends the episode: after a long enough quiet,
-        // what comes next is new
+        // what comes next is new. A unit's record has nothing to ask about
+        // by count, so the quiet alone ends it (FT-1872)
         let counting = UNIT_PLAYBOOKS.contains(&w.plan.playbook.as_str());
         let quiet = self.episode_quiet_ms(&w.plan.playbook, counting);
-        if w.plan.escalated && now_ms.saturating_sub(row.last_ms) > quiet {
+        let ends = w.plan.escalated || (counting && self.record_only(&w.plan.playbook));
+        if ends && now_ms.saturating_sub(row.last_ms) > quiet {
             return None;
         }
         let others = || {
@@ -274,6 +277,14 @@ impl Engine {
         w.on_row = true;
         self.replace_would_have(w);
         true
+    }
+
+    /// The row that counted the sighting `pair` ([`pair_key`]).
+    pub(crate) fn row_holding(&self, pair: &str) -> Option<&str> {
+        self.rows
+            .values()
+            .find(|r| r.counted.iter().any(|c| c == pair))
+            .map(|r| r.wh.as_str())
     }
 
     /// A device's own plan asks for a person. It is dropped only when Kora's

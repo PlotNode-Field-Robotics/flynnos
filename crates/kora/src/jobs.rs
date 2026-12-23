@@ -8,7 +8,8 @@
 //! ([`crate::windows`]): a window with no units would silence the device.
 //! It never holds the command's text: the job number, the session, the
 //! device, the unit names or "package work", a start and an end. The end is
-//! set when the job starts, so it does not depend on anybody checking it.
+//! set when the job starts, so it does not depend on anybody checking it, and
+//! is brought forward ([`ended`]) once the tool learns the job is over.
 //!
 //! Read with the checks of [`crate::windows`] (Kora's own user, a plain
 //! file, short). A missing or broken file is no note.
@@ -24,6 +25,9 @@ pub const DIR_NAME: &str = "jobs";
 /// The longest a note covers after its start: the job's limit, at most 30
 /// minutes, plus 5.
 pub const MAX_NOTE_MS: i64 = 35 * 60 * 1000;
+/// How long after a job is seen to be over its note still counts: what it
+/// breaks fails a moment later, and a device's clock is not this box's.
+pub const END_GRACE_MS: i64 = 2 * 60 * 1000;
 /// Most units one note names.
 pub const MAX_UNITS: usize = 16;
 /// Most notes kept in the folder; the oldest goes first.
@@ -131,12 +135,18 @@ fn file_of(dir: &Path, job: &str) -> PathBuf {
 /// Nothing is written for a note Kora would not believe, or with no folder.
 #[cfg(unix)]
 pub fn write(dir: &Path, note: &JobNote, now_ms: i64) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     if !note.ok() {
         return Err(std::io::Error::other("not a job note"));
     }
-    let text = serde_json::to_string(note).map_err(std::io::Error::other)?;
     prune(dir, now_ms);
+    put(dir, note)
+}
+
+/// The note's file, whole or not at all.
+#[cfg(unix)]
+fn put(dir: &Path, note: &JobNote) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = serde_json::to_string(note).map_err(std::io::Error::other)?;
     let tmp = dir.join(format!(".{}.tmp", note.job));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -154,6 +164,30 @@ pub fn write(dir: &Path, note: &JobNote, now_ms: i64) -> std::io::Result<()> {
 pub fn write(_dir: &Path, _note: &JobNote, _now_ms: i64) -> std::io::Result<()> {
     Ok(())
 }
+
+/// The job was over by `at_ms`: its note ends [`END_GRACE_MS`] after that,
+/// never later than it would have. Best effort: with no note, or one that
+/// cannot be rewritten, the end it had stands.
+#[cfg(unix)]
+pub fn ended(dir: &Path, job: &str, at_ms: i64) {
+    if !job_ok(job) {
+        return;
+    }
+    let Some(mut note) = parse(&file_of(dir, job)) else {
+        return;
+    };
+    let end = at_ms
+        .saturating_add(END_GRACE_MS)
+        .max(note.start_ms.saturating_add(1));
+    if end < note.end_ms {
+        note.end_ms = end;
+        let _ = put(dir, &note);
+    }
+}
+
+/// No notes where there are no owners to check.
+#[cfg(not(unix))]
+pub fn ended(_dir: &Path, _job: &str, _at_ms: i64) {}
 
 /// Take back the note of a job that was never sent.
 pub fn remove(dir: &Path, job: &str) {
@@ -309,6 +343,35 @@ mod tests {
         ] {
             assert!(write(&dir, &bad, T0).is_err(), "{bad:?}");
         }
+        let _ = std::fs::remove_dir_all(&kora);
+    }
+
+    #[test]
+    fn a_job_seen_to_be_over_claims_little_after_it() {
+        const MIN: i64 = 60_000;
+        let kora = tmp("ended");
+        let dir = dir_of(&kora);
+        let long = JobNote {
+            end_ms: T0 + 35 * MIN,
+            ..note("J-1")
+        };
+        let said = |at: i64| read_all(&kora, T0)[0].says("DV-13", Some("x"), at);
+        write(&dir, &long, T0).unwrap();
+        // nobody looks at the job: the end set at its start
+        assert!(said(T0 + 30 * MIN).is_some());
+        ended(&dir, "J-1", T0 + 2_000);
+        assert!(said(T0 + 2_500).is_some(), "within the grace");
+        assert!(said(T0 + 2_000 + END_GRACE_MS).is_some());
+        assert!(said(T0 + 30 * MIN).is_none());
+        // a later look never moves the end out again
+        ended(&dir, "J-1", T0 + 20 * MIN);
+        assert_eq!(read_all(&kora, T0)[0].end_ms, T0 + 2_000 + END_GRACE_MS);
+        // no note, or a broken one, is nothing to do
+        ended(&dir, "J-2", T0);
+        std::fs::write(dir.join("J-3.job"), "{half").unwrap();
+        ended(&dir, "J-3", T0);
+        ended(&dir, "../J-1", T0);
+        assert_eq!(read_all(&kora, T0).len(), 1);
         let _ = std::fs::remove_dir_all(&kora);
     }
 

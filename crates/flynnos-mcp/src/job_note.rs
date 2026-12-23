@@ -7,7 +7,9 @@
 //! `service`, or a package manager installing, upgrading or removing. A
 //! command with a variable or a glob says nothing. A text with a heredoc, a
 //! command substitution, a group, a loop or an `if` says nothing at all. A
-//! command after `||` may not run, so it says nothing. `ssh`, containers and
+//! command after `||` may not run, so it says nothing, and neither does one
+//! after `&&` unless what is left of it is known to work (a unit or package
+//! command, `cd`, `rw` and the like). `ssh`, containers and
 //! other wrappers that act elsewhere are just other commands. Never guess.
 
 use std::collections::BTreeSet;
@@ -36,9 +38,23 @@ const KEYWORDS: &[&str] = &[
     "function", "select", "coproc", "{", "}", "!",
 ];
 
+/// One simple command and how it is tied to its neighbours.
+#[derive(Debug, Default)]
+struct Simple {
+    words: Vec<Word>,
+    /// The first of a list: after `;`, a newline or `&`.
+    starts: bool,
+    /// `&&` follows: what comes next runs only if this one works.
+    and_next: bool,
+}
+
 #[derive(Default)]
 struct Lexer {
-    commands: Vec<Vec<Word>>,
+    commands: Vec<Simple>,
+    /// Past the first command of a list.
+    within: bool,
+    /// After `&&`, `||` or `|`, where a newline only goes on.
+    joined: bool,
     words: Vec<Word>,
     word: Option<Word>,
     /// The next word is a redirection's target.
@@ -70,11 +86,24 @@ impl Lexer {
             if KEYWORDS.contains(&first.text.as_str()) {
                 return None;
             }
+            self.joined = false;
+            let starts = !std::mem::replace(&mut self.within, true);
             if !self.skip {
-                self.commands.push(words);
+                self.commands.push(Simple {
+                    words,
+                    starts,
+                    and_next: false,
+                });
             }
         }
         Some(())
+    }
+
+    /// `;`, a newline or `&`: what comes next does not depend on what was.
+    fn end_list(&mut self) {
+        self.skip = false;
+        self.within = false;
+        self.joined = false;
     }
 
     fn redirect(&mut self, chars: &mut Peekable<Chars<'_>>) {
@@ -94,7 +123,7 @@ impl Lexer {
 
 /// The simple commands of `text` that are certain to be tried. `None`: the
 /// text cannot be read with certainty.
-fn commands(text: &str) -> Option<Vec<Vec<Word>>> {
+fn commands(text: &str) -> Option<Vec<Simple>> {
     let mut l = Lexer::default();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -139,8 +168,13 @@ fn commands(text: &str) -> Option<Vec<Vec<Word>>> {
             '&' => {
                 let and = chars.next_if_eq(&'&').is_some();
                 l.end_command()?;
-                if !and {
-                    l.skip = false;
+                if and {
+                    if let Some(c) = l.commands.last_mut() {
+                        c.and_next = true;
+                    }
+                    l.joined = true;
+                } else {
+                    l.end_list();
                 }
             }
             '|' => {
@@ -148,13 +182,18 @@ fn commands(text: &str) -> Option<Vec<Vec<Word>>> {
                 chars.next_if_eq(&'&');
                 l.end_command()?;
                 l.skip |= or;
+                l.joined = true;
             }
             ';' | '\n' => {
                 if c == ';' && chars.peek() == Some(&';') {
                     return None;
                 }
+                // `a ||` and then `b` on the next line is one list
+                if c == '\n' && l.joined && l.word.is_none() && l.words.is_empty() {
+                    continue;
+                }
                 l.end_command()?;
-                l.skip = false;
+                l.end_list();
             }
             c if c.is_whitespace() => l.end_word(),
             c => l.push(c, false),
@@ -355,30 +394,55 @@ fn short(x: &str, known: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && s.chars().all(|c| known.contains(c)))
 }
 
+/// A command that changes no unit or package and can be taken to work, so
+/// that what follows its `&&` still counts.
+fn steady(name: &str, args: &[&str]) -> bool {
+    let plain: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    match name {
+        "cd" | "rw" | "ro" | "sleep" => true,
+        "apt" | "apt-get" | "apk" => plain == ["update"],
+        "systemctl" => plain == ["daemon-reload"],
+        _ => false,
+    }
+}
+
 /// What `command` is certain to work on; `None`: nothing to say.
 pub(crate) fn work_of(command: &str) -> Option<Work> {
     let mut work = Work::default();
-    for words in commands(command)? {
-        if words.iter().any(|w| w.unsure) {
-            continue;
+    // the rest of this list runs only if something not known to work does
+    let mut blocked = false;
+    for c in commands(command)? {
+        if c.starts {
+            blocked = false;
         }
-        let words: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-        let Some((name, args)) = program(&words) else {
-            continue;
-        };
-        match name {
-            // what follows may never run
-            "exit" | "return" => break,
-            "systemctl" => work.units.extend(systemctl(&args).unwrap_or_default()),
-            "service" => {
-                if let [unit, "start" | "stop" | "restart"] = args[..]
-                    && unit_ok(unit)
-                {
-                    work.units.insert(unit.to_string());
-                }
+        let words: Vec<&str> = c.words.iter().map(|w| w.text.as_str()).collect();
+        let read = program(&words);
+        // what follows may never run
+        if let Some(("exit" | "return", _)) = read {
+            break;
+        }
+        let mut works = false;
+        if let Some((name, args)) = read.filter(|_| !c.words.iter().any(|w| w.unsure)) {
+            let units = match name {
+                "systemctl" => systemctl(&args).unwrap_or_default(),
+                "service" => match args[..] {
+                    [unit, "start" | "stop" | "restart"] if unit_ok(unit) => vec![unit.to_string()],
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let package = packages(name, &args);
+            works = package || !units.is_empty() || steady(name, &args);
+            if !blocked {
+                work.units.extend(units);
+                work.package |= package;
             }
-            _ => work.package |= packages(name, &args),
         }
+        blocked |= c.and_next && !works;
     }
     while work.units.len() > kora::jobs::MAX_UNITS {
         work.units.pop_last();
@@ -412,7 +476,11 @@ mod tests {
             "systemctl start alpha # then look",
             "systemctl restart \\\n  alpha",
             "echo $HOME\nsystemctl restart alpha",
-            "systemctl is-active alpha && systemctl restart alpha",
+            "systemctl is-active alpha || true; systemctl restart alpha",
+            "cd /x && systemctl restart alpha",
+            "sudo rw && systemctl restart alpha",
+            "systemctl daemon-reload &&\n systemctl restart alpha",
+            "grep -q k f && echo yes\nsystemctl restart alpha",
         ] {
             assert_eq!(units(c), ["alpha"], "{c}");
         }
@@ -420,6 +488,7 @@ mod tests {
             units("systemctl stop a b.service && systemctl start c; service d start"),
             ["a", "b.service", "c", "d"]
         );
+        assert!(package("apt-get update && apt-get install -y x"));
         let both = work_of("apt-get update; apt-get -y install x && systemctl restart x").unwrap();
         assert!(both.package);
         assert_eq!(both.units.len(), 1);
@@ -468,6 +537,13 @@ mod tests {
             "if false; then systemctl restart alpha; fi",
             "(systemctl restart alpha)",
             "true || systemctl restart alpha",
+            "true ||\n systemctl restart alpha",
+            "true || # so\n\n systemctl restart alpha",
+            "grep -q k f && systemctl restart alpha",
+            "grep -q k f &&\n systemctl restart alpha",
+            "systemctl is-active alpha && systemctl restart alpha",
+            "test -e f && cd /x && systemctl restart alpha",
+            "apt-get install -y x | grep -q new && systemctl restart alpha",
             "exit 0; systemctl restart alpha",
             "systemctl restart 'unterminated",
             "apt-get -s upgrade",

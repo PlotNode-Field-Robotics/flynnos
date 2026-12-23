@@ -211,6 +211,9 @@ pub struct Engine {
     /// What the device tool's jobs are doing ([`crate::jobs`], FT-1403):
     /// only ever said on a row. Set by the caller, as the windows are.
     jobs: Vec<JobNote>,
+    /// Lines of users' units seen lately (device, unit, time): a job's unit
+    /// is the system's. Not saved; a row already stored keeps what it says.
+    user_lines: VecDeque<(String, String, i64)>,
     /// Silence incidents whose plan a window kept quiet, to the end of
     /// that window: if the device is still silent then, the plan is made.
     held_silence: BTreeMap<String, (String, i64)>,
@@ -446,6 +449,7 @@ impl Engine {
             units,
             windows: Vec::new(),
             jobs: Vec::new(),
+            user_lines: VecDeque::new(),
             held_silence,
             updater,
             incidents,
@@ -983,6 +987,7 @@ impl Engine {
             };
             &held
         };
+        self.note_scope(e);
         if let Some(out) = self.probe_gate(e, now_ms) {
             return out;
         }

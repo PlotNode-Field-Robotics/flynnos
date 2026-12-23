@@ -10,8 +10,32 @@ use super::*;
 
 /// Most job notes on one row; the first ones stay.
 const MAX_JOB_NOTES: usize = 3;
+/// Most lines of users' units remembered; the oldest goes first.
+const MAX_USER_LINES: usize = 2000;
 
 impl Engine {
+    /// A line of a user's unit: a job names the system's units, so one of the
+    /// same name is not this one.
+    pub(super) fn note_scope(&mut self, e: &Event) {
+        let users = e
+            .field("unit_scope")
+            .is_some_and(|s| !s.is_empty() && s != "system");
+        let Some(unit) = e.unit.as_deref().filter(|_| users) else {
+            return;
+        };
+        let line = (e.device.clone(), unit.to_string(), e.time_ms);
+        self.user_lines.push_back(line);
+        while self.user_lines.len() > MAX_USER_LINES {
+            self.user_lines.pop_front();
+        }
+    }
+
+    fn users_line(&self, device: &str, unit: &str, at_ms: i64) -> bool {
+        self.user_lines
+            .iter()
+            .any(|(d, u, t)| *t == at_ms && u == unit && d == device)
+    }
+
     /// The jobs Kora knows of, replacing what she had.
     pub fn set_job_notes(&mut self, jobs: Vec<JobNote>) {
         self.jobs = jobs;
@@ -44,6 +68,7 @@ impl Engine {
                 .and_then(|r| self.unit_of(r))
         });
         let at_ms = w.plan.trigger.time_ms;
+        let unit = unit.filter(|u| !self.users_line(&w.plan.device, u, at_ms));
         w.job_notes = self
             .jobs
             .iter()
@@ -55,6 +80,7 @@ impl Engine {
     /// A row counted a later sighting: say a job that was at work then and is
     /// not on the row yet.
     pub(super) fn note_repeat(&mut self, row: &str, device: &str, unit: Option<&str>, at_ms: i64) {
+        let unit = unit.filter(|u| !self.users_line(device, u, at_ms));
         let said: Vec<(String, String)> = self
             .jobs
             .iter()

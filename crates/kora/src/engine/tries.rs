@@ -80,7 +80,17 @@ fn counted_playbook(pb: &Playbook) -> bool {
 }
 
 impl Engine {
-    /// How long a problem must be quiet, after an ask for a person, before
+    /// Has this playbook nothing to try? Then no tries are counted for it, and
+    /// its row has no ask by count that would end an episode.
+    pub(super) fn record_only(&self, playbook: &str) -> bool {
+        self.planner
+            .playbooks()
+            .iter()
+            .any(|p| p.id == playbook && !counted_playbook(p))
+    }
+
+    /// How long a problem must be quiet, after an ask for a person (or on the
+    /// row of a record), before
     /// its next return is a new episode with a new row. A row that counts up
     /// (a unit's or container's, with tickets off) stays visible, so it takes
     /// two days: with less, a unit failing every hour, or daily, made a row

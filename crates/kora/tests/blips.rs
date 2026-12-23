@@ -2075,3 +2075,149 @@ fn a_job_note_never_quiets_a_silent_device() {
     kora.tick(T0 + 9 * MIN, None);
     assert_eq!(open_incidents(&kora), 1);
 }
+
+// ---- 7: a record's row ends after two quiet days (FT-1872) ----
+
+fn row_of<'a>(rows: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+    rows.iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("{id}: {rows:?}"))
+}
+
+#[test]
+fn a_pikvm_unit_back_within_two_quiet_days_counts_up_and_later_is_new() {
+    let t = Tmp::new("kvmdback");
+    let kora = open_pikvm(&t, true, false, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    otg_restart(&kora, &k, 0, T0);
+    let first = only_row(&kora, "kvmd_down");
+    let id = first["id"].as_str().unwrap().to_string();
+    let count = first["seen_count"].as_u64().unwrap();
+    // an hour later: the same row, counting up, and found by `since`
+    kora.tick(T0 + 45 * MIN, None);
+    otg_restart(&kora, &k, 0, T0 + HOUR);
+    let back = only_row(&kora, "kvmd_down");
+    assert_eq!(back["id"], first["id"]);
+    assert!(back["seen_count"].as_u64().unwrap() > count, "{back}");
+    let query = format!("would-haves?playbook=kvmd_down&since={}", T0 + 30 * MIN);
+    let found = kora.mcp_view(&query, T0 + 2 * HOUR).unwrap();
+    assert_eq!(found["total"], 1, "{found}");
+    let query = format!("would-haves?playbook=kvmd_down&since={}", T0 + 2 * HOUR);
+    let found = kora.mcp_view(&query, T0 + 3 * HOUR).unwrap();
+    assert_eq!(found["total"], 0, "{found}");
+    // scored, then 30 hours on: still its row, and its score
+    kora.mark(
+        REAL,
+        &id,
+        Verdict::Noise,
+        "mine",
+        "flynn (portal)",
+        T0 + 2 * HOUR,
+    )
+    .unwrap();
+    kora.tick(T0 + 3 * HOUR, None);
+    otg_restart(&kora, &k, 0, T0 + 30 * HOUR);
+    assert_eq!(only_row(&kora, "kvmd_down")["id"], first["id"]);
+    // another unit that day: `day` finds both, by last seen and by first
+    let main = unit_line("kvmd.service", T0 + 30 * HOUR + MIN);
+    let one = std::slice::from_ref(&main);
+    post_both(&kora, &k, "b-kvmd", one, one, T0 + 30 * HOUR + MIN);
+    let rows = listed(&kora, "kvmd_down");
+    let newest = rows.iter().find(|r| r["id"] != first["id"]).unwrap();
+    let day = &newest["received"].as_str().unwrap()[..10];
+    let query = format!("would-haves?playbook=kvmd_down&day={day}");
+    let found = kora.mcp_view(&query, T0 + 31 * HOUR).unwrap();
+    assert_eq!(found["total"], 2, "{found}");
+    // 49 quiet hours: a new row, unscored; the old one keeps its score
+    kora.tick(T0 + 32 * HOUR, None);
+    otg_restart(&kora, &k, 0, T0 + 79 * HOUR);
+    let rows = listed(&kora, "kvmd_down");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(!row_of(&rows, &id)["score"].is_null(), "{rows:?}");
+    assert_ne!(rows[0]["id"], first["id"], "{rows:?}");
+    assert!(rows[0]["score"].is_null(), "{rows:?}");
+}
+
+#[test]
+fn a_users_unit_is_not_the_one_a_job_named() {
+    for (scope, said) in [("system", vec![WORKING]), ("user:1000", vec![])] {
+        let t = Tmp::new("jobscope");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        job_note(&t, &["x"], false, T0 - MIN);
+        let msg = "E: Error, pkgProblemResolver: conflicting packages - not installing pg-b";
+        let e = Event::new("DV-4", Source::Journal, T0, Severity::Error, msg)
+            .with_unit("x.service")
+            .with_field("unit_scope", scope);
+        send(&kora, &k, "DV-4", vec![e], T0);
+        let row = only_row(&kora, "conflicting_packages");
+        assert_eq!(job_notes(&row), said, "{scope}: {row}");
+    }
+}
+
+/// `alpha.service` fails, and two hours later the device's copy of the next
+/// failure arrives before its line. `before` is done in between.
+fn copy_first(t: &Tmp, asks: bool, before: impl FnOnce(&Kora)) -> Kora {
+    let kora = open_at(t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    unit_fails(&kora, &k, "alpha", T0);
+    kora.tick(T0 + HOUR, None);
+    let e = unit_line("alpha.service", T0 + 2 * HOUR);
+    let mut b = batch_of("DV-4", "b-copy", vec![], vec![], T0 + 2 * HOUR);
+    b.would_haves = own_copy(&e);
+    for p in &mut b.would_haves {
+        p.id = "wh-copy-1".into();
+        p.escalated = asks;
+    }
+    assert_eq!(post(&kora, &k, &b, T0 + 2 * HOUR).status, 200);
+    before(&kora);
+    send(&kora, &k, "DV-4", vec![e], T0 + 2 * HOUR + 1000);
+    kora
+}
+
+#[test]
+fn a_mark_on_a_copy_counted_on_a_row_names_the_row() {
+    let t = Tmp::new("hiddencopy");
+    let kora = copy_first(&t, false, |_| {});
+    let row = only_row(&kora, "unit_failed");
+    let id = row["id"].as_str().unwrap();
+    let at = T0 + 3 * HOUR;
+    let refused = kora
+        .mark(
+            REAL,
+            "wh-copy-1",
+            Verdict::Noise,
+            "mine",
+            "flynn (portal)",
+            at,
+        )
+        .unwrap_err();
+    assert!(refused.contains("counted on another row"), "{refused}");
+    assert!(refused.contains(id), "{refused}");
+}
+
+#[test]
+fn a_scored_or_asking_copy_stays_listed() {
+    let t = Tmp::new("scoredcopy");
+    let kora = copy_first(&t, false, |kora| {
+        let at = T0 + 2 * HOUR;
+        kora.mark(
+            REAL,
+            "wh-copy-1",
+            Verdict::Noise,
+            "mine",
+            "flynn (portal)",
+            at,
+        )
+        .unwrap();
+    });
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let marked = rows.iter().find(|r| !r["score"].is_null()).unwrap();
+    assert_eq!(marked["copies"], 2, "{rows:?}");
+
+    let t = Tmp::new("askingcopy");
+    let kora = copy_first(&t, true, |_| {});
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(row_of(&rows, "wh-copy-1")["escalated"], true, "{rows:?}");
+}

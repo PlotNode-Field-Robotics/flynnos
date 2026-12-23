@@ -45,9 +45,9 @@ Every command is recorded before it is sent: what, where, when, who and why. Its
 
 ## What Kora is told
 
-A job that is certain to work on units (`systemctl start`, `stop`, `restart`, `try-restart`, `reload-or-restart`, `enable --now`, `disable --now`, `service X start|stop|restart`) or on packages (`apt`, `apt-get`, `dnf`, `apk`, `pacman` installing, upgrading or removing, `nixos-rebuild switch|boot|test`) leaves Kora a short note: job number, session, device, unit names or "package work", start and end. Never the command. She says it on a row whose line falls inside the job (see [@kora](../registry/kora.md)). The note ends by itself: the job's time limit, at most 30 minutes, plus 5, whether or not anybody checks the job. It changes nothing else.
+A job that is certain to work on units (`systemctl start`, `stop`, `restart`, `try-restart`, `reload-or-restart`, `enable --now`, `disable --now`, `service X start|stop|restart`) or on packages (`apt`, `apt-get`, `dnf`, `apk`, `pacman` installing, upgrading or removing, `nixos-rebuild switch|boot|test`) leaves Kora a short note: job number, session, device, unit names or "package work", start and end. Never the command. She says it on a row whose line falls inside the job (see [@kora](../registry/kora.md)). The note ends 2 minutes after `run`, `check` or `stop` sees that the job is over. A job nobody looks at keeps the end set at its start: the job's time limit, at most 30 minutes, plus 5. It changes nothing else.
 
-Every simple command of the text counts, not only the last. What is not certain says nothing: a variable or glob, a heredoc, `$(...)`, parentheses, an `if` or a loop, a command after `||`, `ssh`, containers, `--user`, `--host`, or a package option that may only try.
+Every simple command of the text counts, not only the last. What is not certain says nothing: a variable or glob, a heredoc, `$(...)`, parentheses, an `if` or a loop, a command after `||`, a command after `&&` unless everything left of the `&&` is a unit or package command or one of `cd`, `rw`, `ro`, `sleep`, `apt-get update`, `apk update` or `systemctl daemon-reload`, `ssh`, containers, `--user`, `--host`, or a package option that may only try.
 
 ## When it fails
 
