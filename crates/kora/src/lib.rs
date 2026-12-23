@@ -713,14 +713,8 @@ impl Kora {
                 return forbidden();
             }
             let message = "sent_ms is too far from Kora's clock";
-            let reply = if understands_clock_skew(user_agent) {
-                // it stamps the send time anew each time: a reading
-                for id in g.real.note_refused_clock(&b.device, b.sent_ms, now_ms) {
-                    self.consider(&mut g, &id, now_ms);
-                }
-                if let Err(e) = g.real.flush() {
-                    self.log(Level::Warn, &e);
-                }
+            let stamps = understands_clock_skew(user_agent);
+            let reply = if stamps {
                 Reply::new(
                     409,
                     json!({"error": "clock_skew", "message": message, "kora_ms": now_ms}),
@@ -728,7 +722,21 @@ impl Kora {
             } else {
                 Reply::new(400, json!({"error": "bad_batch", "message": message}))
             };
-            return self.refused(&mut g, &b.device, now_ms, reply);
+            let reply = self.refused(&mut g, &b.device, now_ms, reply);
+            // it stamps the send time anew each time: a reading, unless the
+            // device is over its rate, and at most one a minute
+            if stamps
+                && reply.status != 429
+                && let Some(raised) = g.real.note_refused_clock(&b.device, b.sent_ms, now_ms)
+            {
+                for id in raised {
+                    self.consider(&mut g, &id, now_ms);
+                }
+                if let Err(e) = g.real.flush() {
+                    self.log(Level::Warn, &e);
+                }
+            }
+            return reply;
         }
         // the subjects come from the stored, accepted grant only
         let grant = lock(&self.inner).effective_grant(&b.device, &key);
@@ -947,7 +955,6 @@ impl Kora {
         let mut plans = 0usize;
         // a posture sample after the lines of its batch: a line's own plan
         // pairs with the agent's copy, the sample raises what was folded away
-        g.real.note_batch(&b.events);
         let mut events: Vec<&kora_core::Event> = b.events.iter().collect();
         events.sort_by_key(|e| e.field("sample") == Some("posture"));
         for e in events {
@@ -976,7 +983,6 @@ impl Kora {
             .real
             .note_clock(&b.device, b.sent_ms, &b.heartbeats, &b.events, now_ms);
         touched.extend(clocks);
-        g.real.note_batch(&[]);
         for id in &touched {
             self.consider(&mut g, id, now_ms);
         }

@@ -20,7 +20,9 @@
 //!
 //! **Kora's own clock.** When most devices reporting differ from her by the
 //! same amount, the one that is wrong is likely her: one row says so, and no
-//! device gets one.
+//! device gets one. That row's fingerprint is not a condition's, so it ends
+//! when nothing keeps it current (also under an older Kora, after a roll
+//! back: no heartbeat ever closes a condition of hers).
 
 use super::*;
 
@@ -37,9 +39,12 @@ const CHRONY_MS: i64 = 30 * 60 * 1000;
 /// Offsets this close are the same amount.
 const SAME_MS: i64 = 90 * 1000;
 pub(super) const CONDITION: &str = "clock_wrong";
+/// Refused batches are read this often.
+const REFUSED_EVERY_MS: i64 = 60 * 1000;
 const SUBJECT: &str = "clock";
-/// The "device" of the row about Kora's own clock.
+/// The "device" of the row about Kora's own clock, and its fingerprint.
 const SERVER: &str = "kora";
+const SERVER_FINGERPRINT: &str = "clock:server";
 
 /// What is known about one device's clock. Every time is Kora's.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -78,14 +83,18 @@ impl ClockWatch {
 }
 
 fn fingerprint(device: &str) -> String {
+    if device == SERVER {
+        return SERVER_FINGERPRINT.to_string();
+    }
     format!("{}{device}:{CONDITION}:{SUBJECT}", condition::PREFIX)
 }
 
 impl Engine {
     /// Is this the incident of a wrong clock?
     pub(crate) fn is_clock(rec: &IncidentRecord) -> bool {
-        rec.fingerprint.starts_with(condition::PREFIX)
-            && rec.fingerprint.ends_with(":clock_wrong:clock")
+        rec.fingerprint == SERVER_FINGERPRINT
+            || (rec.fingerprint.starts_with(condition::PREFIX)
+                && rec.fingerprint.ends_with(":clock_wrong:clock"))
     }
 
     /// Read a taken batch of `device`. Gives the incidents raised.
@@ -136,18 +145,29 @@ impl Engine {
                 && sent.saturating_abs() > OFF_MS
                 && made.signum() == sent.signum();
             w.read(sent, off, now_ms);
+            // it reads right and has not said "not synchronized" for a
+            // while: nothing says so any more
+            if !off && now_ms - w.unsync_at > SAMPLE_GAP_MS {
+                w.unsync_since = 0;
+            }
         }
         self.judge_clock(device, now_ms)
     }
 
-    /// Read the send time of a batch refused as far too old or new.
-    pub fn note_refused_clock(&mut self, device: &str, sent_ms: i64, now_ms: i64) -> Vec<String> {
-        let offset = sent_ms.saturating_sub(now_ms);
-        self.clocks
-            .entry(device.to_string())
-            .or_default()
-            .read(offset, true, now_ms);
-        self.judge_clock(device, now_ms)
+    /// Read the send time of a batch refused as far too old or new. `None`:
+    /// this device was read less than a minute ago, nothing changed.
+    pub fn note_refused_clock(
+        &mut self,
+        device: &str,
+        sent_ms: i64,
+        now_ms: i64,
+    ) -> Option<Vec<String>> {
+        let w = self.clocks.entry(device.to_string()).or_default();
+        if (0..REFUSED_EVERY_MS).contains(&(now_ms - w.at_ms)) {
+            return None;
+        }
+        w.read(sent_ms.saturating_sub(now_ms), true, now_ms);
+        Some(self.judge_clock(device, now_ms))
     }
 
     /// The devices read lately.
@@ -178,11 +198,30 @@ impl Engine {
     fn say_clock(&mut self, device: &str, over: Option<&str>, now_ms: i64) -> Vec<String> {
         let message = over.unwrap_or("the clock is right again");
         let state = if over.is_some() { "over" } else { "cleared" };
+        // her own row is not a condition's to close (see the fingerprint)
+        if over.is_none() && device == SERVER {
+            if let Some(id) = self.open_clock(SERVER)
+                && let Some(r) = self.incidents.get_mut(&id)
+            {
+                r.closed_ms = Some(now_ms);
+                r.last_ms = now_ms;
+                self.dirty.insert(id);
+            }
+            return Vec::new();
+        }
         let e = Event::new(device, Source::Metrics, now_ms, Severity::Error, message)
             .with_field("condition", CONDITION)
             .with_field("subject", SUBJECT)
             .with_field("state", state);
-        self.condition(&e, CONDITION, SUBJECT, now_ms).touched
+        let touched = self.condition(&e, CONDITION, SUBJECT, now_ms).touched;
+        if device == SERVER {
+            for id in &touched {
+                if let Some(r) = self.incidents.get_mut(id) {
+                    r.fingerprint = SERVER_FINGERPRINT.to_string();
+                }
+            }
+        }
+        touched
     }
 
     fn judge_clock(&mut self, device: &str, now_ms: i64) -> Vec<String> {
@@ -192,10 +231,13 @@ impl Engine {
             .map(|w| w.off_since != 0)
             .collect();
         if !fresh.is_empty()
-            && fresh.iter().filter(|off| **off).count() * 2 <= fresh.len()
-            && self.open_clock(SERVER).is_some()
+            && let Some(id) = self.open_clock(SERVER)
         {
-            self.say_clock(SERVER, None, now_ms);
+            if fresh.iter().filter(|off| **off).count() * 2 <= fresh.len() {
+                self.say_clock(SERVER, None, now_ms);
+            } else if let Some(r) = self.incidents.get_mut(&id) {
+                r.last_ms = r.last_ms.max(now_ms);
+            }
         }
         let Some(w) = self.clocks.get(device).cloned() else {
             return Vec::new();

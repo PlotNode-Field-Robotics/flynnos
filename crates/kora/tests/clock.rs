@@ -179,7 +179,10 @@ fn wrong(kora: &Kora) -> Vec<String> {
     kora.with_real(|e| {
         let mut all: Vec<String> = e
             .incidents()
-            .filter(|r| r.is_open() && r.fingerprint.contains(":clock_wrong:"))
+            .filter(|r| {
+                r.is_open()
+                    && (r.fingerprint == "clock:server" || r.fingerprint.contains(":clock_wrong:"))
+            })
             .map(|r| r.title.clone())
             .collect();
         all.sort();
@@ -264,6 +267,9 @@ fn most_devices_off_alike_is_the_servers_clock_and_one_row() {
     let said = wrong(&kora);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("kora: most devices differ"), "{said:?}");
+    // kept current while the readings go on
+    kora.with_real_mut(|e| e.close_stale(T0 + 20 * MIN));
+    assert_eq!(wrong(&kora).len(), 1);
     for d in &all {
         d.beats(&kora, T0 + 20 * MIN, 1, 0);
     }
@@ -297,4 +303,53 @@ fn not_synchronized_for_a_quarter_hour_is_said_and_chrony_is_not_said_twice() {
         assert_eq!(r.status, 200);
     }
     assert!(wrong(&kora).is_empty(), "{:?}", wrong(&kora));
+}
+
+/// An older Kora cannot close a condition of hers, which gets no heartbeat:
+/// the row is not one, so it ends when nothing keeps it current.
+#[test]
+fn the_servers_row_ends_by_itself_when_nothing_keeps_it() {
+    let t = Tmp::new("serverends");
+    let kora = open(&t.0, T0);
+    let all = [Device::enrol(&kora, "DV-4"), Device::enrol(&kora, "DV-6")];
+    for n in 0..20 {
+        for d in &all {
+            d.beats(&kora, T0 + n * MIN, 1, 10 * MIN);
+        }
+    }
+    assert_eq!(wrong(&kora).len(), 1);
+    kora.with_real_mut(|e| e.close_stale(T0 + 3 * HOUR));
+    assert!(wrong(&kora).is_empty());
+}
+
+#[test]
+fn a_not_synchronized_row_closes_when_the_clock_reads_right_and_is_no_longer_said() {
+    let t = Tmp::new("unsyncquiet");
+    let kora = open(&t.0, T0);
+    let d = Device::enrol(&kora, "DV-4");
+    d.samples(&kora, T0, 10, "ntp_synced", "false");
+    assert_eq!(wrong(&kora).len(), 1);
+    // from now on the samples say neither: right heartbeats only
+    d.beats(&kora, T0 + 20 * MIN, 5, 0);
+    assert_eq!(wrong(&kora).len(), 1, "a short silence is not the end");
+    d.beats(&kora, T0 + 25 * MIN, 10, 0);
+    assert!(wrong(&kora).is_empty(), "{:?}", wrong(&kora));
+}
+
+#[test]
+fn refused_batches_within_a_minute_leave_the_state_file_alone() {
+    let t = Tmp::new("refused");
+    let kora = open(&t.0, T0);
+    let d = Device::enrol(&kora, "DV-4");
+    d.beats(&kora, T0, 1, 48 * HOUR);
+    let state = || std::fs::read(t.0.join("kora").join("real").join("state.json")).unwrap();
+    let first = state();
+    for n in 1..5 {
+        let now = T0 + n * 10_000;
+        let r = d.post(&kora, now + 48 * HOUR, vec![], vec![], now);
+        assert_eq!(r.status, 409, "{r:?}");
+    }
+    assert!(state() == first, "rewritten");
+    d.beats(&kora, T0 + MIN, 1, 48 * HOUR);
+    assert!(state() != first);
 }

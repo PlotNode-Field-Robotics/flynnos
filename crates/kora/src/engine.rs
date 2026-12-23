@@ -232,11 +232,6 @@ pub struct Engine {
     /// Planner tries used by repeats that have no row of their own.
     folded: Vec<rows::Folded>,
     clocks: BTreeMap<String, clock::ClockWatch>,
-    /// Devices whose DNS resolves at the end of the batch being taken, and
-    /// when ([`probes`]).
-    recovered: BTreeMap<String, i64>,
-    /// Held lines of an outage that ended are being planned for.
-    passing: bool,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -427,8 +422,6 @@ impl Engine {
             tickets_live: false,
             folded,
             clocks,
-            recovered: BTreeMap::new(),
-            passing: false,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
