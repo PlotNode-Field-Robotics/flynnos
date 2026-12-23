@@ -77,7 +77,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.44
+v=0.3.45
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -200,11 +200,13 @@ incident; static timers stopped on purpose by their service; a disk mounted
 under `/home` or `/root`, which the service cannot see; a mergerfs pool
 itself (its member disks are watched).
 
-**Limits of the service.** `dist/tentacle.service` allows 128 MB and no swap,
+**Limits of the service.** `dist/tentacle.service` allows 256 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
 works with about 80 MB resident and its CPU comes in bursts; at 64 MB and 10%
 it sat at its memory cap, in swap, and waited long enough that a `systemctl`
-it started could pass its own time limit. The PiKVM drop-in keeps its tighter
+it started could pass its own time limit. The programs it starts count too:
+`apt-get -s upgrade` alone took 108 MB on a media box, and at 112 MB it hung
+for minutes and slowed every collector down (FT-1768). The PiKVM drop-in keeps its tighter
 48 MB (with swap allowed there).
 
 ## When Kora refuses a batch (FT-1570)
@@ -305,12 +307,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.44-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.45-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.44-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.45-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

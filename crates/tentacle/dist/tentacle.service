@@ -52,11 +52,13 @@ CapabilityBoundingSet=CAP_SYSLOG
 # CPU comes in short bursts (a 10% quota was hit in almost half of all
 # 100 ms periods). At the old limits it sat at its memory cap and in swap,
 # and a `systemctl` it started could wait longer than its own 20 s limit.
-# 128M leaves room above the peak; no swap, so it never runs from the disk.
-# MemoryHigh makes the kernel reclaim and slow it down before the hard cap
-# kills it.
-MemoryHigh=112M
-MemoryMax=128M
+# The programs it starts count too: `apt-get -s upgrade` alone took 108 MB on
+# a media box. With MemoryHigh=112M it hung for minutes, and the kernel slowed
+# every other collector down with it (FT-1768). At 224M it finished within 6 s.
+# No swap, so it never runs from the disk. MemoryHigh makes the kernel reclaim
+# and slow it down before the hard cap kills it.
+MemoryHigh=224M
+MemoryMax=256M
 MemorySwapMax=0
 CPUQuota=25%
 TasksMax=64
