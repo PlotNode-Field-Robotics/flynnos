@@ -22,10 +22,12 @@
     getNote,
     getNotes,
     heading,
+    holdDraft,
     linkAbout,
     makeTicket,
     pieces,
     sparkedFor,
+    takeDraft,
     unlinkAbout,
     updateNote,
     whenWords,
@@ -35,7 +37,7 @@
     type Who,
   } from '../lib/notes';
   import { guardLeave, hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
-  import { status } from '../lib/status.svelte';
+  import { beforeSignedOut, status } from '../lib/status.svelte';
   import { failText, tagsOf } from '../lib/ticketEdit';
   import { addAll, pick } from '../lib/upload';
 
@@ -144,8 +146,9 @@
     untrack(reread);
   });
 
-  // a different note opened: leave the editor and the messages behind
-  let shownId: string | null = null;
+  // a different note opened: leave the editor and the messages behind; a draft
+  // held over a sign-in goes back into its editor (FT-1803)
+  let shownId: string | null | undefined;
   $effect(() => {
     const id = route.id;
     if (id === shownId) return;
@@ -156,6 +159,14 @@
     problem = '';
     unsaved = '';
     stale = '';
+    const held = mode === 'new' ? null : takeDraft(id);
+    if (!held) return;
+    mode = id ? 'edit' : 'new';
+    draftNo += 1;
+    draftBody = held.body;
+    draftTags = held.tags;
+    newTags = held.newTags;
+    base = held.base;
   });
 
   const sameTags = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
@@ -182,6 +193,13 @@
       unguard();
     };
   });
+
+  // a session that ends takes this screen away without asking: put the draft aside
+  $effect(() =>
+    beforeSignedOut(() => {
+      if (dirty) holdDraft({ id: mode === 'new' ? null : route.id, body: draftBody, tags: draftTags, newTags, base: $state.snapshot(base) });
+    }),
+  );
 
   /** May the editor be left? Asks when that would lose something typed. */
   function mayDrop(): boolean {
