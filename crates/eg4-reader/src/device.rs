@@ -197,8 +197,9 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         };
         if self.health.consecutive_errors() > 0 {
             log::info(&format!("{}: reading again", self.cfg.name));
-            // Settings lost to the same outage are not left for a slow interval.
-            self.slow_retry |= self.settings_failures.iter().any(|n| *n > 0);
+            // A setting may have been changed on the unit while it was not
+            // being read, whether or not a settings read fell in the outage.
+            self.slow_retry = true;
         }
         self.health.ok(now);
         let faults = self.read_flags(decode::FAULT_START);
@@ -785,6 +786,26 @@ mod tests {
         p.handle_queued(&("eq_time".into(), "30".into(), received), received);
         let written = p.client.into_transport().written;
         assert_eq!(written.len(), 1, "the old value was read, nothing written");
+    }
+
+    #[test]
+    fn settings_are_read_again_after_an_outage_that_missed_the_slow_read() {
+        let mut replies = first_cycle_replies();
+        replies.push(vec![]); // one failed live read, settings not due
+        replies.extend(live_replies());
+        let mut changed = first_cycle_replies();
+        let mut settings = vec![0u16; 38];
+        settings[24] = 550;
+        changed[1] = reply(1, 3, &settings);
+        replies.extend(changed);
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        for s in [0, 5, 10, 15] {
+            p.cycle(t0 + Duration::from_secs(s), 0);
+        }
+        let s = states(&p);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[2]["cfg_max_charging_voltage"], 55.0);
     }
 
     #[test]
