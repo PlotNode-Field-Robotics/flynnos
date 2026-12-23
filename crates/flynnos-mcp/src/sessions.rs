@@ -292,7 +292,8 @@ where
         sx.record_shown(handle, &items, marker);
     }
 
-    /// `get @sessions`: live and idle sessions and the counters. With no
+    /// `get @sessions`: the live sessions and the counters (`@sessions/all`
+    /// adds the idle ones, FT-1658). With no
     /// sextant on this core the list is empty and `enabled` is false.
     pub(crate) fn sessions_registry(&self, live_only: bool) -> Value {
         let Some(sx) = self.sextant.as_ref() else {
@@ -301,7 +302,7 @@ where
         let now = self.store.read(|_, now| now);
         let mut rows = sx.registry();
         rows.sort_by_key(|(s, _)| parse_handle(&s.id).unwrap_or(u64::MAX));
-        // `@sessions/live`: only the live ones, the rest as a count (FT-952)
+        // by default only the live ones, the rest as a count (FT-952, FT-1658)
         let idle_hidden = if live_only {
             rows.iter().filter(|(_, st)| st.as_str() != "live").count()
         } else {

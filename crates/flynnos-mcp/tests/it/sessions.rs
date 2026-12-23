@@ -411,7 +411,8 @@ fn session_rows_carry_no_empty_keys() {
 }
 
 /// FT-952: `@sessions/live` lists only the live sessions and counts the
-/// rest as `not_live`; `@sessions` lists them all and has no such count.
+/// rest as `not_live`, and so does plain `@sessions` (FT-1658);
+/// `@sessions/all` lists them all and has no such count.
 #[test]
 fn sessions_live_lists_only_live_ones_and_counts_the_rest() {
     let t = t(true);
@@ -420,10 +421,13 @@ fn sessions_live_lists_only_live_ones_and_counts_the_rest() {
     // 31 minutes on: the first is idle, the second is live
     t.clock.advance(31 * 60_000);
     let now = t.sx.mint("desk-new", Door::Ssh, "c");
-    let all = t.ok("get", json!({"ids":["@sessions"]}), &a);
+    let all = t.ok("get", json!({"ids":["@sessions/all"]}), &a);
     let f = &all["items"][0]["fields"];
     assert_eq!(f["sessions"].as_array().unwrap().len(), 2, "{all}");
     assert!(f.get("not_live").is_none(), "{all}");
+    // FT-1658: the plain name leaves the idle one out too
+    let plain = t.ok("get", json!({"ids":["@sessions"]}), &a);
+    assert_eq!(plain["items"][0]["fields"]["not_live"], 1, "{plain}");
     let live = t.ok("get", json!({"ids":["@sessions/live"]}), &a);
     let f = &live["items"][0]["fields"];
     let rows = f["sessions"].as_array().unwrap();
