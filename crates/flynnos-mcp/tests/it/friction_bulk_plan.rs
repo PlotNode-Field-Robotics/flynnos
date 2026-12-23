@@ -238,7 +238,8 @@ fn a_brief_ask_and_a_question_close_name_every_changed_ticket() {
     let v = found["results"][0]["rows"][0]["v"].clone();
     let rows = brief_rows(
         &a,
-        json!([{"op":"close","id":q,"expected_version":v,"resolution":"wont_do"}]),
+        json!([{"op":"close","id":q,"expected_version":v,"resolution":"wont_do",
+                "reason":"no longer needed"}]),
     );
     let close = rows_of(&rows, "close")[0];
     assert_eq!(close["resolution"], "wont_do", "{close}");
