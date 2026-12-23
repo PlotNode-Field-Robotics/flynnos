@@ -273,6 +273,10 @@ public class ListenService extends Service {
                 reply(out, 422, "{\"ok\":false,\"error\":\"too big for this screen's memory\"}");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                // uncaught, it would end the app
+                Log.w(TAG, "request broke: " + e.getClass().getSimpleName());
+                reply(out, 500, "{\"ok\":false,\"error\":\"the screen could not do that\"}");
             }
         } catch (IOException e) {
             Log.w(TAG, "request failed: " + e.getClass().getSimpleName());

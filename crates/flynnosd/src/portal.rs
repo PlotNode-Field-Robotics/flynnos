@@ -1280,6 +1280,26 @@ mod tests {
         assert_eq!(again.body["receipt"], first.body["receipt"]);
     }
 
+    /// The web mock answers a capture and its replay with these keys
+    /// (`web/e2e/capture-contract.json`).
+    #[test]
+    fn capture_answers_carry_the_keys_the_web_mock_is_held_to() {
+        let t = t("contract");
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../web/e2e/capture-contract.json")).unwrap();
+        let keys = |r: &CommandReply| {
+            let mut k: Vec<String> = r.body.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            json!(k)
+        };
+        let ops = json!([{"op": "capture", "subject": "a synthetic thought"}]);
+        let first = t.run("apply", ops.clone(), "key-mock-0001");
+        assert_eq!(keys(&first), contract["first_keys"], "{}", first.body);
+        let again = t.run("apply", ops, "key-mock-0001");
+        assert_eq!(keys(&again), contract["replay_keys"], "{}", again.body);
+        assert_eq!(again.body["created"], first.body["created"]);
+    }
+
     #[test]
     fn a_masked_placeholder_is_refused_on_plan_and_inline_apply_and_nothing_is_written() {
         let t = t("mask");

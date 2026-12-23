@@ -3,6 +3,7 @@ package com.flynnos.tv;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -38,6 +39,7 @@ public class ScreenActivity extends Activity {
     private TextView text;
     private WebView web;
     private Command webWaiting;
+    private final PageGate gate = new PageGate();
 
     static boolean isFront() {
         return front != null;
@@ -162,7 +164,13 @@ public class ScreenActivity extends Activity {
             web = Web.make(this);
             web.setWebViewClient(new WebViewClient() {
                 @Override
+                public void onPageStarted(WebView view, String started, Bitmap favicon) {
+                    gate.started(started);
+                }
+
+                @Override
                 public void onPageFinished(WebView view, String loaded) {
+                    if (!gate.answers(loaded)) return;
                     Command w = webWaiting;
                     webWaiting = null;
                     if (w == null) return;
@@ -192,6 +200,7 @@ public class ScreenActivity extends Activity {
         webWaiting = cmd;
         only(web);
         Web.prepare(web, cmd.width);
+        gate.asked(web.getUrl(), url);
         web.loadUrl(url);
     }
 

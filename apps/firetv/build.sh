@@ -47,6 +47,9 @@ if [ -n "${API_CHECK_JAR:-}" ]; then
     $(find src build/gen -name '*.java' ! -path src/com/flynnos/tv/NewApi.java)
   echo "API check: everything but NewApi.java builds against API 25"
 fi
+# The parts that need no Android are tested here, on the build's own Java.
+javac -Xlint:all -Werror -d build/test src/com/flynnos/tv/PageGate.java test/com/flynnos/tv/PageGateTest.java
+java -cp build/test com.flynnos.tv.PageGateTest
 "$bt/d8" --release --min-api 25 --lib "$jar" --output build/dex $(find build/classes -name '*.class')
 (cd build/dex && zip -q -X ../app.apk classes.dex)
 "$bt/zipalign" -f -p 4 build/app.apk build/flynnos-tv-unsigned.apk

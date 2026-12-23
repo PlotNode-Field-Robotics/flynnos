@@ -20,8 +20,12 @@
 //     refused entry never blocks the ones after it.
 //
 // The queue lives in its own IndexedDB database, never in the index's. With
-// no IndexedDB it lives for this page only and the screen says so. Two tabs
-// may both send an entry: the key makes the second one a replay.
+// no IndexedDB it lives for this page only and the screen says so.
+//
+// Each tab holds its own copy in memory, so before a send the entry is read
+// again from the device, under a lock shared by the tabs: one that another tab
+// sent, discarded or cleared (signing out) is dropped, not sent. A send that
+// gets no answer is given up after a while and tried again with the same key.
 
 import { ApiFailure, postJson } from './api';
 import { keyFor, settle } from './captureKeys.svelte';
@@ -158,6 +162,8 @@ function nextN(): number {
 // ---- sending ----
 
 const RETRY_MS = 20_000;
+/** A send with no answer by then is given up, so it cannot hold the queue for ever. */
+const SEND_TIMEOUT_MS = 30_000;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let running: Promise<void> | null = null;
 let again = false;
@@ -178,12 +184,14 @@ function retryLater() {
 /** Send one entry. Returns false if the pass must stop (it stays waiting). */
 async function sendOne(e: QueuedCapture): Promise<boolean> {
   const gone = () => !queue.items.some((i) => i.n === e.n);
+  const giveUp = new AbortController();
+  const limit = setTimeout(() => giveUp.abort(), SEND_TIMEOUT_MS);
   try {
-    const r = await postJson<{ created?: string[]; replayed?: boolean }>('/capture', {
-      subject: e.text,
-      idempotency_key: e.key,
-      ...(e.as ? { as: e.as } : {}),
-    });
+    const r = await postJson<{ created?: string[]; replayed?: boolean }>(
+      '/capture',
+      { subject: e.text, idempotency_key: e.key, ...(e.as ? { as: e.as } : {}) },
+      giveUp.signal,
+    );
     answers.set(e.n, { id: r.created?.[0] ?? null, replayed: r.replayed === true });
     await remove(e.n);
     return true;
@@ -205,7 +213,50 @@ async function sendOne(e: QueuedCapture): Promise<boolean> {
     }
     queue.trouble = 'offline';
     return false;
+  } finally {
+    clearTimeout(limit);
   }
+}
+
+/** One send at a time across tabs, where the browser has locks. */
+function withLock<T>(work: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  if (!locks?.request) return work();
+  return locks.request('flynnos-capture-queue', work) as Promise<T>;
+}
+
+/** Entry n as the device has it now: null when it is not there any more, undefined when that cannot be told. */
+async function onDisk(n: number): Promise<QueuedCapture | null | undefined> {
+  await chain; // this tab's own writes first
+  if (!queue.durable) return undefined;
+  const d = await db();
+  if (!d) return undefined;
+  try {
+    const tx = d.transaction(STORE, 'readonly');
+    const got = tx.objectStore(STORE).get(n);
+    if (!(await done(tx))) return undefined;
+    return (got.result as QueuedCapture | undefined) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Send one entry, unless another tab has dealt with it. Returns false if the pass must stop. */
+function sendIfStillKept(e: QueuedCapture): Promise<boolean> {
+  return withLock(async () => {
+    const kept = await onDisk(e.n);
+    if (kept === null) {
+      const at = queue.items.findIndex((i) => i.n === e.n);
+      if (at >= 0) queue.items.splice(at, 1);
+      return true;
+    }
+    if (kept?.state === 'refused') {
+      e.state = 'refused';
+      e.why = kept.why;
+      return true;
+    }
+    return sendOne(e);
+  });
 }
 
 async function pass() {
@@ -216,7 +267,7 @@ async function pass() {
     const e = queue.items.find((i) => i.state === 'waiting');
     if (!e) break;
     const before = queue.items.length;
-    if (!(await sendOne(e))) break;
+    if (!(await sendIfStillKept(e))) break;
     if (queue.items.length < before) sent += 1;
   }
   if (sent > 0) void syncIndex();

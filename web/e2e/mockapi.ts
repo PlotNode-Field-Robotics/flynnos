@@ -1245,6 +1245,27 @@ function json(route: Route, status: number, body: unknown) {
   });
 }
 
+/** Why the server's capture route would refuse this body (its `kind`), or null (find.rs). */
+function captureProblem(b: Record<string, unknown>): string | null {
+  const text = (v: unknown) => typeof v === 'string';
+  const none = (v: unknown) => v === undefined || v === null;
+  const known = ['subject', 'idempotency_key', 'body', 'tags', 'as'];
+  if (Object.keys(b).some((k) => !known.includes(k))) return 'json';
+  if (!text(b.subject) || !text(b.idempotency_key)) return 'json';
+  if (!(none(b.body) || text(b.body)) || !(none(b.as) || text(b.as))) return 'json';
+  const tags = none(b.tags) ? [] : b.tags;
+  if (!Array.isArray(tags) || !tags.every(text)) return 'json';
+  if (!none(b.as) && b.as !== 'note') return 'as';
+  const note = b.as === 'note';
+  const length = (v: unknown) => [...String(v)].length;
+  const subject = String(b.subject).trim();
+  if (!subject || length(subject) > (note ? 2000 : 80)) return 'subject';
+  if (note && !none(b.body)) return 'body';
+  if (!none(b.body) && length(String(b.body).trim()) > 20_000) return 'body';
+  if (tags.length > 16 || tags.some((t) => !t || length(t) > 40)) return 'tags';
+  return /^[!-~]{8,128}$/.test(String(b.idempotency_key)) ? null : 'idempotency_key';
+}
+
 /** What the browser's own client data says, so the mock can check it. */
 function clientData(s: string): { type: string; challenge: string; origin: string } {
   return JSON.parse(fromB64(s)) as { type: string; challenge: string; origin: string };
@@ -1333,10 +1354,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
 
   // the change stream: an empty, valid stream while signed in (the stand-in
   // server would answer 401 and the page would re-check the session)
+  // every frame carries an id, so a reconnect sends Last-Event-ID
+  let eventId = 0;
+  /** What each capture key was first sent with, to tell a replay from a reused key. */
+  const capturedAs = new Map<string, string>();
   await page.route((url) => url.pathname === '/events', async (route) => {
     if (!state.signedIn) return json(route, 401, { error: 'sign_in_required' });
     const retry = state.eventsRetryMs === null ? '' : `retry: ${state.eventsRetryMs}\n\n`;
-    const frames = state.events.splice(0).join('');
+    const frames = state.events.splice(0).map((f) => `id: ${++eventId}\n${f}`).join('');
     return route.fulfill({ status: 200, contentType: 'text/event-stream', body: `${retry}${frames}: synthetic\n\n` });
   });
 
@@ -2037,6 +2062,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });
       }
       case 'GET /devices':
+        if (await deny()) return;
         return json(route, state.devicesStatus, state.devices);
       case 'GET /loops':
         if (await deny()) return;
@@ -2166,19 +2192,30 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         }
       }
       case 'POST /capture': {
+        // the shape rules, statuses and replay answer of the real route
+        // (find.rs, portal.rs); capture-contract.json holds both to them
         if (await deny()) return;
         const key = body.idempotency_key ?? '';
         const subject = body.subject ?? '';
         const as = typeof body.as === 'string' ? body.as : undefined;
         state.captureLog.push({ subject, key, ...(as ? { as } : {}) });
-        if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
+        const bad = captureProblem(body as unknown as Record<string, unknown>);
+        const refused = state.captureRefuse.includes(subject) ? 'subject' : bad;
+        if (refused) return json(route, 400, { error: 'bad_capture', message: 'synthetic refusal', kind: refused });
         if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
+        const sentAs = JSON.stringify([subject.trim(), as ?? null, body.body ?? null, body.tags ?? null]);
+        const proof = { seq_last: 1, tree_size: 2, record_hash: 'f'.repeat(64), checkpoint: null };
         const had = state.captured.get(key);
-        if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
+        if (had) {
+          // a key a test seeded has no first request to compare with
+          if ((capturedAs.get(key) ?? sentAs) !== sentAs) return json(route, 409, { error: 'idempotency_key_reused' });
+          return json(route, 200, { ok: true, replayed: true, receipt: 'rc-1', created: [had], proof });
+        }
         // a quick note (FT-864) gets a note's id
         const id = as === 'note' ? `NT-${70 + state.captured.size}` : `FT-${900 + state.captured.size}`;
         state.captured.set(key, id);
-        return json(route, 200, { ok: true, applied: 1, created: [id] });
+        capturedAs.set(key, sentAs);
+        return json(route, 200, { ok: true, applied: 1, created: [id], warnings: [], receipt: 'rc-1', proof });
       }
       case 'POST /handoff': {
         if (await deny()) return;
