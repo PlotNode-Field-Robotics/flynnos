@@ -852,13 +852,8 @@ fn zfs_slop_alone_gives_no_second_report() {
             assert_eq!(disks.len(), 1, "{root} {alone}: {disks:?}");
             assert_eq!(field(&disks[0], "zfs"), "pool", "{root} {alone}");
             // the big dataset's own fill, which is more than the pool's
-            let want = if root == "/a" {
-                889.0 / 968.0
-            } else {
-                919.0 / 968.0
-            };
-            let got: f64 = field(&disks[0], "used_pct").parse().unwrap();
-            assert!((got - want * 100.0).abs() < 0.01, "{root} {alone}: {got}");
+            let want = if root == "/a" { "91.8" } else { "94.9" };
+            assert_eq!(field(&disks[0], "used_pct"), want, "{root} {alone}");
         }
     }
 }
