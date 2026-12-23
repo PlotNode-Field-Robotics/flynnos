@@ -166,6 +166,7 @@ Use this to install `flynnos-copy` and its systemd timer on ARCADE for the first
 14. **Turn the nightly timer on** only after steps 11 and 12 are clean:
     `sudo systemctl enable --now flynnos-copy.timer`
     Check: `systemctl list-timers flynnos-copy.timer --no-pager` shows the next run (03:17 local plus up to 20 minutes). After the first night: `systemctl status flynnos-copy.service`, `sudo cat /var/lib/flynnos-copy/last.json` (status, marker and counts only), and the new `nightly copy: m:<marker>, <n> files` commit on the private repo. A failed run leaves the unit failed and a comment on `<FT-n>`; the Portal's home screen then says a service has failed.
+    A missing settings file, deploy key or known_hosts file now FAILS the unit (it shows as a failed service); systemd no longer skips the run.
     Age of the last good copy: `sudo -u flynnos-copy flynnos-copy check --config /etc/flynnos/flynnos.toml --machine arcade` exits 1 when there is none, it is older than 36 hours (`--max-age-h`), or the latest write run failed. No unit runs this yet, so a timer that is disabled or never fires raises nothing by itself: run it when in doubt.
 
 ## Normal failures

@@ -588,10 +588,7 @@ fn copy_main(args: &[String], verify_only: bool) -> ExitCode {
     if last.save(&last_path).is_err() {
         eprintln!("flynnos-copy: cannot write last.json");
     }
-    if code == copy::exit::OK
-        && cfg.mode == config::Mode::Write
-        && last.save(&cfg.state_dir.join(LAST_GOOD_FILE)).is_err()
-    {
+    if check::keep_last_good(&cfg.state_dir, &last, code).is_err() {
         eprintln!("flynnos-copy: cannot write {LAST_GOOD_FILE}");
     }
     if code != copy::exit::OK

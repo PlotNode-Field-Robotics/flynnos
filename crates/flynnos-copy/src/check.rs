@@ -127,6 +127,18 @@ pub const AGE_SCHEMA: &str = "copy-check/1";
 /// How old the last good copy may be: one missed night plus slack.
 pub const MAX_AGE_HOURS: u64 = 36;
 
+/// How far ahead of the clock a good copy's time may be.
+const MAX_AHEAD_SECS: u64 = 3600;
+
+/// Keep `run` as the last good copy, when it is one: a write run that exited
+/// 0. Any other run leaves the record as it is.
+pub fn keep_last_good(state_dir: &Path, run: &LastRun, exit_code: u8) -> std::io::Result<()> {
+    if exit_code != crate::copy::exit::OK || run.mode != Mode::Write.as_str() {
+        return Ok(());
+    }
+    run.save(&state_dir.join(LAST_GOOD_FILE))
+}
+
 /// What the run records in `state_dir` say about the copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Age {
@@ -170,6 +182,11 @@ pub fn age(state_dir: &Path, now: u64, max_age_hours: u64) -> Age {
         _ => last.ok().flatten().filter(good).map(|r| r.at),
     };
     let age_secs = at.map(|at| now.saturating_sub(at));
+    // a time well ahead of the clock (it stepped back) would read as age 0
+    // until the clock passes it again
+    if at.is_some_and(|at| at > now.saturating_add(MAX_AHEAD_SECS)) {
+        problems.push("good_copy_in_future");
+    }
     match age_secs {
         None => problems.push("no_good_copy"),
         Some(a) if a > max_age_hours.saturating_mul(3600) => problems.push("good_copy_stale"),

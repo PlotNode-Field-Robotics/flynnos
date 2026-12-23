@@ -77,7 +77,7 @@ flynnos-copy import --design ~/design --dry-run -- ssh arcade-runner
 
 Use: `flynnos-copy check [--config FILE] [--machine NAME] [--max-age-h N]`
 
-Says whether the copy is still working, from the records in `state_dir`: `last.json` (the latest run) and `last-good.json` (the latest write run that exited 0). It prints `{"schema":"copy-check/1","ok":...,"age_hours":...,"problems":[...]}`. The problems are `no_good_copy`, `good_copy_stale` (older than `--max-age-h`, default 36), `last_run_failed` (the latest run was a write run that did not end `ok`) and `last_run_unreadable`. It opens no door and makes no network call. Nothing runs it on its own.
+Says whether the copy is still working, from the records in `state_dir`: `last.json` (the latest run) and `last-good.json` (the latest write run that exited 0). It prints `{"schema":"copy-check/1","ok":...,"age_hours":...,"problems":[...]}`. The problems are `no_good_copy`, `good_copy_stale` (older than `--max-age-h`, default 36), `good_copy_in_future` (its time is more than an hour ahead of the clock), `last_run_failed` (the latest run was a write run that did not end `ok`) and `last_run_unreadable`. It opens no door and makes no network call. Nothing runs it on its own.
 
 Exit 0 when there is no problem, 1 when there is one, 2 for usage or settings that do not parse.
 
