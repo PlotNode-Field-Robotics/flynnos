@@ -41,6 +41,7 @@ mod forms;
 mod friction_b6_finish;
 mod friction_b8;
 mod friction_batch6;
+mod friction_bulk_plan;
 mod friction_changed;
 mod friction_claim_token;
 mod friction_claims;

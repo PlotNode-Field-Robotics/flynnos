@@ -2170,6 +2170,7 @@ where
             // per value), as the plain op does
             let mut template_note: Option<Value> = None;
             let o_has_reason = op.get("reason").is_some();
+            let o_values = op.get("values").cloned().unwrap_or_default();
             if op.get("op").and_then(Value::as_str) == Some("for_each")
                 && let Some(o) = op.as_object_mut()
                 && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
@@ -2184,6 +2185,19 @@ where
                         )
                         .fix("give the reason once: on the for_each, or in the template"),
                     );
+                }
+                // checked here, where the template still has its note
+                if let Some(values) = o_values.as_array() {
+                    let whole = Value::Object(t.clone());
+                    for (k, key) in flynnos_items::plan::unused_value_keys(&whole, values) {
+                        problems.push(Problem::new(
+                            format!("{path}/values/{k}/{key}"),
+                            "invalid_argument",
+                            format!(
+                                "the template never uses {{value.{key}}}; use it or drop the key"
+                            ),
+                        ));
+                    }
                 }
                 if matches!(
                     t.get("op").and_then(Value::as_str),
@@ -2365,14 +2379,22 @@ where
                         "note on a template of an item made in this plan: it has no id to comment on until the apply",
                     )),
                     Some(tid) => {
-                        for (k, val) in values.iter().enumerate() {
-                            let sval = match val {
-                                Value::String(s) => s.clone(),
-                                Value::Number(n) => n.to_string(),
-                                _ => continue, // the planner names a bad value
+                        use flynnos_items::plan::{MAX_OPS, subst_template};
+                        let (tid, note) = (Value::String(tid), note.clone());
+                        for k in 0..values.len().min(MAX_OPS) {
+                            // the planner names a value that is bad by itself
+                            if subst_template(&Value::Null, &values, k).is_err() {
+                                continue;
+                            }
+                            let filled = subst_template(&tid, &values, k)
+                                .and_then(|id| Ok((id, subst_template(&note, &values, k)?)));
+                            let (id, body) = match filled {
+                                Ok(x) => x,
+                                Err(m) => {
+                                    problems.push(Problem::new(np.clone(), "invalid_argument", m));
+                                    continue;
+                                }
                             };
-                            let id = flynnos_items::plan::subst_template(&Value::String(tid.clone()), k + 1, &sval);
-                            let body = flynnos_items::plan::subst_template(&note, k + 1, &sval);
                             let c = json!({"op": "comment", "id": id, "body": body});
                             match self.comment_op(&c, &path) {
                                 Ok(c) => {

@@ -445,6 +445,7 @@ up() { # one AUTO=1 run on the box, with extra env words
   [ ! -e "$x/state/arcade-update.lock" ] || flock -w 10 "$x/state/arcade-update.lock" true
   env PATH="$x/stub:$PATH" STUB_LOG="$x/log" BOX="$x" STATE_DIR="$x/state" BIN_DIR="$x/bin" LIB_DIR="$x/lib" \
     WEB_ROOT="$x/web" CREDENTIALS_DIRECTORY="$w/creds" PORTAL_URL=https://portal.example.invalid AUTO=1 \
+    UPDATER_PATH="$x/host/flynnos-arcade-update" UNIT_DIR="$x/host" \
     STATUS_TRIES=2 RESTART_TIMEOUT=2 "$@" \
     bash -c 'echo $$ > "$BOX/pid"; exec bash "$BOX/update.sh"' > "$x/out" 2> "$x/err"
 }
@@ -917,6 +918,67 @@ grep -q '^bbbbbbb [^ ]* rolled back:' "$x/state/arcade-failed" || no "after a cu
 grep -q ccccccc "$x/state/arcade-failed" && no "after a cut-off line: it was kept"
 up || no "after a cut-off line, next run: exit $?"
 grep -q 'restart flynnosd' "$x/log" && no "after a cut-off line: tried again"
+
+# FT-1620: hand-installed files that differ from the copies in the build are
+# named, one line each, and nothing else happens. made-up file contents
+host_names="arcade-update.sh:flynnos-arcade-update flynnos-update.service:flynnos-update.service
+  flynnos-update.timer:flynnos-update.timer flynnos-tv-update.service:flynnos-tv-update.service"
+host_release() { # a newest build that carries host/, installed here as it is there
+  local t=flynnos-aarch64-linux-bbbbbbb pair
+  release bbbbbbb 2 ok
+  rm -rf "${x:?}/host"
+  mkdir -p "$x/host" "$x/pkg/$t/host"
+  for pair in $host_names; do
+    echo "made-up ${pair%:*}" > "$x/pkg/$t/host/${pair%:*}"
+    echo "made-up ${pair%:*}" > "$x/host/${pair#*:}"
+  done
+  # the build carries the template; the live Caddyfile is hand-edited
+  echo "made-up template" > "$x/pkg/$t/host/Caddyfile.template"
+  echo "made-up live Caddyfile" > "$x/host/Caddyfile"
+  pack
+}
+pack() {
+  local t=flynnos-aarch64-linux-bbbbbbb
+  tar -czf "$x/rel/$t.tar.gz" -C "$x/pkg" "$t"
+  (cd "$x/rel" && sha256sum "$t.tar.gz" > SHA256SUMS)
+}
+drift_lines() { grep -c 'differs from build bbbbbbb: install it by hand' "$x/out" || true; }
+host_release
+box ok
+up || no "no drift: exit $? $(cat "$x/out" "$x/err")"
+[ "$(drift_lines)" = 0 ] || no "no drift: $(cat "$x/out")"
+for pair in $host_names; do
+  f=${pair#*:}
+  host_release
+  box ok
+  echo "older" > "$x/host/$f"
+  up || no "drift in $f: exit $? $(cat "$x/out" "$x/err")"
+  is_new "drift in $f"
+  says "drift in $f" "^flynnos-update: installed $x/host/$f differs from build bbbbbbb: install it by hand"
+  [ "$(drift_lines)" = 1 ] || no "drift in $f: $(cat "$x/out")"
+  [ "$(cat "$x/host/$f")" = older ] || no "drift in $f: the installed file was changed"
+done
+# a file that is not installed here, and a build from before host/, say nothing
+host_release
+box ok
+rm "$x/host/flynnos-tv-update.service"
+up || no "unit not installed: exit $?"
+[ "$(drift_lines)" = 0 ] || no "unit not installed: $(cat "$x/out")"
+release bbbbbbb 2 ok
+box ok
+echo "older" > "$x/host/flynnos-update.timer"
+up || no "build without host/: exit $?"
+[ "$(drift_lines)" = 0 ] || no "build without host/: $(cat "$x/out")"
+# a moved libpdfium pin: the old updater is named before the build is refused
+host_release
+box ok
+echo "older" > "$x/host/flynnos-arcade-update"
+echo "another library" > "$x/pkg/flynnos-aarch64-linux-bbbbbbb/libpdfium.so"
+pack
+up && no "pin moved: exit 0"
+is_old "pin moved"
+says "pin moved" "installed $x/host/flynnos-arcade-update differs from build bbbbbbb"
+says "pin moved" 'not the pinned build'
 
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"
