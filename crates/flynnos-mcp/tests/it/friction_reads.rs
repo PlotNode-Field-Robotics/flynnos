@@ -41,6 +41,14 @@ fn cap(d: &RecordingDoor<'_>, subject: &str, key: &str) -> String {
     ))
 }
 
+/// The budget a brief with a cut model names for getting everything.
+fn need_of(b: &serde_json::Value) -> usize {
+    assert_eq!(b["model"], "model cut: get @kinds reads it", "{b}");
+    b["cut_read"]["model"]["arguments"]["budget"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{}", b["cut_read"])) as usize
+}
+
 /// FT-406: a small budget gets a one-line pointer for `model` and the cut
 /// names it; the default and a big budget keep the model text unchanged.
 #[test]
@@ -54,23 +62,13 @@ fn a_small_budget_cuts_the_model_to_a_pointer() {
     assert!(!full["cut"].as_array().unwrap().contains(&json!("model")));
 
     let small = d.ok("brief", json!({"budget": 500}));
-    let ptr = small["model"].as_str().unwrap();
-    assert!(
-        ptr.starts_with("model cut: get @kinds reads it; brief with budget >= "),
-        "{ptr}"
-    );
-    assert!(ptr.len() < 100, "{ptr}");
+    // the pointer never varies (FT-1486); the budget is in `cut_read`
+    assert_eq!(small["model"], "model cut: get @kinds reads it");
     assert_eq!(small["cut"][0], "model", "{}", small["cut"]);
     assert_eq!(small["model_v"], full["model_v"]);
 
-    // the floor the pointer names is enough to get the text back
-    let floor: usize = ptr
-        .trim_start_matches("model cut: get @kinds reads it; brief with budget >= ")
-        .split(' ')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    // the budget `cut_read` names is enough to get the text back
+    let floor = need_of(&small);
     let again = d.ok("brief", json!({"budget": floor}));
     assert_eq!(again["model"], json!(model));
     let big = d.ok("brief", json!({"budget": 50000}));
@@ -94,17 +92,6 @@ fn a_mid_budget_fills_next_before_the_model() {
     let full = d.ok("brief", json!({"budget": 50000}));
     let model = full["model"].as_str().unwrap().to_owned();
     assert_eq!(full["cut"], json!([]), "{}", full["cut"]);
-    let need_of = |b: &serde_json::Value| -> usize {
-        b["model"]
-            .as_str()
-            .unwrap()
-            .trim_start_matches("model cut: get @kinds reads it; brief with budget >= ")
-            .split(' ')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap_or_else(|_| panic!("{}", b["model"]))
-    };
     let need = need_of(&d.ok("brief", json!({"budget": 500})));
     // a little under what brings everything: the lists win, the model waits
     let mid = d.ok("brief", json!({"budget": need - 150}));
@@ -115,6 +102,32 @@ fn a_mid_budget_fills_next_before_the_model() {
     let again = d.ok("brief", json!({"budget": need}));
     assert_eq!(again["model"], json!(model), "{}", again["cut"]);
     assert_eq!(again["next"], full["next"]);
+}
+
+/// FT-1486: a ticket added between two budgeted briefs changes nothing
+/// before `goal`, so a cached prefix holds through the rules.
+#[test]
+fn two_budgeted_briefs_share_the_bytes_before_goal() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let text = || {
+        let r = c.call(
+            "brief",
+            json!({"budget": 500}).as_object().cloned(),
+            &agent("desk"),
+        );
+        serde_json::to_value(&r.content[0]).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    cap(&d, "first synthetic item", "k-fr-1486-01");
+    let a = text();
+    cap(&d, "second synthetic item", "k-fr-1486-02");
+    let b = text();
+    let cut = a.find("\"goal\":").unwrap();
+    assert!(a[..cut].contains("model cut: get @kinds reads it"), "{a}");
+    assert_eq!(a[..cut], b[..cut]);
 }
 
 /// FT-367: find rows are flat (the requested fields beside id, kind, v);

@@ -47,6 +47,12 @@ pub const BUDGET_MAX: usize = 50_000;
 /// Tokens the rest of the stable block needs beside the model text; the model
 /// is cut to a pointer when the budget is under its own size plus this (FT-406).
 pub const MODEL_HEADROOM: usize = 300;
+/// The pointer in place of a cut model text. It never varies, so the reading
+/// side's cached prefix holds past it (FT-1486); a budget that brings the
+/// text is in `cut_read.model`, at the end.
+const MODEL_CUT: &str = "model cut: get @kinds reads it";
+/// Characters of the newest status title a floor budget keeps for the card.
+const CARD_TITLE: usize = 60;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
 /// Field names in one retraction row's `changed`; the rest are a count, so a
@@ -842,6 +848,14 @@ where
             }
         }
         let is_new = sid.is_some() && prior_cursor.is_none() && prior_brief_ms.is_none();
+        // FT-1486: a session the sextant dropped leaves no sent-marks behind
+        if let Some(sx) = sx {
+            for sent in [&cfg.model_sent, &cfg.rules_sent] {
+                sent.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|s, _| sx.session(s).is_some());
+            }
+        }
 
         // ---- delta basis: explicit since, session cursor, principal, none
         let mut basis_name = "none";
@@ -1118,10 +1132,7 @@ where
         if send_model {
             o.push("model", json!(g.model));
         } else if model_cut {
-            o.push(
-                "model",
-                json!("model cut: get @kinds reads it, or send a budget that fits it"),
-            );
+            o.push("model", json!(MODEL_CUT));
         }
         // FT-442: the full rules go once per session while `rules_v` is
         // unchanged; a later brief (with `since`) lists only the safety-
@@ -1379,6 +1390,10 @@ where
             }
             o.push("changes", ch);
         }
+        // the budgets that bring back what was cut; they vary with the lists,
+        // so they go in `cut_read`, after everything stable (FT-1486)
+        let mut rules_need = None;
+        let mut model_need = None;
         let mut rules_cut = false;
         if count_rules && !rules_unchanged && tokens_of(&o.to_text()) > budget {
             // the answer as it stands, full rules in, is what they need
@@ -1400,11 +1415,12 @@ where
                     "rules_short",
                     "rules_note",
                     json!(format!(
-                        "rules cut to fit budget {budget}: safety rules in full, the rest as id and first words in rules_short; brief again with budget >= {need} and no rules_v for all of them in full"
+                        "rules cut to fit budget {budget}: safety rules in full, the rest as id and first words in rules_short; the call in cut_read, with no rules_v, brings all of them in full"
                     )),
                 );
                 cut.insert(0, "rules".to_owned());
                 rules_cut = true;
+                rules_need = Some(need);
                 // FT-887: a budget so small that even the first words do not
                 // fit gets the ids alone (no rule disappears, FT-800); one
                 // rule is read with get @rule/<id>
@@ -1418,7 +1434,7 @@ where
                         "rules_short",
                         "rules_note",
                         json!(format!(
-                            "rules cut to fit budget {budget}: safety in full, the rest ids only in rules_short (get @rule/<id>); budget >= {need}, no rules_v, brings all"
+                            "rules cut to fit budget {budget}: safety in full, the rest ids only in rules_short (get @rule/<id>); cut_read has the call for all, send no rules_v"
                         )),
                     );
                 }
@@ -1440,17 +1456,10 @@ where
                         .insert(sid.clone(), model_v.clone());
                 }
             } else {
-                // a budget that really brings it: every list in full plus
-                // the model text
-                // the answer with every list and every rule in full, as
-                // measured before any cut, plus the model and the cut key
-                let need = full_need.saturating_sub(pointer) + model_tokens + 20;
-                o.push(
-                    "model",
-                    json!(format!(
-                        "model cut: get @kinds reads it; brief with budget >= {need} brings it with every list"
-                    )),
-                );
+                // a budget that really brings it: the answer with every list
+                // and every rule in full, as measured before any cut, plus
+                // the model and the cut keys
+                model_need = Some(full_need.saturating_sub(pointer) + model_tokens + 20);
             }
         }
         if model_cut {
@@ -1512,14 +1521,15 @@ where
                 json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}}),
             );
         }
-        // FT-887: at a floor budget the model and rules notes already name
-        // their read, so the second copy goes
-        if count_rules
-            && tokens_of(&o.to_text()) + tokens_of(&Value::Object(reads.clone()).to_string())
-                > budget
-        {
-            reads.remove("model");
-            reads.remove("rules");
+        for (part, need) in [("model", model_need), ("rules", rules_need)] {
+            if let Some(need) = need
+                && cut.iter().any(|k| k == part)
+            {
+                reads.insert(
+                    part.into(),
+                    json!({"tool": "brief", "arguments": {"budget": need.min(BUDGET_MAX)}}),
+                );
+            }
         }
         // FT-887: over the budget with the parts that are never cut: one
         // generic read, not a call per part
@@ -2691,16 +2701,53 @@ fn drop_for_real_ledgers(o: &mut Ordered, budget: usize, cut: &mut Vec<String>, 
         if !tight(o) {
             return;
         }
+        // FT-1780: the card shows these, so they shrink instead of going:
+        // an absent one reads as "working on nothing", "last update none"
+        if matches!(key, "working_on" | "status_updates") {
+            if let Some(x) = o.get(key) {
+                let slim = for_the_card(key, x);
+                if slim != *x {
+                    o.push(key, slim);
+                    cut.push(key.to_owned());
+                }
+            }
+            continue;
+        }
         if o.remove(key).is_some() {
             cut.push(key.to_owned());
         }
     }
 }
 
+/// What the card shows of `working_on` or `status_updates`, and no more: the
+/// count of tickets in doing; the newest update's id and title, its age and
+/// how many are new.
+fn for_the_card(key: &str, x: &Value) -> Value {
+    if key == "working_on" {
+        return json!({"total": x["total"]});
+    }
+    let mut out = x.clone();
+    if let Some(Value::Array(rows)) = x.get("recent") {
+        out["recent"] = rows
+            .iter()
+            .take(1)
+            .map(|r| {
+                let mut r = id_and_title(r);
+                if let Some(t) = r["title"].as_str() {
+                    r["title"] = json!(t.chars().take(CARD_TITLE).collect::<String>());
+                }
+                r
+            })
+            .collect();
+    }
+    out
+}
+
 /// FT-887: the last trims at a small budget on a big ledger. Devices are two
 /// numbers; empty lists, zeros and empty strings go; so do the sentences and
 /// blocks that only repeat what the card or one read says. The card, the
-/// safety rules, the needs-Flynn rows and the retractions are not touched.
+/// safety rules, the needs-Flynn rows and the retractions are not touched,
+/// and what the cockpit card shows stays (FT-1780).
 /// Each name goes in the cut list.
 fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
     if let Some(d) = o.get("devices").cloned() {
@@ -2708,13 +2755,23 @@ fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
         let up = d.get("up").cloned().unwrap_or(json!(0));
         o.push("devices", json!({"up": up, "off_total": off}));
     }
-    // health keeps only `safe`, and only when the card does not say it
+    // health keeps whether the card is signed (FT-1780), and `safe` only
+    // when the card does not say it
     let card_safe = o.get("card").and_then(|c| c.get("safe")).cloned();
     if let Some(h) = o.get("health").cloned() {
-        if card_safe.is_some() && h.get("safe") == card_safe.as_ref() {
+        let mut slim = serde_json::Map::new();
+        if let Some(sf) = h.get("safe")
+            && card_safe.as_ref() != Some(sf)
+        {
+            slim.insert("safe".into(), sf.clone());
+        }
+        if let Some(c) = h.get("card") {
+            slim.insert("card".into(), c.clone());
+        }
+        if slim.is_empty() {
             o.remove("health");
-        } else if let Some(sf) = h.get("safe") {
-            o.push("health", json!({"safe": sf}));
+        } else {
+            o.push("health", Value::Object(slim));
         }
         cut.push("health".to_owned());
     }
@@ -2740,7 +2797,7 @@ fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
             ) && o.get(k).is_some_and(|v| {
                 v.as_array().is_some_and(Vec::is_empty)
                     || v.as_str() == Some("")
-                    || (k.ends_with("_total") && v.as_u64() == Some(0))
+                    || (k.ends_with("_total") && *k != "needs_flynn_total" && v.as_u64() == Some(0))
             })
         })
         .map(str::to_owned)
@@ -3369,7 +3426,6 @@ mod tests {
             "dangling",
             "next",
             "goal",
-            "health",
             "stalled_total",
             "model",
             "model_v",
@@ -3380,6 +3436,8 @@ mod tests {
         ] {
             assert!(o.get(k).is_none(), "{k} is still there: {}", o.to_text());
         }
+        // health keeps what the card shows and nothing else (FT-1780)
+        assert_eq!(o.get("health"), Some(&json!({"card": "signed"})));
         // what stays whole: the totals that are not zero, the card, the
         // safety rules, the needs-Flynn rows, the ack retractions
         assert_eq!(o.get("dangling_total"), Some(&json!(196)));
@@ -3398,5 +3456,84 @@ mod tests {
         assert!(used <= 1500, "{used} tokens: {}", o.to_text());
         let why = over_budget_why(&o, 800);
         assert!(why.contains("rules") && why.contains("budget 800"), "{why}");
+    }
+
+    /// FT-1780: what the card shows survives the deepest trim.
+    #[test]
+    fn a_floor_budget_keeps_what_the_card_shows() {
+        let long = "synthetic words ".repeat(100);
+        let mut o = Ordered::new();
+        o.push("counts", json!({"task": {"open": 200, "closed": 1}}));
+        o.push("needs_flynn", json!([]));
+        o.push("needs_flynn_total", json!(0));
+        o.push(
+            "working_on",
+            json!({"total": 6, "items": [{"id": "FT-1", "title": long}]}),
+        );
+        o.push(
+            "status_updates",
+            json!({"total": 2, "new": 1, "newest_age_s": 60,
+                "recent": [{"id": "SU-2", "title": "Synthetic two", "body": long},
+                           {"id": "SU-1", "title": "Synthetic one"}]}),
+        );
+        o.push("filler", json!(long));
+        let mut cut = Vec::new();
+        let mut real = false;
+        drop_for_real_ledgers(&mut o, 500, &mut cut, &mut real);
+        final_trims(&mut o, &mut cut);
+        assert_eq!(o.get("working_on"), Some(&json!({"total": 6})));
+        assert_eq!(
+            o.get("status_updates"),
+            Some(&json!({"total": 2, "new": 1, "newest_age_s": 60,
+                "recent": [{"id": "SU-2", "title": "Synthetic two"}]}))
+        );
+        assert_eq!(o.get("needs_flynn_total"), Some(&json!(0)));
+    }
+
+    /// FT-1486 (MCPBR-12): the sent-marks of a dropped session go with it.
+    #[test]
+    fn sent_marks_of_a_dropped_session_are_forgotten() {
+        let zone = flynnos_platform::HomeZone::default();
+        let clock = Arc::new(flynnos_items::store::ManualClock::new(1_796_472_000_000));
+        let tron = flynnos_tron::Tron::boot(
+            disc_store_file::MemStore::new(),
+            crate::default_plugins(&zone).unwrap(),
+            flynnos_tron::TronConfig::default(),
+            clock.clone(),
+            Arc::new(flynnos_items::store::CounterRng::default()),
+        )
+        .unwrap();
+        let sx = flynnos_sextant::Sextant::open(
+            Box::new(flynnos_sextant::MemOpStore::new(clock.clone())),
+            clock.clone(),
+            Arc::new(flynnos_items::store::CounterRng::default()),
+            flynnos_sextant::SextantConfig::default(),
+        )
+        .unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            crate::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        )
+        .with_sextant(Arc::new(sx))
+        .with_brief_cfg(BriefCfg::default());
+        let who = crate::Ident {
+            actor: Some(flynnos_items::model::Actor {
+                agent: "desk-a".into(),
+                session: "desk-a-conn".into(),
+            }),
+            door: crate::core::Door::Local,
+            scopes: None,
+        };
+        core.briefing(&who, None, BUDGET_MAX);
+        clock.advance(100 * 24 * 3_600_000);
+        core.sextant.as_ref().unwrap().maintain();
+        core.briefing(&who, None, BUDGET_MAX);
+        assert_eq!(core.brief_cfg.rules_sent.lock().unwrap().len(), 1);
+        assert_eq!(core.brief_cfg.model_sent.lock().unwrap().len(), 1);
     }
 }

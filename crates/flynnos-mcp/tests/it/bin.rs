@@ -249,3 +249,41 @@ fn an_inaccessible_data_dir_is_refused_with_a_clear_message() {
     assert!(err.contains("service user"), "says what to do: {err}");
     assert!(err.contains("dedicated key"), "says what to do: {err}");
 }
+
+/// FT-1486 (MCPBR-11): `--http` over a ledger reads the data dir's brief
+/// settings and keeps sessions, as the hub does.
+#[test]
+fn http_over_a_ledger_serves_the_configured_brief() {
+    let dir = std::env::temp_dir().join(format!("flynnos-mcp-http-brief-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sextant")).unwrap();
+    let file = flynnos_mcp::brief_cfg::BriefFile {
+        goal: "synthetic goal".into(),
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.join("sextant").join(flynnos_mcp::brief_cfg::BRIEF_FILE),
+        file.to_json(),
+    )
+    .unwrap();
+    let ledger = dir.join("ledger.seg");
+    let s = start(
+        &["--data", ledger.to_str().unwrap(), "--agent", "desk-a"],
+        None,
+    );
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"brief","arguments":{}}}"#;
+    let mut t = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    write!(
+        t,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+        s.port,
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    let _ = t.read_to_string(&mut out);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.contains("synthetic goal"), "{out}");
+    assert!(out.contains("s-1-"), "{out}");
+}

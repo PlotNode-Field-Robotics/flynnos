@@ -1065,7 +1065,7 @@ where
         };
         let one = vec![Src::Bytes(bytes, name.to_owned())];
         let (recs, done) = self.store_files(up, who, one, key).map_err(|e| match e {
-            StoreErr::Blob(e) => ("payload_too_large", format!("the blob store said no: {e}")),
+            StoreErr::Blob(e) => blob_fail(&e),
             StoreErr::Changed => (
                 "conflict",
                 "the bytes changed while they were stored".into(),
@@ -1090,23 +1090,29 @@ where
     }
 
     fn blob_error(&self, op: &str, e: flynnos_blobs::Error) -> CallToolResult {
-        use flynnos_blobs::Error as E;
-        let (code, msg) = match &e {
-            E::FileTooLarge { limit } => (
-                "payload_too_large",
-                format!("a file is over the {limit} byte limit; nothing was recorded"),
-            ),
-            E::StoreFull { limit } => (
-                "payload_too_large",
-                format!("the blob store would pass its {limit} byte quota; nothing was recorded"),
-            ),
-            E::Locked => (
-                "unavailable",
-                "the blob store is busy in another process; try again".into(),
-            ),
-            _ => ("internal_error", format!("the blob store failed: {e}")),
-        };
+        let (code, msg) = blob_fail(&e);
         write_refused(op, code, msg, json!({}), json!({}))
+    }
+}
+
+/// The code and words for a blob-store error: only a size or quota limit is
+/// `payload_too_large`.
+fn blob_fail(e: &flynnos_blobs::Error) -> (&'static str, String) {
+    use flynnos_blobs::Error as E;
+    match e {
+        E::FileTooLarge { limit } => (
+            "payload_too_large",
+            format!("a file is over the {limit} byte limit; nothing was recorded"),
+        ),
+        E::StoreFull { limit } => (
+            "payload_too_large",
+            format!("the blob store would pass its {limit} byte quota; nothing was recorded"),
+        ),
+        E::Locked => (
+            "unavailable",
+            "the blob store is busy in another process; try again".into(),
+        ),
+        _ => ("internal_error", format!("the blob store failed: {e}")),
     }
 }
 
@@ -1154,5 +1160,40 @@ mod tests {
         assert!(base64_decode("a").is_none());
         assert!(base64_decode("aG=s").is_none());
         assert!(base64_decode("aGVsbG8*").is_none());
+    }
+
+    /// FT-1486 (MCPBR-13): a broken blob store is not "payload too large".
+    #[test]
+    fn a_broken_blob_store_is_not_payload_too_large() {
+        use std::sync::Arc;
+        let zone = flynnos_platform::HomeZone::default();
+        let tron = flynnos_tron::Tron::boot(
+            disc_store_file::MemStore::new(),
+            crate::default_plugins(&zone).unwrap(),
+            flynnos_tron::TronConfig::default(),
+            Arc::new(flynnos_items::store::SystemClock),
+            Arc::new(flynnos_items::store::OsRng),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("flynnos-mcp-blobfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let up = Uploads::new(dir.clone(), &[], None, DEFAULT_QUOTA).unwrap();
+        let core = crate::Core::new(
+            Arc::new(tron),
+            crate::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        )
+        .with_uploads(up);
+        // a file where the store wants its directory
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let who = Principal::mcp("desk-a".to_owned(), "desk-a-conn".to_owned());
+        let r = core.store_one(&who, b"synthetic".to_vec(), "a.txt", "k-blobfail-01");
+        let _ = std::fs::remove_file(&dir);
+        assert_eq!(r.unwrap_err().0, "internal_error");
     }
 }

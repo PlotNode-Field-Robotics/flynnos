@@ -165,9 +165,14 @@ fn a_set_budget_caps_the_rules() {
     assert_eq!(ids(&small["rules"]), ["RL-1"]);
     let note = small["rules_note"].as_str().unwrap();
     assert!(
-        note.contains("rules cut to fit budget 500") && note.contains("budget >="),
+        note.contains("rules cut to fit budget 500") && note.contains("cut_read"),
         "{note}"
     );
+    // the call it points at brings every rule (FT-1486)
+    let call = &small["cut_read"]["rules"];
+    assert_eq!(call["tool"], "brief", "{}", small["cut_read"]);
+    let all = brief(&c, call["arguments"].clone());
+    assert_eq!(ids(&all["rules"]), ["RL-1", "RL-2"]);
     let cut = small["cut"].as_array().unwrap();
     assert!(cut.contains(&json!("rules")), "{cut:?}");
     // the never-cut part is still over 500 here, and the answer says so
