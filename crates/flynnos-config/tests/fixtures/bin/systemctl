@@ -1,0 +1,8 @@
+#!/bin/sh
+# Test stand-in for systemctl: logs what it was asked; no unit is touched.
+echo "$*" >> "$FAKE_SYSTEMCTL_LOG"
+if [ "$1" = show ]; then
+    echo loaded
+elif [ "$1" = is-failed ]; then
+    [ -n "$FAKE_SYSTEMCTL_FAILED" ]
+fi

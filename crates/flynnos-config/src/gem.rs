@@ -118,7 +118,7 @@ pub const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--restart",
-        ": apply or rollback, restart flynnosd.service afterwards if its file was written (not with --try)",
+        ": apply or rollback, restart flynnosd.service afterwards if its file was written",
     ),
     (
         "--unrecorded",
