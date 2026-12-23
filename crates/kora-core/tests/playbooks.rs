@@ -2135,16 +2135,23 @@ fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
     for (id, e, roles) in all_cases() {
         let mut p = planner();
         let ctx = ctx_at(T0, roles);
+        // a maintenance flow counts by its steps: one that only records
+        // leaves a Mac nothing to refuse (FT-1371)
+        let act = |verb: &str| !playbook::ESCALATE_VERBS.contains(&verb);
         let had_act = p
             .playbooks()
             .iter()
             .find(|pb| pb.id == id)
             .is_some_and(|pb| {
                 !pb.pause.is_empty()
-                    || pb
-                        .remedy
-                        .iter()
-                        .any(|s| !playbook::ESCALATE_VERBS.contains(&s.verb.as_str()))
+                    || pb.remedy.iter().any(|s| {
+                        if s.verb != "run_maintenance" {
+                            return act(&s.verb);
+                        }
+                        let flow = p.flow(&s.args[0]).expect("the flow");
+                        let steps = flow.expand(&Default::default()).steps;
+                        steps.iter().any(|s| act(&s.verb))
+                    })
             });
         let e = e.with_field("os", "macos");
         let out = p.plan(&e, &ctx);
