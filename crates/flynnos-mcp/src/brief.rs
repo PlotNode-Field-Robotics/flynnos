@@ -668,6 +668,19 @@ fn tokens_of(text: &str) -> usize {
     (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
 }
 
+/// The keys of a row that carry text of the item the row names, and the field
+/// each one is read from (FT-1771). Titles are handled apart.
+const ROW_TEXT: &[(&str, &str)] = &[
+    ("body", "body"),
+    ("check", "acceptance"),
+    ("choices", "choices"),
+    ("objective", "objective"),
+    ("owes", "owes"),
+    ("recommendation", "recommendation"),
+    ("summary", "summary"),
+    ("text", "text"),
+];
+
 fn status_of(it: &ItemState) -> Value {
     match it.fields.get("status") {
         Some(s) => s.clone(),
@@ -1809,32 +1822,79 @@ where
         }
     }
 
-    /// Whether `id` names an item an outside source created.
-    fn outside_item(&self, v: &View, id: &str) -> bool {
+    /// The item `id` names, if it names one.
+    fn item_of<'a>(&self, v: &'a View, id: &str) -> Option<&'a ItemState> {
         parse_id(&**self.store.schema(), id)
             .ok()
             .and_then(|id| v.items.get(&id))
+    }
+
+    /// Whether `id` names an item an outside source created.
+    fn outside_item(&self, v: &View, id: &str) -> bool {
+        self.item_of(v, id)
             .is_some_and(|it| self.item_prov(v, it) == "outside")
     }
 
+    /// Whether an outside source ever wrote the value `field` holds now
+    /// (FT-1771). An owner or agent writing that value again does not clear
+    /// it; writing other words does.
+    fn outside_field(&self, v: &View, it: &ItemState, field: &str) -> bool {
+        use flynnos_items::model::Event;
+        let Some(now) = it.fields.get(field) else {
+            return false;
+        };
+        it.history.iter().any(|h| {
+            let wrote = match &h.ev {
+                Event::Created { fields, .. } => fields.get(field),
+                Event::Patched { set, .. } | Event::KindChanged { set, .. } => set.get(field),
+                _ => None,
+            };
+            wrote == Some(now) && self.entry_prov(v, h) == "outside"
+        })
+    }
+
+    /// Whether the title a row shows for `it` (the field `title_of` reads)
+    /// is from an outside source.
+    fn outside_title(&self, v: &View, it: &ItemState) -> bool {
+        let field = ["title", "subject", "name"]
+            .into_iter()
+            .find(|f| it.fields.contains_key(*f))
+            .or((it.kind == "step").then_some("text"));
+        self.item_prov(v, it) == "outside" || field.is_some_and(|f| self.outside_field(v, it, f))
+    }
+
     /// Add `prov: outside` to every row, at any depth, that names an item an
-    /// outside source created (FT-1484), and `about_prov: outside` to a row
-    /// that carries the title of such an item beside its own id (`handed`).
-    /// Only that value: it changes how the row's text is read, and the brief
-    /// has a budget. A label a row already has stays.
+    /// outside source created (FT-1484) or shows text of it that an outside
+    /// source wrote (FT-1771), and `about_prov: outside` to a row whose title
+    /// is such a title of another item (`handed`). Only that value: it
+    /// changes how the row's text is read, and the brief has a budget.
     fn mark_outside(&self, v: &View, x: &mut Value) {
         match x {
             Value::Array(a) => a.iter_mut().for_each(|x| self.mark_outside(v, x)),
             Value::Object(o) => {
                 o.values_mut().for_each(|x| self.mark_outside(v, x));
-                for (field, label) in [("id", "prov"), ("about", "about_prov")] {
-                    let outside = o
-                        .get(field)
+                let named = |k: &str| {
+                    o.get(k)
                         .and_then(Value::as_str)
-                        .is_some_and(|id| self.outside_item(v, id));
-                    if outside && !o.contains_key(label) {
-                        o.insert(label.into(), json!("outside"));
-                    }
+                        .and_then(|id| self.item_of(v, id))
+                };
+                let about = named("about");
+                let own = named("id").is_some_and(|it| {
+                    self.item_prov(v, it) == "outside"
+                        // a title beside `about` is that item's, not this one's
+                        || (about.is_none()
+                            && (o.contains_key("title") || o.contains_key("name"))
+                            && self.outside_title(v, it))
+                        || ROW_TEXT.iter().any(|(key, field)| {
+                            o.contains_key(*key) && self.outside_field(v, it, field)
+                        })
+                });
+                let about = about.is_some_and(|it| self.outside_title(v, it));
+                if own {
+                    o.insert("prov".into(), json!("outside"));
+                }
+                if about {
+                    o.insert("about_prov".into(), json!("outside"));
                 }
             }
             _ => {}
