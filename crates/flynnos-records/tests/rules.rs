@@ -1699,20 +1699,22 @@ fn a_confirm_at_a_version_that_moved_is_refused_not_merged() {
     );
     still_proposed();
 
-    // a change that leaves the content alone refuses too
+    // goes_live is not in the content hash: a change to it alone refuses too
     let read = ver(&t, &r);
     ok(run(
         &t,
         &agent(),
-        json!([{"op":"tag","id":r,"tags":["later"]}]),
+        json!([upd(&t, &r, json!({"goes_live":"on_switch"}))]),
     ));
     assert_ne!(ver(&t, &r), read);
     refused(
         run(&t, &owner(&t), at(&read)),
-        &["changed since it was read"],
+        &["conflict", "changed since it was read"],
     );
     still_proposed();
+    assert_eq!(field(&t, &r, "goes_live"), json!("on_switch"));
 
+    // read again, then confirmed: it waits for the switch, as it now says
     ok(run(&t, &owner(&t), at(&ver(&t, &r))));
-    assert_eq!(field(&t, &r, "state"), json!("live"));
+    assert_eq!(field(&t, &r, "state"), json!("confirmed"));
 }
