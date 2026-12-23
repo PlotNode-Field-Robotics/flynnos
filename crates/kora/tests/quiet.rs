@@ -1012,3 +1012,300 @@ fn in_act_mode_a_third_device_goes_on_the_tickets_there_are() {
         "{calls:?}"
     );
 }
+
+// ---------- an app that keeps failing (FT-1850) ----------
+
+/// One line of a container, as the Tentacle sends a Home Assistant app's.
+fn app_line(at: i64, template: &str, message: &str) -> Event {
+    Event::new("DV-6", Source::Journal, at, Severity::Error, message)
+        .with_unit("docker.service")
+        .with_container("app_example")
+        .with_template(template)
+}
+
+/// A few lines of one failing app, all their templates together.
+fn failing(at: i64) -> Vec<Event> {
+    vec![
+        app_line(
+            at,
+            "t-a",
+            "17:15:32 ERROR [main] 1 exceptions occurred fetching packs",
+        ),
+        app_line(
+            at,
+            "t-b",
+            "17:15:32 ERROR [sampling] pack_0 error (#1): TimeoutError",
+        ),
+        app_line(
+            at,
+            "t-c",
+            "17:15:32 ERROR [sampling] Stack: Traceback (most recent call last):",
+        ),
+        app_line(at, "t-d", "EOFError"),
+    ]
+}
+
+/// The suggestions about repeating app errors.
+fn repeat_rows(kora: &Kora) -> Vec<(String, u64)> {
+    kora.with_real(|e| {
+        e.would_haves()
+            .filter(|w| w.plan.playbook == "open_ticket" && w.plan.key.starts_with("repeat:"))
+            .map(|w| {
+                let seen = e.problem_of(&w.plan.id).map_or(0, |p| p.count);
+                (w.plan.explain.clone(), seen)
+            })
+            .collect()
+    })
+}
+
+fn open_with_prefix(kora: &Kora, prefix: &str) -> usize {
+    kora.with_real(|e| {
+        e.incidents()
+            .filter(|r| r.is_open() && r.fingerprint.starts_with(prefix))
+            .count()
+    })
+}
+
+/// Send `lines(t)` four times an hour in the given hours after `T0`.
+fn replay(
+    kora: &Kora,
+    k: &Ed25519KeyPair,
+    hours: impl IntoIterator<Item = i64>,
+    lines: impl Fn(i64) -> Vec<Event>,
+) {
+    for h in hours {
+        for m in [5, 20, 35, 50] {
+            let at = T0 + h * HOUR + m * MIN;
+            send(kora, k, "DV-6", lines(at), at);
+        }
+    }
+}
+
+#[test]
+fn an_app_failing_for_31_hours_is_one_suggestion_across_a_restart_and_closes() {
+    let dir = Tmp::new("repeat");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    replay(&kora, &k, 1..16, failing);
+    assert!(
+        repeat_rows(&kora).is_empty(),
+        "15 hours are not yet most of a day"
+    );
+    replay(&kora, &k, 16..21, failing);
+    let before = repeat_rows(&kora);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(
+        before[0].0.contains("app_example keeps logging errors"),
+        "{before:?}"
+    );
+
+    drop(kora);
+    let kora = open(dir.path(), |_| {}, T0 + 20 * HOUR + 58 * MIN);
+    replay(&kora, &k, 21..32, failing);
+    let after = repeat_rows(&kora);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(
+        after[0].1 > before[0].1,
+        "it counts up: {before:?} {after:?}"
+    );
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
+
+    let last = T0 + 31 * HOUR + 50 * MIN;
+    kora.tick(last + 23 * HOUR, None);
+    assert_eq!(
+        open_with_prefix(&kora, "repeat:"),
+        1,
+        "not yet quiet for a day"
+    );
+    kora.tick(last + 25 * HOUR, None);
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 0);
+    assert_eq!(repeat_rows(&kora).len(), 1);
+}
+
+#[test]
+fn a_burst_or_a_few_scattered_hours_say_nothing() {
+    let dir = Tmp::new("repeat-none");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    for i in 0..50 {
+        let at = T0 + HOUR + i * MIN;
+        send(&kora, &k, "DV-6", failing(at), at);
+    }
+    replay(&kora, &k, [5, 9, 14, 20, 26], failing);
+    assert!(repeat_rows(&kora).is_empty());
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 0);
+}
+
+#[test]
+fn lines_that_are_errors_only_by_their_stream_never_count() {
+    let dir = Tmp::new("repeat-noise");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    replay(&kora, &k, 1..32, |at| {
+        let mac = Event::new(
+            "DV-6",
+            Source::Journal,
+            at,
+            Severity::Error,
+            "[ERROR] sandbox: deny file-read-data",
+        )
+        .with_unit("com.example.cache")
+        .with_field("os", "macos");
+        let planned = app_line(at, "t-p", "ERROR during the update")
+            .with_field(kora_core::planned::FIELD_PLANNED, "anything");
+        let nameless = Event::new("DV-6", Source::Journal, at, Severity::Error, "ERROR no app")
+            .with_unit("docker.service");
+        vec![
+            app_line(
+                at,
+                "t-s",
+                "/package/admin/s6-overlay/libexec/preinit: info: container permissions: uid=0",
+            ),
+            app_line(
+                at,
+                "t-h",
+                "Accepted publickey for root from <ip4:1> port 1 ssh2",
+            ),
+            mac,
+            planned,
+            nameless,
+        ]
+    });
+    assert!(repeat_rows(&kora).is_empty(), "{:?}", repeat_rows(&kora));
+}
+
+#[test]
+fn errors_around_a_server_start_do_not_count() {
+    let dir = Tmp::new("repeat-start");
+    let mut kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    for h in 1..32 {
+        let at = T0 + h * HOUR;
+        drop(kora);
+        kora = open(dir.path(), |_| {}, at);
+        send(&kora, &k, "DV-6", failing(at - MIN), at + MIN);
+    }
+    assert!(repeat_rows(&kora).is_empty());
+}
+
+// ---------- Home Assistant Supervisor issues (FT-1851) ----------
+
+fn supervisor_sample(at: i64, issues: &str, unhealthy: &str) -> Event {
+    Event::new("DV-6", Source::App, at, Severity::Info, "supervisor sample")
+        .with_field("sample", "supervisor")
+        .with_field("open_issues", issues)
+        .with_field("open_unhealthy", unhealthy)
+        .with_field("open_unsupported", "")
+}
+
+fn supervisor_rows(kora: &Kora) -> Vec<String> {
+    kora.with_real(|e| {
+        e.would_haves()
+            .filter(|w| w.plan.playbook == "open_ticket" && w.plan.key.contains(":ha_supervisor:"))
+            .map(|w| w.plan.explain.clone())
+            .collect()
+    })
+}
+
+const SUPERVISOR_PREFIX: &str = "cond:DV-6:ha_supervisor:";
+const RPI: &str = "rpi_firmware_update_blocked";
+
+#[test]
+fn a_supervisor_issue_is_one_row_until_the_supervisor_drops_it() {
+    let dir = Tmp::new("supervisor");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let at = |n: i64| T0 + n * HOUR;
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(at(1), RPI, "")],
+        at(1),
+    );
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(at(2), RPI, "")],
+        at(2),
+    );
+    // the agent (and the server) start again and it is still there
+    drop(kora);
+    let kora = open(dir.path(), |_| {}, at(3));
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(at(3), RPI, "")],
+        at(3),
+    );
+    let rows = supervisor_rows(&kora);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].contains("cannot update the Raspberry Pi firmware"),
+        "{rows:?}"
+    );
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+
+    // an older Tentacle's sample has no list: nothing changes
+    let old = Event::new(
+        "DV-6",
+        Source::App,
+        at(4),
+        Severity::Info,
+        "supervisor sample",
+    )
+    .with_field("sample", "supervisor");
+    send(&kora, &k, "DV-6", vec![old], at(4));
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(at(5), "", "")],
+        at(5),
+    );
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 0);
+    assert_eq!(supervisor_rows(&kora).len(), 1);
+}
+
+#[test]
+fn two_supervisor_types_are_two_rows_and_one_gone_while_off_closes() {
+    let dir = Tmp::new("supervisor-two");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let both = format!("free_space {RPI}");
+    let at = T0 + HOUR;
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(at, &both, "docker")],
+        at,
+    );
+    let rows = supervisor_rows(&kora);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("free_space (Kora does not know")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("unhealthy: docker")),
+        "{rows:?}"
+    );
+
+    // days later the agent is back: only one issue is listed, and no
+    // "cleared" line was ever sent for the rest
+    let later = T0 + 72 * HOUR;
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(later, RPI, "")],
+        later,
+    );
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+}

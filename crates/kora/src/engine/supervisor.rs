@@ -1,0 +1,94 @@
+//! Home Assistant Supervisor issues, unhealthy and unsupported reasons
+//! (FT-1851): one condition per device and type, report only.
+//!
+//! The Tentacle's supervisor sample lists what is open now, and that list,
+//! not its "added" and "cleared" lines, decides: the agent says "added"
+//! again after every restart, folds lines of the same shape into one, and
+//! never says "cleared" for what went away while it was off.
+
+use super::*;
+
+/// The condition name, and the playbook's `check` field.
+const CHECK: &str = "ha_supervisor";
+/// Sample field, and what its names are.
+const LISTS: [(&str, &str); 3] = [
+    ("open_issues", "issue"),
+    ("open_unhealthy", "unhealthy"),
+    ("open_unsupported", "unsupported"),
+];
+
+/// One plain sentence. Only a meaning read in the Supervisor's source is
+/// given; anything else is named and called unknown.
+fn sentence(what: &str, name: &str) -> String {
+    match (what, name) {
+        // home-assistant/supervisor, supervisor/api/os.py,
+        // `_sync_rpi_firmware_blocked_issue`
+        ("issue", "rpi_firmware_update_blocked") => format!(
+            "Home Assistant cannot update the Raspberry Pi firmware from the boot device in use ({name})"
+        ),
+        ("issue", _) => format!(
+            "Home Assistant Supervisor reports the issue {name} (Kora does not know what it means)"
+        ),
+        _ => format!(
+            "Home Assistant Supervisor calls this system {what}: {name} (Kora does not know what it means)"
+        ),
+    }
+}
+
+impl Engine {
+    /// Raise what the sample lists, close what it no longer lists. A sample
+    /// without a list (an older Tentacle, a failed read) changes nothing.
+    pub(super) fn supervisor_sample(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        let mut out = Outcome::default();
+        for (field, what) in LISTS {
+            let Some(list) = e.field(field) else {
+                continue;
+            };
+            let names: BTreeSet<&str> = list
+                .split_whitespace()
+                .filter(|n| {
+                    n.len() <= 64
+                        && n.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+                .take(64)
+                .collect();
+            let prefix = format!("{}{}:{CHECK}:{what}/", condition::PREFIX, e.device);
+            let mut open = BTreeSet::new();
+            for r in self.incidents.values_mut().filter(|r| r.is_open()) {
+                let Some(name) = r.fingerprint.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if names.contains(name) {
+                    open.insert(name.to_string());
+                    // still there: nothing to count, and not unheard
+                    r.last_ms = r.last_ms.max(e.time_ms);
+                    r.unheard = Default::default();
+                } else {
+                    r.closed_ms = Some(now_ms);
+                    r.last_ms = e.time_ms.max(r.opened_ms);
+                    self.dirty.insert(r.id.clone());
+                }
+            }
+            for name in names {
+                if open.contains(name) {
+                    continue;
+                }
+                let subject = format!("{what}/{name}");
+                let line = Event::new(
+                    &e.device,
+                    Source::App,
+                    e.time_ms,
+                    Severity::Warning,
+                    sentence(what, name),
+                )
+                .with_field("check", CHECK)
+                .with_field("subject", subject.clone());
+                let one = self.condition(&line, CHECK, &subject, now_ms);
+                out.plans.extend(one.plans);
+                out.touched.extend(one.touched);
+            }
+        }
+        out
+    }
+}

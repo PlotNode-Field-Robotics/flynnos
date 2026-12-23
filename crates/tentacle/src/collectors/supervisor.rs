@@ -42,6 +42,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use kora_core::wire::MAX_FIELD_VALUE;
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -414,6 +415,14 @@ pub fn iso_ms(s: &str) -> Option<i64> {
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
+/// The distinct names, space separated. None when they do not fit in one
+/// field: a cut list would read as "the rest is gone".
+fn open_list(names: Vec<String>) -> Option<String> {
+    let set: BTreeSet<String> = names.into_iter().collect();
+    let list = set.into_iter().collect::<Vec<_>>().join(" ");
+    (list.len() <= MAX_FIELD_VALUE).then_some(list)
+}
+
 /// The Supervisor poller.
 pub struct Supervisor {
     interval: Duration,
@@ -674,6 +683,30 @@ impl Supervisor {
                 .with_field("suggestions", r.suggestions.len().to_string())
                 .with_field("unhealthy", r.unhealthy.len().to_string())
                 .with_field("unsupported", r.unsupported.len().to_string());
+            // What is open now, by type: Kora raises and closes from these
+            // lists (FT-1851), as an "added" line can be folded into another
+            // of its shape and nothing says "cleared" across a restart.
+            for (field, names) in [
+                (
+                    "open_issues",
+                    r.issues
+                        .iter()
+                        .map(|i| cut(&i.kind, 64).to_string())
+                        .collect(),
+                ),
+                (
+                    "open_unhealthy",
+                    self.unhealthy.clone().into_iter().collect(),
+                ),
+                (
+                    "open_unsupported",
+                    self.unsupported.clone().into_iter().collect(),
+                ),
+            ] {
+                if let Some(list) = open_list(names) {
+                    sample = sample.with_field(field, list);
+                }
+            }
         }
 
         // Backups: the newest one's age.

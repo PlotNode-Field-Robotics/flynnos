@@ -204,7 +204,10 @@ impl Engine {
     /// The incident's own problem.
     pub(super) fn own_problem(&self, r: &IncidentRecord) -> String {
         // a condition, a silence: the fingerprint says all of it
-        if r.kind != IncidentKind::Events || r.fingerprint.starts_with(condition::PREFIX) {
+        if r.kind != IncidentKind::Events
+            || r.fingerprint.starts_with(condition::PREFIX)
+            || Self::is_repeating(r)
+        {
             return r.fingerprint.clone();
         }
         if let Some(own) = self.own.get(&r.id) {
@@ -539,6 +542,7 @@ mod tests {
         });
         let whole = serde_json::json!({
             "updater": {}, "planner": null, "units": {"by": {}}, "held_silence": {},
+            "repeats": {}, "starts": [],
             "problems": [problem.clone()], "own": {}, "listed": {},
         });
         let loads =

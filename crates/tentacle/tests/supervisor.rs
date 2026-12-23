@@ -283,6 +283,19 @@ fn each_change_becomes_exactly_one_event() {
     assert_eq!(f.get("issues").map(String::as_str), Some("2"));
     assert_eq!(f.get("backup_age_h").map(String::as_str), Some("23"));
     assert_eq!(f.get("healthy").map(String::as_str), Some("true"));
+    let open = |f: &BTreeMap<String, String>, k: &str| f.get(k).cloned();
+    assert_eq!(
+        open(f, "open_issues").as_deref(),
+        Some("corrupt_repository free_space")
+    );
+    assert_eq!(
+        open(f, "open_unhealthy").as_deref(),
+        Some("example_unhealthy")
+    );
+    assert_eq!(
+        open(f, "open_unsupported").as_deref(),
+        Some("example_unsupported")
+    );
 
     // The same state again: only the sample.
     let (snap2, _) = s.read(&token);
@@ -315,6 +328,41 @@ fn each_change_becomes_exactly_one_event() {
             "app example_two left the error state".to_string(),
             "supervisor issue cleared: free_space (system)".to_string(),
         ]
+    );
+    let f = &out3.last().unwrap().fields;
+    assert_eq!(
+        f.get("open_issues").map(String::as_str),
+        Some("corrupt_repository")
+    );
+}
+
+#[test]
+fn the_open_lists_leave_the_pipeline_as_they_are() {
+    let fake = Fake::start();
+    let mut s = supervisor(fake.port);
+    fake.set(
+        "/resolution/info",
+        200,
+        &fixture("resolution-info.json")
+            .replace("free_space", "rpi_firmware_update_blocked")
+            .replace("corrupt_repository", "detached_addon_missing"),
+    );
+    let (snap, _) = s.read(&canary());
+    let mut events = Vec::new();
+    s.assess(&snap, "DV-0", now(), &mut events);
+    let mut p = Pipeline::new(Settings::new("DV-0"), 0).unwrap();
+    let sample = events.pop().unwrap();
+    let out = p.process(sample, now());
+    let sent = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Event(e) if e.fields.contains_key("sample") => Some(e),
+            _ => None,
+        })
+        .expect("the sample is sent");
+    assert_eq!(
+        sent.fields.get("open_issues").map(String::as_str),
+        Some("detached_addon_missing rpi_firmware_update_blocked")
     );
 }
 

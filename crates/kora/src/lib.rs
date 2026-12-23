@@ -493,6 +493,7 @@ impl Kora {
             }
         }
         real.apply_settings(&cfg.off_on_purpose, &cfg.accepted_settings, now_ms);
+        real.note_start(now_ms);
         let saved: Saved = files::read_capped(&dir.join("kora.json"), 64 << 20)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1029,7 +1030,8 @@ impl Kora {
             // the same observe-only finding on several devices is not news
             IncidentKind::Cross => rec.urgency >= Urgency::Normal,
             IncidentKind::Events => {
-                (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
+                Engine::is_repeating(&rec)
+                    || (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
                     || rec.severity == kora_core::Severity::Critical
             }
         };

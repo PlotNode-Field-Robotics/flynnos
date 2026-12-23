@@ -109,6 +109,17 @@ fn burst(mut e: Event, n: u64) -> Event {
     e
 }
 
+// Home Assistant.
+case!(
+    ha_supervisor_issue,
+    ev(
+        Source::App,
+        "Home Assistant Supervisor reports the issue free_space"
+    )
+    .with_field("check", "ha_supervisor")
+    .with_field("subject", "issue/free_space")
+);
+
 // Storage.
 case!(usb_drive_dropped, usb_drop(), &["media_drive"]);
 case!(
@@ -1068,6 +1079,7 @@ fn the_restart_loop_cover_respects_the_track_limit() {
 
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
+    "ha_supervisor_issue",
     "usb_drive_dropped",
     "fs_readonly",
     "disk_filling_trend",
@@ -1817,6 +1829,11 @@ fn fuzz_scrubber_drain_planner_glob() {
 /// Every case's event, with the roles it needs.
 fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
     vec![
+        (
+            "ha_supervisor_issue",
+            ha_supervisor_issue::event(),
+            ha_supervisor_issue::roles(),
+        ),
         (
             "usb_drive_dropped",
             usb_drive_dropped::event(),
