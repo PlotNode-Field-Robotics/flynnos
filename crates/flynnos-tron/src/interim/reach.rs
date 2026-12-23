@@ -182,7 +182,7 @@ where
         let r = reach.start(
             m,
             self.reader.now_ms(),
-            &job_id(no),
+            &self.job_key(no),
             c.text,
             c.wait_s,
             c.limit_s,
@@ -191,6 +191,15 @@ where
         // the command ran: a lost outcome record must not hide its answer
         let _ = self.note_outcome(who, reach, no, RUN, &r);
         Ok((no, r))
+    }
+
+    /// What the device knows job `no` by: its number, and when it was
+    /// written down, since numbers repeat after a restore (FT-1613).
+    fn job_key(&self, no: u64) -> String {
+        match self.device_job(no) {
+            Some(j) => format!("{}@{}", job_id(no), j.started_ms),
+            None => job_id(no),
+        }
     }
 
     /// Write how job `no` stands, as `action`.
@@ -324,7 +333,7 @@ where
         wait_s: u32,
         bytes: usize,
     ) -> Result<JobReport, Failed> {
-        let r = reach.check(m, self.reader.now_ms(), &job_id(no), wait_s, bytes);
+        let r = reach.check(m, self.reader.now_ms(), &self.job_key(no), wait_s, bytes);
         let was_running = self.device_job(no).is_some_and(|j| j.state == "running");
         if was_running && r.as_ref().is_ok_and(|j| j.state != JobState::Running) {
             let _ = self.note_outcome(who, reach, no, RUN, &r);
@@ -341,7 +350,7 @@ where
         no: u64,
         bytes: usize,
     ) -> Result<JobReport, Failed> {
-        let r = reach.stop(m, self.reader.now_ms(), &job_id(no), bytes);
+        let r = reach.stop(m, self.reader.now_ms(), &self.job_key(no), bytes);
         if r.is_ok() {
             let _ = self.note_outcome(who, reach, no, STOP, &r);
         }

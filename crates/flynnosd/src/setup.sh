@@ -125,6 +125,10 @@ main() {
     ssh-keygen -A >/dev/null 2>&1 || true
     HOSTKEY=$(cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub) || die "this device has no SSH identity"
   fi
+  # the port SSH listens on, so a device set up again is not left with an old
+  # one; 22 when it is one of several, nothing when it cannot be told
+  PORT=$({ sshd -T || /usr/sbin/sshd -T; } 2>/dev/null |
+    awk '$1 == "port" { if (!p || $2 == 22) p = $2 } END { print p }')
   SYSTEM=$(echo "$SYSTEM" | tr -cd 'A-Za-z0-9 ._,()+/-' | cut -c 1-80)
   # the answer, then its code on a line of its own (--fail-with-body is too new
   # for some systems)
@@ -133,6 +137,7 @@ main() {
     --data-urlencode "job=$JOB" \
     --data-urlencode "system=$SYSTEM" \
     --data-urlencode "login=$LOGIN" \
+    --data-urlencode "port=$PORT" \
     --data-urlencode "address=$HOST.local" \
     --data-urlencode "address=$ADDR" \
     --data-urlencode "host_key=$HOSTKEY") || true

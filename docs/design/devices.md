@@ -10,10 +10,29 @@ plugin) and the `device` op in `plan`/`apply` through TRON.
 **Removed (FT-1723, F-090):** the SSH CA and the `linux-host` plugin (§9.1,
 §9.2 and D11 below). The `device` tool reaches machines with ARCADE's own key
 and pinned host keys instead (`crates/flynnos-devices/src/reach.rs`).
-**Not built:** the `shell` tool and `devices:*` scopes in the MCP layer (step
-4), the Home Assistant, Solar Assistant, S.A.W. proxy, NUC and Mac plugins
-(step 5), the EG4 gate (step 6) and the log plugin (step 7). The round-2
-questions in §13 are still open.
+**What runs today is in the next section.** Where it differs from the design
+below, the next section is right.
+
+## What runs today
+
+- **Tools:** `device`, `device_copy`, `home_assistant`, `tv` and `screen`.
+  `device` replaces the `shell` tool of §7.
+- **Login:** one permanent key, made and kept on ARCADE, lets FlynnOS in as
+  `claude` on every device, with passwordless sudo. The key is not limited to
+  ARCADE's address (no `from=`) and there is no command to rotate or revoke
+  it: whoever holds a copy and can reach a device over SSH gets in until that
+  device's `authorized_keys` is edited. There are no certificates.
+- **Host keys:** the key the setup line gave is pinned; without one, the first
+  contact is remembered. A changed identity is refused.
+- **New devices:** the setup line puts a device on the list as `waiting`.
+  Nothing reaches it before Flynn says yes. A device that moved or changed
+  its login or SSH port waits for a yes again.
+- **Commands:** each is written to the ledger before it is sent, and runs as a
+  job under `~/.hydrap0id/jobs/J-n` on the device, kept 14 days.
+- **Not built:** the Solar Assistant, S.A.W. proxy, NUC and Mac plugins (step
+  5), the EG4 gate (step 6, §8) and the log plugin (step 7). The round-2
+  questions in §13 are still open. So no code gates an EG4 setting: asking
+  Flynn first is an instruction to the agent only.
 
 History:
 - v1: first draft.
@@ -509,7 +528,7 @@ apply {"plan_id":"…","key":"…"}
 
 ---
 
-## 7. The `shell` tool (unchanged in v3)
+## 7. The `shell` tool (unchanged in v3): superseded by `device`, see "What runs today"
 
 - **Why a separate tool:** the Claude app's per-tool approval is keyed by
   tool name (D7). This conflicts with F-023 #1 and #5. **Suggestion:** a

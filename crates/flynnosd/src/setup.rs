@@ -163,6 +163,8 @@ where
         if addresses.is_empty() || host_key.is_empty() {
             return Err("no address or no identity came along".into());
         }
+        // absent from a line that could not tell
+        let port: Option<u16> = get(form, "port").parse().ok().filter(|p| *p > 0);
         let _one = self.joining.lock().unwrap_or_else(|e| e.into_inner());
         // the records with this identity that already say what came now: a
         // device that moved, or has another login, does not count
@@ -172,7 +174,9 @@ where
                 "" => "claude",
                 l => l,
             };
+            let old_port = it.fields.get("port").and_then(Value::as_u64);
             old_login == login
+                && port.is_none_or(|p| u64::from(p) == old_port.unwrap_or(22))
                 && addresses.iter().all(|a| {
                     have.is_some_and(|h| {
                         h.iter()
@@ -257,7 +261,13 @@ where
                 fields[k] = json!(v);
             }
         }
+        if let Some(p) = port {
+            fields["port"] = json!(p);
+        }
         let mut notes = Vec::new();
+        if let Some(p) = port.filter(|p| *p != 22) {
+            notes.push(format!("It gives {p} as its SSH port."));
+        }
         if !others.is_empty() {
             notes.push(format!(
                 "{} also waits with the same host key, but another address or login. Check the address before accepting.",
@@ -266,7 +276,7 @@ where
         }
         if let Some((r, _)) = &ready {
             notes.push(format!(
-                "{r} has this identity, with another address or login. Check the address before accepting; the same device: accept this one with replaces {r}."
+                "{r} has this identity, with another address, login or port. Check them before accepting; the same device: accept this one with replaces {r}."
             ));
         } else if let Some(t) = twin.filter(|t| !others.contains(t)) {
             notes.push(format!(
@@ -303,7 +313,7 @@ where
         let id = id.as_deref().unwrap_or("new");
         Ok(match ready {
             Some((r, _)) => format!(
-                "{name} is {r} on FlynnOS's list, with another address or login.\n\
+                "{name} is {r} on FlynnOS's list, with another address, login or port.\n\
                  {id} waits for Flynn's yes. Say it to Claude in any chat: \"yes, {id} is {r} set up again\".\n"
             ),
             None if !others.is_empty() => format!(
@@ -478,6 +488,36 @@ mod tests {
         // and the yes is the accept with replaces
         accept(&d, "DV-2", Some("DV-1"));
         assert_eq!(devices(&d)[0].2, json!(["bench.local", "192.0.2.3"]));
+    }
+
+    #[test]
+    fn a_device_set_up_again_on_port_22_does_not_keep_the_old_port() {
+        let d = desk("port");
+        let on = |p: &str| {
+            let mut f = form("bench", REAL_KEY);
+            f.push(("port".into(), p.into()));
+            f
+        };
+        let port = |d: &Desk<MemStore>| {
+            d.tron.reader().read(|v, _| {
+                let it = v.items.values().find(|i| i.kind == DEVICE).unwrap();
+                it.fields.get("port").and_then(Value::as_u64)
+            })
+        };
+        d.join(&on("2222")).unwrap();
+        assert!(notes(&d)[0].contains("2222 as its SSH port"));
+        accept(&d, "DV-1", None);
+        assert_eq!(port(&d), Some(2222));
+        // the same port, or a line that could not tell: nothing new
+        for f in [on("2222"), form("bench", REAL_KEY)] {
+            assert!(d.join(&f).unwrap().contains("already"));
+        }
+        // SSH is on 22 now: that waits for a yes, and the yes takes it over
+        let says = d.join(&on("22")).unwrap();
+        assert!(says.contains("DV-2 waits"), "{says}");
+        assert_eq!(port(&d), Some(2222));
+        accept(&d, "DV-2", Some("DV-1"));
+        assert_eq!(port(&d), Some(22));
     }
 
     #[test]

@@ -55,6 +55,11 @@ const CONNECT: Duration = Duration::from_secs(3);
 /// `$1` verb, `$2` job, `$3` wait seconds, `$4` limit seconds, `$5` bytes,
 /// `$6` (start only) the most bytes one output file may hold.
 ///
+/// - `T` (set in front of the script) is when the ledger wrote the job down,
+///   or empty. Job numbers repeat after a ledger restore; this never does, so
+///   a folder with another `T` is another job's (FT-1613). Folders from
+///   before have none and are read as they are. `start` moves another job's
+///   folder aside, and runs nothing while that job still runs.
 /// - `same`: a boot marker that can move while the device runs (the boot time
 ///   of a Mac, which older jobs hold) or is missing proves nothing; `mine`
 ///   then decides alone (FT-1606).
@@ -85,6 +90,11 @@ size() { echo $(( $(wc -c < "$1") )); }
 kept() { if [ "$1" -lt "$M" ]; then echo "$1"; else echo "$M"; fi; }
 last() { [ "$3" -eq 0 ] || tail -c "+$(($2 - $3 + 1))" "$1" | head -c "$3"; }
 none() { cat > /dev/null; rm -rf "$D" 2>/dev/null; echo "hydrap0id nohome"; exit 0; }
+no() { cat > /dev/null; echo "hydrap0id $1"; exit 0; }
+ours() {
+  [ -d "$D" ] || return 1
+  [ -z "$T" ] || [ ! -f "$D/tag" ] || [ "$(cat "$D/tag")" = "$T" ]
+}
 report() {
   C=-
   if [ ! -f "$D/exit" ] && alive; then S=running
@@ -98,9 +108,14 @@ report() {
 case "$1" in
 start)
   find "$J" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null
+  if [ -f "$D/pid" ] || [ -f "$D/exit" ]; then
+    if [ ! -f "$D/exit" ] && alive; then no taken; fi
+    mv "$D" "$D.old.$(date +%s).$$" 2>/dev/null || no nohome
+  fi
   mkdir -p "$D" || none
   cat > "$D/cmd" && true > "$D/out" && true > "$D/err" || none
   for X in timeout stopped output_limit; do echo "$X" > "$D/why.$X" || none; done
+  echo "$T" > "$D/tag" || none
   boot > "$D/boot"
   cat > "$D/run" <<\HYDRAEND || none
 D=$1; L=$2; MAX=$3
@@ -149,10 +164,10 @@ HYDRAEND
   while [ ! -f "$D/wd" ] && [ ! -f "$D/exit" ] && [ "$N" -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; N=$((N + 1)); done
   hold "$W"; report ;;
 check)
-  [ -d "$D" ] || { echo "hydrap0id gone"; exit 0; }
+  ours || { echo "hydrap0id gone"; exit 0; }
   hold "$W"; report ;;
 stop)
-  [ -d "$D" ] || { echo "hydrap0id gone"; exit 0; }
+  ours || { echo "hydrap0id gone"; exit 0; }
   if [ ! -f "$D/exit" ] && alive; then
     WHY=stopped
     { mv -f "$D/why.stopped" "$D/why" || echo stopped > "$D/why"; } 2>/dev/null
@@ -682,11 +697,13 @@ impl Reach {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call(
         &self,
         m: &Machine,
         now_ms: i64,
         verb: &[String],
+        stamp: &str,
         stdin: &[u8],
         wait_s: u32,
         bytes: usize,
@@ -694,7 +711,7 @@ impl Reach {
         let out = self.send(
             m,
             now_ms,
-            format!("sh -c '{SCRIPT}' hydrap0id {}", verb.join(" ")),
+            format!("sh -c 'T={stamp}\n{SCRIPT}' hydrap0id {}", verb.join(" ")),
             stdin,
             Duration::from_secs(u64::from(wait_s) + 8),
         )?;
@@ -735,6 +752,13 @@ impl Reach {
                     m.name
                 ),
             ),
+            Some(Err(w)) if w == "taken" => failed(
+                Trouble::NotNow,
+                format!(
+                    "{} still runs an older job with this number (from before a ledger restore), so nothing was started: run the command again, it gets the next number",
+                    m.name
+                ),
+            ),
             Some(Err(_)) => failed(
                 Trouble::Broke,
                 format!("{} gave an answer FlynnOS does not know", m.name),
@@ -743,7 +767,9 @@ impl Reach {
         }
     }
 
-    /// Start `command` as job `job` and wait up to `wait_s` for it.
+    /// Start `command` as job `job` and wait up to `wait_s` for it. A job is
+    /// `J-41`, or `J-41@<ms>` with the time the ledger wrote it down, which
+    /// tells it from another job with the same number (FT-1613).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
@@ -756,9 +782,10 @@ impl Reach {
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let wait = wait_s.min(WAIT_MAX_S);
+        let (job, stamp) = stamped(job);
         let mut words = verb("start", job, wait, limit_s, bytes);
         words.push(self.file_max.to_string());
-        self.call(m, now_ms, &words, command.as_bytes(), wait, bytes)
+        self.call(m, now_ms, &words, stamp, command.as_bytes(), wait, bytes)
     }
 
     /// How job `job` stands, after waiting up to `wait_s` for its end.
@@ -771,8 +798,9 @@ impl Reach {
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let wait = wait_s.min(WAIT_MAX_S);
+        let (job, stamp) = stamped(job);
         let words = verb("check", job, wait, 0, bytes);
-        self.call(m, now_ms, &words, b"", wait, bytes)
+        self.call(m, now_ms, &words, stamp, b"", wait, bytes)
     }
 
     /// End job `job` and everything it started.
@@ -783,14 +811,23 @@ impl Reach {
         job: &str,
         bytes: usize,
     ) -> Result<JobReport, Failed> {
+        let (job, stamp) = stamped(job);
         let words = verb("stop", job, 0, 0, bytes);
-        self.call(m, now_ms, &words, b"", 10, bytes)
+        self.call(m, now_ms, &words, stamp, b"", 10, bytes)
     }
 }
 
 /// One word for a shell, whatever is in it.
 pub fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `J-41@123` to its number and stamp. Anything but digits after the `@` is
+/// no stamp: it goes into the script as it is.
+fn stamped(job: &str) -> (&str, &str) {
+    let (id, stamp) = job.split_once('@').unwrap_or((job, ""));
+    let digits = stamp.bytes().all(|b| b.is_ascii_digit());
+    (id, if digits { stamp } else { "" })
 }
 
 fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> {
@@ -1171,6 +1208,56 @@ boot() {"#;
             .unwrap_err();
         assert_eq!(e.trouble, Trouble::NotNow, "{}", e.message);
         assert!(!r.dir.join("ran").exists());
+    }
+
+    #[test]
+    fn a_job_number_that_comes_round_again_never_shows_the_other_jobs_result() {
+        let r = here("again");
+        let m = machine();
+        let go = |job: &str, cmd: &str, wait| r.start(&m, 0, job, cmd, wait, 60, 1000).unwrap();
+        let o = go("J-1@100", "echo first; exit 3", 20);
+        assert_eq!((o.state, o.exit), (JobState::Done, Some(3)));
+        // the ledger was restored: the same number, another job
+        let o = go("J-1@200", "sleep 1; echo second", 20);
+        assert_eq!(
+            (o.state, o.exit, o.stdout.as_str()),
+            (JobState::Done, Some(0), "second\n")
+        );
+        // the first job's folder is kept, beside the new one
+        let kept = std::fs::read_dir(r.dir.join(".hydrap0id/jobs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("J-1.old."))
+            .unwrap();
+        assert_eq!(std::fs::read(kept.join("out")).unwrap(), b"first\n");
+        // a job that never reached the device does not get this one's result
+        for e in [
+            r.check(&m, 0, "J-1@300", 0, 10).unwrap_err(),
+            r.stop(&m, 0, "J-1@300", 10).unwrap_err(),
+        ] {
+            assert_eq!(e.trouble, Trouble::NoSuchJob, "{}", e.message);
+        }
+        // a folder from before the stamp is still readable
+        std::fs::remove_file(r.dir.join(".hydrap0id/jobs/J-1/tag")).unwrap();
+        let o = r.check(&m, 0, "J-1@300", 0, 1000).unwrap();
+        assert_eq!(o.stdout, "second\n");
+    }
+
+    #[test]
+    fn a_job_number_still_running_from_before_is_left_alone() {
+        let r = here("running");
+        let m = machine();
+        r.start(&m, 0, "J-1@100", "sleep 100", 0, 600, 10).unwrap();
+        let e = r
+            .start(&m, 0, "J-1@200", "echo x > \"$HOME/ran\"", 5, 60, 10)
+            .unwrap_err();
+        assert_eq!(e.trouble, Trouble::NotNow, "{}", e.message);
+        assert!(e.message.contains("nothing was started"), "{}", e.message);
+        assert!(!r.dir.join("ran").exists());
+        assert_eq!(
+            r.stop(&m, 0, "J-1@100", 10).unwrap().state,
+            JobState::Stopped
+        );
     }
 
     #[test]

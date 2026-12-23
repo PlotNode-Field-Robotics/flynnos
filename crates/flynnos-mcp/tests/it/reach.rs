@@ -20,6 +20,7 @@ struct Fake {
     up: Mutex<bool>,
     says: Mutex<String>,
     got: Mutex<Vec<(String, String)>>,
+    lines: Mutex<Vec<String>>,
 }
 
 impl Carry for Fake {
@@ -27,6 +28,10 @@ impl Carry for Fake {
         *self.up.lock().unwrap()
     }
     fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
+        self.lines
+            .lock()
+            .unwrap()
+            .push(args.last().unwrap().clone());
         let verb = args.last().unwrap().rsplit("hydrap0id ").next().unwrap();
         self.got
             .lock()
@@ -940,4 +945,24 @@ fn a_check_waits_and_the_brief_names_your_own_jobs() {
     r.clock.advance(14 * 24 * 3600 * 1000);
     let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
     assert!(b["devices"].get("your_jobs").is_none(), "{b}");
+}
+
+/// FT-1613: job numbers repeat after a ledger restore, so the device is also
+/// told when the job was written down, the same on every call about it.
+#[test]
+fn every_call_about_a_job_says_when_it_was_written_down() {
+    let r = rig();
+    r.ready();
+    r.says("hydrap0id running - 0 0 0 0\n");
+    r.ok("device", run("bench"));
+    r.ok("device", json!({"do": "check", "job": "J-1"}));
+    r.ok("device", json!({"do": "stop", "job": "J-1"}));
+    let lines = r.fake.lines.lock().unwrap().clone();
+    let stamps: Vec<&str> = lines
+        .iter()
+        .map(|l| l.strip_prefix("sh -c 'T=").unwrap().lines().next().unwrap())
+        .collect();
+    assert_eq!(stamps.len(), 3);
+    assert!(stamps[0].parse::<u64>().unwrap() >= 1_796_472_000_000);
+    assert!(stamps.iter().all(|s| *s == stamps[0]), "{stamps:?}");
 }
