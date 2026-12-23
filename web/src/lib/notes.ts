@@ -249,3 +249,48 @@ export function whenWords(ms: number, now = Date.now()): string {
   if (sameDay(d, y)) return 'yesterday';
   return day.format(d);
 }
+
+// A draft the sign-in page took off the screen (FT-1803). It waits in this
+// tab's sessionStorage only, is never sent anywhere, and is removed when it is
+// put back (or on signing out on purpose).
+
+const HELD_KEY = 'flynnos.notes.draft';
+
+export interface HeldDraft {
+  /** The note being edited, or null for a new one. */
+  id: string | null;
+  body: string;
+  /** The tags box as typed, and what a new note's box started with. */
+  tags: string;
+  newTags: string;
+  /** What the editor started from (an edit only): a later save is compared with it. */
+  base: { body: string; tags: string[] } | null;
+}
+
+export function holdDraft(d: HeldDraft) {
+  try {
+    sessionStorage.setItem(HELD_KEY, JSON.stringify(d));
+  } catch {
+    // storage is off or full: the draft cannot be held
+  }
+}
+
+export function dropHeldDraft() {
+  try {
+    sessionStorage.removeItem(HELD_KEY);
+  } catch {
+    // storage is off: nothing was held
+  }
+}
+
+/** The held draft of this note (null: a new one), removed as it is handed over. */
+export function takeDraft(id: string | null): HeldDraft | null {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(HELD_KEY) ?? 'null') as HeldDraft | null;
+    if (!d || d.id !== id) return null;
+    dropHeldDraft();
+    return d;
+  } catch {
+    return null;
+  }
+}

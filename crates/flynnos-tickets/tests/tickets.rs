@@ -1026,21 +1026,19 @@ fn ft339_capture_takes_body_tags_and_parent() {
     assert_eq!(c.created.len(), 1);
 }
 
-/// FT-344 (the smaller fix): a comment op in a plan is refused with the exact
-/// comment call, not the generic unknown-op list.
+/// FT-1665 (was FT-344): a plan of only a comment is taken and applied.
 #[test]
-fn ft344_a_comment_op_in_a_plan_names_the_comment_tool() {
+fn ft1665_a_plan_of_only_a_comment_is_applied() {
     let t = boot();
     let a = agent();
     let id = t.create(&a, "task", json!({"subject":"a task"}));
-    let r = t.refused(&a, json!([{"op":"comment","id":id,"body":"seen"}]));
-    assert_eq!(codes(&r), ["invalid_argument"]);
-    assert_eq!(r.problems[0].path, "/ops/0/op");
-    assert!(r.problems[0].message.contains("not a plan op"));
-    let fix = r.problems[0].fix.clone().unwrap();
-    assert!(fix.starts_with("apply "), "{fix}");
-    assert!(fix.contains("comment tool"), "{fix}");
-    assert!(fix.contains(&format!("\"id\":\"{id}\"")), "{fix}");
+    let c = t.run(&a, json!([{"op":"comment","id":id,"body":"seen"}]));
+    assert!(c.created.is_empty() && c.touched.is_empty());
+    let n = t.tron.reader().read(|v, _| {
+        let id = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &id).unwrap();
+        v.comments.get(&id).map_or(0, Vec::len)
+    });
+    assert_eq!(n, 1);
 }
 
 /// FT-346: an already-fixed issue is logged in one plan.

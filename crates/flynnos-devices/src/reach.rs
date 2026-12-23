@@ -101,6 +101,7 @@ report() {
   elif [ -f "$D/exit" ]; then S=done; C=$(cat "$D/exit")
   elif [ -f "$D/why" ]; then S=$(cat "$D/why")
   else S=${WHY:-lost}; fi
+  C=${C:--}; S=${S:-${WHY:-lost}}
   O=$(size "$D/out"); Q=$(kept "$O"); R=$(size "$D/err"); U=$(kept "$R")
   echo "hydrap0id $S $C $O $Q $R $U"
   last "$D/out" "$O" "$Q"; last "$D/err" "$R" "$U"
@@ -718,7 +719,6 @@ impl Reach {
         match parse(&out.stdout) {
             Some(Ok(mut r)) => {
                 let hide = self.masker();
-                let ended = r.state == JobState::Done;
                 let want = bytes.min(OUTPUT_MAX);
                 (r.stdout, r.stdout_shown) = to_show(
                     &hide,
@@ -726,7 +726,7 @@ impl Reach {
                     r.stdout_bytes,
                     r.stdout_shown,
                     want,
-                    ended,
+                    r.state,
                 );
                 (r.stderr, r.stderr_shown) = to_show(
                     &hide,
@@ -734,7 +734,7 @@ impl Reach {
                     r.stderr_bytes,
                     r.stderr_shown,
                     want,
-                    ended,
+                    r.state,
                 );
                 Ok(r)
             }
@@ -844,23 +844,28 @@ fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> 
 /// What a report shows of one output, and how many bytes that is. `sent` of
 /// its `total` bytes came as `raw`; the last `want` are shown. Everything is
 /// masked first and cut after, and nothing next to a cut is trusted: what
-/// may be the rest of a secret goes (FT-1608). `ended`: no more will come,
-/// so its last word is whole.
+/// may be the rest of a secret goes (FT-1608). Only a job that is `Done`
+/// printed its last word whole. While it runs, a line not finished yet is
+/// held back: no detector knows half a token (FT-1717).
 fn to_show(
     hide: &Masker,
     raw: &str,
     total: usize,
     sent: usize,
     want: usize,
-    ended: bool,
+    state: JobState,
 ) -> (String, usize) {
     let mut text = if total > sent {
         hide.text_cut_at_start(raw, LOOK_BACK)
     } else {
         hide.text(raw)
     };
-    if !ended {
+    if state != JobState::Done {
         text = hide.trim_partial_tail(&text);
+    }
+    if state == JobState::Running {
+        // `\r` ends a line too: progress output redraws with it
+        text.truncate(text.rfind(['\n', '\r']).map_or(0, |i| i + 1));
     }
     if total <= want {
         return (text, sent);
@@ -1332,7 +1337,12 @@ boot() {"#;
     fn shows(out: &str, want: usize, sent: usize, ended: bool) -> String {
         let hide = Masker::new([SECRET.to_owned()]);
         let raw = &out[out.len().saturating_sub(sent)..];
-        to_show(&hide, raw, out.len(), raw.len(), want, ended).0
+        let state = if ended {
+            JobState::Done
+        } else {
+            JobState::Running
+        };
+        to_show(&hide, raw, out.len(), raw.len(), want, state).0
     }
 
     #[test]
@@ -1365,8 +1375,38 @@ boot() {"#;
     #[test]
     fn a_secret_still_being_printed_is_not_shown_in_part() {
         let half = format!("login\npw={}", &SECRET[..12]);
-        assert_eq!(shows(&half, 100, 100, false), "login\npw=");
+        assert_eq!(shows(&half, 100, 100, false), "login\n");
         assert_eq!(shows("all\nof it\n", 100, 100, false), "all\nof it\n");
+    }
+
+    /// FT-1717: half a token is no stored value and no detector knows it.
+    #[test]
+    fn a_running_job_shows_no_line_that_is_not_finished() {
+        let r = here("halfline");
+        let m = machine();
+        let half = "printf 'one\\nAuthorization: Bearer tuvw0123'; printf 'ghp_tuvw' >&2";
+        let cmd = format!("{half}; sleep 100");
+        let o = r.start(&m, 0, "J-1", &cmd, 2, 600, 1000).unwrap();
+        assert_eq!(o.state, JobState::Running);
+        assert_eq!((o.stdout.as_str(), o.stderr.as_str()), ("one\n", ""));
+        assert_eq!(r.stop(&m, 0, "J-1", 1000).unwrap().state, JobState::Stopped);
+    }
+
+    /// FT-1717: on a full disk the exit and reason files can be empty.
+    #[test]
+    fn an_empty_exit_or_reason_file_still_gives_a_report() {
+        let r = here("emptyexit");
+        let m = machine();
+        r.start(&m, 0, "J-1", "echo hi", 20, 60, 100).unwrap();
+        let dir = r.dir.join(".hydrap0id/jobs/J-1");
+        std::fs::write(dir.join("exit"), "").unwrap();
+        let o = r.check(&m, 0, "J-1", 0, 100).unwrap();
+        assert_eq!((o.state, o.exit), (JobState::Done, None));
+        assert_eq!(o.stdout, "hi\n");
+        std::fs::remove_file(dir.join("exit")).unwrap();
+        std::fs::write(dir.join("why"), "").unwrap();
+        let o = r.check(&m, 0, "J-1", 0, 100).unwrap();
+        assert_eq!((o.state, o.exit), (JobState::Lost, None));
     }
 
     #[test]

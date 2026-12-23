@@ -100,6 +100,8 @@ struct Expanded {
     comments: Vec<(u64, String)>,
     /// where each comment sat in the request (its op, or its op's `note`)
     comment_paths: Vec<String>,
+    /// a `for_each` of comments was expanded (FT-1731)
+    comment_each: bool,
 }
 
 pub(crate) enum KeyState {
@@ -127,6 +129,9 @@ pub struct PlanOut {
     /// The plan number (`pl-N`).
     pub n: u64,
     pub planned: Planned,
+    /// the items the plan's comments go on: they ride beside `planned`, so a
+    /// caller that judges what a plan writes needs them too
+    pub commented: Vec<u64>,
     pub ttl_ms: i64,
 }
 
@@ -1030,6 +1035,7 @@ where
             undos,
             comments,
             comment_paths,
+            comment_each,
         } = match self.expand(who, ops, &mut left) {
             Ok(x) => x,
             Err(r) => {
@@ -1064,6 +1070,23 @@ where
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
+        // the planner counts its own ops against the cap; a for_each of
+        // comments is expanded outside it, so both are counted here
+        let max = flynnos_items::plan::MAX_OPS;
+        if comment_each && planned.ops.len() + comments.len() > max {
+            return Err(Refused::one(Problem::new(
+                "/ops",
+                "invalid_argument",
+                format!(
+                    "too many operations after expanding templates and where: a plan takes at most {max} ops, comments included; split the batch"
+                ),
+            )));
+        }
+        // a plan of only comments (FT-1665) has no item op: its digest must
+        // still tell one such plan from another
+        if planned.ops.is_empty() {
+            planned.digest = hash_value(&json!([planned.digest, comments]));
+        }
         self.judge_plan(who, &mut planned, &reasons)?;
         voided_comments(&planned, &comments, &comment_paths)?;
         comment_preview(&mut planned, &comments, &comment_paths);
@@ -1097,6 +1120,7 @@ where
         im.prune(now);
         let n = self.plan_number(&mut im)?;
         let made = im.next_made();
+        let commented = comments.iter().map(|(i, _)| *i).collect();
         im.plans.insert(
             n,
             PlanRec {
@@ -1129,6 +1153,7 @@ where
         Ok(PlanOut {
             n,
             planned,
+            commented,
             ttl_ms: PLAN_TTL_MS,
         })
     }
@@ -1357,6 +1382,7 @@ where
     /// - such a `create` of a kind that stands alone
     ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update);
     /// - `tag` / `untag` of one item by `id`, with no version;
+    /// - `link` of `from` to `to` by id, with no version (FT-1654);
     /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); a list of
     ///   only comments is their own append-only batch, and comments beside
     ///   other ops are appended in those ops' batch (FT-467).
@@ -1552,6 +1578,18 @@ where
             let ok = match name {
                 "capture" | "create" | "comment" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
+                // a link takes no version: it commutes with other writers
+                // (FT-1654); by id only, never to a `$handle`
+                "link" => {
+                    !has("expected_version")
+                        && !has("targets")
+                        && !has("where")
+                        && ["from", "to"].iter().all(|k| {
+                            o.get(k)
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.starts_with('$'))
+                        })
+                }
                 // adds one file link and edits nothing (FT-893)
                 "attach" => !has("expected_version") && !has("targets") && !has("where"),
                 // one guarded field update (FT-343), close or reopen (FT-946)
@@ -1623,7 +1661,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag, untag and link by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1638,8 +1676,8 @@ where
                 ..Default::default()
             }));
         }
-        // inline ops are capture, create, tag, untag and plugin ops on
-        // append-only kinds, each one create (checked above and again once
+        // inline ops are capture, create, tag, untag, link, attach and plugin
+        // ops on append-only kinds, each one create (checked above and again once
         // parsed), so nothing expands into several ops; comments are taken
         // out, and `paths` points what is left back into the request
         let Expanded {
@@ -1686,10 +1724,9 @@ where
                         || (is_capture_op && flynnos_items::plan::is_capture_shape(schema, &so.op))
                 }
                 flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
-                // an attach is a link of type attachment to a blob (FT-893)
-                flynnos_items::plan::Op::Link { expected, ty, .. } => {
-                    expected.is_none() && ty == "attachment"
-                }
+                // a link, or an attach (a link of type attachment to a
+                // blob, FT-893)
+                flynnos_items::plan::Op::Link { expected, .. } => expected.is_none(),
                 // the one guarded update the request check let through: the
                 // planner below still refuses a stale version, a held item,
                 // a rule break or a sensitive field exactly as plan does
@@ -2106,16 +2143,13 @@ where
                 undos: Vec::new(),
                 comments: Vec::new(),
                 comment_paths: Vec::new(),
+                comment_each: false,
             });
         };
-        // a batch of only comments is not taken apart: apply sends it to the
-        // comment writer, and plan says where it goes
-        let only_comments = list
-            .iter()
-            .all(|o| o.get("op").and_then(Value::as_str) == Some("comment"));
         let mut comments = Vec::new();
         let mut comment_paths = Vec::new();
         let mut taken_out = false;
+        let mut any_comment_each = false;
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut conflicts = Vec::new();
@@ -2193,8 +2227,17 @@ where
                 );
                 continue;
             }
-            if name == "comment" && !only_comments {
+            // FT-1731: a for_each of comments is expanded here like any
+            // other, and its comments ride beside the other ops
+            let comment_each = name == "for_each"
+                && op
+                    .get("template")
+                    .and_then(|t| t.get("op"))
+                    .and_then(Value::as_str)
+                    == Some("comment");
+            if name == "comment" || comment_each {
                 taken_out = true;
+                any_comment_each |= comment_each;
                 if reasons.remove(&i).is_some() {
                     problems.push(
                         Problem::new(
@@ -2206,12 +2249,29 @@ where
                     );
                     continue;
                 }
-                match self.comment_op(&op, &path) {
-                    Ok(c) => {
-                        comments.push(c);
-                        comment_paths.push(path.clone());
+                let copies = if comment_each {
+                    let so_far = out.len() + comments.len();
+                    match flynnos_items::plan::expand_for_each(schema, &op, &path, so_far) {
+                        Ok(c) => c
+                            .into_iter()
+                            .map(|(k, o)| (o, format!("{path}/values/{k}")))
+                            .collect(),
+                        Err(p) => {
+                            problems.extend(p);
+                            continue;
+                        }
                     }
-                    Err(p) => problems.push(p),
+                } else {
+                    vec![(op, path.clone())]
+                };
+                for (o, at) in copies {
+                    match self.comment_op(&o, &at) {
+                        Ok(c) => {
+                            comments.push(c);
+                            comment_paths.push(at);
+                        }
+                        Err(p) => problems.push(p),
+                    }
                 }
                 continue;
             }
@@ -2430,6 +2490,7 @@ where
                 undos,
                 comments,
                 comment_paths,
+                comment_each: any_comment_each,
             })
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))

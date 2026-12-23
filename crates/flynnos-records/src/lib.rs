@@ -628,7 +628,7 @@ impl Schema for RecordSchema {
     /// a decided one is in force and stays open (FT-904). An open loop whose
     /// own `state` is closed or handed_back is closed too, so
     /// `find state:open` leaves it out (FT-1211).
-    fn settled(&self, it: &ItemState) -> bool {
+    fn settled(&self, _view: &View, it: &ItemState) -> bool {
         match it.kind.as_str() {
             DECISION => matches!(
                 it.fields.get("status").and_then(Value::as_str),

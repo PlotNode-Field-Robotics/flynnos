@@ -353,6 +353,30 @@ fn portal_enrol_link_is_refused_to_a_peer_that_is_not_root() {
     assert!(text(&o).contains("not_permitted"), "{}", text(&o));
 }
 
+/// FT-1519: a client that stopped waiting runs the same file again, on a new
+/// connection. The ops must not be applied a second time.
+#[test]
+fn the_same_ops_file_is_applied_once() {
+    let mut b = Box_::new("once");
+    let u = uid();
+    b.start(Some(&u));
+    let ops = b.root.join("ops.json");
+    // nothing in the rules refuses a second place of the same name
+    let op =
+        r#"[{"op":"create","kind":"place","fields":{"name":"made-up shed","type":"outdoor"}}]"#;
+    fs::write(&ops, op).unwrap();
+    let apply = || b.owner(&["apply", ops.to_str().unwrap()], Some(&u));
+    let o = apply();
+    assert!(o.status.success(), "{}", text(&o));
+    let o = apply();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("already applied"), "{}", text(&o));
+    // a changed file is another request
+    fs::write(&ops, format!("{op}\n")).unwrap();
+    let o = apply();
+    assert!(o.status.success(), "{}", text(&o));
+}
+
 #[test]
 fn a_rule_is_confirmed_only_at_the_version_the_owner_read() {
     let mut b = Box_::new("pin");

@@ -18,7 +18,7 @@ No other name in braces is a placeholder: a template string holding one, such as
 
 Handles made with `{i}` start at 1: `"as":"$t{i}"` makes `$t1`, `$t2` and so on, so a later op names `$t1`, not `$t0`. A handle that is not defined says which ones are.
 
-A template cannot hold another `for_each`, and is at most 8 KiB. The plan is at most 200 ops once expanded, and the usual limits on creates and links apply to the copies.
+The template may be a `comment`, one for each value. A template cannot hold another `for_each`, and is at most 8 KiB. The plan is at most 200 ops once expanded, and the usual limits on creates and links apply to the copies.
 
 ## What comes back
 
