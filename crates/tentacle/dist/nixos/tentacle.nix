@@ -131,9 +131,9 @@ in
         LogsDirectoryMode = "0750";
         AmbientCapabilities = [ "CAP_SYSLOG" ];
         CapabilityBoundingSet = [ "CAP_SYSLOG" ];
-        # Measured limits, see dist/tentacle.service (FT-1109).
-        MemoryHigh = "112M";
-        MemoryMax = "128M";
+        # Measured limits, see dist/tentacle.service (FT-1109, FT-1768).
+        MemoryHigh = "224M";
+        MemoryMax = "256M";
         MemorySwapMax = 0;
         CPUQuota = "25%";
         TasksMax = 64;
