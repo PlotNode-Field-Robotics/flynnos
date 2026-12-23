@@ -9,10 +9,12 @@ use flynnos_items::ManualClock;
 use flynnos_items::store::{BlobIn, CounterRng};
 use flynnos_records::rules::content_hash;
 use flynnos_tron::clu;
+use flynnos_tron::interim::BEFORE_PLANNER;
 use flynnos_tron::{
     ApplyErr, Done, OwnerProof, OwnerVerifier, Plugins, Principal, Tron, TronConfig,
 };
 use serde_json::{Value, json};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1717,4 +1719,44 @@ fn a_confirm_at_a_version_that_moved_is_refused_not_merged() {
     // read again, then confirmed: it waits for the switch, as it now says
     ok(run(&t, &owner(&t), at(&ver(&t, &r))));
     assert_eq!(field(&t, &r, "state"), json!("confirmed"));
+}
+
+#[test]
+fn a_goes_live_edit_after_the_owners_read_is_refused_at_apply() {
+    // the edit lands inside the plan (after the confirm handler compared the
+    // version, before the planner reads), or between plan and apply
+    for inside_plan in [true, false] {
+        let t = Rc::new(boot());
+        let r = propose(&t, "RULE-S-09", "safety");
+        let who = owner(&t);
+        let confirm = json!([{"op":"confirm","id":r,"expected_version":ver(&t,&r)}]);
+        // goes_live is not in the content hash, and confirm does not write it
+        let edit = {
+            let (t, r) = (t.clone(), r.clone());
+            move || {
+                let set = json!({"goes_live":"on_switch"});
+                ok(run(&t, &agent(), json!([upd(&t, &r, set)])));
+            }
+        };
+        let p = if inside_plan {
+            BEFORE_PLANNER.set(Some(Box::new(edit)));
+            t.plan(&who, &confirm, None).expect("the confirm plans")
+        } else {
+            let p = t.plan(&who, &confirm, None).expect("the confirm plans");
+            edit();
+            p
+        };
+        assert_eq!(field(&t, &r, "goes_live"), json!("on_switch"));
+        let after_edit = ver(&t, &r);
+        let e = match t.apply(&who, p.n, &key()) {
+            Ok(_) => panic!("confirmed a start time nobody read ({inside_plan})"),
+            Err(e) => fail(e),
+        };
+        assert!(e.contains("conflict"), "{e}");
+        assert!(e.contains("changed since it was read"), "{e}");
+        // nothing was written
+        assert_eq!(ver(&t, &r), after_edit);
+        assert_eq!(field(&t, &r, "state"), json!("proposed"));
+        assert_eq!(field(&t, &r, "confirmed_hash"), Value::Null);
+    }
 }

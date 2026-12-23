@@ -25,12 +25,20 @@ use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
 use crate::principal::{Principal, Role};
 use flynnos_items::canon::hash_value;
-use flynnos_items::model::JournalRec;
-use flynnos_items::plan::{Planned, Presented, Refused};
+use flynnos_items::model::{JournalRec, View};
+use flynnos_items::plan::{Op, Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
 use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Test builds only: run once by the next `plan` on this thread, after the op
+// handlers and before the planner, to land a write in that window.
+#[cfg(feature = "conformance")]
+thread_local! {
+    pub static BEFORE_PLANNER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Text per op index (reasons, plugin op names).
 type ByOp = BTreeMap<usize, String>;
@@ -181,6 +189,45 @@ fn acting_ops(planned: &Planned) -> usize {
 /// comment, plugin op or undo riding in it.
 fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes: usize) -> bool {
     planned.effects.is_empty() && comments == 0 && plugin_ops == 0 && undoes == 0
+}
+
+/// The owner's confirm of a rule or instruction, judged again under the
+/// writer lock: the record must still be at the version the confirm op names
+/// (the one the owner typed), not the one the planner read, which may already
+/// be newer. The planner and the re-plan here merge a change to a field confirm does not write, and
+/// `goes_live` is not in the content hash either, so the owner would confirm a
+/// start time he did not read (FT-1786). It only ever refuses.
+fn confirm_still_as_read(view: &View, planned: &Planned, plugin_ops: &ByOp) -> Result<(), Failure> {
+    for (i, _) in plugin_ops.iter().filter(|(_, name)| *name == "confirm") {
+        let src = format!("/ops/{i}");
+        for so in planned.ops.iter().filter(|so| so.src == src) {
+            let Op::Update { id, expected, .. } = &so.op else {
+                continue;
+            };
+            let Some(it) = view.items.get(id) else {
+                continue;
+            };
+            if !["rule", "instruction"].contains(&it.kind.as_str()) || *expected == Some(it.version)
+            {
+                continue;
+            }
+            let message = format!(
+                "{} changed since it was read: it is at v:{} now; nothing was confirmed",
+                flynnos_items::ids::display(*id),
+                it.version
+            );
+            return Err(Failure {
+                code: "conflict",
+                message: message.clone(),
+                problems: vec![
+                    Problem::new(format!("{src}/expected_version"), "conflict", message)
+                        .fix("read the record again, then confirm that version"),
+                ],
+                ..Default::default()
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The answer for a batch that was not committed because it changed
@@ -984,6 +1031,10 @@ where
                 problems: f.problems,
                 ..Default::default()
             })?;
+        #[cfg(feature = "conformance")]
+        if let Some(write) = BEFORE_PLANNER.take() {
+            write();
+        }
         let mut planned = self
             .reader
             .plan_as(
@@ -1221,6 +1272,7 @@ where
             &rec.comments,
             blob,
             |view, live, recs| {
+                confirm_still_as_read(view, &rec.planned, &rec.plugin_ops)?;
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {

@@ -47,11 +47,13 @@ commands:
                       the running service applies them as the owner on the CLI channel):
     add-category <code> <label>   add a top-level category, e.g. saw \"S.A.W.\"
     apply <file>                  plan and apply a JSON list of ops as the owner
-    show <id> [<path>]            print a procedure as it would be confirmed: every file,
-                                  digest, front-matter keys (allowed-tools flagged); with
-                                  a path, that one file in full
-    confirm <id> [<digest>]       confirm a proposed rule, instruction or procedure; a
-                                  procedure needs the digest, copied from `owner show`
+    show <id> [<path>]            print a rule or instruction, or a procedure, as it would
+                                  be confirmed; a procedure: every file, digest,
+                                  front-matter keys (allowed-tools flagged); with a path,
+                                  that one file in full
+    confirm <id> [<digest>|v:N]   confirm a proposed rule, instruction or procedure, with
+                                  what `owner show` printed: v:N for a rule or
+                                  instruction, the digest for a procedure
     portal-enrol-link [--recovery] [--keep-other-passkeys]
                                   print a one-time Portal enrol link (15 minutes): the first
                                   passkey; --recovery signs out every session and removes the

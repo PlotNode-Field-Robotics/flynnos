@@ -57,7 +57,7 @@ On success it prints `applied 2 op(s) as the owner (proof local-root); created: 
 
 Use: `flynnosd owner show ID [PATH]`
 
-Prints a procedure, rule or instruction the way you would confirm it, so that what you confirm is what you read. For a rule or instruction it prints every field, its version and the `owner confirm` command; the rest of this section is about procedures.
+Prints a procedure, rule or instruction the way you would confirm it, so that what you confirm is what you read. For a rule or instruction it prints every field, its version and the `owner confirm` command; the rest of this section is about procedures. When it finds hidden characters, in any of the three, it prints no confirm command.
 
 Changes: nothing, it only looks.
 
@@ -70,7 +70,7 @@ sudo flynnosd owner show PRC-3
 sudo flynnosd owner show PRC-3 references/steps.md
 ```
 
-The last lines are `digest: sha256:...` and the exact `owner confirm` command.
+The last lines are `digest: sha256:...` and, unless hidden characters were found, the exact `owner confirm` command.
 
 ### flynnosd owner confirm
 <!-- gem: cli/flynnosd owner confirm | c3809b2db6d89050 -->
@@ -81,7 +81,7 @@ Says yes to one proposed rule, instruction or procedure.
 
 Changes: makes it live. You confirm what you read. A procedure needs its digest, copied from `owner show`. Without it, or if the procedure changed since, the confirm is refused. Confirming a procedure by its id alone prints `needs the digest you read`.
 
-A rule or instruction is confirmed with the version `owner show` printed, like `v:3`, given where the digest goes. By its id alone it prints the text and that command and confirms nothing. If the record changed in any way since that version, even a tag, the confirm is refused. In an `owner apply` file, a `confirm` op on a rule or instruction needs `expected_version`. If a confirmed one was edited since, `owner show` says `changed since confirmed`.
+A rule or instruction is confirmed with the version `owner show` printed, like `v:3`, given where the digest goes. By its id alone it prints the text and that command and confirms nothing. When hidden characters are found, `owner show` prints no ready-to-paste confirm command, and neither does a confirm by id alone. If the record changed in any way since that version, even a tag, the confirm is refused. In an `owner apply` file, a `confirm` op on a rule or instruction needs `expected_version`. If a confirmed one was edited since, `owner show` says `changed since confirmed`.
 
 It is the same as `owner apply` with a `confirm` op. To undo a confirm, retire the item with `owner apply` and a `retire` op; it stops being served at once and never comes back, and a fix is a new version.
 

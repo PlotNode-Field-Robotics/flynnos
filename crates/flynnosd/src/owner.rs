@@ -603,7 +603,12 @@ fn record_text(s: &Value) -> String {
         let raw = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
         let mut out = String::new();
         for line in raw.split('\n') {
-            let (l, any) = visible(line);
+            // `visible` lets one leading byte-order mark pass unseen
+            let (mut l, mut any) = visible(line);
+            if line.starts_with('\u{feff}') {
+                l.insert_str(0, "<U+FEFF>");
+                any = true;
+            }
             hidden |= any;
             out.push_str("\n  ");
             out.push_str(&l);
@@ -624,7 +629,8 @@ fn record_text(s: &Value) -> String {
     if hidden {
         o.push_str("!!! hidden characters are shown as <U+XXXX>: do not confirm this !!!\n");
     }
-    if state == "proposed" {
+    // no line to paste for text that must not be confirmed
+    if state == "proposed" && !hidden {
         o.push_str(&format!(
             "to confirm exactly this: sudo flynnosd owner confirm {id} {v}\n"
         ));
@@ -720,8 +726,16 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
                     let req = json!({"v": 1, "show": id});
                     let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
                     if reply["show"]["record"].is_string() {
-                        print!("{}", show_text(&reply["show"]));
-                        println!("nothing was confirmed: read it, then run the line above");
+                        let text = show_text(&reply["show"]);
+                        print!("{text}");
+                        println!(
+                            "{}",
+                            if text.contains("\nto confirm exactly this: ") {
+                                "nothing was confirmed: read it, then run the line above"
+                            } else {
+                                "nothing was confirmed"
+                            }
+                        );
                         return Ok(1);
                     }
                 }
@@ -948,8 +962,13 @@ pub fn show_text(s: &Value) -> String {
         match f["kind"].as_str().unwrap_or("") {
             "text" if f["text"].is_string() => {
                 body.push_str(&format!("----- {path} -----\n"));
-                for line in f["text"].as_str().unwrap_or("").lines() {
-                    let (v, any) = visible(line);
+                for (n, line) in f["text"].as_str().unwrap_or("").lines().enumerate() {
+                    let (mut v, mut any) = visible(line);
+                    // a byte-order mark may open a file, not a later line
+                    if n > 0 && line.starts_with('\u{feff}') {
+                        v.insert_str(0, "<U+FEFF>");
+                        any = true;
+                    }
                     if any {
                         hidden.set(true);
                     }
@@ -991,10 +1010,12 @@ pub fn show_text(s: &Value) -> String {
         ));
     }
     o.push_str(&format!("digest: {}\n", t(&s["digest"])));
-    o.push_str(&format!(
-        "to confirm exactly this: sudo flynnosd owner confirm {id} {}\n",
-        t(&s["digest"])
-    ));
+    if !hidden.get() {
+        o.push_str(&format!(
+            "to confirm exactly this: sudo flynnosd owner confirm {id} {}\n",
+            t(&s["digest"])
+        ));
+    }
     o
 }
 
@@ -1070,7 +1091,9 @@ mod tests {
             "{o}"
         );
         assert!(o.contains("SKILL.md  40 bytes"), "{o}");
-        assert!(o.contains("owner confirm PRC-3 sha256:cd"), "{o}");
+        // hidden characters: no line to paste
+        assert!(!o.contains("owner confirm PRC-3"), "{o}");
+        assert!(o.contains("digest: sha256:cd"), "{o}");
         assert!(!o.contains('\u{1b}'), "{o}");
         assert!(!o.contains('\u{200B}') && !o.contains('\u{E0041}'), "{o}");
         assert!(o.contains("<U+001B>[31mred <U+200B>x <U+E0041>"), "{o}");
@@ -1110,6 +1133,33 @@ mod tests {
         // a lone carriage return would let the terminal write over the text
         assert!(o.contains("safe<U+000D>rm -rf"), "{o}");
         assert!(o.contains("!!! hidden characters"), "{o}");
+    }
+
+    #[test]
+    fn show_text_offers_no_confirm_line_for_hidden_characters() {
+        let rule = |text: &str| {
+            json!({"record":"rule","id":"RL-4","v":"v:2","state":"proposed",
+                "fields":{"text":text}})
+        };
+        let o = show_text(&rule("one\ntwo"));
+        assert!(o.contains("owner confirm RL-4 v:2"), "{o}");
+        for text in ["one\u{200B}", "\u{feff}one", "one\n\u{feff}two"] {
+            let o = show_text(&rule(text));
+            assert!(o.contains("<U+"), "{o}");
+            assert!(o.contains("!!! hidden characters"), "{o}");
+            assert!(!o.contains("owner confirm"), "{o}");
+        }
+        let procedure = |text: &str| {
+            json!({"id":"PRC-6","digest":"sha256:ee","digest_matches_record":true,
+                "front_matter":{"ok":true,"description":"d","other_keys":[]},
+                "files":[{"path":"SKILL.md","sha256":"aa","size":3,"kind":"text","text":text}]})
+        };
+        // one mark may open a file
+        let o = show_text(&procedure("\u{feff}one\ntwo"));
+        assert!(o.contains("owner confirm PRC-6 sha256:ee"), "{o}");
+        let o = show_text(&procedure("one\n\u{feff}two"));
+        assert!(o.contains("<U+FEFF>two"), "{o}");
+        assert!(!o.contains("owner confirm"), "{o}");
     }
 
     #[test]
