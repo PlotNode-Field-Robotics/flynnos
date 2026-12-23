@@ -458,10 +458,6 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
             "app_core_mosquitto",
             "s6-rc: info: service legacy-services successfully started",
         ),
-        (
-            "app_core_mosquitto",
-            "/package/admin/s6-overlay/libexec/preinit: info: container permissions are fine",
-        ),
     ] {
         let e = container(ident, msg);
         assert_eq!(e.severity, Severity::Info, "{msg}");
@@ -482,18 +478,29 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
         ("app_core_ssh", "s6-rc: warning: unable to start service x"),
         (
             "app_core_ssh",
-            "/package/admin/s6-overlay/libexec/preinit: fatal: unable to set up /run",
-        ),
-        (
-            "app_core_ssh",
-            "/usr/local/bin/example: info: not one of s6's own",
-        ),
-        (
-            "app_core_ssh",
             "Disconnected from user root 192.0.2.10 port 5000 after an error",
         ),
     ] {
         assert!(container(ident, msg).severity >= Severity::Warning, "{msg}");
+    }
+    // s6-overlay's own path before `info:` (FT-1432), without the fields that
+    // name the container: a named one is info by the FT-1361 guess already.
+    let s6 = |msg: &str| {
+        parse(json!({
+            "MESSAGE": msg, "PRIORITY": "3", "SYSLOG_IDENTIFIER": "app_core_ssh",
+            "_SYSTEMD_UNIT": "docker.service", "_TRANSPORT": "journal",
+        }))
+        .severity
+    };
+    assert_eq!(
+        s6("/package/admin/s6-overlay/libexec/preinit: info: container permissions are fine"),
+        Severity::Info
+    );
+    for msg in [
+        "/package/admin/s6-overlay/libexec/preinit: fatal: unable to set up /run",
+        "/usr/local/bin/example: info: not one of s6's own",
+    ] {
+        assert_eq!(s6(msg), Severity::Error, "{msg}");
     }
     // The SSH branch of the same: a login with no container name is info,
     // the same text under another app stays at the stream's level.

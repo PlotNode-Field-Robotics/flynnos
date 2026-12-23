@@ -382,7 +382,8 @@ fn smartctl(dir: &Path, count: u64) -> String {
     use std::os::unix::fs::PermissionsExt;
     let p = dir.join(format!("smartctl-{count}"));
     let json = format!(
-        "{{\"model_name\":\"SYNTHETIC\",\"smart_status\":{{\"passed\":true}},\
+        "{{\"device\":{{\"name\":\"/dev/sda\"}},\"model_name\":\"SYNTHETIC\",\
+         \"smart_status\":{{\"passed\":true}},\
          \"ata_smart_attributes\":{{\"table\":[{{\"id\":5,\"name\":\"Reallocated_Sector_Ct\",\
          \"raw\":{{\"value\":{count}}},\"flags\":{{\"prefailure\":true}}}}]}}}}"
     );
