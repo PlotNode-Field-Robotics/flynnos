@@ -21,6 +21,25 @@ pub const DEFAULT_MAX_BYTES: usize = 24_000;
 /// The fields the `get` work view adds to the summary's (FT-889).
 const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "why", "body"];
 
+/// The fields only some ticket kinds have (import bookkeeping aside): the
+/// work view shows the set ones and names the rest (FT-1663).
+const KIND_FIELDS: &[&str] = &[
+    "severity",
+    "repro",
+    "repo",
+    "goal",
+    "acceptance",
+    "prs",
+    "parts",
+    "cost",
+    "vendor",
+    "url",
+    "qty",
+    "choices",
+    "recommendation",
+    "answer",
+];
+
 /// At most this many claims of an article in the work view (FT-1072).
 pub const WORK_CLAIMS: usize = 10;
 
@@ -984,8 +1003,8 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
-            crate::sessions::REGISTRY | "@sessions/live" => {
-                let mut f = self.sessions_registry(id == "@sessions/live");
+            crate::sessions::REGISTRY | "@sessions/live" | "@sessions/all" => {
+                let mut f = self.sessions_registry(id != "@sessions/all");
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -1372,10 +1391,18 @@ where
             let mut all = self.item_entries(v, it);
             all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             let total = all.len();
-            let h: Vec<Value> = all.into_iter().take(n).map(|(_, j)| j).collect();
+            let rows = fold_link_runs(all.into_iter().map(|(_, j)| j).collect());
+            let h: Vec<Value> = rows.into_iter().take(n).collect();
+            let shown: usize = h
+                .iter()
+                .map(|r| r["count"].as_u64().unwrap_or(1) as usize)
+                .sum();
+            let folded = h.iter().any(|r| r.get("count").is_some());
             o.insert("history".into(), json!(h));
-            if total > n {
-                o.insert("history_omitted".into(), json!(total - n));
+            if total > shown {
+                o.insert("history_omitted".into(), json!(total - shown));
+            }
+            if total > shown || folded {
                 o.insert(
                     "history_more".into(),
                     json!({"tool": "history", "arguments": {"id": id}}),
@@ -1821,6 +1848,28 @@ where
                 }
             }
         }
+        // every field of its own kind, or its name under `empty_fields`
+        let spec = flynnos_tickets::kinds::KINDS
+            .iter()
+            .any(|k| k.name == it.kind)
+            .then(|| self.store.schema().kind(&it.kind))
+            .flatten();
+        if let Some(spec) = spec
+            && let Some(Value::Object(f)) = o.get_mut("fields")
+        {
+            let mut empty = Vec::new();
+            for name in KIND_FIELDS.iter().filter(|n| spec.field(n).is_some()) {
+                match it.fields.get(*name) {
+                    Some(v) if !v.is_null() => {
+                        f.insert((*name).into(), self.shown(name, v.clone()));
+                    }
+                    _ => empty.push(*name),
+                }
+            }
+            if !empty.is_empty() {
+                o.insert("empty_fields".into(), json!(empty));
+            }
+        }
         if cut {
             o.insert("body_cut".into(), json!(true));
             o.insert(
@@ -1982,6 +2031,49 @@ where
         }
         o
     }
+}
+
+/// The fewest link rows in a row that `get` view history folds into one.
+const LINK_RUN: usize = 3;
+/// How many of a folded run's links its row names.
+const LINK_RUN_SHOWN: usize = 10;
+
+/// Fold each run of link (or unlink) entries by one writer into one row
+/// (FT-1664): its `count`, the newest entry's `seq` and time, and the first
+/// links by name. `history` reads every entry whole.
+fn fold_link_runs(rows: Vec<Value>) -> Vec<Value> {
+    let same = |a: &Value, b: &Value| {
+        matches!(a["op"].as_str(), Some("link" | "unlink"))
+            && ["op", "agent", "session"].iter().all(|k| a[*k] == b[*k])
+    };
+    let name = |r: &Value| {
+        let l = &r["link"];
+        let (way, end) = if r["inbound"] == true {
+            ("from", &r["from"])
+        } else {
+            ("to", &l["to"])
+        };
+        let s = |x: &Value| x.as_str().unwrap_or_default().to_owned();
+        format!("{} {} {way} {}", s(&l["lk"]), s(&l["type"]), s(end))
+    };
+    let mut out = Vec::new();
+    for run in rows.chunk_by(same) {
+        if run.len() < LINK_RUN {
+            out.extend_from_slice(run);
+            continue;
+        }
+        let first = &run[0];
+        let mut o = json!({"count": run.len(), "oldest_seq": run[run.len() - 1]["seq"],
+            "links": run.iter().take(LINK_RUN_SHOWN).map(name).collect::<Vec<_>>()});
+        for k in ["seq", "op", "t", "t_local", "agent", "session", "id"] {
+            o[k] = first[k].clone();
+        }
+        if run.len() > LINK_RUN_SHOWN {
+            o["links_omitted"] = json!(run.len() - LINK_RUN_SHOWN);
+        }
+        out.push(o);
+    }
+    out
 }
 
 pub(crate) fn arg_refused(def: &ToolDef, errs: &[ArgError]) -> CallToolResult {

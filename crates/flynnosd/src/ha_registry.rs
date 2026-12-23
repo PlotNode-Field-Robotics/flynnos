@@ -36,7 +36,7 @@ use flynnos_items::store::reasons_of;
 use flynnos_platform::Shutdown;
 use flynnos_tron::{ApplyErr, Done, Principal, Tron};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -80,6 +80,9 @@ where
 /// One floor or area of the places import: name, parent floor id, mark, type,
 /// and its own floor id when it is a floor.
 type Step<'a> = (&'a str, Option<&'a str>, String, &'a str, Option<&'a str>);
+
+/// The `ha_id` marks that voided places hold.
+type Gone = BTreeSet<String>;
 
 struct Placed {
     id: u64,
@@ -164,6 +167,16 @@ where
                         .map(str::to_owned),
                     version: i.version,
                 })
+                .collect()
+        })
+    }
+
+    fn voided_marks(&self) -> Gone {
+        self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .filter(|i| i.kind == "place" && i.voided)
+                .filter_map(|i| i.fields.get("ha_id")?.as_str().map(str::to_owned))
                 .collect()
         })
     }
@@ -267,11 +280,14 @@ where
         if self.import_done(&first) {
             return Ok(());
         }
+        let gone = self.voided_marks();
         let mut floor_place: BTreeMap<&str, u64> = BTreeMap::new();
         let mut first_id = None;
         for (i, (name, floor, mark, kind, own)) in plan.iter().enumerate() {
             let parent = floor.and_then(|f| floor_place.get(f)).copied();
-            let id = self.place_for(name, parent, mark, kind, i == 0, r)?;
+            let Some(id) = self.place_for(name, parent, mark, kind, i == 0, &gone, r)? else {
+                continue;
+            };
             if i == 0 {
                 first_id = Some(id);
             }
@@ -306,7 +322,9 @@ where
 
     /// Reuse the place this mark made, adopt Flynn's own place of this name
     /// in this spot, or make one. With `defer`, the mark is left for
-    /// [`Self::mark_place`] (the first place of the plan).
+    /// [`Self::mark_place`] (the first place of the plan). `None`: the place
+    /// this mark made was voided, and it is not made again (FT-1719).
+    #[allow(clippy::too_many_arguments)]
     fn place_for(
         &self,
         name: &str,
@@ -314,11 +332,12 @@ where
         mark: &str,
         kind: &str,
         defer: bool,
+        gone: &Gone,
         r: &mut Report,
-    ) -> Result<u64, String> {
+    ) -> Result<Option<u64>, String> {
         let all = self.places();
         if let Some(p) = all.iter().find(|p| p.ha_id.as_deref() == Some(mark)) {
-            return Ok(p.id);
+            return Ok(Some(p.id));
         }
         let mine = all.iter().find(|p| {
             p.parent == parent && p.ha_id.is_none() && p.name.to_lowercase() == name.to_lowercase()
@@ -328,7 +347,10 @@ where
                 self.mark_place(p.id, mark, None)?;
             }
             r.places_adopted += 1;
-            return Ok(p.id);
+            return Ok(Some(p.id));
+        }
+        if gone.contains(mark) {
+            return Ok(None);
         }
         let mut fields = json!({"name": name, "type": kind});
         if !defer {
@@ -346,7 +368,7 @@ where
             .map(|(id, _)| *id)
             .ok_or("the new place has no id")?;
         r.places_created += 1;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Apply one registry read. A failed write stops the run; what was

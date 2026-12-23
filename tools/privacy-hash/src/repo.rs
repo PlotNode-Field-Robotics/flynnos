@@ -14,6 +14,7 @@ pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// How many matching objects get their first commit looked up.
 const MAX_COMMIT_LOOKUPS: usize = 100;
 /// The one identity this repository commits under (public, see `CLAUDE.md`).
+pub const OWNER_NAME: &str = "Joshua Bryan";
 const OWNER_EMAIL: &str = "45343084+rafe-walker@users.noreply.github.com";
 /// Addresses of GitHub's and Claude's automation.
 const SERVICE_EMAILS: [&str; 2] = ["noreply@github.com", "noreply@anthropic.com"];
@@ -83,6 +84,20 @@ pub struct Scan {
 }
 
 impl Scan {
+    /// What was not read, in words. Counts only, and they depend on the
+    /// repository alone (never on what matched), so they may be printed in
+    /// public. `None` when every file was read.
+    pub fn not_scanned(&self) -> Option<String> {
+        let (binary, large) = (self.skipped_binary, self.skipped_large);
+        (binary + large > 0).then(|| {
+            format!(
+                "not fully scanned: {} file version(s) skipped ({binary} binary, {large} over {} MiB)",
+                binary + large,
+                MAX_FILE_BYTES / (1024 * 1024)
+            )
+        })
+    }
+
     /// Total matches (a line with two matching entries counts twice).
     pub fn matches(&self) -> usize {
         self.places
@@ -142,8 +157,9 @@ fn total(blob: &Blob, text: &str) -> usize {
 }
 
 /// Scan the name and email of an author, committer or tagger. The owner's
-/// commit identity is meant to be public, so it is not a finding; GitHub's and
-/// Claude's addresses are not either, but the name next to them is still read.
+/// commit email and name are meant to be public, so they are not findings (any
+/// other name beside that email is read); GitHub's and Claude's addresses are
+/// not either, but the name next to them is still read.
 fn scan_identity(
     blob: &Blob,
     object: &str,
@@ -152,14 +168,16 @@ fn scan_identity(
     email: &str,
     into: &mut Scan,
 ) {
-    if email == OWNER_EMAIL {
-        return;
-    }
+    let owner = email == OWNER_EMAIL;
     let service =
         SERVICE_EMAILS.contains(&email) || email.ends_with("[bot]@users.noreply.github.com");
     for (field, value) in [("name", name), ("email", email)] {
+        let public = match field {
+            "name" => owner && value == OWNER_NAME,
+            _ => owner || service,
+        };
         let count = total(blob, value);
-        if count > 0 && !(service && field == "email") {
+        if count > 0 && !public {
             into.places.push(Place::Identity {
                 object: object.to_string(),
                 who,
@@ -234,9 +252,11 @@ fn scan_ref_names(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<HashSet<S
     Ok(tags)
 }
 
-/// The text of a file that starts with a UTF-16 byte order mark.
+/// The text of a file that starts with a UTF-16 byte order mark. A UTF-32 LE
+/// mark starts with the same two bytes; that file is not UTF-16.
 fn utf16_text(bytes: &[u8]) -> Option<String> {
     let (little, rest) = match bytes {
+        [0xFF, 0xFE, 0, 0, ..] => return None,
         [0xFF, 0xFE, rest @ ..] => (true, rest),
         [0xFE, 0xFF, rest @ ..] => (false, rest),
         _ => return None,
@@ -525,6 +545,9 @@ pub fn report(scan: &Scan, max_bytes: usize) -> String {
         scan.text_records,
         scan.text_dropped
     ));
+    if let Some(note) = scan.not_scanned() {
+        out.push_str(&format!("This repository was {note}.\n\n"));
+    }
     out.push_str("The matched text is never shown. Look at each place yourself.\n\n");
     // Room for the closing note.
     let budget = max_bytes.saturating_sub(120);

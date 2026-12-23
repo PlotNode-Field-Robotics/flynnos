@@ -1,6 +1,7 @@
 //! End to end: the two programs against a throwaway git repository. Every
 //! "private" entry here is made up.
 
+use privacy_hash::repo::{MAX_FILE_BYTES, OWNER_NAME};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -241,8 +242,35 @@ fn binary_files_are_skipped_and_counted() {
     git(&r, &["commit", "-q", "-m", "binary"]);
     let (o, report, status) = scan(&r, Some(&blob), &[]);
     assert!(o.status.success());
-    assert_eq!(status, "clean");
-    assert!(report.contains("1 binary"), "{report}");
+    assert_eq!(status, "partial");
+    let line = "not fully scanned: 1 file version(s) skipped (1 binary, 0 over 5 MiB)";
+    assert!(report.contains(line), "{report}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains(line));
+}
+
+#[test]
+fn skipped_files_are_reported_beside_matches_too() {
+    let blob = hash_list("quuxington\n");
+    let r = tmp("skip");
+    git(&r, &["init", "-q", "-b", "main"]);
+    let big = vec![b'a'; MAX_FILE_BYTES as usize + 1];
+    fs::write(r.join("big.txt"), big).unwrap();
+    // UTF-32 LE starts like UTF-16 LE; it is not read, so it is counted.
+    let mut wide = vec![0xFF, 0xFE, 0, 0];
+    wide.extend(
+        "Quuxington"
+            .chars()
+            .flat_map(|c| u32::from(c).to_le_bytes()),
+    );
+    fs::write(r.join("wide32.txt"), wide).unwrap();
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-q", "-m", "for Quuxington"]);
+    let (o, report, status) = scan(&r, Some(&blob), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "found");
+    let line = "not fully scanned: 2 file version(s) skipped (1 binary, 1 over 5 MiB)";
+    assert!(report.contains(line), "{report}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains(line));
 }
 
 #[test]
@@ -316,11 +344,12 @@ fn tag_messages_identities_and_ref_names_are_scanned_without_printing_them() {
 
 #[test]
 fn the_repository_commit_identity_and_service_addresses_are_not_findings() {
-    let blob = hash_list("noreply\nquuxington\n");
+    let blob = hash_list(&format!("noreply\nquuxington\n{OWNER_NAME}\n"));
     let r = tmp("allowed");
     git(&r, &["init", "-q", "-b", "main"]);
+    let owner = format!("{OWNER_NAME} <45343084+rafe-walker@users.noreply.github.com>");
     for author in [
-        "Quuxington <45343084+rafe-walker@users.noreply.github.com>",
+        owner.as_str(),
         "GitHub <noreply@github.com>",
         "Claude <noreply@anthropic.com>",
         "robot <1+robot[bot]@users.noreply.github.com>",
@@ -353,4 +382,65 @@ fn utf16_files_and_release_records_are_scanned() {
         report.contains("- release #5 title+body: line 2"),
         "{report}"
     );
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+    );
+    for text in [&stdout[..], &stderr, &report] {
+        assert_no_secrets(text);
+    }
+}
+
+#[test]
+fn another_name_beside_the_owner_or_a_service_address_is_a_finding() {
+    let blob = hash_list("quuxington\n");
+    for email in [
+        "45343084+rafe-walker@users.noreply.github.com",
+        "noreply@github.com",
+    ] {
+        let r = tmp("names");
+        git(&r, &["init", "-q", "-b", "main"]);
+        let author = format!("--author=Quuxington <{email}>");
+        git(&r, &["commit", "-q", "--allow-empty", &author, "-m", "x"]);
+        let (o, report, status) = scan(&r, Some(&blob), &[]);
+        assert!(o.status.success());
+        assert_eq!(status, "found", "{report}");
+        assert!(report.starts_with("1 match(es) in 1 place(s)"), "{report}");
+        assert!(report.contains("- author name: git object "), "{report}");
+        assert_no_secrets(&report);
+    }
+}
+
+#[test]
+fn the_owner_name_in_a_file_or_a_message_is_still_found() {
+    let blob = hash_list(&format!("{OWNER_NAME}\n"));
+    let r = tmp("owner");
+    git(&r, &["init", "-q", "-b", "main"]);
+    fs::write(r.join("by.txt"), format!("by {OWNER_NAME}\n")).unwrap();
+    git(&r, &["add", "."]);
+    let message = format!("thanks {OWNER_NAME}");
+    git(&r, &["commit", "-q", "-m", &message]);
+    let (o, report, status) = scan(&r, Some(&blob), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "found");
+    assert!(report.contains("` by.txt ` line 1"), "{report}");
+    assert!(report.contains("- commit message: commit "), "{report}");
+    assert!(report.starts_with("2 match(es) in 2 place(s)"), "{report}");
+}
+
+#[test]
+fn a_tag_reached_only_through_another_tag_is_scanned() {
+    let blob = hash_list("fakeworth\n");
+    let r = tmp("nested");
+    git(&r, &["init", "-q", "-b", "main"]);
+    git(&r, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&r, &["tag", "-a", "inner", "-m", "for Fakeworth"]);
+    git(&r, &["tag", "-a", "outer", "-m", "clean", "inner"]);
+    git(&r, &["tag", "-d", "inner"]);
+    let (o, report, status) = scan(&r, Some(&blob), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "found", "{report}");
+    assert!(report.contains("- tag message: tag object "), "{report}");
+    assert!(report.starts_with("1 match(es) in 1 place(s)"), "{report}");
+    assert_no_secrets(&report);
 }

@@ -483,6 +483,27 @@ fn get_activity_is_bounded_to_the_window() {
     assert_eq!(f["truncated"], true);
 }
 
+/// FT-1476: polls of the feed are not events in it, so however often a
+/// client polls, another agent's last turn stays in the panel.
+#[test]
+fn polling_the_feed_does_not_push_other_calls_out_of_it() {
+    let c = core();
+    call(&c, "brief", json!({}));
+    let p = who("p");
+    let first = read_feed(&c, &p, json!({}));
+    for _ in 0..600 {
+        read_feed(&c, &p, json!({}));
+    }
+    let last = read_feed(&c, &p, json!({}));
+    assert_eq!(last["events"].as_array().unwrap().len(), 2, "{last}");
+    assert_eq!(last["events"], first["events"]);
+    assert_eq!(last["cursor"], first["cursor"]);
+    // a get that reads more than the feed is still a call like any other
+    call(&c, "get", json!({"ids": ["@activity", "@kinds"]}));
+    let more = read_feed(&c, &p, json!({}));
+    assert_eq!(more["events"].as_array().unwrap().len(), 4, "{more}");
+}
+
 #[test]
 fn get_activity_stays_inside_max_bytes_and_keeps_the_newest() {
     let c = core();

@@ -543,7 +543,13 @@ fn fit_history(j: &mut Value, room: usize) -> bool {
     if size_of(j) <= room {
         return false;
     }
-    let Some(shown) = j["history"].as_array().map(Vec::len) else {
+    // a folded run of links is one row for `count` entries
+    let entries = |a: &Vec<Value>| -> usize {
+        a.iter()
+            .map(|e| e["count"].as_u64().unwrap_or(1) as usize)
+            .sum()
+    };
+    let Some(shown) = j["history"].as_array().map(entries) else {
         return false;
     };
     let total = shown + j["history_omitted"].as_u64().unwrap_or(0) as usize;
@@ -572,7 +578,7 @@ fn fit_history(j: &mut Value, room: usize) -> bool {
     if size_of(j) > room {
         j["history"] = json!([]);
     }
-    let shown = j["history"].as_array().map_or(0, Vec::len);
+    let shown = j["history"].as_array().map_or(0, entries);
     j["cut"]["history"]["shown"] = json!(shown);
     if total > shown {
         j["history_omitted"] = json!(total - shown);
@@ -679,6 +685,9 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
     any
 }
 
+/// The Codex's article kind.
+const ARTICLE: &str = "article";
+
 const PSEUDO: &[&str] = &[
     "kind",
     "id",
@@ -775,11 +784,11 @@ where
                 .parent
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
-            "closed" => json!(it.closed.is_some() || self.store.schema().settled(it)),
+            "closed" => json!(it.closed.is_some() || self.store.schema().settled(v, it)),
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
             "blocked" => json!(
                 it.closed.is_none()
-                    && !self.store.schema().settled(it)
+                    && !self.store.schema().settled(v, it)
                     && !v.open_blockers(it.id).is_empty()
             ),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
@@ -1412,6 +1421,8 @@ where
         let scoped = self.scoped_filter_keys(kinds.as_deref());
         let link_table = self.store.schema().link_table();
         let link_types = link_table.names();
+        // FT-1651: a plain text search looks in tickets, not Codex articles
+        let skip_articles = !text.is_empty() && kinds.is_none() && filter.is_empty();
         let mut links: Vec<LinkWant> = Vec::new();
         if let Some(a) = about {
             // an item id in any case, as get takes it (FT-940)
@@ -1434,7 +1445,7 @@ where
                 }
                 _ => Err(()),
             };
-            match w.map(|w| LinkWant::parse("link", &w, &link_types)) {
+            match w.map(|w| LinkWant::parse("link", &w, &link_table)) {
                 Ok(Ok(l)) => links.push(l),
                 Ok(Err(m)) => errs.push(aerr("/filter/about", m)),
                 Err(()) => errs.push(aerr(
@@ -1455,7 +1466,7 @@ where
                 ));
             }
             if LINK_KEYS.contains(&k.as_str()) {
-                match LinkWant::parse(k, &filter[k], &link_types) {
+                match LinkWant::parse(k, &filter[k], &link_table) {
                     Ok(l) => links.push(l),
                     Err(m) => errs.push(aerr(&format!("/filter/{k}"), m)),
                 }
@@ -1598,9 +1609,13 @@ where
                 && touched.is_none();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
-                if kinds.is_none() && !schema.listed(&it.kind) {
+                let skipped = skip_articles
+                    && links.is_empty()
+                    && touched.is_none()
+                    && it.kind == ARTICLE;
+                if kinds.is_none() && (!schema.listed(&it.kind) || skipped) {
                     // a text search says how many records it left out (FT-944)
-                    let closed = it.closed.is_some() || schema.settled(it);
+                    let closed = it.closed.is_some() || schema.settled(v, it);
                     let state_ok = match state {
                         "open" => !closed,
                         "closed" => closed,
@@ -1638,7 +1653,7 @@ where
                     .hidden_unless(it)
                     .filter(|f| !filter.contains_key(f));
                 // a stage done by its status is closed for state (FT-904)
-                let closed = it.closed.is_some() || schema.settled(it);
+                let closed = it.closed.is_some() || schema.settled(v, it);
                 match state {
                     "open" if closed => continue,
                     "closed" if !closed => continue,
@@ -1774,6 +1789,12 @@ where
                     .kinds()
                     .iter()
                     .filter(|k| schema.listed(&k.name))
+                    .filter(|k| {
+                        !(skip_articles
+                            && links.is_empty()
+                            && touched.is_none()
+                            && k.name == ARTICLE)
+                    })
                     .map(|k| k.name.as_str())
                     .collect();
                 o["searched_kinds"] = json!(searched);
@@ -1916,7 +1937,9 @@ where
                 // any other field a row's kind does not have is said too: the
                 // kinds it does not apply to, not a silent gap (FT-1012)
                 let known = self.scoped_filter_keys(kinds.as_deref());
-                for f in l {
+                // without kinds the caller did not pick the mix, so a field
+                // some rows lack is not a warning (FT-1651)
+                for f in l.iter().filter(|_| kinds.is_some()) {
                     if computed_names.contains(f)
                         || PSEUDO.contains(&f.as_str())
                         || LINK_KEYS.contains(&f.as_str())

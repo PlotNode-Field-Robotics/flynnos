@@ -153,7 +153,6 @@ impl Where {
             .map(|f| f.name.clone())
             .collect();
         let table = schema.link_table();
-        let types = table.names();
         let mut links = Vec::new();
         for (k, w) in &filter {
             let p = format!("{path}/filter/{k}");
@@ -170,7 +169,7 @@ impl Where {
                 continue;
             }
             if LINK_KEYS.contains(&k.as_str()) {
-                match LinkWant::parse(k, w, &types) {
+                match LinkWant::parse(k, w, &table) {
                     Ok(l) => links.push((k.clone(), l)),
                     Err(m) => errs.push(bad(&p, m)),
                 }
@@ -852,15 +851,22 @@ pub struct LinkWant {
     gh_only: bool,
     /// match when some link fits (true) or none does (false)
     exists: bool,
+    /// link types stored one way round that read from either end (FT-1656)
+    symmetric: Vec<String>,
 }
 
 impl LinkWant {
-    /// Check one link filter key's value. `types` are the link types the
+    /// Check one link filter key's value. `table` holds the link types the
     /// schema knows. The forms: `"FT-5"` (a link of any type to it),
     /// `{"type":"duplicates","to":"FT-5"}` (`from` for `linked_from`), and
     /// `{"exists":true}` (with or without a type); `pr` takes `572`, `"#572"`
     /// or `"gh:owner/repo#572"`.
-    pub fn parse(key: &str, w: &Value, types: &[&str]) -> Result<LinkWant, String> {
+    pub fn parse(
+        key: &str,
+        w: &Value,
+        table: &flynnos_links::LinkTable,
+    ) -> Result<LinkWant, String> {
+        let types = table.names();
         let out = key != "linked_from";
         let far = if out { "to" } else { "from" };
         let mut want = LinkWant {
@@ -870,6 +876,12 @@ impl LinkWant {
             pr: None,
             gh_only: false,
             exists: true,
+            symmetric: table
+                .rules()
+                .iter()
+                .filter(|r| r.symmetric)
+                .map(|r| r.name.clone())
+                .collect(),
         };
         let end_of = |s: &str| -> Result<flynnos_links::Ref, String> {
             flynnos_links::Ref::parse(s.trim()).map_err(|e| e.to_string())
@@ -902,7 +914,7 @@ impl LinkWant {
                             ("exists", Value::Bool(b)) => want.exists = *b,
                             ("exists", _) => return Err("exists takes true or false".into()),
                             ("eq", Value::Number(_) | Value::String(_)) => {
-                                want.pr = Self::parse(key, x, types)?.pr;
+                                want.pr = Self::parse(key, x, table)?.pr;
                             }
                             _ => {
                                 return Err(format!(
@@ -960,13 +972,21 @@ impl LinkWant {
     /// item, `seen` lets the reader see: a link to an item a read hides
     /// says nothing about that item (FT-780).
     pub fn holds_seen(&self, v: &View, id: u64, seen: &dyn Fn(u64) -> bool) -> bool {
-        let links = if self.out {
-            v.links_out(id)
+        // this way round, and the other way for a symmetric type (`relates`
+        // is stored once, lower id first: FT-1656)
+        let (same, other) = if self.out {
+            (v.links_out(id), v.backlinks(id))
         } else {
-            v.backlinks(id)
+            (v.backlinks(id), v.links_out(id))
         };
-        let fits = links.iter().filter(|l| l.live()).any(|l| {
-            let far = if self.out { &l.to } else { &l.from };
+        let same = same
+            .into_iter()
+            .map(|l| (l, if self.out { &l.to } else { &l.from }));
+        let other = other
+            .into_iter()
+            .filter(|l| self.symmetric.contains(&l.ty))
+            .map(|l| (l, if self.out { &l.from } else { &l.to }));
+        let fits = same.chain(other).filter(|(l, _)| l.live()).any(|(l, far)| {
             crate::model::id_of_ref(far).is_none_or(seen)
                 && self.ty.as_ref().is_none_or(|t| *t == l.ty)
                 && self.end.as_ref().is_none_or(|e| e == far)

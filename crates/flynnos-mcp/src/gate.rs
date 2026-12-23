@@ -66,7 +66,7 @@ where
     }
 
     /// Every item id a write's arguments name (`id`, `ids`, `parent`, the
-    /// keys of `targets`), for `comment`, `claim` and inline `apply`.
+    /// keys of `targets`, both ends of a `link` op), for `comment`, `claim` and inline `apply`.
     fn named_ids(&self, v: &Value, out: &mut Vec<u64>) {
         let schema = self.store.schema();
         let mut one = |s: &str| {
@@ -84,6 +84,11 @@ where
                             a.iter().filter_map(Value::as_str).for_each(&mut one)
                         }
                         ("targets", Value::Object(t)) => t.keys().for_each(|s| one(s)),
+                        ("from" | "to", Value::String(s))
+                            if m.get("op").and_then(Value::as_str) == Some("link") =>
+                        {
+                            one(s)
+                        }
                         _ => {}
                     }
                     nested.push(x);

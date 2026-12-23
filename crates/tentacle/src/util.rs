@@ -39,8 +39,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> 
         .map_err(|e| format!("write {}: {}", path.display(), e.kind()))?;
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
-        .map_err(|e| format!("write {}: {}", path.display(), e.kind()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {}", path.display(), e.kind()))
+        .map_err(|e| format!("write {}: {}", path.display(), e.kind()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("rename {}: {}", path.display(), e.kind()))
+        })
+        // A half-written temporary file must not keep the disk full.
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Lower-case hex.

@@ -383,3 +383,46 @@ fn a_pinned_asset_gets_one_last_seen_reading_a_day() {
     r.step(start + 87_000_000);
     assert_eq!(last_seen(&r), 2);
 }
+
+/// FT-1719: a reading made with a bad clock, dated in the future, must not
+/// stay the one the next write is measured from.
+#[test]
+fn a_last_seen_dated_in_the_future_does_not_keep_writing() {
+    let mut r = rig();
+    let who = Principal::cli("test", "t");
+    let p = r
+        .tron
+        .plan(
+            &who,
+            &serde_json::json!([{"op": "create", "kind": "asset",
+                "fields": {"name": "Pinned box", "type": "computer"}}]),
+            None,
+        )
+        .unwrap();
+    r.tron.apply(&who, p.n, "k-pin-2").unwrap();
+    let asset = flynnos_items::ids::display(r.items("asset")[0].0);
+    let cfg = format!("{CFG}asset = \"{asset}\"\n");
+    let monitor = |now| {
+        let (up, raw) = parse_targets(&cfg).unwrap();
+        let targets = resolve(&raw, &parse_devices(&cfg).unwrap()).unwrap();
+        Monitor::new(up, targets, now)
+    };
+    let last_seen = |r: &Rig| {
+        r.items("reading")
+            .iter()
+            .filter(|x| x.1["meter"] == "last-seen")
+            .count()
+    };
+    // one check while the clock is thirty days ahead
+    let start = 1_000_000_000;
+    r.monitor = monitor(start + 2_592_000_000);
+    r.step(start + 2_592_000_000);
+    assert_eq!(last_seen(&r), 1);
+    // the clock is right again: one new reading, then quiet for a day
+    r.monitor = monitor(start);
+    r.sink = LedgerSink::new(Arc::clone(&r.tron), "t2");
+    for k in 0..8 {
+        r.step(start + k * 900_000);
+    }
+    assert_eq!(last_seen(&r), 2);
+}

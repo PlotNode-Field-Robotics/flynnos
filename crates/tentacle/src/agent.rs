@@ -3,12 +3,12 @@
 //! or to the `--out` file), sends heartbeats, saves its state, pings the
 //! systemd watchdog, and pushes from its own thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use kora_core::wire::{CollectorState, HEARTBEAT_V, Mode, Urgency};
 use kora_core::{DependencyMap, Event, Heartbeat, Severity, Source};
@@ -97,16 +97,65 @@ fn spawn_stop_guard(
             if let Some(sp) = &spool
                 && let Ok(mut s) = sp.try_lock()
             {
-                s.sync();
+                let _ = s.sync();
             }
             std::process::exit(0);
         });
+}
+
+/// Most items kept in memory while the spool cannot be written. Nothing is
+/// taken from the collectors then, so only the Tentacle's own findings add
+/// to these.
+const HELD_MAX: usize = 512;
+/// How often a spool that could not be written is tried again.
+const HELD_RETRY_MS: i64 = 1000;
+/// How often the log says the spool still cannot be written.
+const STUCK_REMIND_MS: i64 = 10 * 60_000;
+
+/// What could not be spooled yet (already scrubbed), oldest first.
+#[derive(Default)]
+struct Held {
+    items: VecDeque<(Kind, Severity, serde_json::Value)>,
+    /// Items that did not fit.
+    lost: u64,
+}
+
+impl Held {
+    /// Spool an item, or keep it behind the ones already waiting (FT-1577).
+    fn put(&mut self, spool: &Mutex<Spool>, kind: Kind, sev: Severity, body: serde_json::Value) {
+        if self.items.is_empty() {
+            match spool.lock() {
+                Ok(mut s) => match s.push(kind, sev, body.clone()) {
+                    Ok(_) => return,
+                    Err(x) => log(&x),
+                },
+                Err(_) => log("spool lock"),
+            }
+        }
+        if self.items.len() < HELD_MAX {
+            self.items.push_back((kind, sev, body));
+        } else {
+            self.lost += 1;
+        }
+    }
+
+    /// Spool what waits, in order, up to the first that fails.
+    fn retry(&mut self, spool: &Mutex<Spool>) {
+        let Ok(mut s) = spool.lock() else { return };
+        while let Some((kind, sev, body)) = self.items.front() {
+            if s.push(*kind, *sev, body.clone()).is_err() {
+                return;
+            }
+            self.items.pop_front();
+        }
+    }
 }
 
 enum Sinks {
     Live {
         spool: Arc<Mutex<Spool>>,
         warn_log: Option<Jsonl>,
+        held: Held,
     },
     File(Jsonl),
 }
@@ -124,25 +173,26 @@ impl Sinks {
                     log(&x);
                 }
             }
-            (Sinks::Live { spool, .. }, Out::Event(e)) => {
-                if let Ok(v) = serde_json::to_value(e)
-                    && let Ok(mut s) = spool.lock()
-                    && let Err(x) = s.push(Kind::Event, e.severity, v)
-                {
-                    log(&x);
+            (Sinks::Live { spool, held, .. }, Out::Event(e)) => {
+                if let Ok(v) = serde_json::to_value(e) {
+                    held.put(spool, Kind::Event, e.severity, v);
                 }
             }
-            (Sinks::Live { spool, warn_log }, Out::WouldHave(w)) => {
+            (
+                Sinks::Live {
+                    spool,
+                    warn_log,
+                    held,
+                },
+                Out::WouldHave(w),
+            ) => {
                 if let Some(l) = warn_log.as_mut()
                     && let Err(x) = l.write(&Line::WouldHave { would_have: w })
                 {
                     log(&x);
                 }
-                if let Ok(v) = serde_json::to_value(w)
-                    && let Ok(mut s) = spool.lock()
-                    && let Err(x) = s.push(Kind::WouldHave, plan_severity(w.urgency), v)
-                {
-                    log(&x);
+                if let Ok(v) = serde_json::to_value(w) {
+                    held.put(spool, Kind::WouldHave, plan_severity(w.urgency), v);
                 }
             }
         }
@@ -192,17 +242,74 @@ impl Sinks {
         }
     }
 
-    fn sync(&self) {
-        if let Sinks::Live { spool, .. } = self
-            && let Ok(mut s) = spool.lock()
-        {
-            s.sync();
+    /// How many items wait in memory because the spool cannot be written.
+    /// While any do, nothing more is taken from the collectors.
+    fn stuck(&self) -> usize {
+        match self {
+            Sinks::Live { held, .. } => held.items.len(),
+            Sinks::File(_) => 0,
+        }
+    }
+
+    fn retry(&mut self) {
+        if let Sinks::Live { spool, held, .. } = self {
+            held.retry(spool);
+        }
+    }
+
+    /// The items that did not fit in memory, since last asked.
+    fn take_lost(&mut self) -> u64 {
+        match self {
+            Sinks::Live { held, .. } => std::mem::take(&mut held.lost),
+            Sinks::File(_) => 0,
+        }
+    }
+
+    /// The spool's lock is broken (a thread panicked holding it): only a
+    /// restart, which reads the file again, mends it.
+    fn poisoned(&self) -> bool {
+        matches!(self, Sinks::Live { spool, .. } if spool.is_poisoned())
+    }
+
+    /// Get everything so far onto the disk. False when it is not all there.
+    fn sync(&mut self) -> bool {
+        self.retry();
+        if self.stuck() > 0 {
+            return false;
+        }
+        match self {
+            Sinks::Live { spool, .. } => match spool.lock() {
+                Ok(mut s) => s.sync().map_err(|e| log(&e)).is_ok(),
+                Err(_) => false,
+            },
+            Sinks::File(_) => true,
         }
     }
 }
 
 fn self_event(device: &str, sev: Severity, msg: String) -> Event {
     Event::new(device, Source::App, now_ms(), sev, msg).with_field("component", "tentacle")
+}
+
+/// Says, without quoting any of it, that the spool file was damaged when it
+/// was read at the start (FT-1578).
+fn damage_event(device: &str, sinks: &Sinks) -> Option<Event> {
+    let Sinks::Live { spool, .. } = sinks else {
+        return None;
+    };
+    let damage = spool.lock().ok()?.damage()?;
+    let what = if damage.unread {
+        "it could not be read to its end".to_string()
+    } else {
+        format!("{} lines were skipped", damage.lines)
+    };
+    let kept = if damage.kept {
+        "a copy is kept as spool.jsonl.damaged for 30 days"
+    } else {
+        "no copy could be kept"
+    };
+    let msg = format!("the spool file was damaged: {what}; {kept}");
+    Some(self_event(device, Severity::Warning, msg))
 }
 
 fn read_cursors(dir: &Path) -> (Option<String>, Option<(String, u64)>) {
@@ -328,11 +435,14 @@ fn build_collectors(
     }
     if c.smart.enabled {
         v.push((
-            Box::new(Polled(collectors::smart::Smart::new(
-                c.smart.smartctl.clone(),
-                c.smart.devices.clone(),
-                secs(c.smart.interval_s, 6 * 3600),
-            ))),
+            Box::new(Polled(
+                collectors::smart::Smart::new(
+                    c.smart.smartctl.clone(),
+                    c.smart.devices.clone(),
+                    secs(c.smart.interval_s, 6 * 3600),
+                )
+                .with_memory(state_dir.join("smart.json")),
+            )),
             c.smart.max_events_per_min,
         ));
     }
@@ -502,53 +612,74 @@ fn spawn_pusher(
     spool: Arc<Mutex<Spool>>,
     states: States,
     stop: Arc<AtomicBool>,
+    restart_pause: Duration,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tentacle-push".into())
         .spawn(move || {
-            let mut plog = push::PushLog::default();
-            while !stop.load(Ordering::Relaxed) {
-                let mut events = Vec::new();
-                let now = now_ms();
-                let step = ctx.pusher.step(&spool, now, &mut events);
-                for e in &events {
-                    spool_event(&spool, e);
+            // FT-1582: a panic does not end the pushing for good.
+            collectors::keep_running(
+                &mut ctx,
+                |_| stop.load(Ordering::Relaxed),
+                restart_pause,
+                |ctx| push_loop(ctx, &spool, &states, &stop),
+                |ctx| {
+                    ctx.pusher.reset();
+                    let why = "the push thread panicked and is started again";
+                    log(why);
+                    set_push_state(&states, false, Some(why.into()));
+                    spool_event(
+                        &spool,
+                        &self_event(&ctx.device, Severity::Error, why.into()),
+                    );
+                },
+            );
+        })
+}
+
+fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop: &AtomicBool) {
+    let mut plog = push::PushLog::default();
+    while !stop.load(Ordering::Relaxed) {
+        let mut events = Vec::new();
+        let now = now_ms();
+        let step = ctx.pusher.step(spool, now, &mut events);
+        for e in &events {
+            spool_event(spool, e);
+        }
+        match step {
+            push::Step::Idle => std::thread::sleep(Duration::from_millis(500)),
+            push::Step::Waiting => std::thread::sleep(Duration::from_millis(200)),
+            push::Step::Delivered { orders, .. } => {
+                if let Some(line) = plog.delivered(now) {
+                    log(&line);
                 }
-                match step {
-                    push::Step::Idle => std::thread::sleep(Duration::from_millis(500)),
-                    push::Step::Waiting => std::thread::sleep(Duration::from_millis(200)),
-                    push::Step::Delivered { orders, .. } => {
-                        if let Some(line) = plog.delivered(now) {
-                            log(&line);
-                        }
-                        set_push_state(&states, true, None);
-                        for order in orders.iter().take(16) {
-                            handle_order(&ctx, order, &spool);
-                        }
-                    }
-                    push::Step::Retry(why) | push::Step::Dropped(why) | push::Step::Parked(why) => {
-                        if let Some(line) = plog.failed(now, &why) {
-                            log(&line);
-                        }
-                        set_push_state(&states, false, Some(why));
-                    }
-                    // Each wait is long, so each one gets its line.
-                    push::Step::ProbeRefused(why) => log(&why),
-                    push::Step::Heartbeat { orders } => {
-                        for order in orders.iter().take(16) {
-                            handle_order(&ctx, order, &spool);
-                        }
-                    }
-                    push::Step::Refused(state) => {
-                        let why = format!("Kora does not take this device yet ({state})");
-                        if let Some(line) = plog.failed(now, &why) {
-                            log(&line);
-                        }
-                        set_push_state(&states, false, Some(format!("Kora: {state}")));
-                    }
+                set_push_state(states, true, None);
+                for order in orders.iter().take(16) {
+                    handle_order(ctx, order, spool);
                 }
             }
-        })
+            push::Step::Retry(why) | push::Step::Dropped(why) | push::Step::Parked(why) => {
+                if let Some(line) = plog.failed(now, &why) {
+                    log(&line);
+                }
+                set_push_state(states, false, Some(why));
+            }
+            // Each wait is long, so each one gets its line.
+            push::Step::ProbeRefused(why) => log(&why),
+            push::Step::Heartbeat { orders } => {
+                for order in orders.iter().take(16) {
+                    handle_order(ctx, order, spool);
+                }
+            }
+            push::Step::Refused(state) => {
+                let why = format!("Kora does not take this device yet ({state})");
+                if let Some(line) = plog.failed(now, &why) {
+                    log(&line);
+                }
+                set_push_state(states, false, Some(format!("Kora: {state}")));
+            }
+        }
+    }
 }
 
 fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Arc<Mutex<Spool>>) {
@@ -802,12 +933,17 @@ pub fn run(opts: Options) -> Result<(), String> {
                         Arc::clone(&spool),
                         Arc::clone(&states),
                         Arc::clone(&stop),
+                        collectors::RESTART_PAUSE,
                     )
                     .map_err(|e| format!("push thread: {}", e.kind()))?;
                 }
                 None => log("no [kora] in the config: spooling only"),
             }
-            Sinks::Live { spool, warn_log }
+            Sinks::Live {
+                spool,
+                warn_log,
+                held: Held::default(),
+            }
         }
     };
 
@@ -818,14 +954,17 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let (tx, rx) = sync_channel::<Raw>(4096);
     let queue_full = Arc::new(AtomicU64::new(0));
+    let queued = Arc::new(AtomicUsize::new(0));
     let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume, units, facts);
     let mut names = Vec::new();
     let mut held = Vec::new();
+    let mut oslog = None;
     for (c, budget) in list {
         held.extend(c.on_stop());
+        oslog = oslog.or_else(|| c.positions());
         let name = c.name();
         names.push(name);
-        let sink = Sink::new(
+        let mut sink = Sink::new(
             name,
             &cfg.device,
             budget,
@@ -834,6 +973,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             Arc::clone(&states),
             Arc::clone(&queue_full),
         );
+        sink.share_queue(Arc::clone(&queued));
         sink.set_ok();
         collectors::spawn(c, sink).map_err(|e| format!("collector {name}: {}", e.kind()))?;
     }
@@ -868,6 +1008,11 @@ pub fn run(opts: Options) -> Result<(), String> {
     ) {
         sinks.put(&o);
     }
+    if let Some(e) = damage_event(&cfg.device, &sinks) {
+        for o in pipeline.process(e, now_ms()) {
+            sinks.put(&o);
+        }
+    }
 
     let mut lp = Loop {
         device: cfg.device.clone(),
@@ -888,11 +1033,32 @@ pub fn run(opts: Options) -> Result<(), String> {
         journal_cursor: None,
         kmsg_cursor: None,
         cursors_dirty: false,
+        oslog,
+        oslog_handled: 0,
+        stuck_since: None,
+        stuck_edge: Edge::default(),
+        last_retry_ms: 0,
+        queued,
     };
+    let mut pruned_ms = now_ms();
     let proc_root = cfg.proc_root.clone();
     while !stop.load(Ordering::Relaxed) {
-        lp.drain(&rx, &mut pipeline, &mut sinks);
+        if sinks.stuck() > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        } else {
+            lp.drain(&rx, &mut pipeline, &mut sinks);
+        }
+        if sinks.poisoned() {
+            return Err("the spool lock is broken; restarting".into());
+        }
         let now = now_ms();
+        for o in lp
+            .watch_spool(&mut sinks, &states, now)
+            .into_iter()
+            .flat_map(|e| pipeline.process(e, now))
+        {
+            sinks.put(&o);
+        }
         if let Some(every) = notify.watchdog_every()
             && due(
                 now,
@@ -940,10 +1106,13 @@ pub fn run(opts: Options) -> Result<(), String> {
                 pipeline.stats.events_in, pipeline.stats.would_haves
             ));
         }
-        if !out_mode && lp.cursors_dirty && due(now, lp.last_cursor_save_ms, 5000) {
-            lp.save_cursors(&state_dir);
+        if !out_mode && due(now, pruned_ms, 24 * 3_600_000) {
+            crate::spool::prune_damaged(&state_dir.join("spool"), SystemTime::now());
+            pruned_ms = now;
+        }
+        if !out_mode && lp.positions_waiting() && due(now, lp.last_cursor_save_ms, 5000) {
+            lp.checkpoint(&state_dir, &mut sinks);
             lp.last_cursor_save_ms = now;
-            sinks.sync();
         }
         if !out_mode && (pipeline.take_unsaved() || due(now, lp.last_state_save_ms, 300_000)) {
             save_state(&pipeline, &state_file, &mut lp.last_state_hash);
@@ -967,9 +1136,10 @@ pub fn run(opts: Options) -> Result<(), String> {
     if out_mode {
         let _ = std::fs::remove_dir_all(&state_dir);
     } else {
-        lp.save_cursors(&state_dir);
+        if !lp.checkpoint(&state_dir, &mut sinks) {
+            log("stop: the spool could not be written; events are read again on the next start");
+        }
         save_state(&pipeline, &state_file, &mut lp.last_state_hash);
-        sinks.sync();
     }
     log("stopped");
     done.store(true, Ordering::Relaxed);
@@ -1020,10 +1190,29 @@ struct Loop {
     journal_cursor: Option<String>,
     kmsg_cursor: Option<(String, u64)>,
     cursors_dirty: bool,
+    /// The unified-log positions waiting to be saved, and how many of that
+    /// collector's events have been taken.
+    oslog: Option<collectors::oslog::Positions>,
+    oslog_handled: u64,
+    /// Since when the spool could not be written.
+    stuck_since: Option<i64>,
+    stuck_edge: Edge,
+    last_retry_ms: i64,
+    /// Bytes waiting in the queue from the collectors.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Loop {
     fn take(&mut self, raw: Raw, pipeline: &mut Pipeline, sinks: &mut Sinks) {
+        let size = collectors::event_bytes(&raw.event);
+        let _ = self
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+                Some(q.saturating_sub(size))
+            });
+        if raw.collector == "oslog" {
+            self.oslog_handled += 1;
+        }
         for o in pipeline.process(raw.event, now_ms()) {
             sinks.put(&o);
         }
@@ -1040,6 +1229,70 @@ impl Loop {
         }
     }
 
+    fn positions_waiting(&self) -> bool {
+        self.cursors_dirty || self.oslog.as_ref().is_some_and(|p| p.waiting())
+    }
+
+    /// Save the read positions, but only once everything taken so far is on
+    /// disk: the spool first, then the cursors (FT-1577).
+    fn checkpoint(&mut self, dir: &Path, sinks: &mut Sinks) -> bool {
+        if !sinks.sync() {
+            return false;
+        }
+        if self.cursors_dirty {
+            self.save_cursors(dir);
+        }
+        if let Some(p) = &self.oslog {
+            p.commit(self.oslog_handled);
+        }
+        true
+    }
+
+    /// Try a spool that could not be written again, and say when it began
+    /// and ended. While it lasts the heartbeat names "spool" as failing, so
+    /// Kora does not read an empty spool as all well.
+    fn watch_spool(&mut self, sinks: &mut Sinks, states: &States, now: i64) -> Option<Event> {
+        let state = |ok: bool| {
+            if let Ok(mut m) = states.lock() {
+                let s = CollectorState {
+                    ok,
+                    last_event_ms: None,
+                    error: (!ok).then(|| "cannot be written".to_string()),
+                };
+                m.insert("spool".to_string(), s);
+            }
+        };
+        if sinks.stuck() > 0 && due(now, self.last_retry_ms, HELD_RETRY_MS) {
+            self.last_retry_ms = now;
+            sinks.retry();
+        }
+        let waiting = sinks.stuck();
+        if waiting > 0 {
+            self.stuck_since.get_or_insert(now);
+            state(false);
+            if self.stuck_edge.bad(now, STUCK_REMIND_MS) {
+                log(&format!(
+                    "the spool cannot be written (is the disk full?): reading the logs is \
+                     paused and {waiting} items wait in memory"
+                ));
+            }
+            return None;
+        }
+        let since = self.stuck_since.take()?;
+        self.stuck_edge.good();
+        state(true);
+        let lost = sinks.take_lost();
+        Some(self_event(
+            &self.device,
+            Severity::Warning,
+            format!(
+                "the spool could not be written for {} s; reading the logs was paused \
+                 ({lost} of the Tentacle's own items lost)",
+                now.saturating_sub(since).max(0) / 1000
+            ),
+        ))
+    }
+
     fn drain(&mut self, rx: &Receiver<Raw>, pipeline: &mut Pipeline, sinks: &mut Sinks) {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(raw) => self.take(raw, pipeline, sinks),
@@ -1047,6 +1300,9 @@ impl Loop {
         }
         let until = std::time::Instant::now() + LOOP_DRAIN;
         for _ in 0..1000 {
+            if sinks.stuck() > 0 {
+                break;
+            }
             match rx.try_recv() {
                 Ok(raw) => self.take(raw, pipeline, sinks),
                 Err(_) => break,
@@ -1068,6 +1324,9 @@ impl Loop {
     ) -> bool {
         let until = std::time::Instant::now() + limit;
         for _ in 0..10_000 {
+            if sinks.stuck() > 0 {
+                return false;
+            }
             match rx.try_recv() {
                 Ok(raw) => self.take(raw, pipeline, sinks),
                 Err(_) => return true,
@@ -1080,10 +1339,12 @@ impl Loop {
     }
 
     fn save_cursors(&mut self, dir: &Path) {
+        let mut failed = false;
         if let Some(c) = &self.journal_cursor
             && let Err(e) = write_atomic(&dir.join("journal.cursor"), c.as_bytes(), 0o600)
         {
             log(&e);
+            failed = true;
         }
         if let Some((b, s)) = &self.kmsg_cursor
             && let Err(e) = write_atomic(
@@ -1093,8 +1354,9 @@ impl Loop {
             )
         {
             log(&e);
+            failed = true;
         }
-        self.cursors_dirty = false;
+        self.cursors_dirty = failed;
     }
 
     /// The Tentacle watching itself: stalled collectors, the spool
@@ -1198,5 +1460,254 @@ mod started_line_tests {
 
         let plain = Config::parse("device = \"DV-0\"\n").unwrap();
         assert!(started_line(&plain, &[]).ends_with("quiet: ha_app=no ssh_sources=0"));
+    }
+}
+
+#[cfg(test)]
+mod data_loss_tests {
+    use super::*;
+    use crate::collectors::oslog::Positions;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tentacle-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn raw(msg: &str, cursor: &str) -> Raw {
+        Raw {
+            collector: "journal",
+            event: Event::new("DV-0", Source::Journal, now_ms(), Severity::Error, msg),
+            cursor: Some(Cursor::Journal(cursor.into())),
+        }
+    }
+
+    fn lp() -> Loop {
+        Loop {
+            device: "DV-0".into(),
+            hb_every_ms: 60_000,
+            hb_seq: 0,
+            last_hb_ms: 0,
+            last_tick_ms: 0,
+            last_cursor_save_ms: 0,
+            last_state_save_ms: 0,
+            last_state_hash: 0,
+            last_watchdog_ms: 0,
+            watch: CollectorWatch::default(),
+            spool_edge: Edge::default(),
+            last_queue_full: 0,
+            last_dropped_hard: 0,
+            journal_cursor: None,
+            kmsg_cursor: None,
+            cursors_dirty: false,
+            oslog: Some(Positions::default()),
+            oslog_handled: 0,
+            stuck_since: None,
+            stuck_edge: Edge::default(),
+            last_retry_ms: 0,
+            queued: Arc::default(),
+        }
+    }
+
+    /// FT-1577: the cursor never passes an event that is not on disk.
+    #[test]
+    fn a_failed_spool_push_leaves_the_cursor_where_it_was() {
+        let dir = tmp("stuck");
+        let spool_dir = dir.join("spool");
+        let spool = Arc::new(Mutex::new(Spool::open(&spool_dir, 1 << 20).unwrap()));
+        let mut sinks = Sinks::Live {
+            spool: Arc::clone(&spool),
+            warn_log: None,
+            held: Held::default(),
+        };
+        let mut pipeline = Pipeline::new(Settings::new("DV-0"), now_ms()).unwrap();
+        let mut lp = lp();
+        let saved = || std::fs::read_to_string(dir.join("journal.cursor")).ok();
+
+        lp.take(raw("disk gone", "s=1"), &mut pipeline, &mut sinks);
+        assert!(lp.checkpoint(&dir, &mut sinks));
+        assert_eq!(saved().as_deref(), Some("s=1"));
+
+        // Nothing can be appended: a folder where the file was.
+        let file = spool_dir.join("spool.jsonl");
+        spool.lock().unwrap().compact().unwrap();
+        let kept = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        lp.take(
+            raw("the usb port stopped answering", "s=2"),
+            &mut pipeline,
+            &mut sinks,
+        );
+        assert!(sinks.stuck() > 0);
+        assert!(!lp.checkpoint(&dir, &mut sinks));
+        assert_eq!(saved().as_deref(), Some("s=1"));
+        // nothing more is taken while it lasts, so nothing spins or is lost
+        let (tx, rx) = sync_channel(4);
+        tx.send(raw("a third, unrelated line from somewhere else", "s=3"))
+            .unwrap();
+        assert!(!lp.drain_now(&rx, &mut pipeline, &mut sinks, Duration::from_secs(1)));
+        assert!(rx.try_recv().is_ok(), "still queued");
+        let states: States = Arc::default();
+        assert!(lp.watch_spool(&mut sinks, &states, 1_000).is_none());
+        // the heartbeat's states say so, and a long one is a stall
+        let spool_state = || states.lock().unwrap()["spool"].clone();
+        assert!(!spool_state().ok);
+        assert_eq!(spool_state().error.as_deref(), Some("cannot be written"));
+        let quiet = AtomicU64::new(0);
+        let mut said = Vec::new();
+        for minute in 0..=11 {
+            let now = 1_000 + minute * 60_000;
+            said.extend(lp.self_checks(&states, &sinks, &quiet, now));
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            said[0].message,
+            "collector spool stalled: cannot be written"
+        );
+
+        // Room again.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, kept).unwrap();
+        let said = lp.watch_spool(&mut sinks, &states, 9_000).expect("said so");
+        assert!(spool_state().ok);
+        let mut again = Vec::new();
+        for minute in 12..=15 {
+            again.extend(lp.self_checks(&states, &sinks, &quiet, 1_000 + minute * 60_000));
+        }
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].message, "collector spool running again");
+        assert!(
+            said.message.contains("could not be written for 8 s"),
+            "{}",
+            said.message
+        );
+        assert!(lp.checkpoint(&dir, &mut sinks));
+        assert_eq!(saved().as_deref(), Some("s=2"));
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk.contains("stopped answering"), "{on_disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_cannot_be_spooled_is_held_up_to_a_limit() {
+        let dir = tmp("held");
+        let spool = Mutex::new(Spool::open(&dir, 1 << 20).unwrap());
+        let file = dir.join("spool.jsonl");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut held = Held::default();
+        for n in 0..HELD_MAX + 3 {
+            held.put(&spool, Kind::Event, Severity::Error, n.into());
+        }
+        assert_eq!((held.items.len(), held.lost), (HELD_MAX, 3));
+        // the oldest are the ones kept
+        assert_eq!(held.items[0].2, serde_json::Value::from(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An fsync that fails (that of /dev/null does, on Linux) keeps the
+    /// cursor back; the next try writes the whole file again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_fsync_keeps_the_cursor_back() {
+        let dir = tmp("fsync");
+        let spool_dir = dir.join("spool");
+        let spool = Arc::new(Mutex::new(Spool::open(&spool_dir, 1 << 20).unwrap()));
+        let file = spool_dir.join("spool.jsonl");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        let mut sinks = Sinks::Live {
+            spool,
+            warn_log: None,
+            held: Held::default(),
+        };
+        let mut pipeline = Pipeline::new(Settings::new("DV-0"), now_ms()).unwrap();
+        let mut lp = lp();
+        lp.take(raw("disk gone", "s=1"), &mut pipeline, &mut sinks);
+        assert!(!lp.checkpoint(&dir, &mut sinks));
+        assert!(!dir.join("journal.cursor").exists());
+        assert!(lp.checkpoint(&dir, &mut sinks));
+        assert!(dir.join("journal.cursor").exists());
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk.contains("disk gone"), "{on_disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_spool_is_said_without_its_words() {
+        let dir = tmp("damage");
+        std::fs::write(dir.join("spool.jsonl"), "secret words, half a li").unwrap();
+        let sinks = Sinks::Live {
+            spool: Arc::new(Mutex::new(Spool::open(&dir, 1 << 20).unwrap())),
+            warn_log: None,
+            held: Held::default(),
+        };
+        let e = damage_event("DV-0", &sinks).expect("said");
+        assert_eq!(
+            e.message,
+            "the spool file was damaged: 1 lines were skipped; a copy is kept as \
+             spool.jsonl.damaged for 30 days"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answers 200, after panicking on the first post.
+    struct PanicsOnce(AtomicBool);
+
+    impl push::Transport for PanicsOnce {
+        fn post(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: &[(&'static str, String)],
+        ) -> Result<push::Response, String> {
+            assert!(self.0.swap(true, Ordering::Relaxed), "synthetic panic");
+            Ok(push::Response {
+                status: 200,
+                body: b"{}".to_vec(),
+                retry_after_s: None,
+            })
+        }
+    }
+
+    /// FT-1582: a push thread that panics is started again, and says so.
+    #[test]
+    fn a_panicked_push_thread_is_started_again() {
+        let spool = Arc::new(Mutex::new(Spool::in_memory(1 << 20)));
+        spool_event(&spool, &self_event("DV-0", Severity::Info, "x".into()));
+        let pusher = push::Pusher::new(
+            Box::new(PanicsOnce(AtomicBool::new(false))),
+            DeviceKey::from_seed([5; 32]),
+            "DV-0",
+            200,
+            Duration::from_secs(2),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let states: States = Arc::default();
+        let t = spawn_pusher(
+            PushCtx {
+                pusher,
+                device: "DV-0".into(),
+                act: Act::Disabled,
+                act_socket: String::new(),
+                modes: BTreeMap::new(),
+                act_slots: push::ActSlots::new(1),
+            },
+            Arc::clone(&spool),
+            Arc::clone(&states),
+            Arc::clone(&stop),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while spool.lock().unwrap().depth() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        // the first item and the report of the panic both went
+        assert_eq!(spool.lock().unwrap().depth(), 0);
     }
 }

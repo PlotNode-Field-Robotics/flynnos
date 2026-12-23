@@ -1560,6 +1560,134 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The copies a `for_each` op stands for, each with the index of its
+    /// value. `so_far` is how many ops the batch holds already. `None` when
+    /// the batch is over the op limit and parsing stops; a template that is
+    /// refused makes no copy.
+    fn for_each_instances(
+        &mut self,
+        e: &Value,
+        path: &str,
+        so_far: usize,
+    ) -> Option<Vec<(usize, Value)>> {
+        let o = e.as_object()?;
+        self.only_keys(o, &["op", "values", "template"], path);
+        let values = match o.get("values").and_then(Value::as_array) {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => {
+                self.bad(
+                    &format!("{path}/values"),
+                    "values must be a non-empty list of strings or numbers",
+                );
+                return Some(Vec::new());
+            }
+        };
+        // Refuse before expanding anything: a huge values list must not
+        // cost memory or time first.
+        if so_far + values.len() > MAX_OPS {
+            self.bad(
+                    &format!("{path}/values"),
+                    format!(
+                        "this for_each would expand to {} operations; a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch{}",
+                        so_far + values.len(),
+                        // FT-1077: a template of creates meets the create limit first
+                        if o.get("template").and_then(|t| t.get("op")).and_then(Value::as_str) == Some("create") {
+                            format!(" into plans of at most {MAX_CREATES} creates")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                );
+            return None;
+        }
+        let Some(tmpl) = o.get("template") else {
+            self.bad(
+                &format!("{path}/template"),
+                "template is required: an operation using {i}, {value}, {prev}",
+            );
+            return Some(Vec::new());
+        };
+        if tmpl.to_string().len() > MAX_TEMPLATE_BYTES {
+            self.bad(
+                &format!("{path}/template"),
+                format!("template is larger than {MAX_TEMPLATE_BYTES} bytes"),
+            );
+            return Some(Vec::new());
+        }
+        if tmpl.get("op").and_then(Value::as_str) == Some("for_each") {
+            self.bad(&format!("{path}/template"), "templates do not nest");
+            return Some(Vec::new());
+        }
+        // FT-617: a misspelt placeholder would stay as literal text in
+        // every copy; refuse it where it sits
+        let mut unknown = Vec::new();
+        unknown_placeholders(tmpl, &format!("{path}/template"), &mut unknown);
+        if !unknown.is_empty() {
+            for (at, name) in unknown {
+                let mut pr = Problem::new(
+                    at,
+                    "invalid_argument",
+                    format!(
+                        "unknown placeholder {{{name}}}; the placeholders are {{i}}, {{value}} and {{prev}}"
+                    ),
+                );
+                pr = pr.fix(match PLACEHOLDERS.iter().find(|m| near(&name, m)) {
+                        Some(m) => format!(
+                            "did you mean {{{m}}}? For the literal text {{{name}}}, write {{{{{name}}}}}"
+                        ),
+                        None => format!("for the literal text {{{name}}}, write {{{{{name}}}}}"),
+                    });
+                self.problems.push(pr);
+            }
+            return Some(Vec::new());
+        }
+        // {prev} is the handle of the copy before: with no as it would
+        // be empty in every copy (FT-903)
+        if tmpl.get("as").is_none() {
+            let mut at = Vec::new();
+            prev_uses(tmpl, &format!("{path}/template"), &mut at);
+            if let Some(first) = at.into_iter().next() {
+                self.problems.push(
+                        Problem::new(
+                            first,
+                            "invalid_argument",
+                            "{prev} is the handle (as) of the copy before; this template has no as, so {prev} would be empty",
+                        )
+                        .fix("give the template \"as\":\"$x{i}\" (then {prev} is $x1, $x2, ...), or write {{prev}} for the literal text"),
+                    );
+                return Some(Vec::new());
+            }
+        }
+        let mut instances = Vec::with_capacity(values.len());
+        let mut prev = String::new();
+        for (k, val) in values.iter().enumerate() {
+            let sval = match val {
+                Value::String(s) if s.chars().count() > MAX_VALUE_CHARS => {
+                    self.bad(
+                        &format!("{path}/values/{k}"),
+                        format!("a value is longer than {MAX_VALUE_CHARS} characters"),
+                    );
+                    continue;
+                }
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => {
+                    self.bad(
+                        &format!("{path}/values/{k}"),
+                        "each value must be a string or a number",
+                    );
+                    continue;
+                }
+            };
+            let inst = subst(tmpl, k + 1, &sval, &prev);
+            if let Some(h) = inst.get("as").and_then(Value::as_str) {
+                prev = h.to_owned();
+            }
+            instances.push((k, inst));
+        }
+        Some(instances)
+    }
+
     fn parse_op(&mut self, v: &Value, path: &str) -> Option<Op> {
         let Some(o) = v.as_object() else {
             self.bad(path, "an operation must be an object with an op property");
@@ -2700,16 +2828,15 @@ impl<'a> Parser<'a> {
                 }
             }
             "comment" => {
-                // only a plan of nothing but comments reaches here (beside
-                // other ops a comment rides in their batch, FT-467): there
-                // is nothing to preview, so say how to send them (FT-1040)
+                // the kernel takes comments out before this parser (FT-467,
+                // FT-1665): only a caller of the parser itself lands here
                 let id = o.get("id").and_then(Value::as_str).unwrap_or("FT-12");
                 let id = if id.starts_with('$') { "FT-12" } else { id };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/op"),
                         "invalid_argument",
-                        "comments alone are not a plan op: comments are never locked, so a plan of only comments has nothing to preview; send the same ops straight to apply. Beside other ops, or as note on a close or update, a comment rides in their plan",
+                        "comments alone are not a plan op for the item planner: it takes item ops only; send the same ops straight to apply",
                     )
                     .fix(format!(
                         "apply {{\"ops\":[{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}],\"idempotency_key\":\"k-<new key>\"}}, or the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-<new key>\"}}"
@@ -2949,6 +3076,32 @@ pub fn subst_template(v: &Value, i: usize, value: &str) -> Value {
     subst(v, i, value, "")
 }
 
+/// The copies the `for_each` op `e` at `path` stands for, as the planner
+/// makes them, each with the index of its value (FT-1731: the kernel takes a
+/// `for_each` of comments out before the planner sees it). `so_far` is how
+/// many ops the batch holds already.
+pub fn expand_for_each(
+    schema: &dyn Schema,
+    e: &Value,
+    path: &str,
+    so_far: usize,
+) -> Result<Vec<(usize, Value)>, Vec<Problem>> {
+    let mut p = Parser {
+        schema,
+        scope: None,
+        problems: Vec::new(),
+        touched: BTreeSet::new(),
+        captures: BTreeSet::new(),
+        bulk_done: BTreeMap::new(),
+    };
+    let copies = p.for_each_instances(e, path, so_far).unwrap_or_default();
+    if p.problems.is_empty() {
+        Ok(copies)
+    } else {
+        Err(p.problems)
+    }
+}
+
 /// Expand templates and parse. Returns every problem found. `where` needs
 /// the live state; use [`parse_ops_in`] for that.
 pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Problem>> {
@@ -3023,118 +3176,10 @@ pub fn parse_ops_partial(
     for (i, e) in arr.iter().enumerate() {
         let path = format!("/ops/{i}");
         if e.get("op").and_then(Value::as_str) == Some("for_each") {
-            let o = e.as_object().unwrap();
-            p.only_keys(o, &["op", "values", "template"], &path);
-            let values = match o.get("values").and_then(Value::as_array) {
-                Some(v) if !v.is_empty() => v.clone(),
-                _ => {
-                    p.bad(
-                        &format!("{path}/values"),
-                        "values must be a non-empty list of strings or numbers",
-                    );
-                    continue;
-                }
-            };
-            // Refuse before expanding anything: a huge values list must not
-            // cost memory or time first.
-            if out.len() + values.len() > MAX_OPS {
-                p.bad(
-                    &format!("{path}/values"),
-                    format!(
-                        "this for_each would expand to {} operations; a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch{}",
-                        out.len() + values.len(),
-                        // FT-1077: a template of creates meets the create limit first
-                        if o.get("template").and_then(|t| t.get("op")).and_then(Value::as_str) == Some("create") {
-                            format!(" into plans of at most {MAX_CREATES} creates")
-                        } else {
-                            String::new()
-                        }
-                    ),
-                );
+            let Some(instances) = p.for_each_instances(e, &path, out.len()) else {
                 break;
-            }
-            let Some(tmpl) = o.get("template") else {
-                p.bad(
-                    &format!("{path}/template"),
-                    "template is required: an operation using {i}, {value}, {prev}",
-                );
-                continue;
             };
-            if tmpl.to_string().len() > MAX_TEMPLATE_BYTES {
-                p.bad(
-                    &format!("{path}/template"),
-                    format!("template is larger than {MAX_TEMPLATE_BYTES} bytes"),
-                );
-                continue;
-            }
-            if tmpl.get("op").and_then(Value::as_str) == Some("for_each") {
-                p.bad(&format!("{path}/template"), "templates do not nest");
-                continue;
-            }
-            // FT-617: a misspelt placeholder would stay as literal text in
-            // every copy; refuse it where it sits
-            let mut unknown = Vec::new();
-            unknown_placeholders(tmpl, &format!("{path}/template"), &mut unknown);
-            if !unknown.is_empty() {
-                for (at, name) in unknown {
-                    let mut pr = Problem::new(
-                        at,
-                        "invalid_argument",
-                        format!(
-                            "unknown placeholder {{{name}}}; the placeholders are {{i}}, {{value}} and {{prev}}"
-                        ),
-                    );
-                    pr = pr.fix(match PLACEHOLDERS.iter().find(|m| near(&name, m)) {
-                        Some(m) => format!(
-                            "did you mean {{{m}}}? For the literal text {{{name}}}, write {{{{{name}}}}}"
-                        ),
-                        None => format!("for the literal text {{{name}}}, write {{{{{name}}}}}"),
-                    });
-                    p.problems.push(pr);
-                }
-                continue;
-            }
-            // {prev} is the handle of the copy before: with no as it would
-            // be empty in every copy (FT-903)
-            if tmpl.get("as").is_none() {
-                let mut at = Vec::new();
-                prev_uses(tmpl, &format!("{path}/template"), &mut at);
-                if let Some(first) = at.into_iter().next() {
-                    p.problems.push(
-                        Problem::new(
-                            first,
-                            "invalid_argument",
-                            "{prev} is the handle (as) of the copy before; this template has no as, so {prev} would be empty",
-                        )
-                        .fix("give the template \"as\":\"$x{i}\" (then {prev} is $x1, $x2, ...), or write {{prev}} for the literal text"),
-                    );
-                    continue;
-                }
-            }
-            let mut prev = String::new();
-            for (k, val) in values.iter().enumerate() {
-                let sval = match val {
-                    Value::String(s) if s.chars().count() > MAX_VALUE_CHARS => {
-                        p.bad(
-                            &format!("{path}/values/{k}"),
-                            format!("a value is longer than {MAX_VALUE_CHARS} characters"),
-                        );
-                        continue;
-                    }
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    _ => {
-                        p.bad(
-                            &format!("{path}/values/{k}"),
-                            "each value must be a string or a number",
-                        );
-                        continue;
-                    }
-                };
-                let inst = subst(tmpl, k + 1, &sval, &prev);
-                if let Some(h) = inst.get("as").and_then(Value::as_str) {
-                    prev = h.to_owned();
-                }
+            for (k, inst) in instances {
                 let sp = format!("{path}/values/{k}");
                 // parse errors point at the template (what the caller wrote),
                 // once, however many values hit them; the op keeps its

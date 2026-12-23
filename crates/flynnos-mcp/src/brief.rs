@@ -361,30 +361,34 @@ pub fn check_live_block(
 }
 
 /// Whether a ticket's last comment tells whoever reads it to stop or wait
-/// (FT-1668): a `WAKE:` condition, or the comment or one of its sentences
-/// (or relayed quotes) opens with a stop or wait instruction.
+/// (FT-1668): a `WAKE:` condition, "do not restart" anywhere, or the comment
+/// or one of its sentences (or relayed quotes) opens with a stop or wait
+/// instruction, a short connective before it aside.
 fn says_wait(text: &str) -> bool {
-    const ORDERS: [&str; 6] = [
-        "stop",
-        "wait",
-        "hold",
-        "pause",
-        "do not restart",
-        "don't restart",
-    ];
+    const OPENERS: [&str; 4] = ["stop", "wait", "hold", "pause"];
+    const ANYWHERE: [&str; 2] = ["do not restart", "don't restart"];
+    const LEAD_INS: [&str; 6] = ["so", "then", "and", "but", "for now", "please"];
+    let joins = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
     if text.contains("WAKE:") {
         return true;
     }
     let lower = text.to_lowercase();
     let lower = lower.replace(": \"", "\n").replace(": “", "\n");
     lower.split(['.', '!', '?', '\n']).any(|s| {
-        let s = s.trim_start_matches([' ', '-', '*', '>', '"', '\'', '“']);
-        let s = s.strip_prefix("please ").unwrap_or(s);
-        ORDERS.iter().any(|w| {
-            s.strip_prefix(w).is_some_and(|r| {
-                !r.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
-            })
-        })
+        let mut s = s.trim_start_matches([' ', '-', '*', '>', '"', '\'', '“']);
+        let told = ANYWHERE.iter().any(|w| {
+            s.match_indices(w)
+                .any(|(i, _)| !s[..i].ends_with(joins) && !s[i + w.len()..].starts_with(joins))
+        });
+        for w in LEAD_INS {
+            let rest = s.strip_prefix(w);
+            if let Some(r) = rest.and_then(|r| r.strip_prefix(", ").or(r.strip_prefix(' '))) {
+                s = r;
+            }
+        }
+        told || OPENERS
+            .iter()
+            .any(|w| s.strip_prefix(w).is_some_and(|r| !r.starts_with(joins)))
     })
 }
 
@@ -663,6 +667,19 @@ const CUT_NOTES_RESERVE: usize = 150;
 fn tokens_of(text: &str) -> usize {
     (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
 }
+
+/// The keys of a row that carry text of the item the row names, and the field
+/// each one is read from (FT-1771). Titles are handled apart.
+const ROW_TEXT: &[(&str, &str)] = &[
+    ("body", "body"),
+    ("check", "acceptance"),
+    ("choices", "choices"),
+    ("objective", "objective"),
+    ("owes", "owes"),
+    ("recommendation", "recommendation"),
+    ("summary", "summary"),
+    ("text", "text"),
+];
 
 fn status_of(it: &ItemState) -> Value {
     match it.fields.get("status") {
@@ -1805,32 +1822,79 @@ where
         }
     }
 
-    /// Whether `id` names an item an outside source created.
-    fn outside_item(&self, v: &View, id: &str) -> bool {
+    /// The item `id` names, if it names one.
+    fn item_of<'a>(&self, v: &'a View, id: &str) -> Option<&'a ItemState> {
         parse_id(&**self.store.schema(), id)
             .ok()
             .and_then(|id| v.items.get(&id))
+    }
+
+    /// Whether `id` names an item an outside source created.
+    fn outside_item(&self, v: &View, id: &str) -> bool {
+        self.item_of(v, id)
             .is_some_and(|it| self.item_prov(v, it) == "outside")
     }
 
+    /// Whether an outside source ever wrote the value `field` holds now
+    /// (FT-1771). An owner or agent writing that value again does not clear
+    /// it; writing other words does.
+    fn outside_field(&self, v: &View, it: &ItemState, field: &str) -> bool {
+        use flynnos_items::model::Event;
+        let Some(now) = it.fields.get(field) else {
+            return false;
+        };
+        it.history.iter().any(|h| {
+            let wrote = match &h.ev {
+                Event::Created { fields, .. } => fields.get(field),
+                Event::Patched { set, .. } | Event::KindChanged { set, .. } => set.get(field),
+                _ => None,
+            };
+            wrote == Some(now) && self.entry_prov(v, h) == "outside"
+        })
+    }
+
+    /// Whether the title a row shows for `it` (the field `title_of` reads)
+    /// is from an outside source.
+    fn outside_title(&self, v: &View, it: &ItemState) -> bool {
+        let field = ["title", "subject", "name"]
+            .into_iter()
+            .find(|f| it.fields.contains_key(*f))
+            .or((it.kind == "step").then_some("text"));
+        self.item_prov(v, it) == "outside" || field.is_some_and(|f| self.outside_field(v, it, f))
+    }
+
     /// Add `prov: outside` to every row, at any depth, that names an item an
-    /// outside source created (FT-1484), and `about_prov: outside` to a row
-    /// that carries the title of such an item beside its own id (`handed`).
-    /// Only that value: it changes how the row's text is read, and the brief
-    /// has a budget. A label a row already has stays.
+    /// outside source created (FT-1484) or shows text of it that an outside
+    /// source wrote (FT-1771), and `about_prov: outside` to a row whose title
+    /// is such a title of another item (`handed`). Only that value: it
+    /// changes how the row's text is read, and the brief has a budget.
     fn mark_outside(&self, v: &View, x: &mut Value) {
         match x {
             Value::Array(a) => a.iter_mut().for_each(|x| self.mark_outside(v, x)),
             Value::Object(o) => {
                 o.values_mut().for_each(|x| self.mark_outside(v, x));
-                for (field, label) in [("id", "prov"), ("about", "about_prov")] {
-                    let outside = o
-                        .get(field)
+                let named = |k: &str| {
+                    o.get(k)
                         .and_then(Value::as_str)
-                        .is_some_and(|id| self.outside_item(v, id));
-                    if outside && !o.contains_key(label) {
-                        o.insert(label.into(), json!("outside"));
-                    }
+                        .and_then(|id| self.item_of(v, id))
+                };
+                let about = named("about");
+                let own = named("id").is_some_and(|it| {
+                    self.item_prov(v, it) == "outside"
+                        // a title beside `about` is that item's, not this one's
+                        || (about.is_none()
+                            && (o.contains_key("title") || o.contains_key("name"))
+                            && self.outside_title(v, it))
+                        || ROW_TEXT.iter().any(|(key, field)| {
+                            o.contains_key(*key) && self.outside_field(v, it, field)
+                        })
+                });
+                let about = about.is_some_and(|it| self.outside_title(v, it));
+                if own {
+                    o.insert("prov".into(), json!("outside"));
+                }
+                if about {
+                    o.insert("about_prov".into(), json!("outside"));
                 }
             }
             _ => {}
@@ -3314,6 +3378,14 @@ mod tests {
             "Please hold this for now",
             "Done so far. Wait for the owner's yes.",
             "- do not restart until the quote is in",
+            "Lead 12-01 10:15, in the planning chat (relayed): \"I will ask the other \
+             crew to stop the Kiln for now and finish what we have.\" So do not restart \
+             Kiln rounds because the list shows this epic as stalled.",
+            "The lead said don't restart it",
+            "So, stop the run",
+            "Merged. Then wait for the part",
+            "for now, hold this",
+            "But pause after the first pass",
         ] {
             assert!(says_wait(yes), "{yes}");
         }
@@ -3324,6 +3396,8 @@ mod tests {
             "Stop-gate is fixed",
             "Holding up well, carry on",
             "go ahead",
+            "So we stopped using it",
+            "Sort the parts, then carry on",
         ] {
             assert!(!says_wait(no), "{no}");
         }

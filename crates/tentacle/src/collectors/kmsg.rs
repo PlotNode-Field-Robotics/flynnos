@@ -319,6 +319,11 @@ fn replay(
     Ok(())
 }
 
+/// When this boot began by the wall clock as it is at `now_ms`.
+fn boot_time_ms(proc_root: &std::path::Path, now_ms: i64) -> i64 {
+    now_ms - uptime_s(proc_root).map_or(0, |u| (u * 1000.0) as i64)
+}
+
 /// The current boot id.
 pub fn boot_id(proc_root: &std::path::Path) -> String {
     std::fs::read_to_string(proc_root.join("sys/kernel/random/boot_id"))
@@ -362,8 +367,7 @@ impl Collector for Kmsg {
                 None
             }
         };
-        let up_ms = uptime_s(&self.proc_root).map_or(0, |u| (u * 1000.0) as i64);
-        let boot_ms = now_ms() - up_ms;
+        let mut boot_ms = boot_time_ms(&self.proc_root, now_ms());
         self.live.store(true, Ordering::Relaxed);
         let _live = LiveFlag(Arc::clone(&self.live));
         sink.set_ok();
@@ -382,6 +386,12 @@ impl Collector for Kmsg {
                     }
                 }
                 Ok(n) => {
+                    // The clock may have been set since the start (a board
+                    // with no clock of its own boots at the wrong time).
+                    let fresh = boot_time_ms(&self.proc_root, now_ms());
+                    if fresh.abs_diff(boot_ms) > 1000 {
+                        boot_ms = fresh;
+                    }
                     let Some(r) = parse_record(sink.device(), &buf[..n], boot_ms) else {
                         continue;
                     };

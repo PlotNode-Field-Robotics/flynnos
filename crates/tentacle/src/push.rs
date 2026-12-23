@@ -627,6 +627,12 @@ impl Pusher {
         }
     }
 
+    /// Forget the batch being sent, after a panic in a step; the spool
+    /// still has its items and its id.
+    pub fn reset(&mut self) {
+        self.pending = None;
+    }
+
     /// Queue a heartbeat (keeping the newest [`MAX_HEARTBEATS`]).
     pub fn heartbeat(&self, hb: Heartbeat) {
         if let Ok(mut v) = self.heartbeats.lock() {

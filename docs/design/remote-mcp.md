@@ -503,6 +503,8 @@ Token buckets in memory, on the monotonic clock:
 - `/mcp`: per grant 120 requests/min, burst 30.
 - `/token` and `/revoke`: **failures only**, per source address, 20/min; a
   valid request is never throttled.
+- `/mcp` with a bad or expired token: always `401` with `WWW-Authenticate`, so
+  the client refreshes; over 30/min per source address only the logging stops.
 - `/authorize`: at most 64 open consent requests, 2 per source address (a third
   replaces that address's oldest). When all 64 are open, a new one replaces the
   oldest of the busiest network (an IPv6 /48 counts as one), never one approved

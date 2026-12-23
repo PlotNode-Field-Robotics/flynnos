@@ -148,7 +148,7 @@ impl Http for Fake {
 
 fn pr(n: u64, title: &str, state: &str, merged: Option<&str>) -> Value {
     json!({"number": n, "title": title, "state": state, "draft": false,
-           "merged_at": merged, "user": {"login": "bot"}, "head": {"ref": format!("b-{n}")},
+           "merged_at": merged, "user": {"login": "bot"}, "head": {"ref": format!("b-{n}-ft-7")},
            "updated_at": merged.unwrap_or(T0), "body": "Sea: FT-7",
            "merge_commit_sha": format!("abc{n:037x}")})
 }
@@ -199,7 +199,7 @@ fn times_parse_like_github_writes_them() {
 fn ticket_references_are_whole_ids_only() {
     assert_eq!(
         ft_refs("Fix (FT-12, FT-3) and FT-12 again; see ft-4"),
-        vec!["FT-12", "FT-3"]
+        vec!["FT-12", "FT-3", "FT-4"]
     );
     assert!(ft_refs("XFT-1 FT- FT-2a FT_3 aFT-5").is_empty());
     assert_eq!(ft_refs("branch ft/FT-07-x"), vec!["FT-7"]);
@@ -218,11 +218,71 @@ fn only_the_title_and_closing_lines_may_move_a_ticket() {
     // Closes / Fixes / Resolves lines, any case, list marker, colon, lists
     let body = "intro FT-1\n- Closes FT-2\n* fixes: FT-3, FT-4 and FT-5.\nRESOLVED FT-6 (FT-9)\n> Fix FT-2";
     assert_eq!(
-        closing_refs("t FT-5", body),
+        closing_refs("t (FT-5)", body),
         vec!["FT-5", "FT-2", "FT-3", "FT-4", "FT-6"]
     );
     // the keyword must start the line, and ids must follow it
     assert!(closing_refs("t", "This closes FT-1\nCloses the loop FT-2\nCloses").is_empty());
+}
+
+/// REC-13, FT-1667: what links a pull request and may move a ticket.
+#[test]
+fn only_a_named_form_links_and_moves_a_ticket() {
+    // this repository's own habit
+    assert_eq!(
+        closing_refs("web: small links (FT-1781, FT-1677) (#981)", ""),
+        ["FT-1781", "FT-1677"]
+    );
+    assert_eq!(
+        closing_refs("kora: two (FT-1235 part 1, ft-1234).", ""),
+        ["FT-1235", "FT-1234"]
+    );
+    assert_eq!(closing_refs("FT-1, FT-2: quiet logs", ""), ["FT-1", "FT-2"]);
+    assert_eq!(closing_refs("Fixes ft-3: a crash", ""), ["FT-3"]);
+    assert_eq!(
+        closing_refs("t", "Part of FT-4.\n- part of: ft-5 and FT-6"),
+        ["FT-4", "FT-5", "FT-6"]
+    );
+    // a second closing phrase on the line; a bare id after a full stop is not read
+    assert_eq!(
+        closing_refs(
+            "t",
+            "Fixes FT-1649, FT-1668, FT-1662, FT-1705. Part of FT-1791 (items 2 and 3). FT-1650 is not fixed here."
+        ),
+        ["FT-1649", "FT-1668", "FT-1662", "FT-1705", "FT-1791"]
+    );
+    // a remark in brackets does not end the list
+    assert_eq!(
+        closing_refs("t", "Fixes FT-1 (item 2), FT-3"),
+        ["FT-1", "FT-3"]
+    );
+    // other words in the bracket group that ends a title
+    assert_eq!(
+        closing_refs("add pages (Codex C8, FT-1035) (#412)", ""),
+        ["FT-1035"]
+    );
+    // a mention, a revert and a code fence count for nothing
+    for title in [
+        "Revert FT-9",
+        "Revert \"web: links (FT-9)\" (#981)",
+        "revert: links (FT-9)",
+        "undo what FT-9 did",
+        "links (see FT-9) again",
+    ] {
+        assert!(
+            closing_refs(title, "after FT-8, see Part of FT-7").is_empty(),
+            "{title}"
+        );
+    }
+    let fenced = "```text\nFixes FT-1\n```\n> ~~~~\n> Closes FT-2\n> ~~~\n> Part of FT-3\n> ~~~~\nFixes FT-4\n````\nFixes FT-5";
+    assert_eq!(closing_refs("t", fenced), ["FT-4"]);
+    // a branch named for a ticket links it and does not move it
+    let mut one = pr(1, "no ids here", "open", None);
+    one["head"]["ref"] = json!("ft-21-fix");
+    one["body"] = json!("see FT-22\nCloses FT-23");
+    let got = parse_pulls(&json!([one]).to_string()).unwrap();
+    assert_eq!(got[0].refs, ["FT-23", "FT-21"]);
+    assert_eq!(got[0].closes, ["FT-23"]);
 }
 
 #[test]
@@ -295,7 +355,7 @@ fn a_merge_is_reported_once_and_etags_save_the_rate_limit() {
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].line(), "PR #1 merged in app (core): add x (FT-5)");
     match &ev[0].kind {
-        // FT-7 is only in the body ("Sea: FT-7"): linked, never moved
+        // FT-7 is only the branch's name: linked, never moved
         EventKind::Merged { refs, closes, .. } => {
             assert_eq!(refs, &vec!["FT-5", "FT-7"]);
             assert_eq!(closes, &vec!["FT-5"]);
@@ -1309,17 +1369,18 @@ mod ledger_writes {
 
     fn watched() -> (Periscope, Vec<Event>) {
         let mut gh = Fake::default();
-        // pr(): every body says "Sea: FT-7"
+        // pr(): every body says "Sea: FT-7" (a mention) and every branch is
+        // named for FT-7 (a link)
         gh.set(
             "example/app",
             json!([
                 pr(1, "add x (FT-5)", "closed", Some("2026-01-10T11:00:00Z")),
                 own(pr(2, "open one", "open", None)),
-                pr(3, "closed unmerged FT-9", "closed", None),
+                pr(3, "closed unmerged (FT-9)", "closed", None),
                 // a fork PR from anyone: never links while open
-                fork(pr(4, "fork names FT-8", "open", None), "NONE"),
+                fork(pr(4, "fork names (FT-8)", "open", None), "NONE"),
                 // a fork PR from a collaborator: links
-                fork(pr(6, "helper FT-11", "open", None), "COLLABORATOR")
+                fork(pr(6, "helper (FT-11)", "open", None), "COLLABORATOR")
             ]),
             json!([run(
                 5,
@@ -1488,7 +1549,7 @@ mod ledger_writes {
     fn a_merge_is_followed_until_the_deployed_build_holds_it() {
         let (mut p, ev) = watched();
         assert_eq!(ev.len(), 2);
-        // PR 1 merged: FT-5 in its title (followed), FT-7 only in its body
+        // PR 1 merged: FT-5 in its title (followed), FT-7 only in its branch
         let tracked: Vec<(&str, u64)> = p
             .tracks()
             .iter()
@@ -1558,7 +1619,7 @@ mod ledger_writes {
         gh.set(
             "example/app",
             json!([
-                // old and conflicting, names FT-7 through its body
+                // old and conflicting, names FT-7 through its branch
                 old(
                     own(pr(2, "conflicts", "open", None)),
                     "2026-01-08T12:00:00Z"
