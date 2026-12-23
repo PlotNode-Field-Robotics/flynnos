@@ -5,9 +5,11 @@
 //! unit's health share one problem per unit), or, when there is none, the
 //! incident's fingerprint. A row names one problem, or, for a cross-device
 //! incident, the problems of all its members. A cross-device incident counts
-//! on a row only when that row already names every one of them; else it
-//! gets a row that does. So no problem goes without a row naming its device
-//! and unit.
+//! on a row only when that row already names every one of them. Else its
+//! own row takes the new ones in place (names and evidence, appended to
+//! `would_haves.jsonl` under the same id), and it gets a new row when it has
+//! none yet, its row was scored (a scored row is not changed) or its row is
+//! full. So no problem goes without a row naming its device and unit.
 //!
 //! The same problem again counts on the open suggestion (how often, last
 //! seen) and makes no new row, in warn and act mode alike; in act mode the
@@ -46,7 +48,7 @@ const UNIT_PLAYBOOKS: &[&str] = &[
 /// one must still load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Problem {
-    /// The problems it names.
+    /// The problems it names: never more than fit in the row's evidence.
     #[serde(default)]
     names: Vec<String>,
     /// The fingerprints of the incidents it was started or counted for (not
@@ -56,6 +58,9 @@ pub struct Problem {
     /// Its incidents, oldest first.
     #[serde(default)]
     incidents: Vec<String>,
+    /// The cross-device incident it was started for, if one.
+    #[serde(default)]
+    cross: Option<String>,
     /// Its `open_ticket` would-have (none when act mode started it).
     #[serde(default)]
     wh: Option<String>,
@@ -86,15 +91,22 @@ struct About {
 
 impl Problem {
     fn holds(&self, a: &About) -> bool {
-        a.names.iter().all(|n| self.names.contains(n))
-            || a.line.as_ref().is_some_and(|l| self.lines.contains(l))
+        a.names.iter().all(|n| self.names.contains(n)) || self.holds_line(a)
+    }
+
+    /// An incident with no problem name but its line is the one seen as that
+    /// line before. A named one is not: the same words for another disk.
+    fn holds_line(&self, a: &About) -> bool {
+        a.line
+            .as_ref()
+            .is_some_and(|l| a.names.first() == Some(l) && self.lines.contains(l))
     }
 
     /// Is this the row that `a` replaces: the same problems, or one single
     /// problem seen as the same line?
     fn same_as(&self, a: &About) -> bool {
         (self.names.len() == a.names.len() && a.names.iter().all(|n| self.names.contains(n)))
-            || (self.names.len() == 1 && a.line.as_ref().is_some_and(|l| self.lines.contains(l)))
+            || (self.names.len() == 1 && self.holds_line(a))
     }
 }
 
@@ -104,6 +116,18 @@ fn push_bounded(list: &mut Vec<String>, item: String) {
     list.push(item);
     if list.len() > MAX_PARTS {
         list.drain(..list.len() - MAX_PARTS);
+    }
+}
+
+/// A problem's name as a person reads it: "DV-4 x.service".
+pub(crate) fn readable(name: &str) -> String {
+    match name.split_once('|') {
+        Some((device, what)) => {
+            let what = what.strip_prefix("unit:").unwrap_or(what);
+            let what = what.strip_prefix("container:").unwrap_or(what);
+            format!("{device} {what}")
+        }
+        None => name.to_string(),
     }
 }
 
@@ -147,15 +171,11 @@ fn plan_problem(p: &WouldHave, scope: Option<&str>) -> String {
 }
 
 impl Engine {
-    /// Write down, once, what an incident made from `e` is about.
-    pub(super) fn note_own(
-        &mut self,
-        id: &str,
-        e: &Event,
-        matching: &[String],
-        planned: &[WouldHave],
-    ) {
-        if self.own.contains_key(id) {
+    /// Write down what an incident is about, from a line of it: once, and
+    /// again (`refresh`) when the record reopens or the same line is said
+    /// about something else (the same words for another disk).
+    pub(super) fn note_own(&mut self, id: &str, e: &Event, matching: &[String], refresh: bool) {
+        if !refresh && self.own.contains_key(id) {
             return;
         }
         let unit = matching
@@ -171,9 +191,10 @@ impl Engine {
             })
             .flatten();
         let own = unit.or_else(|| {
-            planned
-                .first()
-                .map(|p| plan_problem(p, e.field("unit_scope")))
+            let pb = self.planner.playbooks().iter().find(|p| {
+                matching.contains(&p.id) && !OBSERVE_ONLY_CLASSES.contains(&p.id.as_str())
+            })?;
+            Some(format!("{}|{}|{}", e.device, pb.id, plan_key(pb, e)))
         });
         if let Some(own) = own {
             self.own.insert(id.to_string(), own);
@@ -211,36 +232,69 @@ impl Engine {
             .collect()
     }
 
-    /// Each member of a cross-device incident as "device unit" (or disk,
-    /// setting, line), for people.
-    pub(crate) fn member_names(&self, cross: &str) -> Vec<String> {
-        let names: BTreeSet<String> = self
-            .members(cross)
+    /// The problems of a cross-device incident's members.
+    fn member_problems(&self, cross: &str) -> BTreeSet<String> {
+        self.members(cross)
             .into_iter()
-            .map(|r| {
-                let own = self.own_problem(r);
-                match own.split_once('|') {
-                    Some((device, what)) => {
-                        let what = what.strip_prefix("unit:").unwrap_or(what);
-                        let what = what.strip_prefix("container:").unwrap_or(what);
-                        format!("{device} {what}")
-                    }
-                    None => r.title.clone(),
-                }
-            })
+            .map(|r| self.own_problem(r))
+            .collect()
+    }
+
+    /// One line per problem in `names` with what its member says, and how
+    /// many more members of `cross` these names leave out.
+    pub(super) fn member_lines(&self, cross: &str, names: &[String]) -> Vec<String> {
+        let members = self.members(cross);
+        let mut lines: Vec<String> = names
+            .iter()
+            .map(
+                |n| match members.iter().find(|r| self.own_problem(r) == *n) {
+                    Some(r) => format!("{}: {}", readable(n), clean(&r.cause.message, 150)),
+                    None => readable(n),
+                },
+            )
             .collect();
-        names.into_iter().collect()
+        let more = self
+            .member_problems(cross)
+            .iter()
+            .filter(|n| !names.contains(n))
+            .count();
+        if more > 0 {
+            lines.push(format!("and {more} more"));
+        }
+        lines
+    }
+
+    /// Each member of a cross-device incident, for a ticket body.
+    pub(crate) fn member_list(&self, cross: &str) -> Vec<String> {
+        let names: Vec<String> = self.member_problems(cross).into_iter().collect();
+        let shown = names.len().min(MAX_PARTS);
+        self.member_lines(cross, &names[..shown])
+    }
+
+    /// The problems any row started for this cross-device incident names.
+    fn named_for(&self, cross: &str) -> BTreeSet<&String> {
+        self.problems
+            .iter()
+            .filter(|p| p.cross.as_deref() == Some(cross))
+            .flat_map(|p| &p.names)
+            .collect()
+    }
+
+    /// The newest row started for this cross-device incident.
+    fn row_of(&self, cross: &str) -> Option<usize> {
+        self.problems
+            .iter()
+            .rposition(|p| p.cross.as_deref() == Some(cross))
     }
 
     fn about(&self, rec: &IncidentRecord) -> About {
         let mut incidents = vec![rec.id.clone()];
         if rec.kind == IncidentKind::Cross {
-            let members = self.members(&rec.id);
-            let mut names: BTreeSet<String> = members.iter().map(|r| self.own_problem(r)).collect();
+            let mut names = self.member_problems(&rec.id);
             if names.is_empty() {
                 names.insert(rec.fingerprint.clone());
             }
-            incidents.extend(members.iter().map(|r| r.id.clone()));
+            incidents.extend(self.members(&rec.id).iter().map(|r| r.id.clone()));
             return About {
                 names: names.into_iter().collect(),
                 line: None,
@@ -254,23 +308,71 @@ impl Engine {
         }
     }
 
+    fn count_on(&mut self, i: usize, about: About, now_ms: i64) -> String {
+        let p = &mut self.problems[i];
+        p.count = p.count.saturating_add(1);
+        p.last_ms = now_ms;
+        if let Some(line) = about.line {
+            push_bounded(&mut p.lines, line);
+        }
+        for id in about.incidents {
+            push_bounded(&mut p.incidents, id);
+        }
+        p.fingerprint.clone()
+    }
+
     /// Is `rec` a repeat of an open suggestion? Then count it there and give
     /// the fingerprint that suggestion's ticket is under. `None`: it needs a
-    /// suggestion of its own ([`Engine::start_problem`]).
+    /// suggestion of its own ([`Engine::start_problem`]). What a cross-device
+    /// row takes in is left in `grown`.
     pub(crate) fn seen_again(
         &mut self,
         rec: &IncidentRecord,
         act: bool,
         now_ms: i64,
     ) -> Option<String> {
+        self.grown = None;
         let about = self.about(rec);
-        // the row about the fewest other things, then the newest
-        let (i, p) = self
+        let own_row = (rec.kind == IncidentKind::Cross)
+            .then(|| self.row_of(&rec.id))
+            .flatten();
+        if let Some(i) = own_row {
+            let named = self.named_for(&rec.id);
+            let missing: Vec<String> = about
+                .names
+                .iter()
+                .filter(|n| !named.contains(n))
+                .cloned()
+                .collect();
+            let p = &self.problems[i];
+            if !missing.is_empty() || rec.urgency > p.urgency {
+                let scored =
+                    p.wh.as_deref()
+                        .is_some_and(|w| !self.mark_history(w).is_empty());
+                let room = MAX_PARTS.saturating_sub(p.names.len());
+                if scored || (!missing.is_empty() && room == 0) {
+                    return None;
+                }
+                let added: Vec<String> = missing.into_iter().take(room).collect();
+                let p = &mut self.problems[i];
+                p.names.extend(added.iter().cloned());
+                p.urgency = p.urgency.max(rec.urgency);
+                self.grown = Some(added);
+                return Some(self.count_on(i, about, now_ms));
+            }
+        }
+        // the row about the fewest other things, then the newest; a cross
+        // row that filled up counts with the rows beside it
+        let found = self
             .problems
             .iter()
             .enumerate()
             .filter(|(_, p)| p.holds(&about))
-            .max_by_key(|(_, p)| (std::cmp::Reverse(p.names.len()), p.last_ms))?;
+            .max_by_key(|(_, p)| (std::cmp::Reverse(p.names.len()), p.last_ms))
+            .map(|(i, _)| i)
+            .or(own_row);
+        let i = found?;
+        let p = &self.problems[i];
         if rec.urgency > p.urgency {
             return None;
         }
@@ -286,22 +388,36 @@ impl Engine {
                 return None;
             }
         }
-        let p = &mut self.problems[i];
-        p.count = p.count.saturating_add(1);
-        p.last_ms = now_ms;
-        if let Some(line) = about.line {
-            push_bounded(&mut p.lines, line);
-        }
-        for id in about.incidents {
-            push_bounded(&mut p.incidents, id);
-        }
-        Some(p.fingerprint.clone())
+        Some(self.count_on(i, about, now_ms))
     }
 
     /// A new suggestion for `rec`'s problem, in place of an older one for the
-    /// same.
-    pub(crate) fn start_problem(&mut self, rec: &IncidentRecord, wh: Option<String>, now_ms: i64) {
-        let about = self.about(rec);
+    /// same. Gives the problems it names.
+    pub(crate) fn start_problem(
+        &mut self,
+        rec: &IncidentRecord,
+        wh: Option<String>,
+        now_ms: i64,
+    ) -> Vec<String> {
+        let mut about = self.about(rec);
+        let cross = (rec.kind == IncidentKind::Cross).then(|| rec.id.clone());
+        // beside a full row, the next one names what that one could not
+        if self
+            .row_of(&rec.id)
+            .is_some_and(|i| self.problems[i].names.len() >= MAX_PARTS)
+        {
+            let named = self.named_for(&rec.id);
+            let rest: Vec<String> = about
+                .names
+                .iter()
+                .filter(|n| !named.contains(n))
+                .cloned()
+                .collect();
+            if !rest.is_empty() {
+                about.names = rest;
+            }
+        }
+        about.names.truncate(MAX_PARTS);
         let mut lines = Vec::new();
         let mut incidents = Vec::new();
         let (old, kept): (Vec<Problem>, Vec<Problem>) = std::mem::take(&mut self.problems)
@@ -323,9 +439,10 @@ impl Engine {
         }
         self.problems = kept;
         self.problems.push(Problem {
-            names: about.names,
+            names: about.names.clone(),
             lines,
             incidents,
+            cross,
             wh,
             fingerprint: rec.fingerprint.clone(),
             count: 1,
@@ -338,6 +455,23 @@ impl Engine {
             };
             self.problems.remove(i);
         }
+        about.names
+    }
+
+    /// The row of a cross-device incident took in more members: say so on
+    /// its would-have (same id and time, a new line in the file).
+    pub(super) fn refresh_row(&mut self, rec: &IncidentRecord, subject: &str) {
+        let Some(p) = self.row_of(&rec.id).map(|i| &self.problems[i]) else {
+            return;
+        };
+        let Some(mut w) = p.wh.as_deref().and_then(|w| self.would_have(w)).cloned() else {
+            return;
+        };
+        w.evidence = self.member_lines(&rec.id, &p.names);
+        w.plan.explain = format!("Warn mode: Kora would have opened a ticket: {subject}");
+        w.plan.expected = format!("a ticket \"{subject}\" exists");
+        w.plan.urgency = p.urgency;
+        self.replace_would_have(w);
     }
 
     /// An incident that only counts (no output of its own) was said again.
@@ -400,6 +534,7 @@ mod tests {
     fn a_state_file_lacking_any_one_field_still_loads() {
         let problem = serde_json::json!({
             "names": ["DV-4|unit:x.service"], "lines": ["dev:DV-4:x"], "incidents": ["inc-1"],
+            "cross": "xinc-1",
             "wh": "wh-1", "fingerprint": "dev:DV-4:x", "count": 2, "last_ms": 1, "urgency": "high",
         });
         let whole = serde_json::json!({

@@ -114,6 +114,8 @@ pub struct TicketJob {
     pub body: String,
     /// `normal`, `high` or `urgent`.
     pub priority: &'static str,
+    /// Said on a ticket that exists, beside the update.
+    pub comment: Option<String>,
 }
 
 /// Writes tickets (flynnosd: through TRON as the `kora` connector).
@@ -1076,11 +1078,30 @@ impl Kora {
             let (n_inc, n_ev) = (t.incidents.len() + rec.reopens as usize, t.events());
             let mut job = self.ticket_job(g, &rec, n_inc, n_ev);
             job.fingerprint = fingerprint.clone();
+            // more members on the same ticket: say which
+            let added: Vec<String> = g
+                .real
+                .grown
+                .take()
+                .unwrap_or_default()
+                .iter()
+                .map(|n| engine::readable(n))
+                .collect();
+            job.comment = (!added.is_empty())
+                .then(|| format!("Kora: also on {}", enrol_safe(&added.join(", "), 1500)));
+            // a comment still waiting to be written stays with the newer job
+            if let Some(waiting) = g.outbox.get(&fingerprint).and_then(|j| j.comment.clone()) {
+                job.comment = Some(match job.comment.take() {
+                    Some(c) => format!("{waiting}\n{c}"),
+                    None => waiting,
+                });
+            }
             g.outbox.insert(fingerprint, job);
         }
         // a sleepy device's silence never reaches the phone (its incident
-        // is high, not urgent). A cross-device incident pages only when it
-        // is urgent, which only the shared-cause classes are (FT-1365).
+        // is high, not urgent). A cross-device incident is as urgent as its
+        // most urgent member, and urgent by itself for the shared-cause
+        // classes (FT-1365); it pages only when urgent.
         let urgent = rec.urgency == Urgency::Urgent
             || (rec.kind == IncidentKind::Silence
                 && !rec
@@ -1141,8 +1162,10 @@ impl Kora {
         body.push_str("Kora incident, warn mode: nothing was changed on any device.\n\n");
         body.push_str(&format!("- Devices: {}\n", names.join(", ")));
         if rec.kind == IncidentKind::Cross {
-            let what = g.real.member_names(&rec.id).join(", ");
-            body.push_str(&format!("- What: {}\n", enrol_safe(&what, 300)));
+            body.push_str("- What:\n");
+            for line in g.real.member_list(&rec.id) {
+                body.push_str(&format!("  - {}\n", enrol_safe(&line, 200)));
+            }
         }
         body.push_str(&format!("- Kind: {kind}\n"));
         body.push_str(&format!("- Urgency: {:?}\n", rec.urgency).to_lowercase());
@@ -1213,6 +1236,7 @@ impl Kora {
             subject,
             body,
             priority,
+            comment: None,
         }
     }
 
@@ -1534,6 +1558,7 @@ impl Kora {
             subject: format!("Kora: {n} more incidents this hour"),
             body,
             priority: "normal",
+            comment: None,
         }
     }
 

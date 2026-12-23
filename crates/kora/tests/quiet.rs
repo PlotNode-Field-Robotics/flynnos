@@ -56,6 +56,7 @@ impl DeviceDirectory for Dir {
             "DV-6" => ("hub", true),
             "DV-12" => ("desk", true),
             "DV-99" => ("new thing", false),
+            _ if id.starts_with("DV-2") || id.starts_with("DV-3") => ("node", true),
             _ => return None,
         };
         Some(DeviceInfo {
@@ -213,10 +214,14 @@ fn named(kora: &Kora, n: usize, what: &[&str]) {
     let all = rows(kora);
     assert_eq!(all.len(), n, "{all:?}");
     assert!(
-        all.iter()
-            .any(|r| what.iter().all(|w| r["issue"].to_string().contains(w))),
+        all.iter().any(|r| what.iter().all(|w| said(r).contains(w))),
         "no row names {what:?}: {all:?}"
     );
+}
+
+/// What a row says: its line and its evidence.
+fn said(row: &serde_json::Value) -> String {
+    format!("{}{}", row["issue"], row["evidence"])
 }
 
 fn open_incidents(kora: &Kora) -> usize {
@@ -737,9 +742,13 @@ fn a_third_device_joining_an_open_cross_incident_is_named_once() {
     fail(&kora, &a, "DV-4", "a.service", T0);
     fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
     fail(&kora, &c, "DV-6", "c.service", T0 + 5 * MIN);
-    named(&kora, 3, &["DV-6 c.service"]);
+    named(
+        &kora,
+        2,
+        &["DV-4 a.service", "DV-13 a.service", "DV-6 c.service"],
+    );
     fail(&kora, &c, "DV-6", "c.service", T0 + 6 * MIN);
-    assert_eq!(rows(&kora).len(), 3, "{:?}", rows(&kora));
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
 }
 
 /// A state file from before standing lines were conditions: the incident
@@ -814,7 +823,7 @@ fn a_member_held_open_speaks_for_itself_once_the_cross_incident_closed() {
     let seen = |kora: &Kora| {
         rows(kora)
             .iter()
-            .filter(|r| r["issue"].to_string().contains("DV-13 disk_io_errors"))
+            .filter(|r| said(r).contains("DV-13 disk_io_errors"))
             .map(|r| r["seen_count"].as_u64().unwrap_or(0))
             .sum::<u64>()
     };
@@ -872,4 +881,134 @@ fn a_server_clock_behind_at_the_start_leaves_stored_times_alone() {
     let kora = open(t.path(), |_| {}, T0 - HOUR);
     let last = kora.with_real(|e| e.incidents().map(|r| r.last_ms).collect::<Vec<_>>());
     assert_eq!(last, [T0]);
+}
+
+/// `n` devices from DV-20 on, each failing its unit, `gap` apart from `at`.
+fn join(kora: &Kora, keys: &[Ed25519KeyPair], from: usize, to: usize, at: i64, gap: i64) {
+    for (n, k) in keys.iter().enumerate().take(to).skip(from) {
+        let device = format!("DV-{}", 20 + n);
+        fail(kora, k, &device, "x.service", at + n as i64 * gap);
+    }
+}
+
+fn enrol_nodes(kora: &Kora, n: usize) -> Vec<Ed25519KeyPair> {
+    (0..n)
+        .map(|n| enrol(kora, &format!("DV-{}", 20 + n), T0))
+        .collect()
+}
+
+fn cross_row(kora: &Kora) -> serde_json::Value {
+    rows(kora)
+        .into_iter()
+        .find(|r| said(r).contains("devices"))
+        .expect("a cross-device row")
+}
+
+#[test]
+fn eight_devices_joining_one_cause_make_two_rows_across_a_restart() {
+    let t = Tmp::new("eightjoin");
+    let kora = open(t.path(), |_| {}, T0);
+    let keys = enrol_nodes(&kora, 8);
+    join(&kora, &keys, 0, 4, T0, 30_000);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    drop(kora);
+    let kora = open(t.path(), |_| {}, T0 + 2 * MIN);
+    join(&kora, &keys, 4, 8, T0, 30_000);
+    let all: Vec<String> = (20..28).map(|n| format!("DV-{n} x.service")).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    named(&kora, 2, &all);
+    let row = cross_row(&kora);
+    assert!(said(&row).contains("on 8 devices"), "{row}");
+    assert_eq!(row["seen_count"], 7, "{row}");
+    // read back from the files, the same
+    let before = rows(&kora);
+    drop(kora);
+    let kora = open(t.path(), |_| {}, T0 + 5 * MIN);
+    assert_eq!(rows(&kora), before);
+}
+
+#[test]
+fn a_scored_cross_row_is_not_changed_by_a_new_member() {
+    let t = Tmp::new("scoredcross");
+    let kora = open(t.path(), |_| {}, T0);
+    let keys = enrol_nodes(&kora, 3);
+    join(&kora, &keys, 0, 2, T0, MIN);
+    let row = cross_row(&kora);
+    let mark: kora::model::Mark = serde_json::from_value(json!({
+        "ns": "real", "target": row["id"], "verdict": "noise", "by": "tester", "at_ms": T0 + MIN,
+    }))
+    .unwrap();
+    kora.with_real_mut(|e| e.add_mark(mark)).unwrap();
+    join(&kora, &keys, 2, 3, T0, MIN);
+    named(&kora, 3, &["DV-20 x.service", "DV-22 x.service"]);
+    let old = rows(&kora)
+        .into_iter()
+        .find(|r| r["id"] == row["id"])
+        .unwrap();
+    assert!(!said(&old).contains("DV-22"), "{old}");
+}
+
+#[test]
+fn twenty_members_are_all_in_the_evidence() {
+    let t = Tmp::new("twenty");
+    let kora = open(t.path(), |_| {}, T0);
+    let keys = enrol_nodes(&kora, 20);
+    join(&kora, &keys, 0, 20, T0, 5_000);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    let row = cross_row(&kora);
+    let evidence = row["evidence"].to_string();
+    for n in 20..40 {
+        assert!(
+            evidence.contains(&format!("DV-{n} x.service")),
+            "{n}: {row}"
+        );
+    }
+    assert!(row["issue"].to_string().len() < 200, "{row}");
+}
+
+#[test]
+fn the_same_line_for_another_disk_is_another_problem() {
+    let t = Tmp::new("sdasdb");
+    let kora = open(t.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let on = |disk: &str, at: i64| {
+        let msg = "I/O error, dev sdX, sector 2048 op 0x0";
+        Event::new("DV-4", Source::Kmsg, at, Severity::Error, msg).with_field("device_path", disk)
+    };
+    send(&kora, &k, "DV-4", vec![on("/dev/sda", T0)], T0);
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    let at = T0 + 3 * HOUR;
+    kora.with_real_mut(|e| e.close_stale(at - MIN));
+    send(&kora, &k, "DV-4", vec![on("/dev/sdb", at)], at);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+}
+
+#[test]
+fn in_act_mode_a_third_device_goes_on_the_tickets_there_are() {
+    let t = Tmp::new("actthird");
+    let kora = open(t.path(), |_| {}, T0);
+    kora.set_act_mode(true);
+    let keys = enrol_nodes(&kora, 3);
+    let sink = Sink::default();
+    join(&kora, &keys, 0, 2, T0, MIN);
+    kora.tick(T0 + MIN + 1000, Some(&sink));
+    let tickets = |sink: &Sink| {
+        sink.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id.is_none())
+            .count()
+    };
+    let before = tickets(&sink);
+    join(&kora, &keys, 2, 3, T0, MIN);
+    kora.tick(T0 + 2 * MIN + 1000, Some(&sink));
+    assert_eq!(tickets(&sink), before, "no second ticket");
+    let calls = sink.calls.lock().unwrap();
+    assert!(
+        calls.iter().any(
+            |(id, j)| id.is_some() && j.comment.as_deref().is_some_and(|c| c.contains("DV-22"))
+        ),
+        "{calls:?}"
+    );
 }

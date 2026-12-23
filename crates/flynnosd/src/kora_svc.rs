@@ -158,11 +158,15 @@ where
         if let Some(id) = existing
             && let Some(ver) = self.open_version(id)
         {
-            self.run(json!([{
+            let mut ops = vec![json!({
                 "op": "update", "id": id,
                 "expected_version": format!("v:{ver}"),
                 "set": {"subject": job.subject, "body": job.body},
-            }]))?;
+            })];
+            if let Some(c) = &job.comment {
+                ops.push(json!({"op": "comment", "id": id, "body": c}));
+            }
+            self.run(Value::Array(ops))?;
             return Ok(id.to_string());
         }
         let c = self.run(json!([{
@@ -596,6 +600,7 @@ mod tests {
             subject: subject.into(),
             body: "a synthetic incident".into(),
             priority: "normal",
+            comment: None,
         }
     }
 
@@ -608,7 +613,9 @@ mod tests {
         let t = Tickets::new(Arc::clone(&tron));
         let id = t.upsert(None, &job("Kora: synthetic")).expect("written");
         assert!(id.starts_with("FT-"), "{id}");
-        let again = t.upsert(Some(&id), &job("Kora: synthetic again")).unwrap();
+        let mut more = job("Kora: synthetic again");
+        more.comment = Some("Kora: also on DV-2 x.service".into());
+        let again = t.upsert(Some(&id), &more).unwrap();
         assert_eq!(again, id);
         let subject = tron.reader().read(|v, _| {
             v.items

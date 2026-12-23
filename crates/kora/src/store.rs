@@ -352,8 +352,22 @@ impl Store {
         order.into_iter().filter_map(|id| by.remove(&id)).collect()
     }
 
+    /// Every would-have, in the order first written; a later line with the
+    /// same id takes its place.
     pub fn load_would_haves(&self) -> Vec<StoredWouldHave> {
-        files::read_lines(&self.root.join("would_haves.jsonl"))
+        let lines: Vec<StoredWouldHave> = files::read_lines(&self.root.join("would_haves.jsonl"));
+        let mut at: BTreeMap<String, usize> = BTreeMap::new();
+        let mut out: Vec<StoredWouldHave> = Vec::with_capacity(lines.len());
+        for w in lines {
+            match at.get(&w.plan.id) {
+                Some(i) => out[*i] = w,
+                None => {
+                    at.insert(w.plan.id.clone(), out.len());
+                    out.push(w);
+                }
+            }
+        }
+        out
     }
 
     pub fn load_marks(&self) -> Vec<Mark> {

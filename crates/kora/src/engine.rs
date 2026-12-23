@@ -32,6 +32,7 @@ mod condition;
 mod problems;
 mod settings;
 
+pub(crate) use problems::readable;
 pub use problems::{PROBLEM_QUIET_MS, Problem};
 
 /// Would-haves kept in memory (all are on disk).
@@ -178,6 +179,9 @@ pub struct Engine {
     accepted: BTreeMap<String, BTreeSet<String>>,
     /// The open ticket suggestions.
     problems: Vec<Problem>,
+    /// Set when the last repeat changed a cross-device row: the members it
+    /// took in (none when only its urgency went up).
+    pub(crate) grown: Option<Vec<String>>,
     /// What each incident is about, by incident id.
     own: BTreeMap<String, String>,
     /// When each device's update list last said something waits.
@@ -344,6 +348,7 @@ impl Engine {
         let mut engine = Engine {
             accepted: BTreeMap::new(),
             problems: problems.unwrap_or_default(),
+            grown: None,
             own,
             listed,
             grouper: IncidentGrouper::new(cfg.window_ms),
@@ -369,10 +374,29 @@ impl Engine {
             unwritten_would_haves: 0,
             open_warnings,
         };
+        engine.restore_cross();
         if seed {
             engine.seed_problems();
         }
         engine
+    }
+
+    /// Pick up the cross-device incidents left open, so that a device that
+    /// joins after a restart joins them.
+    fn restore_cross(&mut self) {
+        for x in self.incidents.values() {
+            if x.kind != IncidentKind::Cross || !x.is_open() {
+                continue;
+            }
+            let Some(class) = x.playbooks.first() else {
+                continue;
+            };
+            let track = self.cross.entry(class.clone()).or_default();
+            track.open = Some(x.id.clone());
+            track
+                .devices
+                .extend(x.devices.iter().map(|d| (d.clone(), x.last_ms)));
+        }
     }
 
     /// Tell Kora which units are loaded on a device. Until she is told, her
@@ -580,6 +604,17 @@ impl Engine {
         }
     }
 
+    /// Write a newer form of a would-have under the same id; the last line
+    /// for an id is the one read back.
+    fn replace_would_have(&mut self, w: StoredWouldHave) {
+        if !matches!(self.store.append_would_have(&w), Ok(true)) {
+            self.unwritten_would_haves = self.unwritten_would_haves.saturating_add(1);
+        }
+        if let Some(old) = self.would_haves.iter_mut().find(|o| o.plan.id == w.plan.id) {
+            *old = w;
+        }
+    }
+
     /// Store a would-have a Tentacle sent (its own local rules).
     pub fn take_tentacle_plan(&mut self, mut plan: WouldHave, now_ms: i64) {
         plan.trigger.time_ms = settings::not_ahead(plan.trigger.time_ms, now_ms);
@@ -632,31 +667,25 @@ impl Engine {
     /// problem (FT-1436), as an `open_ticket` would-have with the subject she
     /// would have used. Nothing is written to FlynnOS.
     pub fn record_open_ticket(&mut self, rec: &IncidentRecord, subject: &str, now_ms: i64) {
-        if !self.wants_ticket(rec) || self.seen_again(rec, false, now_ms).is_some() {
+        if !self.wants_ticket(rec) {
+            return;
+        }
+        if self.seen_again(rec, false, now_ms).is_some() {
+            if self.grown.is_some() {
+                self.refresh_row(rec, subject);
+            }
             return;
         }
         let mut id = hash::id("wh-ticket-", &[&rec.id]);
-        // a cross-device row names every member: its device and unit
-        let mut subject = subject.to_string();
-        let mut evidence = Self::evidence_of(rec);
-        let mut names = Vec::new();
-        if rec.kind == IncidentKind::Cross {
-            names = self.member_names(&rec.id);
-            subject = format!("{subject} [{}]", clean(&names.join(", "), 300));
-            evidence.extend(
-                self.members(&rec.id)
-                    .iter()
-                    .take(EVIDENCE_LINES)
-                    .map(|r| clean(&r.title, 300)),
-            );
-        }
         if self.would_have(&id).is_some() {
-            id = hash::id(
-                "wh-ticket-",
-                &[&rec.id, &now_ms.to_string(), &names.join(",")],
-            );
+            id = hash::id("wh-ticket-", &[&rec.id, &now_ms.to_string()]);
         }
-        self.start_problem(rec, Some(id.clone()), now_ms);
+        let names = self.start_problem(rec, Some(id.clone()), now_ms);
+        // a cross-device row lists every member: its device and unit
+        let mut evidence = Self::evidence_of(rec);
+        if rec.kind == IncidentKind::Cross {
+            evidence.extend(self.member_lines(&rec.id, &names));
+        }
         let device = rec.devices.first().cloned().unwrap_or_default();
         let plan = WouldHave {
             v: WOULD_HAVE_V,
@@ -990,7 +1019,7 @@ impl Engine {
             }
         }
         rec.events = events;
-        rec.closed_ms = None;
+        let was_closed = rec.closed_ms.take().is_some();
         for p in &matching {
             if !rec.playbooks.contains(p) {
                 rec.playbooks.push(p.clone());
@@ -1012,7 +1041,7 @@ impl Engine {
         }
         out.touched.push(id.clone());
         self.dirty.insert(id.clone());
-        self.note_own(&id, e, &matching, &planned.plans);
+        self.note_own(&id, e, &matching, was_closed);
         for plan in planned.plans {
             out.plans.push(plan.id.clone());
             let w = StoredWouldHave {
