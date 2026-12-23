@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper};
 use kora_core::planned::Window;
-use kora_core::planner::{FLEET_EXIT_BAD_FILES, own_updater_failure};
+use kora_core::planner::{FLEET_EXIT_BAD_FILES, Suppressed, own_updater_failure};
 use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units, plan_key};
 use kora_core::reality::{DeviceUnits, FIELD_CHECKS, UnitReport, decode_checks};
 use kora_core::wire::{
@@ -29,11 +29,14 @@ use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
 mod condition;
+mod probes;
 mod problems;
 mod repeats;
+mod rows;
 mod settings;
 mod supervisor;
 
+use problems::UNIT_PLAYBOOKS;
 pub(crate) use problems::readable;
 pub use problems::{PROBLEM_QUIET_MS, Problem};
 pub use repeats::{RAISE_HOURS, THIN_HOURS};
@@ -118,6 +121,18 @@ struct Saved {
     /// The time of the newest supervisor sample handled, by device.
     #[serde(default)]
     sampled: BTreeMap<String, i64>,
+    /// Each device's present boot (FT-1864).
+    #[serde(default)]
+    boots: BTreeMap<String, probes::Boot>,
+    /// What each device's network probes said lately.
+    #[serde(default)]
+    net: BTreeMap<String, probes::NetWatch>,
+    /// The row of each failing unit ([`rows`]).
+    #[serde(default)]
+    rows: BTreeMap<String, rows::Row>,
+    /// Planner tries used by repeats that have no row of their own.
+    #[serde(default)]
+    folded: Vec<rows::Folded>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -204,6 +219,14 @@ pub struct Engine {
     starts: Vec<i64>,
     /// The newest supervisor sample handled, by device ([`supervisor`]).
     sampled: BTreeMap<String, i64>,
+    boots: BTreeMap<String, probes::Boot>,
+    net: BTreeMap<String, probes::NetWatch>,
+    /// The row of each failing unit ([`rows`]).
+    rows: BTreeMap<String, rows::Row>,
+    /// Kora opens tickets: every row is kept.
+    tickets_live: bool,
+    /// Planner tries used by repeats that have no row of their own.
+    folded: Vec<rows::Folded>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -322,6 +345,10 @@ impl Engine {
         let mut app_errors = BTreeMap::new();
         let mut starts = Vec::new();
         let mut sampled = BTreeMap::new();
+        let mut boots = BTreeMap::new();
+        let mut net = BTreeMap::new();
+        let mut rows = BTreeMap::new();
+        let mut folded = Vec::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -335,6 +362,10 @@ impl Engine {
             app_errors = saved.repeats;
             starts = saved.starts;
             sampled = saved.sampled;
+            boots = saved.boots;
+            net = saved.net;
+            rows = saved.rows;
+            folded = saved.folded;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -378,6 +409,11 @@ impl Engine {
             repeats: app_errors,
             starts,
             sampled,
+            boots,
+            net,
+            rows,
+            tickets_live: false,
+            folded,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -494,9 +530,6 @@ impl Engine {
                 ((now_ms - opened).max(0) / 1000)
             )];
             for plan in plans {
-                if let Some(r) = self.incidents.get_mut(&id) {
-                    r.would_haves.push(plan.id.clone());
-                }
                 let w = StoredWouldHave {
                     ns: self.cfg.ns.to_string(),
                     origin: Origin::Kora,
@@ -505,6 +538,9 @@ impl Engine {
                     evidence: evidence.clone(),
                     plan,
                 };
+                if let Some(r) = self.incidents.get_mut(&id) {
+                    r.would_haves.push(w.plan.id.clone());
+                }
                 self.keep_would_have(w);
             }
             self.dirty.insert(id.clone());
@@ -656,10 +692,19 @@ impl Engine {
             evidence: Vec::new(),
             plan,
         };
-        if self.unwanted_copy(&w, now_ms) {
+        if self.unwanted_copy(&w, now_ms) || self.probe_holds_copy(&w.plan) {
             return;
         }
-        self.keep_would_have(w);
+        self.keep_plan(w, None);
+    }
+
+    /// List a would-have on an incident, once.
+    fn list_plan(&mut self, incident: &str, would_have: String) {
+        if let Some(r) = self.incidents.get_mut(incident)
+            && !r.would_haves.contains(&would_have)
+        {
+            r.would_haves.push(would_have);
+        }
     }
 
     /// Set the mode of every would-have in memory. For tests: no playbook
@@ -872,6 +917,9 @@ impl Engine {
             };
             &held
         };
+        if let Some(out) = self.probe_gate(e, now_ms) {
+            return out;
+        }
         if e.source == Source::App && e.field("sample") == Some("supervisor") {
             return self.supervisor_sample(e, now_ms);
         }
@@ -916,6 +964,7 @@ impl Engine {
         // count of runs in a row is what may raise an incident.
         if own_updater_failure(e) {
             self.note_updater_run(e, now_ms, &mut out);
+            self.count_suppressed(e, &planned.suppressed, None, now_ms);
             for plan in planned.plans {
                 out.plans.push(plan.id.clone());
                 let w = StoredWouldHave {
@@ -926,7 +975,7 @@ impl Engine {
                     evidence: Vec::new(),
                     plan,
                 };
-                self.keep_would_have(w);
+                self.keep_plan(w, e.field("unit_scope"));
             }
             return out;
         }
@@ -946,6 +995,7 @@ impl Engine {
         if notes_only || (matching.is_empty() && !Self::joins_open(&self.grouper, map, e)) {
             let notice = self.digest.note(e, now_ms);
             self.digest_dirty = true;
+            self.count_suppressed(e, &planned.suppressed, None, now_ms);
             for plan in planned.plans {
                 out.plans.push(plan.id.clone());
                 let w = StoredWouldHave {
@@ -956,7 +1006,7 @@ impl Engine {
                     evidence: Vec::new(),
                     plan,
                 };
-                self.keep_would_have(w);
+                self.keep_plan(w, e.field("unit_scope"));
             }
             if notice != Notice::None {
                 self.record_critical_notice(e, notice, now_ms);
@@ -1080,9 +1130,6 @@ impl Engine {
         );
         rec.title = format!("{}: {cause}", e.device);
         let evidence = Self::evidence_of(rec);
-        for p in &planned.plans {
-            rec.would_haves.push(p.id.clone());
-        }
         out.touched.push(id.clone());
         self.dirty.insert(id.clone());
         self.note_own(&id, e, &matching, was_closed);
@@ -1096,8 +1143,10 @@ impl Engine {
                 evidence: evidence.clone(),
                 plan,
             };
-            self.keep_would_have(w);
+            let row = self.keep_plan(w, e.field("unit_scope"));
+            self.list_plan(&id, row);
         }
+        self.count_suppressed(e, &planned.suppressed, Some(&id), now_ms);
         // the same problem on several devices at once
         for class in &matching {
             let own = self.incidents.get(&id).map_or(Urgency::Low, |r| r.urgency);
@@ -1754,6 +1803,7 @@ impl Engine {
 
     /// The problem of incident `id` is over: forget the planner's tries.
     fn forget_tries(&mut self, id: &str) {
+        let folded = self.folded_tries(id);
         let keys: Vec<(String, String, String)> = self
             .would_haves
             .iter()
@@ -1765,6 +1815,7 @@ impl Engine {
                     w.plan.key.clone(),
                 )
             })
+            .chain(folded)
             .collect();
         for (pb, device, key) in keys {
             self.planner.resolved(&pb, &device, &key);
@@ -1877,6 +1928,10 @@ impl Engine {
             repeats: self.repeats.clone(),
             starts: self.starts.clone(),
             sampled: self.sampled.clone(),
+            boots: self.boots.clone(),
+            net: self.net.clone(),
+            rows: self.rows.clone(),
+            folded: self.folded.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

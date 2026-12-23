@@ -1,0 +1,269 @@
+//! One row per failing unit (FT-1864): for the playbooks about a unit or a
+//! container ([`UNIT_PLAYBOOKS`]), a repeat counts on the row already there,
+//! while the problem is open. A new row comes when the problem was really
+//! over (no incident of it open and nothing seen of it for
+//! [`PROBLEM_QUIET_MS`]) or the urgency went up. Every other playbook keeps a
+//! row per plan: a second login or a new sudo user is never an old row.
+//!
+//! Only Kora's own plans start and count on rows: she knows the unit's scope
+//! (a user's `x.service` is not the system's). The device's copy of an event
+//! counted here is dropped; any other copy of it is stored as sent.
+//!
+//! Only what is stored changes. The planner has already run, so cooldowns,
+//! tries and escalation are as before. An escalated plan keeps its own row,
+//! and so does every plan in `enforce` or `ask`, any plan while tickets are
+//! on, and every one in the lab.
+//!
+//! Rows stored before this version are not taken over: a stored plan says no
+//! scope. A unit still failing gets one new row, once.
+
+use super::problems::unit_key;
+use super::*;
+use crate::score::pair_key;
+
+/// Most rows remembered; the one unseen longest goes first.
+const MAX_ROWS: usize = 2000;
+/// Most incidents and folded events kept for a row (the newest).
+const MAX_KEPT: usize = 64;
+/// Most planner tries kept for repeats.
+const MAX_FOLDED: usize = 4000;
+
+/// A planner key an incident used with no row of its own: (incident,
+/// playbook, device, key), forgotten when the incident closes. Held apart
+/// from the rows, so a row replaced or dropped takes none with it.
+pub(super) type Folded = (String, String, String, String);
+
+/// The row of one failing unit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Row {
+    /// Its would-have.
+    #[serde(default)]
+    wh: String,
+    #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    last_ms: i64,
+    #[serde(default)]
+    urgency: Option<Urgency>,
+    #[serde(default)]
+    incidents: Vec<String>,
+    /// [`pair_key`]s of sightings counted here without a row, so the
+    /// device's copy of one is not listed either.
+    #[serde(default)]
+    counted: Vec<String>,
+}
+
+fn keep_newest<T: PartialEq>(list: &mut Vec<T>, item: T, most: usize) {
+    list.retain(|x| *x != item);
+    list.push(item);
+    let over = list.len().saturating_sub(most);
+    list.drain(..over);
+}
+
+/// The row of `playbook` for a unit. A record that the unit was already fine
+/// (`gone`) is its own row, never the row of a unit that is failing.
+fn row_key(playbook: &str, gone: bool, unit: &str) -> String {
+    format!("{playbook}|{}|{unit}", u8::from(gone))
+}
+
+fn plan_row(p: &WouldHave, scope: Option<&str>) -> Option<String> {
+    let t = &p.trigger;
+    let unit = unit_key(&p.device, t.unit.as_deref(), scope, t.container.as_deref())?;
+    let gone = p
+        .preconditions
+        .iter()
+        .any(|c| c.outcome == CheckOutcome::Failed);
+    Some(row_key(&p.playbook, gone, &unit))
+}
+
+impl Engine {
+    /// Is Kora opening tickets? Then every row is kept.
+    pub fn set_tickets_live(&mut self, on: bool) {
+        self.tickets_live = on;
+    }
+
+    fn folds(&self, p: &WouldHave) -> bool {
+        self.cfg.ns == crate::model::REAL
+            && !self.tickets_live
+            && p.mode == Mode::Warn
+            && !p.escalated
+            && UNIT_PLAYBOOKS.contains(&p.playbook.as_str())
+    }
+
+    /// The row of `key`, while its problem is not over.
+    fn open_row(&self, key: &str, incident: Option<&str>, now_ms: i64) -> Option<&Row> {
+        let row = self.rows.get(key)?;
+        self.would_have(&row.wh)?;
+        let others = || {
+            row.incidents
+                .iter()
+                .filter(|i| Some(i.as_str()) != incident)
+                .filter_map(|i| self.incidents.get(i))
+        };
+        let still_open = others().any(IncidentRecord::is_open);
+        let last = others()
+            .filter_map(|r| r.closed_ms)
+            .fold(row.last_ms, i64::max);
+        (still_open || now_ms.saturating_sub(last) <= PROBLEM_QUIET_MS).then_some(row)
+    }
+
+    fn stored(&self, pair: &str, origin: Origin) -> bool {
+        self.would_haves
+            .iter()
+            .any(|w| w.origin == origin && pair_key(w) == pair)
+    }
+
+    fn new_row(&mut self, key: String, w: &StoredWouldHave) {
+        // a replaced row's sightings still have their device copies coming
+        let counted = self.rows.remove(&key).map_or_else(Vec::new, |r| r.counted);
+        let row = Row {
+            wh: w.plan.id.clone(),
+            count: 1,
+            last_ms: w.received_ms,
+            urgency: Some(w.plan.urgency),
+            incidents: w.incident.iter().cloned().collect(),
+            counted,
+        };
+        self.rows.insert(key, row);
+        while self.rows.len() > MAX_ROWS {
+            let Some(oldest) = self
+                .rows
+                .iter()
+                .min_by_key(|(_, r)| r.last_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.rows.remove(&oldest);
+        }
+    }
+
+    /// Store a plan, or count it on the open row of its unit. Gives the id of
+    /// the would-have that stands for it.
+    pub(super) fn keep_plan(&mut self, w: StoredWouldHave, scope: Option<&str>) -> String {
+        let id = w.plan.id.clone();
+        if !self.folds(&w.plan) {
+            self.keep_would_have(w);
+            return id;
+        }
+        let pair = pair_key(&w);
+        // a device's copy says no scope, so it never picks a row
+        if w.origin == Origin::Tentacle {
+            if !self.rows.values().any(|r| r.counted.contains(&pair)) {
+                self.keep_would_have(w);
+            }
+            return id;
+        }
+        let Some(key) = plan_row(&w.plan, scope) else {
+            self.keep_would_have(w);
+            return id;
+        };
+        // the device's copy came first: this one is listed, and pairs with it
+        let pairs = self.stored(&pair, Origin::Tentacle) && !self.stored(&pair, Origin::Kora);
+        let now_ms = w.received_ms;
+        let open = self
+            .open_row(&key, w.incident.as_deref(), now_ms)
+            .filter(|r| r.urgency.is_some_and(|u| w.plan.urgency <= u))
+            .map(|r| r.wh.clone());
+        match open {
+            Some(row) if !pairs => {
+                if let Some(r) = self.rows.get_mut(&key) {
+                    r.count = r.count.saturating_add(1);
+                    r.last_ms = r.last_ms.max(now_ms);
+                    keep_newest(&mut r.counted, pair, MAX_KEPT);
+                    if let Some(i) = w.incident {
+                        keep_newest(&mut r.incidents, i.clone(), MAX_KEPT);
+                        let p = w.plan;
+                        keep_newest(
+                            &mut self.folded,
+                            (i, p.playbook, p.device, p.key),
+                            MAX_FOLDED,
+                        );
+                    }
+                }
+                row
+            }
+            open => {
+                if open.is_none() {
+                    self.new_row(key, &w);
+                }
+                self.keep_would_have(w);
+                id
+            }
+        }
+    }
+
+    /// A line of a unit the planner made nothing for (its cooldown, or it has
+    /// escalated): the problem is still seen.
+    pub(super) fn count_suppressed(
+        &mut self,
+        e: &Event,
+        suppressed: &[Suppressed],
+        incident: Option<&str>,
+        now_ms: i64,
+    ) {
+        let Some(unit) = unit_key(
+            &e.device,
+            e.unit.as_deref(),
+            e.field("unit_scope"),
+            e.container.as_deref(),
+        ) else {
+            return;
+        };
+        for s in suppressed {
+            if !matches!(
+                s.reason,
+                SuppressReason::Cooldown { .. } | SuppressReason::Escalated
+            ) || !UNIT_PLAYBOOKS.contains(&s.playbook.as_str())
+            {
+                continue;
+            }
+            let key = row_key(&s.playbook, false, &unit);
+            if self.open_row(&key, incident, now_ms).is_none() {
+                continue;
+            }
+            if let Some(r) = self.rows.get_mut(&key) {
+                r.count = r.count.saturating_add(1);
+                r.last_ms = r.last_ms.max(now_ms);
+                let pair = format!(
+                    "{}|{}|{}|{}",
+                    e.device, s.playbook, e.fingerprint, e.time_ms
+                );
+                keep_newest(&mut r.counted, pair, MAX_KEPT);
+                if let Some(i) = incident {
+                    keep_newest(&mut r.incidents, i.to_string(), MAX_KEPT);
+                }
+            }
+        }
+    }
+
+    /// An incident that only counts (no output of its own) was said again.
+    pub(super) fn count_rows(&mut self, incident: &str, n: u64, now_ms: i64) {
+        for r in self.rows.values_mut() {
+            if r.incidents.iter().any(|i| i == incident) {
+                r.count = r.count.saturating_add(n);
+                r.last_ms = r.last_ms.max(now_ms);
+            }
+        }
+    }
+
+    /// The planner keys a closing incident used that no row lists.
+    pub(super) fn folded_tries(&mut self, incident: &str) -> Vec<(String, String, String)> {
+        let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.folded)
+            .into_iter()
+            .partition(|t| t.0 == incident);
+        self.folded = left;
+        done.into_iter().map(|t| (t.1, t.2, t.3)).collect()
+    }
+
+    /// How often, and when last, the problem of a suggestion was seen.
+    pub fn seen_of(&self, would_have: &str) -> Option<(u64, i64)> {
+        if let Some(p) = self.problem_of(would_have) {
+            return Some((p.count, p.last_ms));
+        }
+        self.rows
+            .values()
+            .find(|r| r.wh == would_have)
+            .map(|r| (r.count, r.last_ms))
+    }
+}

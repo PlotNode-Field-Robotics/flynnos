@@ -1,0 +1,707 @@
+//! FT-1864, three false or repeated suggestions seen live, and the examples of
+//! a repeating app's row, replayed on synthetic data: a board's first time
+//! sync, a short network blip, one unit failing again and again.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kora::batch::{self, Batch};
+use kora::model::{REAL, Verdict};
+use kora::{DeviceDirectory, DeviceInfo, Kora, KoraConfig, Level};
+use kora_core::Event;
+use kora_core::planner::{PlanContext, Planner};
+use kora_core::wire::{Heartbeat, Severity, Source, WouldHave};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+
+const T0: i64 = 1_800_000_000_000;
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(tag: &str) -> Tmp {
+        // tests start together, and a Mac's clock counts whole microseconds
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "kora-test-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Dir;
+
+impl DeviceDirectory for Dir {
+    fn device(&self, id: &str) -> Option<DeviceInfo> {
+        let (name, ready) = match id {
+            "DV-13" => ("media box", true),
+            "DV-4" => ("bench", true),
+            "DV-6" => ("hub", true),
+            "DV-12" => ("desk", true),
+            "DV-99" => ("new thing", false),
+            _ if id.starts_with("DV-2") || id.starts_with("DV-3") => ("node", true),
+            _ => return None,
+        };
+        Some(DeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            ready,
+        })
+    }
+}
+
+fn is_forbidden(r: &kora::Reply) -> bool {
+    r.status == 403
+}
+
+fn tentacle() -> Ed25519KeyPair {
+    let rng = ring::rand::SystemRandom::new();
+    let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+}
+
+fn key_hex(k: &Ed25519KeyPair) -> String {
+    batch::hex(k.public_key().as_ref())
+}
+
+fn post(kora: &Kora, k: &Ed25519KeyPair, b: &Batch, now: i64) -> kora::Reply {
+    let body = serde_json::to_vec(b).unwrap();
+    kora.ingest(&key_hex(k), &batch::sign(k, &body), &body, now)
+}
+
+fn batch_of(device: &str, id: &str, events: Vec<Event>, hbs: Vec<Heartbeat>, now: i64) -> Batch {
+    Batch {
+        v: batch::BATCH_V,
+        device: device.into(),
+        batch_id: id.into(),
+        sent_ms: now,
+        events,
+        heartbeats: hbs,
+        would_haves: Vec::new(),
+    }
+}
+
+fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
+    Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: device.into(),
+        time_ms: now,
+        seq,
+        tentacle_version: "0.1.0".into(),
+        interval_ms: 60_000,
+        uptime_s: 100,
+        spool_depth: 0,
+        spool_dropped: 0,
+        parked: 0,
+        held: 0,
+        collectors: BTreeMap::new(),
+        units: None,
+    }
+}
+
+fn fingerprint_of(k: &Ed25519KeyPair) -> String {
+    batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap())
+}
+
+fn enrol(kora: &Kora, device: &str, now: i64) -> Ed25519KeyPair {
+    let k = tentacle();
+    let r = post(
+        kora,
+        &k,
+        &batch_of(device, "b-hello", vec![], vec![], now),
+        now,
+    );
+    assert!(is_forbidden(&r), "{r:?}");
+    kora.accept(device, &fingerprint_of(&k)[..8], now).unwrap();
+    k
+}
+
+fn open(dir: &Path, tweak: impl FnOnce(&mut KoraConfig), now: i64) -> Kora {
+    let log: kora::Log = Arc::new(|_: Level, _: &str| {});
+    let mut c = KoraConfig {
+        enabled: true,
+        batches_per_min: 100,
+        events_per_min: 10_000,
+        ..KoraConfig::default()
+    };
+    tweak(&mut c);
+    Kora::open(
+        c,
+        &dir.join("kora"),
+        Arc::new(Dir),
+        Arc::new(kora::store::utc_day),
+        log,
+        now,
+    )
+    .unwrap()
+}
+
+const MIN: i64 = 60_000;
+const HOUR: i64 = 60 * MIN;
+const DAY: i64 = 24 * HOUR;
+
+/// Post these events in a batch of their own.
+fn send(kora: &Kora, k: &Ed25519KeyPair, device: &str, events: Vec<Event>, at: i64) {
+    let id = format!("b-{at}");
+    let r = post(kora, k, &batch_of(device, &id, events, vec![], at), at);
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+fn open_at(t: &Tmp, now: i64) -> Kora {
+    open(t.path(), |_| {}, now)
+}
+
+/// Post events and the device's own suggestions, with a heartbeat that says
+/// the device has been up for `up_ms`.
+fn post_up(
+    kora: &Kora,
+    k: &Ed25519KeyPair,
+    events: Vec<Event>,
+    copies: Vec<WouldHave>,
+    up_ms: i64,
+    at: i64,
+) {
+    let mut beat = hb("DV-4", (up_ms / MIN) as u64 + 1, at);
+    beat.uptime_s = (up_ms / 1000) as u64;
+    let mut b = batch_of("DV-4", &format!("b-{at}"), events, vec![beat], at);
+    b.would_haves = copies;
+    let r = post(kora, k, &b, at);
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+/// What the device's own Tentacle would suggest for this line.
+fn own_copy(e: &Event) -> Vec<WouldHave> {
+    let ctx = PlanContext {
+        now_ms: e.time_ms,
+        ..PlanContext::default()
+    };
+    let mut plans = Planner::starter().unwrap().plan(e, &ctx).plans;
+    for p in &mut plans {
+        p.id = format!("wh-device-{}-{}", p.playbook, e.time_ms);
+    }
+    assert!(!plans.is_empty(), "{e:?}");
+    plans
+}
+
+/// The rows of one playbook, as the Portal lists them.
+fn listed(kora: &Kora, playbook: &str) -> Vec<serde_json::Value> {
+    kora.would_haves_view(&kora::views::WouldHaveQuery {
+        playbook: Some(playbook.into()),
+        ..Default::default()
+    })["would_haves"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+// ---- 1: the first time sync after a boot ----
+
+fn clock_changed(at: i64) -> Event {
+    Event::new(
+        "DV-4",
+        Source::Journal,
+        at,
+        Severity::Info,
+        "Clock change detected. Flushing caches.",
+    )
+    .with_unit("systemd-resolved.service")
+}
+
+#[test]
+fn a_clock_jump_right_after_boot_says_nothing_and_a_later_one_speaks() {
+    let t = Tmp::new("bootclock");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let e = clock_changed(T0);
+    post_up(&kora, &k, vec![e.clone()], own_copy(&e), MIN, T0);
+    assert!(listed(&kora, "clock_jump").is_empty());
+    assert!(listed(&kora, "open_ticket").is_empty());
+    assert_eq!(open_incidents(&kora), 0);
+    // the boot time is kept across a restart of the server
+    drop(kora);
+    let kora = open_at(&t, T0 + MIN);
+    let e = clock_changed(T0 + 2 * MIN);
+    send(&kora, &k, "DV-4", vec![e.clone()], T0 + 2 * MIN);
+    assert!(listed(&kora, "clock_jump").is_empty());
+    // a heartbeat delivered late does not move the boot time later
+    let mut late = hb("DV-4", 3, T0 + 2 * MIN);
+    late.uptime_s = 150;
+    let at = T0 + 40 * MIN;
+    let b = batch_of("DV-4", "h-late", vec![], vec![late], at);
+    assert_eq!(post(&kora, &k, &b, at).status, 200);
+    send(&kora, &k, "DV-4", vec![clock_changed(T0 + 3 * MIN)], at + 1);
+    assert!(listed(&kora, "clock_jump").is_empty());
+    // hours after the boot it is a real jump
+    let later = T0 + 6 * HOUR;
+    let e = clock_changed(later);
+    post_up(
+        &kora,
+        &k,
+        vec![e.clone()],
+        own_copy(&e),
+        6 * HOUR + MIN,
+        later,
+    );
+    let rows = listed(&kora, "clock_jump");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["copies"], 2, "{rows:?}");
+}
+
+// ---- 2: DNS and the gateway ----
+
+fn net(at: i64, sev: Severity, message: &str) -> Event {
+    Event::new("DV-4", Source::Network, at, sev, message)
+}
+
+fn net_sample(at: i64, gateway: bool, dns: bool) -> Event {
+    net(at, Severity::Info, "network sample")
+        .with_field("sample", "network")
+        .with_field("gateway_ok", gateway.to_string())
+        .with_field("dns_ok", dns.to_string())
+}
+
+fn dns_line(at: i64) -> Event {
+    net(at, Severity::Error, "dns probe failed for example.org").with_field("name", "example.org")
+}
+
+fn gateway_line(at: i64) -> Event {
+    net(at, Severity::Error, "gateway probe failed: no answer")
+}
+
+#[test]
+fn a_blip_with_the_gateway_down_blames_nothing_on_dns() {
+    let t = Tmp::new("blip");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    send(&kora, &k, "DV-4", vec![net_sample(T0, true, true)], T0);
+    let at = T0 + 2 * MIN;
+    let dns = dns_line(at);
+    let mut b = batch_of(
+        "DV-4",
+        "b-blip",
+        vec![gateway_line(at), dns.clone(), net_sample(at, false, false)],
+        vec![],
+        at,
+    );
+    b.would_haves = own_copy(&dns);
+    assert_eq!(post(&kora, &k, &b, at).status, 200);
+    let back = at + 2 * MIN;
+    send(&kora, &k, "DV-4", vec![net_sample(back, true, true)], back);
+    assert!(listed(&kora, "dns_failing").is_empty());
+    assert!(listed(&kora, "open_ticket").is_empty());
+    assert_eq!(open_incidents(&kora), 0);
+    // one failed sample with the gateway up is not two
+    let one = back + 2 * MIN;
+    let dns = dns_line(one);
+    let mut b = batch_of(
+        "DV-4",
+        "b-one",
+        vec![dns.clone(), net_sample(one, true, false)],
+        vec![],
+        one,
+    );
+    b.would_haves = own_copy(&dns);
+    assert_eq!(post(&kora, &k, &b, one).status, 200);
+    let ok = one + 2 * MIN;
+    send(&kora, &k, "DV-4", vec![net_sample(ok, true, true)], ok);
+    assert!(listed(&kora, "dns_failing").is_empty());
+}
+
+#[test]
+fn dns_down_for_ten_minutes_with_the_gateway_up_speaks_once() {
+    let t = Tmp::new("dnsdown");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let dns = dns_line(T0);
+    let mut b = batch_of(
+        "DV-4",
+        "b-first",
+        vec![dns.clone(), net_sample(T0, true, false)],
+        vec![],
+        T0,
+    );
+    b.would_haves = own_copy(&dns);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    assert!(listed(&kora, "dns_failing").is_empty(), "one sample");
+    // the server restarts in the middle: the line and the count are kept
+    drop(kora);
+    let kora = open_at(&t, T0 + MIN);
+    for n in 1..6 {
+        let at = T0 + n * 2 * MIN;
+        send(&kora, &k, "DV-4", vec![net_sample(at, true, false)], at);
+    }
+    let rows = listed(&kora, "dns_failing");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["copies"], 2, "paired with the device's: {rows:?}");
+    assert_eq!(listed(&kora, "open_ticket").len(), 1);
+}
+
+/// Post one sample (and nothing else) every two minutes.
+fn samples(kora: &Kora, k: &Ed25519KeyPair, from: i64, list: &[(bool, bool)]) {
+    for (n, (gateway, dns)) in list.iter().enumerate() {
+        let at = from + n as i64 * 2 * MIN;
+        send(kora, k, "DV-4", vec![net_sample(at, *gateway, *dns)], at);
+    }
+}
+
+#[test]
+fn no_name_resolving_for_ten_minutes_is_said_once_whatever_the_gateway_does() {
+    let t = Tmp::new("nonames");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    send(
+        &kora,
+        &k,
+        "DV-4",
+        vec![gateway_line(T0), dns_line(T0), net_sample(T0, false, false)],
+        T0,
+    );
+    samples(&kora, &k, T0 + 2 * MIN, &[(false, false); 3]);
+    assert!(listed(&kora, "open_ticket").is_empty(), "four samples");
+    drop(kora);
+    let kora = open_at(&t, T0 + 7 * MIN);
+    samples(&kora, &k, T0 + 8 * MIN, &[(false, false); 4]);
+    kora.with_real_mut(|e| e.close_stale(T0 + 15 * MIN));
+    assert_eq!(open_incidents(&kora), 1);
+    let rows = listed(&kora, "open_ticket");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(said(&rows[0]).contains("default gateway does not answer"));
+    assert!(listed(&kora, "dns_failing").is_empty());
+    // the device goes quiet: it expires like any other
+    kora.with_real_mut(|e| e.close_stale(T0 + 3 * HOUR));
+    assert_eq!(open_incidents(&kora), 0);
+}
+
+#[test]
+fn a_gateway_that_answers_every_other_time_cannot_silence_both() {
+    let t = Tmp::new("flaps");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let flaps: Vec<(bool, bool)> = (0..6).map(|n| (n % 2 == 0, false)).collect();
+    samples(&kora, &k, T0, &flaps);
+    assert!(listed(&kora, "dns_failing").is_empty());
+    assert_eq!(open_incidents(&kora), 1);
+    let rows = listed(&kora, "open_ticket");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(said(&rows[0]).contains("DNS lookups keep failing"));
+    assert!(!said(&rows[0]).contains("gateway"), "{rows:?}");
+    // a name resolves again, the gateway still down: over
+    samples(&kora, &k, T0 + 12 * MIN, &[(false, true)]);
+    assert_eq!(open_incidents(&kora), 0);
+}
+
+#[test]
+fn no_network_and_a_replayed_outage_open_nothing() {
+    let t = Tmp::new("noroute");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    samples(&kora, &k, T0, &[(true, true)]);
+    // no default route: no gateway probe in the sample
+    for n in 1..10 {
+        let at = T0 + n * 2 * MIN;
+        let e = net(at, Severity::Info, "network sample")
+            .with_field("sample", "network")
+            .with_field("dns_ok", "false");
+        send(&kora, &k, "DV-4", vec![e], at);
+    }
+    assert_eq!(open_incidents(&kora), 0);
+    // an outage of two hours ago, delivered now
+    let now = T0 + 6 * HOUR;
+    let old: Vec<Event> = (0..10)
+        .map(|n| net_sample(T0 + 4 * HOUR + n * 2 * MIN, false, false))
+        .collect();
+    send(&kora, &k, "DV-4", old, now);
+    assert_eq!(open_incidents(&kora), 0);
+    assert!(listed(&kora, "open_ticket").is_empty());
+}
+
+#[test]
+fn a_router_outage_is_still_one_urgent_incident_for_all_the_devices() {
+    let t = Tmp::new("router");
+    let kora = open_at(&t, T0);
+    let devices = ["DV-4", "DV-6", "DV-12"];
+    let keys: Vec<_> = devices.iter().map(|d| enrol(&kora, d, T0)).collect();
+    for (i, (d, k)) in devices.iter().zip(&keys).enumerate() {
+        let at = T0 + i as i64 * 30_000;
+        let line = |sev, message: &str| Event::new(*d, Source::Network, at, sev, message);
+        let events = vec![
+            line(Severity::Error, "gateway probe failed: no answer"),
+            line(Severity::Error, "dns probe failed for example.org")
+                .with_field("name", "example.org"),
+            line(Severity::Info, "network sample")
+                .with_field("sample", "network")
+                .with_field("gateway_ok", "false")
+                .with_field("dns_ok", "false"),
+        ];
+        send(&kora, k, d, events, at);
+    }
+    let inc = kora.incidents_view(true, REAL, 10, T0 + 2 * MIN);
+    let cross: Vec<&serde_json::Value> = inc["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "cross")
+        .collect();
+    assert_eq!(cross.len(), 1, "{inc}");
+    let title = cross[0]["title"].as_str().unwrap();
+    assert!(
+        title.starts_with("router or DNS down: 3 devices"),
+        "{title}"
+    );
+    assert_eq!(cross[0]["urgency"], "urgent", "{inc}");
+    assert_eq!(kora.take_alerts(), 1);
+}
+
+// ---- 3: one unit failing again and again ----
+
+const UPDATER: &str = "flynnos-tentacle-fleet.service";
+
+fn unit_line(unit: &str, at: i64) -> Event {
+    let msg = format!("{unit}: Failed with result 'exit-code'.");
+    Event::new("DV-4", Source::Systemd, at, Severity::Error, msg).with_unit(unit)
+}
+
+/// The unit fails at each run, and the device suggests for it each time too.
+fn runs(kora: &Kora, k: &Ed25519KeyPair, unit: &str, from: i64, n: i64) {
+    for i in 0..n {
+        let at = from + i * 30 * MIN;
+        let e = unit_line(unit, at);
+        let mut b = batch_of("DV-4", &format!("b-{at}"), vec![e.clone()], vec![], at);
+        b.would_haves = own_copy(&e);
+        assert_eq!(post(kora, k, &b, at).status, 200);
+        kora.tick(at + 20 * MIN, None);
+    }
+}
+
+#[test]
+fn a_unit_failing_every_half_hour_is_one_row_that_counts_up() {
+    // our own updater never escalates; another unit does on its fourth try
+    // without a recovery, so it gets fewer runs here
+    for (unit, more) in [(UPDATER, 4), ("nightly-report.service", 1)] {
+        let t = Tmp::new("unitrows");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        runs(&kora, &k, unit, T0, 2);
+        let first = listed(&kora, "unit_failed");
+        assert_eq!(first.len(), 1, "{unit}: {first:?}");
+        assert_eq!(first[0]["copies"], 2, "{unit}: {first:?}");
+        drop(kora);
+        let kora = open_at(&t, T0 + HOUR);
+        runs(&kora, &k, unit, T0 + HOUR, more);
+        let rows = listed(&kora, "unit_failed");
+        assert_eq!(rows.len(), 1, "{unit}: {rows:?}");
+        assert_eq!(rows[0]["id"], first[0]["id"]);
+        assert_eq!(rows[0]["seen_count"], 2 + more, "{unit}: {rows:?}");
+        // over (closed, then nothing for more than eight days): a new row
+        kora.tick(T0 + 4 * HOUR, None);
+        runs(&kora, &k, unit, T0 + 10 * DAY, 1);
+        assert_eq!(listed(&kora, "unit_failed").len(), 2, "{unit}");
+    }
+}
+
+#[test]
+fn with_tickets_on_every_plan_keeps_its_own_row() {
+    let t = Tmp::new("actrows");
+    let kora = open_at(&t, T0);
+    kora.set_act_mode(true);
+    let k = enrol(&kora, "DV-4", T0);
+    runs(&kora, &k, UPDATER, T0, 3);
+    assert_eq!(listed(&kora, "unit_failed").len(), 3);
+}
+
+#[test]
+fn an_escalated_plan_is_its_own_row() {
+    let t = Tmp::new("escalated");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // nothing closes the incident in between, so the tries add up
+    for i in 0..4 {
+        let at = T0 + i * 11 * MIN;
+        send(
+            &kora,
+            &k,
+            "DV-4",
+            vec![unit_line("nightly-report.service", at)],
+            at,
+        );
+    }
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+#[test]
+fn logins_from_two_networks_are_two_rows() {
+    let t = Tmp::new("logins");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let login = |net: &str, at: i64| {
+        let msg = format!("Accepted publickey for user from {net} port 22");
+        Event::new("DV-4", Source::Journal, at, Severity::Warning, msg)
+            .with_unit("ssh.service")
+            .with_field("network_new", "true")
+    };
+    send(&kora, &k, "DV-4", vec![login("net-a", T0)], T0);
+    let first = listed(&kora, "login_new_network");
+    assert_eq!(first.len(), 1, "{first:?}");
+    let id = first[0]["id"].as_str().unwrap().to_string();
+    // over for now, so the next plan is a new one and not an escalated one
+    kora.with_real_mut(|e| e.close_stale(T0 + 12 * HOUR));
+    kora.mark(
+        REAL,
+        &id,
+        Verdict::Noise,
+        "mine",
+        "flynn (portal)",
+        T0 + MIN,
+    )
+    .unwrap();
+    send(&kora, &k, "DV-4", vec![login("net-b", T0 + DAY)], T0 + DAY);
+    let rows = listed(&kora, "login_new_network");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+#[test]
+fn a_users_unit_and_the_system_one_count_on_their_own_rows() {
+    let t = Tmp::new("scopes");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let crash = |kora: &Kora, scope: &str, at: i64| {
+        let msg = "supervise-daemon: x.service crashed";
+        let e = Event::new("DV-4", Source::Journal, at, Severity::Error, msg)
+            .with_unit("x.service")
+            .with_field("unit_scope", scope);
+        let mut b = batch_of("DV-4", &format!("b-{at}"), vec![e.clone()], vec![], at);
+        b.would_haves = own_copy(&e);
+        assert_eq!(post(kora, &k, &b, at).status, 200);
+        // over for now: the planner's tries are forgotten
+        kora.with_real_mut(|e| e.close_stale(at + 2 * HOUR));
+    };
+    let rows = |kora: &Kora| {
+        let mut r: Vec<(u64, u64)> = listed(kora, "openrc_service_crashed")
+            .iter()
+            .map(|r| {
+                (
+                    r["copies"].as_u64().unwrap_or(0),
+                    r["seen_count"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        r.sort();
+        r
+    };
+    crash(&kora, "user:1000", T0);
+    crash(&kora, "user:1000", T0 + DAY);
+    assert_eq!(rows(&kora).len(), 1, "{:?}", rows(&kora));
+    assert_eq!(rows(&kora)[0], (2, 2));
+    crash(&kora, "system", T0 + 2 * DAY);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    // the server restarts in the middle: the rows and their scopes are kept
+    drop(kora);
+    let kora = open_at(&t, T0 + 3 * DAY);
+    crash(&kora, "user:1000", T0 + 3 * DAY);
+    crash(&kora, "system", T0 + 4 * DAY);
+    assert_eq!(rows(&kora).len(), 2, "{:?}", rows(&kora));
+    let seen: Vec<u64> = rows(&kora).iter().map(|r| r.1).collect();
+    assert_eq!(seen.iter().sum::<u64>(), 5, "{seen:?}");
+}
+
+// ---- 4: the examples of a repeating app ----
+
+fn app_line(at: i64, template: &str, message: &str) -> Event {
+    Event::new("DV-6", Source::Journal, at, Severity::Error, message)
+        .with_unit("docker.service")
+        .with_container("app_example")
+        .with_template(template)
+}
+
+#[test]
+fn the_examples_are_from_the_last_day_and_hold_the_error_failing_now() {
+    let t = Tmp::new("examples");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    // five old errors, three a day in turn, for a month
+    for (i, h) in (1..30 * 24).step_by(8).enumerate() {
+        let at = T0 + h * HOUR;
+        let n = i % 5;
+        let line = app_line(at, &format!("t-{n}"), &format!("ERROR old trouble {n}"));
+        send(&kora, &k, "DV-6", vec![line], at);
+    }
+    // then a new one every hour for a day
+    for h in 30 * 24..31 * 24 {
+        let at = T0 + h * HOUR;
+        let line = app_line(at, "t-new", "ERROR new trouble");
+        send(&kora, &k, "DV-6", vec![line], at);
+    }
+    let (lines, examples) = kora.with_real(|e| {
+        let r = e
+            .incidents()
+            .find(|r| r.is_open() && r.fingerprint.starts_with("repeat:"))
+            .expect("open");
+        (r.count, r.events.clone())
+    });
+    assert_eq!(examples[0].message, "ERROR new trouble", "{examples:?}");
+    let counted: u64 = examples.iter().map(|e| e.count).sum();
+    assert!(counted <= lines, "{counted} of {lines}: {examples:?}");
+    assert!(examples.len() <= 5);
+    let rows = listed(&kora, "open_ticket");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(said(&rows[0]).contains("ERROR new trouble"), "{rows:?}");
+}
+
+#[test]
+fn an_open_row_follows_the_error_failing_now_until_it_is_scored() {
+    let t = Tmp::new("follows");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let hourly = |from: i64, hours: i64, name: &str| {
+        for h in from..from + hours {
+            let at = T0 + h * HOUR;
+            let line = app_line(at, name, &format!("ERROR trouble {name}"));
+            send(&kora, &k, "DV-6", vec![line], at);
+        }
+    };
+    hourly(1, 24, "alpha");
+    let rows = listed(&kora, "open_ticket");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(said(&rows[0]).contains("trouble alpha"), "{rows:?}");
+    hourly(25, 7 * 24, "bravo");
+    let rows = listed(&kora, "open_ticket");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0]["evidence"].to_string().contains("trouble bravo"),
+        "{rows:?}"
+    );
+    let id = rows[0]["id"].as_str().unwrap().to_string();
+    let at = T0 + 193 * HOUR;
+    kora.mark(REAL, &id, Verdict::Agreed, "yes", "flynn (portal)", at)
+        .unwrap();
+    hourly(194, 48, "charlie");
+    let after = listed(&kora, "open_ticket");
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0]["evidence"], rows[0]["evidence"]);
+}
+
+/// What a row says: its line and its evidence.
+fn said(row: &serde_json::Value) -> String {
+    format!("{}{}", row["issue"], row["evidence"])
+}
+
+fn open_incidents(kora: &Kora) -> usize {
+    kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count())
+}
