@@ -1,7 +1,7 @@
 ---
 id: assets
 kind: web-screen
-summary: The place for your asset records, empty for now and saying so
+summary: The place for your asset records, with no list of its own yet and a link to the plain one
 spec_hash: c220be2b14922e19
 ---
 
@@ -9,20 +9,20 @@ spec_hash: c220be2b14922e19
 
 Address: `/assets`
 
-Assets is meant to list your asset records, such as equipment you own. Today it shows nothing: it says "No assets to show" and "Assets are your records. They appear here when the data routes are built." It never shows sample rows.
+Assets is meant to list your asset records, such as equipment you own. It has no list of its own yet: it says "Assets has no screen of its own yet" and links to the plain list of assets on the Views screen (`/views?kind=asset`), drawn from the copy on this device. It never shows sample rows.
 
 ## What you can do
 
 - **Open it.** Choose Assets under More in the side menu, or use the shortcut `g a`.
-- **Nothing else.** There is nothing to press or type on it yet.
+- **See your assets.** Press Open the list of assets. Press a row to read that record.
 
 ## Example
 
-You open Assets to look for a charger. The page says "No assets to show". You use Search to find a ticket about it instead.
+You open Assets to look for a charger, press Open the list of assets, and open its record.
 
 ## When something goes wrong
 
-The screen loads nothing, so being offline changes nothing here.
+This page loads nothing. Offline, the list still shows the copy kept on this device.
 
 ## See also
 

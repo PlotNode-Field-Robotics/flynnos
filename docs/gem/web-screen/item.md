@@ -24,7 +24,7 @@ The item page shows one record at an address that never changes, so you can keep
 
 A value with a dotted underline was written by an agent and is not confirmed yet. Accept or reject it in Review.
 
-A question that waits for you shows a card with its choices and the agent's recommendation. Its buttons are switched off for now.
+A question that waits for you shows a card with its choices and the agent's recommendation. Pick a choice, then press Answer with Face ID / Touch ID and pass the passkey check. The page says whether the answer was saved.
 
 ## Example
 
