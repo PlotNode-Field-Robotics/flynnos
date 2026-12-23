@@ -267,14 +267,16 @@ pub struct Writer {
 impl Writer {
     /// Open `<data>/checkpoints` (created if missing, never through a
     /// link) and read back the newest checkpoint already there that this
-    /// key signed. A file it did not sign (forged, damaged, or by another
-    /// key) is skipped with a warning: it can neither delay a checkpoint nor
+    /// key or a `retired` one (`pinned_keys`) signed, so a rotation does not
+    /// drop the history check. A file none of them signed (forged, damaged,
+    /// or by another key) is skipped with a warning: it can neither delay a checkpoint nor
     /// stop signing.
     pub fn open(
         data: &Path,
         origin: &str,
         every: u32,
         key: Arc<CardKey>,
+        retired: &[[u8; 32]],
     ) -> Result<Writer, String> {
         if !valid_origin(origin) {
             return Err(format!("{origin:?} cannot be a checkpoint origin"));
@@ -288,7 +290,12 @@ impl Writer {
         }
         let mut last: Option<Last> = None;
         for (name, text) in stored(&d)? {
-            match own_checkpoint(&text, key.public_key()) {
+            let read = retired
+                .iter()
+                .fold(own_checkpoint(&text, key.public_key()), |r, k| {
+                    r.or_else(|why| own_checkpoint(&text, k).map_err(|_| why))
+                });
+            match read {
                 Ok((cp, ext)) => {
                     let l = Last {
                         size: cp.size,
@@ -429,19 +436,26 @@ impl Writer {
     pub fn write(&mut self, p: &Pending) -> Result<PathBuf, String> {
         let note = p.cp.sign(&self.key)?;
         let ext = Ext::parse(&p.cp.ext).ok_or("the extension lines do not read")?;
+        // first: a `vkeys` that cannot be written must not leave a new
+        // checkpoint file behind on every tick
+        self.ensure_vkey()?;
         let path = self
             .dir
             .join(format!("{:016}-{}.{EXT}", p.cp.size, ext.time_ms.max(0)));
         crate::sextant::write_atomic(&path, note.as_bytes(), 0o644)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        crate::sextant::write_atomic(&self.dir.join(LATEST), note.as_bytes(), 0o644)
-            .map_err(|e| format!("cannot write {}: {e}", self.dir.join(LATEST).display()))?;
-        self.ensure_vkey()?;
+        // the checkpoint is stored: a failing copy below must not repeat it
         self.last = Some(Last {
             size: p.cp.size,
             time: ext.time_ms,
             root: p.cp.root,
         });
+        crate::sextant::write_atomic(&self.dir.join(LATEST), note.as_bytes(), 0o644)
+            .map_err(|e| format!("cannot write {}: {e}", self.dir.join(LATEST).display()))?;
+        // the renames themselves must survive a power cut
+        fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("cannot sync {}: {e}", self.dir.display()))?;
         Ok(path)
     }
 
@@ -862,7 +876,7 @@ mod tests {
     }
 
     fn writer(dir: &Path, every: u32) -> Writer {
-        Writer::open(dir, "synthetic.example/disc", every, key()).unwrap()
+        Writer::open(dir, "synthetic.example/disc", every, key(), &[]).unwrap()
     }
 
     /// One observe-and-write; returns why it wrote, if it did.
@@ -1053,7 +1067,7 @@ mod tests {
         // checkpoints made with another key, and that key put in vkeys:
         // vkeys agrees with them, but it is not the configured card key
         let other = Arc::new(CardKey::from_seed(&Seed::from_bytes([0x77; 32])).unwrap());
-        let mut w = Writer::open(&dir, "synthetic.example/disc", 1000, other).unwrap();
+        let mut w = Writer::open(&dir, "synthetic.example/disc", 1000, other, &[]).unwrap();
         let p = w.observe(&s, 1, || SKILLS.into()).unwrap().unwrap();
         w.write(&p).unwrap();
         let r = verify(&dir, &ws(&dir));
@@ -1179,7 +1193,8 @@ mod tests {
         let s = grow(&dir, 2, "a");
         // checkpoints signed by an older card key, since rotated
         let old = Arc::new(CardKey::from_seed(&Seed::from_bytes([0x31; 32])).unwrap());
-        let mut w = Writer::open(&dir, "synthetic.example/disc", 1000, Arc::clone(&old)).unwrap();
+        let mut w =
+            Writer::open(&dir, "synthetic.example/disc", 1000, Arc::clone(&old), &[]).unwrap();
         let p = w.observe(&s, 1, || SKILLS.into()).unwrap().unwrap();
         w.write(&p).unwrap();
         card_key_in_store(&dir, Some(&old));
@@ -1203,6 +1218,43 @@ mod tests {
         let e = w.write(&p).unwrap_err();
         assert!(e.contains("not a plain file"), "{e}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// FT-1510: a failing copy does not add a checkpoint file every tick.
+    #[test]
+    fn a_failing_copy_does_not_repeat_the_checkpoint() {
+        let dir = tmpdir("custody-copy-fails");
+        let s = grow(&dir, 1, "a");
+        // a folder where the `checkpoint` copy goes
+        fs::create_dir_all(super::dir(&dir).join(LATEST)).unwrap();
+        let mut w = writer(&dir, 1000);
+        for now in [1, 10_001, 20_001] {
+            if let Some(p) = w.observe(&s, now, || SKILLS.into()).unwrap() {
+                w.write(&p).unwrap_err();
+            }
+        }
+        assert_eq!(ckpt_files(&dir), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// FT-1510: after a key rotation the new key still will not sign a chain
+    /// shorter than the last checkpoint of the old one.
+    #[test]
+    fn a_rotated_key_checks_the_old_checkpoints() {
+        let dir = tmpdir("custody-rotated");
+        let s = grow(&dir, 2, "a");
+        let old = Arc::new(CardKey::from_seed(&Seed::from_bytes([0x31; 32])).unwrap());
+        let origin = "synthetic.example/disc";
+        let mut w = Writer::open(&dir, origin, 1000, Arc::clone(&old), &[]).unwrap();
+        let p = w.observe(&s, 1, || SKILLS.into()).unwrap().unwrap();
+        w.write(&p).unwrap();
+        let retired = [*old.public_key()];
+        let mut w = Writer::open(&dir, origin, 1000, key(), &retired).unwrap();
+        let e = w
+            .observe(&State::new(), DAY_MS * 2, || SKILLS.into())
+            .unwrap_err();
+        assert!(e.contains("not signing"), "{e}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1440,8 +1492,8 @@ mod tests {
         let dir = tmpdir("custody-empty");
         let mut w = writer(&dir, 1);
         assert_eq!(w.observe(&State::new(), 1, || SKILLS.into()), Ok(None));
-        assert!(Writer::open(&dir, "flynnos-card/1", 1, key()).is_err());
-        assert!(Writer::open(&dir, "has space", 1, key()).is_err());
+        assert!(Writer::open(&dir, "flynnos-card/1", 1, key(), &[]).is_err());
+        assert!(Writer::open(&dir, "has space", 1, key(), &[]).is_err());
         assert!(valid_origin(DEFAULT_ORIGIN));
         fs::remove_dir_all(&dir).unwrap();
     }

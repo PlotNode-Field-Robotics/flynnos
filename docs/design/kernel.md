@@ -285,7 +285,7 @@ The caller may only ask for a label (`prov` on a step, default `ai_guess` for ag
 | Owner (CLI; web after sign-in) | `owner` | the `owner_session` record (below) |
 | Kernel (spawned copies, rights records) | the label of the input it derives from | — |
 
-An agent can never stamp `owner`. For owner writes, DISC needs the basis to be a record in an earlier sealed batch: TRON writes an `owner_session` record when an `OwnerSession` opens (CLI login), and its payload hash is the basis of that session's owner writes. This replaces the DISC stand-in until the signed approval envelope exists (pre-reset: owner label "only with a signed card"; the key and signature come with stage 2 sign-in).
+An agent can never stamp `owner`. For owner writes, DISC needs the basis to be a record in an earlier sealed batch: TRON writes an `owner_session` record when an `OwnerSession` opens (CLI login), and its payload hash is the basis of that session's owner writes. Not built yet: the item store's basis is still the newest record in the ledger, whatever it is, so it proves nothing about a session (FT-1510). This replaces the DISC stand-in until the signed approval envelope exists (pre-reset: owner label "only with a signed card"; the key and signature come with stage 2 sign-in).
 
 ### 5.3 Stored on every record, used per field
 

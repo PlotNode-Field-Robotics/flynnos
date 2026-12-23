@@ -221,7 +221,14 @@ fn start_custody(rt: &Runtime, svc: &crate::sextant::Service, handles: &mut Vec<
         return;
     };
     let c = &rt.config.custody;
-    let started = crate::custody::Writer::open(&rt.dirs.data, &c.origin, c.checkpoint_every, key)
+    // checkpoints signed before a key rotation still bind this one
+    let card_key = &rt.config.sextant.card_key;
+    let retired = crate::custody::pinned_keys(&rt.dirs.data, card_key).unwrap_or_else(|e| {
+        logging::warn("the retired card keys cannot be read", &[("error", &e)]);
+        Vec::new()
+    });
+    let every = c.checkpoint_every;
+    let started = crate::custody::Writer::open(&rt.dirs.data, &c.origin, every, key, &retired)
         .and_then(|w| {
             crate::custody::spawn(rt.tron.reader(), w, rt.shutdown.clone())
                 .map_err(|e| e.to_string())
@@ -725,6 +732,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     }
     let devices = crate::devices::build_with(&ctx.config, data, &health)?;
     let local_root = crate::owner::LocalRoot::new();
+    let read_only = opened.read_only;
     let tron = Tron::boot(
         opened.store,
         plugins,
@@ -761,6 +769,10 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             .map_or(crate::sextant::CardState::Off, |s| s.card_state()),
     );
     status.set_store(opened.summary.records, opened.summary.head_seq);
+    status.attach_ledger(tron.reader().ledger_health());
+    if let Some(why) = &read_only {
+        status.set_read_only(why);
+    }
     if let Some(p) = ctx.config.portal.as_ref()
         && let Some(dir) = p.cert_dir.clone()
     {
@@ -806,9 +818,12 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     for h in handles {
         let _ = h.join();
     }
-    rt.tron
-        .sync()
-        .map_err(|e| format!("final sync failed: {e}"))?;
+    // a store opened read-only wrote nothing and refuses to sync
+    if read_only.is_none() {
+        rt.tron
+            .sync()
+            .map_err(|e| format!("final sync failed: {e}"))?;
+    }
     drop(lock);
     logging::info("stopped", &[]);
     Ok(())

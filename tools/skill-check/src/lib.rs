@@ -812,6 +812,14 @@ pub fn check_tree(root: &Path, paths: &[PathBuf]) -> Result<Report, String> {
     for s in &starts {
         w.visit(s, 0)?;
     }
+    // The default run must have checked something: a wrong `--root` or a moved
+    // tree is not a pass.
+    if paths.is_empty() && w.report.skills == 0 && w.report.findings.is_empty() {
+        return Err(format!(
+            "{}: no skill folder under docs/, plugins/ or skills/",
+            root.display()
+        ));
+    }
     Ok(w.report)
 }
 
@@ -1060,6 +1068,20 @@ mod tests {
         let r = check_tree(&root, &[PathBuf::from("docs/runbooks/water-plants")]).unwrap();
         assert_eq!((r.skills, r.findings.len()), (1, 0));
         assert!(check_tree(&root, &[PathBuf::from("nope")]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_default_run_that_finds_no_skill_is_an_error() {
+        let root = scratch("none");
+        assert!(
+            check_tree(&root, &[]).is_err(),
+            "no docs/, plugins/, skills/"
+        );
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        assert!(check_tree(&root, &[]).is_err(), "an empty docs/");
+        // A named folder without skills is what the caller asked for.
+        assert!(check_tree(&root, &[PathBuf::from("docs")]).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 

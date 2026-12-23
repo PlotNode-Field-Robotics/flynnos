@@ -34,6 +34,7 @@ use disc_sha256::Sha256Digest;
 use serde_json::{Value, json};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use trail::{Entry, Registry};
 
@@ -303,6 +304,49 @@ pub enum HoldErr {
     Failed(Failure),
 }
 
+/// What the service reports about the ledger (`/health`): kept beside the
+/// lock, so reading it never waits on a write.
+#[derive(Debug)]
+pub struct LedgerHealth {
+    records: AtomicU64,
+    head_seq: AtomicU64,
+    stopped: OnceLock<String>,
+}
+
+impl LedgerHealth {
+    fn new(state: &State) -> LedgerHealth {
+        let h = LedgerHealth {
+            records: AtomicU64::new(0),
+            head_seq: AtomicU64::new(u64::MAX),
+            stopped: OnceLock::new(),
+        };
+        h.note(state);
+        h
+    }
+
+    fn note(&self, state: &State) {
+        self.records
+            .store(state.records().len() as u64, Ordering::SeqCst);
+        self.head_seq
+            .store(state.head().map_or(u64::MAX, |h| h.seq), Ordering::SeqCst);
+    }
+
+    /// Records in the ledger as last stored.
+    pub fn records(&self) -> u64 {
+        self.records.load(Ordering::SeqCst)
+    }
+
+    /// `seq` of the newest record.
+    pub fn head_seq(&self) -> Option<u64> {
+        Some(self.head_seq.load(Ordering::SeqCst)).filter(|n| *n != u64::MAX)
+    }
+
+    /// Why writes stopped. `Some` until a restart: every write is refused.
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+}
+
 struct Inner<S: Store> {
     store: S,
     state: State,
@@ -317,6 +361,7 @@ struct Inner<S: Store> {
 /// [`ItemWriter`] that [`ItemStore::open`] returns.
 struct Shared<S: Store> {
     inner: Mutex<Inner<S>>,
+    health: Arc<LedgerHealth>,
     schema: Arc<dyn Schema>,
     clock: Arc<dyn Clock>,
     rng: Arc<dyn Rng>,
@@ -462,6 +507,11 @@ where
     /// Run `f` over the current read model and the current time.
     pub fn read<R>(&self, f: impl FnOnce(&View, i64) -> R) -> R {
         self.s.read(f)
+    }
+
+    /// The ledger's size and whether writes have stopped, live.
+    pub fn ledger_health(&self) -> Arc<LedgerHealth> {
+        self.s.health.clone()
     }
 
     /// The chain head `(seq, hash hex)`, if the ledger has records.
@@ -874,6 +924,7 @@ where
             ));
         }
         Ok(Shared {
+            health: Arc::new(LedgerHealth::new(&state)),
             inner: Mutex::new(Inner {
                 store,
                 state,
@@ -1904,13 +1955,17 @@ where
             session: actor.session.clone(),
             wv: 1,
         };
-        let mut ver = g.stream_ver.clone();
+        // only the streams this batch touches: copying the whole map would
+        // make every write grow with the ledger
+        let mut ver: BTreeMap<u64, u32> = BTreeMap::new();
         let mut touched = BTreeMap::new();
         let mut drafts = Vec::new();
         let (label, basis) = label_and_basis(&g.state, stamp);
         let push =
             |stream: u64, ev: Event, ver: &mut BTreeMap<u64, u32>, drafts: &mut Vec<Draft>| {
-                let v = ver.entry(stream).or_insert(0);
+                let v = ver
+                    .entry(stream)
+                    .or_insert_with(|| g.stream_ver.get(&stream).copied().unwrap_or(0));
                 *v += 1;
                 let kind = ev.kind_no();
                 let payload = Payload {
@@ -2011,6 +2066,7 @@ where
             // (FT-1501). If the batch did reach the store, the shorter chain
             // is still a true prefix of it.
             g.poisoned = Some(why.clone());
+            let _ = self.health.stopped.set(why.clone());
             let stored = g.state.records()[..first_seq as usize].to_vec();
             // these records replayed before; if they ever did not, an empty
             // chain gives a checkpoint nothing to sign
@@ -2037,6 +2093,8 @@ where
             .collect();
         if let Err(e) = trail::fold_into::<ItemsProjection>(&g.registry, &mut g.view, &entries) {
             g.poisoned = Some(format!("{e:?}"));
+            let _ = self.health.stopped.set(format!("{e:?}"));
+            self.health.note(&g.state);
             return Err(Failure {
                 code: "internal_error",
                 message:
@@ -2046,7 +2104,8 @@ where
                 ..Default::default()
             });
         }
-        g.stream_ver = ver;
+        g.stream_ver.extend(ver);
+        self.health.note(&g.state);
         let head = g.state.head().map(|h| hex(&h.h)).unwrap_or_default();
         Ok(Committed {
             no,

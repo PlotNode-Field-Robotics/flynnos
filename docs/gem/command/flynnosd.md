@@ -41,7 +41,7 @@ Shows whether the service is installed and running, and asks its health page how
 
 Changes: nothing, it only looks.
 
-It prints the data folder, the settings file, the time zone with the time now, one line from the service manager (`installed`, `running`, the process number) and one `health:` line with what the health page answered. If the Portal certificate is close to running out, or already has, a `warning:` line follows. Exit 0 means the health page answered; exit 3 means nothing answered, so the service is not running. With `health` turned off in the settings, it looks for a live process in the data folder's lock file instead.
+It prints the data folder, the settings file, the time zone with the time now, one line from the service manager (`installed`, `running`, the process number) and one `health:` line with what the health page answered. If the Portal certificate is close to running out, or already has, a `warning:` line follows. Exit 0 means the health page answered; exit 3 means nothing answered, so the service is not running. With `health` turned off in the settings, it looks for a live process in the data folder's lock file instead. The health page says `"status":"read_only"` with a `reason` when the service takes no writes: a write to disk failed, or the disk was full at start. It still serves reads; free disk space if needed, then restart it. Exit is still 0, so read the line.
 
 ```
 flynnosd status
