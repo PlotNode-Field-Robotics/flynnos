@@ -25,7 +25,12 @@ fn zz_print_what_moved() {
     let inputs = INPUTS.with(|v| v.take());
     run_new::the_outputs();
     let new = SINK.with(|v| v.take());
-    println!("ZZ counts {} {} inputs {}", old.len(), new.len(), inputs.len());
+    println!(
+        "ZZ counts {} {} inputs {}",
+        old.len(),
+        new.len(),
+        inputs.len()
+    );
     let mut moved = 0;
     for (i, (a, b)) in old.iter().zip(&new).enumerate() {
         if a != b {

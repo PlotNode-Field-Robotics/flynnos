@@ -80,7 +80,8 @@
 //!    `Cookie:` or `Set-Cookie:` value goes whole. A key that is exactly
 //!    `pass` keeps a counter or a status word (`pass=12`, `first pass: ok`)
 //!    (FT-1560);
-//! 7. e-mail addresses (the whole local part, however long);
+//! 7. e-mail addresses (and, after rule 11, any front of a local part left
+//!    over: no part of a long one shows, FT-1445);
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
 //!    addresses (also with leading zeros, `010.000.002.001`), each replaced
@@ -342,6 +343,8 @@ struct Patterns {
     bare_userinfo: Regex,
     placeholder: Regex,
     email: Regex,
+    email_front: Regex,
+    email_long: Regex,
     odd_userinfo: Regex,
     home: Regex,
     ipv6_candidate: Regex,
@@ -509,9 +512,14 @@ fn patterns() -> &'static Patterns {
             placeholder: r(
                 r"\A<(?:secret|private-key|cred|jwt|github-token|aws-key|slack-token|api-key|email|user|mac|ip[46]:(?:\d+|many))>\z",
             ),
-            // No length limit and no `\b` in front of the local part: the
-            // whole run goes, so no front of a long token shows (FT-1445).
-            email: r(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b"),
+            email: r(r"\b[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b"),
+            // What the e-mail rule leaves of a local part (FT-1445): text
+            // in front of what it took (over 64 characters, or a leading
+            // `+` or `-`), and a local part it could not take at all.
+            email_front: r(r"([A-Za-z0-9._%+\-]+)<email>"),
+            email_long: r(
+                r"[A-Za-z0-9._%+\-]{65,}(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
+            ),
             // `scheme://<userinfo>@host.domain`, whatever the user part
             // holds; judged in code (only what the e-mail rule cannot take
             // whole).
@@ -1812,6 +1820,25 @@ impl Scrubber {
             Scan::Resume(m.end())
         });
         red.add("high_entropy", n);
+
+        // 11b. what is left of a local part in front of `@host.domain`, after
+        // every rule that may take it has run: no front of it shows.
+        let (mut fronts, mut long) = (0u32, 0u32);
+        s = p
+            .email_front
+            .replace_all(&s, |c: &Captures| {
+                fronts += u32::from(c[1].len() >= 20);
+                "<email>"
+            })
+            .into_owned();
+        s = p
+            .email_long
+            .replace_all(&s, |c: &Captures| {
+                long += 1;
+                format!("<secret>{}", &c[1])
+            })
+            .into_owned();
+        red.add("high_entropy", fronts + long);
 
         // Half a token at the end of a caller's line: the rest may follow on
         // the next line, so an end that reads as the start of a secret goes

@@ -1,4 +1,3 @@
-
 use super::old_scrub::{ScrubConfig, Scrubber, entropy, looks_secret};
 
 // ------------------------------------------------------------------ helpers
