@@ -146,11 +146,11 @@ sources), `skill-check`, the optional-feature builds and tests of
 checks, and the MCP conformance suite for both spec revisions. `clippy`
 (`cargo clippy --workspace --all-targets --locked -- -D warnings`) is its own job
 on Linux x86_64 (the `cargo build` line above is not a separate CI job). `cargo
-test --workspace --locked` runs on Linux x86_64 on every pull request and in
-the merge queue, and on Linux aarch64 on pushes to main and by hand
+test --workspace --locked` runs on Linux aarch64 on every pull request and in
+the merge queue, and on Linux x86_64 on pushes to main and by hand
 (`workflow_dispatch`). A push to main is a commit the merge queue already
-tested, so it skips the x86_64 tests, clippy, `checks` and the web jobs and runs
-`warm-cache` instead, which keeps the x86_64 Rust cache warm for pull requests.
+tested, so it skips the aarch64 tests, clippy, `checks` and the web jobs and
+runs `warm-cache` too, which keeps both Rust caches warm for pull requests.
 A pull request that changes only documentation text (`docs/` outside
 `docs/gem/`, `skills/`, top-level `*.md`) skips the test legs (`rust-changes`);
 the web jobs run only when `web/` or the Caddy template changed. The single
