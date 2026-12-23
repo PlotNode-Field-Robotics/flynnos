@@ -585,7 +585,7 @@ struct Front {
 const MAX_FRONT: usize = 128;
 
 /// Longest run of letters taken for a word rather than key body.
-const MAX_WORD: usize = 24;
+const MAX_WORD: usize = 15;
 
 /// What may stand around a body token: quotes and list punctuation.
 const AROUND: [char; 7] = ['"', '\'', '`', ',', '|', '\\', '}'];

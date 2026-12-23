@@ -407,3 +407,13 @@ fn a_blank_key_line_in_a_wrapping_log_is_hidden() {
     assert_eq!(s.scrub_stream("app", &wrap("")).text, "<private-key>");
     assert_eq!(s.scrub_stream("app", &wrap("Ab1=")).text, "<private-key>");
 }
+
+#[test]
+fn a_word_of_another_writer_stays_up_to_fifteen_letters() {
+    let mut s = Scrubber::new();
+    s.scrub_stream("app", &marker("BEGIN"));
+    let word = "q".repeat(15);
+    assert_eq!(s.scrub_stream("other", &word).text, word);
+    let longer = "q".repeat(16);
+    assert_eq!(s.scrub_stream("other", &longer).text, "<private-key>");
+}

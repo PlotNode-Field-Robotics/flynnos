@@ -36,8 +36,7 @@ fn a_key_that_loses_its_unit_stays_hidden() {
     let mut p = Pipeline::new(Settings::new("DV-0"), 0).unwrap();
     let marker = ["-----BEGIN", " PRIV", "ATE KEY-----"].concat();
     assert_eq!(say(&mut p, "a.service", 1, &marker), "<private-key>");
-    // A digit, as base64 has: a run of letters alone reads as a word.
-    let body = "q7".repeat(12);
+    let body = "q".repeat(24);
     let e = Event::new("DV-0", Source::Journal, 2, Severity::Info, body.clone())
         .with_field("identifier", "a");
     for o in p.process(e, 2) {
