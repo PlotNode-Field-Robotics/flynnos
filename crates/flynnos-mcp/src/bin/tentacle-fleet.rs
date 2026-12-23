@@ -8,6 +8,7 @@
 //!   TENTACLE_FLEET_CANARY  device name updated first (default ARCADE)
 //!   TENTACLE_FLEET_AGENT   agent name on the door (default tentacle-fleet)
 //!   TENTACLE_FLEET_HEALTH_WAIT_S  default 300
+//!   TENTACLE_FLEET_BEHIND_DAYS    default 7 (then one ticket per release line)
 //!   TENTACLE_FLEET_PLANNED  Kora's planned-work folder (default <state>/planned, read by Kora)
 //!   FLYNNOS_MCP            default /usr/local/bin/flynnos-mcp
 //!   FLYNNOS_DATA           default /var/lib/flynnos/disc.seg
@@ -64,6 +65,7 @@ fn main() {
             .unwrap_or(300),
         work_dir: state_dir.join("work"),
         dry_run,
+        behind_days: env("TENTACLE_FLEET_BEHIND_DAYS", "7").parse().unwrap_or(7),
         ..Config::default()
     };
     cfg.work_dir = state_dir.join("work");

@@ -216,6 +216,11 @@ struct Node {
     switch_then_fail: bool, // the program is replaced, then the installer fails
     dirty: &'static str,
     build_fails: bool,
+    build_stderr: &'static str, // what a failing build prints ("": a hash mismatch)
+    switch_sleeps: bool,        // the machine goes to sleep during the switch, which lands
+    switch_errors: bool,        // the switch fails and makes no generation
+    kora_down_on_new: bool,     // Kora cannot be read once the new version is on
+    asleep: RefCell<bool>,
     ha_latest: &'static str,
     // HA app fakes
     image_code: &'static str, // what the registry answers for the app image ("": 200)
@@ -234,8 +239,14 @@ struct Node {
     booting: RefCell<u32>,    // the old version reports `starting` for this many looks
     // the Tentacle version Kora's heartbeat reports for an HA app ("": the app's own version)
     hb_tentacle: &'static str,
-    hb_age_s: i64, // how old the heartbeat is (0: fresh)
+    hb_age_s: i64,             // how old the heartbeat is (0: fresh)
+    lose_poll: bool,           // the install runs to its end, then its result is lost
+    keep_prev: bool,           // the install does not refresh tentacle.prev
+    install_busy: bool,        // the install (or switch) is still running after the wait
+    cut_list: bool,            // the backup list comes back cut
+    switch_lost: Option<bool>, // nixos switch loses the connection; true: a new generation was made
     // state the fake changes
+    generation: RefCell<u64>,
     now: RefCell<String>,
     prev: RefCell<String>,
     restored: RefCell<bool>,
@@ -267,6 +278,11 @@ impl Node {
             prev: RefCell::new(String::new()),
             dirty: "",
             build_fails: false,
+            build_stderr: "",
+            switch_sleeps: false,
+            switch_errors: false,
+            kora_down_on_new: false,
+            asleep: RefCell::new(false),
             ha_latest: "",
             image_code: "",
             backup_fails: false,
@@ -285,6 +301,12 @@ impl Node {
             restored: RefCell::new(false),
             hb_tentacle: "",
             hb_age_s: 0,
+            lose_poll: false,
+            keep_prev: false,
+            install_busy: false,
+            cut_list: false,
+            switch_lost: None,
+            generation: RefCell::new(41),
             now: RefCell::new(version.unwrap_or("").to_owned()),
         }
     }
@@ -321,6 +343,7 @@ struct Fx {
     /// Planned-work windows as they were said (FT-1435): device id, the kind
     /// of work (or "over"), and how many commands had run by then.
     windows: Vec<(String, String, usize)>,
+    file_fails: u32,                // the next ticket filings that fail
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
     q_subject: &'static str,
@@ -331,6 +354,7 @@ impl Fx {
             nodes,
             log: vec![],
             tickets: vec![],
+            file_fails: 0,
             statuses: vec![],
             comments: vec![],
             backups: vec![],
@@ -407,6 +431,9 @@ impl Flynn for Fx {
             return Err("Kora does not answer".into());
         }
         let v = n.now.borrow().clone();
+        if n.kora_down_on_new && v == "0.3.22" {
+            return Err("Kora does not answer".into());
+        }
         if n.kind == "ha"
             && ((n.hb_mode == "none_on_new" && v == n.ha_latest)
                 || (n.hb_mode == "none_on_old" && v != n.ha_latest))
@@ -429,6 +456,10 @@ impl Flynn for Fx {
         }))
     }
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
+        if self.file_fails > 0 {
+            self.file_fails -= 1;
+            return Err("the ledger does not answer".into());
+        }
         self.tickets
             .push((key.into(), format!("{subject}\n{body}")));
         Ok(())
@@ -459,7 +490,7 @@ impl Fx {
     fn run_inner(&mut self, dev: &Dev, cmd: &str, _why: &str, _l: u32) -> Result<Out, RunErr> {
         let n = self.nodes.iter().find(|n| n.id == dev.id).unwrap().clone();
         self.log.push((n.name.into(), cmd.into()));
-        if n.off {
+        if n.off || *n.asleep.borrow() {
             return Err(RunErr::Off("does not answer".into()));
         }
         let ok = |s: String| {
@@ -467,6 +498,7 @@ impl Fx {
                 exit: 0,
                 stdout: s,
                 stderr: String::new(),
+                cut: false,
             })
         };
         let fail = |c: i32, e: &str| {
@@ -474,9 +506,20 @@ impl Fx {
                 exit: c,
                 stdout: String::new(),
                 stderr: e.into(),
+                cut: false,
             })
         };
         let now = n.now.borrow().clone();
+        if cmd.contains("FLEET_BUSY") {
+            return ok(if n.install_busy {
+                "FLEET_BUSY\n".into()
+            } else {
+                "FLEET_IDLE\n".into()
+            });
+        }
+        if cmd.starts_with("readlink /nix/var/nix/profiles/system") {
+            return ok(format!("system-{}-link\n", n.generation.borrow()));
+        }
         if cmd.contains("echo sudo=1") {
             // the Mac's own probe
             return ok(format!(
@@ -503,8 +546,13 @@ impl Fx {
                 // the program is not on the login's PATH: the Linux probe sees nothing
                 s.push_str("tentacle=\nactive=\n");
             } else if n.kind != "ha" {
+                let active = if n.broken && now == "0.3.22" {
+                    "failed"
+                } else {
+                    "active"
+                };
                 s.push_str(&format!(
-                    "tentacle={}\nactive=active\n",
+                    "tentacle={}\nactive={active}\n",
                     if now.is_empty() {
                         String::new()
                     } else {
@@ -532,7 +580,7 @@ impl Fx {
                     "the updater login has no admin right without a password here",
                 );
             }
-            if n.install_exit != 0 && n.kind == "mac" {
+            if n.install_exit != 0 {
                 return fail(n.install_exit, "curl: (7) Failed to connect");
             }
             let node = self.nodes.iter_mut().find(|x| x.id == dev.id).unwrap();
@@ -542,13 +590,16 @@ impl Fx {
             if n.install_fails {
                 return fail(1, "curl: could not fetch");
             }
-            *node.prev.borrow_mut() = now.clone();
+            if !n.keep_prev {
+                *node.prev.borrow_mut() = now.clone();
+            }
             let saved = "FLEET_PREV_SAVED\n".to_owned();
             if n.fail_after_prev {
                 return Ok(Out {
                     exit: 1,
                     stdout: saved,
                     stderr: "install.sh: boom".into(),
+                    cut: false,
                 });
             }
             *node.now.borrow_mut() = "0.3.22".into();
@@ -557,7 +608,11 @@ impl Fx {
                     exit: 1,
                     stdout: saved,
                     stderr: "install.sh: could not load the job".into(),
+                    cut: false,
                 });
+            }
+            if n.lose_poll {
+                return Err(RunErr::Other("the connection broke".into()));
             }
             if n.drop_on_install {
                 node.off = true;
@@ -592,33 +647,56 @@ impl Fx {
         }
         if cmd.contains("nixos-rebuild build") {
             return if n.build_fails {
-                fail(1, "hash mismatch in fixed-output derivation")
+                fail(
+                    1,
+                    if n.build_stderr.is_empty() {
+                        "hash mismatch in fixed-output derivation"
+                    } else {
+                        n.build_stderr
+                    },
+                )
             } else {
                 ok(String::new())
             };
         }
         if cmd.contains("nixos-rebuild switch --flake") {
-            self.nodes
-                .iter()
-                .find(|x| x.id == dev.id)
-                .unwrap()
-                .now
-                .replace("0.3.22".into());
+            let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
+            if n.switch_errors {
+                return fail(1, "error: the configuration could not be activated");
+            }
+            if n.switch_lost != Some(false) {
+                node.now.replace("0.3.22".into());
+                *node.generation.borrow_mut() += 1;
+            }
+            if n.switch_sleeps {
+                node.now.replace("0.3.22".into());
+                node.asleep.replace(true);
+                return Err(RunErr::Off("went to sleep".into()));
+            }
+            if n.switch_lost.is_some() {
+                return Err(RunErr::Other("the connection broke".into()));
+            }
             return ok(String::new());
         }
-        if cmd.contains("switch --rollback") {
+        if cmd.contains("--switch-generation") {
             if n.rollback_fails {
                 return fail(1, "nixos-rebuild: could not switch");
             }
-            self.nodes
-                .iter()
-                .find(|x| x.id == dev.id)
-                .unwrap()
-                .now
-                .replace(OLD.into());
+            let node = self.nodes.iter().find(|x| x.id == dev.id).unwrap();
+            node.now.replace(OLD.into());
+            let to = cmd
+                .split("--switch-generation ")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|r| r.parse().ok())
+                .expect("a generation number");
+            node.generation.replace(to);
             return ok(String::new());
         }
-        if cmd.starts_with("ha addons --raw-json") || cmd.contains("ha store reload") {
+        if cmd.contains("/options") {
+            return ok(String::new());
+        }
+        if cmd.contains("ha store reload") {
             return ok(r#"{"result":"ok","data":{"addons":[{"slug":"core_ssh"},{"slug":"a1b2c3d4_flynnos_tentacle"}]}}"#.into());
         }
         if cmd.contains("ghcr.io/") {
@@ -629,7 +707,7 @@ impl Fx {
             };
             return ok(format!("FLYNNOS_IMAGE {c}\n"));
         }
-        if cmd.starts_with("ha addons info") {
+        if cmd.contains("ha addons info") {
             let cur = if now.is_empty() {
                 "0.1.7".to_owned()
             } else {
@@ -655,7 +733,7 @@ impl Fx {
                 "started"
             };
             return ok(format!(
-                r#"{{"result":"ok","data":{{"version":"{cur}","version_latest":"{}","update_available":{upd},"state":"{state}","options":{{"device_id":"DV-9"}}}}}}"#,
+                r#"{{"result":"ok","data":{{"version":"{cur}","version_latest":"{}","update_available":{upd},"state":"{state}"}}}}"#,
                 n.ha_latest
             ));
         }
@@ -759,7 +837,7 @@ impl Fx {
             self.backups.retain(|b| b.slug != slug);
             return ok(String::new());
         }
-        if cmd.starts_with("ha backups --raw-json") {
+        if cmd.contains("ha backups --raw-json") {
             let rows: Vec<String> = self
                 .backups
                 .iter()
@@ -777,10 +855,18 @@ impl Fx {
                     )
                 })
                 .collect();
-            return ok(format!(
+            let mut o = ok(format!(
                 r#"{{"result":"ok","data":{{"backups":[{}]}}}}"#,
                 rows.join(",")
             ));
+            if n.cut_list {
+                // only the end of the answer, as the `device` tool gives it
+                if let Ok(o) = &mut o {
+                    o.stdout = o.stdout.split_off(o.stdout.len() / 2);
+                    o.cut = true;
+                }
+            }
+            return o;
         }
         ok(String::new())
     }
@@ -1978,7 +2064,9 @@ fn an_ha_app_running_the_release_or_newer_is_current() {
     for hb in ["0.3.22", "0.3.30"] {
         let mut fx = ha_no_app_update(hb);
         let (cfg, st, clk) = setup(&format!("ha-current-{hb}"));
-        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        let mut gh = Gh::good();
+        gh.app_ver = "0.1.7"; // the app is the one the release pairs with
+        let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
         assert_eq!(out(&r, "HA"), Outcome::Current, "{hb}: {}", r.line());
         assert!(!fx.touched("HA", "ha backups"));
     }
@@ -2027,7 +2115,7 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
     );
     assert!(at("nixos-rebuild build") < at("nixos-rebuild switch --flake"));
     assert!(at("nixos-rebuild switch --flake") < at("commit -q"));
-    assert!(!c.iter().any(|x| x.contains("switch --rollback")));
+    assert!(!c.iter().any(|x| x.contains("--switch-generation")));
     // both architectures' hashes are in the pin
     let pin = c.iter().find(|x| x.contains("FLYNNOS_PIN_END")).unwrap();
     assert!(
@@ -2065,7 +2153,7 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
         "{}",
         r.line()
     );
-    assert!(fx.touched("Falcon", "switch --rollback"));
+    assert!(fx.touched("Falcon", "--switch-generation 41 "));
     assert!(!fx.touched("Falcon", "commit -q"));
     assert_eq!(fx.tickets.len(), 1);
 }
@@ -2107,10 +2195,12 @@ fn an_install_that_stops_before_tentacle_prev_is_not_rolled_back() {
 
 #[test]
 fn a_stale_tentacle_prev_is_refused_not_put_over_the_binary() {
-    // the connection broke mid-install: what happened is unknown, so a
+    // the connection broke mid-install and the new one is not healthy, so a
     // rollback is tried, but tentacle.prev is not the running version
     let mut nodes = fleet();
-    nodes[1].break_conn = true;
+    nodes[1].lose_poll = true;
+    nodes[1].keep_prev = true;
+    nodes[1].broken = true;
     nodes[1].prev.replace("0.3.10".into());
     let mut fx = Fx::new(nodes);
     let (cfg, st, clk) = setup("staleprev");
@@ -2119,7 +2209,11 @@ fn a_stale_tentacle_prev_is_refused_not_put_over_the_binary() {
         panic!("{}", r.line())
     };
     assert!(why.contains("RESTORE FAILED (exit 6)"), "{why}");
-    assert_eq!(*fx.nodes[1].now.borrow(), OLD, "the binary was not touched");
+    assert_eq!(
+        *fx.nodes[1].now.borrow(),
+        "0.3.22",
+        "the old file was not put over it"
+    );
     assert!(fx.tickets[0].1.contains("RESTORE FAILED"));
     // and an install that did get past the copy is rolled back, guarded by the version
     let mut nodes = fleet();
@@ -2242,12 +2336,12 @@ fn a_failed_nixos_rollback_is_ticketed_and_the_pin_is_restored_either_way() {
     let rb = fx
         .cmds("Falcon")
         .into_iter()
-        .find(|c| c.contains("switch --rollback"))
+        .find(|c| c.contains("--switch-generation"))
         .unwrap()
         .to_owned();
     assert!(!rb.contains("set -e"));
     assert!(
-        rb.find("switch --rollback").unwrap() < rb.find("checkout -- tentacle-pin.json").unwrap()
+        rb.find("--switch-generation").unwrap() < rb.find("checkout -- tentacle-pin.json").unwrap()
     );
 }
 
@@ -3095,7 +3189,7 @@ fn a_mac_build_that_fails_only_its_own_checks_stops_only_the_macs() {
 
 #[test]
 fn kora_not_answering_does_not_turn_uninstalled_devices_into_unreachable() {
-    // heard long ago is not "heard": an old heartbeat does not count either
+    // heard long ago is still "had a Tentacle": broken, not "not installed"
     let mut odd = Node::new("DV-4", "ODD", "linux", "aarch64", None);
     odd.hb_tentacle = "0.3.2";
     odd.hb_age_s = 3 * 24 * 3600;
@@ -3106,7 +3200,7 @@ fn kora_not_answering_does_not_turn_uninstalled_devices_into_unreachable() {
     let (cfg, st, clk) = setup("hb-old");
     let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(
-        matches!(out(&r, "ODD"), Outcome::Skipped(_)),
+        matches!(out(&r, "ODD"), Outcome::Waiting(w) if w.starts_with("broken:")),
         "{}",
         r.line()
     );
@@ -3548,7 +3642,9 @@ fn a_run_where_everything_is_current_or_off_writes_no_window() {
 fn an_ha_app_with_nothing_to_update_writes_no_window() {
     let mut fx = ha_no_app_update("0.3.22");
     let (cfg, st, clk) = setup("windows-ha-current");
-    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let mut gh = Gh::good();
+    gh.app_ver = "0.1.7";
+    let r = run_once(&cfg, &mut fx, &gh, &clk, &st);
     assert_eq!(out(&r, "HA"), Outcome::Current, "{}", r.line());
     assert!(said(&fx, "DV-9").is_empty(), "{:?}", fx.windows);
 }
@@ -3836,7 +3932,7 @@ fn a_nixos_rollback_ends_the_window_only_when_its_result_is_known() {
         ]);
         if lost {
             // the connection goes away as the rollback starts
-            fx.cut = Some(("switch --rollback", false));
+            fx.cut = Some(("--switch-generation", false));
         }
         let (cfg, st, clk) = setup(&format!("windows-nix-rollback-{lost}"));
         let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
@@ -4049,4 +4145,768 @@ fn a_hold_file_that_cannot_be_looked_for_holds_the_macs() {
     std::fs::write(&dir, "synthetic").unwrap();
     assert_eq!(st.mac_hold().as_deref(), Some("standing hold (hold-mac)"));
     assert!(st.mac_device_hold("DV-9").is_some());
+}
+
+// ---------- FT-1596: a lost poll is not a failed install ----------
+
+fn nothing_halted(st: &State) {
+    assert!(st.halted(v(22)).is_none(), "no halt file");
+}
+
+#[test]
+fn an_install_whose_result_was_lost_is_judged_by_the_device() {
+    let mut nodes = fleet();
+    nodes[1].lose_poll = true; // ARCADE
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("lost-poll");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "ARCADE"),
+        Outcome::Updated(OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!rolled_back(&fx, "ARCADE"));
+    assert!(!r.halted && fx.tickets.is_empty());
+    nothing_halted(&st);
+    assert!(st.pending("DV-1").is_none());
+    assert!(matches!(out(&r, "NUC"), Outcome::Updated(_)));
+}
+
+#[test]
+fn an_install_still_running_after_a_lost_connection_is_left_to_finish() {
+    let mut nodes = fleet();
+    nodes[1].lose_poll = true;
+    nodes[1].install_busy = true;
+    nodes[1].broken = true; // nothing is judged while it runs
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("still-running");
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(!r.halted, "{}", r.line());
+        assert!(!rolled_back(&fx, "ARCADE"));
+        assert!(st.pending("DV-1").is_some(), "the record is kept");
+    }
+    nothing_halted(&st);
+    fx.nodes[1].install_busy = false;
+    fx.nodes[1].broken = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(out(&r, "ARCADE"), Outcome::Current, "{}", r.line());
+    assert!(st.pending("DV-1").is_none());
+}
+
+#[test]
+fn a_lost_connection_that_changed_nothing_is_waiting() {
+    let mut nodes = fleet();
+    nodes[1].break_conn = true;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("lost-nothing");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Waiting(w) if w.contains("nothing was changed")),
+        "{}",
+        r.line()
+    );
+    assert!(!rolled_back(&fx, "ARCADE") && !r.halted);
+    assert!(st.pending("DV-1").is_none());
+}
+
+// ---------- FT-1597: NixOS goes back only to the generation it left ----------
+
+fn nix_fleet(f: impl FnOnce(&mut Node)) -> Fx {
+    let mut falcon = Node::new("DV-14", "Falcon", "nixos", "x86_64", Some(OLD));
+    f(&mut falcon);
+    Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        falcon,
+    ])
+}
+
+#[test]
+fn a_switch_that_made_no_generation_rolls_nothing_back() {
+    let mut fx = nix_fleet(|n| n.switch_lost = Some(false));
+    let (cfg, st, clk) = setup("nix-nogen");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("nothing was changed")),
+        "{}",
+        r.line()
+    );
+    assert!(!r.halted && st.pending("DV-14").is_none());
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+    assert!(!fx.touched("Falcon", "--rollback"));
+    assert!(fx.touched("Falcon", "checkout -- tentacle-pin.json"));
+}
+
+#[test]
+fn a_switch_whose_result_was_lost_but_is_healthy_is_updated() {
+    let mut fx = nix_fleet(|n| n.switch_lost = Some(true));
+    let (cfg, st, clk) = setup("nix-lost-ok");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "Falcon"),
+        Outcome::Updated(OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+    assert!(fx.touched("Falcon", "commit -q"));
+}
+
+// ---------- FT-1599: a removed device blocks nobody ----------
+
+#[test]
+fn a_device_removed_mid_install_is_parked_with_one_ticket() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("removed");
+    st.set_pending(
+        "DV-99",
+        &flynnos_mcp::fleet::state::Pending {
+            target: v(22),
+            prev: v(21),
+            pikvm: false,
+            mac: false,
+            generation: None,
+            made: None,
+        },
+    )
+    .unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    for n in ["ARCADE", "NUC", "KVM", "SAW"] {
+        assert!(matches!(out(&r, n), Outcome::Updated(_)), "{n}");
+    }
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].1.contains("DV-99"));
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert_eq!(fx.tickets.len(), 1, "one ticket only");
+    assert_eq!(st.parked_devices(), ["DV-99"]);
+    // listed again: it is checked like any half-done install
+    fx.nodes
+        .push(Node::new("DV-99", "BACK", "linux", "x86_64", Some(OLD)));
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.refused, None, "{}", r.line());
+    assert!(fx.touched("BACK", "echo \"active="));
+    assert!(st.parked_devices().is_empty() && st.pending("DV-99").is_none());
+}
+
+// ---------- FT-1600 and FT-1601 ----------
+
+#[test]
+fn a_cut_backup_list_is_an_error_not_a_missing_backup() {
+    let mut fx = with_ha();
+    fx.nodes[1].cut_list = true;
+    let (cfg, st, clk) = setup("cut-list");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "HA"), Outcome::Unreachable(w) if w.contains("cut short")),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("HA", "ha backups new"));
+    assert!(!fx.touched("HA", "ha addons update"));
+}
+
+#[test]
+fn the_options_are_never_part_of_a_command() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("options-stay");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    let post: Vec<&str> = fx
+        .cmds("HA")
+        .into_iter()
+        .filter(|c| c.contains("/options"))
+        .collect();
+    assert_eq!(post.len(), 1);
+    assert!(post[0].contains("--data-binary @-") && !post[0].contains("<<"));
+}
+
+// ---------- FT-1604: a failed download halts nothing ----------
+
+#[test]
+fn a_download_that_fails_on_one_device_waits_and_halts_nothing() {
+    let mut nodes = fleet();
+    nodes[0].install_exit = 75; // NUC
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("download");
+    for run in 1..=4 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "NUC"), Outcome::Waiting(_)),
+            "{}",
+            r.line()
+        );
+        assert!(!r.halted && r.failed() == 0);
+        assert!(matches!(
+            out(&r, "KVM"),
+            Outcome::Updated(_) | Outcome::Current
+        ));
+        assert_eq!(fx.tickets.len(), usize::from(run >= 3), "run {run}");
+    }
+    nothing_halted(&st);
+    assert!(!rolled_back(&fx, "NUC"));
+    assert!(st.pending("DV-5").is_none());
+}
+
+#[test]
+fn a_hash_mismatch_on_one_device_still_halts() {
+    let mut nodes = fleet();
+    nodes[0].install_exit = 3;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("hash");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "NUC"), Outcome::Failed(_)), "{}", r.line());
+    assert!(r.halted && st.halted(v(22)).is_some());
+}
+
+// ---------- FT-1612: an idle run sends nothing ----------
+
+#[test]
+fn devices_kora_hears_on_the_release_are_not_contacted() {
+    let nodes = fleet();
+    for n in &nodes {
+        n.now.replace("0.3.22".into());
+    }
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("idle");
+    // the first run looks once, to learn what each device is
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.done(), 4, "{}", r.line());
+    assert!(fx.log.is_empty(), "{:?}", fx.log);
+    // a stale heartbeat, or another version, leads to a real look: one probe
+    fx.nodes[0].hb_age_s = 3600;
+    fx.nodes[2].hb_tentacle = "0.3.21";
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.cmds("NUC").len(), 1, "{}", r.line());
+    assert_eq!(fx.cmds("KVM").len(), 1);
+    assert!(fx.cmds("ARCADE").is_empty() && fx.cmds("SAW").is_empty());
+    assert!(matches!(out(&r, "NUC"), Outcome::Unreachable(_)));
+}
+
+// ---------- FT-1581: behind devices are seen ----------
+
+#[test]
+fn a_device_behind_for_days_is_listed_and_ticketed_once() {
+    let mut nodes = fleet();
+    nodes[2].off = true; // KVM
+    nodes[2].hb_age_s = 100_000;
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("behind");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.behind.len(), 1, "{}", r.line());
+    assert_eq!((r.behind[0].days, r.behind[0].state), (0, "off"));
+    assert!(fx.tickets.is_empty());
+    later(&clk, 8 * 24);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        r.line().contains("behind: KVM on 0.3.21 for 8d (off)"),
+        "{}",
+        r.line()
+    );
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].1.contains("off or away"));
+    later(&clk, 30 * 24);
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.tickets.len(), 1, "once per release line");
+    // back and updated: no longer behind
+    fx.nodes[2].off = false;
+    fx.nodes[2].hb_age_s = 0;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(r.behind.is_empty(), "{}", r.line());
+}
+
+#[test]
+fn a_held_mac_is_listed_behind_without_a_ticket() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("behind-held");
+    std::fs::write(state_file("behind-held", "hold-mac-DV-7"), "synthetic").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    later(&clk, 30 * 24);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.behind[0].state, "held", "{}", r.line());
+    assert!(fx.tickets.is_empty());
+}
+
+#[test]
+fn a_device_that_had_a_version_and_now_has_none_is_broken() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("broken-binary");
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    fx.nodes[0].now.replace(String::new());
+    fx.nodes[0].hb_age_s = 100_000;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "NUC"), Outcome::Waiting(w) if w.starts_with("broken:")),
+        "{}",
+        r.line()
+    );
+    assert_eq!(r.behind[0].state, "broken");
+}
+
+// ---------- review of #983 ----------
+
+#[test]
+fn a_switch_still_running_waits_and_is_settled_later() {
+    let mut fx = nix_fleet(|n| {
+        n.switch_lost = Some(true);
+        n.install_busy = true;
+    });
+    let (cfg, st, clk) = setup("nix-busy");
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("still running")),
+            "{}",
+            r.line()
+        );
+        assert!(!r.halted && r.refused.is_none() && fx.tickets.is_empty());
+        assert!(!fx.touched("Falcon", "--switch-generation"));
+        assert_eq!(st.pending("DV-14").and_then(|p| p.generation), Some(41));
+    }
+    nothing_halted(&st);
+    fx.nodes[1].install_busy = false;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "Falcon"),
+        Outcome::Updated(OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(fx.touched("Falcon", "commit -q"));
+    assert!(st.pending("DV-14").is_none());
+}
+
+#[test]
+fn a_laptop_that_sleeps_during_the_switch_halts_nothing_and_holds_nobody() {
+    let mut falcon = Node::new("DV-14", "Falcon", "nixos", "x86_64", Some(OLD));
+    falcon.switch_sleeps = true;
+    let mut fx = Fx::new(vec![
+        Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+        falcon,
+        Node::new("DV-15", "SAW", "linux", "aarch64", Some(OLD)),
+    ]);
+    let (cfg, st, clk) = setup("nix-sleep");
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "Falcon"), Outcome::Waiting(_)),
+            "{}",
+            r.line()
+        );
+        assert!(
+            matches!(out(&r, "SAW"), Outcome::Updated(_) | Outcome::Current),
+            "{}",
+            r.line()
+        );
+        assert!(!r.halted && r.refused.is_none() && fx.tickets.is_empty());
+    }
+    nothing_halted(&st);
+    // it wakes and the new release is not healthy: back to exactly 41
+    fx.nodes[1].asleep.replace(false);
+    fx.nodes[1].broken = true;
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        fx.touched("Falcon", "--switch-generation 41 "),
+        "{}",
+        r.line()
+    );
+    assert!(st.halted(v(22)).is_some() && st.pending("DV-14").is_none());
+}
+
+#[test]
+fn kora_unreadable_after_an_install_puts_nothing_back() {
+    for (tag, kind, name, id) in [
+        ("blind-linux", "linux", "NUC", "DV-5"),
+        ("blind-nix", "nixos", "Falcon", "DV-14"),
+        ("blind-mac", "mac", "MAC", "DV-7"),
+    ] {
+        let old = if kind == "mac" { MAC_OLD } else { OLD };
+        let arch = if kind == "mac" { "arm64" } else { "x86_64" };
+        let mut node = Node::new(id, name, kind, arch, Some(old));
+        node.kora_down_on_new = true;
+        let mut fx = Fx::new(vec![
+            Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
+            node,
+        ]);
+        let (cfg, st, clk) = setup(tag);
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, name), Outcome::Waiting(w) if w.contains("not known")),
+            "{tag}: {}",
+            r.line()
+        );
+        assert!(!r.halted && fx.tickets.is_empty(), "{tag}");
+        assert!(!fx.touched(name, "--switch-generation"), "{tag}");
+        assert!(!rolled_back(&fx, name), "{tag}");
+        assert!(st.pending(id).is_some(), "{tag}: the record is kept");
+        fx.nodes[1].kora_down_on_new = false;
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, name), Outcome::Current | Outcome::Updated(_)),
+            "{tag}: {}",
+            r.line()
+        );
+        assert!(st.pending(id).is_none(), "{tag}");
+    }
+}
+
+#[test]
+fn a_ticket_that_could_not_be_filed_is_filed_later_and_once() {
+    let mut nodes = fleet();
+    nodes[0].install_exit = 75; // NUC
+    let mut fx = Fx::new(nodes);
+    fx.file_fails = 1;
+    let (cfg, st, clk) = setup("ticket-later");
+    for (run, filed) in [(1, 0), (2, 0), (3, 0), (4, 1), (5, 1)] {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(fx.tickets.len(), filed, "run {run}");
+    }
+}
+
+#[test]
+fn a_later_problem_in_the_same_release_line_gets_its_own_ticket() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("second-episode");
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let break_it = |fx: &mut Fx| {
+        fx.nodes[0].now.replace(String::new());
+        fx.nodes[0].hb_age_s = 100_000;
+    };
+    for episode in 1..=2 {
+        break_it(&mut fx);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        later(&clk, 8 * 24);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(distinct_ticket_keys(&fx), episode, "{:?}", fx.tickets);
+        fx.nodes[0].now.replace("0.3.22".into());
+        fx.nodes[0].hb_age_s = 0;
+        later(&clk, 25);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+}
+
+#[test]
+fn a_device_that_is_often_off_gets_one_ticket_per_release_line() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("often-off");
+    for _ in 0..2 {
+        fx.nodes[2].off = true;
+        fx.nodes[2].hb_age_s = 100_000;
+        fx.nodes[2].now.replace(OLD.into());
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        later(&clk, 8 * 24);
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        fx.nodes[2].off = false;
+        fx.nodes[2].hb_age_s = 0;
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    }
+    assert_eq!(fx.tickets.len(), 1, "{:?}", fx.tickets);
+}
+
+#[test]
+fn a_halted_run_still_says_who_is_behind() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("halted-behind");
+    st.halt(v(22), "synthetic").unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(r.refused.is_some() && r.behind.len() == 4, "{:?}", r.behind);
+    assert_eq!(fx.statuses.len(), 1);
+    assert!(fx.log.is_empty(), "no device was contacted");
+    later(&clk, 8 * 24);
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(fx.tickets.len(), 4);
+}
+
+#[test]
+fn a_taken_lock_is_busy_and_a_full_disk_is_that_devices_fault() {
+    let mut nodes = fleet();
+    nodes[0].install_exit = 77; // NUC
+    nodes[3].install_exit = 76; // SAW
+    let mut fx = Fx::new(nodes);
+    let (cfg, st, clk) = setup("busy-disk");
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "NUC"), Outcome::Waiting(w) if w.starts_with("busy:")),
+            "{}",
+            r.line()
+        );
+        assert!(
+            matches!(out(&r, "SAW"), Outcome::Waiting(_)),
+            "{}",
+            r.line()
+        );
+        assert!(!r.halted && r.failed() == 0);
+        assert!(matches!(
+            out(&r, "KVM"),
+            Outcome::Updated(_) | Outcome::Current
+        ));
+    }
+    assert_eq!(fx.tickets.len(), 1);
+    assert!(fx.tickets[0].1.contains("disk is probably full"));
+    nothing_halted(&st);
+    assert!(st.pending("DV-5").is_none() && st.pending("DV-15").is_none());
+}
+
+#[test]
+fn a_build_error_after_a_retry_warning_fails_at_once() {
+    let mut fx = nix_fleet(|n| {
+        n.build_fails = true;
+        n.build_stderr = "warning: unable to download 'x': Could not resolve host; retrying\nerror: builder for 'y.drv' failed with exit code 1";
+    });
+    let (cfg, st, clk) = setup("nix-retry-warning");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert!(st.halted(v(22)).is_some());
+}
+
+#[test]
+fn an_app_behind_its_pair_is_not_current() {
+    // the store offers nothing, but the release pairs with a newer app
+    let mut fx = with_ha();
+    fx.nodes[1].ha_latest = "0.1.7";
+    fx.nodes[1].hb_tentacle = "0.3.22";
+    let (cfg, st, clk) = setup("app-behind");
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            matches!(out(&r, "HA"), Outcome::Waiting(w) if w.starts_with("the app is at 0.1.7")),
+            "{}",
+            r.line()
+        );
+    }
+}
+
+#[test]
+fn the_heartbeat_shortcut_for_the_app_lasts_a_day() {
+    let mut fx = with_ha();
+    let (cfg, st, clk) = setup("app-shortcut");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(matches!(out(&r, "HA"), Outcome::Updated(_)), "{}", r.line());
+    // the app's Tentacle is heard on the release
+    fx.nodes[1].hb_tentacle = "0.3.22";
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(out(&r, "HA"), Outcome::Current, "{}", r.line());
+    assert!(fx.cmds("HA").is_empty());
+    later(&clk, 25);
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        !fx.cmds("HA").is_empty(),
+        "a day later it is looked at again"
+    );
+}
+
+// ---------- second review of #983 ----------
+
+/// An open NixOS record for `target`: switched from generation 41.
+fn open_switch(st: &State, target: u32, made: Option<u64>) {
+    st.set_pending(
+        "DV-14",
+        &flynnos_mcp::fleet::state::Pending {
+            target: v(target),
+            prev: v(20),
+            pikvm: false,
+            mac: false,
+            generation: Some(41),
+            made,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_bad_old_release_settled_late_does_not_halt_the_new_one() {
+    let mut fx = nix_fleet(|n| {
+        // generation 42 runs, unhealthy, from a switch to an older release
+        *n.generation.borrow_mut() = 42;
+    });
+    let (cfg, st, clk) = setup("old-release");
+    st.set_pending(
+        "DV-14",
+        &flynnos_mcp::fleet::state::Pending {
+            target: v(19),
+            prev: v(18),
+            pikvm: false,
+            mac: false,
+            generation: Some(41),
+            made: Some(42),
+        },
+    )
+    .unwrap();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Failed(_)),
+        "{}",
+        r.line()
+    );
+    assert!(fx.touched("Falcon", "--switch-generation 41 "));
+    assert!(st.halted(v(19)).is_some(), "the old one is halted");
+    assert!(st.halted(v(22)).is_none() && !r.halted, "{}", r.line());
+    assert!(
+        matches!(out(&r, "ARCADE"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+}
+
+#[test]
+fn a_rebuild_made_by_hand_is_never_undone() {
+    let mut fx = nix_fleet(|n| *n.generation.borrow_mut() = 45);
+    let (cfg, st, clk) = setup("by-hand");
+    open_switch(&st, 22, Some(42));
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("not made by the updater")),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+    assert!(!fx.touched("Falcon", "checkout --"));
+    assert!(st.pending("DV-14").is_none() && st.halted(v(22)).is_none());
+    assert_eq!(fx.tickets.len(), 1);
+}
+
+#[test]
+fn a_switch_that_never_landed_waits_and_halts_nothing() {
+    // still on generation 41, with the old version and the service down
+    let mut fx = nix_fleet(|n| n.now.replace(String::new()).clear());
+    let (cfg, st, clk) = setup("never-landed");
+    open_switch(&st, 22, None);
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Waiting(w) if w.contains("did not take")),
+        "{}",
+        r.line()
+    );
+    assert!(!r.halted && st.halted(v(22)).is_none());
+    assert!(st.pending("DV-14").is_none());
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+}
+
+#[test]
+fn a_switch_that_never_ends_is_ticketed_once_and_stays_behind() {
+    let mut fx = nix_fleet(|n| {
+        n.switch_lost = Some(true);
+        n.install_busy = true;
+    });
+    let (cfg, st, clk) = setup("never-ends");
+    for (run, filed) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(fx.tickets.len(), filed, "run {run}: {}", r.line());
+        // the new version is heard, but the record is open
+        assert!(r.behind.iter().any(|b| b.name == "Falcon"), "{}", r.line());
+    }
+}
+
+#[test]
+fn a_switch_that_errors_without_a_new_generation_fails_and_halts() {
+    let mut fx = nix_fleet(|n| n.switch_errors = true);
+    let (cfg, st, clk) = setup("switch-errors");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "Falcon"), Outcome::Failed(w) if w.contains("nothing was rolled back")),
+        "{}",
+        r.line()
+    );
+    assert!(r.halted && st.halted(v(22)).is_some());
+    assert!(!fx.touched("Falcon", "--switch-generation"));
+}
+
+#[test]
+fn a_mac_whose_result_was_lost_but_is_healthy_is_not_restored() {
+    let mut fx = with_mac(|m| m.lose_poll = true);
+    let (cfg, st, clk) = setup("mac-lost-ok");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!fx.touched("MAC", "kickstart -k"));
+    assert!(st.pending("DV-7").is_none() && st.halted_mac(v(22)).is_none());
+}
+
+#[test]
+fn a_mac_left_half_done_is_settled_after_a_restart() {
+    for (tag, kora_down) in [("mac-settle", false), ("mac-settle-blind", true)] {
+        let mut fx = with_mac(|m| {
+            m.now.replace("0.3.22".into());
+            m.kora_down_on_new = kora_down;
+        });
+        let (cfg, st, clk) = setup(tag);
+        st.set_pending(
+            "DV-7",
+            &flynnos_mcp::fleet::state::Pending {
+                target: v(22),
+                prev: v(2),
+                pikvm: false,
+                mac: true,
+                generation: None,
+                made: None,
+            },
+        )
+        .unwrap();
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(
+            st.pending("DV-7").is_some(),
+            kora_down,
+            "{tag}: {}",
+            r.line()
+        );
+        assert_eq!(
+            out(&r, "MAC") == Outcome::Current,
+            !kora_down,
+            "{tag}: {}",
+            r.line()
+        );
+        assert!(!fx.touched("MAC", "kickstart -k"), "{tag}");
+        assert!(st.halted_mac(v(22)).is_none(), "{tag}");
+    }
+}
+
+#[test]
+fn a_held_mac_gets_no_behind_ticket_in_a_halted_run() {
+    let mut fx = with_mac(|_| {});
+    let (cfg, st, clk) = setup("held-halted");
+    std::fs::write(state_file("held-halted", "hold-mac"), "synthetic").unwrap();
+    // one normal run, then the release is halted
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    st.halt(v(22), "synthetic").unwrap();
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(
+            r.behind
+                .iter()
+                .any(|b| b.name == "MAC" && b.state == "held"),
+            "{:?}",
+            r.behind
+        );
+        later(&clk, 8 * 24);
+    }
+    assert!(
+        !fx.tickets.iter().any(|t| t.1.contains("MAC")),
+        "{:?}",
+        fx.tickets
+    );
+}
+
+#[test]
+fn a_mac_download_ticket_that_failed_to_file_is_filed_later() {
+    let mut fx = with_mac(|m| m.install_exit = 22);
+    fx.file_fails = 1;
+    let (cfg, st, clk) = setup("mac-ticket-later");
+    for (run, filed) in [(1, 0), (2, 0), (3, 0), (4, 1), (5, 1)] {
+        run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert_eq!(fx.tickets.len(), filed, "run {run}");
+    }
 }

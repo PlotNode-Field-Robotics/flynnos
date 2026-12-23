@@ -37,6 +37,7 @@
 use super::release::Version;
 use super::rollout::{
     Ctx, Dev, Outcome, RunErr, already, announce, check_health_for, clean, run, ticket_failure,
+    ticket_once,
 };
 use super::script::{self, Kind};
 use super::state::Pending;
@@ -374,6 +375,15 @@ fn fire_at(cx: &mut Ctx, d: &Dev, code: i32, at: u32) -> bool {
     !cx.cfg.dry_run && cx.state.repeat_bump(&d.id, cx.v.version, code) == at
 }
 
+/// Like [`fire_at`], for a ticket that is tried from the `at`th time until it
+/// is filed. Forgotten with the counters after a good install.
+fn fire_from(cx: &mut Ctx, d: &Dev, code: i32, at: u32, key: &str, subject: &str, body: &str) {
+    if !cx.cfg.dry_run && cx.state.repeat_bump(&d.id, cx.v.version, code) >= at {
+        let told = format!("mac-{}-{}-{code}", d.id, cx.v.version);
+        ticket_once(cx, &told, key, subject, body);
+    }
+}
+
 fn file_hand_ticket(cx: &mut Ctx, d: &Dev, have: Version, why: &str) {
     if !fire_at(cx, d, EXIT_NO_RIGHT, 1) {
         return;
@@ -459,9 +469,19 @@ pub(super) fn settle(
         cx.state.clear_pending(&d.id);
         // a download that keeps being refused (HTTP error, certificate) will
         // not mend itself: one ticket after three runs. Network drops never.
-        if let Some(c @ (22 | 60)) = code
-            && fire_at(cx, d, c, 3)
-        {
+        if code == Some(23) {
+            let key = format!("tentacle-update-disk-{}-{}", cx.v.version, d.id);
+            let subject = clean(
+                &format!("{}: no room to download Tentacle {}", d.name, cx.v.version),
+                80,
+            );
+            let body = format!(
+                "tentacle-fleet could not write the download of {} on {} (curl exit 23): the disk is probably full. Nothing was changed; the other devices are updated. Parent: {}.",
+                cx.v.version, d.name, cx.cfg.epic
+            );
+            fire_from(cx, d, 23, 1, &key, &subject, &body);
+        }
+        if let Some(c @ (22 | 60)) = code {
             let key = format!("tentacle-update-stuck-{}-{}-{c}", cx.v.version, d.id);
             let subject = clean(
                 &format!(
@@ -481,12 +501,24 @@ pub(super) fn settle(
                 },
                 cx.cfg.epic
             );
-            let _ = cx.flynn.file_ticket(&key, &subject, &body);
+            fire_from(cx, d, c, 3, &key, &subject, &body);
         }
         return Outcome::Waiting(format!(
             "the install did not go through ({}); the old Tentacle {have} is still running and nothing was changed; tried again next run",
             clean(why, 160)
         ));
+    }
+    // the connection was lost and the new one runs: judge it by its health
+    if code.is_none() && hl.active && hl.version == Some(cx.v.version) {
+        match check_health_for(cx, d, cx.v.version, None, false) {
+            Ok(()) => {
+                cx.unsure = false;
+                cx.state.clear_pending(&d.id);
+                return Outcome::Updated(have.to_string());
+            }
+            Err(e) if cx.blind => return super::rollout::result_unknown(cx, &e),
+            Err(_) => {}
+        }
     }
     let note = restore(cx, d, have);
     let why = clean(why, 200);
@@ -502,6 +534,10 @@ pub(super) fn settle(
 
 pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     cx.mac = true;
+    if !cx.cfg.dry_run {
+        // noted before the holds: a held Mac is never looked at further
+        cx.state.note_kind(&d.id, "mac");
+    }
     // the hold on all Macs, then the one on this Mac (FT-1380): each stops
     // every version (FT-1446) and only a hand removes it. All-Macs is read
     // first: a hand-over creates the per-Mac file before it removes
@@ -598,6 +634,8 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             prev: have,
             pikvm: false,
             mac: true,
+            generation: None,
+            made: None,
         },
     ) {
         return Outcome::Unreachable(format!("cannot record the install start: {e}"));
@@ -686,7 +724,12 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     };
     let why = match why {
         Some(w) => Some(w),
-        None => super::rollout::check_health(cx, d, Some(started), false).err(),
+        None => match super::rollout::check_health(cx, d, Some(started), false) {
+            Ok(()) => None,
+            // Kora or the Mac could not be asked: that says nothing about it
+            Err(e) if cx.blind => return super::rollout::result_unknown(cx, &e),
+            Err(e) => Some(e),
+        },
     };
     let Some(why) = why else {
         cx.state.clear_pending(&d.id);

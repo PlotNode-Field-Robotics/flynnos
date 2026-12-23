@@ -196,8 +196,9 @@ The list stays on his Mac. This repository only ever sees salted hashes of it.
   committer and tagger name and email, file name and file content (all history,
   text files up to 5 MiB, UTF-16 with a byte order mark too) and the text of pull
   requests, issues, comments, review bodies and releases, and prints nothing about
-  what matched. The repository's own commit email is not a finding (nor the name
-  beside it); GitHub's, Claude's and bots' noreply addresses are not either.
+  what matched. The repository's own commit email is not a finding, nor is the
+  commit name beside it (any other name there is read); GitHub's, Claude's and
+  bots' noreply addresses are not either.
 
 **How matching works.** Text and entries are split into words (letters and
 digits), lowercased, and compared as `SHA-256(salt, words joined by a space)`.
@@ -214,8 +215,10 @@ applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 ent
   each form you care about as its own line), zero-width characters and homoglyphs,
   other encodings (base64, URL-encoding, hex), and hyphenation across a line.
 - Files it cannot read as text: binaries, PDF, zip, images and their EXIF data,
-  UTF-16 files without a byte order mark, anything over 5 MiB (all skipped and
-  counted in the report).
+  UTF-32, UTF-16 files without a byte order mark, anything over 5 MiB. Binaries
+  and oversized files are skipped and counted: the scan status is then `partial`,
+  not `clean`, and the run log says how many (the counts depend on the repository
+  alone). This does not fail the run.
 - Places it does not look: paths that contain a newline, release file names and
   contents.
 - GitHub text it does not fetch: commit comments, draft releases, the wiki, discussions,
@@ -224,7 +227,7 @@ applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 ent
 
 **Where results go.** This repository is public, so anything public that depends
 on what matched leaks something. Nothing public does: no issue, no comment, no
-count, no artifact, no job output and no step summary. The places (file and line,
+count of matches, no artifact, no job output and no step summary. The places (file and line,
 commit, pull request or issue number; never the text; file names are escaped,
 including bidi and zero-width characters, and a name that itself matches is
 withheld) go to one open issue in the private repo
