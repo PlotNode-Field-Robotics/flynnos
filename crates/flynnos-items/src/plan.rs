@@ -4431,9 +4431,9 @@ impl<'a> Sim<'a> {
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
-        // FT-798: a common status word becomes the kind's own
+        // FT-798, FT-1642: common words become the kind's own
         let mut fields_in = fields.clone();
-        let mapped = self.status_word(&ks, &mut fields_in);
+        let mapped = self.common_words(&ks, &mut fields_in);
         let fields = &fields_in;
         // the status the caller named, before the kind's defaults fill in
         let given_status = fields
@@ -4702,8 +4702,8 @@ impl<'a> Sim<'a> {
         if let Some(res) = closed_as {
             row["closed"] = json!(res);
         }
-        if let Some(m) = mapped {
-            row["mapped"] = json!([m]);
+        if !mapped.is_empty() {
+            row["mapped"] = json!(mapped);
         }
         self.preview.push(row);
     }
@@ -4871,8 +4871,9 @@ impl<'a> Sim<'a> {
                     );
                     return;
                 }
-                // FT-1593: the short forms create takes, before the type check
                 let mut set = set.clone();
+                let mapped = self.common_words(&ks, &mut set);
+                // FT-1593: the short forms create takes, before the type check
                 crate::schema::canon_refs(&ks, &mut set);
                 let set = &set;
                 let n0 = self.r.problems.len();
@@ -4936,8 +4937,11 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 if self.store_new_fields(path, idx, merged).is_some() {
-                    self.preview
-                        .push(json!({"i": i, "op": "update", "at": path, "id": handle, "changes": changes}));
+                    let mut row = json!({"i": i, "op": "update", "at": path, "id": handle, "changes": changes});
+                    if !mapped.is_empty() {
+                        row["mapped"] = json!(mapped);
+                    }
+                    self.preview.push(row);
                 }
             }
             NewAct::Tag {
@@ -5087,7 +5091,7 @@ impl<'a> Sim<'a> {
                     .cloned()
             {
                 let mut set = set.clone();
-                self.status_word(&ks, &mut set);
+                self.common_words(&ks, &mut set);
                 crate::schema::canon_refs(&ks, &mut set);
                 let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
                 self.r.problems.extend(probs);
@@ -5130,7 +5134,7 @@ impl<'a> Sim<'a> {
                 return;
             }
         }
-        let mapped = self.status_word(&ks, &mut set);
+        let mapped = self.common_words(&ks, &mut set);
         // FT-1593: the short forms create takes, before the type check
         crate::schema::canon_refs(&ks, &mut set);
         let n0 = self.r.problems.len();
@@ -5368,8 +5372,8 @@ impl<'a> Sim<'a> {
                 "status": p.status.as_ref().map(|(a, b)| json!({"from": a, "to": b})),
                 "changes": changes
             }));
-            if let (Some(m), Some(row)) = (&mapped, self.preview.last_mut()) {
-                row["mapped"] = json!([m]);
+            if let (false, Some(row)) = (mapped.is_empty(), self.preview.last_mut()) {
+                row["mapped"] = json!(mapped);
             }
             // FT-1018: the old status stays in extra on purpose; say why
             if let (Some((old_s, _)), Some(row)) = (&p.status, self.preview.last_mut()) {
@@ -5384,25 +5388,48 @@ impl<'a> Sim<'a> {
                 unset: eff_unset,
             });
             let mut row = json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes});
-            if let Some(m) = mapped {
-                row["mapped"] = json!([m]);
+            if !mapped.is_empty() {
+                row["mapped"] = json!(mapped);
             }
             self.preview.push(row);
         }
     }
 
-    /// FT-798: a common status word in `fields` (todo, doing, in_progress,
-    /// done, closed, blocked...) becomes the kind's own word. The note for
-    /// the preview, like "status doing → fixing for a bug".
-    fn status_word(&self, ks: &KindSpec, fields: &mut FieldMap) -> Option<String> {
-        let w = fields.get("status")?.as_str()?.to_owned();
-        let to = self.schema.status_word(ks, &w)?;
-        fields.insert("status".into(), json!(to));
-        Some(format!(
-            "status {w} → {to} for {} {}",
-            a_or_an(&ks.name),
-            ks.name
-        ))
+    /// Common words in `fields` become the kind's own: a status word (todo,
+    /// doing, done, blocked..., FT-798), and `medium` for the priority or
+    /// severity `normal` (FT-1642). Read here, after templates are expanded,
+    /// so every path takes them alike. The notes for the preview, like
+    /// "status doing → fixing for a bug".
+    fn common_words(&self, ks: &KindSpec, fields: &mut FieldMap) -> Vec<String> {
+        let mut notes = Vec::new();
+        let status = fields.get("status").and_then(Value::as_str);
+        if let Some(w) = status.map(str::to_owned)
+            && let Some(to) = self.schema.status_word(ks, &w)
+        {
+            fields.insert("status".into(), json!(to));
+            notes.push(format!(
+                "status {w} → {to} for {} {}",
+                a_or_an(&ks.name),
+                ks.name
+            ));
+        }
+        for name in ["priority", "severity"] {
+            let takes_normal = matches!(
+                ks.field(name).map(|f| &f.ty),
+                Some(FieldType::Enum(v))
+                    if v.iter().any(|x| x == "normal") && !v.iter().any(|x| x == "medium")
+            );
+            if takes_normal
+                && fields
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|w| w.trim().eq_ignore_ascii_case("medium"))
+            {
+                fields.insert(name.into(), json!("normal"));
+                notes.push(format!("{name} medium → normal"));
+            }
+        }
+        notes
     }
 
     /// Work out a kind change: which fields stay, which move to `extra`,

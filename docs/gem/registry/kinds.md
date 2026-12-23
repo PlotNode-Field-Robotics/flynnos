@@ -14,6 +14,7 @@ The list of every kind of record, with the fields each takes and, for tickets, t
 `get {"ids":["@kinds"]}` gives one object with these keys beside `kinds`:
 
 - `prefix` (`FT`), `groups`, `base_fields` (a trailing `*` marks the required one), `resolutions`, `priorities`, `computed` and `lanes`. They describe tickets.
+- `field_types`: the type of each field by name, with its limits, and for a closed list its values (`low|normal|high|critical`). A row's own `field_types` lists only the fields whose type differs for that kind (and its status values, when the row has no `statuses`).
 
 `kinds` holds the rows. The ticket rows come first: `kind`, `type` (always `ticket`), `statuses` (pairs of status and group) and `fields`, the fields beyond the shared ones. The `idea` row also has a `note` on how to capture one. The rows of the other record kinds follow:
 
