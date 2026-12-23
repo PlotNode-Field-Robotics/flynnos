@@ -988,7 +988,11 @@ where
         // parsed and expanded before the lock is taken. Shape problems do not
         // stop the semantic checks on the ops that parsed: one call returns
         // both (FT-350).
-        let early = if plan::needs_view(ops) {
+        // a plan of only comments (FT-1665): the kernel has taken them out,
+        // so there is no item op to parse
+        let early = if comments > 0 && ops.as_array().is_some_and(Vec::is_empty) {
+            Some((Vec::new(), Vec::new()))
+        } else if plan::needs_view(ops) {
             None
         } else {
             Some(plan::parse_ops_partial(&*self.schema, None, ops))

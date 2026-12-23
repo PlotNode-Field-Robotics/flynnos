@@ -1196,20 +1196,21 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
         // only failures count against a source: Claude's traffic shares
         // Anthropic's egress addresses, so a valid token is never refused
         // for what others sent from the same address
-        if let Some(resp) = r.over(|l| &mut l.mcp_fail, &source) {
-            return resp;
+        // over the limit only the log line is skipped: the answer stays 401
+        // with `WWW-Authenticate`, or the client would not refresh (FT-1519)
+        if r.over(|l| &mut l.mcp_fail, &source).is_none() {
+            r.noise(
+                &source,
+                Level::Info,
+                "rs.unauthorized",
+                &[
+                    ("why", "invalid token"),
+                    ("token", secret::short(&secret::hash(&tok))),
+                    ("source", &source),
+                ],
+            );
+            r.count(|l| &mut l.mcp_fail, &source);
         }
-        r.noise(
-            &source,
-            Level::Info,
-            "rs.unauthorized",
-            &[
-                ("why", "invalid token"),
-                ("token", secret::short(&secret::hash(&tok))),
-                ("source", &source),
-            ],
-        );
-        r.count(|l| &mut l.mcp_fail, &source);
         return r.unauthorized(true);
     };
     if who.scopes.is_empty() {

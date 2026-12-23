@@ -40,7 +40,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 
 use super::Poll;
-use crate::util::run_cmd;
+use crate::util::{Edge, run_cmd};
 
 /// `launchctl`.
 pub const LAUNCHCTL: &str = "/bin/launchctl";
@@ -290,6 +290,8 @@ pub struct MacSystem {
     restart_threshold: u64,
     restart_window_ms: i64,
     runs: BTreeMap<String, Runs>,
+    /// Jobs that are not loaded.
+    missing: BTreeMap<String, Edge>,
     last_prefs_ms: Option<i64>,
     last_list_ms: Option<i64>,
     last_waiting_ms: Option<i64>,
@@ -315,6 +317,7 @@ impl MacSystem {
             restart_threshold: restart_threshold.max(1),
             restart_window_ms: i64::try_from(restart_window.as_millis()).unwrap_or(i64::MAX),
             runs: BTreeMap::new(),
+            missing: BTreeMap::new(),
             last_prefs_ms: None,
             last_list_ms: None,
             last_waiting_ms: None,
@@ -333,6 +336,11 @@ impl MacSystem {
         out: &mut Vec<Event>,
     ) {
         let Some(job) = job else {
+            // said when it goes, then once a day while it stays gone
+            let edge = self.missing.entry(label.to_string()).or_default();
+            if !edge.bad(now_ms, DAY_MS) {
+                return;
+            }
             out.push(
                 ev(
                     device,
@@ -347,6 +355,9 @@ impl MacSystem {
             );
             return;
         };
+        if let Some(edge) = self.missing.get_mut(label) {
+            edge.good();
+        }
         let Some(runs) = job.runs else {
             return;
         };

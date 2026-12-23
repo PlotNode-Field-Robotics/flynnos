@@ -356,12 +356,18 @@ fn is_user_manager_routine(e: &Event, msg: &str) -> bool {
 
 /// A line a Home Assistant app container wrote that names itself routine,
 /// whatever stream level Docker gave it (FT-1432): the SSH add-on's accepted
-/// logins and clean disconnects, and s6-overlay's `s6-rc: info:` lines. A
-/// failed or refused login and s6's warnings are other texts.
+/// logins and clean disconnects, and s6-overlay's `s6-rc: info:` lines and
+/// the `info:` lines its start-up programs write under their own path
+/// (`/package/admin/s6-overlay/libexec/preinit: info: ...`). A failed or
+/// refused login and s6's warnings are other texts.
 pub fn ha_line_is_info(identifier: &str, message: &str) -> bool {
     let plain = super::journal::strip_ansi(message);
     let msg = plain.trim_end_matches(TRAILING);
-    if msg.starts_with("s6-rc: info: ") {
+    let s6_info = msg.starts_with("s6-rc: info: ")
+        || msg.split_once(": info: ").is_some_and(|(by, _)| {
+            by.starts_with("/package/admin/s6-overlay") && !by.contains(' ')
+        });
+    if s6_info {
         return HA_CONTAINER_IDENTIFIERS
             .iter()
             .any(|g| matches(g, identifier));
