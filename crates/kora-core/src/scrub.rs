@@ -35,7 +35,9 @@
 //!    user part (`redis://<base64>`, `https://<token>@host`); a plain host
 //!    name and the URL path are kept. In front of an `@`, every segment but
 //!    the last is part of the credential, a plain one too
-//!    (`<base64>/2dvdwp/<base64>@host`, FT-1350);
+//!    (`<base64>/2dvdwp/<base64>@host`, FT-1350). A user part holding a
+//!    character an e-mail address does not (`~ ! = ,`) goes whole
+//!    (FT-1445);
 //! 4. JSON Web Tokens, GitHub tokens, AWS access key ids, Slack tokens and
 //!    `sk-` style API keys, also when glued to a short option
 //!    (`mysql -pAKIA...`) or after `_`; base64 characters glued straight
@@ -63,7 +65,12 @@
 //!    (`v2.1.0`), a path or a plain word (FT-1338). `curl --user name:pass`,
 //!    `-u name:pass` and `--proxy-user name:pass` lose the password when it
 //!    reads as one (a digit with a letter, a symbol, both cases, a random
-//!    token; not `1000:1000` or `www-data:www-data`, FT-1351). A value a rule
+//!    token; not `1000:1000` or `www-data:www-data`, FT-1351). After a
+//!    container command `-u` is a user and a group, so mixed case alone is
+//!    no password there, except for a registry login or a `curl` or `wget`
+//!    that command runs (FT-1389). In such a login (`docker login`, `curl`,
+//!    `wget`) whatever follows `user:` goes, however short, also glued
+//!    (`-uname:pass`). A value a rule
 //!    in this group or in 5 removed, of 12 or more characters, goes from the
 //!    rest of the line too: `"secret":"X"` and then `"header":"X"`, or
 //!    `WebSocket X ... session token X` (FT-1340, FT-1352);
@@ -75,7 +82,10 @@
 //!    `Cookie:` or `Set-Cookie:` value goes whole. A key that is exactly
 //!    `pass` keeps a counter or a status word (`pass=12`, `first pass: ok`)
 //!    (FT-1560);
-//! 7. e-mail addresses;
+//! 7. e-mail addresses (and, after rule 11, any front of a local part left
+//!    over: no part of a long one shows; a random-looking run holding what
+//!    no address has (`$`, `!`, `=`, ...) goes whole, a key name in front
+//!    (`to=`) stays, FT-1445);
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
 //!    addresses (also with leading zeros, `010.000.002.001`), each replaced
@@ -325,6 +335,7 @@ struct Patterns {
     led_value: Regex,
     cookie: Regex,
     flag_value: Regex,
+    login_flag: Regex,
     prose: Regex,
     run: Regex,
     carry_head: Regex,
@@ -337,6 +348,11 @@ struct Patterns {
     bare_userinfo: Regex,
     placeholder: Regex,
     email: Regex,
+    email_front: Regex,
+    email_long: Regex,
+    address_run: Regex,
+    key_prefix: Regex,
+    odd_userinfo: Regex,
     home: Regex,
     ipv6_candidate: Regex,
     ipv4: Regex,
@@ -454,6 +470,10 @@ fn patterns() -> &'static Patterns {
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
+            // `-u name:`, `-uname:`, `--user=name:`: up to the password.
+            login_flag: r(
+                r#"(^|[\s(\[{,;"'`=|])(-[A-Za-z0-9#]{0,12}[uU]|--user|--proxy-user)((?:\\*["'])?[ \t]*,[ \t]*|[ \t]*=[ \t]*|[ \t]*)((?:\\*["'])?)(?:"[^"\n]{0,128}"|'[^'\n]{0,128}'|(?:[^\s:"'=\-/,][^\s:"',]{0,127})?):"#,
+            ),
             // What follows a secret key's bare value when that value is
             // itself a key (`secret=api_key="x"`: the value `api_key=` ends
             // at the quote): an optional separator and a quoted value, the
@@ -504,6 +524,25 @@ fn patterns() -> &'static Patterns {
                 r"\A<(?:secret|private-key|cred|jwt|github-token|aws-key|slack-token|api-key|email|user|mac|ip[46]:(?:\d+|many))>\z",
             ),
             email: r(r"\b[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b"),
+            // What the e-mail and token rules leave of a local part
+            // (FT-1445): text in front of an `<email>`, and what still stands
+            // in front of `@host.domain`, around a token that was cut.
+            email_front: r(r"(?:[A-Za-z0-9._%+\-]|<secret>)*[A-Za-z0-9._%+\-]<email>"),
+            email_long: r(
+                r"((?:[A-Za-z0-9._%+\-]|<secret>)+)(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
+            ),
+            // Everything written against `@host.domain`, whatever it holds.
+            address_run: r(
+                r#"((?:<secret>|[^\s"'`<>@:/\\])+)(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)"#,
+            ),
+            // `to=`, `--from=`: a name in front of a value.
+            key_prefix: r(r"\A-{0,2}[A-Za-z_][A-Za-z0-9_.\-]{0,63}="),
+            // `scheme://<userinfo>@host.domain`, whatever the user part
+            // holds; judged in code (only what the e-mail rule cannot take
+            // whole).
+            odd_userinfo: r(
+                r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([^\s/?#@:"'<>\\]{1,1024})@([A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+)"#,
+            ),
             home: r(r"(/home/|/Users/|/var/home/|[A-Za-z]:\\Users\\)([^/\\\s:]+)"),
             // Groups of up to four hex digits joined by colons, optionally
             // ending in a dotted quad (`::ffff:192.0.2.1`) and a zone.
@@ -1024,6 +1063,13 @@ impl Scrubber {
         self.pem.is_some()
     }
 
+    /// Is any writer's private key block open, or was one forgotten a short
+    /// while ago? A caller that only asks the scrubber about key lines uses
+    /// this to know when to ask.
+    pub fn any_private_key_open(&self) -> bool {
+        self.pem.is_some() || self.lost > 0 || self.streams.values().any(|(_, s)| s.pem.is_some())
+    }
+
     /// Scrub raw bytes (they may be invalid UTF-8, huge, or full of escapes).
     pub fn scrub_bytes(&mut self, input: &[u8]) -> Scrubbed {
         let cap = self.config.max_bytes.min(input.len());
@@ -1328,6 +1374,25 @@ impl Scrubber {
             let host = s.get(pass.end() + 1..m.end()).unwrap_or("");
             Scan::Replace(format!("{}<cred>@{host}", lead.as_str()))
         });
+        // A user part with a character the e-mail rule does not know
+        // (`~`, `!`, `=`, `,`): that rule would take its end and leave the
+        // front, and a token rule its front and leave the end (FT-1445).
+        s = scan(&p.odd_userinfo, &s, |c| {
+            let (Some(m), Some(scheme), Some(user), Some(host)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            let email_takes_it = user
+                .as_str()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b));
+            if email_takes_it {
+                return Scan::Resume(m.start() + 1);
+            }
+            n += 1;
+            Scan::Replace(format!("{}<secret>@{}", scheme.as_str(), host.as_str()))
+        });
         // A credential-like token straight after `scheme://`, in the
         // host or user part (`redis://<base64>`, `https://<token>@host`).
         s = scan(&p.url_run, &s, |c| {
@@ -1502,86 +1567,7 @@ impl Scrubber {
 
         // 6. secret key = value pairs (keep the key), then `--flag value`.
         let mut n = 0u32;
-        s = scan(&p.key_value, &s, |c| {
-            let (Some(m), Some(key), Some(sep), Some(val)) =
-                (c.get(0), c.get(1), c.get(2), c.get(3))
-            else {
-                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
-            };
-            // `credentials: --password x`: the value of the key is a flag
-            // that takes a secret, and the flag rule below cuts what it
-            // takes; cutting the flag here would leave the secret behind.
-            // The flag rule needs a space in front of the flag and a closed
-            // quote, so two shapes are cut here: `credentials:--password x`
-            // (glued) and `credentials: --password "x` (an opening quote
-            // never closed), to the end of the value or of the token
-            // (FT-1230).
-            if let Some(vs) = flag_takes_secret(&s, val.as_str(), val.end()) {
-                let glued = !sep.as_str().ends_with([' ', '\t']);
-                if let Some((text, end)) = cut_flag_value(&s, vs, glued)
-                    && !is_placeholder(unquote(&s[vs..end]))
-                {
-                    n += 1;
-                    return Scan::ReplaceTo(
-                        format!(
-                            "{}{}{}{}{text}",
-                            key.as_str(),
-                            sep.as_str(),
-                            val.as_str(),
-                            &s[val.end()..vs]
-                        ),
-                        end,
-                    );
-                }
-                return Scan::Resume(val.start());
-            }
-            // `--token-value=x`: a long flag is judged like a flag.
-            let flag_key = s[..key.start()].ends_with("--");
-            let secret = secret_name(key.as_str())
-                || (flag_key && flag_secret(key.as_str()))
-                || env_key_value(key.as_str(), val.as_str());
-            if !secret || is_placeholder(unquote(val.as_str())) {
-                return Scan::Resume(resume_after(&s, m.start(), m.end(), val));
-            }
-            n += 1;
-            // `token='abc = x`: a quote that is never closed takes the rest
-            // of the line. What follows is part of the secret, never the
-            // name of the next pair (FT-1292).
-            remember(&mut seen, unquote(val.as_str()));
-            // For the last pass: a copy without the punctuation that came
-            // with it.
-            let bare = unquote(val.as_str());
-            let trimmed = bare.trim_end_matches(PUNCT);
-            if trimmed.len() < bare.len() {
-                remember(&mut extra, trimmed);
-            }
-            if let Some(end) = unclosed_quote_end(&s, val.as_str(), val.end()) {
-                return Scan::ReplaceTo(
-                    format!(
-                        "{}{}{}",
-                        key.as_str(),
-                        sep.as_str(),
-                        redact_value(val.as_str())
-                    ),
-                    end,
-                );
-            }
-            // `secret=api_key="x"`: the value is itself a key and the quote
-            // ends the pattern's value; the quoted value goes with it
-            // (FT-1231).
-            if let Some(end) = nested_end(&s, val.as_str(), val.end()) {
-                return Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end);
-            }
-            Scan::ReplaceTo(
-                format!(
-                    "{}{}{}",
-                    key.as_str(),
-                    sep.as_str(),
-                    redact_value(val.as_str())
-                ),
-                value_end(&s, val.end(), val.as_str()),
-            )
-        });
+        s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
         s = cut_flags(p, &s, &mut n, &mut seen);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
@@ -1646,6 +1632,40 @@ impl Scrubber {
         // The same value again elsewhere on the line.
         let again = forget_seen(&mut s, &mut seen);
         red.add("key_value", again);
+
+        // A token with characters no address has, in front of `@host` with no
+        // `scheme://`: judged as one, before the e-mail rule takes its end.
+        let mut n = 0u32;
+        s = p
+            .address_run
+            .replace_all(&s, |c: &Captures| {
+                let (run, host) = (&c[1], &c[2]);
+                // `pw=x!y@host.de/more` is the last pass's: cut here, the
+                // key would go and the rest of the value would stay.
+                if password_key_at(&s[..c.get(1).map_or(0, |m| m.start())], run) {
+                    return c[0].to_string();
+                }
+                let name = p.key_prefix.find(run).map_or("", |m| m.as_str());
+                // A random run in front of `=` is no key name.
+                let name = if name.split(['_', '.', '-', '=']).any(random_run) {
+                    ""
+                } else {
+                    name
+                };
+                let value = &run[name.len()..];
+                let plain = value.replace("<secret>", "");
+                let odd = plain
+                    .bytes()
+                    .any(|b| !b.is_ascii_alphanumeric() && !b"._%+-".contains(&b));
+                let core: String = plain.chars().filter(char::is_ascii_alphanumeric).collect();
+                if !odd || !(random_run(&core) || value.contains("<secret>")) {
+                    return c[0].to_string();
+                }
+                n += 1;
+                format!("{name}<secret>{host}")
+            })
+            .into_owned();
+        red.add("high_entropy", n);
 
         // 7. e-mail addresses.
         s = replace_count(&p.email, &s, "<email>", "email", &mut red);
@@ -1773,6 +1793,33 @@ impl Scrubber {
         });
         red.add("high_entropy", n);
 
+        // 11b. what is left of a local part in front of `@host.domain`, after
+        // every rule that may take it has run: no front of it shows.
+        let (mut fronts, mut long) = (0u32, 0u32);
+        s = p
+            .email_front
+            .replace_all(&s, |c: &Captures| {
+                fronts += u32::from(c[0].len() - "<email>".len() >= 20);
+                "<email>"
+            })
+            .into_owned();
+        s = p
+            .email_long
+            .replace_all(&s, |c: &Captures| {
+                // A short local part with nothing cut in it was judged by
+                // the e-mail rule; a placeholder alone shows nothing.
+                let local = &c[1];
+                let cut = local.contains("<secret>");
+                let shown = !local.replace("<secret>", "").is_empty();
+                if !shown || (!cut && local.len() <= 64) {
+                    return c[0].to_string();
+                }
+                long += 1;
+                format!("<secret>{}", &c[2])
+            })
+            .into_owned();
+        red.add("high_entropy", fronts + long);
+
         // Half a token at the end of a caller's line: the rest may follow on
         // the next line, so an end that reads as the start of a secret goes
         // (an AWS key id cut short, a random run of 8 to 19 characters).
@@ -1818,7 +1865,7 @@ impl Scrubber {
         if depth == 0 {
             let mut n = 0u32;
             s = cut_carried(s, late_carry, &mut n);
-            s = cut_rest(p, s, extra, &mut n);
+            s = cut_rest(p, s, extra, &mut n, true);
             red.add("key_value", n);
             if self.carry.is_none() && truncated_bytes == 0 {
                 self.carry = ends_in_password(&s);
@@ -2025,10 +2072,36 @@ fn resume_after(s: &str, start: usize, end: usize, val: regex::Match) -> usize {
 /// Punctuation that may stand after a value without being part of it.
 const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'', '\\'];
 
+/// The device's whole key list on top of [`cut_password_values`]: the value of
+/// every key it takes for a secret (`auth`, `credentials`, `session_id`,
+/// `accessToken`, ...), for a server log line (FT-1806).
+pub fn cut_secret_values(line: &str) -> String {
+    let p = patterns();
+    let (mut seen, mut extra, mut n) = (Vec::new(), Vec::new(), 0);
+    let s = cut_flags(p, line, &mut n, &mut seen);
+    let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
+    cut_password_values(&s)
+}
+
+/// The password, secret flag and cookie rules alone, over one line, for a
+/// redactor on the server that has rules of its own for everything else
+/// (FT-1806): short password names (`db_pass`, `pw`, `psk`, `passcode`), a
+/// password up to the next white space whatever punctuation it holds, secret
+/// flags and whole `Cookie:` values. What it removes becomes `<secret>`; a
+/// `<secret>` already there takes along what is glued to it. No address,
+/// e-mail or random-token rule runs.
+pub fn cut_password_values(line: &str) -> String {
+    let p = patterns();
+    let (mut seen, mut n) = (Vec::new(), 0);
+    let s = cut_flags(p, line, &mut n, &mut seen);
+    cut_rest(p, s, seen, &mut n, false)
+}
+
 /// The last pass: what the other rules leave of a password or a cookie. An
-/// encoded run that holds one when decoded goes whole.
-fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> String {
-    let mut s = cut_plain(p, s, &mut seen, n);
+/// encoded run that holds one when decoded goes whole. `judged` says the
+/// key/value rules have run on the line.
+fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32, judged: bool) -> String {
+    let mut s = cut_plain(p, s, &mut seen, n, judged);
     if needs_decode(&s) {
         s = scan(&p.run, &s, |c| {
             let Some(m) = c.get(0) else {
@@ -2036,7 +2109,7 @@ fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> Stri
             };
             let mut found = 0u32;
             if let Some(decoded) = decode_run(m.as_str()) {
-                cut_plain(p, decoded, &mut Vec::new(), &mut found);
+                cut_plain(p, decoded, &mut Vec::new(), &mut found, judged);
             }
             if found == 0 {
                 return Scan::Resume(m.end());
@@ -2049,8 +2122,8 @@ fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32) -> Stri
     s
 }
 
-fn cut_plain(p: &Patterns, s: String, seen: &mut Vec<String>, n: &mut u32) -> String {
-    let s = cut_pairs(p, &s, n, seen);
+fn cut_plain(p: &Patterns, s: String, seen: &mut Vec<String>, n: &mut u32, judged: bool) -> String {
+    let s = cut_pairs(p, &s, n, seen, judged);
     let s = cut_led(p, &s, n, seen);
     let s = cut_short_flags(p, &s, n, seen);
     cut_cookies(p, &s, n)
@@ -2117,7 +2190,7 @@ fn remember_forms(seen: &mut Vec<String>, bare: &str, whole: &str) {
 
 /// Password-type `name=value` pairs: a bare value goes up to white space,
 /// with whatever an earlier rule left glued to its placeholder.
-fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>, judged: bool) -> String {
     let mut walk = Walk::default();
     scan(&p.key_value, s, |c| {
         let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
@@ -2127,7 +2200,8 @@ fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
         let v = val.as_str();
         // For a name the rules above know, they have judged the value; only
         // what is glued to its placeholder is left to take.
-        if !password_name(key.as_str()) || (secret_name(key.as_str()) && !v.starts_with('<')) {
+        let done_before = judged && secret_name(key.as_str()) && !v.starts_with('<');
+        if !password_name(key.as_str()) || done_before {
             return Scan::Resume(resume_after(s, m.start(), m.end(), val));
         }
         let bare = quote_lead(v).is_none() && !v.starts_with(['"', '\'']);
@@ -2414,6 +2488,23 @@ fn plain_pass(before: &str, name: &str, val: &str) -> bool {
         })
 }
 
+/// Does a password key take `run`: one inside it, followed by `=`, or one at
+/// the end of `before`, followed by `=` or `:`?
+fn password_key_at(before: &str, run: &str) -> bool {
+    let key = |t: &str| {
+        let name = t
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
+            .next();
+        password_name(name.unwrap_or(""))
+    };
+    let quoting = [' ', '\t', '"', '\'', '\\'];
+    before
+        .trim_end_matches(quoting)
+        .strip_suffix([':', '='])
+        .is_some_and(|t| key(t.trim_end_matches(quoting)))
+        || run.match_indices('=').any(|(i, _)| key(&run[..i]))
+}
+
 /// Is the last part of a name a short password name?
 fn short_name(name: &str) -> bool {
     name_parts(name)
@@ -2455,12 +2546,126 @@ const SHORT_PASSWORDS: &[&str] = &[
     "wifipsk",
 ];
 
+/// Is the key in front of `val` the user of `-u "name:"`, with `val` opening
+/// at the quote that closes it?
+fn closes_login_user(before: &str, val: &str) -> bool {
+    let Some(q) = before
+        .chars()
+        .next_back()
+        .filter(|c| matches!(c, '"' | '\''))
+    else {
+        return false;
+    };
+    let mut rest = val.chars();
+    if rest.next() != Some(q) || !rest.next().is_none_or(|c| c.is_whitespace() || c == ',') {
+        return false;
+    }
+    let flag = before.trim_end_matches([' ', '\t', '=', ',', '"', '\'']);
+    flag.ends_with("-u") || flag.ends_with("--user")
+}
+
+/// The device's key/value rule: the value of a key whose name says it is a
+/// secret goes, the key stays.
+fn cut_keys(
+    p: &Patterns,
+    s: &str,
+    n: &mut u32,
+    seen: &mut Vec<String>,
+    extra: &mut Vec<String>,
+) -> String {
+    scan(&p.key_value, s, |c| {
+        let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
+        else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        // `credentials: --password x`: the value of the key is a flag
+        // that takes a secret, and the flag rule below cuts what it
+        // takes; cutting the flag here would leave the secret behind.
+        // The flag rule needs a space in front of the flag and a closed
+        // quote, so two shapes are cut here: `credentials:--password x`
+        // (glued) and `credentials: --password "x` (an opening quote
+        // never closed), to the end of the value or of the token
+        // (FT-1230).
+        if let Some(vs) = flag_takes_secret(s, val.as_str(), val.end()) {
+            let glued = !sep.as_str().ends_with([' ', '\t']);
+            if let Some((text, end)) = cut_flag_value(s, vs, glued)
+                && !is_placeholder(unquote(&s[vs..end]))
+            {
+                *n += 1;
+                return Scan::ReplaceTo(
+                    format!(
+                        "{}{}{}{}{text}",
+                        key.as_str(),
+                        sep.as_str(),
+                        val.as_str(),
+                        &s[val.end()..vs]
+                    ),
+                    end,
+                );
+            }
+            return Scan::Resume(val.start());
+        }
+        // `-u "apikey:" -H x`: the quote after the colon closes the
+        // login's user, and what follows is no value of it.
+        if sep.as_str() == ":" && closes_login_user(&s[..key.start()], val.as_str()) {
+            return Scan::Resume(val.start() + 1);
+        }
+        // `--token-value=x`: a long flag is judged like a flag.
+        let flag_key = s[..key.start()].ends_with("--");
+        let secret = secret_name(key.as_str())
+            || (flag_key && flag_secret(key.as_str()))
+            || env_key_value(key.as_str(), val.as_str());
+        if !secret || is_placeholder(unquote(val.as_str())) {
+            return Scan::Resume(resume_after(s, m.start(), m.end(), val));
+        }
+        *n += 1;
+        // `token='abc = x`: a quote that is never closed takes the rest
+        // of the line. What follows is part of the secret, never the
+        // name of the next pair (FT-1292).
+        remember(seen, unquote(val.as_str()));
+        // For the last pass: a copy without the punctuation that came
+        // with it.
+        let bare = unquote(val.as_str());
+        let trimmed = bare.trim_end_matches(PUNCT);
+        if trimmed.len() < bare.len() {
+            remember(extra, trimmed);
+        }
+        if let Some(end) = unclosed_quote_end(s, val.as_str(), val.end()) {
+            return Scan::ReplaceTo(
+                format!(
+                    "{}{}{}",
+                    key.as_str(),
+                    sep.as_str(),
+                    redact_value(val.as_str())
+                ),
+                end,
+            );
+        }
+        // `secret=api_key="x"`: the value is itself a key and the quote
+        // ends the pattern's value; the quoted value goes with it
+        // (FT-1231).
+        if let Some(end) = nested_end(s, val.as_str(), val.end()) {
+            return Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end);
+        }
+        Scan::ReplaceTo(
+            format!(
+                "{}{}{}",
+                key.as_str(),
+                sep.as_str(),
+                redact_value(val.as_str())
+            ),
+            value_end(s, val.end(), val.as_str()),
+        )
+    })
+}
+
 /// `--password x`, `--auth-token x`: the value of a secret flag goes, the
 /// flag stays. Run twice: once in front of the other rules (a rule that
 /// takes the flag name for a value, like `Basic --auth-token`, would
 /// otherwise leave the real value behind, FT-1232) and once in its place
 /// among the key/value rules. A value already cut is left alone.
 fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+    let s = &cut_logins(p, s, n, seen);
     let spaced_at = p.space_password_command.find(s).map(|m| m.start());
     scan(&p.flag_value, s, |c| {
         let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
@@ -2519,7 +2724,9 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
 /// Is the command the flag belongs to a container or user command
 /// (`docker run -u app:grp`, `sudo -u app:grp`)? The command is the first
 /// word of the part after the last `|`, `&`, `;` or `(` (a path or a
-/// leading `sudo` does not matter), not any earlier word on the line.
+/// leading `sudo` does not matter), not any earlier word on the line. Not a
+/// registry login (`docker login`) and not a command that runs `curl` or
+/// `wget` (`kubectl exec x -- curl`): there `-u` names a login (FT-1389).
 fn container_command(before: &str) -> bool {
     let part = before
         .rsplit(['|', '&', ';', '(', '\n'])
@@ -2537,6 +2744,196 @@ fn container_command(before: &str) -> bool {
     ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
         .iter()
         .any(|k| name.eq_ignore_ascii_case(k))
+}
+
+/// Commands whose `-u` and `--user` name a user and a group, or no login at
+/// all: after a separator, one of them ends the login in front of it.
+const NOT_LOGIN: &[&str] = &[
+    "buildah", "chown", "chroot", "date", "docker", "install", "kubectl", "nerdctl", "podman",
+    "ps", "rsync", "runuser", "sort", "su", "sudo",
+];
+
+/// What joins a command word to the text around it: quotes, a key (`cmd=`,
+/// `msg="`), brackets and the commas of a JSON or argv list.
+const WORD_GLUE: &[char] = &[
+    '"', '\'', '`', '=', ':', ',', '[', ']', '{', '}', '(', ')', '<', '>', '$', '|', '&', ';', '\\',
+];
+
+/// A word's command name: no path, no `.exe`, in lower case.
+fn command_name(word: &str) -> String {
+    let w = word.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    match w.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => w,
+    }
+}
+
+/// Where `-u` and `--user` name a login, as changes along the text: from each
+/// position on there is none, or the command is a registry login
+/// (`Some(false)`) or `curl` / `wget` (`Some(true)`). One walk over the words.
+///
+/// Quotes are not followed, so that no quote, escape or `&` in an earlier
+/// argument can end a login: it goes on to the end of the line, unless a
+/// separator (`&&`, `||`, `|`, `;`, `&` on its own, or at the end of a word)
+/// is followed by a command of [`NOT_LOGIN`], which starts afresh. So does
+/// such a command inside `$(...)`, up to its `)`.
+fn login_changes(s: &str) -> Vec<(usize, Option<bool>)> {
+    let mut changes = Vec::new();
+    let mut start = 0;
+    for line in s.split_inclusive('\n') {
+        let (mut login, mut engine, mut separated) = (None, false, false);
+        let mut outer = Vec::new();
+        changes.push((start, login));
+        for word in line.split_whitespace() {
+            let at = start + (word.as_ptr() as usize - line.as_ptr() as usize);
+            let bare = word.trim_matches(['"', '\'', '`', '\\']);
+            let inner = bare.rsplit("$(").next().unwrap_or("");
+            let substitution = inner.len() < bare.len();
+            if substitution {
+                outer.push(login);
+            }
+            if (separated || substitution)
+                && NOT_LOGIN.contains(&command_name(inner.trim_end_matches([')', ';'])).as_str())
+            {
+                (login, engine) = (None, false);
+                changes.push((at, login));
+            }
+            let mut from = at;
+            for token in word.split_inclusive(WORD_GLUE) {
+                let name = command_name(token.trim_end_matches(WORD_GLUE));
+                engine |= matches!(name.as_str(), "docker" | "podman" | "nerdctl" | "buildah");
+                let curl = matches!(name.as_str(), "curl" | "wget");
+                if curl || (engine && name == "login") {
+                    login = Some(curl || login == Some(true));
+                    changes.push((from + token.trim_end_matches(WORD_GLUE).len(), login));
+                }
+                from += token.len();
+            }
+            if bare.ends_with(')')
+                && let Some(before) = outer.pop()
+            {
+                login = before;
+                changes.push((at + word.len(), login));
+            }
+            separated = matches!(word, "&" | "|")
+                || word.ends_with(';')
+                || word.ends_with("&&")
+                || word.ends_with("||");
+            engine &= !separated;
+        }
+        start += line.len();
+    }
+    changes
+}
+
+/// Where the password of a login that starts at `at` ends. `lead` is the
+/// quote the whole `user:password` opened with (`"`, `'`, `\"`), or nothing.
+fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
+    let line = s[at..].split('\n').next().unwrap_or("");
+    let b = line.as_bytes();
+    // May a string end in front of `i`?
+    let boundary = |i: usize| {
+        b.get(i)
+            .is_none_or(|c| c.is_ascii_whitespace() || b",;:)]}|&<>".contains(c))
+    };
+    // The quote that closes one opened with `deep` backslashes, at or after
+    // `from`: where its own backslashes start, and the byte after it. Quotes
+    // behind more backslashes are part of the value.
+    let close = |from: usize, q: u8, deep: usize| {
+        let mut slashes = 0;
+        for (i, &c) in b.iter().enumerate().skip(from) {
+            if c == q
+                && if deep == 0 {
+                    q == b'\'' || slashes % 2 == 0
+                } else {
+                    slashes <= deep
+                }
+            {
+                return Some((i - if deep == 0 { 0 } else { slashes }, i + 1));
+            }
+            slashes = if c == b'\\' { slashes + 1 } else { 0 };
+        }
+        None
+    };
+    let mut i = 0;
+    if let Some(&q) = lead.as_bytes().last() {
+        let Some((end, after)) = close(0, q, lead.len() - 1) else {
+            return at + line.len();
+        };
+        if boundary(after) {
+            return at + end;
+        }
+        // `"a"b`: the word goes on.
+        i = after;
+    }
+    // A shell word: up to white space, or a quote that closes what holds the
+    // pair; quoted parts and escaped characters belong to it.
+    while i < b.len() {
+        match b[i] {
+            c if c.is_ascii_whitespace() => return at + i,
+            b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\'')) && boundary(i + 2) => {
+                return at + i;
+            }
+            b'\\' => i += 2,
+            q @ (b'"' | b'\'') => {
+                if (i > 0 || !lead.is_empty()) && boundary(i + 1) {
+                    return at + i;
+                }
+                let Some((_, after)) = close(i + 1, q, 0) else {
+                    return at + line.len();
+                };
+                i = after;
+            }
+            _ => i += 1,
+        }
+    }
+    at + line.len()
+}
+
+/// Is it a flag a registry login takes the pair after: a long one, or `-u`,
+/// also behind other short flags (`-su`) or glued to the user (`-uname:`)?
+fn registry_flag(flag: &str) -> bool {
+    flag.starts_with("--")
+        || flag
+            .trim_start_matches('-')
+            .trim_start_matches(|c| "sSkfLvi".contains(c))
+            .starts_with('u')
+}
+
+/// In a login context whatever follows `user:` is the password, however
+/// short or plain, also glued to the flag (`-uname:pass`, `--user=name:pass`)
+/// (FT-1389).
+fn cut_logins(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+    if !p.login_flag.is_match(s) {
+        return s.to_string();
+    }
+    let changes = login_changes(s);
+    scan(&p.login_flag, s, |c| {
+        let (Some(m), Some(flag), Some(gap), Some(lead)) = (c.get(0), c.get(2), c.get(3), c.get(4))
+        else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        // Combined short flags (`-sIu`, `-4u`, `-U`) are curl's; a registry
+        // login has `-u` (also glued to the user) and the long flags.
+        let login = changes
+            .partition_point(|(from, _)| *from <= flag.start())
+            .checked_sub(1)
+            .and_then(|i| changes[i].1)
+            .is_some_and(|curl| curl || registry_flag(flag.as_str()));
+        // `--username:` is another flag, not `--user` with a glued value.
+        let long = flag.as_str().starts_with("--") && gap.as_str().is_empty();
+        if !login || long {
+            return Scan::Resume(flag.start().max(m.start() + 1));
+        }
+        let end = login_password_end(s, m.end(), lead.as_str());
+        let pass = &s[m.end()..end];
+        if pass.is_empty() || is_placeholder(unquote(pass)) {
+            return Scan::Resume(m.end());
+        }
+        *n += 1;
+        remember(seen, unquote(pass));
+        Scan::ReplaceTo(format!("{}<secret>", m.as_str()), end)
+    })
 }
 
 /// `--user name:password`, `-u name:password`, `--proxy-user name:password`
@@ -2565,6 +2962,10 @@ fn user_pair(
     }
     let inner = unquote(val);
     let (user, pass) = inner.split_once(':')?;
+    // Already cut ([`cut_logins`]).
+    if is_placeholder(pass) {
+        return None;
+    }
     // After a container command `-u name:group` is a user and a group, so a
     // group in mixed case (`app:AppGroup`) is not a password there.
     let box_cmd = dash == "-" && container_command;
@@ -2879,6 +3280,11 @@ fn name_parts(name: &str) -> Vec<String> {
         }
     }
     parts
+}
+
+/// Do 12 or more letters and digits read as random rather than as words?
+fn random_run(run: &str) -> bool {
+    run.len() >= 12 && !run.bytes().all(|b| b.is_ascii_digit()) && wordiness(run) < 0.25
 }
 
 /// Does a key name say its value is a secret? Judged on its last part (or

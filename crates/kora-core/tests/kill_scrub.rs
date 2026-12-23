@@ -828,9 +828,15 @@ fn the_corpus_scrubs_the_way_it_did() {
     // The third (`fixed`) was re-blessed for FT-1560; one line moved, compared
     // with the old output, and only hides more: `pw=` is a password name now,
     // so its value and the copies of it go.
+    // The first two were re-blessed for FT-1445. 18 texts moved, compared in
+    // CI with the output of the code before, and all only hide more: a local
+    // part over 64 characters in front of `@host.example` that no rule read
+    // as a token now reads `<secret>`, and what stood in front of an
+    // `<email>` (`+`, `-`, `c/6afujm`'s end) goes into it. Eight lines count
+    // one more `high_entropy` for it.
     let want: [u64; 4] = [
-        0x5ee8_3e02_ccb3_e208,
-        0xa0aa_d6a3_5509_d4ed,
+        0xdf14_f447_c14f_a13d,
+        0x7916_3111_8f26_1a6d,
         0xc5d7_599e_2e72_1d40,
         0xce1e_8fbc_37af_4f2d,
     ];

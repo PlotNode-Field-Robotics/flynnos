@@ -10,6 +10,9 @@ license.workspace = true
 [dependencies]
 # Host-key fingerprints are SHA-256 (std only).
 disc-sha256 = { path = "../disc-sha256" }
+# The device scrubber's password and cookie rules, so log text here and on
+# devices follows one list (FT-1806). Pure Rust, in this workspace.
+kora-core = { path = "../kora-core" }
 serde_json = "1"
 # Config parser, as in flynnosd: a generic table, no derive macros.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

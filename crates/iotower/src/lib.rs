@@ -36,7 +36,7 @@ pub mod usb;
 pub use bus::{Clock, LogBus, ManualClock, Persist, SystemClock};
 pub use entry::{Entry, Kind, Level, Record, Source, SourceError};
 pub use feed::{AckOutcome, Config, Feed, Filter, Outcome, SourceSummary, Summary, Tail};
-pub use redact::{MASK, redact_message};
+pub use redact::{MASK, Redactor, redact_message};
 
 /// The display name of the feed, in one place.
 pub const NAME: &str = "I/O TOWER";
