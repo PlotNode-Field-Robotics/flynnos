@@ -971,7 +971,7 @@ fn build_plan(
         if (held_back || escalated && had_fix) && !actions.iter().any(|s| step_changes(&s.verb)) {
             HELD_EXPECT.into()
         } else {
-            pb.expect.clone()
+            render_text(&pb.expect, event)
         };
     let mut preconditions = preconditions;
     // FT-1356: a record only. Kora counts the failed runs herself and raises

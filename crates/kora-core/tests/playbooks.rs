@@ -3449,3 +3449,35 @@ fn dns_failing_names_the_gateway_only_when_it_answered() {
     assert!(explain(None).starts_with("DNS lookups fail: "));
     assert!(explain(Some("false")).starts_with("DNS lookups fail: "));
 }
+
+/// FT-1371: a person never reads a `{placeholder}`: every text of every
+/// playbook's plan is filled in, or shows `?` where the event has no value.
+#[test]
+fn no_plan_text_keeps_a_placeholder() {
+    let texts = |w: &kora_core::WouldHave| {
+        let mut all = vec![w.explain.clone(), w.expected.clone()];
+        all.extend(w.actions.iter().map(ToString::to_string));
+        all.extend(w.preconditions.iter().map(|p| p.check.clone()));
+        all.extend(w.blocked.iter().cloned());
+        all.extend(w.notes.iter().cloned());
+        all
+    };
+    for (id, event, r) in all_cases() {
+        let out = planner().plan(&event, &ctx_at(T0, r));
+        assert!(!out.plans.is_empty(), "{id}");
+        for w in &out.plans {
+            for text in texts(w) {
+                assert!(!text.contains(['{', '}']), "{id}: {text}");
+            }
+        }
+    }
+    // the case walk reaches every playbook; an event with none of the fields
+    // still fills each sentence
+    let bare = Event::new(DEV, Source::App, T0, Severity::Error, "synthetic");
+    for pb in planner().playbooks() {
+        for template in [&pb.explain, &pb.expect] {
+            let text = playbook::render_text(template, &bare);
+            assert!(!text.contains(['{', '}']), "{}: {text}", pb.id);
+        }
+    }
+}
