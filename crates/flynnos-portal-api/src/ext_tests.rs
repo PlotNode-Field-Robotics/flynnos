@@ -520,3 +520,29 @@ async fn with_no_extension_registered_nothing_can_connect() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"], "unauthorized_client");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_authorize_answer_sent_many_times_at_once_gives_one_code() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let _ = rig.first_session(&app, &a).await;
+    a.counter = 0;
+    let begin = post(
+        "/api/v1/auth/ext/authorize/begin",
+        &authorize_fields(ALL),
+        None,
+    );
+    let opts = send(&app, begin).await.json();
+    let x = a.assert(&rig.rp, &challenge_of(&opts));
+    let body = merge(
+        authorize_fields(ALL),
+        assertion_json(opts["challenge_id"].as_str().unwrap(), &x),
+    );
+    let all = race(&app, || {
+        post("/api/v1/auth/ext/authorize/finish", &body, None)
+    })
+    .await;
+    let won = one_winner(all, StatusCode::UNAUTHORIZED, "failed");
+    assert!(secret::shaped(&code_of(&won), secret::EXT_CODE));
+}

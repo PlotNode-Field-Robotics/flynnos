@@ -22,7 +22,7 @@
 //! extension says "refused" and shows nothing made up (RL-16).
 
 use crate::auth::{AuthError, ExtDenied, ExtFail, PortalAuth, creds_of};
-use crate::auth_routes::{bad, bytes, fail, off_thread, read_json, request_options};
+use crate::auth_routes::{bad, bytes, fail, off_thread_signed_out, read_json, request_options};
 use crate::routes::{ApiState, reply};
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -125,7 +125,7 @@ pub(crate) async fn authorize_begin(
     };
     let addr = addr.to_string();
     // the request check, then the start of the tap: both may wait
-    let done = off_thread(auth, move |a| {
+    let done = off_thread_signed_out(auth, move |a| {
         let req = match a.ext_request(&b.params()) {
             Ok(r) => r,
             Err(e) => return ext_error(e),
@@ -166,7 +166,7 @@ pub(crate) async fn authorize_finish(
         _ => None,
     };
     let addr = addr.to_string();
-    let done = off_thread(auth, move |a| {
+    let done = off_thread_signed_out(auth, move |a| {
         let params = AuthorizeParams {
             client_id: &b.client_id,
             redirect_uri: &b.redirect_uri,
@@ -240,7 +240,7 @@ pub(crate) async fn token(State(s): State<ApiState>, req: Request) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let done = off_thread(&auth, move |a| {
+    let done = off_thread_signed_out(&auth, move |a| {
         a.ext_token(&TokenRequest {
             grant_type: &b.grant_type,
             code: &b.code,

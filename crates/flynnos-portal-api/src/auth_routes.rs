@@ -305,6 +305,27 @@ pub(crate) async fn off_thread<T: Send + 'static>(
         })
 }
 
+/// [`off_thread`] for a caller who is not signed in: at most
+/// [`crate::auth::MAX_SIGNED_OUT_CALLS`] run at once, so a flood of them
+/// waiting on a held lock cannot fill the blocking pool (FT-1790). The slot
+/// goes with the work: a client that hangs up does not free it early.
+pub(crate) async fn off_thread_signed_out<T: Send + 'static>(
+    auth: &Arc<PortalAuth>,
+    f: impl FnOnce(&PortalAuth) -> T + Send + 'static,
+) -> Result<T, Response> {
+    let Ok(slot) = Arc::clone(&auth.signed_out).try_acquire_owned() else {
+        return Err(reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "busy"}),
+        ));
+    };
+    off_thread(auth, move |a| {
+        let _slot = slot;
+        f(a)
+    })
+    .await
+}
+
 // ---------------------------------------------------------- the dispatch
 
 /// Which signed-in route a request is (so an unknown path or method is the
@@ -413,7 +434,7 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
 
 async fn signin_begin(auth: &Arc<PortalAuth>, addr: &str) -> Response {
     let addr = addr.to_string();
-    match off_thread(auth, move |a| a.signin_begin(&addr)).await {
+    match off_thread_signed_out(auth, move |a| a.signin_begin(&addr)).await {
         Ok(Ok(st)) => reply(StatusCode::OK, request_options(auth, &st, false)),
         Ok(Err(e)) => fail(e, false),
         Err(r) => r,
@@ -436,7 +457,7 @@ async fn signin_finish(auth: &Arc<PortalAuth>, h: &HeaderMap, body: Body, addr: 
     };
     let old = old_cookie(h);
     let addr = addr.to_string();
-    let done = off_thread(auth, move |a| {
+    let done = off_thread_signed_out(auth, move |a| {
         let answer = AssertionAnswer {
             challenge_id: &b.challenge_id,
             credential_id: &cid,
@@ -459,7 +480,7 @@ async fn enrol_begin(auth: &Arc<PortalAuth>, h: &HeaderMap, body: Body, addr: &s
         Err(r) => return r,
     };
     let addr = addr.to_string();
-    match off_thread(auth, move |a| a.enrol_begin(&b.link, &addr)).await {
+    match off_thread_signed_out(auth, move |a| a.enrol_begin(&b.link, &addr)).await {
         Ok(Ok(st)) => reply(StatusCode::OK, creation_options(auth, &st)),
         Ok(Err(e)) => fail(e, true),
         Err(r) => r,
@@ -476,7 +497,7 @@ async fn enrol_finish(auth: &Arc<PortalAuth>, h: &HeaderMap, body: Body, addr: &
         _ => return bad("bad_request"),
     };
     let addr = addr.to_string();
-    let done = off_thread(auth, move |a| {
+    let done = off_thread_signed_out(auth, move |a| {
         let answer = RegistrationAnswer {
             challenge_id: &b.challenge_id,
             client_data_json: &cd,

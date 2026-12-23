@@ -99,6 +99,40 @@ pub(crate) async fn send(app: &Router, req: Request<Body>) -> Resp {
     }
 }
 
+/// Send `req` eight times at once: the single-use tests. Every wait is
+/// bounded, so a stuck call fails the test and does not hang it.
+pub(crate) async fn race(app: &Router, req: impl Fn() -> Request<Body>) -> Vec<Resp> {
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let (app, r) = (app.clone(), req());
+            tokio::spawn(async move { send(&app, r).await })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for c in calls {
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), c)
+            .await
+            .expect("no deadlock")
+            .unwrap();
+        out.push(r);
+    }
+    out
+}
+
+/// The one winner of a [`race`]; every other answer is `lost` and `error`.
+pub(crate) fn one_winner(mut all: Vec<Resp>, lost: StatusCode, error: &str) -> Resp {
+    let i = all
+        .iter()
+        .position(|r| r.status == StatusCode::OK)
+        .expect("one call wins");
+    let won = all.swap_remove(i);
+    for r in all {
+        assert_eq!(r.status, lost, "{}", r.body);
+        assert_eq!(r.json()["error"], error);
+    }
+    won
+}
+
 /// A request as Caddy would pass it from this machine: the public Host, the
 /// Portal page's own origin, the loopback peer.
 pub(crate) fn rq(method: &str, path: &str) -> http::request::Builder {
