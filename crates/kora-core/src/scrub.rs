@@ -68,7 +68,9 @@
 //!    token; not `1000:1000` or `www-data:www-data`, FT-1351). After a
 //!    container command `-u` is a user and a group, so mixed case alone is
 //!    no password there, except for a registry login or a `curl` or `wget`
-//!    that command runs (FT-1389). A value a rule
+//!    that command runs (FT-1389). In such a login (`docker login`, `curl`,
+//!    `wget`) whatever follows `user:` goes, however short, also glued
+//!    (`-uname:pass`). A value a rule
 //!    in this group or in 5 removed, of 12 or more characters, goes from the
 //!    rest of the line too: `"secret":"X"` and then `"header":"X"`, or
 //!    `WebSocket X ... session token X` (FT-1340, FT-1352);
@@ -81,7 +83,8 @@
 //!    `pass` keeps a counter or a status word (`pass=12`, `first pass: ok`)
 //!    (FT-1560);
 //! 7. e-mail addresses (and, after rule 11, any front of a local part left
-//!    over: no part of a long one shows, FT-1445);
+//!    over, also what `~`, `!` or `=` joins to it: no part of a long or odd
+//!    one shows, a key name in front (`to=`) stays, FT-1445);
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
 //!    addresses (also with leading zeros, `010.000.002.001`), each replaced
@@ -331,6 +334,7 @@ struct Patterns {
     led_value: Regex,
     cookie: Regex,
     flag_value: Regex,
+    login_flag: Regex,
     prose: Regex,
     run: Regex,
     carry_head: Regex,
@@ -345,6 +349,8 @@ struct Patterns {
     email: Regex,
     email_front: Regex,
     email_long: Regex,
+    email_joined: Regex,
+    key_prefix: Regex,
     odd_userinfo: Regex,
     home: Regex,
     ipv6_candidate: Regex,
@@ -463,6 +469,10 @@ fn patterns() -> &'static Patterns {
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
+            // `-u name:`, `-uname:`, `--user=name:`: up to the password.
+            login_flag: r(
+                r#"(^|[\s(\[{,;"'`])(-[sSkfLvi]{0,6}u|--user|--proxy-user)([ \t]*=[ \t]*|[ \t]*)((?:\\*["'])?)(?:"[^"\n]{0,128}"|'[^'\n]{0,128}'|[^\s:"'=\-/][^\s:"']{0,127}):"#,
+            ),
             // What follows a secret key's bare value when that value is
             // itself a key (`secret=api_key="x"`: the value `api_key=` ends
             // at the quote): an optional separator and a quoted value, the
@@ -520,6 +530,12 @@ fn patterns() -> &'static Patterns {
             email_long: r(
                 r"((?:[A-Za-z0-9._%+\-]|<secret>)+)(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
             ),
+            // What `~`, `!` or `=` joins to the front of an address.
+            email_joined: r(
+                r"((?:[A-Za-z0-9._%+\-~!=]|<secret>)*[~!=])(<email>|<secret>@|@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
+            ),
+            // `to=`, `--from=`, `user.email2=`: a name, not part of a token.
+            key_prefix: r(r"\A-{0,2}(?:[A-Za-z_][A-Za-z_.\-]{0,31}[0-9]{0,3}|[A-Z][A-Z0-9]{0,31}(?:_[A-Z0-9]{1,32}){1,6})=\z"),
             // `scheme://<userinfo>@host.domain`, whatever the user part
             // holds; judged in code (only what the e-mail rule cannot take
             // whole).
@@ -1550,86 +1566,7 @@ impl Scrubber {
 
         // 6. secret key = value pairs (keep the key), then `--flag value`.
         let mut n = 0u32;
-        s = scan(&p.key_value, &s, |c| {
-            let (Some(m), Some(key), Some(sep), Some(val)) =
-                (c.get(0), c.get(1), c.get(2), c.get(3))
-            else {
-                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
-            };
-            // `credentials: --password x`: the value of the key is a flag
-            // that takes a secret, and the flag rule below cuts what it
-            // takes; cutting the flag here would leave the secret behind.
-            // The flag rule needs a space in front of the flag and a closed
-            // quote, so two shapes are cut here: `credentials:--password x`
-            // (glued) and `credentials: --password "x` (an opening quote
-            // never closed), to the end of the value or of the token
-            // (FT-1230).
-            if let Some(vs) = flag_takes_secret(&s, val.as_str(), val.end()) {
-                let glued = !sep.as_str().ends_with([' ', '\t']);
-                if let Some((text, end)) = cut_flag_value(&s, vs, glued)
-                    && !is_placeholder(unquote(&s[vs..end]))
-                {
-                    n += 1;
-                    return Scan::ReplaceTo(
-                        format!(
-                            "{}{}{}{}{text}",
-                            key.as_str(),
-                            sep.as_str(),
-                            val.as_str(),
-                            &s[val.end()..vs]
-                        ),
-                        end,
-                    );
-                }
-                return Scan::Resume(val.start());
-            }
-            // `--token-value=x`: a long flag is judged like a flag.
-            let flag_key = s[..key.start()].ends_with("--");
-            let secret = secret_name(key.as_str())
-                || (flag_key && flag_secret(key.as_str()))
-                || env_key_value(key.as_str(), val.as_str());
-            if !secret || is_placeholder(unquote(val.as_str())) {
-                return Scan::Resume(resume_after(&s, m.start(), m.end(), val));
-            }
-            n += 1;
-            // `token='abc = x`: a quote that is never closed takes the rest
-            // of the line. What follows is part of the secret, never the
-            // name of the next pair (FT-1292).
-            remember(&mut seen, unquote(val.as_str()));
-            // For the last pass: a copy without the punctuation that came
-            // with it.
-            let bare = unquote(val.as_str());
-            let trimmed = bare.trim_end_matches(PUNCT);
-            if trimmed.len() < bare.len() {
-                remember(&mut extra, trimmed);
-            }
-            if let Some(end) = unclosed_quote_end(&s, val.as_str(), val.end()) {
-                return Scan::ReplaceTo(
-                    format!(
-                        "{}{}{}",
-                        key.as_str(),
-                        sep.as_str(),
-                        redact_value(val.as_str())
-                    ),
-                    end,
-                );
-            }
-            // `secret=api_key="x"`: the value is itself a key and the quote
-            // ends the pattern's value; the quoted value goes with it
-            // (FT-1231).
-            if let Some(end) = nested_end(&s, val.as_str(), val.end()) {
-                return Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end);
-            }
-            Scan::ReplaceTo(
-                format!(
-                    "{}{}{}",
-                    key.as_str(),
-                    sep.as_str(),
-                    redact_value(val.as_str())
-                ),
-                value_end(&s, val.end(), val.as_str()),
-            )
-        });
+        s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
         s = cut_flags(p, &s, &mut n, &mut seen);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
@@ -1846,7 +1783,24 @@ impl Scrubber {
                 format!("<secret>{}", &c[2])
             })
             .into_owned();
-        red.add("high_entropy", fronts + long);
+        let mut joined = 0u32;
+        s = p
+            .email_joined
+            .replace_all(&s, |c: &Captures| {
+                let (front, end) = (&c[1], &c[2]);
+                let shown = front.replace("<secret>", "");
+                if !shown.bytes().any(|b| b.is_ascii_alphanumeric()) || p.key_prefix.is_match(front)
+                {
+                    return c[0].to_string();
+                }
+                joined += 1;
+                match end.strip_prefix('@') {
+                    Some(_) => format!("<secret>{end}"),
+                    None => end.to_string(),
+                }
+            })
+            .into_owned();
+        red.add("high_entropy", fronts + long + joined);
 
         // Half a token at the end of a caller's line: the rest may follow on
         // the next line, so an end that reads as the start of a secret goes
@@ -2099,6 +2053,17 @@ fn resume_after(s: &str, start: usize, end: usize, val: regex::Match) -> usize {
 
 /// Punctuation that may stand after a value without being part of it.
 const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'', '\\'];
+
+/// The device's whole key list on top of [`cut_password_values`]: the value of
+/// every key it takes for a secret (`auth`, `credentials`, `session_id`,
+/// `accessToken`, ...), for a server log line (FT-1806).
+pub fn cut_secret_values(line: &str) -> String {
+    let p = patterns();
+    let (mut seen, mut extra, mut n) = (Vec::new(), Vec::new(), 0);
+    let s = cut_flags(p, line, &mut n, &mut seen);
+    let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
+    cut_password_values(&s)
+}
 
 /// The password, secret flag and cookie rules alone, over one line, for a
 /// redactor on the server that has rules of its own for everything else
@@ -2546,12 +2511,103 @@ const SHORT_PASSWORDS: &[&str] = &[
     "wifipsk",
 ];
 
+/// The device's key/value rule: the value of a key whose name says it is a
+/// secret goes, the key stays.
+fn cut_keys(
+    p: &Patterns,
+    s: &str,
+    n: &mut u32,
+    seen: &mut Vec<String>,
+    extra: &mut Vec<String>,
+) -> String {
+    scan(&p.key_value, s, |c| {
+        let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
+        else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        // `credentials: --password x`: the value of the key is a flag
+        // that takes a secret, and the flag rule below cuts what it
+        // takes; cutting the flag here would leave the secret behind.
+        // The flag rule needs a space in front of the flag and a closed
+        // quote, so two shapes are cut here: `credentials:--password x`
+        // (glued) and `credentials: --password "x` (an opening quote
+        // never closed), to the end of the value or of the token
+        // (FT-1230).
+        if let Some(vs) = flag_takes_secret(s, val.as_str(), val.end()) {
+            let glued = !sep.as_str().ends_with([' ', '\t']);
+            if let Some((text, end)) = cut_flag_value(s, vs, glued)
+                && !is_placeholder(unquote(&s[vs..end]))
+            {
+                *n += 1;
+                return Scan::ReplaceTo(
+                    format!(
+                        "{}{}{}{}{text}",
+                        key.as_str(),
+                        sep.as_str(),
+                        val.as_str(),
+                        &s[val.end()..vs]
+                    ),
+                    end,
+                );
+            }
+            return Scan::Resume(val.start());
+        }
+        // `--token-value=x`: a long flag is judged like a flag.
+        let flag_key = s[..key.start()].ends_with("--");
+        let secret = secret_name(key.as_str())
+            || (flag_key && flag_secret(key.as_str()))
+            || env_key_value(key.as_str(), val.as_str());
+        if !secret || is_placeholder(unquote(val.as_str())) {
+            return Scan::Resume(resume_after(s, m.start(), m.end(), val));
+        }
+        *n += 1;
+        // `token='abc = x`: a quote that is never closed takes the rest
+        // of the line. What follows is part of the secret, never the
+        // name of the next pair (FT-1292).
+        remember(seen, unquote(val.as_str()));
+        // For the last pass: a copy without the punctuation that came
+        // with it.
+        let bare = unquote(val.as_str());
+        let trimmed = bare.trim_end_matches(PUNCT);
+        if trimmed.len() < bare.len() {
+            remember(extra, trimmed);
+        }
+        if let Some(end) = unclosed_quote_end(s, val.as_str(), val.end()) {
+            return Scan::ReplaceTo(
+                format!(
+                    "{}{}{}",
+                    key.as_str(),
+                    sep.as_str(),
+                    redact_value(val.as_str())
+                ),
+                end,
+            );
+        }
+        // `secret=api_key="x"`: the value is itself a key and the quote
+        // ends the pattern's value; the quoted value goes with it
+        // (FT-1231).
+        if let Some(end) = nested_end(s, val.as_str(), val.end()) {
+            return Scan::ReplaceTo(format!("{}{}<secret>", key.as_str(), sep.as_str()), end);
+        }
+        Scan::ReplaceTo(
+            format!(
+                "{}{}{}",
+                key.as_str(),
+                sep.as_str(),
+                redact_value(val.as_str())
+            ),
+            value_end(s, val.end(), val.as_str()),
+        )
+    })
+}
+
 /// `--password x`, `--auth-token x`: the value of a secret flag goes, the
 /// flag stays. Run twice: once in front of the other rules (a rule that
 /// takes the flag name for a value, like `Basic --auth-token`, would
 /// otherwise leave the real value behind, FT-1232) and once in its place
 /// among the key/value rules. A value already cut is left alone.
 fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+    let s = &cut_logins(p, s, n, seen);
     let spaced_at = p.space_password_command.find(s).map(|m| m.start());
     scan(&p.flag_value, s, |c| {
         let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
@@ -2630,21 +2686,104 @@ fn container_command(before: &str) -> bool {
     ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
         .iter()
         .any(|k| name.eq_ignore_ascii_case(k))
-        && !takes_login(part)
 }
 
-/// Does a command hold a registry login, or run an HTTP client?
-fn takes_login(command: &str) -> bool {
-    // `'curl`, `/usr/bin/wget`, the image `curlimages/curl:8` all count.
-    let mut words = command.split_whitespace().map(|w| {
-        let w = w.trim_matches(['"', '\'', '`', '$', '\\']);
-        let w = w.rsplit('/').next().unwrap_or("");
-        w.split(':').next().unwrap_or("").to_ascii_lowercase()
-    });
-    let mut engine = false;
-    words.any(|w| {
-        engine |= matches!(w.as_str(), "docker" | "podman" | "nerdctl" | "buildah");
-        matches!(w.as_str(), "curl" | "wget") || (engine && w == "login")
+/// Where `-u` and `--user` name a login: for each command of a line that runs
+/// `curl` or `wget` or a registry login (`docker login`), the bytes from that
+/// word to the command's end. A separator inside quotes (`'a&b'`) does not
+/// end a command. One walk over the line.
+fn login_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let (mut from, mut engine, mut word) = (None, false, 0);
+    let mut quote = None;
+    let mut before = ' ';
+    for (i, c) in s.char_indices().chain([(s.len(), '\n')]) {
+        let separator = c == '\n' || (quote.is_none() && "|&;(".contains(c));
+        if separator || c.is_whitespace() {
+            // `'curl`, `/usr/bin/wget`, the image `curlimages/curl:8` all
+            // count.
+            let w = s[word..i].trim_matches(['"', '\'', '`', '$', '\\', '(', ';']);
+            let w = w.rsplit('/').next().unwrap_or("");
+            let w = w.split(':').next().unwrap_or("").to_ascii_lowercase();
+            engine |= matches!(w.as_str(), "docker" | "podman" | "nerdctl" | "buildah");
+            if matches!(w.as_str(), "curl" | "wget") || (engine && w == "login") {
+                from = from.or(Some(i));
+            }
+            word = i + c.len_utf8();
+        }
+        if separator {
+            spans.extend(from.take().map(|from| (from, i)));
+            (engine, quote) = (false, None);
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none()
+            && (c == '"' || c == '\'')
+            && (before.is_whitespace() || before == '=')
+        {
+            // Not the apostrophe of `can't`.
+            quote = Some(c);
+        }
+        before = c;
+    }
+    spans
+}
+
+/// Where the password of a login that starts at `at` ends. `lead` is the
+/// quote the whole `user:password` opened with, or nothing.
+fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
+    let line = s[at..].split('\n').next().unwrap_or("");
+    if let Some(q) = line.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        // `name:'pass word'`
+        return at + closing_quote(line, q).map_or(line.len(), |i| i + 1);
+    }
+    if !lead.is_empty() {
+        return at + line.find(lead).unwrap_or(line.len());
+    }
+    let ends = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || ";)|&,]}".contains(c))
+    };
+    // Up to white space, or a quote that closes what holds the pair; a
+    // password may itself hold `;`, `&` or `)`.
+    for (i, c) in line.char_indices() {
+        if c.is_whitespace() || (matches!(c, '"' | '\'') && ends(&line[i + 1..])) {
+            return at + line[..i].trim_end_matches('\\').len();
+        }
+    }
+    at + line.len()
+}
+
+/// In a login context whatever follows `user:` is the password, however
+/// short or plain, also glued to the flag (`-uname:pass`, `--user=name:pass`)
+/// (FT-1389).
+fn cut_logins(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
+    if !p.login_flag.is_match(s) {
+        return s.to_string();
+    }
+    let spans = login_spans(s);
+    scan(&p.login_flag, s, |c| {
+        let (Some(m), Some(flag), Some(gap), Some(lead)) = (c.get(0), c.get(2), c.get(3), c.get(4))
+        else {
+            return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+        };
+        let next = spans.partition_point(|(_, end)| *end <= flag.start());
+        let login = spans
+            .get(next)
+            .is_some_and(|(from, _)| *from <= flag.start());
+        // `--username:` is another flag, not `--user` with a glued value.
+        let long = flag.as_str().starts_with("--") && gap.as_str().is_empty();
+        if !login || long {
+            return Scan::Resume(flag.start().max(m.start() + 1));
+        }
+        let end = login_password_end(s, m.end(), lead.as_str());
+        let pass = &s[m.end()..end];
+        if pass.is_empty() || is_placeholder(unquote(pass)) {
+            return Scan::Resume(m.end());
+        }
+        *n += 1;
+        remember(seen, unquote(pass));
+        Scan::ReplaceTo(format!("{}<secret>", m.as_str()), end)
     })
 }
 
@@ -2674,6 +2813,10 @@ fn user_pair(
     }
     let inner = unquote(val);
     let (user, pass) = inner.split_once(':')?;
+    // Already cut ([`cut_logins`]).
+    if is_placeholder(pass) {
+        return None;
+    }
     // After a container command `-u name:group` is a user and a group, so a
     // group in mixed case (`app:AppGroup`) is not a password there.
     let box_cmd = dash == "-" && container_command;

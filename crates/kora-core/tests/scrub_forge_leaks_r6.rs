@@ -173,7 +173,7 @@ fn user_flag_near_misses_stay() {
     all(&[
         (
             "curl --user 1000:1000 --user www-data:www-data --user app:app --user admin:short https://x.example/",
-            "curl --user 1000:1000 --user www-data:www-data --user app:app --user admin:short https://x.example/",
+            "curl --user 1000:<secret> --user www-data:<secret> --user app:<secret> --user admin:<secret> https://x.example/",
         ),
         (
             "docker run -u 1000:1000 -u app:Staff img",

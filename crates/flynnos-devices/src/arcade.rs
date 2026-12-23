@@ -48,7 +48,7 @@
 use crate::config::DeviceConfig;
 use crate::mask::{MASK, Masker};
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
-use kora_core::scrub::cut_password_values;
+use kora_core::scrub::cut_secret_values;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -424,7 +424,9 @@ const LINE_KEYS: &[&str] = &[
     "cookie",
 ];
 
-/// Keys whose value, after `=` or `:`, is masked in log text.
+/// Keys masked wherever they stand in a word (`token_value`), with a value
+/// that holds spaces. The device's list is applied as well
+/// ([`cut_secret_values`]).
 const SECRET_KEYS: &[&str] = &[
     "password",
     "passwd",
@@ -492,12 +494,13 @@ fn quoted_end(b: &[u8], k: usize, q: u8) -> usize {
 /// - `password=x`, `"token": "x y"`, `client_secret: x`: a quoted value
 ///   whole, an unquoted one to the next delimiter or the next `name=` pair;
 /// - the password of a URL's user info (`https://user:x@host`);
-/// - then the device scrubber's password, secret flag and cookie rules
-///   ([`cut_password_values`]): `pass`, `pw`, `psk`, `passcode`, and a
-///   password with `,;&}` in it whole (FT-1806).
+/// - then the device scrubber's key list, password, secret flag and cookie
+///   rules ([`cut_secret_values`]): `auth`, `credentials`, `session_id`,
+///   `pass`, `psk`, a password with `,;&}` in it whole and the rest
+///   (FT-1806).
 pub fn redact_pairs(line: &str) -> String {
     let own = own_pairs(line);
-    let cut = cut_password_values(&own.replace(MASK, "<secret>")).replace("<secret>", MASK);
+    let cut = cut_secret_values(&own.replace(MASK, "<secret>")).replace("<secret>", MASK);
     // Only a change that hides more; not one that drops brackets.
     let visible = |s: &str| {
         s.replace(MASK, "")
@@ -1259,6 +1262,38 @@ mod tests {
             assert!(!out.contains(a) && !out.contains(b), "{line} -> {out}");
         }
         for line in ["bypass: enabled", "first pass: ok", "pass=12 fail=0"] {
+            assert_eq!(redact_pairs(line), line);
+        }
+    }
+
+    /// The device's key list, and lines that stay.
+    #[test]
+    fn the_device_key_list_is_used() {
+        let v = ["Qm7x", "Lp2z"].concat();
+        for key in [
+            "auth",
+            "proxy_auth",
+            "credential",
+            "credentials",
+            "session_id",
+            "sessionid",
+            "cookie",
+            "access_key",
+            "client-secret",
+            "accessToken",
+            "DBPASSWORD",
+            "pwd",
+        ] {
+            for line in [format!("x {key}={v} y"), format!("{key}: {v}")] {
+                let out = redact_pairs(&line);
+                assert!(!out.contains(&v), "{line} -> {out}");
+            }
+        }
+        for line in [
+            "authorization denied",
+            "author: someone",
+            "auth failed for unit flynnosd.service",
+        ] {
             assert_eq!(redact_pairs(line), line);
         }
     }

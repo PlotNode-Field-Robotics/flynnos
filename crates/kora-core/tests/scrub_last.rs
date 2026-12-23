@@ -99,3 +99,127 @@ fn the_server_rules_cut_passwords_and_cookies_only() {
         "alice@example.com authorization denied"
     );
 }
+
+#[test]
+fn in_a_login_whatever_follows_the_user_goes() {
+    for cmd in [
+        "docker login",
+        "podman login",
+        "nerdctl login",
+        "buildah login",
+        "curl",
+        "wget",
+        "kubectl exec x -- curl",
+        "curl 'https://x.example/?a=1&b=2'",
+        "curl \"https://x.example/?a=1;b=2\"",
+    ] {
+        for pass in ["qzv", "secret", "1000", "Qz-7", "AppGroup"] {
+            for flag in [
+                "-u admin:",
+                "--user admin:",
+                "--user=admin:",
+                "--proxy-user admin:",
+                "-uadmin:",
+                "-u=admin:",
+                "-su admin:",
+            ] {
+                let line = format!("{cmd} {flag}{pass} -v");
+                let out = clean(&line);
+                assert_eq!(out, format!("{cmd} {flag}<secret> -v"), "{line}");
+            }
+        }
+    }
+    for (line, want) in [
+        (
+            "curl -u \"admin:two words\" x",
+            "curl -u \"admin:<secret>\" x",
+        ),
+        ("curl -u 'admin:qzv' x", "curl -u 'admin:<secret>' x"),
+        ("curl -u admin:'q z' x", "curl -u admin:<secret> x"),
+        (
+            "sh -c 'curl -u admin:qzv'",
+            "sh -c 'curl -u admin:<secret>'",
+        ),
+        (
+            "curl -u \"admin:qzv never closed",
+            "curl -u \"admin:<secret>",
+        ),
+        ("curl -uadmin:ab;c&d) x", "curl -uadmin:<secret> x"),
+        (
+            "curl -u CORP\\admin:qzv x",
+            "curl -u CORP\\admin:<secret> x",
+        ),
+    ] {
+        assert_eq!(clean(line), want, "{line}");
+    }
+}
+
+#[test]
+fn a_user_and_group_outside_a_login_stays() {
+    for line in [
+        "docker run -u app:AppGroup img",
+        "docker exec -u root:root web curl http://x.example/",
+        "sudo -u app:staff curl http://x.example/",
+        "echo curl ok; docker run -u app:AppGroup img",
+        "chown -R app:AppGroup /srv/data",
+        "rsync --chown=app:staff a b",
+        "curl --username:abc",
+        "date -u +%H:%M",
+    ] {
+        assert_eq!(clean(line), line);
+    }
+}
+
+#[test]
+fn a_token_with_no_scheme_leaves_no_front() {
+    let head = ["zq7vk2mt", "4xpw9rbn"].concat();
+    let tail = ["gcydls8h", "fjgue5ao"].concat();
+    for c in ["~", "!", "=", "==", "!~"] {
+        for tok in [
+            format!("{head}{c}{tail}"),
+            format!("{c}{head}{tail}"),
+            format!("{head}{c}"),
+            format!("{head}{c}{}", "mnbvcxz".repeat(11)),
+        ] {
+            let line = format!("login {tok}@host.example ok");
+            let out = clean(&line);
+            for part in [&head[..8], &tail[8..], "mnbvcxz"] {
+                assert!(!out.contains(part), "{line} -> {out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_name_in_front_of_an_address_stays() {
+    for (line, want) in [
+        ("to=bob@example.com", "to=<email>"),
+        ("--author=bob@example.com", "--author=<email>"),
+        ("user.email=bob@example.com", "user.email=<email>"),
+        ("EMAIL2=bob@example.com x", "EMAIL2=<email> x"),
+        ("SMTP2GO_USER=bob@example.com", "SMTP2GO_USER=<email>"),
+        ("?a=1&reply-to=bob@example.com", "?a=1&reply-to=<email>"),
+        ("from = bob@example.com!", "from = <email>!"),
+    ] {
+        assert_eq!(clean(line), want, "{line}");
+    }
+}
+
+/// What the collectors say about waiting updates and unreadable drives stays
+/// readable (#1015).
+#[test]
+fn update_and_drive_messages_stay() {
+    for line in [
+        "3 security updates pending: openssl, libssl3, passwd and 1 more (automatic updates have not installed them). Reboot required",
+        "1 security updates pending: pg-ssl. Other updates: 1: pg-editor. Reboot required",
+        "2 packages have been kept back: linux-image-amd64, libcurl4",
+        "*** System restart required *** for: linux-base, libc6, dbus",
+        "dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.",
+        "this device can't check for updates (apt-get failed)",
+        "apt-get -s upgrade failed (exit 100)",
+        "smartctl cannot check the drives: Smartctl open device: /dev/x failed: Permission denied",
+        "this device checks for updates again",
+    ] {
+        assert_eq!(clean(line), line);
+    }
+}
