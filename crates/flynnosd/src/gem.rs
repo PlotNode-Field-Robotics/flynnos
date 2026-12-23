@@ -18,7 +18,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "status",
         "status",
-        "service manager state plus the health endpoint; exit 3 if not running",
+        "service manager state plus the health endpoint; exit 3 if not running, 4 if the store is read-only",
     ),
     (
         "verify",
