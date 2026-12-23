@@ -954,6 +954,10 @@ pub fn show_text(s: &Value) -> String {
     let mut body = String::new();
     for f in &files {
         let path = t(&f["path"]);
+        // a file whose text is not printed here may have them too
+        if f["hidden"] == json!(true) {
+            hidden.set(true);
+        }
         if let Some(p) = f["problem"].as_str()
             && f["kind"] != json!("refused")
         {
@@ -1160,6 +1164,15 @@ mod tests {
         let o = show_text(&procedure("one\n\u{feff}two"));
         assert!(o.contains("<U+FEFF>two"), "{o}");
         assert!(!o.contains("owner confirm"), "{o}");
+        // a file that is only listed, or too big to print, is flagged too
+        for kind in ["listed", "not_shown"] {
+            let mut s = procedure("one");
+            s["files"].as_array_mut().unwrap().push(json!(
+                {"path":"references/a.md","sha256":"bb","size":4,"kind":kind,"hidden":true}));
+            let o = show_text(&s);
+            assert!(o.contains("!!! hidden characters"), "{o}");
+            assert!(!o.contains("owner confirm"), "{o}");
+        }
     }
 
     #[test]
