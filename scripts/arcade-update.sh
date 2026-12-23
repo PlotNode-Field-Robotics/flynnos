@@ -609,7 +609,11 @@ undo_update() { # $1 = why, for the failed list
     return 0
   fi
   sudo rm -f "$PENDING"
+  # read-only with the previous build too: the box, not this build, so it is
+  # listed as for any unhealthy box and tried again once the box is healthy
   if read_only; then
+    sudo sed -i "s/^\($p_sha [^ ]*\) \(rolled back\|interrupted\):.*/\1 unhealthy-box: the store is read-only after the rollback too/" "$FAILED" \
+      || err "could not relist $p_sha in $FAILED"
     err "WARNING: after the rollback $READ_ONLY"
     journal "WARNING: after the rollback of $p_sha $READ_ONLY"
   fi
@@ -662,16 +666,22 @@ topdir=${tarball%.tar.gz}
 # the short sha in the name is the build (VERSION in the tarball must agree)
 build_sha=${topdir#flynnos-aarch64-linux-}
 
+# Nothing to install. Unattended, a read-only store still fails the run.
+quiet_exit() {
+  [ "$AUTO" != 1 ] || ! read_only || fail_again "$READ_ONLY"
+  exit 0
+}
+
 # The cheap check: the few bytes of SHA256SUMS say whether there is anything to do.
 if [ "$FORCE" != 1 ]; then
   if [ "$build_sha" = "$old_sha" ]; then
     net_ok
     [ "$AUTO" = 1 ] || say "Already up to date ($build_sha). FORCE=1 reinstalls."
-    exit 0
+    quiet_exit
   fi
   if is_failed "$build_sha"; then
     net_ok
-    [ "$AUTO" != 1 ] || exit 0
+    [ "$AUTO" != 1 ] || quiet_exit
     die "build $build_sha failed or was rolled back before (see $FAILED); FORCE=1 tries it again"
   fi
 fi
@@ -686,12 +696,14 @@ if [ "$AUTO" = 1 ]; then
     fail_again "$SERVICE is STOPPED, so build $build_sha waits; nothing changed (start it to go on)"
   fi
   settle
-  if ! { plain_ok && running_is "$BIN_DIR/flynnosd" && wait_for portal_ok "$(current_web_id)" ""; }; then
+  ro=""
+  ! read_only || ro=$READ_ONLY # an older flynnosd exits 0 on a read-only store
+  if [ -n "$ro" ] || ! { plain_ok && running_is "$BIN_DIR/flynnosd" && wait_for portal_ok "$(current_web_id)" ""; }; then
     sick=1
-    ! read_only || { err "WARNING: $READ_ONLY"; journal "WARNING: $READ_ONLY"; }
     if is_waiting "$build_sha"; then
-      fail_again "the running install is NOT HEALTHY and build $build_sha did not fix it (rolled back); waiting for a newer build or a repair by hand"
+      fail_again "the running install is NOT HEALTHY and build $build_sha did not fix it (rolled back); waiting for a newer build or a repair by hand${ro:+; $ro}"
     fi
+    [ -z "$ro" ] || { err "WARNING: $ro"; journal "WARNING: $ro"; }
     err "WARNING: the running install is not healthy (systemd, flynnosd status, the running file, or the Portal through Caddy at $PORTAL_URL)"
     journal "WARNING: the running install is NOT HEALTHY (local or through Caddy at PORTAL_URL); trying the newer build $build_sha"
   fi
