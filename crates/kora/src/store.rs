@@ -21,7 +21,7 @@
 //! ([`Store::compact_incidents`]). [`Store::prune`] runs on a schedule and
 //! removes whole day files only.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -201,9 +201,10 @@ impl Store {
         writeln!(f, "{id}").map_err(|e| self.err("batches", e))
     }
 
-    /// The batch ids taken on the last `days` UTC days up to `now_ms`.
-    pub fn load_batch_ids(&self, now_ms: i64, days: i64) -> HashSet<String> {
-        let mut out = HashSet::new();
+    /// The batch ids taken on the last `days` UTC days up to `now_ms`, by
+    /// day number.
+    pub fn load_batch_ids(&self, now_ms: i64, days: i64) -> BTreeMap<i64, HashSet<String>> {
+        let mut out: BTreeMap<i64, HashSet<String>> = BTreeMap::new();
         let today = now_ms.div_euclid(DAY_MS);
         for d in (today - days + 1)..=today {
             let (y, m, dd) = civil_from_days(d);
@@ -213,7 +214,7 @@ impl Store {
                 .join(format!("{y:04}-{m:02}-{dd:02}.ids"));
             // bytes, not text: one damaged line never hides the rest
             if let Ok(bytes) = std::fs::read(&path) {
-                out.extend(
+                out.entry(d).or_default().extend(
                     bytes
                         .split(|b| *b == b'\n')
                         .filter_map(|l| std::str::from_utf8(l).ok())
@@ -351,8 +352,22 @@ impl Store {
         order.into_iter().filter_map(|id| by.remove(&id)).collect()
     }
 
+    /// Every would-have, in the order first written; a later line with the
+    /// same id takes its place.
     pub fn load_would_haves(&self) -> Vec<StoredWouldHave> {
-        files::read_lines(&self.root.join("would_haves.jsonl"))
+        let lines: Vec<StoredWouldHave> = files::read_lines(&self.root.join("would_haves.jsonl"));
+        let mut at: BTreeMap<String, usize> = BTreeMap::new();
+        let mut out: Vec<StoredWouldHave> = Vec::with_capacity(lines.len());
+        for w in lines {
+            match at.get(&w.plan.id) {
+                Some(i) => out[*i] = w,
+                None => {
+                    at.insert(w.plan.id.clone(), out.len());
+                    out.push(w);
+                }
+            }
+        }
+        out
     }
 
     pub fn load_marks(&self) -> Vec<Mark> {

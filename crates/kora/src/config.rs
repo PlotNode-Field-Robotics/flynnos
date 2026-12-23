@@ -9,6 +9,8 @@
 //! tickets_per_hour = 10            # new tickets per hour, then one rollup
 //! heartbeat_misses = 3
 //! sleepy_devices = ["DV-7"]        # laptops: "last seen", a ticket after 7 days, never the phone
+//! off_on_purpose = ["DV-5"]        # switched off on purpose: no silence, no alert, no ticket
+//! accepted_settings = { DV-9 = ["firewall", "filevault"] }  # off and accepted: not a problem
 //! alert_cooldown_min = 120
 //! lab_repo = "owner/kora-proving-ground"
 //! lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
@@ -19,6 +21,7 @@
 //! Only a token file's path is ever written here (RL-51): the token is read
 //! when the lab pull runs, never logged and never kept.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -48,6 +51,14 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "kora.sleepy_devices",
         "list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone",
+    ),
+    (
+        "kora.off_on_purpose",
+        "list of device ids, default empty; devices switched off on purpose: while one is off Kora opens no silence incident, alert or ticket for it and its health row says it is listed as off on purpose; while it is on its events count, its silence does not (a watcher saying only that it is unreachable is kept raw and makes no incident)",
+    ),
+    (
+        "kora.accepted_settings",
+        "table of device id to list of security settings (sip, filevault, firewall, gatekeeper), default empty; a setting that is off and accepted on that device makes no incident, plan or ticket (its events stay stored, the health view lists it); any other setting that goes off still counts",
     ),
     (
         "kora.batches_per_min",
@@ -135,8 +146,13 @@ pub const KEYS: &[(&str, &str)] = &[
 /// ticket, never a phone alert).
 pub const SLEEPY_TICKET_DAYS: i64 = 7;
 
-/// The most devices `sleepy_devices` takes.
+/// The most devices `sleepy_devices` takes (also `off_on_purpose` and
+/// `accepted_settings`).
 pub const MAX_SLEEPY: usize = 64;
+
+/// The security settings a Tentacle reports as off (the Mac agent's four):
+/// what `accepted_settings` may name.
+pub const POSTURE_SETTINGS: &[&str] = &["sip", "filevault", "firewall", "gatekeeper"];
 
 /// A config value Kora refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +181,10 @@ pub struct KoraConfig {
     pub heartbeat_misses: u32,
     /// Devices whose silence is normal (laptops): see [`SLEEPY_TICKET_DAYS`].
     pub sleepy_devices: Vec<String>,
+    /// Devices that are off on purpose: their silence is not a problem.
+    pub off_on_purpose: Vec<String>,
+    /// Device to the security settings that may be off on it.
+    pub accepted_settings: BTreeMap<String, BTreeSet<String>>,
     pub batches_per_min: u32,
     pub events_per_min: u32,
     pub incident_window_min: u32,
@@ -251,6 +271,8 @@ impl Default for KoraConfig {
             retention_days: 30,
             heartbeat_misses: 3,
             sleepy_devices: Vec::new(),
+            off_on_purpose: Vec::new(),
+            accepted_settings: BTreeMap::new(),
             batches_per_min: 30,
             events_per_min: 5000,
             incident_window_min: 30,
@@ -334,6 +356,82 @@ pub fn valid_repo(s: &str) -> bool {
     matches!(s.split_once('/'), Some((o, n)) if ok(o) && ok(n) && !n.contains('/'))
 }
 
+/// A refused value as the error shows it (`toml::Value` has no `Display`
+/// without the crate's writer, which the daemon does not ask for).
+fn shown(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => format!("{s:?}"),
+        other => format!("a {}", other.type_str()),
+    }
+}
+
+/// A list of device ids, without repeats.
+fn device_list(t: &mut toml::Table, key: &str) -> Result<Vec<String>, ConfigError> {
+    let want = format!("a list of at most {MAX_SLEEPY} device ids such as \"DV-7\"");
+    let mut out: Vec<String> = Vec::new();
+    match t.remove(key) {
+        None => {}
+        Some(toml::Value::Array(a)) if a.len() <= MAX_SLEEPY => {
+            for v in a {
+                match v {
+                    toml::Value::String(d) if kora_core::batch::valid_device(&d) => {
+                        if !out.contains(&d) {
+                            out.push(d);
+                        }
+                    }
+                    other => return Err(invalid(key, &format!("{want}, not {}", shown(&other)))),
+                }
+            }
+        }
+        Some(_) => return Err(invalid(key, &want)),
+    }
+    Ok(out)
+}
+
+/// `accepted_settings = { DV-9 = ["firewall"] }`.
+fn accepted_settings(
+    t: &mut toml::Table,
+) -> Result<BTreeMap<String, BTreeSet<String>>, ConfigError> {
+    const KEY: &str = "accepted_settings";
+    let names = POSTURE_SETTINGS.join(", ");
+    let want = format!(
+        "a table of at most {MAX_SLEEPY} device ids to lists of settings ({names}), such as {{ DV-9 = [\"firewall\"] }}"
+    );
+    let mut out = BTreeMap::new();
+    let table = match t.remove(KEY) {
+        None => return Ok(out),
+        Some(toml::Value::Table(x)) if x.len() <= MAX_SLEEPY => x,
+        Some(_) => return Err(invalid(KEY, &want)),
+    };
+    for (device, list) in table {
+        if !kora_core::batch::valid_device(&device) {
+            return Err(invalid(KEY, &format!("{want}; unknown device {device:?}")));
+        }
+        let toml::Value::Array(list) = list else {
+            return Err(invalid(KEY, &want));
+        };
+        let mut set = BTreeSet::new();
+        for v in list {
+            match v {
+                toml::Value::String(s) if POSTURE_SETTINGS.contains(&s.as_str()) => {
+                    set.insert(s);
+                }
+                other => {
+                    return Err(invalid(
+                        KEY,
+                        &format!(
+                            "one of {names} for {device}; unknown setting {}",
+                            shown(&other)
+                        ),
+                    ));
+                }
+            }
+        }
+        out.insert(device, set);
+    }
+    Ok(out)
+}
+
 /// Parse the `[kora]` table (already taken out of the config file).
 pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     let mut c = KoraConfig::default();
@@ -391,32 +489,9 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
         120,
         &mut c.explain_timeout_s,
     )?;
-    match t.remove("sleepy_devices") {
-        None => {}
-        Some(toml::Value::Array(a)) if a.len() <= MAX_SLEEPY => {
-            for v in a {
-                match v {
-                    toml::Value::String(d) if kora_core::batch::valid_device(&d) => {
-                        if !c.sleepy_devices.contains(&d) {
-                            c.sleepy_devices.push(d);
-                        }
-                    }
-                    _ => {
-                        return Err(invalid(
-                            "sleepy_devices",
-                            "a list of device ids such as \"DV-7\"",
-                        ));
-                    }
-                }
-            }
-        }
-        Some(_) => {
-            return Err(invalid(
-                "sleepy_devices",
-                &format!("a list of at most {MAX_SLEEPY} device ids such as \"DV-7\""),
-            ));
-        }
-    }
+    c.sleepy_devices = device_list(&mut t, "sleepy_devices")?;
+    c.off_on_purpose = device_list(&mut t, "off_on_purpose")?;
+    c.accepted_settings = accepted_settings(&mut t)?;
     c.maps_dir = abs_path(&mut t, "maps_dir")?;
     c.lab_token_file = abs_path(&mut t, "lab_token_file")?;
     c.explain_token_file = abs_path(&mut t, "explain_token_file")?;
@@ -603,8 +678,21 @@ mod tests {
     }
 
     #[test]
+    fn off_on_purpose_and_accepted_settings_are_strict() {
+        let c = p("off_on_purpose = [\"DV-5\", \"DV-5\"]\naccepted_settings = { DV-9 = [\"firewall\", \"filevault\"] }").unwrap();
+        assert_eq!(c.off_on_purpose, ["DV-5"]);
+        assert_eq!(c.accepted_settings["DV-9"].len(), 2);
+        let said = |s: &str| p(s).unwrap_err().to_string();
+        assert!(said("off_on_purpose = [\"the box\"]").contains("the box"));
+        assert!(said("accepted_settings = { laptop = [\"sip\"] }").contains("unknown device"));
+        assert!(said("accepted_settings = { DV-9 = [\"firewal\"] }").contains("unknown setting"));
+        assert!(p("accepted_settings = { DV-9 = \"sip\" }").is_err());
+        assert!(p("accepted_settings = [\"DV-9\"]").is_err());
+    }
+
+    #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_allow_addresses = [\"192.0.2.0/24\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\noff_on_purpose = [\"DV-5\"]\naccepted_settings = { DV-9 = [\"sip\"] }\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_allow_addresses = [\"192.0.2.0/24\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {

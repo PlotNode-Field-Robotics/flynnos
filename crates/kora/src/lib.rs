@@ -49,11 +49,12 @@ pub mod model;
 pub mod orders;
 pub mod plan_text;
 pub mod score;
+mod seen;
 pub mod store;
 pub mod views;
 pub mod windows;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -113,6 +114,8 @@ pub struct TicketJob {
     pub body: String,
     /// `normal`, `high` or `urgent`.
     pub priority: &'static str,
+    /// Said on a ticket that exists, beside the update.
+    pub comment: Option<String>,
 }
 
 /// Writes tickets (flynnosd: through TRON as the `kora` connector).
@@ -269,7 +272,7 @@ struct Inner {
     real: Engine,
     lab: Engine,
     hb: BTreeMap<String, HbState>,
-    seen_batches: HashSet<String>,
+    seen_batches: seen::SeenBatches,
     rate: BTreeMap<String, RateWin>,
     pending_alerts: u32,
     alert_last: BTreeMap<String, i64>,
@@ -317,6 +320,10 @@ pub struct Kora {
     /// Scoring plans an agent made over the MCP, waiting to be applied
     /// (FT-1363).
     score_plans: Mutex<score::Book>,
+    /// Devices the config names that there is no record of.
+    config_errors: Vec<String>,
+    /// Why the ingest listener is not listening (FT-1471).
+    ingest_off: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Kora {
@@ -444,7 +451,10 @@ impl Kora {
         let planner = || Planner::starter().map_err(|e| format!("kora playbooks: {e}"));
         let real_store = Store::open(&dir.join(REAL))?.with_raw_cap(raw_cap);
         let lab_store = Store::open(&dir.join(LAB))?.with_raw_cap(raw_cap);
-        let seen_batches = real_store.load_batch_ids(now_ms, BATCH_ID_DAYS);
+        let seen_batches = seen::SeenBatches::new(
+            real_store.load_batch_ids(now_ms, BATCH_ID_DAYS),
+            MAX_SEEN_BATCHES,
+        );
         let mut real = Engine::open(
             EngineCfg {
                 ns: REAL,
@@ -468,6 +478,21 @@ impl Kora {
             lab_store,
             planner()?,
         );
+        let mut config_errors = Vec::new();
+        for id in cfg
+            .off_on_purpose
+            .iter()
+            .chain(cfg.accepted_settings.keys())
+        {
+            if directory.device(id).is_none() {
+                let e = format!(
+                    "[kora] off_on_purpose or accepted_settings names {id}: unknown device, no such device record"
+                );
+                log(Level::Error, &e);
+                config_errors.push(e);
+            }
+        }
+        real.apply_settings(&cfg.off_on_purpose, &cfg.accepted_settings, now_ms);
         let saved: Saved = files::read_capped(&dir.join("kora.json"), 64 << 20)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -482,7 +507,9 @@ impl Kora {
             .alive_ms
             .map_or(0, |a| now_ms.saturating_sub(a).max(0));
         for (d, h) in hb.iter_mut() {
-            if !cfg.sleepy_devices.contains(d) {
+            if cfg.off_on_purpose.contains(d) {
+                h.silent = false;
+            } else if !cfg.sleepy_devices.contains(d) {
                 h.last_ms = h.last_ms.saturating_add(downtime).min(now_ms);
             }
         }
@@ -547,6 +574,8 @@ impl Kora {
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
             explain: explain::store::Store::open(dir),
+            config_errors,
+            ingest_off: Mutex::new(None),
             score_plans: Mutex::new(score::Book::default()),
         };
         Ok(kora)
@@ -554,6 +583,12 @@ impl Kora {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The daemon says whether the ingest listener is up: `None` is on, else
+    /// why not. The health view shows it.
+    pub fn set_ingest(&self, off: Option<String>) {
+        *self.ingest_off.lock().unwrap_or_else(|e| e.into_inner()) = off;
     }
 
     /// Kora's order key (public half, 64 hex).
@@ -849,12 +884,6 @@ impl Kora {
                 return Reply::new(503, json!({"error": "store_unavailable"}));
             }
         };
-        let _ = g.real.store.record_batch(now_ms, &seen_key);
-        if g.seen_batches.len() >= MAX_SEEN_BATCHES {
-            g.seen_batches.clear();
-        }
-        g.seen_batches.insert(seen_key);
-
         let day = now_ms.div_euclid(store::DAY_MS);
         for e in &b.events {
             let t = g.events_today.entry(e.device.clone()).or_insert((day, 0));
@@ -906,7 +935,20 @@ impl Kora {
         }
         let mut touched: Vec<String> = Vec::new();
         let mut plans = 0usize;
-        for e in &b.events {
+        // a posture sample after the lines of its batch: a line's own plan
+        // pairs with the agent's copy, the sample raises what was folded away
+        let mut events: Vec<&kora_core::Event> = b.events.iter().collect();
+        events.sort_by_key(|e| e.field("sample") == Some("posture"));
+        for e in events {
+            // a watcher saying that a device marked off on purpose cannot be
+            // reached is not news: stored raw, goes no further. What else it
+            // says about the device counts.
+            if e.device != b.device
+                && self.cfg.off_on_purpose.contains(&e.device)
+                && says_unreachable(e)
+            {
+                continue;
+            }
             let out = g.real.process(e, now_ms);
             plans += out.plans.len();
             for id in out.touched {
@@ -921,9 +963,17 @@ impl Kora {
         for id in &touched {
             self.consider(&mut g, id, now_ms);
         }
-        if let Err(e) = g.real.flush() {
-            self.log(Level::Warn, &e);
+        // the id is written down only after what the batch did is: a restart
+        // in between (or a failed write) takes the batch again, and its
+        // events are not lost (FT-1569)
+        match g.real.flush() {
+            Ok(()) => {
+                let _ = g.real.store.record_batch(now_ms, &seen_key);
+            }
+            Err(e) => self.log(Level::Warn, &e),
         }
+        g.seen_batches
+            .insert(day, day - (BATCH_ID_DAYS - 1), seen_key);
         Reply::new(
             200,
             json!({
@@ -971,7 +1021,7 @@ impl Kora {
         };
         // a device incident that is part of a cross-device one is spoken
         // for by that one
-        if rec.kind == IncidentKind::Events && rec.cross.is_some() {
+        if g.real.spoken_for(&rec) {
             return;
         }
         let notable = match rec.kind {
@@ -1010,7 +1060,12 @@ impl Kora {
             // (or a write queued) keeps being updated
             && (g.tickets.contains_key(&rec.fingerprint) || g.real.wants_ticket(&rec))
         {
-            let t = g.tickets.entry(rec.fingerprint.clone()).or_default();
+            // the same problem again goes to the ticket it has (FT-1436)
+            let fingerprint = g.real.seen_again(&rec, true, now_ms).unwrap_or_else(|| {
+                g.real.start_problem(&rec, None, now_ms);
+                rec.fingerprint.clone()
+            });
+            let t = g.tickets.entry(fingerprint.clone()).or_default();
             t.last_ms = t.last_ms.max(now_ms);
             t.incidents.insert(rec.id.clone(), rec.count);
             while t.incidents.len() > TICKET_INCIDENTS {
@@ -1021,12 +1076,32 @@ impl Kora {
             }
             // a reopened incident is one id seen again: count each return
             let (n_inc, n_ev) = (t.incidents.len() + rec.reopens as usize, t.events());
-            let job = self.ticket_job(g, &rec, n_inc, n_ev);
-            g.outbox.insert(rec.fingerprint.clone(), job);
+            let mut job = self.ticket_job(g, &rec, n_inc, n_ev);
+            job.fingerprint = fingerprint.clone();
+            // more members on the same ticket: say which
+            let added: Vec<String> = g
+                .real
+                .grown
+                .take()
+                .unwrap_or_default()
+                .iter()
+                .map(|n| engine::readable(n))
+                .collect();
+            job.comment = (!added.is_empty())
+                .then(|| format!("Kora: also on {}", enrol_safe(&added.join(", "), 1500)));
+            // a comment still waiting to be written stays with the newer job
+            if let Some(waiting) = g.outbox.get(&fingerprint).and_then(|j| j.comment.clone()) {
+                job.comment = Some(match job.comment.take() {
+                    Some(c) => format!("{waiting}\n{c}"),
+                    None => waiting,
+                });
+            }
+            g.outbox.insert(fingerprint, job);
         }
         // a sleepy device's silence never reaches the phone (its incident
-        // is high, not urgent). A cross-device incident pages only when it
-        // is urgent, which only the shared-cause classes are (FT-1365).
+        // is high, not urgent). A cross-device incident is as urgent as its
+        // most urgent member, and urgent by itself for the shared-cause
+        // classes (FT-1365); it pages only when urgent.
         let urgent = rec.urgency == Urgency::Urgent
             || (rec.kind == IncidentKind::Silence
                 && !rec
@@ -1086,6 +1161,12 @@ impl Kora {
         let mut body = String::new();
         body.push_str("Kora incident, warn mode: nothing was changed on any device.\n\n");
         body.push_str(&format!("- Devices: {}\n", names.join(", ")));
+        if rec.kind == IncidentKind::Cross {
+            body.push_str("- What:\n");
+            for line in g.real.member_list(&rec.id) {
+                body.push_str(&format!("  - {}\n", enrol_safe(&line, 200)));
+            }
+        }
         body.push_str(&format!("- Kind: {kind}\n"));
         body.push_str(&format!("- Urgency: {:?}\n", rec.urgency).to_lowercase());
         body.push_str(&format!(
@@ -1155,6 +1236,7 @@ impl Kora {
             subject,
             body,
             priority,
+            comment: None,
         }
     }
 
@@ -1184,6 +1266,10 @@ impl Kora {
             // silence: enrolled devices whose heartbeat is overdue
             let enrolled = g.enrol.enrolled_devices();
             for dev in enrolled {
+                // off on purpose: its silence is not a problem (FT-1437)
+                if self.cfg.off_on_purpose.contains(&dev) {
+                    continue;
+                }
                 let h = g.hb.entry(dev.clone()).or_insert_with(|| HbState {
                     last_ms: now_ms,
                     interval_ms: DEFAULT_INTERVAL_MS,
@@ -1472,6 +1558,7 @@ impl Kora {
             subject: format!("Kora: {n} more incidents this hour"),
             body,
             priority: "normal",
+            comment: None,
         }
     }
 
@@ -1838,6 +1925,43 @@ pub fn enrol_safe(s: &str, max: usize) -> String {
     t.trim_start_matches(['#', '>', '-', '*', '|', '`'])
         .trim()
         .to_string()
+}
+
+/// Does a watcher's report say only that the device itself cannot be
+/// reached? The probe's own "down" report, or a line that says just that.
+/// When in doubt the report is kept: "array offline" or "jellyfin service
+/// unavailable" are news about a device that answers.
+fn says_unreachable(e: &kora_core::Event) -> bool {
+    const PHRASES: &[&str] = &[
+        "unreachable",
+        "not reachable",
+        "not answering",
+        "does not answer",
+        "no answer",
+        "offline",
+        "unavailable",
+    ];
+    let m = e.message.to_ascii_lowercase();
+    let m = m.trim().trim_end_matches('.');
+    if e.source == kora_core::Source::Network
+        && (e.field("state") == Some("down") || m.starts_with("probe failed"))
+    {
+        return true;
+    }
+    // without the words naming the device in front
+    let device = e.device.to_ascii_lowercase();
+    let mut rest = m;
+    for subject in [device.as_str(), "the device", "device", "the host", "host"] {
+        if let Some(r) = rest.strip_prefix(subject) {
+            rest = r.trim_start_matches([':', ' ']);
+            break;
+        }
+    }
+    let rest = rest.strip_prefix("is ").unwrap_or(rest);
+    PHRASES.iter().any(|p| {
+        rest.strip_prefix(p)
+            .is_some_and(|after| after.is_empty() || after.starts_with(" on port "))
+    })
 }
 
 /// `YYYY-MM-DD HH:MM` in UTC.

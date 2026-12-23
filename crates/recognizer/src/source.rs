@@ -91,20 +91,30 @@ impl Default for StdRunner {
     }
 }
 
+/// Most output kept from a command.
 const MAX_OUTPUT: u64 = 64 * 1024;
+/// Most kept from the rare slow one ([`Runner::run_for`]: the package
+/// manager's dry run, long on a box with many updates waiting).
+const MAX_SLOW_OUTPUT: u64 = 4 * 1024 * 1024;
 
 impl Runner for StdRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, RunError> {
-        self.run_limit(program, args, self.timeout)
+        self.run_limit(program, args, self.timeout, MAX_OUTPUT)
     }
 
     fn run_for(&self, program: &str, args: &[&str], limit: Duration) -> Result<String, RunError> {
-        self.run_limit(program, args, limit)
+        self.run_limit(program, args, limit, MAX_SLOW_OUTPUT)
     }
 }
 
 impl StdRunner {
-    fn run_limit(&self, program: &str, args: &[&str], limit: Duration) -> Result<String, RunError> {
+    fn run_limit(
+        &self,
+        program: &str,
+        args: &[&str],
+        limit: Duration,
+        cap: u64,
+    ) -> Result<String, RunError> {
         let mut child = match Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -123,7 +133,14 @@ impl StdRunner {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Vec::new();
-            let _ = (&mut stdout).take(MAX_OUTPUT).read_to_end(&mut out);
+            let _ = (&mut stdout).take(cap).read_to_end(&mut out);
+            // past the cap the rest is read and dropped: a closed pipe
+            // would kill the command with a broken-pipe error (FT-1569)
+            let dropped = std::io::copy(&mut stdout, &mut std::io::sink()).unwrap_or(0);
+            if dropped > 0 {
+                // whole lines only (and no half of a character)
+                out.truncate(out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+            }
             let _ = tx.send(out);
         });
         let end = Instant::now() + limit;
@@ -363,6 +380,23 @@ mod tests {
             quick.run("sleep", &["5"]),
             Err(RunError::Failed(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn std_runner_drops_output_past_the_cap_and_still_succeeds() {
+        // 200,000 lines of 7 bytes or less: well past 64 KiB
+        let r = StdRunner {
+            timeout: Duration::from_secs(30),
+        };
+        let out = r.run("seq", &["200000"]).expect("not a broken pipe");
+        assert!(out.len() <= 64 * 1024 && out.ends_with('\n'));
+        assert!(out.starts_with("1\n2\n"));
+        // the slow command keeps much more
+        let all = r
+            .run_for("seq", &["200000"], Duration::from_secs(30))
+            .unwrap();
+        assert!(all.ends_with("\n200000\n"), "{}", all.len());
     }
 
     #[cfg(unix)]
