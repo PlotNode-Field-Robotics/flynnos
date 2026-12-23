@@ -882,41 +882,72 @@ fn id_token(tok: &str) -> Option<String> {
     }
 }
 
-/// The ids of a line that starts (after a list marker) with `Close(s|d)`,
-/// `Fix(es|ed)`, `Resolve(s|d)` or `Part of`, an optional colon and then ids
-/// split by commas, `and` or `&`.
+/// What follows a `Close(s|d)`, `Fix(es|ed)`, `Resolve(s|d)` or `Part of`
+/// (an optional colon) that `text` starts with.
+fn after_closing_word(text: &str) -> Option<&str> {
+    let (word, rest) = text.split_once(char::is_whitespace)?;
+    match word.trim_end_matches(':').to_ascii_lowercase().as_str() {
+        "close" | "closes" | "closed" | "fix" | "fixes" | "fixed" | "resolve" | "resolves"
+        | "resolved" => Some(rest),
+        "part" => {
+            let (of, after) = rest.trim_start().split_once(char::is_whitespace)?;
+            of.trim_end_matches(':')
+                .eq_ignore_ascii_case("of")
+                .then_some(after)
+        }
+        _ => None,
+    }
+}
+
+/// The ids of a line that starts (after a list marker) with a closing word
+/// ([`after_closing_word`]) and then ids split by commas, `and` or `&`, each
+/// with an optional remark in brackets. A full stop or semicolon ends the
+/// list; only another closing word carries on after it.
 fn line_ids(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let l = line.trim().trim_start_matches(['-', '*', '>']).trim_start();
-    let Some((word, mut rest)) = l.split_once(char::is_whitespace) else {
+    let Some(mut rest) = after_closing_word(l) else {
         return out;
     };
-    match word.trim_end_matches(':').to_ascii_lowercase().as_str() {
-        "close" | "closes" | "closed" | "fix" | "fixes" | "fixed" | "resolve" | "resolves"
-        | "resolved" => {}
-        "part" => {
-            let Some((of, after)) = rest.trim_start().split_once(char::is_whitespace) else {
-                return out;
-            };
-            if !of.trim_end_matches(':').eq_ignore_ascii_case("of") {
-                return out;
-            }
-            rest = after;
+    let mut ended = false;
+    loop {
+        rest = rest.trim_start_matches([',', ' ', '\t', '&']);
+        if rest.is_empty() {
+            break;
         }
-        _ => return out,
-    }
-    for tok in rest.split([',', ' ', '\t', '&']).filter(|t| !t.is_empty()) {
+        if let Some(remark) = rest.strip_prefix('(') {
+            let Some((_, after)) = remark.split_once(')') else {
+                break;
+            };
+            let stop = after.strip_prefix(['.', ';']);
+            ended |= stop.is_some();
+            rest = stop.unwrap_or(after);
+            continue;
+        }
+        if ended {
+            let Some(after) = after_closing_word(rest) else {
+                break;
+            };
+            rest = after;
+            ended = false;
+            continue;
+        }
+        let end = rest.find([',', ' ', '\t', '&', '(']).unwrap_or(rest.len());
+        let (tok, after) = rest.split_at(end);
+        rest = after;
         if tok.eq_ignore_ascii_case("and") {
             continue;
         }
         let Some(id) = id_token(tok) else { break };
         add_ids(&mut out, vec![id]);
+        ended = tok.ends_with(['.', ';']);
     }
     out
 }
 
 /// The ids a title is about: a leading `FT-n:` (or `FT-a, FT-b:`), a leading
-/// closing word, and the bracket groups it ends with (`(FT-1, FT-2) (#9)`).
+/// closing word, and the ids in the bracket groups it ends with
+/// (`(FT-1, FT-2) (#9)`).
 /// A title that starts with `Revert` names none.
 fn title_ids(title: &str) -> Vec<String> {
     let title = title.trim();
@@ -946,12 +977,8 @@ fn title_ids(title: &str) -> Vec<String> {
             .strip_prefix('#')
             .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
         if !pr_number {
-            let first = inner.split([',', ' ']).next().unwrap_or("");
-            let ids = if id_token(first).is_some() {
-                ft_refs(inner)
-            } else {
-                line_ids(inner)
-            };
+            // other words may sit beside the ids: `(Codex C8, FT-1035)`
+            let ids = ft_refs(inner);
             if ids.is_empty() {
                 break;
             }

@@ -243,6 +243,24 @@ fn only_a_named_form_links_and_moves_a_ticket() {
         closing_refs("t", "Part of FT-4.\n- part of: ft-5 and FT-6"),
         ["FT-4", "FT-5", "FT-6"]
     );
+    // a second closing phrase on the line; a bare id after a full stop is not read
+    assert_eq!(
+        closing_refs(
+            "t",
+            "Fixes FT-1649, FT-1668, FT-1662, FT-1705. Part of FT-1791 (items 2 and 3). FT-1650 is not fixed here."
+        ),
+        ["FT-1649", "FT-1668", "FT-1662", "FT-1705", "FT-1791"]
+    );
+    // a remark in brackets does not end the list
+    assert_eq!(
+        closing_refs("t", "Fixes FT-1 (item 2), FT-3"),
+        ["FT-1", "FT-3"]
+    );
+    // other words in the bracket group that ends a title
+    assert_eq!(
+        closing_refs("add pages (Codex C8, FT-1035) (#412)", ""),
+        ["FT-1035"]
+    );
     // a mention, a revert and a code fence count for nothing
     for title in [
         "Revert FT-9",
