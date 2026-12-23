@@ -845,8 +845,9 @@ fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> 
 /// its `total` bytes came as `raw`; the last `want` are shown. Everything is
 /// masked first and cut after, and nothing next to a cut is trusted: what
 /// may be the rest of a secret goes (FT-1608). Only a job that is `Done`
-/// printed its last word whole. While it runs, a line not finished yet is
-/// held back: no detector knows half a token (FT-1717).
+/// printed its last word whole. In any other state (running, or ended by a
+/// stop, a time limit, ...) a line not finished is held back: no detector
+/// knows half a token (FT-1717).
 fn to_show(
     hide: &Masker,
     raw: &str,
@@ -862,8 +863,6 @@ fn to_show(
     };
     if state != JobState::Done {
         text = hide.trim_partial_tail(&text);
-    }
-    if state == JobState::Running {
         // `\r` ends a line too: progress output redraws with it
         text.truncate(text.rfind(['\n', '\r']).map_or(0, |i| i + 1));
     }
@@ -1407,6 +1406,20 @@ boot() {"#;
         std::fs::write(dir.join("why"), "").unwrap();
         let o = r.check(&m, 0, "J-1", 0, 100).unwrap();
         assert_eq!((o.state, o.exit), (JobState::Lost, None));
+    }
+
+    /// FT-1717: a job that was cut off can leave half a token as its last line.
+    #[test]
+    fn an_ended_job_that_is_not_done_shows_no_unfinished_line() {
+        use JobState::{Lost, OutputLimit, Stopped, Timeout};
+        let hide = Masker::new([SECRET.to_owned()]);
+        let show = |raw: &str, state| to_show(&hide, raw, raw.len(), raw.len(), 100, state).0;
+        for state in [Stopped, Timeout, OutputLimit, Lost] {
+            for half in ["Authorization: Bearer tuvw0123", "ghp_tuvw"] {
+                assert_eq!(show(&format!("one\n{half}"), state), "one\n", "{state:?}");
+            }
+            assert_eq!(show("one\nall done\n", state), "one\nall done\n");
+        }
     }
 
     #[test]
