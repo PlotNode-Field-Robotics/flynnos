@@ -286,6 +286,9 @@ pub fn start(
             let mut ex = Exporter::new(cfg, MqttSink(client), collector, version)
                 .with_host(host.clone())
                 .with_update_flag(available);
+            if let Some(f) = crate::announced::service_file("ha-export-announced.txt") {
+                ex = ex.with_state_file(f);
+            }
             let (mut next_status, mut next_services) = (Instant::now(), Instant::now());
             loop {
                 if connected.load(Ordering::SeqCst) {

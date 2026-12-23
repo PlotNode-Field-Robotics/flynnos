@@ -575,8 +575,20 @@ fn pick(v: Value, o: &str) -> Value {
 }
 
 fn hide(v: Value, record: bool) -> Value {
+    hide_under(v, record, false)
+}
+
+/// `under`: some key above is secret-named, so every text and number in here
+/// is hidden, whatever its own key is called (FT-1545).
+fn hide_under(v: Value, record: bool, under: bool) -> Value {
     match v {
-        Value::Array(a) => Value::Array(a.into_iter().map(|x| hide(x, record)).collect()),
+        Value::String(s) if under && !s.is_empty() => json!(HIDDEN),
+        Value::Number(_) if under => json!(HIDDEN),
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .map(|x| hide_under(x, record, under))
+                .collect(),
+        ),
         Value::Object(m) => Value::Object(
             m.into_iter()
                 .map(|(k, x)| {
@@ -598,7 +610,10 @@ fn hide(v: Value, record: bool) -> Value {
                     let x = match x {
                         Value::String(s) if secret && !s.is_empty() => json!(HIDDEN),
                         Value::Number(_) if secret && record => json!(HIDDEN),
-                        x => hide(x, record),
+                        x @ (Value::Array(_) | Value::Object(_)) => {
+                            hide_under(x, record, under || secret)
+                        }
+                        x => hide_under(x, record, under),
                     };
                     (k, x)
                 })
@@ -949,6 +964,15 @@ mod tests {
         );
         // a hidden value cannot be found by its text
         assert_eq!(tidy(json!([{"password": "abc"}]), Some("abc")), json!([]));
+        // and everything nested under a secret-named key
+        let v = json!({"credentials": {"user": "a", "pass": ["b", 7]}, "tokens": ["c"]});
+        assert_eq!(
+            tidy(v, None),
+            json!({
+                "credentials": {"user": "[masked]", "pass": ["[masked]", "[masked]"]},
+                "tokens": ["[masked]"]
+            })
+        );
         let v = json!({"code": "1234", "pin": 5});
         assert_eq!(tidy(v.clone(), None), v);
         assert_eq!(

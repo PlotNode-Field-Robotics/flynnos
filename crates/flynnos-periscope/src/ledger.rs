@@ -70,7 +70,12 @@ pub enum Write {
     },
     /// A scheduled job that was told bad ran well again: comment on its open
     /// ticket (nothing when there is none, or it is closed).
-    SchedGreen { repo: String, workflow: String },
+    SchedGreen {
+        repo: String,
+        workflow: String,
+        /// The run that had failed passed on a re-run (FT-1547).
+        rerun: bool,
+    },
     /// A scheduled job that was told bad has no schedule any more (FT-1428):
     /// comment once on its open ticket (nothing when there is none, or it is
     /// closed). Never makes or reopens a ticket.
@@ -201,6 +206,9 @@ pub const SCHED_GONE_COMMENT: &str = "No active workflow with this name any more
 
 /// The comment a scheduled job's ticket gets when it runs well again.
 pub const SCHED_GREEN_COMMENT: &str = "The scheduled job ran well again (observed on GitHub by PERISCOPE). Close this ticket when you are sure it is fixed; PERISCOPE never closes it.";
+/// The same, when the run that had failed passed on a re-run: the code is
+/// not shown to be good (FT-1547).
+pub const SCHED_RERUN_COMMENT: &str = "The scheduled job's failed run is green on a re-run (observed on GitHub by PERISCOPE); the same run failed before, so this does not show the fault is fixed. PERISCOPE never closes this ticket.";
 
 impl Write {
     /// The `gh:owner/repo#N` end of a link.
@@ -237,8 +245,12 @@ impl Write {
                 url,
             } => json!({"w": "sched_bad", "repo": repo, "workflow": workflow,
                         "bad": bad_in_row, "run_since": since_ms, "missing": missing, "url": url}),
-            Write::SchedGreen { repo, workflow } => {
-                json!({"w": "sched_green", "repo": repo, "workflow": workflow})
+            Write::SchedGreen {
+                repo,
+                workflow,
+                rerun,
+            } => {
+                json!({"w": "sched_green", "repo": repo, "workflow": workflow, "rerun": rerun})
             }
             Write::SchedStopped {
                 repo,
@@ -281,7 +293,11 @@ impl Write {
             }
             "sched_green" => {
                 let (repo, workflow) = sched()?;
-                return Some(Write::SchedGreen { repo, workflow });
+                return Some(Write::SchedGreen {
+                    repo,
+                    workflow,
+                    rerun: v["rerun"].as_bool().unwrap_or(false),
+                });
             }
             "sched_stopped" => {
                 let (repo, workflow) = sched()?;
@@ -466,11 +482,14 @@ pub fn writes_for(
                     url: url.clone(),
                 },
             )),
-            EventKind::SchedGreen { workflow } => out.push((
+            EventKind::SchedGreen {
+                workflow, rerun, ..
+            } => out.push((
                 format!("sched:{}", e.key()),
                 Write::SchedGreen {
                     repo: e.repo.clone(),
                     workflow: workflow.clone(),
+                    rerun: *rerun,
                 },
             )),
             EventKind::SchedStopped { workflow, gone } => out.push((

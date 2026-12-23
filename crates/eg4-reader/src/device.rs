@@ -94,7 +94,8 @@ pub struct Poller<T: Transport, S: Sink> {
     /// Failed reads in a row of each settings block.
     settings_failures: [u32; 2],
     seen_generation: u64,
-    last_availability: Option<bool>,
+    /// The availability last sent and the generation it was sent for.
+    last_availability: Option<(u64, bool)>,
 }
 
 impl<T: Transport, S: Sink> Poller<T, S> {
@@ -133,6 +134,11 @@ impl<T: Transport, S: Sink> Poller<T, S> {
 
     pub fn consecutive_errors(&self) -> u32 {
         self.health.consecutive_errors()
+    }
+
+    /// Let go of the port's lock before the same port is opened again.
+    pub fn release_transport(&mut self) {
+        self.client.release_transport();
     }
 
     /// Use a freshly opened port (after the cable was unplugged and replugged).
@@ -186,7 +192,7 @@ impl<T: Transport, S: Sink> Poller<T, S> {
                     self.cfg.name
                 ));
             }
-            self.publish_health(now);
+            self.publish_health(now, generation);
             return self.backoff();
         };
         if self.health.consecutive_errors() > 0 {
@@ -211,7 +217,7 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         }
         self.sink
             .publish(&self.topics.state, &snap.to_json().to_string(), false);
-        self.publish_health(now);
+        self.publish_health(now, generation);
         self.poll_interval
     }
 
@@ -317,21 +323,22 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         true
     }
 
-    fn publish_health(&mut self, now: Instant) {
+    fn publish_health(&mut self, now: Instant, generation: u64) {
         let level = self.health.level(now);
         // Only fresh values are shown as live; a state that is not renewed
         // must not stay on screen as if it were.
         let online = level == Health::Up;
-        if self.last_availability != Some(online) {
+        // sent again on a new generation: a restarted broker may have lost it
+        if self.last_availability != Some((generation, online)) {
             self.sink.publish(
                 &self.topics.availability,
                 if online { "online" } else { "offline" },
                 true,
             );
-            if self.last_availability.is_some() {
+            if self.last_availability.is_some_and(|(_, o)| o != online) {
                 log::info(&format!("{}: {}", self.cfg.name, level.as_str()));
             }
-            self.last_availability = Some(online);
+            self.last_availability = Some((generation, online));
         }
         self.sink
             .publish(&self.topics.health, &health_body(level), false);
@@ -796,5 +803,40 @@ mod tests {
         let mut p = poller(vec![], policy);
         p.handle_command("nope", "1");
         assert!(p.client.into_transport().written.is_empty());
+    }
+
+    #[test]
+    fn availability_is_sent_again_on_a_new_generation_as_it_is_now() {
+        // no replies at all: the inverter is not being read
+        let opts = ClientOptions {
+            attempts: 1,
+            timeout: Duration::from_millis(20),
+            ..ClientOptions::default()
+        };
+        let client = Client::new(Mock::new(Vec::new()), opts);
+        let mut p = Poller::new(
+            cfg(),
+            client,
+            Collect::default(),
+            Policy::default(),
+            "homeassistant",
+            Duration::from_secs(10),
+            Duration::from_secs(300),
+        );
+        let topic = p.topics().availability.clone();
+        let sent = |p: &Poller<Mock, Collect>| -> Vec<String> {
+            p.sink()
+                .0
+                .iter()
+                .filter(|m| m.0 == topic)
+                .map(|m| m.1.clone())
+                .collect()
+        };
+        let now = Instant::now();
+        p.cycle(now, 1);
+        p.cycle(now, 1);
+        assert_eq!(sent(&p), ["offline"], "only on a change");
+        p.cycle(now, 2);
+        assert_eq!(sent(&p), ["offline", "offline"], "and after a reconnect");
     }
 }

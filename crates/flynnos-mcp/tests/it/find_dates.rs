@@ -139,3 +139,52 @@ fn date_fields_compare_as_instants() {
         assert_eq!(r["error"]["code"], json!("invalid_argument"), "{bad}: {r}");
     }
 }
+
+/// FT-1586: a plan's `where` took any text as a date bound and compared it as
+/// text, so `due lt "next week"` picked every dated item.
+#[test]
+fn a_where_refuses_a_date_bound_that_find_refuses() {
+    let (c, _clock) = core();
+    let p = ok(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task",
+            "fields":{"subject":"dated","due":"2026-12-10"}}]}),
+    );
+    ok(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-fd-where"}),
+    );
+    let r = c.call(
+        "plan",
+        json!({"ops":[{"op":"tag","where":{"filter":{"due":{"lt":"next week"}}},"tags":["x-fd"]}]})
+            .as_object()
+            .cloned(),
+        &who(),
+    );
+    let sc = r.structured_content.clone().unwrap_or(Value::Null);
+    assert_eq!(r.is_error, Some(true), "{sc}");
+    assert!(sc.to_string().contains("/ops/0/where/filter/due"), "{sc}");
+    // nor inside a for_each template
+    let r = c.call(
+        "plan",
+        json!({"ops":[{"op":"for_each","values":["next week"],
+            "template":{"op":"tag","where":{"filter":{"due":{"lt":"{value}"}}},"tags":["x-fd"]}}]})
+        .as_object()
+        .cloned(),
+        &who(),
+    );
+    let sc = r.structured_content.clone().unwrap_or(Value::Null);
+    assert_eq!(r.is_error, Some(true), "{sc}");
+    assert!(
+        sc.to_string().contains("/ops/0/template/where/filter/due"),
+        "{sc}"
+    );
+    // a real date still selects
+    ok(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"tag","where":{"filter":{"due":{"lt":"2026-12-25"}}},"tags":["x-fd"]}]}),
+    );
+}

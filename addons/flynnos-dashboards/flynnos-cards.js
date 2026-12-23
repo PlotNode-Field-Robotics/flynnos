@@ -850,6 +850,8 @@ const WX_ICON = { sunny: 'sun', 'clear-night': 'sun', cloudy: 'cloud', partlyclo
 class SolarToday extends FO {
   static defaults = { code: 'PV·03', title: 'Solar today', weather: 'weather.home', sun: 'sensor.sun_next_setting', t0: 6, t1: 18 };
   ids(h, c) { return [1, 2].map((n) => INV(n).pre + 'pv_power').concat([c.weather, c.sun, c.forecast_entity].filter(Boolean)); }
+  // the weather strip shows attributes; the day makes yesterday's kWh go at midnight, with PV still 0
+  sigx(h, c) { return updatedSig(h, c.weather) + new Date().toDateString(); }
   static css = `.pvtop{display:flex;align-items:flex-end;justify-content:space-between;gap:10px}.pvtop .num{font-size:44px}
 .pvbar{height:10px;margin:12px 0 6px;background:rgba(30,44,54,.6);position:relative}.pvbar i{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,rgba(255,194,71,.4),var(--amber));box-shadow:0 0 12px rgba(255,194,71,.45)}
 .socscale{display:flex;justify-content:space-between;gap:6px;font:500 9px var(--mono);letter-spacing:.1em;color:var(--mute);flex-wrap:wrap}
@@ -999,6 +1001,8 @@ reg('flynnos-energy', EnergyCard, 'Overview energy summary: bank ring, solar/cha
 class WeatherCard extends FO {
   static defaults = { code: 'WX·03', title: 'Weather', entity: 'weather.home', sun: 'sensor.sun_next_setting' };
   ids(h, c) { return [c.entity, c.sun]; }
+  // temperature, wind and cloud are attributes: the state can stay "sunny" all day
+  sigx(h, c) { return updatedSig(h, c.entity); }
   static css = `.big{display:flex;align-items:center;gap:18px}.big .ico{width:56px;height:56px;color:var(--amber);filter:drop-shadow(0 0 8px rgba(255,194,71,.6))}.big .num{font-size:60px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.grid>div{border:1px solid var(--line-2);padding:10px 12px;background:rgba(57,230,240,.03)}.grid .num{font-size:22px;margin-top:6px;display:block}
 .fc{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:14px;border:1px solid var(--line-2)}.fc>div{text-align:center;padding:10px 4px;border-right:1px solid var(--line-2)}.fc>div:last-child{border-right:0}.fc .ico{width:20px;height:20px;margin:6px auto;color:var(--amber);display:block}.fc .num{font-size:18px}.fc small{display:block;font:500 10px var(--mono);color:var(--mute);margin-top:4px}`;
@@ -1262,6 +1266,7 @@ function eeroHealth(h) {
   const bad = m.nodes.filter((n) => !n.ok); return { total: m.nodes.length, online: m.nodes.length - bad.length, bad };
 }
 /* the topology sensor's state is only a count: watch last_updated so signal and traffic changes repaint too */
+const updatedSig = (h, id) => { const s = h.states[id]; return s ? '|' + s.last_updated : ''; };
 const netSig = (h, c) => { const te = (c && c.topology_entity) || Object.keys(h.states).find((k) => k.startsWith('sensor.') && /topology$/.test(k)); const s = te && h.states[te]; return s ? '|' + s.last_updated : ''; };
 const sigCol = (s) => (s == null ? COL.bone : s >= -60 ? COL.cyan : s >= -70 ? COL.amber : COL.ember);
 const rng = (seed) => () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };

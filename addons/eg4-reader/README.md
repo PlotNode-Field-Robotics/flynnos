@@ -150,6 +150,9 @@ wrong charge voltage can damage a battery. You use writes at your own risk.
 The binary also works without Home Assistant, for example on a laptop with the
 cable attached:
 
+Only one `eg4-reader` can hold a serial port at a time: while the service is
+running, these commands answer "port in use" for its ports.
+
 ```sh
 eg4-reader --once --port /dev/ttyUSB0           # read once, print decoded values
 eg4-reader --dump --port /dev/ttyUSB0           # plus every raw register

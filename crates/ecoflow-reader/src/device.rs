@@ -300,6 +300,19 @@ impl<S: Sink> Engine<S> {
                 self.sink
                     .publish(&t, if o { "online" } else { "offline" }, true);
             }
+            // The extra batteries' too, as they are now: one whose frames
+            // stopped since the last publish is offline.
+            for n in 1..=2u8 {
+                let i = usize::from(n) - 1;
+                let Some(was) = self.extra_online[i] else {
+                    continue;
+                };
+                let on = was && self.snap.extra_fresh(n, now, EXTRA_FRESH);
+                self.extra_online[i] = Some(on);
+                let t = self.topics.extra_availability(n);
+                self.sink
+                    .publish(&t, if on { "online" } else { "offline" }, true);
+            }
             // The Wi-Fi link sensor is announced even while the unit is
             // unreachable, so a fail-over automation can see it from the start.
             for (t, p) in link_messages(&self.cfg, &self.prefix) {
@@ -582,6 +595,9 @@ pub fn serve<K: Sink>(
         }
         let until = Instant::now() + backoff;
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            // With the unit away this only answers a new broker connection
+            // (offline again); it has nothing to send to the unit.
+            engine.tick(Instant::now(), generation.load(Ordering::SeqCst));
             std::thread::sleep(Duration::from_millis(250));
         }
         backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -1087,6 +1103,21 @@ mod tests {
                 .iter()
                 .any(|(t, _, _)| t.ends_with("/ac_out/config"))
         );
+    }
+
+    #[test]
+    fn extra_availability_is_sent_again_on_a_new_generation_as_it_is_now() {
+        let (mut e, t) = engine(false);
+        feed_all(&mut e, t);
+        e.tick(t, 1);
+        let extra = "ecoflow_reader/ecoflow_delta_pro/extra1/availability";
+        let before = e.sink().count(extra);
+        e.tick(t, 2);
+        assert_eq!(e.sink().count(extra), before + 1);
+        assert_eq!(e.sink().last(extra), Some("online"));
+        // the pack's frames are old by now: it is not sent as online
+        e.tick(t + Duration::from_secs(600), 3);
+        assert_eq!(e.sink().last(extra), Some("offline"));
     }
 
     #[test]
