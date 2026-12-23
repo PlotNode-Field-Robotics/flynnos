@@ -506,7 +506,9 @@ Token buckets in memory, on the monotonic clock:
 - `/authorize`: at most 64 open consent requests, 2 per source address (a third
   replaces that address's oldest). When all 64 are open, a new one replaces the
   oldest of the busiest network (an IPv6 /48 counts as one), never one approved
-  with `grants approve`, so strangers cannot use up the slots. Per source
+  with `grants approve`, so strangers cannot use up the slots. Up to 5 requests
+  whose PIN was tried (the newest) are held on top of the 64, and a full table
+  neither drops them nor counts them for their network. Per source
   address 10 new an hour (then blocked until `grants unlock`, threat 3); refused
   requests 30/min per source address, then `429`.
 - PIN: the global count and lock and the per-request tries (threat 3); one

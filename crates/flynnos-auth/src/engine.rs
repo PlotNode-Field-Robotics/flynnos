@@ -341,13 +341,15 @@ fn network(source: &str) -> String {
 }
 
 /// Make room for one more consent request from `source` (FT-1515). A source at
-/// its own limit loses its own oldest. When all slots are taken, the busiest
-/// network loses its oldest; on a tie the asking network pays before a
-/// stranger does, so nobody pushes others out by asking again. A request the
-/// owner approved from the shell is never dropped. A request whose PIN has
-/// been tried (its check may still be running) goes only when no untried one
-/// is left (FT-1716); each such try counts towards the PIN lock, so strangers
-/// cannot hold many places this way.
+/// its own limit loses its own oldest, tried or not. When all slots are taken,
+/// the busiest network loses its oldest; on a tie the asking network pays
+/// before a stranger does, so nobody pushes others out by asking again. A
+/// request the owner approved from the shell is never dropped.
+///
+/// The newest requests whose PIN has been tried (its check may still be
+/// running), at most [`PIN_FAILURES_TO_LOCK`], get places of their own beside
+/// the [`MAX_OPEN_CONSENTS`] (FT-1716): a full table does not drop them or
+/// count them for their network, and they take no room from the others.
 fn make_room(st: &mut State, source: &str) {
     let waiting: Vec<usize> = (0..st.consents.len())
         .filter(|&i| st.consents[i].local_approval.is_none())
@@ -358,17 +360,28 @@ fn make_room(st: &mut State, source: &str) {
         .filter(|&i| st.consents[i].source == source)
         .collect();
     // new requests go on the end, so the first index is the oldest
+    let tried: Vec<usize> = waiting
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&i| st.consents[i].tries > 0)
+        .take(PIN_FAILURES_TO_LOCK as usize)
+        .collect();
     let victim = if own.len() >= MAX_OPEN_CONSENTS_PER_SOURCE {
         own.first().copied()
-    } else if st.consents.len() >= MAX_OPEN_CONSENTS {
+    } else if st.consents.len() >= MAX_OPEN_CONSENTS + tried.len() {
+        let mut pool = waiting.clone();
+        pool.retain(|i| !tried.contains(i));
+        // nothing else to drop: the table stays bounded
+        if pool.is_empty() {
+            pool = waiting;
+        }
         let mine = network(source);
-        let nets: Vec<(usize, String)> = waiting
+        let nets: Vec<(usize, String)> = pool
             .iter()
             .map(|&i| (i, network(&st.consents[i].source)))
             .collect();
-        let untried = nets.iter().any(|(i, _)| st.consents[*i].tries == 0);
         nets.iter()
-            .filter(|(i, _)| !untried || st.consents[*i].tries == 0)
             .max_by_key(|(i, n)| {
                 let open = nets.iter().filter(|(_, m)| m == n).count();
                 (open, *n == mine, std::cmp::Reverse(*i))

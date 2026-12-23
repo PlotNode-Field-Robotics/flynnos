@@ -1250,6 +1250,8 @@ mod tests {
         for i in 0..4 {
             f.ingest(rec("noisy", Level::Error, &format!("n{i}")), 0);
         }
+        let held = f.ring.iter().filter(|e| e.source.as_str() == "noisy");
+        assert_eq!(held.count(), 2);
         for i in 0..5 {
             f.ingest(rec("usb", Level::Info, &format!("u{i}")), 0);
         }
