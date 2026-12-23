@@ -385,7 +385,7 @@ case "\$1" in
     "\$BOX/running" health || exit 1
     s=\$("\$BOX/running" state)
     echo "{\"status\":\"\$s\",\"version\":\"\$("\$BOX/running" version | cut -d' ' -f2)\"}"
-    # $BOX/old-exit: version 1 is from before exit 4
+    # old-exit in the box: version 1 is from before exit 4
     [ "\$s" != read_only ] || { [ -e "\$BOX/old-exit" ] && [ "\$("\$BOX/running" version)" = "flynnosd 1" ]; } || exit 4 ;;
 esac
 EOF
