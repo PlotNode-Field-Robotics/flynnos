@@ -68,9 +68,8 @@ export function registerGlobalActions(): () => void {
       id: 'nav.review',
       label: 'Go to Review',
       shortcut: 'g r',
-      // All screens > Review, and the palette
+      // the Review entry in the side menu, and the palette
       touch: 'menu',
-      via: 'more',
       run: () => navigate('review'),
     },
   ];

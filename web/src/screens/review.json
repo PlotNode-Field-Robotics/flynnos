@@ -5,6 +5,11 @@
   "label": "Review",
   "hint": "Unconfirmed guesses and proposals",
   "component": "Review",
-  "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "review",
+    "icon": "review",
+    "group": "more",
+    "order": 20
+  }
 }
