@@ -64,7 +64,13 @@ the tag `tentacle-v<version>` on the merged commit.
 
 Each tarball `tentacle-<version>-<target>.tar.gz` holds `tentacle`,
 `tentacle-act` and the `dist/` folder (units and example config). The installer
-never installs or enables `tentacle-act` on its own.
+never installs or enables `tentacle-act` on its own; one that is already
+installed (binary, unit, socket) is updated with the rest.
+
+**Updates are one step per file (FT-1575).** `install.sh` and the fleet
+updater write a copy beside each file, sync it and `mv` it into place, units
+first and the programs last, and keep what they replaced as `FILE.prev`. A
+rollback puts the program and the units back and reloads systemd.
 
 ## Install from a release
 
@@ -77,7 +83,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.49
+v=0.3.51
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -198,8 +204,21 @@ already stopped before the Tentacle first saw it; calendar rhythms such as
 "days 1 to 7 of a month"; `OnBootSec`-only timers; a disk going from 90% to
 99% is not decided again; two disks sent under the same name share one
 incident; static timers stopped on purpose by their service; a disk mounted
-under `/home` or `/root`, which the service cannot see; a mergerfs pool
-itself (its member disks are watched).
+under `/root` or `/run/user`, which the service cannot see; a mergerfs pool
+itself (its member disks are watched); a ZFS dataset that hits its own quota
+while its pool has room.
+
+**What the service sees.** `/home` is mounted read-only, not hidden, so that
+it can be measured. The Tentacle runs as its own user with no `CAP_DAC_*`, so
+it can read there only what any account on the machine can. The mount checks
+read the host's table (`/proc/1/mountinfo`) and take read-only from the file
+system's own options, not from the sandbox's.
+
+**ZFS (FT-1580).** One disk sample per pool, from `zpool list` (asked only
+when something ZFS is mounted), at the root dataset's mount point or else the
+shortest one. The ARC above its floor counts as available memory. If `zpool`
+is missing or keeps failing, an event says so once and the figures are per
+dataset (marked `zfs=per_dataset`), which can never close a full-disk report.
 
 **Limits of the service.** `dist/tentacle.service` allows 256 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
@@ -350,12 +369,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.49-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.51-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.49-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.51-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

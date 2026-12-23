@@ -36,6 +36,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::collectors::metrics::{ZPOOL_LIST, arc_reclaimable_kb, parse_zpool, pool_of};
 use crate::util::run_cmd;
 
 /// Longest time one call to [`Prober::answers`] may take in all.
@@ -177,6 +178,8 @@ pub struct Prober {
     cfg: Arc<ProbeCfg>,
     facts: Facts,
     state: Arc<Mutex<State>>,
+    /// The `zpool` program.
+    zpool: Arc<str>,
 }
 
 impl Prober {
@@ -186,7 +189,14 @@ impl Prober {
             cfg: Arc::new(cfg),
             facts,
             state: Arc::new(Mutex::new(State::default())),
+            zpool: ZPOOL_LIST[0].into(),
         }
+    }
+
+    /// Run `program` for `zpool` (tests).
+    pub fn with_zpool(mut self, program: &str) -> Prober {
+        self.zpool = program.into();
+        self
     }
 
     /// Answer what can be answered of `checks` (rendered, `verb:arg:arg`).
@@ -370,7 +380,7 @@ impl Prober {
             }
             "disk_used_above" => {
                 let n: f64 = arg(1)?.parse().ok()?;
-                self.disk_used_pct(arg(0)?).map(|u| u > n)
+                self.disk_used_above(arg(0)?, n)
             }
             _ => None,
         }
@@ -408,20 +418,31 @@ impl Prober {
 
     /// `Some(None)`: not mounted. `Some(Some(ro))`: mounted. `None`: the
     /// mount table could not be read.
+    ///
+    /// Asked of the host's table (PID 1's), not the sandbox's, which has
+    /// mounts of its own over `/tmp`, `/root` and the like. Read-only is what
+    /// the file system says (the options after ` - `): under
+    /// `ProtectSystem=strict` every mount is `ro` to the Tentacle while the
+    /// host writes to it.
     fn mount(&self, path: &str) -> Option<Option<bool>> {
-        let text = read_capped(&self.cfg.proc_root.join("self/mountinfo"), 1 << 20)?;
-        let mut found = None;
-        for line in text.lines() {
-            let f: Vec<&str> = line.split(' ').collect();
-            if f.len() < 7 {
-                continue;
-            }
-            if unescape_mount(f[4]) == path {
-                let ro = f[5].split(',').any(|o| o == "ro");
-                found = Some(ro);
-            }
-        }
-        Some(found)
+        let text = self.host_mounts()?;
+        Some(
+            mount_lines(&text)
+                .filter(|m| m.target == path)
+                .last()
+                .map(|m| m.read_only),
+        )
+    }
+
+    /// PID 1's mount table, or our own where that cannot be read.
+    fn host_mounts(&self) -> Option<String> {
+        read_capped(&self.cfg.proc_root.join("1/mountinfo"), 1 << 20)
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.own_mounts())
+    }
+
+    fn own_mounts(&self) -> Option<String> {
+        read_capped(&self.cfg.proc_root.join("self/mountinfo"), 1 << 20)
     }
 
     fn block_device(&self, uuid: &str) -> Option<bool> {
@@ -448,7 +469,12 @@ impl Prober {
                 .ok()
         };
         let total = kb("MemTotal")?;
-        let avail = kb("MemAvailable")?;
+        let arc = read_capped(
+            &self.cfg.proc_root.join("spl/kstat/zfs/arcstats"),
+            64 * 1024,
+        )
+        .map_or(0, |t| arc_reclaimable_kb(&t));
+        let avail = (kb("MemAvailable")? + arc as f64).min(total);
         (total > 0.0).then(|| (total - avail) / total * 100.0)
     }
 
@@ -469,10 +495,39 @@ impl Prober {
         best
     }
 
-    fn disk_used_pct(&self, mount: &str) -> Option<f64> {
+    /// A ZFS mount is judged by its pool, as the disk samples are. When the
+    /// pool cannot be read the dataset's own figure can say yes, never no.
+    fn disk_used_above(&self, mount: &str, n: f64) -> Option<bool> {
         if !mount.starts_with('/') {
             return None;
         }
+        let host = self.host_mounts().unwrap_or_default();
+        let own = self.own_mounts().unwrap_or_default();
+        let (on_host, seen) = (covering(&host, mount), covering(&own, mount));
+        // something of the sandbox's lies over it: `df` would answer for that
+        if let (Some(h), Some(s)) = (&on_host, &seen)
+            && h.dev != s.dev
+        {
+            return None;
+        }
+        let Some(zfs) = on_host.filter(|m| m.fstype == "zfs") else {
+            return self.disk_used_pct(mount).map(|u| u > n);
+        };
+        let mut argv: Vec<String> = ZPOOL_LIST.iter().map(|s| (*s).to_string()).collect();
+        argv[0] = self.zpool.to_string();
+        let pool = self
+            .run_probe(&argv)
+            .filter(|o| o.code == Some(0))
+            .and_then(|o| {
+                parse_zpool(&String::from_utf8_lossy(&o.stdout)).remove(pool_of(&zfs.source))
+            });
+        match pool {
+            Some(p) => Some(p.used_pct() > n),
+            None => self.disk_used_pct(mount).filter(|u| *u > n).map(|_| true),
+        }
+    }
+
+    fn disk_used_pct(&self, mount: &str) -> Option<f64> {
         let o = self.run_probe(&["df".into(), "-P".into(), mount.to_string()])?;
         if o.code != Some(0) {
             return None;
@@ -515,6 +570,40 @@ fn read_capped(p: &std::path::Path, max: u64) -> Option<String> {
         .read_to_string(&mut s)
         .ok()?;
     Some(s)
+}
+
+/// One mountinfo line, as far as the checks read it.
+struct MountLine {
+    /// `major:minor`.
+    dev: String,
+    target: String,
+    fstype: String,
+    source: String,
+    read_only: bool,
+}
+
+fn mount_lines(text: &str) -> impl Iterator<Item = MountLine> {
+    text.lines().filter_map(|line| {
+        let (mount, fs) = line.split_once(" - ")?;
+        let mut m = mount.split(' ').skip(2);
+        let (dev, target) = (m.next()?, m.nth(1)?);
+        let mut f = fs.split(' ');
+        let (fstype, source, options) = (f.next()?, f.next()?, f.next()?);
+        Some(MountLine {
+            dev: dev.to_string(),
+            target: unescape_mount(target),
+            fstype: fstype.to_string(),
+            source: source.to_string(),
+            read_only: options.split(',').any(|o| o == "ro"),
+        })
+    })
+}
+
+/// The mount that `path` is on: the deepest one above it, the last of those.
+fn covering(text: &str, path: &str) -> Option<MountLine> {
+    mount_lines(text)
+        .filter(|m| std::path::Path::new(path).starts_with(&m.target))
+        .max_by_key(|m| m.target.len())
 }
 
 /// `\040` in a mount point is a space, and so on.

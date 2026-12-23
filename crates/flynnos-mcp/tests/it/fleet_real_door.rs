@@ -66,6 +66,7 @@ fn a_leftover_question_is_read_and_retired_by_the_real_tools() {
         let q = f.question(&id).unwrap().expect("a question");
         assert!(q.ours, "the creating agent is recognised");
         assert!(q.answer.is_none());
+        assert!(!q.closed);
         assert_eq!(q.subject, subject);
         id
     };
@@ -79,6 +80,11 @@ fn a_leftover_question_is_read_and_retired_by_the_real_tools() {
     let mut f = open(&data, "tentacle-fleet");
     f.retire_question("k-door-retire-1", &id, "retired by the updater: test")
         .expect("retire");
+    let q = f.question(&id).unwrap().expect("a question");
+    assert!(
+        q.closed && q.answer.is_none(),
+        "closed is read from the item"
+    );
     let got = f
         .call("get", json!({"ids":[id.as_str()],"view":"full"}))
         .unwrap();

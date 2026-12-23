@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::util::run_cmd;
 use kora_core::{Event, Severity, Source};
 
 use super::{Poll, cut};
@@ -213,6 +214,86 @@ fn unescape_octal(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// One ZFS pool, from `zpool list -Hp -o name,size,alloc,free` (bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Zpool {
+    /// The pool's name.
+    pub name: String,
+    /// Bytes in use.
+    pub alloc: u64,
+    /// Bytes free.
+    pub free: u64,
+}
+
+/// Parse the output of [`ZPOOL_LIST`]. A line that is not four tab-separated
+/// values with numbers (a faulted pool says `-`) is left out.
+pub fn parse_zpool(text: &str) -> BTreeMap<String, Zpool> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let name = f.next()?;
+            let _size: u64 = f.next()?.trim().parse().ok()?;
+            let alloc = f.next()?.trim().parse().ok()?;
+            let free = f.next()?.trim().parse().ok()?;
+            let p = Zpool {
+                name: name.to_string(),
+                alloc,
+                free,
+            };
+            Some((p.name.clone(), p))
+        })
+        .collect()
+}
+
+impl Zpool {
+    /// Percent of the pool that is allocated (`zpool list`'s CAP).
+    pub fn used_pct(&self) -> f64 {
+        pct(self.alloc as f64, self.alloc as f64 + self.free as f64)
+    }
+}
+
+/// The unprivileged pool listing.
+pub const ZPOOL_LIST: &[&str] = &["zpool", "list", "-Hp", "-o", "name,size,alloc,free"];
+/// Its time limit.
+const ZPOOL_LIMIT: Duration = Duration::from_secs(10);
+/// Disk sample rounds a `zpool` that worked before may fail while ZFS disks
+/// are simply not sampled: fewer than the rounds after which a disk that is
+/// not sampled counts as unmounted.
+const ZPOOL_HOLD_ROUNDS: u32 = 5;
+
+fn zpool_list() -> Result<String, String> {
+    let argv: Vec<String> = ZPOOL_LIST.iter().map(|s| (*s).to_string()).collect();
+    let o = run_cmd(&argv, ZPOOL_LIMIT)?;
+    if o.code != Some(0) {
+        return Err(format!(
+            "zpool list: exit {}",
+            o.code.map_or("unknown".into(), |c| c.to_string())
+        ));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The pool a ZFS mount source (`pool/dataset`, `pool/ds@snap`) is in.
+pub fn pool_of(source: &str) -> &str {
+    source.split(['/', '@']).next().unwrap_or(source)
+}
+
+/// What the ZFS cache would give back when memory is wanted, in kB: its size
+/// less its floor (`c_min`). The kernel counts the cache as used, so without
+/// this a ZFS box looks short of memory. 0 where there is no ZFS.
+pub fn arc_reclaimable_kb(arcstats: &str) -> u64 {
+    let get = |name: &str| -> u64 {
+        arcstats
+            .lines()
+            .find_map(|l| {
+                let mut f = l.split_whitespace();
+                (f.next()? == name).then(|| f.nth(1)?.parse().ok())?
+            })
+            .unwrap_or(0)
+    };
+    get("size").saturating_sub(get("c_min")) / 1024
+}
+
 /// Read the hwmon temperatures under `<sys>/class/hwmon`: sensor key
 /// (`temp_<chip>_<label>`) to Celsius.
 pub fn read_hwmon(sys_root: &Path) -> BTreeMap<String, f64> {
@@ -288,6 +369,13 @@ pub struct Metrics {
     temp_warn_c: f64,
     temp_edges: BTreeMap<String, Edge>,
     statvfs: fn(&Path) -> Result<crate::sys::FsStat, String>,
+    zpool: Box<dyn FnMut() -> Result<String, String> + Send>,
+    /// `zpool` has answered since the start.
+    zpool_worked: bool,
+    /// Rounds in a row in which it did not.
+    zpool_failures: u32,
+    /// It was said that the figures are per dataset.
+    zpool_said: bool,
 }
 
 impl Metrics {
@@ -308,12 +396,25 @@ impl Metrics {
             temp_warn_c,
             temp_edges: BTreeMap::new(),
             statvfs: crate::sys::statvfs,
+            zpool: Box::new(zpool_list),
+            zpool_worked: false,
+            zpool_failures: 0,
+            zpool_said: false,
         }
     }
 
     /// Ask `f`, not the system, how full a mount is (tests).
     pub fn with_statvfs(mut self, f: fn(&Path) -> Result<crate::sys::FsStat, String>) -> Metrics {
         self.statvfs = f;
+        self
+    }
+
+    /// Ask `f`, not the `zpool` program, for the pool list (tests).
+    pub fn with_zpool(
+        mut self,
+        f: impl FnMut() -> Result<String, String> + Send + 'static,
+    ) -> Metrics {
+        self.zpool = Box::new(f);
         self
     }
 
@@ -350,6 +451,10 @@ impl Metrics {
         if let Some(t) = self.read("meminfo") {
             let m = parse_meminfo(&t);
             if let (Some(total), Some(avail)) = (m.get("MemTotal"), m.get("MemAvailable")) {
+                let arc = self
+                    .read("spl/kstat/zfs/arcstats")
+                    .map_or(0, |t| arc_reclaimable_kb(&t));
+                let avail = &avail.saturating_add(arc).min(*total);
                 e = e
                     .with_field("mem_total_kb", total.to_string())
                     .with_field("mem_available_kb", avail.to_string())
@@ -374,6 +479,139 @@ impl Metrics {
                 .with_field("load15", l15.to_string());
         }
         e
+    }
+}
+
+/// What one disk sample stands for.
+enum Figures {
+    /// A file system, from `statvfs`.
+    Fs,
+    /// A whole ZFS pool, from `zpool list`.
+    Pool(Zpool),
+    /// A ZFS dataset on its own, because the pool could not be read.
+    Dataset,
+}
+
+impl Metrics {
+    /// The mounts to sample: one per file system, and one per ZFS pool when
+    /// `zpool` answers. A pool is sampled at its root dataset's mount point,
+    /// else at its shortest one, so that the name stays the same.
+    fn by_pool(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+        mounts: Vec<Mount>,
+        out: &mut Vec<Event>,
+    ) -> Vec<(Mount, Figures)> {
+        let (zfs, rest): (Vec<Mount>, Vec<Mount>) =
+            mounts.into_iter().partition(|m| m.fstype == "zfs");
+        let mut all: Vec<(Mount, Figures)> = rest.into_iter().map(|m| (m, Figures::Fs)).collect();
+        if zfs.is_empty() {
+            return all;
+        }
+        let pools = (self.zpool)().and_then(|t| {
+            let p = parse_zpool(&t);
+            (!p.is_empty())
+                .then_some(p)
+                .ok_or_else(|| "zpool list named no pool".to_string())
+        });
+        let pools = match pools {
+            Ok(p) => {
+                self.zpool_worked = true;
+                self.zpool_failures = 0;
+                self.zpool_said = false;
+                p
+            }
+            Err(why) => {
+                self.zpool_failures = self.zpool_failures.saturating_add(1);
+                // a moment's trouble: say nothing about the pools, so that a
+                // full one is not taken for emptied by its datasets' figures
+                if self.zpool_worked && self.zpool_failures <= ZPOOL_HOLD_ROUNDS {
+                    return all;
+                }
+                if !self.zpool_said {
+                    self.zpool_said = true;
+                    out.push(Event::new(
+                        device,
+                        Source::Metrics,
+                        now_ms,
+                        Severity::Notice,
+                        format!(
+                            "ZFS pools cannot be read ({}): disk figures are per dataset, \
+                             and a nearly full pool may look empty",
+                            cut(&why, 120)
+                        ),
+                    ));
+                }
+                all.extend(zfs.into_iter().map(|m| (m, Figures::Dataset)));
+                return all;
+            }
+        };
+        let mut by_pool: BTreeMap<String, Vec<Mount>> = BTreeMap::new();
+        for m in zfs {
+            by_pool
+                .entry(pool_of(&m.source).to_string())
+                .or_default()
+                .push(m);
+        }
+        for (name, mut list) in by_pool {
+            let Some(pool) = pools.get(&name) else {
+                all.extend(list.into_iter().map(|m| (m, Figures::Dataset)));
+                continue;
+            };
+            let read_only = list.iter().all(|m| m.read_only);
+            list.sort_by_key(|m| (m.source != name, m.target.len(), m.target.clone()));
+            let mut m = list.swap_remove(0);
+            m.read_only = read_only;
+            all.push((m, Figures::Pool(pool.clone())));
+        }
+        all
+    }
+
+    fn disks(&mut self, device: &str, now_ms: i64, mounts: Vec<Mount>, out: &mut Vec<Event>) {
+        for (m, figures) in self
+            .by_pool(device, now_ms, mounts, out)
+            .into_iter()
+            .take(64)
+        {
+            let Ok(st) = (self.statvfs)(Path::new(&m.target)) else {
+                continue;
+            };
+            if st.total == 0 {
+                continue;
+            }
+            // Used as df shows it: total minus what is free for root.
+            let used = st.total.saturating_sub(st.free) as f64;
+            let usable = used + st.avail as f64;
+            let (used_pct, free) = match &figures {
+                // the root dataset's own `avail` leaves out parity and slop
+                Figures::Pool(p) => (p.used_pct(), p.free.min(st.avail)),
+                _ => (pct(used, usable), st.avail),
+            };
+            let mut e = Event::new(
+                device,
+                Source::Metrics,
+                now_ms,
+                Severity::Info,
+                format!("disk sample {}", m.target),
+            )
+            .with_field("sample", "disk")
+            .with_field("mount", cut(&m.target, 200))
+            .with_field(FIELD_MOUNT_KEY, cut(&m.target, 400))
+            .with_field("fstype", m.fstype.clone())
+            .with_field("used_pct", used_pct.to_string())
+            .with_field("free_bytes", free.to_string())
+            .with_field("inodes_free", st.inodes_free.to_string());
+            match figures {
+                Figures::Fs => {}
+                Figures::Pool(_) => e = e.with_field("zfs", "pool"),
+                Figures::Dataset => e = e.with_field("zfs", "per_dataset"),
+            }
+            if m.read_only {
+                e = e.with_field("ro", "yes");
+            }
+            out.push(e);
+        }
     }
 }
 
@@ -404,37 +642,8 @@ impl Poll for Metrics {
         if disk_samples {
             self.last_disk_sample_ms = Some(now_ms);
         }
-        for m in mounts.into_iter().take(64) {
-            let Ok(st) = (self.statvfs)(Path::new(&m.target)) else {
-                continue;
-            };
-            if st.total == 0 {
-                continue;
-            }
-            // Used as df shows it: total minus what is free for root.
-            let used = st.total.saturating_sub(st.free) as f64;
-            let usable = used + st.avail as f64;
-            let used_pct = pct(used, usable);
-            if disk_samples {
-                let mut e = Event::new(
-                    device,
-                    Source::Metrics,
-                    now_ms,
-                    Severity::Info,
-                    format!("disk sample {}", m.target),
-                )
-                .with_field("sample", "disk")
-                .with_field("mount", cut(&m.target, 200))
-                .with_field(FIELD_MOUNT_KEY, cut(&m.target, 400))
-                .with_field("fstype", m.fstype.clone())
-                .with_field("used_pct", used_pct.to_string())
-                .with_field("free_bytes", st.avail.to_string())
-                .with_field("inodes_free", st.inodes_free.to_string());
-                if m.read_only {
-                    e = e.with_field("ro", "yes");
-                }
-                out.push(e);
-            }
+        if disk_samples {
+            self.disks(device, now_ms, mounts, out);
         }
         let temps = read_hwmon(&self.sys_root);
         if !temps.is_empty() {

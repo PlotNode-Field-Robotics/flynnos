@@ -25,3 +25,8 @@ The binary is the release's static musl build fetched with `pkgs.fetchurl`; Nix 
 The host name is the device's name in FlynnOS, lower case (`Falcon` is `#falcon`). The CI check `scripts/check-tentacle-nixos.sh` parses and evaluates the module in a pinned Nix container.
 
 The updater's dirty-tree check (`nix_dirty`) ignores `tentacle-pin.json`, because the updater owns that file. So an uncommitted hand edit to only that file does not stop an update, and the next update overwrites it. Change the pin through the updater, not by hand.
+
+The updater changes only `tentacle-pin.json`. A change to `tentacle.nix`
+itself (FT-1574: `/home` read-only instead of hidden, the system path for
+`zpool`) reaches the machine only when the file is copied into `/etc/nixos`,
+committed and switched.

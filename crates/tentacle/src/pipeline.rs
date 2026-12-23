@@ -969,6 +969,7 @@ impl Pipeline {
                         key: mount_key.unwrap_or(mount),
                         used_pct,
                         read_only: e.fields.get("ro").map(String::as_str) == Some("yes"),
+                        partial: e.fields.get("zfs").map(String::as_str) == Some("per_dataset"),
                     };
                     self.conditions
                         .disk(&device, e.time_ms, d, self.s.disk_full_pct, &mut said);

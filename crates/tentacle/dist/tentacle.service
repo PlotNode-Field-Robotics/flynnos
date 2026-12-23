@@ -70,7 +70,12 @@ IOSchedulingPriority=7
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+# Read-only, not hidden: a hidden /home cannot be measured (statvfs would
+# answer for the cover). The Tentacle is an unprivileged user with no
+# CAP_DAC_*, so it sees only what every account here can. /root and the
+# users' runtime folders stay hidden.
+ProtectHome=read-only
+InaccessiblePaths=-/root -/run/user
 PrivateTmp=yes
 PrivateDevices=no
 ProtectKernelTunables=yes

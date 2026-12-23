@@ -105,7 +105,8 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" "systemd-journald.service" ];
       wants = [ "network-online.target" ];
-      path = [ pkgs.systemd ];
+      # the system path carries `zpool` where ZFS is on
+      path = [ pkgs.systemd "/run/current-system/sw" ];
       # a changed config or a new pin restarts it on switch
       restartTriggers = [ cfg.configFile cfg.package ];
       serviceConfig = {
@@ -142,7 +143,10 @@ in
         IOSchedulingPriority = 7;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
-        ProtectHome = true;
+        # read-only, not hidden, so that /home can be measured (see
+        # dist/tentacle.service)
+        ProtectHome = "read-only";
+        InaccessiblePaths = [ "-/root" "-/run/user" ];
         PrivateTmp = true;
         ProtectKernelTunables = true;
         ProtectKernelModules = true;

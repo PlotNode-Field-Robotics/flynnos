@@ -87,6 +87,8 @@ pub struct Question {
     /// This updater created the item (its own question, not a lookalike).
     pub ours: bool,
     pub subject: String,
+    /// Already closed, by whoever and however, answered or not.
+    pub closed: bool,
 }
 
 /// Everything the updater needs from FlynnOS.
@@ -432,10 +434,10 @@ pub fn run_once(
                 }
                 continue;
             };
-            let Some(p) = state.pending(&id) else {
-                continue;
-            };
-            let (is_mac, is_nix) = (p.mac, p.generation.is_some());
+            // (a record that cannot be read is still a record: it blocks)
+            let p = state.pending(&id);
+            let is_mac = p.is_some_and(|p| p.mac);
+            let is_nix = p.is_some_and(|p| p.generation.is_some());
             let outcome = recover(cfg, flynn, clock, state, d);
             // a laptop (a Mac, a NixOS one) that is asleep, away, or could not
             // be put back waits and holds nobody back; a Mac's failure halts
@@ -444,7 +446,8 @@ pub fn run_once(
             let settled_now = matches!(outcome, Outcome::Current);
             // (settling halted the release it was installing; an older one
             // failing says nothing against this one)
-            if matches!(outcome, Outcome::Failed(_)) && !is_mac && p.target == v {
+            if matches!(outcome, Outcome::Failed(_)) && !is_mac && p.is_some_and(|p| p.target == v)
+            {
                 failed_now = true;
             }
             blocked |= !settled_now && !may_wait;
@@ -664,8 +667,8 @@ const HA_SEEN_MS: i64 = 24 * 3600 * 1000;
 /// paired with the release.
 fn current_by_heartbeat(cx: &mut Ctx, d: &Dev) -> bool {
     let st = cx.state;
-    if st.pending(&d.id).is_some()
-        || st.ha_pending(&d.id).is_some()
+    if st.has_pending(&d.id)
+        || st.has_ha_pending(&d.id)
         || !st.ha_asks(&d.id).is_empty()
         || st.has_device_hold(&d.id)
     {
@@ -716,7 +719,7 @@ fn track_behind(
         let Some(d) = devs.iter().find(|d| d.name == row.name) else {
             continue;
         };
-        let open = state.pending(&d.id).is_some();
+        let open = state.has_pending(&d.id);
         let reason = match &row.outcome {
             Outcome::Updated(_) | Outcome::Current if !open => {
                 current(&d.id);
@@ -1187,7 +1190,7 @@ fn disk_full(cx: &mut Ctx, d: &Dev, why: &str) -> Outcome {
             80,
         );
         let body = format!(
-            "tentacle-fleet could not write the download of tentacle {v} on {name} ({id}): {why}\n\nThe disk is probably full. Nothing was changed; the other devices are updated, and this one is tried again each run. Parent: {epic}.",
+            "tentacle-fleet could not write the download of tentacle {v}, or the copy of the running one, on {name} ({id}): {why}\n\nThe disk is probably full. Nothing was changed; the other devices are updated, and this one is tried again each run. Parent: {epic}.",
             v = cx.v.version,
             name = d.name,
             id = d.id,
@@ -1343,6 +1346,35 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
     }
 }
 
+/// A record of an unfinished change is there and cannot be read: what was
+/// started is not known, so nothing is installed or put back, and a ticket
+/// says so once.
+fn unreadable_record(
+    cfg: &Config,
+    flynn: &mut dyn Flynn,
+    state: &State,
+    d: &Dev,
+    kind: &str,
+) -> Outcome {
+    let file = format!("{kind}-{}", d.id);
+    let told = format!("unreadable-{file}");
+    let subject = clean(
+        &format!("{}: the updater cannot read its record {file}", d.name),
+        80,
+    );
+    let body = format!(
+        "tentacle-fleet found {file} in its state folder and cannot read it, so it does not know what was started on {name} ({id}). Nothing is installed there until this is settled: check the Tentacle on the device, then delete {file}. Parent: {epic}.",
+        name = d.name,
+        id = d.id,
+        epic = cfg.epic,
+    );
+    let key = format!("tentacle-update-{told}");
+    if !cfg.dry_run && !state.told(&told) && flynn.file_ticket(&key, &subject, &body).is_ok() {
+        state.set_told(&told);
+    }
+    Outcome::Waiting(format!("the record {file} cannot be read; not touched"))
+}
+
 /// A device that was left mid-install by an earlier run. Healthy on the new
 /// version: settled. Back on its old version: settled, the normal flow
 /// tries again. Anything else: put the old one back, ticket it and halt the
@@ -1355,6 +1387,9 @@ fn recover(
     d: &Dev,
 ) -> Outcome {
     let Some(p) = state.pending(&d.id) else {
+        if state.has_pending(&d.id) {
+            return unreadable_record(cfg, flynn, state, d, "installing");
+        }
         return Outcome::Current;
     };
     // only the target version and the trust-free parts are used here
@@ -2207,6 +2242,8 @@ fn ha_flow_with(cx: &mut Ctx, d: &Dev, settle_only: bool) -> Outcome {
         if let Some(o) = ha_resume(cx, d, &slug, p, &cur) {
             return o;
         }
+    } else if cx.state.has_ha_pending(&d.id) {
+        return unreadable_record(cx.cfg, cx.flynn, cx.state, d, "ha-pending");
     }
     if settle_only {
         return Outcome::Current;
@@ -3267,7 +3304,8 @@ fn retire_leftover_asks(cx: &mut Ctx, d: &Dev) {
             Err(_) => {} // looked at again next run
             Ok(None) => cx.state.clear_ha_ask(&d.id, &latest),
             Ok(Some(q)) => {
-                let open = q.answer.as_deref().is_none_or(|a| a.trim().is_empty());
+                // closed (FT-1612): there is nothing left to retire
+                let open = !q.closed && q.answer.as_deref().is_none_or(|a| a.trim().is_empty());
                 let mine = q.ours && q.id == id && q.subject.starts_with("HA Tentacle app ");
                 if !(open && mine) {
                     cx.state.clear_ha_ask(&d.id, &latest);

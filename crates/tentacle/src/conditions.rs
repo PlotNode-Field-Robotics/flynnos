@@ -195,6 +195,9 @@ pub struct DiskSample<'a> {
     pub used_pct: f64,
     /// Mounted read-only.
     pub read_only: bool,
+    /// Figures that can show a disk is full but not that it has room: a ZFS
+    /// dataset whose pool could not be read.
+    pub partial: bool,
 }
 
 impl Conditions {
@@ -245,6 +248,7 @@ impl Conditions {
             key,
             used_pct,
             read_only,
+            partial,
         } = d;
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
@@ -269,7 +273,7 @@ impl Conditions {
         l.missed = 0;
         // a disk that turned read-only is left as it was: its errors have
         // their own playbook
-        if !watched || !used_pct.is_finite() {
+        if !watched || !used_pct.is_finite() || (partial && l.over && used_pct < limit) {
             return;
         }
         let severity = if used_pct >= 98.0 {

@@ -347,6 +347,7 @@ struct Fx {
     answer: Option<Option<String>>, // None: no question; Some(None): open; Some(Some(a))
     q_ours: bool,
     q_subject: &'static str,
+    q_closed: bool,
 }
 impl Fx {
     fn new(nodes: Vec<Node>) -> Fx {
@@ -365,6 +366,7 @@ impl Fx {
             windows: vec![],
             answer: None,
             q_ours: true,
+            q_closed: false,
             q_subject: "HA Tentacle app 0.1.8? [0123456789abcdef0123456789abcdef]",
         }
     }
@@ -478,9 +480,13 @@ impl Flynn for Fx {
             answer: a,
             ours: self.q_ours,
             subject: self.q_subject.into(),
+            closed: self.q_closed,
         }))
     }
     fn retire_question(&mut self, _k: &str, id: &str, reason: &str) -> Result<(), String> {
+        if self.q_closed {
+            return Err("it is closed already".into());
+        }
         self.retired.push((id.into(), reason.into()));
         Ok(())
     }
@@ -1840,6 +1846,25 @@ fn only_the_updaters_own_unanswered_question_is_retired() {
     st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
     run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
     assert!(fx.retired.is_empty(), "an unrelated question was touched");
+}
+
+/// FT-1612: somebody closed it without an answer. Nothing is left to retire,
+/// so the kept id goes, and the heartbeat alone speaks for the app again.
+#[test]
+fn a_leftover_question_closed_without_an_answer_is_forgotten() {
+    let mut fx = with_ha();
+    fx.answer = Some(None);
+    fx.q_closed = true;
+    fx.nodes[1].hb_tentacle = "0.3.22";
+    let (cfg, st, clk) = setup("ha-closed-ask");
+    st.set_ha_ask("DV-9", "0.1.8", "FT-9000").unwrap();
+    run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(st.ha_ask("DV-9", "0.1.8").is_none());
+    assert!(fx.retired.is_empty());
+    fx.log.clear();
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(r.done(), 2, "{}", r.line());
+    assert!(fx.log.is_empty(), "{:?}", fx.log);
 }
 
 #[test]
@@ -4909,4 +4934,26 @@ fn a_mac_download_ticket_that_failed_to_file_is_filed_later() {
         run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
         assert_eq!(fx.tickets.len(), filed, "run {run}");
     }
+}
+
+/// FT-1582: a record of an unfinished install that cannot be read is not
+/// "no record": nothing is installed over it.
+#[test]
+fn an_unreadable_pending_record_blocks_and_is_ticketed_once() {
+    let mut fx = Fx::new(fleet());
+    let (cfg, st, clk) = setup("unreadable-record");
+    let state_dir = cfg.work_dir.parent().unwrap().join("state");
+    std::fs::write(state_dir.join("installing-DV-5"), "0.3").unwrap();
+    for _ in 0..2 {
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        assert!(r.refused.is_some(), "{}", r.line());
+        assert!(
+            matches!(out(&r, "NUC"), Outcome::Waiting(_)),
+            "{}",
+            r.line()
+        );
+    }
+    assert!(fx.log.is_empty(), "no device was touched: {:?}", fx.log);
+    assert_eq!(fx.tickets.len(), 1, "{:?}", fx.tickets);
+    assert!(state_dir.join("installing-DV-5").exists());
 }

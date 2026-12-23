@@ -997,6 +997,53 @@ fn the_units_bound_a_run_and_its_start() {
     assert!(sock.contains("\nMaxConnections=2\n"));
 }
 
+/// FT-1572: a unit with a mount namespace of its own mounts where only it can
+/// see, and verifies there.
+#[test]
+fn the_act_unit_has_no_mount_namespace_of_its_own() {
+    let svc = include_str!("../../tentacle/dist/tentacle-act@.service");
+    // everything in systemd.exec that makes one
+    for key in [
+        "PrivateTmp",
+        "PrivateDevices",
+        "PrivateMounts",
+        "PrivateNetwork",
+        "PrivateUsers",
+        "ProtectSystem",
+        "ProtectHome",
+        "ProtectKernelTunables",
+        "ProtectKernelModules",
+        "ProtectKernelLogs",
+        "ProtectControlGroups",
+        "ProtectClock",
+        "ProtectHostname",
+        "ProtectProc",
+        "ProcSubset",
+        "ReadOnlyPaths",
+        "ReadWritePaths",
+        "InaccessiblePaths",
+        "ExecPaths",
+        "NoExecPaths",
+        "TemporaryFileSystem",
+        "BindPaths",
+        "BindReadOnlyPaths",
+        "MountFlags",
+        "MountAPIVFS",
+        "MountImages",
+        "ExtensionImages",
+        "RootDirectory",
+        "RootImage",
+        "DynamicUser",
+        "LogNamespace",
+        "PrivateIPC",
+    ] {
+        assert!(
+            !svc.lines().any(|l| l.starts_with(&format!("{key}="))),
+            "{key} gives the unit its own mounts"
+        );
+    }
+}
+
 mod socket_checks {
     use super::*;
     use tentacle_act::socket;

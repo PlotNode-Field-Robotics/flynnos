@@ -20,6 +20,7 @@ StateDirectoryMode=0700
 # minutes in all (MAX_ORDER_RUN), and gives the order 10 s to arrive.
 TimeoutStartSec=25min
 KillMode=control-group
-PrivateTmp=yes
-ProtectHome=yes
+# No PrivateTmp, ProtectHome or any other option that gives the unit a mount
+# namespace of its own: a mount made there would never reach the machine, and
+# the check after it would see only this unit's view (FT-1572).
 NoNewPrivileges=yes

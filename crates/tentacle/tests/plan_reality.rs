@@ -198,7 +198,9 @@ fn file_checks_mounts_reboot_devices_memory_and_heat() {
     assert_eq!(p.answer("mount_present:/mnt/media", T0), Some(true));
     assert_eq!(p.answer("mount_writable:/mnt/media", T0), Some(true));
     assert_eq!(p.answer("mount_readonly:/mnt/media", T0), Some(false));
-    assert_eq!(p.answer("mount_readonly:/mnt/safe", T0), Some(true));
+    // read-only only on the mount, as the sandbox makes every disk (FT-1574)
+    assert_eq!(p.answer("mount_readonly:/mnt/safe", T0), Some(false));
+    assert_eq!(p.answer("mount_readonly:/mnt/ro dir", T0), Some(true));
     assert_eq!(p.answer("memory_used_above:70", T0), Some(true));
     assert_eq!(p.answer("memory_used_above:90", T0), Some(false));
     assert_eq!(p.answer("temperature_above:70", T0), Some(true));
