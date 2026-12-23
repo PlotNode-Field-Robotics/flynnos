@@ -4,6 +4,7 @@ use crate::core::{Core, Ident, arg_refused, id_str, vtok};
 use crate::result::{CODES, error, write_done, write_refused};
 use flynnos_items::model::{Actor, Event};
 use flynnos_items::plan::{Conflict, Presented, Refused};
+use flynnos_items::query::{State, Where};
 use flynnos_items::store::{Committed, Failure};
 use flynnos_tron::{ApplyErr, Done, Principal};
 use rmcp::model::CallToolResult;
@@ -1528,10 +1529,141 @@ where
         errs
     }
 
+    /// A `where` compares a date as find does not: the stored text, where
+    /// find compares instants. When the two would pick different items the
+    /// change is refused, never read one way or the other (FT-1586, F-092).
+    /// `w` is the `where` as the plan will read it; `raw_times` when its
+    /// `created` and `updated` were not turned into ms (a template's copy).
+    fn date_readings(
+        &self,
+        op: &Value,
+        w: &Value,
+        raw_times: bool,
+        at: &str,
+    ) -> Vec<crate::validate::ArgError> {
+        let Some(mut w) = w.as_object().cloned() else {
+            return Vec::new();
+        };
+        // `ids` narrows as the planner reads it: a filter on id
+        if let Some(ids) = w.remove("ids")
+            && let Some(f) = w
+                .entry("filter")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            f.insert("id".into(), json!({"in": ids}));
+        }
+        let default = if op == "reopen" {
+            State::Closed
+        } else {
+            State::Open
+        };
+        let schema = self.store.schema().clone();
+        // what does not parse is refused by the plan itself
+        let Ok(sel) = Where::parse(&*schema, &Value::Object(w), at, default) else {
+            return Vec::new();
+        };
+        let zone = &self.cfg.time_zone;
+        let is_time = |k: &str| matches!(k, "created" | "updated");
+        let mut keys = self.when_keys(sel.kinds.as_deref(), &sel.filter);
+        if raw_times {
+            keys.extend(sel.filter.keys().filter(|k| is_time(k)).cloned());
+        }
+        let mut errs = Vec::new();
+        // each date key with its condition as the plan and as find read it
+        let mut dates: Vec<(String, Value, Value)> = Vec::new();
+        let mut rest = sel.clone();
+        for k in keys {
+            let Some(cond) = rest.filter.remove(&k) else {
+                continue;
+            };
+            let found = if is_time(&k) {
+                crate::reads::norm_time(&k, &cond, zone)
+            } else {
+                crate::reads::norm_when(&k, &cond, zone)
+            };
+            match found {
+                Ok(n) => dates.push((k, cond, n)),
+                Err(message) => errs.push(crate::validate::ArgError {
+                    argument: format!("{at}/filter/{k}"),
+                    code: "invalid_argument",
+                    message,
+                }),
+            }
+        }
+        if !errs.is_empty() || dates.is_empty() {
+            return errs;
+        }
+        let holds =
+            |have: Option<&Value>, cond: &Value| Self::cond(have, cond, None, "", &mut Vec::new());
+        let (only_where, only_find, differing) = self.store.read(|v, now| {
+            let (mut only_where, mut only_find) = (Vec::new(), Vec::new());
+            let mut differing = std::collections::BTreeSet::new();
+            for it in v.items.values() {
+                if !rest.matches_in(Some(&*schema), v, it, now) {
+                    continue;
+                }
+                let (mut as_where, mut as_find) = (true, true);
+                let mut here = Vec::new();
+                for (k, cond, found) in &dates {
+                    let (text, instant) = if is_time(k) {
+                        let t = json!(if k == "created" {
+                            it.created.t
+                        } else {
+                            it.updated.t
+                        });
+                        (Some(t.clone()), Some(t))
+                    } else {
+                        let x = it.fields.get(k);
+                        (
+                            x.cloned(),
+                            x.and_then(|x| crate::reads::stored_when_ms(x, zone)),
+                        )
+                    };
+                    let a = holds(text.as_ref(), cond);
+                    let b = holds(instant.as_ref(), found);
+                    as_where &= a;
+                    as_find &= b;
+                    if a != b {
+                        here.push(k.clone());
+                    }
+                }
+                if as_where != as_find {
+                    differing.extend(here);
+                    if as_where {
+                        only_where.push(id_str(self, v, it.id));
+                    } else {
+                        only_find.push(id_str(self, v, it.id));
+                    }
+                }
+            }
+            (only_where, only_find, differing)
+        });
+        let list = |ids: &[String]| match ids.len() {
+            0 => "nothing more".to_owned(),
+            n if n > 5 => format!("{} and {} more", ids[..5].join(", "), n - 5),
+            _ => ids.join(", "),
+        };
+        for k in differing {
+            errs.push(crate::validate::ArgError {
+                argument: format!("{at}/filter/{k}"),
+                code: "invalid_argument",
+                message: format!(
+                    "{k} reads two ways and they pick different items. As a where reads it (the stored text) it also picks {}; as find reads it (instants, home zone {}) it also picks {}. Nothing was changed: run find with this filter and give the items you mean as targets (id to v) instead of where",
+                    list(&only_where),
+                    zone.name(),
+                    list(&only_find)
+                ),
+            });
+        }
+        errs
+    }
+
     /// A plan's `where` filters on `created` or `updated` as find does: a
     /// date or time becomes ms and a whole day the reader's own `_within`
     /// (FT-890). `None` when no op filters on either. [`Self::where_refusals`]
-    /// are answered here too, for `for_each` templates as well.
+    /// and [`Self::date_readings`] are answered here too, for `for_each`
+    /// templates as well.
     fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
         let Some(ops) = args["ops"].as_array() else {
             return Ok(None);
@@ -1553,7 +1685,12 @@ where
                         .map_or_else(|| value.to_string(), str::to_owned);
                     let copy = flynnos_items::plan::subst_template(&o["template"], n + 1, &value);
                     let at = format!("/ops/{i}/template/where/filter");
-                    for e in self.where_refusals(&copy["where"], &at) {
+                    let mut found = self.where_refusals(&copy["where"], &at);
+                    if found.is_empty() {
+                        let at = format!("/ops/{i}/template/where");
+                        found = self.date_readings(&copy["op"], &copy["where"], true, &at);
+                    }
+                    for e in found {
                         if !errs
                             .iter()
                             .any(|x: &crate::validate::ArgError| x.argument == e.argument)
@@ -1564,7 +1701,9 @@ where
                 }
                 continue;
             }
-            errs.extend(self.where_refusals(&o["where"], &format!("/ops/{i}/where/filter")));
+            let refused = self.where_refusals(&o["where"], &format!("/ops/{i}/where/filter"));
+            let readable = refused.is_empty();
+            errs.extend(refused);
             let Some(f) = o
                 .get("where")
                 .and_then(|w| w.get("filter"))
@@ -1588,6 +1727,10 @@ where
                         message: m,
                     }),
                 }
+            }
+            if readable {
+                let at = format!("/ops/{i}/where");
+                errs.extend(self.date_readings(&o["op"], &out["ops"][i]["where"], false, &at));
             }
         }
         if !errs.is_empty() {
