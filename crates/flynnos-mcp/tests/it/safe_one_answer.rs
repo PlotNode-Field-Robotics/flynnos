@@ -303,7 +303,34 @@ fn own_writes_do_not_make_the_footer_say_drift() {
         &a,
     );
     let f = footer_text(&r);
-    assert!(f.contains("drift:1") && f.ends_with("call brief"), "{f}");
+    // FT-1649: nothing this session read changed, and the footer says so
+    assert!(f.ends_with("drift:1(none read)"), "{f}");
+
+    // once they change an item this session read, the footer names it
+    let read = t.core.call(
+        "find",
+        json!({"queries":[{"filter":{"title":"theirs"}}],"session":sid})
+            .as_object()
+            .cloned(),
+        &a,
+    );
+    let theirs = read.structured_content.unwrap()["results"][0]["rows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let note = json!({"session":bsid,"idempotency_key":"key-foreign-2",
+        "ops":[{"op":"comment","id":theirs,"body":"stop"}]});
+    let r = t.core.call("apply", note.as_object().cloned(), &b);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    let r = t.core.call(
+        "find",
+        json!({"queries":[{"filter":{"title":"own 0"}}],"session":sid})
+            .as_object()
+            .cloned(),
+        &a,
+    );
+    let f = footer_text(&r);
+    assert!(f.ends_with(&format!(" · changed:{theirs}")), "{f}");
 }
 
 /// FT-369: `call brief` is only shown to callers that can get a session.
@@ -343,4 +370,27 @@ fn sessionless_footer_hint_is_for_session_capable_callers_only() {
         f.contains("session:none") && !f.contains("call brief"),
         "{f}"
     );
+}
+
+// ---- FT-1668: next_action hears a stop comment
+
+#[test]
+fn next_action_passes_over_work_told_to_stop() {
+    let t = t_with(&[], true, 20);
+    let a = who("desk-a", Door::Local);
+    create(&t, &a, None, "first", "key-first-01");
+    create(&t, &a, None, "second", "key-second-1");
+    let next = || {
+        let r = t.core.call("brief", json!({}).as_object().cloned(), &a);
+        r.structured_content.unwrap()["next_action"]["item"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = next();
+    let note = json!({"idempotency_key":"key-stop-001",
+        "ops":[{"op":"comment","id":first,"body":"stop this for now"}]});
+    let r = t.core.call("apply", note.as_object().cloned(), &a);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    assert_ne!(next(), first);
 }

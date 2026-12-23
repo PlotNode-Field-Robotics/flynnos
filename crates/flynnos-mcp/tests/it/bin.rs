@@ -267,6 +267,7 @@ fn http_over_a_ledger_serves_the_configured_brief() {
     )
     .unwrap();
     let ledger = dir.join("ledger.seg");
+    seed_safety_rule(&ledger);
     let s = start(&["--data", ledger.to_str().unwrap()], None);
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"brief","arguments":{}}}"#;
     let mut t = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
@@ -293,6 +294,50 @@ fn http_over_a_ledger_serves_the_configured_brief() {
     assert_eq!(brief["goal"], "synthetic goal", "{out}");
     let session = brief["session"].as_str().unwrap_or_default();
     assert!(session.starts_with("s-1-"), "{out}");
+    let rule = &brief["rules"][0];
+    assert_eq!(rule["str"], "safety", "{out}");
+    assert_eq!(rule["text"], "Never touch the test pump.", "{out}");
+}
+
+/// Writes one synthetic safety rule record into a new ledger file, then lets
+/// the file go so the binary can open it (FT-1791).
+fn seed_safety_rule(ledger: &std::path::Path) {
+    use disc_store_file::{FileStore, Recovery, SyncPolicy};
+    use flynnos_items::store::{CounterRng, ManualClock};
+    let zone = flynnos_platform::HomeZone::default();
+    let tron = flynnos_tron::Tron::boot(
+        FileStore::open(ledger, SyncPolicy::Always, Recovery::Refuse).unwrap(),
+        flynnos_mcp::default_plugins(&zone).unwrap(),
+        flynnos_tron::TronConfig::default(),
+        std::sync::Arc::new(ManualClock::new(1_796_472_000_000)),
+        std::sync::Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let core = flynnos_mcp::Core::new(
+        std::sync::Arc::new(tron),
+        flynnos_mcp::Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    );
+    let who = crate::common::agent("setup");
+    let call = |name: &str, args: serde_json::Value| {
+        let r = core.call(name, args.as_object().cloned(), &who);
+        assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+        r.structured_content.unwrap()
+    };
+    let plan = call(
+        "plan",
+        serde_json::json!({"ops":[{"op":"create","kind":"rule","fields":{
+            "code":"RULE-S-01","group":"S","text":"Never touch the test pump.",
+            "strength":"safety","scope":"all","decisions":["F-069.3"]}}]}),
+    );
+    call(
+        "apply",
+        serde_json::json!({"plan_id": plan["plan_id"], "idempotency_key": "k-seed-0001"}),
+    );
 }
 
 /// The body of a chunked HTTP response, joined.

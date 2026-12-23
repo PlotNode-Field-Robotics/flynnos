@@ -186,3 +186,53 @@ fn a_set_budget_caps_the_rules() {
     assert!(big.get("rules_note").is_none());
     assert!(big.get("over_budget").is_none());
 }
+
+/// FT-1791: with rules and a session, two briefs sent the same way share
+/// every byte before `goal`, whatever changed in between. What does change
+/// those bytes: full rules against short ones (`rules_v`, `since`).
+#[test]
+fn with_rules_and_a_session_the_bytes_before_goal_repeat() {
+    let c = core();
+    let who = Ident {
+        actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let call = |name: &str, args: Value| {
+        let r = c.call(name, args.as_object().cloned(), &who);
+        assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+        r
+    };
+    let head = |args: Value| {
+        let r = call("brief", args);
+        let text = serde_json::to_value(&r.content[0]).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        text[..text.find("\"goal\":").unwrap()].to_owned()
+    };
+    let first = brief(&c, json!({}));
+    let sess = first["session"].as_str().unwrap();
+    let held = json!({"session": sess, "rules_v": first["rules_v"]});
+
+    let a = head(held.clone());
+    assert!(
+        a.contains("Never touch the test pump.") && a.contains("rules unchanged"),
+        "{a}"
+    );
+    call(
+        "apply",
+        json!({"session": sess, "idempotency_key": "k-prefix-01",
+               "ops":[{"op":"capture","subject":"synthetic item"}]}),
+    );
+    assert_eq!(head(held), a);
+
+    // the full rules make a different head, itself the same each time
+    let full = head(json!({"session": sess}));
+    assert_ne!(full, a);
+    assert!(full.contains("Prefer short names."), "{full}");
+    assert_eq!(head(json!({"session": sess})), full);
+}

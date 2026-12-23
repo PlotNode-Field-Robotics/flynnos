@@ -59,6 +59,9 @@ pub struct FooterIn<'a> {
     pub drift: u64,
     /// `[sextant].drift_quiet`.
     pub drift_quiet: u64,
+    /// The ids of items this session has read that others changed since its
+    /// cursor, newest first (FT-1649). `None`: not worked out.
+    pub changed_read: Option<&'a [String]>,
     /// The gate outcome of this call, if it was a gated write.
     pub gate: Option<&'a GateOutcome>,
 }
@@ -66,10 +69,11 @@ pub struct FooterIn<'a> {
 /// Builds the footer text.
 ///
 /// Compact: `DISC:1254 · session:1250 · retractions:1 · safe:partial`.
-/// Then, in this order and only when relevant: `drift:<n>` (at least
-/// `drift_quiet`), `ack:<up to 3 ids>` (ack-required open retractions),
+/// Then, in this order and only when relevant: at a drift of at least
+/// `drift_quiet`, `changed:<up to 2 ids>[+more]` (items read that others
+/// changed) or `drift:<n>(none read)`; `ack:<up to 3 ids>` (ack-required open retractions),
 /// `gate:warn(<reasons>)` or `gate:refused(<reasons>)`, and `call brief` when
-/// any of those appeared. Without a session: `session:none`, `retractions:0`,
+/// an ack or gate part appeared. Without a session: `session:none`, `retractions:0`,
 /// `safe:no` and `call brief`. Capped at [`MAX_CHARS`] characters (ack ids are
 /// dropped first).
 pub fn footer(f: &FooterIn<'_>) -> String {
@@ -108,7 +112,21 @@ pub fn footer(f: &FooterIn<'_>) -> String {
         f.safe.as_str()
     );
     let d = f.drift;
-    let drift_part = (f.cursor.is_some() && d >= f.drift_quiet).then(|| format!(" · drift:{d}"));
+    // FT-1649: say what to act on (the changed ids, or that nothing read
+    // changed) in place of a bare count and `call brief`
+    let drift_part = (f.cursor.is_some() && d >= f.drift_quiet).then(|| match f.changed_read {
+        None => format!(" · drift:{d}"),
+        Some([]) => format!(" · drift:{d}(none read)"),
+        Some(ids) => {
+            let shown = ids.len().min(2);
+            let more = match ids.len() - shown {
+                0 => String::new(),
+                n => format!("+{n}"),
+            };
+            format!(" · changed:{}{more}", ids[..shown].join(","))
+        }
+    });
+    let drift_asks = f.changed_read.is_none();
     let mut acks: Vec<&str> = f
         .open
         .iter()
@@ -129,7 +147,7 @@ pub fn footer(f: &FooterIn<'_>) -> String {
         let mut extra = false;
         if let Some(p) = &drift_part {
             s.push_str(p);
-            extra = true;
+            extra = drift_asks;
         }
         if !acks.is_empty() {
             s.push_str(&format!(" · ack:{}", acks.join(",")));
@@ -192,6 +210,7 @@ mod tests {
             safe: Safe::Yes,
             drift: 4,
             drift_quiet: DRIFT_QUIET,
+            changed_read: None,
             gate: None,
         }
     }
@@ -232,6 +251,23 @@ mod tests {
             footer(&f),
             "DISC:1270 · session:1250 · retractions:0 · safe:yes · drift:20 · call brief"
         );
+    }
+
+    #[test]
+    fn drift_names_the_read_items_that_changed_or_says_none_did() {
+        let mut f = base(&[]);
+        f.drift = 23;
+        let head = "DISC:1254 · session:1250 · retractions:0 · safe:yes";
+        f.changed_read = Some(&[]);
+        assert_eq!(footer(&f), format!("{head} · drift:23(none read)"));
+        let ids: Vec<String> = ["FT-9", "FT-4", "FT-2", "FT-1"].map(String::from).into();
+        f.changed_read = Some(&ids[..1]);
+        assert_eq!(footer(&f), format!("{head} · changed:FT-9"));
+        f.changed_read = Some(&ids);
+        assert_eq!(footer(&f), format!("{head} · changed:FT-9,FT-4+2"));
+        // quiet below the threshold, whatever was read
+        f.drift = 19;
+        assert_eq!(footer(&f), head);
     }
 
     #[test]

@@ -360,6 +360,40 @@ pub fn check_live_block(
     }))
 }
 
+/// Whether a ticket's last comment tells whoever reads it to stop or wait
+/// (FT-1668): a `WAKE:` condition, or a sentence that opens with a stop or
+/// wait word, or says to stop "for now".
+fn says_wait(text: &str) -> bool {
+    const OPENERS: [&str; 10] = [
+        "stop",
+        "wait",
+        "waiting",
+        "hold",
+        "pause",
+        "paused",
+        "parked",
+        "on hold",
+        "do not restart",
+        "don't restart",
+    ];
+    if text.contains("WAKE:") {
+        return true;
+    }
+    text.to_lowercase()
+        .split(['.', '!', '?', ';', ':', '\n', '"', '“', '”', '—'])
+        .map(|s| s.trim_start_matches([' ', '-', '*', '>', '\'']).trim_end())
+        .any(|s| {
+            let opens = OPENERS.iter().any(|w| {
+                s.strip_prefix(w)
+                    .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
+            });
+            let for_now = s.contains("for now")
+                && s.split(|c: char| !c.is_alphanumeric())
+                    .any(|w| matches!(w, "stop" | "pause" | "park" | "hold"));
+            opens || for_now
+        })
+}
+
 /// Bosun's `next_action` (FT-1132): the one thing this session does next, with
 /// the exact steps to resume it. In order: work this session holds a claim
 /// on; stalled work whose lease ended with no release; a merge that is live
@@ -695,6 +729,36 @@ where
 
     /// The `brief` tool. `handle` is the `session` argument the dispatcher
     /// took off the call.
+    /// `rows` without the items whose last comment, or a `WAKE:` line in
+    /// their own text, says to stop or wait (FT-1668).
+    fn unparked(&self, rows: &[Value]) -> Vec<Value> {
+        let schema = self.store.schema();
+        self.store.read(|v, _| {
+            let parked = |id: u64| {
+                let last = v
+                    .comments
+                    .get(&id)
+                    .and_then(|l| l.iter().max_by_key(|c| c.seq));
+                let wake = |x: &Value| {
+                    x.as_str()
+                        .is_some_and(|s| s.lines().any(|l| l.trim_start().starts_with("WAKE:")))
+                };
+                last.is_some_and(|c| says_wait(&c.body))
+                    || v.items
+                        .get(&id)
+                        .is_some_and(|i| i.fields.values().any(wake))
+            };
+            rows.iter()
+                .filter(|r| {
+                    let id = r["id"].as_str();
+                    !id.and_then(|s| parse_id(&**schema, s).ok())
+                        .is_some_and(parked)
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
@@ -1306,8 +1370,12 @@ where
             o.push("check_live", cl.clone());
         }
         // Bosun (FT-1132): the one thing to do next, with the steps
-        let stalled = g.needs.iter().find(|(k, _)| k == "stalled").map(|(_, x)| x);
-        if let Some(n) = next_action(&g.you, stalled, check_live.as_ref(), &g.next) {
+        // FT-1668: work told to stop or wait is not proposed again
+        let stalled = g.needs.iter().find(|(k, _)| k == "stalled");
+        let stalled = stalled.and_then(|(_, x)| x.as_array());
+        let stalled = json!(self.unparked(stalled.map_or(&[][..], Vec::as_slice)));
+        let next = self.unparked(&g.next);
+        if let Some(n) = next_action(&g.you, Some(&stalled), check_live.as_ref(), &next) {
             o.push("next_action", n);
         }
         // Kora (FT-793): open incidents, quiet devices, today's would-haves
@@ -3206,6 +3274,29 @@ mod tests {
         assert!(cut.iter().any(|c| c == "check_live.items"), "{cut:?}");
         assert_eq!(o.get("check_live").unwrap()["total"], 10);
         assert!(cut_read("check_live.items").is_some());
+    }
+
+    /// FT-1668: a last comment that says stop or wait is heard.
+    #[test]
+    fn says_wait_hears_stop_wait_and_wake() {
+        for yes in [
+            "stop Forge for now",
+            "Relayed: \"stop this for now\"",
+            "Parked. WAKE: the part arrives -> fit it",
+            "Please hold this for now",
+            "Done so far. Wait for the owner's yes.",
+            "- on hold until the quote is in",
+        ] {
+            assert!(says_wait(yes), "{yes}");
+        }
+        for no in [
+            "Stopped at step 3; resume with the tests",
+            "The stop-gate is fixed",
+            "waits are shorter now",
+            "Holding up well, carry on",
+        ] {
+            assert!(!says_wait(no), "{no}");
+        }
     }
 
     /// FT-1132: one next action, in order: a claim you hold, stalled work, a

@@ -834,9 +834,9 @@ impl Sextant {
     // ------------------------------------------------------- retractions
 
     /// First delivery of a retraction (state becomes `Delivered`). If a
-    /// different open retraction exists for the same item it is marked
-    /// `Superseded` first and the new one takes over what it said
-    /// ([`merge_open`], FT-1477). Re-delivering the same id is a no-op.
+    /// different open retraction exists for the same item the new one takes
+    /// over what it said ([`merge_open`], FT-1477) and it is then marked
+    /// `Superseded`. Re-delivering the same id is a no-op.
     /// Returns false for an unknown session.
     pub fn deliver_retraction(&self, r: &Retraction) -> bool {
         let (mut g, now) = self.enter();
@@ -849,19 +849,14 @@ impl Sextant {
                 .and_then(|m| m.get(&r.item))
                 .cloned();
         let mut r = r.clone();
+        let mut replaced = None;
         if let Some(old) = existing {
             if old.id == r.id {
                 return true;
             }
             if old.state.is_open() {
                 r = merge_open(&old, &r);
-                g.commit(Line::Retract {
-                    s: r.session.clone(),
-                    r: old.id,
-                    st: RStep::Superseded,
-                    t: now,
-                    detail: None,
-                });
+                replaced = Some(old.id);
             }
         }
         g.commit(Line::Retract {
@@ -882,6 +877,17 @@ impl Sextant {
                 by: r.by.clone(),
             })),
         });
+        // FT-1705: after the `Delivered` line, which already replaces the old
+        // row, so a crash between the two writes loses neither change
+        if let Some(old) = replaced {
+            g.commit(Line::Retract {
+                s: r.session.clone(),
+                r: old,
+                st: RStep::Superseded,
+                t: now,
+                detail: None,
+            });
+        }
         true
     }
 
