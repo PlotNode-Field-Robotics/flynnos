@@ -423,6 +423,7 @@ impl flynnos_portal_api::KoraSource for PortalKora {
                 playbook: p.get("playbook").cloned(),
                 unscored: p.get("unscored").is_some_and(|v| v != "0"),
                 limit: Some(num(p, "limit", 100, kora::views::MAX_ROWS)),
+                ..kora::views::WouldHaveQuery::default()
             }),
             "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
             "grants" => self.0.grants_view(now),

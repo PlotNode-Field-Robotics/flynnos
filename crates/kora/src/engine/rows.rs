@@ -333,6 +333,7 @@ impl Engine {
         }
         w.plan.at_ms = plan.at_ms;
         w.plan.urgency = w.plan.urgency.max(plan.urgency);
+        w.before_ms = Some(w.received_ms);
         w.received_ms = now_ms;
         if let Some(r) = self.rows.values_mut().find(|r| r.wh == row) {
             r.urgency = r.urgency.max(Some(w.plan.urgency));

@@ -1471,3 +1471,158 @@ fn the_shared_report_shows_the_latest_command_even_after_a_score() {
     }
     assert_eq!(shared().len(), 5);
 }
+
+// ---- FT-1439: the list over MCP, filtered and page by page ----
+
+/// `get @kora/would-haves?<query>`.
+fn page(kora: &Kora, query: &str) -> serde_json::Value {
+    kora.mcp_view(&format!("would-haves?{query}"), T0 + DAY)
+        .unwrap()
+}
+
+/// The unit each row of a page is about.
+fn units(page: &serde_json::Value) -> Vec<&'static str> {
+    page["would_haves"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .map(|r| {
+            // the trigger line: later evidence may quote other units
+            let said = r["evidence"][0].to_string();
+            ["alpha", "bravo", "charlie", "delta"]
+                .into_iter()
+                .find(|u| said.contains(&format!("{u}.service")))
+                .unwrap_or_else(|| panic!("{said}"))
+        })
+        .collect()
+}
+
+fn unit_fails(kora: &Kora, k: &Ed25519KeyPair, unit: &str, at: i64) {
+    send(
+        kora,
+        k,
+        "DV-4",
+        vec![unit_line(&format!("{unit}.service"), at)],
+        at,
+    );
+}
+
+/// The page after `before`, of the same query.
+fn after(kora: &Kora, query: &str, before: &serde_json::Value) -> serde_json::Value {
+    let c = before["next_cursor"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no next page: {before}"));
+    page(kora, &format!("{query}&cursor={c}"))
+}
+
+#[test]
+fn a_walk_skips_and_repeats_no_row_as_rows_arrive_move_and_kora_restarts() {
+    let t = Tmp::new("walk");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    unit_fails(&kora, &k, "alpha", T0);
+    unit_fails(&kora, &k, "bravo", T0 + MIN);
+    unit_fails(&kora, &k, "charlie", T0 + 2 * MIN);
+    const Q: &str = "playbook=unit_failed&limit=1";
+    let one = page(&kora, Q);
+    assert_eq!(units(&one), ["charlie"]);
+    assert_eq!(one["total"], 3);
+    // a new row arrives, and alpha, not shown yet, asks for a person and
+    // moves to the top
+    unit_fails(&kora, &k, "delta", T0 + 3 * MIN);
+    for i in 1..4 {
+        unit_fails(&kora, &k, "alpha", T0 + i * 11 * MIN);
+    }
+    let now = page(&kora, "playbook=unit_failed");
+    assert_eq!(units(&now), ["alpha", "delta", "charlie", "bravo"]);
+    assert_eq!(now["would_haves"][0]["escalated"], true, "{now}");
+    assert!(now.get("next_cursor").is_none(), "{now}");
+    // the cursor still holds after a restart
+    drop(kora);
+    let kora = open_at(&t, T0 + HOUR);
+    let two = after(&kora, Q, &one);
+    assert_eq!(units(&two), ["bravo"]);
+    let three = after(&kora, Q, &two);
+    assert_eq!(units(&three), ["alpha"], "kept its place");
+    assert_eq!(three["would_haves"][0]["escalated"], true, "{three}");
+    assert!(three.get("next_cursor").is_none(), "{three}");
+
+    // only what is new: received since a time
+    let moved = now["would_haves"][0]["received_ms"].as_i64().unwrap();
+    let new = page(&kora, &format!("playbook=unit_failed&since={moved}"));
+    assert_eq!(units(&new), ["alpha"]);
+}
+
+#[test]
+fn a_row_shown_before_it_moved_is_not_shown_again() {
+    let t = Tmp::new("walkmoved");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    unit_fails(&kora, &k, "bravo", T0);
+    unit_fails(&kora, &k, "alpha", T0 + MIN);
+    const Q: &str = "playbook=unit_failed&limit=1";
+    let one = page(&kora, Q);
+    assert_eq!(units(&one), ["alpha"]);
+    for i in 1..4 {
+        unit_fails(&kora, &k, "alpha", T0 + i * 11 * MIN);
+    }
+    let two = after(&kora, Q, &one);
+    assert_eq!(units(&two), ["bravo"]);
+    assert!(two.get("next_cursor").is_none(), "{two}");
+}
+
+#[test]
+fn the_list_filters_by_mark_and_names_what_it_does_not_know() {
+    let t = Tmp::new("walkfilters");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    unit_fails(&kora, &k, "alpha", T0);
+    unit_fails(&kora, &k, "bravo", T0 + MIN);
+    let all = page(&kora, "playbook=unit_failed");
+    let id = all["would_haves"][0]["id"].as_str().unwrap();
+    kora.mark(REAL, id, Verdict::Noise, "nobody", "flynn", T0 + HOUR)
+        .unwrap();
+    let scored = page(&kora, "playbook=unit_failed&scored");
+    assert_eq!(units(&scored), ["bravo"]);
+    let row = &scored["would_haves"][0];
+    assert_eq!(row["score"]["who"], "flynn", "{row}");
+    for field in [
+        "id",
+        "received",
+        "received_ms",
+        "device",
+        "playbook",
+        "urgency",
+        "issue",
+        "escalated",
+        "seen_count",
+    ] {
+        assert!(!row[field].is_null(), "{field}: {row}");
+    }
+    assert!(
+        scored["provenance"]
+            .as_str()
+            .unwrap()
+            .contains("outside data")
+    );
+    assert_eq!(
+        units(&page(&kora, "playbook=unit_failed&unscored")),
+        ["alpha"]
+    );
+    // the lab is apart: nothing of the real rows is in it
+    assert_eq!(page(&kora, "ns=lab")["total"], 0);
+    // without a query, as before, and it says how to filter
+    let plain = kora.mcp_view("would-haves", T0 + DAY).unwrap();
+    assert!(
+        plain["more"].as_str().unwrap().contains("cursor="),
+        "{plain}"
+    );
+    for (query, names) in [
+        ("playbok=x", "playbook, device"),
+        ("playbook=nope", "unit_failed"),
+        ("device=DV-77", "DV-4"),
+    ] {
+        let why = page(&kora, query)["bad_query"].to_string();
+        assert!(why.contains(names), "{query}: {why}");
+    }
+}

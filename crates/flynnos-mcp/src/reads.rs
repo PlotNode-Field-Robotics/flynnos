@@ -685,6 +685,39 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
     any
 }
 
+/// Bytes kept back for what [`go_on_after_cut`] says.
+const PAGE_NOTE: usize = 300;
+
+/// A page of `@kora/would-haves` the byte budget cut (FT-1439): its
+/// `next_cursor` becomes the one after the last row still shown, so the cut
+/// rows come with the next page.
+fn go_on_after_cut(j: &mut Value, asked: &str) {
+    if j["cut"]["would_haves"].is_null() {
+        return;
+    }
+    let shown = j["fields"]["would_haves"].as_array().map_or(0, Vec::len);
+    let next = j["fields"]["would_haves"]
+        .as_array()
+        .and_then(|a| a.last())
+        .map(|r| r["cursor"].clone())
+        // no row fits: the same page again, with more room
+        .or_else(|| {
+            asked
+                .split(['?', '&'])
+                .find_map(|p| p.strip_prefix("cursor="))
+                .map(|c| json!(c))
+        });
+    let note = if shown == 0 {
+        "max_bytes is too small for one row: raise it".to_string()
+    } else {
+        format!(
+            "max_bytes cut this page after {shown} rows: add cursor=<next_cursor> to the id for the rest"
+        )
+    };
+    j["fields"]["next_cursor"] = next.unwrap_or(Value::Null);
+    j["fields"]["page_cut"] = json!(note);
+}
+
 /// The Codex's article kind.
 const ARTICLE: &str = "article";
 
@@ -2116,6 +2149,49 @@ where
                 ));
             }
         }
+        // Registries are read before the store, so a slow collector never
+        // holds the store's read side.
+        // The viewer's reads can start a worker each: at most
+        // VIEW_IDS_PER_GET of them per call, the rest answer "busy".
+        let mut views = 0usize;
+        let registries: BTreeMap<String, Option<Value>> = targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::Registry(r) if r.starts_with("@view/") => {
+                    views += 1;
+                    Some((
+                        r.clone(),
+                        if views > crate::view::VIEW_IDS_PER_GET {
+                            Some(crate::view::busy_item(r))
+                        } else {
+                            self.registry_item(r, view, &sel, who, max_bytes)
+                        },
+                    ))
+                }
+                Target::Registry(r) => {
+                    Some((r.clone(), self.registry_item(r, view, &sel, who, max_bytes)))
+                }
+                Target::Item(_) | Target::Other(_) => None,
+            })
+            .collect();
+        // a registry that could not answer its query (`@kora/would-haves?..`,
+        // FT-1439) is an id not understood
+        let refused: Vec<String> = registries
+            .iter()
+            .filter_map(|(r, j)| {
+                let why = j.as_ref()?["fields"]["bad_query"].as_str()?;
+                errs.push((
+                    json!(r),
+                    ArgError {
+                        argument: "/ids".into(),
+                        code: "invalid_argument",
+                        message: why.to_string(),
+                    },
+                ));
+                Some(r.clone())
+            })
+            .collect();
+        targets.retain(|t| !matches!(t, Target::Registry(r) if refused.contains(r)));
         // one id that is not understood no longer refuses the whole batch
         // (FT-579): the others are answered and it is listed under
         // invalid_ids; only a call with nothing understood is refused
@@ -2131,32 +2207,6 @@ where
         let invalid: Vec<Value> = errs
             .iter()
             .map(|(x, e)| json!({"id": x, "argument": e.argument, "message": e.message}))
-            .collect();
-        // Registries are read before the store, so a slow collector never
-        // holds the store's read side.
-        // The viewer's reads can start a worker each: at most
-        // VIEW_IDS_PER_GET of them per call, the rest answer "busy".
-        let mut views = 0usize;
-        let registries: BTreeMap<&str, Option<Value>> = targets
-            .iter()
-            .filter_map(|t| match t {
-                Target::Registry(r) if r.starts_with("@view/") => {
-                    views += 1;
-                    Some((
-                        r.as_str(),
-                        if views > crate::view::VIEW_IDS_PER_GET {
-                            Some(crate::view::busy_item(r))
-                        } else {
-                            self.registry_item(r, view, &sel, who, max_bytes)
-                        },
-                    ))
-                }
-                Target::Registry(r) => Some((
-                    r.as_str(),
-                    self.registry_item(r, view, &sel, who, max_bytes),
-                )),
-                Target::Item(_) | Target::Other(_) => None,
-            })
             .collect();
         let mut warnings: Vec<String> = Vec::new();
         if let Some(l) = &sel
@@ -2344,13 +2394,19 @@ where
                         continue;
                     }
                     let mut small = j.clone();
-                    if fit_item(&mut small, share.max(MIN_FIT).min(room.max(MIN_FIT))) {
+                    let mut fit = share.max(MIN_FIT).min(room.max(MIN_FIT));
+                    // a cut page says where it goes on: room for that
+                    if small["fields"]["would_haves"].is_array() {
+                        fit = fit.saturating_sub(PAGE_NOTE);
+                    }
+                    if fit_item(&mut small, fit) {
                         if !items.is_empty() && size_of(&small) + 1 > room {
                             // nothing more to cut and still too big
                             cut = true;
                             omitted.push(json!(label));
                             continue;
                         }
+                        go_on_after_cut(&mut small, &label);
                         j = small;
                         cut = true;
                         partial.push(json!(label));
