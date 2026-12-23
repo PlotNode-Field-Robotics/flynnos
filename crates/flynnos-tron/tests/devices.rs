@@ -686,3 +686,26 @@ fn an_expired_device_plan_makes_room_before_any_live_one() {
             .unwrap(),
     );
 }
+
+#[test]
+fn a_full_device_plan_table_drops_by_creation_order_after_the_clock_steps_back() {
+    let (fake, h) = hub();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let t = falling(&clock, h);
+    let mut n: Vec<u64> = (0..16)
+        .map(|i| next_plan(&t, &clock, &format!("k{i}")))
+        .collect();
+    // the newer plans now expire before the older ones
+    clock.advance(-60_000);
+    n.extend((16..33).map(|i| next_plan(&t, &clock, &format!("k{i}"))));
+    assert!(matches!(
+        t.apply_devices(&me(), &Grant::all(), n[0], "evicted")
+            .unwrap_err(),
+        DeviceApplyErr::NotFound
+    ));
+    assert_eq!(fake.value("lab", "k0"), None);
+    applied(
+        t.apply_devices(&me(), &Grant::all(), n[16], "first-after-step")
+            .unwrap(),
+    );
+}

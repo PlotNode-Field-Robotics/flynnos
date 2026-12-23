@@ -72,6 +72,8 @@ pub(crate) struct PlanRec {
     comments: Vec<(u64, String)>,
     comment_paths: Vec<String>,
     expires_ms: i64,
+    /// creation order ([`Interim::next_made`]), what a full table trims by
+    made: u64,
 }
 
 /// A request after caps, plugin ops and undo expansion.
@@ -214,6 +216,12 @@ pub(crate) struct Interim {
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
+    /// every plan number drawn since this process started, so that one is
+    /// never handed out again after its plan expired, was dropped or was
+    /// refused (FT-1792)
+    issued: BTreeSet<u64>,
+    /// plans made since this process started
+    made: u64,
     /// plans spent by an apply (plan number, agent, `applied` or the
     /// refusal code),
     /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
@@ -261,6 +269,13 @@ impl Interim {
         }
     }
 
+    /// The creation number of the next plan. Unlike its expiry, it does not
+    /// follow the wall clock.
+    fn next_made(&mut self) -> u64 {
+        self.made += 1;
+        self.made
+    }
+
     /// The digest of plan `n`, live or already applied.
     fn digest_of(&self, n: u64) -> Option<String> {
         self.plans
@@ -301,13 +316,12 @@ impl Interim {
     fn prune(&mut self, now: i64) {
         self.plans.retain(|_, p| p.expires_ms > now);
         // at most 32 live plans per agent: drop the oldest. Plan numbers are
-        // random, so age is the expiry; the number only settles plans made
-        // in the same millisecond
-        let mut per: BTreeMap<String, Vec<(i64, u64)>> = BTreeMap::new();
+        // random and the clock can step back, so age is the creation number
+        let mut per: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         for (n, p) in &self.plans {
             per.entry(p.who.agent().to_owned())
                 .or_default()
-                .push((p.expires_ms, *n));
+                .push((p.made, *n));
         }
         for (_, mut ns) in per {
             if ns.len() > 32 {
@@ -391,19 +405,16 @@ where
     }
 
     /// A fresh plan number: random (48 bits, never 0), so a plan id cannot be
-    /// guessed from another, and never one in use or already applied. Gives
+    /// guessed from another, and never one drawn before by this process or
+    /// already applied (the ledger keeps those across a restart). Gives
     /// up after [`PLAN_NUMBER_TRIES`] draws (a stuck or broken random source)
     /// instead of looping forever under the kernel's lock.
-    fn plan_number(&self, im: &Interim) -> Result<u64, Refused> {
+    fn plan_number(&self, im: &mut Interim) -> Result<u64, Refused> {
         for _ in 0..PLAN_NUMBER_TRIES {
             let mut raw = [0u8; 6];
             self.rng.fill(&mut raw);
             let n = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
-            if n != 0
-                && !im.plans.contains_key(&n)
-                && !im.device_plans.contains_key(&n)
-                && !im.applied.contains_key(&n)
-            {
+            if n != 0 && !im.applied.contains_key(&n) && im.issued.insert(n) {
                 return Ok(n);
             }
         }
@@ -1020,7 +1031,8 @@ where
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.prune(now);
-        let n = self.plan_number(&im)?;
+        let n = self.plan_number(&mut im)?;
+        let made = im.next_made();
         im.plans.insert(
             n,
             PlanRec {
@@ -1047,6 +1059,7 @@ where
                 comments,
                 comment_paths,
                 expires_ms: now + PLAN_TTL_MS,
+                made,
             },
         );
         Ok(PlanOut {
