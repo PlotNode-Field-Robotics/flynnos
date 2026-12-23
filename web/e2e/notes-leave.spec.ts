@@ -66,11 +66,16 @@ test('a declined Back or Search keeps the draft, and history stays whole', async
   expect(asked).toBe(3);
 });
 
-/** Hold the answer to the next command until the returned function is called. */
+/**
+ * Hold the answer to the next apply until the returned function is called. A
+ * create is planned first (applyOnce): the plan is answered at once.
+ */
 async function heldCommand(page: Page, answer: Record<string, unknown>, apply: () => void) {
   let release = () => {};
   const gate = new Promise<void>((r) => (release = r));
   await page.route('**/api/v1/command', async (r) => {
+    const { mode } = JSON.parse(r.request().postData() ?? '{}') as { mode?: string };
+    if (mode === 'plan') return r.fulfill({ json: { plan_id: 'pl-1', preview: [] } });
     await gate;
     apply();
     await r.fulfill({ json: answer });
