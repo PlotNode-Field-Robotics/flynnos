@@ -289,7 +289,14 @@ fn respond(
             "problems": r.problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
         })
     })?;
-    let key = format!("owner-{tag}");
+    // an ops file has one key, whatever connection brings it: sent again
+    // after the client stopped waiting, it is not applied twice (FT-1519)
+    let key = match req.get("file_sha256").and_then(Value::as_str) {
+        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("owner-file-{h}")
+        }
+        _ => format!("owner-{tag}"),
+    };
     match tron.apply(&who, planned.n, &key) {
         Ok(Done::Applied(a)) => {
             let created: Vec<String> = a
@@ -311,7 +318,10 @@ fn respond(
                 "warnings": a.warnings, "session": session,
             }))
         }
-        Ok(_) => Err(refuse("conflict", "that request was already applied")),
+        Ok(_) => Err(refuse(
+            "conflict",
+            "this file was already applied, so nothing was written again; to apply the same ops once more on purpose, change the file (a blank line is enough)",
+        )),
         Err(ApplyErr::Failed { failure, .. }) => Err(json!({
             "ok": false, "code": failure.code,
             "message": failure.message,
@@ -648,6 +658,7 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
                 .into(),
         );
     }
+    let mut file_sha256 = None;
     let ops = match cmd {
         OwnerCmd::AddCategory { code, label } => {
             json!([{"op": "add_category", "code": code, "label": label}])
@@ -745,6 +756,12 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
         OwnerCmd::Apply { file } => {
             let text =
                 std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+            file_sha256 = Some(
+                disc_sha256::sha256(text.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
             let v: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{}: not JSON: {e}", file.display()))?;
             // a bare list of ops, or {"ops": [...]} like the MCP plan tool
@@ -758,7 +775,11 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
             }
         }
     };
-    let reply = send(&socket_path(&ctx.dirs.data), &ops)?;
+    let mut req = json!({"v": 1, "ops": ops});
+    if let Some(h) = file_sha256 {
+        req["file_sha256"] = json!(h);
+    }
+    let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
     // The answer comes from a socket in the service user's directory: print
     // it as plain, bounded text, never as terminal control codes.
     let text = |v: &Value| clean(v.as_str().unwrap_or(""));

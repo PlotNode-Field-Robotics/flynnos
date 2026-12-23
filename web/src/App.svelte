@@ -27,6 +27,7 @@
     applyUpdate,
     checkBuild,
     checkSession,
+    signedOutNow,
     startWatching,
     startWorker,
     status,
@@ -56,10 +57,7 @@
     // (sign_in_required) from the API drops back to the sign-in page
     // set the answer directly: asking the server again would get the same
     // 401 and call this again, forever
-    setSignedOutHandler(() => {
-      status.auth = 'signed_out';
-      status.reach = 'up';
-    });
+    setSignedOutHandler(signedOutNow);
     const stopBoot = startBoot();
     void checkBuild();
     void checkSession();

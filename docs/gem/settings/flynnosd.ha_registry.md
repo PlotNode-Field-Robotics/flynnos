@@ -92,7 +92,7 @@ token_file = "/etc/flynnos/ha-registry-token"
 
 Value: true or false, default true; import Home Assistant's floors and areas as places, once (after that FlynnOS is the source)
 
-Whether to import Home Assistant's floors and areas as FlynnOS places. The default is `true`. A floor becomes a place of type `area`, and an area becomes a `room` inside its floor. A place you already have with the same name in the same spot is adopted, not doubled. Each place made or adopted gets a Home Assistant id. Once any place has one, the import never runs again, so FlynnOS is the source after that. Nothing is written to Home Assistant. Set it to `false` if you would rather lay out your places yourself. Suggested assets are not affected.
+Whether to import Home Assistant's floors and areas as FlynnOS places. The default is `true`. A floor becomes a place of type `area`, and an area becomes a `room` inside its floor. A place you already have with the same name in the same spot is adopted, not doubled. Each place made or adopted gets a Home Assistant id. Once any place has one, the import never runs again, so FlynnOS is the source after that. A place the import made that you voided is not made again. Nothing is written to Home Assistant. Set it to `false` if you would rather lay out your places yourself. Suggested assets are not affected.
 
 ```toml
 [ha_registry]

@@ -775,11 +775,11 @@ where
                 .parent
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
-            "closed" => json!(it.closed.is_some() || self.store.schema().settled(it)),
+            "closed" => json!(it.closed.is_some() || self.store.schema().settled(v, it)),
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
             "blocked" => json!(
                 it.closed.is_none()
-                    && !self.store.schema().settled(it)
+                    && !self.store.schema().settled(v, it)
                     && !v.open_blockers(it.id).is_empty()
             ),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
@@ -1600,7 +1600,7 @@ where
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
                     // a text search says how many records it left out (FT-944)
-                    let closed = it.closed.is_some() || schema.settled(it);
+                    let closed = it.closed.is_some() || schema.settled(v, it);
                     let state_ok = match state {
                         "open" => !closed,
                         "closed" => closed,
@@ -1638,7 +1638,7 @@ where
                     .hidden_unless(it)
                     .filter(|f| !filter.contains_key(f));
                 // a stage done by its status is closed for state (FT-904)
-                let closed = it.closed.is_some() || schema.settled(it);
+                let closed = it.closed.is_some() || schema.settled(v, it);
                 match state {
                     "open" if closed => continue,
                     "closed" if !closed => continue,

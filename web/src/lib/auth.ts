@@ -14,6 +14,7 @@ import type {
   SecurityPage,
 } from './types';
 import { createAttestation, getAssertion, passkeysSupported } from './webauthn';
+import { dropHeldDraft } from './notes';
 
 const A = '/auth';
 
@@ -140,10 +141,12 @@ export async function revokeSession(id: string): Promise<void> {
 
 export async function signOut(): Promise<void> {
   await postJson(`${A}/signout`);
+  dropHeldDraft();
 }
 
 export async function signOutEverywhere(): Promise<number> {
   const r = await postJson<{ ended?: number }>(`${A}/signout-everywhere`);
+  dropHeldDraft();
   return r.ended ?? 0;
 }
 

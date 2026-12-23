@@ -27,6 +27,26 @@ export const status = $state({
 
 export const buildId = BUILD_ID;
 
+// A screen holding something typed and not saved may put it aside here before
+// a session that ended takes the screen away. A plain list: nothing reads it.
+const holders: (() => void)[] = [];
+
+/** Run `hold` just before the app drops to sign-in. Returns the removal. */
+export function beforeSignedOut(hold: () => void): () => void {
+  holders.push(hold);
+  return () => {
+    const at = holders.indexOf(hold);
+    if (at >= 0) holders.splice(at, 1);
+  };
+}
+
+/** The server says nobody is signed in. */
+export function signedOutNow() {
+  for (const hold of holders) hold();
+  status.auth = 'signed_out';
+  status.reach = 'up';
+}
+
 export async function checkBuild() {
   try {
     const b = await getBuild();
@@ -53,8 +73,7 @@ export async function checkSession() {
     status.reach = 'up';
   } catch (e) {
     if (e instanceof ApiFailure && e.status === 401) {
-      status.auth = 'signed_out';
-      status.reach = 'up';
+      signedOutNow();
       clearHomeZone();
     } else {
       if (status.auth !== 'signed_in') status.auth = 'unreachable';

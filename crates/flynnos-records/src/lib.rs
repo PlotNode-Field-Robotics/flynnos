@@ -40,7 +40,7 @@ pub mod types;
 
 use flynnos_items::ids::{MAX_NUM, make_id};
 use flynnos_items::model::{Event, ItemState, Meta, View};
-use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use flynnos_items::schema::{FieldMap, HomeZone, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::{
     CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, DEVICE_STATES, GOES_LIVE, HANDOFF,
     HANDOFF_STATES, INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, NOTE, OPEN_LOOP, PERSON,
@@ -56,12 +56,15 @@ pub use types::{RECORD_TYPES, check_registry, class_of, type_of};
 /// The records model as the item store sees it.
 pub struct RecordSchema {
     kinds: Vec<KindSpec>,
+    /// The home zone an open loop's due day is judged in (UTC without one).
+    zone: Option<HomeZone>,
 }
 
 impl Default for RecordSchema {
     fn default() -> Self {
         RecordSchema {
             kinds: kinds::kind_specs(),
+            zone: None,
         }
     }
 }
@@ -69,8 +72,20 @@ impl Default for RecordSchema {
 /// The records plugin, ready for `PluginsBuilder::add`: the schema, the ops
 /// ([`ops`]) and the `RC-n` rules ([`rules`]).
 pub fn plugin() -> flynnos_tron::Plugin {
+    plugin_with(RecordSchema::default())
+}
+
+/// [`plugin`], with due days judged in the home zone `zone`.
+pub fn plugin_in(zone: HomeZone) -> flynnos_tron::Plugin {
+    plugin_with(RecordSchema {
+        zone: Some(zone),
+        ..RecordSchema::default()
+    })
+}
+
+fn plugin_with(schema: RecordSchema) -> flynnos_tron::Plugin {
     flynnos_tron::Plugin {
-        schema: Arc::new(RecordSchema::default()),
+        schema: Arc::new(schema),
         ops: ops::specs(),
         rules: rules::pack(),
     }
@@ -589,7 +604,7 @@ impl Schema for RecordSchema {
     /// FT-1125: open loops past their due date head the brief.
     fn brief(&self, view: &View, now: i64, limit: usize, _since: Option<u64>) -> FieldMap {
         let mut m = FieldMap::new();
-        let rows = promises::overdue_loops(view, now);
+        let rows = promises::overdue_loops(view, now, self.zone.as_ref());
         if !rows.is_empty() {
             m.insert("overdue_loops_total".into(), json!(rows.len()));
             m.insert(
@@ -613,7 +628,7 @@ impl Schema for RecordSchema {
     /// a decided one is in force and stays open (FT-904). An open loop whose
     /// own `state` is closed or handed_back is closed too, so
     /// `find state:open` leaves it out (FT-1211).
-    fn settled(&self, it: &ItemState) -> bool {
+    fn settled(&self, _view: &View, it: &ItemState) -> bool {
         match it.kind.as_str() {
             DECISION => matches!(
                 it.fields.get("status").and_then(Value::as_str),

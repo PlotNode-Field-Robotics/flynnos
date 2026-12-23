@@ -2,7 +2,7 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: e4cc659ead0e1890
+spec_hash: 7f85b5d5980f3390
 ---
 
 # apply
@@ -19,6 +19,7 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
   - `capture`, or a `create` of the capture kind or of a kind that stands alone (a reading, a `status_update`) with only its own fields: no parent, links or handle;
   - a plugin op that touches only append-only records, such as [record_meter](../plan-op/record_meter.md);
   - `tag` and `untag` by `id`, with no version;
+  - `link` of `from` to `to` by id, with no version (never a `$handle`), see [link](../plan-op/link.md);
   - one `update` of one item with `id`, `expected_version`, an object `set` and at most a `reason` and a `note`;
   - one `close` (optionally `resolution`, `status`) or `reopen` (optionally `status`) of one item with `id` and `expected_version`, and at most a `reason` and a `note`. An `undo` is always planned;
   - `comment` ops, alone or beside the ops above, in the same batch, see [comment](../plan-op/comment.md);

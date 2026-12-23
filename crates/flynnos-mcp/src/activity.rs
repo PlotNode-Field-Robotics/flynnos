@@ -238,8 +238,9 @@ impl<S: disc::Store> Core<S> {
     ///
     /// Who sees what: a remote caller (`who.scopes` is Some) sees only its
     /// own agent's events, never another agent's. A local caller (stdio,
-    /// the hub socket) sees every agent's except its own, so a client that
-    /// polls the feed does not fill it with its own polling. The reply is
+    /// the hub socket) sees every agent's except its own. A call that only
+    /// reads the feed is never recorded ([`only_reads_the_feed`]), so a
+    /// client's polling cannot push other calls out of it. The reply is
     /// cut to `max_bytes` (newest kept, `truncated` set), reads only the
     /// feed's tail, and carries at most [`ACTIVITY_OPS`] ops per plan.
     pub(crate) fn activity_registry(&self, who: &Ident, max_bytes: usize) -> Value {
@@ -437,6 +438,9 @@ where
             self.record_unknown_tool(who, meta);
             return self.dispatch(name, args, who);
         }
+        if only_reads_the_feed(name, args.as_ref()) {
+            return self.dispatch(name, args, who);
+        }
         let session = session_key(who, meta);
         let active = self.activity.start(CallStart {
             session: &session,
@@ -529,6 +533,15 @@ where
                 "the server has no tool of that name".into(),
             );
     }
+}
+
+/// Is this call a poll of the feed: `get` of `@activity` and nothing else?
+fn only_reads_the_feed(name: &str, args: Option<&Map<String, Value>>) -> bool {
+    name == "get"
+        && args
+            .and_then(|a| a.get("ids"))
+            .and_then(Value::as_array)
+            .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|i| i == "@activity"))
 }
 
 /// The fixed sentence for an error code.
