@@ -22,7 +22,8 @@ test('Home shows one Devices line with the Devices screen numbers, and it leads 
   await expect(line).toHaveText('Devices: 1 up, 1 off, 2 not known yet, 1 screen, 1 waiting.');
   await expect(page.getByTestId('devices-line')).toHaveAttribute('data-needs', 'true');
   await expect(page.locator('[data-tile^="device-"]')).toHaveCount(0);
-  await expect(page.getByRole('main')).not.toContainText('Synthetic router');
+  // the top line names a down watch, so only the health section (where the tiles were) is checked
+  await expect(page.locator('section[aria-labelledby="h-health"]')).not.toContainText('Synthetic router');
   await line.click();
   await expect(page).toHaveURL(/\/devices$/);
   await expect(page.getByTestId('counts')).toHaveText('1 up, 1 off, 2 not known yet, 1 screen, 1 waiting.');
@@ -60,4 +61,16 @@ test('with no watch down Home names none', async ({ page }) => {
   await expect(page.getByTestId('the-line')).toContainText('since you looked');
   await expect(page.getByTestId('the-line').locator('[data-phrase="devices"]')).toHaveCount(0);
   await expect(page.getByRole('main')).not.toContainText('Synthetic watch 1');
+});
+
+test('a failed refresh keeps the last counts and marks them stale', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  await mockApi(page, state);
+  await page.goto('/');
+  const line = page.getByTestId('devices-line');
+  const counts = 'Devices: 1 up, 1 off, 2 not known yet, 1 screen, 1 waiting.';
+  await expect(line).toHaveText(counts);
+  state.devicesStatus = 500;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(line).toHaveText(`${counts} Stale: cannot refresh. This is the last answer.`);
 });

@@ -96,7 +96,8 @@ test('the health strip shows real readings, leaves out what was not collected, a
   await expect(arcade).not.toContainText('Backup');
   // the watched devices get no tiles: one line stands for the Devices screen (FT-1670)
   await expect(page.locator('[data-tile^="device-"]')).toHaveCount(0);
-  await expect(page.getByRole('main')).not.toContainText('Synthetic router');
+  // the top line names a down watch, so only the health section (where the tiles were) is checked
+  await expect(page.locator('section[aria-labelledby="h-health"]')).not.toContainText('Synthetic router');
   await expect(page.locator('[data-tile="portal"]')).toContainText('Answering');
 });
 
