@@ -1672,7 +1672,7 @@ fn an_open_loop_is_settled_by_its_own_state() {
     let settled: Vec<bool> = c
         .created
         .iter()
-        .map(|(n, _)| t.reader().read(|v, _| schema.settled(&v.items[n])))
+        .map(|(n, _)| t.reader().read(|v, _| schema.settled(v, &v.items[n])))
         .collect();
     assert_eq!(settled, [false, false, true, true]);
 }

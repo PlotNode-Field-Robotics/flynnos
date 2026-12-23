@@ -119,3 +119,49 @@ fn done_stages_are_closed_for_state() {
     let d = find(&c, json!({"kinds": ["decision"]}));
     assert!(d["state_note"].as_str().is_some(), "{d}");
 }
+
+/// FT-1592: a step finished or dropped by the ticket it tracks is closed for
+/// state, whatever its own done flag says; one whose ticket is open is not.
+#[test]
+fn a_step_finished_by_its_ticket_is_closed_for_state() {
+    let (c, _) = core();
+    let step = |text: &str, done: bool| {
+        json!({"op": "create", "kind": "step", "parent": "$s",
+            "as": format!("${text}"), "fields": {"text": text, "done": done}})
+    };
+    let task = |name: &str| {
+        json!({"op": "create", "kind": "task", "as": format!("${name}"),
+            "fields": {"subject": name}})
+    };
+    plan_apply(
+        &c,
+        json!([
+            {"op": "create", "kind": "project", "as": "$p", "fields": {"name": "rover"}},
+            {"op": "create", "kind": "stage", "as": "$s", "parent": "$p",
+                "fields": {"name": "one"}},
+            step("shipped", false),
+            step("waiting", true),
+            step("scrapped", false),
+            task("a"),
+            task("b"),
+            task("z"),
+            {"op": "track", "step": "$shipped", "item": "$a"},
+            {"op": "track", "step": "$waiting", "item": "$b"},
+            {"op": "track", "step": "$scrapped", "item": "$z"},
+        ]),
+        "k-ft1592-0001",
+    );
+    let v = |id: &str| ok(&c, "get", json!({"ids": [id]}))["items"][0]["v"].clone();
+    plan_apply(
+        &c,
+        json!([
+            {"op": "close", "id": "FT-1", "expected_version": v("FT-1"), "resolution": "done"},
+            {"op": "close", "id": "FT-3", "expected_version": v("FT-3"), "resolution": "wont_do"},
+        ]),
+        "k-ft1592-0002",
+    );
+    let closed = find(&c, json!({"kinds": ["step"], "state": "closed"}));
+    assert_eq!(ids(&closed), ["SP-1", "SP-3"], "{closed}");
+    let open = find(&c, json!({"kinds": ["step"]}));
+    assert_eq!(ids(&open), ["SP-2"], "{open}");
+}

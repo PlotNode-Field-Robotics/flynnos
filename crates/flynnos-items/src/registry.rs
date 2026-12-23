@@ -343,10 +343,10 @@ impl Schema for Registry {
             None => FieldMap::new(),
         }
     }
-    fn settled(&self, it: &ItemState) -> bool {
+    fn settled(&self, view: &View, it: &ItemState) -> bool {
         self.owner
             .get(&it.kind)
-            .is_some_and(|i| self.plugins[*i].settled(it))
+            .is_some_and(|i| self.plugins[*i].settled(view, it))
     }
     fn listed(&self, kind: &str) -> bool {
         match self.owner.get(kind) {
