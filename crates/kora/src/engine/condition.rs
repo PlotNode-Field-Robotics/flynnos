@@ -146,7 +146,7 @@ impl Engine {
                 && w.plan.device == device
                 && w.plan.playbook == playbook
                 && (playbook == UPDATES || w.plan.key == key)
-                && now_ms.saturating_sub(w.plan.at_ms) < cooldown
+                && now_ms.saturating_sub(self.planned_at(w)) < cooldown
         })
     }
 
@@ -288,6 +288,7 @@ impl Engine {
             Some(_) => Default::default(),
             None => self.planner.plan(e, &ctx),
         };
+        let suppressed = planned.suppressed.clone();
         let reopens = old.as_ref().map_or(0, |r| r.reopens.saturating_add(1));
         let id = old.as_ref().map_or_else(
             || hash::id("cinc-", &[&fingerprint, &now_ms.to_string()]),
@@ -342,12 +343,11 @@ impl Engine {
             unheard: Unheard::default(),
         };
         let evidence = Self::evidence_of(&rec);
-        rec.would_haves
-            .extend(planned.plans.iter().map(|p| p.id.clone()));
-        if let Some((id, _)) = recent
-            && !rec.would_haves.contains(&id)
-        {
-            rec.would_haves.push(id);
+        if let Some((row, _)) = recent {
+            self.count_on_row(&row, &id, now_ms);
+            if !rec.would_haves.contains(&row) {
+                rec.would_haves.push(row);
+            }
         }
         self.incidents.insert(id.clone(), rec);
         for plan in planned.plans {
@@ -360,8 +360,10 @@ impl Engine {
                 evidence: evidence.clone(),
                 plan,
             };
-            self.keep_would_have(w);
+            let row = self.keep_plan(w, None);
+            self.list_plan(&id, row);
         }
+        self.count_suppressed(e, &suppressed, Some(&id), now_ms);
         out.touched.push(id.clone());
         self.dirty.insert(id);
         out

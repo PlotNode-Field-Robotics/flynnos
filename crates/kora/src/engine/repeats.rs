@@ -36,6 +36,9 @@ const MAX_STARTS: usize = 16;
 const MAX_APPS: usize = 500;
 /// Most different lines shown with the suggestion.
 const MAX_SAMPLES: usize = 5;
+/// Most different lines watched per app; the one unseen longest goes first,
+/// so the line failing now always has a place.
+const MAX_WATCHED: usize = 10;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Sample {
@@ -43,8 +46,17 @@ pub(super) struct Sample {
     template: String,
     #[serde(default)]
     message: String,
+    /// Its lines in the hours of the window.
     #[serde(default)]
-    count: u64,
+    hours: BTreeMap<i64, u64>,
+    #[serde(default)]
+    last_ms: i64,
+}
+
+impl Sample {
+    fn count(&self) -> u64 {
+        self.hours.values().sum()
+    }
 }
 
 /// The lines of one clock hour.
@@ -79,6 +91,55 @@ impl AppErrors {
     /// Forget the hours that left the window ending at `hour`.
     fn prune(&mut self, hour: i64) {
         self.hours.retain(|h, _| hour - h < WINDOW_HOURS);
+        for s in &mut self.samples {
+            s.hours.retain(|h, _| hour - h < WINDOW_HOURS);
+        }
+        self.samples.retain(|s| !s.hours.is_empty());
+    }
+
+    fn note_line(&mut self, template: String, e: &Event, hour: i64, count: u64) {
+        let i = match self.samples.iter().position(|s| s.template == template) {
+            Some(i) => i,
+            None => {
+                if self.samples.len() >= MAX_WATCHED
+                    && let Some(old) =
+                        (0..self.samples.len()).min_by_key(|i| self.samples[*i].last_ms)
+                {
+                    self.samples.remove(old);
+                }
+                self.samples.push(Sample {
+                    template,
+                    message: clean(&e.message, 240),
+                    ..Sample::default()
+                });
+                self.samples.len() - 1
+            }
+        };
+        let s = &mut self.samples[i];
+        let n = s.hours.entry(hour).or_default();
+        *n = n.saturating_add(count);
+        s.last_ms = s.last_ms.max(e.time_ms);
+    }
+
+    /// The examples: the line seen last, then those with the most lines of
+    /// the window.
+    fn examples(&self) -> Vec<IncidentEvent> {
+        let mut all: Vec<&Sample> = self.samples.iter().collect();
+        all.sort_by_key(|s| std::cmp::Reverse((s.count(), s.last_ms)));
+        if let Some(i) = (0..all.len()).max_by_key(|i| all[*i].last_ms) {
+            all[..=i].rotate_right(1);
+        }
+        all.into_iter()
+            .take(MAX_SAMPLES)
+            .map(|s| IncidentEvent {
+                fingerprint: s.template.clone(),
+                node: None,
+                first_ms: self.first_ms,
+                last_ms: s.last_ms,
+                count: s.count(),
+                message: s.message.clone(),
+            })
+            .collect()
     }
 
     /// Has the run been going for longer than the window?
@@ -263,15 +324,7 @@ impl Engine {
         a.last_ms = a.last_ms.max(e.time_ms);
         a.lines = a.lines.saturating_add(count);
         let template = e.template.clone().unwrap_or_else(|| e.fingerprint.clone());
-        if let Some(s) = a.samples.iter_mut().find(|s| s.template == template) {
-            s.count = s.count.saturating_add(count);
-        } else if a.samples.len() < MAX_SAMPLES {
-            a.samples.push(Sample {
-                template,
-                message: clean(&e.message, 240),
-                count,
-            });
-        }
+        a.note_line(template, e, hour, count);
         let open = a
             .incident
             .clone()
@@ -280,6 +333,7 @@ impl Engine {
             if let Some(r) = self.incidents.get_mut(&id) {
                 r.last_ms = r.last_ms.max(e.time_ms);
                 r.count = r.count.saturating_add(count);
+                r.events = a.examples();
                 self.dirty.insert(id.clone());
             }
             self.count_lines(&id, count, now_ms);
@@ -298,18 +352,7 @@ impl Engine {
             e.device,
             crate::utc_time(a.first_ms),
         );
-        let events = a
-            .samples
-            .iter()
-            .map(|s| IncidentEvent {
-                fingerprint: s.template.clone(),
-                node: None,
-                first_ms: a.first_ms,
-                last_ms: a.last_ms,
-                count: s.count,
-                message: s.message.clone(),
-            })
-            .collect();
+        let events = a.examples();
         let rec = IncidentRecord {
             id: id.clone(),
             fingerprint: fingerprint.clone(),
@@ -351,10 +394,10 @@ impl Engine {
             return;
         };
         a.start_over();
-        a.samples.clear();
         let Some(id) = a.incident.take() else {
             return;
         };
+        a.samples.clear();
         for h in a.hours.values_mut() {
             h.lines = 0;
         }
@@ -400,7 +443,23 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::says_error;
+    use super::{AppErrors, says_error};
+
+    #[test]
+    fn samples_saved_by_the_version_before_still_load() {
+        let saved = serde_json::json!({
+            "hours": {"500000": {"first_ms": 1, "lines": 2}},
+            "first_ms": 1, "lines": 2, "last_ms": 2,
+            "samples": [{"template": "t-a", "message": "ERROR x", "count": 2}],
+            "incident": "rinc-1",
+        });
+        let mut a: AppErrors = serde_json::from_value(saved).expect("loads");
+        assert_eq!(a.samples.len(), 1);
+        // with no hours of its own it is not an example of the window
+        a.prune(500_000);
+        assert!(a.samples.is_empty());
+        assert_eq!(a.hours.len(), 1);
+    }
 
     #[test]
     fn only_a_line_that_calls_itself_an_error_counts() {

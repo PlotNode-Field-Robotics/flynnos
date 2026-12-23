@@ -894,7 +894,9 @@ impl Kora {
             t.1 = t.1.saturating_add(e.count);
         }
 
+        g.real.set_tickets_live(self.act_mode());
         for h in &b.heartbeats {
+            g.real.note_boot(&b.device, h.uptime_s, h.seq, now_ms);
             let failing = h
                 .collectors
                 .iter()
@@ -1259,6 +1261,7 @@ impl Kora {
             // only this user can write to; and the silence plans that a
             // window that has now ended was holding back
             g.real.set_windows(windows::read_all(&self.dir, now_ms));
+            g.real.set_tickets_live(self.act_mode());
             for id in g.real.plan_held_silence(now_ms) {
                 self.log(
                     Level::Warn,

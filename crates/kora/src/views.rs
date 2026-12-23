@@ -477,10 +477,10 @@ impl Kora {
             if rows.len() < limit {
                 let mut row = would_have_row(w, mark);
                 row["copies"] = json!(grp.ids.len());
-                // FT-1436: the repeats of one problem count here
-                if let Some(p) = eng.problem_of(&w.plan.id) {
-                    row["seen_count"] = json!(p.count);
-                    row["last_seen_ms"] = json!(p.last_ms);
+                // FT-1436, FT-1864: the repeats of one problem count here
+                if let Some((count, last_ms)) = eng.seen_of(&w.plan.id) {
+                    row["seen_count"] = json!(count);
+                    row["last_seen_ms"] = json!(last_ms);
                 }
                 // the explain line of the incident it belongs to
                 row["explain"] = match w.incident.as_deref() {

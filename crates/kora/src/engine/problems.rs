@@ -34,7 +34,7 @@ const MAX_PARTS: usize = 64;
 
 /// The playbooks whose problem is "this unit (or container) is unhealthy",
 /// whatever the line said: one problem per unit.
-const UNIT_PLAYBOOKS: &[&str] = &[
+pub(super) const UNIT_PLAYBOOKS: &[&str] = &[
     "unit_failed",
     "restart_loop",
     "openrc_service_crashed",
@@ -136,7 +136,7 @@ pub(crate) fn readable(name: &str) -> String {
 
 /// "This unit (or container) of this device", with the scope of a unit that
 /// is not the system's: `x.service` of a user is another unit.
-fn unit_key(
+pub(super) fn unit_key(
     device: &str,
     unit: Option<&str>,
     scope: Option<&str>,
@@ -152,7 +152,7 @@ fn unit_key(
 }
 
 /// The problem one plan is about.
-fn plan_problem(p: &WouldHave, scope: Option<&str>) -> String {
+pub(super) fn plan_problem(p: &WouldHave, scope: Option<&str>) -> String {
     // a standing Mac line is a condition now: a record from before must give
     // the name its condition has, or it would be suggested once more
     let subject = match p.playbook.as_str() {
@@ -499,6 +499,7 @@ impl Engine {
                 p.last_ms = now_ms;
             }
         }
+        self.count_rows(incident, n, now_ms);
     }
 
     /// The suggestion behind an `open_ticket` would-have, if still open.
@@ -558,6 +559,7 @@ mod tests {
             "updater": {}, "planner": null, "units": {"by": {}}, "held_silence": {},
             "repeats": {}, "starts": [], "sampled": {},
             "problems": [problem.clone()], "own": {}, "listed": {},
+            "boots": {}, "net": {}, "rows": {},
         });
         let loads =
             |v: &serde_json::Value| serde_json::from_value::<super::super::Saved>(v.clone());
