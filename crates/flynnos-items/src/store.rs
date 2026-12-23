@@ -1095,7 +1095,11 @@ where
                     })
                 })
                 .collect();
-            if live.effects != planned.effects {
+            // a tag, untag or link by id another writer did first merges
+            // (FT-1666)
+            if live.effects != planned.effects
+                && live.effects != plan::effects_still_to_do(&*self.schema, &g.view, planned)
+            {
                 let conflicts: Vec<Conflict> = moved
                     .iter()
                     .map(|(id, v0, cur)| drift_conflict(&g.view, *id, *v0, *cur))

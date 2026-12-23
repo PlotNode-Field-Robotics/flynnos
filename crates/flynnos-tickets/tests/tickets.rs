@@ -1658,6 +1658,9 @@ fn registries_and_model_text() {
             .all(|x| x["prefix"].is_string() && x["fields"].is_array())
     );
     assert!(kinds.iter().all(|x| x["kind"] != json!("decision")));
+    // FT-1657: the date the security tag sets is said where kinds are read
+    let due = k["security_due"].as_str().unwrap_or("");
+    assert!(due.contains("security") && due.contains("48 hours"), "{k}");
     let bug = kinds.iter().find(|x| x["kind"] == json!("bug")).unwrap();
     assert_eq!(bug["statuses"][5], json!(["fixed", "done"]));
     assert!(
