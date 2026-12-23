@@ -21,7 +21,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 
 use super::{Poll, cut};
-use crate::util::run_cmd;
+use crate::util::{CmdOutput, run_cmd};
 
 /// What a simulation found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub struct Pending {
     /// The update count could not be learned (pacman without a working
     /// `checkupdates`): `updates` means nothing and is not reported.
     pub updates_unknown: bool,
+    /// The security count could not be learned: `security` means nothing.
+    pub security_unknown: bool,
     /// How old the newest pacman sync database is, seconds (only when the
     /// count is unknown; `None` when there is no sync database).
     pub sync_db_age_s: Option<u64>,
@@ -132,6 +134,48 @@ pub fn parse_dnf_security(text: &str) -> u64 {
     text.lines()
         .filter(|l| l.split_whitespace().count() >= 3 && !l.starts_with("Last metadata"))
         .count() as u64
+}
+
+/// The dnf result. A `check-update` that failed (any code but 0, none, and
+/// 100, some) is an unknown count, never no updates (FT-1582); the same for
+/// the security list, which `updateinfo` gives (`Err`: it did not run).
+pub fn dnf_pending(check: &CmdOutput, security: Result<CmdOutput, String>) -> Pending {
+    let why = |what: &str, o: &CmdOutput| {
+        let said = String::from_utf8_lossy(&o.stderr);
+        let said = said.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let code = o
+            .code
+            .map_or_else(|| "killed".to_string(), |c| format!("exit {c}"));
+        format!("dnf {what} failed ({code}): {}", cut(said.trim(), 400))
+    };
+    if !matches!(check.code, Some(0 | 100)) {
+        return Pending {
+            updates_unknown: true,
+            security_unknown: true,
+            problems: vec![why("check-update", check)],
+            ..Pending::default()
+        };
+    }
+    let text = String::from_utf8_lossy(&check.stdout);
+    let mut p = Pending {
+        updates: parse_dnf_check(&text),
+        names: dnf_check_names(&text),
+        ..Pending::default()
+    };
+    match security {
+        Ok(o) if o.code == Some(0) => {
+            p.security = parse_dnf_security(&String::from_utf8_lossy(&o.stdout));
+        }
+        Ok(o) => {
+            p.security_unknown = true;
+            p.problems.push(why("updateinfo", &o));
+        }
+        Err(e) => {
+            p.security_unknown = true;
+            p.problems.push(format!("dnf updateinfo: {}", cut(&e, 400)));
+        }
+    }
+    p
 }
 
 /// Parse `pacman -Qu` or `checkupdates`: one `name old -> new` per line
@@ -277,11 +321,14 @@ pub fn events(
     } else {
         sample = sample
             .with_field("updates", p.updates.to_string())
-            .with_field("security", p.security.to_string())
             .with_field("kept_back", p.kept_back.to_string());
+        if !p.security_unknown {
+            sample = sample.with_field("security", p.security.to_string());
+        }
     }
     let mut out = vec![sample.with_field("reboot_required", reboot.to_string())];
-    if p.updates_unknown {
+    // dnf has no sync database: its failure is in `problems`.
+    if p.updates_unknown && mgr != Manager::Dnf {
         match p.sync_db_age_s {
             Some(age) if age >= SYNC_DB_STALE_S => out.push(
                 Event::new(
@@ -547,15 +594,8 @@ impl Poll for Packages {
                         "--security",
                     ]),
                     t,
-                )
-                .map(|o| parse_dnf_security(&String::from_utf8_lossy(&o.stdout)))
-                .unwrap_or(0);
-                Pending {
-                    updates: parse_dnf_check(&String::from_utf8_lossy(&o.stdout)),
-                    names: dnf_check_names(&String::from_utf8_lossy(&o.stdout)),
-                    security: sec,
-                    ..Pending::default()
-                }
+                );
+                dnf_pending(&o, sec)
             }
             Manager::Pacman => {
                 let age = sync_db_age_s(&self.at("/var/lib/pacman/sync"), now_ms);
@@ -578,7 +618,9 @@ impl Poll for Packages {
             }
         };
         if let Some(f) = &self.facts {
-            f.set("security", now_ms, pending.security);
+            if !pending.security_unknown {
+                f.set("security", now_ms, pending.security);
+            }
             if !pending.updates_unknown {
                 f.set("updates", now_ms, pending.updates);
             }

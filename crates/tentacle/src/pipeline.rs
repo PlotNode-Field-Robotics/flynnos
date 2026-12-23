@@ -597,12 +597,6 @@ impl Pipeline {
         let sample = e.fields.contains_key("sample");
         if sample {
             e.refresh_fingerprint();
-            // a second name for space another sample already covers (a
-            // Mac's sealed system volume and its data volume)
-            if e.fields.contains_key("shared_with") {
-                self.emit(e, now_ms, &mut outs);
-                return outs;
-            }
             self.levels(&e, mount_key.as_deref(), now_ms, &mut outs);
             self.trends(&e, now_ms, &mut outs);
             self.emit(e, now_ms, &mut outs);
@@ -1053,10 +1047,13 @@ impl Pipeline {
             return;
         }
         let series = self.series.entry(key).or_default();
+        // Too soon after the last point, either way round: a small step back
+        // of the clock is waited out, a large one starts again below
+        // (FT-1582: it used to stall until the clock caught up).
         if series
             .points
             .back()
-            .is_some_and(|(t, _)| now_ms - *t < SERIES_STEP_MS)
+            .is_some_and(|(t, _)| (e.time_ms - *t).abs() < SERIES_STEP_MS)
         {
             return;
         }

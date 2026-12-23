@@ -483,6 +483,25 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
     ] {
         assert!(container(ident, msg).severity >= Severity::Warning, "{msg}");
     }
+    // s6-overlay's own path before `info:` (FT-1432), without the fields that
+    // name the container: a named one is info by the FT-1361 guess already.
+    let s6 = |msg: &str| {
+        parse(json!({
+            "MESSAGE": msg, "PRIORITY": "3", "SYSLOG_IDENTIFIER": "app_core_ssh",
+            "_SYSTEMD_UNIT": "docker.service", "_TRANSPORT": "journal",
+        }))
+        .severity
+    };
+    assert_eq!(
+        s6("/package/admin/s6-overlay/libexec/preinit: info: container permissions are fine"),
+        Severity::Info
+    );
+    for msg in [
+        "/package/admin/s6-overlay/libexec/preinit: fatal: unable to set up /run",
+        "/usr/local/bin/example: info: not one of s6's own",
+    ] {
+        assert_eq!(s6(msg), Severity::Error, "{msg}");
+    }
     // The SSH branch of the same: a login with no container name is info,
     // the same text under another app stays at the stream's level.
     let unnamed = |ident: &str| {

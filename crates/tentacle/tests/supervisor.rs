@@ -448,7 +448,7 @@ fn the_token_never_reaches_the_pipeline_out_file_log_or_spool() {
             }
         }
     }
-    spool.sync();
+    spool.sync().unwrap();
     assert!(n >= 10, "the events went through the pipeline");
     let mut all = String::new();
     for entry in walk(&dir) {
