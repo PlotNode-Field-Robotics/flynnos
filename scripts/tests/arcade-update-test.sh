@@ -276,6 +276,7 @@ case "$*" in
   "restart flynnosd")
     if [ -n "${KILL_AT_RESTART:-}" ]; then kill "-$KILL_AT_RESTART" "$(cat "$BOX/pid")"; exit 1; fi
     cp "$BIN_DIR/flynnosd" "$BOX/running.new" && mv "$BOX/running.new" "$BOX/running"
+    [ -z "${FILLS_DISK:-}" ] || touch "$BOX/full"
     [ -z "${MCP_COLD:-}" ] || touch "$BOX/cold"
     [ -z "${CADDY_DIES:-}" ] || touch "$BOX/caddy-down"
     ! grep -q HANG "$BOX/running" || exec /usr/bin/sleep 60
@@ -368,16 +369,24 @@ done
 EOF
 }
 
-daemon() { # $1 = version, $2 = ok, sick or HANG
-  local rc=0
+daemon() { # $1 = version, $2 = ok, sick, readonly or HANG
+  local rc=0 state=ok
   [ "$2" = ok ] || rc=1
+  # readonly: answers, but takes no writes, so status fails with 4 (FT-1779)
+  [ "$2" != readonly ] || { rc=0; state=read_only; }
   cat << EOF
 #!/usr/bin/env bash
 # $2
 case "\$1" in
   version) echo "flynnosd $1" ;;
   health) exit $rc ;;
-  status) "\$BOX/running" health || exit 1; echo "{\"version\":\"\$("\$BOX/running" version | cut -d' ' -f2)\"}" ;;
+  state) if [ -e "\$BOX/full" ]; then echo read_only; else echo $state; fi ;;
+  status)
+    "\$BOX/running" health || exit 1
+    s=\$("\$BOX/running" state)
+    echo "{\"status\":\"\$s\",\"version\":\"\$("\$BOX/running" version | cut -d' ' -f2)\"}"
+    # old-exit in the box: version 1 is from before exit 4
+    [ "\$s" != read_only ] || { [ -e "\$BOX/old-exit" ] && [ "\$("\$BOX/running" version)" = "flynnosd 1" ]; } || exit 4 ;;
 esac
 EOF
 }
@@ -398,7 +407,7 @@ release() { # $1 = sha, $2 = version, $3 = ok, sick or HANG: the newest build
   (cd "$x/rel" && sha256sum "$t.tar.gz" > SHA256SUMS)
 }
 box() { # $1 = ok or sick: version 1 (build aaaaaaa) is installed and running
-  rm -rf "${x:?}/bin" "${x:?}/lib" "${x:?}/state" "${x:?}/web" "${x:?}/caddy-down" "${x:?}/stopped"
+  rm -rf "${x:?}/bin" "${x:?}/lib" "${x:?}/state" "${x:?}/web" "${x:?}/caddy-down" "${x:?}/stopped" "${x:?}/full" "${x:?}/old-exit"
   mkdir -p "$x/bin" "$x/lib" "$x/state" "$x/web/aaaaaaa00000"
   local b
   # tentacle-fleet is not there yet: a rollback takes the new one away again
@@ -719,6 +728,49 @@ release bbbbbbb 2 sick
 box ok
 up && no "failed restart: exit 0"
 is_old "failed restart"
+# FT-1779: a build that comes up read-only is rolled back once, and says why
+release bbbbbbb 2 readonly
+box ok
+up && no "read-only build: exit 0"
+is_old "read-only build"
+says "read-only build" 'READ-ONLY'
+grep -q '^bbbbbbb [^ ]* rolled back:' "$x/state/arcade-failed" || no "read-only build: not listed as rolled back"
+up || no "read-only build, next run: exit $?"
+grep -q 'restart flynnosd' "$x/log" && no "read-only build: it was tried again"
+# the disk fills during the update, so both builds are read-only: the box is at
+# fault. Also with a previous build whose status still exits 0
+for old in "" old-exit; do
+  c="both read-only${old:+, $old}"
+  release bbbbbbb 2 ok
+  box ok
+  [ -z "$old" ] || touch "$x/$old"
+  up FILLS_DISK=1 && no "$c: exit 0"
+  is_old "$c"
+  says "$c" 'READ-ONLY'
+  grep -q '^bbbbbbb [^ ]* unhealthy-box:' "$x/state/arcade-failed" || no "$c: not listed as unhealthy-box"
+  grep -q ' rolled back:' "$x/state/arcade-failed" && no "$c: the build was blamed"
+  up && no "$c, next run: exit 0"
+  says "$c, next run" 'READ-ONLY'
+  grep -q 'restart flynnosd' "$x/log" && no "$c, next run: restarted"
+  grep -q 'flynnos-aarch64-linux' "$x/log" && no "$c, next run: downloaded"
+done
+# a newer build on a box that is still read-only goes in once, then waits
+rm "$x/old-exit"
+release ccccccc 3 ok
+up && no "newer build, read-only box: exit 0"
+is_old "newer build, read-only box"
+grep -q '^ccccccc [^ ]* unhealthy-box:' "$x/state/arcade-failed" || no "newer build, read-only box: not listed as unhealthy-box"
+up && no "newer build waits: exit 0"
+says "newer build waits" 'READ-ONLY'
+grep -q 'restart flynnosd' "$x/log" && no "newer build waits: restarted"
+# space is freed: it gets its try and goes in
+rm "$x/full"
+up || no "disk freed: exit $? $(cat "$x/out" "$x/err")"
+grep -q 'flynnosd 3' "$x/running" || no "disk freed: the newer build is not running"
+# nothing new to install, but read-only: the run still fails
+touch "$x/full"
+up && no "up to date, read-only: exit 0"
+says "up to date, read-only" 'READ-ONLY'
 # the disk is full while the new files are staged: nothing was replaced
 release bbbbbbb 2 ok
 box ok

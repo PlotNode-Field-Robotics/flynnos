@@ -21,13 +21,16 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Tmp {
+        // tests start together, and a Mac's clock counts whole microseconds
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "kora-test-{tag}-{}-{}",
+            "kora-test-{tag}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         Tmp(p)
@@ -1710,13 +1713,16 @@ fn a_second_key_for_a_waiting_device_is_refused_until_the_first_goes_quiet() {
 // ---- files: torn lines, rewrites, private files (kora::files) ----
 
 fn ftmp(tag: &str) -> std::path::PathBuf {
+    // tests start together, and a Mac's clock counts whole microseconds
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let p = std::env::temp_dir().join(format!(
-        "kora-files-{tag}-{}-{}",
+        "kora-files-{tag}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -2937,4 +2943,220 @@ fn a_release_whose_files_do_not_check_out_is_told_at_the_first_run() {
     let calls = sink.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.subject.contains("do not check out"));
+}
+
+// ---- FT-1563: a ticket only for what a person should look at ----
+
+fn open_ticket_rows(kora: &Kora) -> u64 {
+    kora.would_haves_view(&kora::views::WouldHaveQuery {
+        playbook: Some("open_ticket".into()),
+        ..Default::default()
+    })["total"]
+        .as_u64()
+        .unwrap()
+}
+
+/// A condition the Tentacle found (`state = over`).
+fn over(device: &str, condition: &str, subject: &str, msg: &str, t: i64) -> Event {
+    Event::new(device, Source::Metrics, t, Severity::Warning, msg)
+        .with_field("condition", condition)
+        .with_field("subject", subject)
+        .with_field("state", "over")
+}
+
+/// A unit that failed, with the device's own answer to the check.
+fn failed_with_check(still_failed: bool) -> Event {
+    failed_unit_event("jellyfin.service", T0).with_field(
+        kora_core::reality::FIELD_CHECKS,
+        kora_core::reality::encode_checks(
+            T0,
+            &[("unit_failed:jellyfin.service".to_string(), still_failed)],
+        ),
+    )
+}
+
+fn silent_timer() -> Event {
+    kora_core::detect::Finding::Silent {
+        quiet: kora_core::detect::Quiet {
+            template: "t-fstrim".into(),
+            last_ms: T0 - 30 * 86_400_000,
+            expected_gap_ms: 7 * 86_400_000,
+            quiet_ms: 30 * 86_400_000,
+        },
+        unit: Some("fstrim.timer".into()),
+    }
+    .to_event("DV-6", T0)
+}
+
+/// The events of one incident each, and whether it should get a ticket.
+/// `jellyfin.service` is not a unit of the device, so its plan is blocked.
+fn ticket_cases() -> Vec<(&'static str, Event, bool)> {
+    let smart = Event::new(
+        "DV-4",
+        Source::Smart,
+        T0,
+        Severity::Error,
+        "SMART status of the internal disk: Failing",
+    )
+    .with_field("os", "macos")
+    .with_field("check", "diskutil")
+    .with_field("smart", "Failing");
+    let reset = Event::new(
+        "DV-4",
+        Source::Kmsg,
+        T0,
+        Severity::Error,
+        "usb 2-1: reset high-speed USB device number 3 using xhci_hcd",
+    );
+    let stalled = Event::new(
+        "DV-6",
+        Source::App,
+        T0,
+        Severity::Error,
+        "collector docker stalled: docker socket: not found",
+    )
+    .with_field("collector", "docker");
+    vec![
+        (
+            "disk_full",
+            over("DV-13", "disk_full", "/", "disk / is 91% full", T0),
+            true,
+        ),
+        (
+            "memory_short",
+            over(
+                "DV-4",
+                "memory_short",
+                "memory",
+                "memory short: 95% in use",
+                T0,
+            ),
+            true,
+        ),
+        ("silent timer", silent_timer(), true),
+        ("mac_smart_failing", smart, true),
+        ("blocked unit_failed", failed_with_check(true), true),
+        ("collector_stalled", stalled, true),
+        ("no ticket step", reset, false),
+    ]
+}
+
+/// Post one event to a fresh Kora and return the rows it records.
+fn rows_for(tag: &str, e: Event) -> u64 {
+    let t = Tmp::new(tag);
+    let kora = open(t.path(), None);
+    kora.set_act_mode(false);
+    let device = e.device.clone();
+    let k = enrol(&kora, &device, T0);
+    post(
+        &kora,
+        &k,
+        &batch_of(&device, "b-1", vec![e], vec![], T0),
+        T0,
+    );
+    open_ticket_rows(&kora)
+}
+
+#[test]
+fn a_ticket_row_for_every_playbook_that_escalates_to_one() {
+    for (i, (name, e, wanted)) in ticket_cases().into_iter().enumerate() {
+        assert_eq!(rows_for(&format!("ot-{i}"), e), u64::from(wanted), "{name}");
+    }
+}
+
+#[test]
+fn no_ticket_row_for_a_unit_that_is_no_longer_failed() {
+    assert_eq!(rows_for("ot-gone", failed_with_check(false)), 0);
+    let mut critical = failed_with_check(false);
+    critical.severity = Severity::Critical;
+    assert_eq!(rows_for("ot-crit", critical), 1);
+}
+
+#[test]
+fn a_disk_that_stays_full_has_one_ticket_row() {
+    let t = Tmp::new("ot-disk");
+    let kora = open(t.path(), None);
+    kora.set_act_mode(false);
+    let k = enrol(&kora, "DV-13", T0);
+    for day in 0..3 {
+        let at = T0 + day * 25 * 3_600_000;
+        let e = over("DV-13", "disk_full", "/", "disk / is 99% full", at);
+        let id = format!("b-{day}");
+        post(&kora, &k, &batch_of("DV-13", &id, vec![e], vec![], at), at);
+        assert_eq!(open_ticket_rows(&kora), 1, "day {day}");
+    }
+}
+
+#[test]
+fn act_mode_files_the_tickets_warn_mode_records() {
+    let run = |act: bool| {
+        let t = Tmp::new(if act { "ot-act" } else { "ot-warn" });
+        let kora = open_with(t.path(), None, |c| c.tickets_per_hour = 100, T0);
+        kora.set_act_mode(act);
+        let mut keys = BTreeMap::new();
+        for (i, (_, e, _)) in ticket_cases().into_iter().enumerate() {
+            let device = e.device.clone();
+            let k = keys
+                .entry(device.clone())
+                .or_insert_with(|| enrol(&kora, &device, T0));
+            let id = format!("b-{i}");
+            post(&kora, k, &batch_of(&device, &id, vec![e], vec![], T0), T0);
+        }
+        let sink = Sink::default();
+        kora.tick(T0 + 1000, Some(&sink));
+        let filed: std::collections::BTreeSet<String> = if act {
+            let calls = sink.calls.lock().unwrap();
+            calls.iter().map(|(_, j)| j.fingerprint.clone()).collect()
+        } else {
+            assert!(sink.calls.lock().unwrap().is_empty());
+            kora.with_real(|e| {
+                e.would_haves()
+                    .filter(|w| w.plan.playbook == "open_ticket")
+                    .map(|w| w.plan.key.clone())
+                    .collect()
+            })
+        };
+        filed
+    };
+    let warn = run(false);
+    let wanted = ticket_cases().iter().filter(|(_, _, w)| *w).count();
+    assert_eq!(warn.len(), wanted, "{warn:?}");
+    assert_eq!(run(true), warn);
+}
+
+// ---- FT-1564: "running again" ends the stall ----
+
+#[test]
+fn a_collector_that_runs_again_ends_its_incident_and_its_plan() {
+    let t = Tmp::new("runsagain");
+    let kora = open(t.path(), None);
+    kora.set_act_mode(false);
+    let k = enrol(&kora, "DV-4", T0);
+    let said = |id: &str, at: i64, sev, msg: &str| {
+        let e = Event::new("DV-4", Source::App, at, sev, msg).with_field("collector", "docker");
+        post(&kora, &k, &batch_of("DV-4", id, vec![e], vec![], at), at);
+    };
+    let open_now = || kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count());
+    let plans = || {
+        kora.with_real(|e| {
+            e.would_haves()
+                .filter(|w| w.plan.playbook == "collector_stalled")
+                .count()
+        })
+    };
+    let stalled = "collector docker stalled: docker socket: not found";
+    said("b-1", T0, Severity::Error, stalled);
+    assert_eq!((open_now(), plans()), (1, 1));
+    assert_eq!(open_ticket_rows(&kora), 1, "a stall asks for a ticket");
+    let t1 = T0 + 60_000;
+    said(
+        "b-2",
+        t1,
+        Severity::Notice,
+        "collector docker running again",
+    );
+    assert_eq!(open_now(), 0);
+    // broken again inside the old cooldown: a new stall, planned again
+    said("b-3", t1 + 60_000, Severity::Error, stalled);
+    assert_eq!((open_now(), plans()), (1, 2));
 }

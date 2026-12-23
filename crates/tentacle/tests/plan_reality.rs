@@ -82,14 +82,8 @@ fn unit_checks_read_systemd_and_a_hung_systemctl_is_not_answered() {
     assert_eq!(p.answer("unit_failed:failed.service", T0), Some(true));
     assert_eq!(p.answer("unit_failed:fine.service", T0), Some(false));
     assert_eq!(p.answer("unit_active:fine.service", T0), Some(true));
-    assert_eq!(
-        p.answer("unit_restarts_above:fine.service:5", T0),
-        Some(true)
-    );
-    assert_eq!(
-        p.answer("unit_restarts_above:fine.service:9", T0),
-        Some(false)
-    );
+    // the lifetime count (7) says nothing without history (FT-1566)
+    assert_eq!(p.answer("unit_restarts_above:fine.service:5", T0), None);
     // not a unit name, a check nobody knows, a bad argument
     assert_eq!(p.answer("unit_failed:memory", T0), None);
     assert_eq!(p.answer("no_such_check:x", T0), None);

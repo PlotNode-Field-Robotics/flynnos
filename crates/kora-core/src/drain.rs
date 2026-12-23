@@ -9,11 +9,13 @@
 //! threshold, and the positions that differ become `<*>`; otherwise it
 //! starts a new cluster.
 //!
-//! A template id is `t-` and the FNV-1a hash of the template text, so the
-//! same template text has the same id on every run and every device. Each
-//! device keeps its own [`Drain`]; it serialises with serde and loads back.
+//! A cluster gets its id when it is made (`t-` and the FNV-1a hash of its
+//! first template text) and keeps it when the template generalises, so what
+//! it names (a fingerprint, an incident, a score) stays the same thing
+//! (FT-1567). No two clusters of a miner share an id. Each device keeps its
+//! own [`Drain`]; it serialises with serde and loads back with the ids.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -61,6 +63,10 @@ pub struct Cluster {
     pub tokens: Vec<String>,
     /// How many lines joined it.
     pub size: u64,
+    /// The id it was given when it was made. Empty only in state saved
+    /// before ids were kept; [`Drain::from_json`] fills it in.
+    #[serde(default)]
+    id: String,
 }
 
 impl Cluster {
@@ -71,8 +77,21 @@ impl Cluster {
 
     /// The stable template id.
     pub fn id(&self) -> String {
-        template_id(&self.template())
+        self.id.clone()
     }
+}
+
+/// The id for a new cluster with this template text: the text's own id, or,
+/// when an earlier cluster (since generalised) already holds that one, a
+/// numbered variant.
+fn free_id(template: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut id = template_id(template);
+    let mut n = 1u32;
+    while taken(&id) {
+        n += 1;
+        id = hash::id("t-", &[template, &n.to_string()]);
+    }
+    id
 }
 
 /// The stable id of a template text.
@@ -93,7 +112,7 @@ struct Node {
 pub enum Change {
     /// It started a new template.
     New,
-    /// It joined a template and made it more general (the id changed).
+    /// It joined a template and made it more general (the id is unchanged).
     Updated,
     /// It joined a template unchanged.
     Unchanged,
@@ -223,7 +242,7 @@ impl Drain {
 
     /// Load state saved with `serde_json`. Refuses an unknown version.
     pub fn from_json(s: &str) -> Result<Drain, crate::Error> {
-        let d: Drain =
+        let mut d: Drain =
             serde_json::from_str(s).map_err(|e| crate::Error::new("drain state", e.to_string()))?;
         if d.v != DRAIN_V {
             return Err(crate::Error::new(
@@ -238,7 +257,26 @@ impl Drain {
                 "cluster index out of range",
             ));
         }
+        d.fill_ids();
         Ok(d)
+    }
+
+    /// State saved before ids were kept: each cluster keeps the id it has
+    /// reported until now (that of its current text). Saved ids are claimed
+    /// first, so a repeated or missing one can never take another's.
+    fn fill_ids(&mut self) {
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        for (i, c) in self.clusters.iter().enumerate() {
+            if c.id.is_empty() || !seen.insert(c.id.clone()) {
+                missing.push(i);
+            }
+        }
+        for i in missing {
+            let id = free_id(&self.clusters[i].template(), |id| seen.contains(id));
+            seen.insert(id.clone());
+            self.clusters[i].id = id;
+        }
     }
 
     fn root_ok(&self, node: &Node, n: usize) -> bool {
@@ -405,9 +443,11 @@ impl Drain {
             };
         }
         let ci = self.clusters.len();
+        let id = free_id(&template, |id| self.clusters.iter().any(|c| c.id == id));
         self.clusters.push(Cluster {
             tokens: toks,
             size: 1,
+            id: id.clone(),
         });
         // Walk the same path again to store the index (the borrow above ended).
         let mut node = &mut self.root;
@@ -416,7 +456,7 @@ impl Drain {
         }
         node.clusters.push(ci);
         Matched {
-            id: template_id(&template),
+            id,
             template,
             change: Change::New,
         }

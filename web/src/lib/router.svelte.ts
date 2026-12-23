@@ -200,8 +200,55 @@ function stepNow(): number {
   return stepOf(history.state).n ?? 0;
 }
 
+// ---- may this screen be left? ----
+//
+// A screen holding something typed and not saved registers a check here. It is
+// asked before every step to another address: links and buttons (push) and
+// Back, Forward or a swipe (popstate). Redirects (a sign-out) do not ask, and
+// closing the tab is the screen's own `beforeunload`.
+
+// a plain list: nothing on screen reads it
+const guards: (() => boolean)[] = [];
+
+/** Ask `may` before leaving; false keeps the screen. Returns the removal. */
+export function guardLeave(may: () => boolean): () => void {
+  guards.push(may);
+  return () => {
+    const at = guards.indexOf(may);
+    if (at >= 0) guards.splice(at, 1);
+  };
+}
+
+const mayLeave = () => guards.every((may) => may());
+
+/** The address the screen on now was drawn for. */
+let shownAt = '';
+/** A declined Back is being stepped forward again: that popstate is not a move. */
+let undoing = false;
+
+function popped() {
+  if (undoing) {
+    undoing = false;
+    return;
+  }
+  // the same address (a fragment, a repeated step) leaves nothing behind
+  if (here() !== shownAt && !mayLeave()) {
+    // step back to the entry that was on screen: history stays as it was, and
+    // the browser restores its scroll
+    const delta = route.n - stepNow();
+    if (delta !== 0) {
+      undoing = true;
+      history.go(delta);
+    } else history.pushState({ n: route.n }, '', shownAt);
+    return;
+  }
+  sync();
+}
+
 /** Add a step to history, numbered one past the current one; anything ahead of it is gone. */
 function push(state: { menu?: string } | null, url: string) {
+  const to = new URL(url, location.href);
+  if (to.pathname + to.search !== here() && !mayLeave()) return;
   const n = stepNow() + 1;
   const fresh = isNewScreen(url);
   history.pushState({ ...(state ?? {}), n }, '', url);
@@ -250,6 +297,7 @@ function keepArrival() {
 
 function read() {
   keepArrival();
+  shownAt = here();
   const step = stepOf(history.state);
   const q = new URLSearchParams(location.search);
   const sheet = q.get('sheet');
@@ -463,5 +511,5 @@ function appLink(e: MouseEvent) {
   sync();
 }
 
-addEventListener('popstate', sync);
+addEventListener('popstate', popped);
 addEventListener('click', appLink);

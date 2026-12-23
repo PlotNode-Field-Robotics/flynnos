@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use kora_core::detect::{Finding, Silence};
+use kora_core::detect::{Finding, Silence, detector_template};
 use kora_core::{Event, Severity, Source};
 use serde::{Deserialize, Serialize};
 
@@ -166,9 +166,12 @@ impl Said {
 }
 
 fn tag(e: Event, condition: &str, subject: &str, state: &str) -> Event {
+    // FT-1559: the numbers in the message are not part of what it is. The
+    // state is, so "cleared" is never folded into "over" as a repeat.
     e.with_field("condition", condition)
         .with_field("subject", subject)
         .with_field("state", state)
+        .with_template(detector_template(&["condition", condition, subject, state]))
 }
 
 fn disk_event(device: &str, t: i64, mount: &str, sev: Severity, state: &str, msg: String) -> Event {

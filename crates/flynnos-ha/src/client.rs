@@ -74,13 +74,28 @@ fn owner_file(key: &Path) -> PathBuf {
     p.into()
 }
 
+/// Whether `s` is exactly `DV-` and digits.
+fn is_device_id(s: &str) -> bool {
+    s.strip_prefix("DV-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The device id (`DV-6`) the key in `key` is for (FT-1603), `None` when none
-/// was kept yet. The file has to be as closed as the key itself.
+/// was kept yet. The file has to be as closed as the key itself. Anything but
+/// an id in it is refused, and the error never says what it holds: a key put
+/// there by mistake must not get out (FT-1718).
 pub fn key_owner(key: &Path) -> Result<Option<String>, String> {
     let p = owner_file(key);
     match std::fs::symlink_metadata(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => read_token(&p).map(|t| Some(t.expose().to_owned())),
+        _ => {
+            const RIGHT: &str = "it must hold only a device id: DV- and a number, like DV-6";
+            let t = read_token(&p).map_err(|e| format!("{e}; {RIGHT}"))?;
+            if !is_device_id(t.expose()) {
+                return Err(format!("wrong format in {}: {RIGHT}", p.display()));
+            }
+            Ok(Some(t.expose().to_owned()))
+        }
     }
 }
 
@@ -947,6 +962,43 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         assert!(key_owner(&key).is_err());
         assert!(keep_owner(&key, "DV-6").is_err());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_pin_file_with_anything_but_a_device_id_is_refused_unsaid() {
+        let key = key_file("owner-format");
+        let file = owner_file(&key);
+        let _ = std::fs::remove_file(&file);
+        keep_owner(&key, "DV-6").unwrap();
+        // a hand edit may end in a newline
+        std::fs::write(&file, "DV-12\n").unwrap();
+        assert_eq!(key_owner(&key), Ok(Some("DV-12".into())));
+        for wrong in [
+            "synthetic-key-SYNTHETIC0000",
+            "synthetic key SYNTHETIC0000",
+            "DV-6synthetic",
+            "DV-6/SYNTHETIC",
+            "synthetic-DV-6",
+            "DV-",
+            "dv-6",
+            "DV-+6",
+            "DV-\u{0666}",
+        ] {
+            std::fs::write(&file, wrong).unwrap();
+            for said in [
+                key_owner(&key).unwrap_err(),
+                keep_owner(&key, "DV-6").unwrap_err(),
+            ] {
+                assert!(said.contains("like DV-6"), "{said}");
+                // "DV-" itself is part of the words that say what is right
+                if wrong != "DV-" {
+                    assert!(!said.contains(wrong), "{said}");
+                }
+                assert!(!said.to_lowercase().contains("synthetic key"), "{said}");
+                assert!(!said.contains("SYNTHETIC"), "{said}");
+            }
+        }
         let _ = std::fs::remove_file(&file);
     }
 
