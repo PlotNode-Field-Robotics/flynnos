@@ -611,3 +611,36 @@ fn overdue_open_loops_are_in_the_brief() {
     assert_eq!(b["overdue_loops_total"], json!(1));
     assert_eq!(b["overdue_loops"][0]["text"], json!("past due"));
 }
+
+/// REC-16: a loop due today is not overdue in the evening, when the UTC date
+/// is already tomorrow.
+#[test]
+fn a_loop_due_today_in_the_home_zone_is_not_overdue() {
+    let mut b = Plugins::builder();
+    b.add(flynnos_records::plugin_in(Arc::new(|_| -7 * 3600)))
+        .unwrap();
+    // 2026-12-07 01:00 UTC, 18:00 on the 6th at home
+    let t = Tron::boot(
+        MemStore::new(),
+        b.build(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_605_200_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let who = Principal::mcp("claude", "s1");
+    for (text, due) in [("due today", "2026-12-06"), ("past due", "2026-12-05")] {
+        let p = t
+            .plan(
+                &who,
+                &json!([{"op":"create","kind":"open_loop","fields":{"text":text,"due":due}}]),
+                None,
+            )
+            .unwrap();
+        t.apply(&who, p.n, &format!("k-loop-{due}")).unwrap();
+    }
+    let schema = t.reader().schema().clone();
+    let b = t.reader().read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["overdue_loops_total"], json!(1), "{b:?}");
+    assert_eq!(b["overdue_loops"][0]["text"], json!("past due"));
+}

@@ -17,7 +17,8 @@
 //!   release. Each event is emitted once ([`Periscope`] remembers what it has
 //!   seen, and never reaches further back than its last good poll).
 //!
-//! [`ft_refs`] finds the `FT-n` tickets a pull request names (auto-link), and
+//! [`closing_refs`] finds the `FT-n` tickets a pull request is about
+//! (auto-link and move), and
 //! [`Periscope::brief_section`] is the `github` block of `brief`. Titles are
 //! outside text (RL-52): [`clean`] strips control characters and caps them,
 //! and the block says where its text comes from.
@@ -291,11 +292,11 @@ pub struct Pr {
     /// When it was opened (0 when GitHub did not say).
     pub created_ms: i64,
     pub merged_ms: Option<i64>,
-    /// The `FT-n` tickets named in the title, branch or body.
+    /// The `FT-n` tickets this pull request links to: `closes` and those its
+    /// branch is named for.
     pub refs: Vec<String>,
-    /// The subset of `refs` that may move a ticket when this merges: ids in
-    /// the title, or on a `Closes`/`Fixes`/`Resolves FT-n` line of the body
-    /// (see [`closing_refs`]). A passing mention only links.
+    /// The subset of `refs` that may move a ticket when this merges (see
+    /// [`closing_refs`]). A passing mention neither links nor moves.
     pub closes: Vec<String>,
     /// The commit a merge made on the base branch (GitHub's
     /// `merge_commit_sha`; for a squash merge, the squash commit): hex only.
@@ -831,13 +832,15 @@ pub fn parse_time(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000)
 }
 
-/// The `FT-n` ticket ids named in `text`, in order, without repeats.
-/// `FT-12` counts; `XFT-12`, `FT-` and `FT-12a` do not.
+/// The `FT-n` ticket ids named in `text`, in any letter case, in order,
+/// without repeats. `FT-12` and `ft-12` count; `XFT-12`, `FT-` and `FT-12a`
+/// do not.
 pub fn ft_refs(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let b = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
     let mut i = 0;
-    while let Some(off) = text[i..].find("FT-") {
+    while let Some(off) = lower[i..].find("ft-") {
         let at = i + off;
         i = at + 3;
         if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
@@ -859,45 +862,138 @@ pub fn ft_refs(text: &str) -> Vec<String> {
     out
 }
 
-/// The `FT-n` ids a merged pull request may move: those in its title, and
-/// those on a body line that starts (after a list marker) with `Close(s|d)`,
-/// `Fix(es|ed)` or `Resolve(s|d)`, an optional colon and then ids split by
-/// commas, `and` or `&`. A passing mention in the body is left out.
-pub fn closing_refs(title: &str, body: &str) -> Vec<String> {
-    let mut out = ft_refs(title);
-    for line in body.lines() {
-        let l = line.trim().trim_start_matches(['-', '*', '>']).trim_start();
-        let Some((word, rest)) = l.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let word = word.trim_end_matches(':').to_ascii_lowercase();
-        if !matches!(
-            word.as_str(),
-            "close"
-                | "closes"
-                | "closed"
-                | "fix"
-                | "fixes"
-                | "fixed"
-                | "resolve"
-                | "resolves"
-                | "resolved"
-        ) {
+fn add_ids(out: &mut Vec<String>, ids: Vec<String>) {
+    for id in ids {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+}
+
+/// The ticket id a single token is (`FT-5`, `ft-5:`), if it is one.
+fn id_token(tok: &str) -> Option<String> {
+    let tok = tok.trim_end_matches(['.', ':', ';']);
+    if !tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("ft-")) {
+        return None;
+    }
+    match ft_refs(tok).as_slice() {
+        [id] => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// The ids of a line that starts (after a list marker) with `Close(s|d)`,
+/// `Fix(es|ed)`, `Resolve(s|d)` or `Part of`, an optional colon and then ids
+/// split by commas, `and` or `&`.
+fn line_ids(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let l = line.trim().trim_start_matches(['-', '*', '>']).trim_start();
+    let Some((word, mut rest)) = l.split_once(char::is_whitespace) else {
+        return out;
+    };
+    match word.trim_end_matches(':').to_ascii_lowercase().as_str() {
+        "close" | "closes" | "closed" | "fix" | "fixes" | "fixed" | "resolve" | "resolves"
+        | "resolved" => {}
+        "part" => {
+            let Some((of, after)) = rest.trim_start().split_once(char::is_whitespace) else {
+                return out;
+            };
+            if !of.trim_end_matches(':').eq_ignore_ascii_case("of") {
+                return out;
+            }
+            rest = after;
+        }
+        _ => return out,
+    }
+    for tok in rest.split([',', ' ', '\t', '&']).filter(|t| !t.is_empty()) {
+        if tok.eq_ignore_ascii_case("and") {
             continue;
         }
-        for tok in rest.split([',', ' ', '\t', '&']).filter(|t| !t.is_empty()) {
-            if tok.eq_ignore_ascii_case("and") {
-                continue;
+        let Some(id) = id_token(tok) else { break };
+        add_ids(&mut out, vec![id]);
+    }
+    out
+}
+
+/// The ids a title is about: a leading `FT-n:` (or `FT-a, FT-b:`), a leading
+/// closing word, and the bracket groups it ends with (`(FT-1, FT-2) (#9)`).
+/// A title that starts with `Revert` names none.
+fn title_ids(title: &str) -> Vec<String> {
+    let title = title.trim();
+    let mut out = Vec::new();
+    if title
+        .get(..6)
+        .is_some_and(|w| w.eq_ignore_ascii_case("revert"))
+    {
+        return out;
+    }
+    if let Some((head, _)) = title.split_once(':') {
+        let ids: Option<Vec<String>> = head
+            .split([',', ' ', '&'])
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("and"))
+            .map(id_token)
+            .collect();
+        add_ids(&mut out, ids.unwrap_or_default());
+    }
+    add_ids(&mut out, line_ids(title));
+    let mut t = title.trim_end_matches([' ', '.']);
+    let mut groups = Vec::new();
+    while let Some(cut) = t.strip_suffix(')') {
+        let Some(open) = cut.rfind('(') else { break };
+        let inner = cut[open + 1..].trim();
+        // the `(#12)` a squash merge adds is stepped over
+        let pr_number = inner
+            .strip_prefix('#')
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if !pr_number {
+            let first = inner.split([',', ' ']).next().unwrap_or("");
+            let ids = if id_token(first).is_some() {
+                ft_refs(inner)
+            } else {
+                line_ids(inner)
+            };
+            if ids.is_empty() {
+                break;
             }
-            let tok = tok.trim_end_matches('.');
-            match ft_refs(tok).as_slice() {
-                [id] if tok.starts_with("FT-") => {
-                    if !out.contains(id) {
-                        out.push(id.clone());
-                    }
+            groups.push(ids);
+        }
+        t = cut[..open].trim_end();
+    }
+    for ids in groups.into_iter().rev() {
+        add_ids(&mut out, ids);
+    }
+    out
+}
+
+/// The `FT-n` ids a pull request is about, which link it and, once it is
+/// merged, may move the ticket: those [`title_ids`] finds in its title, and
+/// those on a body line [`line_ids`] reads, outside code fences. Any other
+/// mention counts for nothing (FT-1667).
+pub fn closing_refs(title: &str, body: &str) -> Vec<String> {
+    let mut out = title_ids(title);
+    // the mark and length of the code fence we are inside
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let t = line.trim().trim_start_matches(['>', '-', '*', ' ']);
+        let mark = t.chars().next().filter(|c| matches!(c, '`' | '~'));
+        if let Some(c) = mark {
+            let n = t.chars().take_while(|x| *x == c).count();
+            // marks are one byte, so `n` is also where the rest starts
+            let rest = &t[n..];
+            match fence {
+                None if n >= 3 && !(c == '`' && rest.contains('`')) => {
+                    fence = Some((c, n));
+                    continue;
                 }
-                _ => break,
+                Some((open, len)) if c == open && n >= len && rest.trim().is_empty() => {
+                    fence = None;
+                    continue;
+                }
+                _ => {}
             }
+        }
+        if fence.is_none() {
+            add_ids(&mut out, line_ids(line));
         }
     }
     out
@@ -927,8 +1023,10 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
             let title = str_of(p, "title");
             let branch = p["head"]["ref"].as_str().unwrap_or("").to_string();
             let body = str_of(p, "body");
-            let refs = ft_refs(&format!("{title}\n{branch}\n{body}"));
             let closes = closing_refs(&title, &body);
+            // a branch named for a ticket links it but never moves it
+            let mut refs = closes.clone();
+            add_ids(&mut refs, ft_refs(&branch));
             let base = p["base"]["repo"]["full_name"].as_str().unwrap_or("");
             let head = p["head"]["repo"]["full_name"].as_str().unwrap_or("");
             let own = !base.is_empty() && head.eq_ignore_ascii_case(base);
