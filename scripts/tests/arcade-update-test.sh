@@ -445,7 +445,7 @@ up() { # one AUTO=1 run on the box, with extra env words
   [ ! -e "$x/state/arcade-update.lock" ] || flock -w 10 "$x/state/arcade-update.lock" true
   env PATH="$x/stub:$PATH" STUB_LOG="$x/log" BOX="$x" STATE_DIR="$x/state" BIN_DIR="$x/bin" LIB_DIR="$x/lib" \
     WEB_ROOT="$x/web" CREDENTIALS_DIRECTORY="$w/creds" PORTAL_URL=https://portal.example.invalid AUTO=1 \
-    UPDATER_PATH="$x/host/flynnos-arcade-update" UNIT_DIR="$x/host" CADDYFILE="$x/host/Caddyfile" \
+    UPDATER_PATH="$x/host/flynnos-arcade-update" UNIT_DIR="$x/host" \
     STATUS_TRIES=2 RESTART_TIMEOUT=2 "$@" \
     bash -c 'echo $$ > "$BOX/pid"; exec bash "$BOX/update.sh"' > "$x/out" 2> "$x/err"
 }
@@ -922,7 +922,7 @@ grep -q 'restart flynnosd' "$x/log" && no "after a cut-off line: tried again"
 # FT-1620: hand-installed files that differ from the copies in the build are
 # named, one line each, and nothing else happens. made-up file contents
 host_names="arcade-update.sh:flynnos-arcade-update flynnos-update.service:flynnos-update.service
-  flynnos-update.timer:flynnos-update.timer Caddyfile.template:Caddyfile"
+  flynnos-update.timer:flynnos-update.timer flynnos-tv-update.service:flynnos-tv-update.service"
 host_release() { # a newest build that carries host/, installed here as it is there
   local t=flynnos-aarch64-linux-bbbbbbb pair
   release bbbbbbb 2 ok
@@ -932,6 +932,9 @@ host_release() { # a newest build that carries host/, installed here as it is th
     echo "made-up ${pair%:*}" > "$x/pkg/$t/host/${pair%:*}"
     echo "made-up ${pair%:*}" > "$x/host/${pair#*:}"
   done
+  # the build carries the template; the live Caddyfile is hand-edited
+  echo "made-up template" > "$x/pkg/$t/host/Caddyfile.template"
+  echo "made-up live Caddyfile" > "$x/host/Caddyfile"
   pack
 }
 pack() {
@@ -958,9 +961,9 @@ done
 # a file that is not installed here, and a build from before host/, say nothing
 host_release
 box ok
-rm "$x/host/Caddyfile"
-up || no "no Caddyfile: exit $?"
-[ "$(drift_lines)" = 0 ] || no "no Caddyfile: $(cat "$x/out")"
+rm "$x/host/flynnos-tv-update.service"
+up || no "unit not installed: exit $?"
+[ "$(drift_lines)" = 0 ] || no "unit not installed: $(cat "$x/out")"
 release bbbbbbb 2 ok
 box ok
 echo "older" > "$x/host/flynnos-update.timer"

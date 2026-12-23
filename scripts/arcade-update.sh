@@ -26,9 +26,9 @@
 #      A build that fails ONLY the MCP or side-unit check is rolled back and
 #      listed "soft-fail:": it gets 3 tries in all, then it is refused
 #   6. prints the version now running, and one line for each hand-installed file
-#      (this script, flynnos-update.service and .timer, the Caddyfile) that
-#      differs from the copy in the build's host/ folder, if it has one. A report
-#      only: nothing is installed or restarted, and the run does not fail
+#      (this script, the units of deploy/arcade-update) that differs from the
+#      copy in the build's host/ folder, if it has one. A report only: nothing
+#      is installed or restarted, and the run does not fail
 #
 # The Portal web app (web/ in the tarball) is part of the same release, so the
 # UI and the API switch together:
@@ -118,7 +118,7 @@
 #   RESTART_TIMEOUT=180   (seconds a restart may take: the unit itself has no limit)
 #   FLYNNOS_DATA=/var/lib/flynnos/disc.seg   MCP_TIMEOUT=5   (the MCP check)
 #   UPDATER_PATH=/usr/local/sbin/flynnos-arcade-update   UNIT_DIR=/etc/systemd/system
-#   CADDYFILE=/etc/caddy/Caddyfile   (the hand-installed files compared, step 6)
+#   (the hand-installed files compared, step 6)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 #   AUTO=0 (1: the unattended mode above)
 #   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
@@ -144,7 +144,6 @@ FLYNNOS_DATA=${FLYNNOS_DATA:-/var/lib/flynnos/disc.seg}
 MCP_TIMEOUT=${MCP_TIMEOUT:-5}
 UPDATER_PATH=${UPDATER_PATH:-/usr/local/sbin/flynnos-arcade-update}
 UNIT_DIR=${UNIT_DIR:-/etc/systemd/system}
-CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
 FAILED="$STATE_DIR/arcade-failed"
 PENDING="$STATE_DIR/arcade-pending"
 LOCK="$STATE_DIR/arcade-update.lock"
@@ -425,18 +424,18 @@ net_down() { # $1 = why. Unattended: count it, and only fail after NET_FAIL_MAX 
   exit 0
 }
 
-# The updater, its units and the Caddyfile are installed by hand, so a merged
+# The updater and the units are installed by hand, so a merged
 # change to one is not live until somebody copies it. Say which ones differ from
 # the copies in the verified build (FT-1620). Only says so. A file the build does
-# not carry, or that is not installed here, is passed over.
+# not carry, or that is not installed here, is passed over. The Caddyfile is not
+# compared: the live one is the template edited by hand, so it always differs.
 report_drift() { # $1 = the unpacked build
-  local pair new old a b
-  for pair in "arcade-update.sh:$UPDATER_PATH" \
-    "flynnos-update.service:$UNIT_DIR/flynnos-update.service" \
-    "flynnos-update.timer:$UNIT_DIR/flynnos-update.timer" \
-    "Caddyfile.template:$CADDYFILE"; do
-    new="$1/host/${pair%%:*}"
-    old=${pair#*:}
+  local new old a b
+  for new in "$1"/host/arcade-update.sh "$1"/host/*.service "$1"/host/*.timer; do
+    case "$new" in
+      */arcade-update.sh) old=$UPDATER_PATH ;;
+      *) old="$UNIT_DIR/${new##*/}" ;;
+    esac
     [ -f "$new" ] && [ -f "$old" ] || continue
     a=$(sha256sum < "$new") || continue
     if ! b=$(sha256sum < "$old"); then
