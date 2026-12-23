@@ -1821,7 +1821,7 @@ where
             Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor)),
             Ok(out) => {
                 let (n, p) = (out.n, out.planned);
-                let targets = plan_targets(&p);
+                let targets = plan_targets(&p, &out.commented);
                 let reads: Vec<Value> = self.store.read(|v, _| {
                     p.reads
                         .iter()
@@ -3152,7 +3152,7 @@ fn links_in(v: &flynnos_items::model::View, first: u64, count: u32) -> Vec<LinkW
         .collect()
 }
 
-fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
+fn plan_targets(p: &flynnos_items::plan::Planned, commented: &[u64]) -> Vec<u64> {
     use flynnos_items::plan::{Effect, Tgt};
     let mut ids: Vec<u64> = p.reads.keys().copied().collect();
     let mut tgt = |t: &Tgt| {
@@ -3188,6 +3188,7 @@ fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
         }
     }
     ids.extend(direct);
+    ids.extend_from_slice(commented);
     ids.sort_unstable();
     ids.dedup();
     ids

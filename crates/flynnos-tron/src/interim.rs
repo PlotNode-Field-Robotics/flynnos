@@ -100,6 +100,8 @@ struct Expanded {
     comments: Vec<(u64, String)>,
     /// where each comment sat in the request (its op, or its op's `note`)
     comment_paths: Vec<String>,
+    /// a `for_each` of comments was expanded (FT-1731)
+    comment_each: bool,
 }
 
 pub(crate) enum KeyState {
@@ -127,6 +129,9 @@ pub struct PlanOut {
     /// The plan number (`pl-N`).
     pub n: u64,
     pub planned: Planned,
+    /// the items the plan's comments go on: they ride beside `planned`, so a
+    /// caller that judges what a plan writes needs them too
+    pub commented: Vec<u64>,
     pub ttl_ms: i64,
 }
 
@@ -1030,6 +1035,7 @@ where
             undos,
             comments,
             comment_paths,
+            comment_each,
         } = match self.expand(who, ops, &mut left) {
             Ok(x) => x,
             Err(r) => {
@@ -1063,6 +1069,18 @@ where
             })?;
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &undos);
+        }
+        // the planner counts its own ops against the cap; a for_each of
+        // comments is expanded outside it, so both are counted here
+        let max = flynnos_items::plan::MAX_OPS;
+        if comment_each && planned.ops.len() + comments.len() > max {
+            return Err(Refused::one(Problem::new(
+                "/ops",
+                "invalid_argument",
+                format!(
+                    "too many operations after expanding templates and where: a plan takes at most {max} ops, comments included; split the batch"
+                ),
+            )));
         }
         // a plan of only comments (FT-1665) has no item op: its digest must
         // still tell one such plan from another
@@ -1102,6 +1120,7 @@ where
         im.prune(now);
         let n = self.plan_number(&mut im)?;
         let made = im.next_made();
+        let commented = comments.iter().map(|(i, _)| *i).collect();
         im.plans.insert(
             n,
             PlanRec {
@@ -1134,6 +1153,7 @@ where
         Ok(PlanOut {
             n,
             planned,
+            commented,
             ttl_ms: PLAN_TTL_MS,
         })
     }
@@ -2123,11 +2143,13 @@ where
                 undos: Vec::new(),
                 comments: Vec::new(),
                 comment_paths: Vec::new(),
+                comment_each: false,
             });
         };
         let mut comments = Vec::new();
         let mut comment_paths = Vec::new();
         let mut taken_out = false;
+        let mut any_comment_each = false;
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut conflicts = Vec::new();
@@ -2215,6 +2237,7 @@ where
                     == Some("comment");
             if name == "comment" || comment_each {
                 taken_out = true;
+                any_comment_each |= comment_each;
                 if reasons.remove(&i).is_some() {
                     problems.push(
                         Problem::new(
@@ -2467,6 +2490,7 @@ where
                 undos,
                 comments,
                 comment_paths,
+                comment_each: any_comment_each,
             })
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
