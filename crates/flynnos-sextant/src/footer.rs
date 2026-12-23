@@ -59,6 +59,12 @@ pub struct FooterIn<'a> {
     pub drift: u64,
     /// `[sextant].drift_quiet`.
     pub drift_quiet: u64,
+    /// The ids of items this session has read that others changed since its
+    /// cursor, newest first (FT-1649). `None`: not worked out.
+    pub changed_read: Option<&'a [String]>,
+    /// Others wrote something since the cursor that only a `brief` sets out:
+    /// a rule or a decision, or a change that retracts what was read.
+    pub brief_due: bool,
     /// The gate outcome of this call, if it was a gated write.
     pub gate: Option<&'a GateOutcome>,
 }
@@ -66,10 +72,13 @@ pub struct FooterIn<'a> {
 /// Builds the footer text.
 ///
 /// Compact: `DISC:1254 · session:1250 · retractions:1 · safe:partial`.
-/// Then, in this order and only when relevant: `drift:<n>` (at least
-/// `drift_quiet`), `ack:<up to 3 ids>` (ack-required open retractions),
+/// Then, in this order and only when relevant: at a drift of at least
+/// `drift_quiet`, one of: `changed:<id>[+more]` (items read that others
+/// changed), `call brief:<id>[+more]` (the same, when `brief_due`),
+/// `drift:<n>(none read)`, or `drift:<n>` with `call brief` (`brief_due`).
+/// Beside an ack or gate part it is `changed:<id>` or `drift:<n>`; `ack:<up to 3 ids>` (ack-required open retractions),
 /// `gate:warn(<reasons>)` or `gate:refused(<reasons>)`, and `call brief` when
-/// any of those appeared. Without a session: `session:none`, `retractions:0`,
+/// an ack or gate part appeared or `brief_due`. Without a session: `session:none`, `retractions:0`,
 /// `safe:no` and `call brief`. Capped at [`MAX_CHARS`] characters (ack ids are
 /// dropped first).
 pub fn footer(f: &FooterIn<'_>) -> String {
@@ -108,7 +117,6 @@ pub fn footer(f: &FooterIn<'_>) -> String {
         f.safe.as_str()
     );
     let d = f.drift;
-    let drift_part = (f.cursor.is_some() && d >= f.drift_quiet).then(|| format!(" · drift:{d}"));
     let mut acks: Vec<&str> = f
         .open
         .iter()
@@ -124,12 +132,36 @@ pub fn footer(f: &FooterIn<'_>) -> String {
         };
         Some(format!(" · gate:{word}({})", g.reason_names().join(",")))
     });
+    // FT-1649: name what changed, or say that nothing read did, without
+    // growing the line; whatever only a brief shows still says call brief
+    let tail = !acks.is_empty() || gate_part.is_some();
+    let drift_part = (f.cursor.is_some() && d >= f.drift_quiet).then(|| {
+        let Some(ids) = f.changed_read else {
+            return format!(" · drift:{d}");
+        };
+        match ids.first() {
+            None if tail || f.brief_due => format!(" · drift:{d}"),
+            None => format!(" · drift:{d}(none read)"),
+            Some(id) if tail => format!(" · changed:{id}"),
+            Some(id) => {
+                let key = if f.brief_due { "call brief" } else { "changed" };
+                match ids.len() - 1 {
+                    0 => format!(" · {key}:{id}"),
+                    n => format!(" · {key}:{id}+{n}"),
+                }
+            }
+        }
+    });
+    // the drift part asks for a brief itself unless it already says so
+    let drift_asks = f
+        .changed_read
+        .is_none_or(|ids| ids.is_empty() && f.brief_due);
     let build = |acks: &[&str]| {
         let mut s = base.clone();
-        let mut extra = false;
+        let mut extra = tail;
         if let Some(p) = &drift_part {
             s.push_str(p);
-            extra = true;
+            extra |= drift_asks;
         }
         if !acks.is_empty() {
             s.push_str(&format!(" · ack:{}", acks.join(",")));
@@ -192,6 +224,8 @@ mod tests {
             safe: Safe::Yes,
             drift: 4,
             drift_quiet: DRIFT_QUIET,
+            changed_read: None,
+            brief_due: false,
             gate: None,
         }
     }
@@ -232,6 +266,39 @@ mod tests {
             footer(&f),
             "DISC:1270 · session:1250 · retractions:0 · safe:yes · drift:20 · call brief"
         );
+    }
+
+    #[test]
+    fn drift_names_the_read_items_that_changed_or_says_none_did() {
+        let mut f = base(&[]);
+        f.drift = 23;
+        let head = "DISC:1254 · session:1250 · retractions:0 · safe:yes";
+        let today = format!("{head} · drift:23 · call brief");
+        let ids: Vec<String> = ["FT-1654", "FT-4", "FT-2"].map(String::from).into();
+        let cases = [
+            (0, false, " · drift:23(none read)"),
+            (0, true, " · drift:23 · call brief"),
+            (1, false, " · changed:FT-1654"),
+            (3, false, " · changed:FT-1654+2"),
+            (3, true, " · call brief:FT-1654+2"),
+        ];
+        for (n, due, want) in cases {
+            f.changed_read = Some(&ids[..n]);
+            f.brief_due = due;
+            assert_eq!(footer(&f), format!("{head}{want}"));
+            assert!(footer(&f).chars().count() <= today.chars().count());
+        }
+        // a gate part asks for the brief itself
+        let warn = outcome(GateMode::Warn, &Resolved::Missing);
+        f.gate = Some(&warn);
+        assert_eq!(
+            footer(&f),
+            format!("{head} · changed:FT-1654 · gate:warn(no_session) · call brief")
+        );
+        // quiet below the threshold, whatever was read
+        f.gate = None;
+        f.drift = 19;
+        assert_eq!(footer(&f), head);
     }
 
     #[test]

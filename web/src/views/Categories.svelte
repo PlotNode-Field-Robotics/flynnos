@@ -12,6 +12,7 @@
   import { areaCode, categories, isArea, loadCategories, type Category } from '../lib/categories.svelte';
   import { hideCategory, renameCategory, sayCategory, showCategory } from '../lib/categoryEdit';
   import { syncIndex } from '../lib/localIndex.svelte';
+  import { navigateHref } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
 
   /** The one thing open on the page: adding (under an area, or '' for a new one), renaming or hiding. Hiding an area keeps the sub-categories the prompt names. */
@@ -39,6 +40,13 @@
   /** An area's open tickets, its sub-categories' too. */
   const openIn = (area: Category) => list.filter((c) => areaCode(c.code) === area.code).reduce((n, c) => n + c.open, 0);
   const tickets = (n: number) => `${n} open`;
+  const listOf = (category: string) => `/views?${new URLSearchParams({ kind: 'task', category })}`;
+
+  function openList(e: MouseEvent, href: string) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    navigateHref(href, 'tickets');
+  }
 
   onMount(() => void loadCategories());
 
@@ -132,6 +140,11 @@
   };
 </script>
 
+<!-- the count opens those tickets; nothing to open is only said -->
+{#snippet open_count(n: number, category: string)}
+  {#if n > 0}<a href={listOf(category)} onclick={(e) => openList(e, listOf(category))}>{tickets(n)}</a>{:else}{tickets(n)}{/if}
+{/snippet}
+
 {#snippet row(c: Category, count: number)}
   <div class="row" data-category={c.code}>
     {#if is('rename', c.code)}
@@ -157,7 +170,7 @@
       </form>
     {:else}
       <svelte:element this={isArea(c) ? 'h2' : 'span'} class="name" id={isArea(c) ? `cat-${c.code}` : undefined}>{c.label}</svelte:element>
-      <span class="count" data-count>{tickets(count)}</span>
+      <span class="count" data-count>{@render open_count(count, isArea(c) ? `${c.code}.*` : c.code)}</span>
       <span class="acts">
         <button class="btn btn-quiet" type="button" aria-label={`Rename ${c.label}`} disabled={busy !== '' || !c.id} onclick={() => start('rename', c.code)}>Rename</button>
         <button
@@ -244,7 +257,7 @@
       </section>
     {/each}
 
-    <p class="hint" data-unsorted>Not in any category: {tickets(categories.unsortedOpen)}.</p>
+    <p class="hint" data-unsorted>Not in any category: {@render open_count(categories.unsortedOpen, 'unsorted')}.</p>
 
     {#if hiddenCount > 0}
       <details data-hidden-categories>
@@ -256,7 +269,7 @@
             <li>
               <div class="row" data-category={a.code}>
                 <span class="name">{a.label}</span>
-                <span class="count">{tickets(openIn(a))}</span>
+                <span class="count">{@render open_count(openIn(a), `${a.code}.*`)}</span>
                 <span class="acts">{@render back(a)}</span>
               </div>
               {#if problem && problemAt === a.code}<p class="bad" role="alert">{problem}</p>{/if}
@@ -269,7 +282,7 @@
             <li>
               <div class="row" data-category={c.code}>
                 <span class="name"><span class="dim">{areaLabel(c.code)} ›</span>&nbsp;{c.label}</span>
-                <span class="count">{tickets(c.open)}</span>
+                <span class="count">{@render open_count(c.open, c.code)}</span>
                 <span class="acts">{#if !areaGone(c.code)}{@render back(c)}{/if}</span>
               </div>
               {#if areaGone(c.code)}<p class="hint under">Its area has no record, so it cannot be shown again here.</p>{/if}
@@ -376,6 +389,13 @@
 
   .count {
     white-space: nowrap;
+  }
+
+  .count a,
+  [data-unsorted] a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
   }
 
   .acts {

@@ -30,6 +30,7 @@
   import BlockedMark from '../lib/BlockedMark.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
+  import Linked from '../lib/Linked.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
@@ -670,6 +671,9 @@
   /** Who made it, in the strip: "Flynn", "Agent · claude", "Outside · conn". */
   const whoText = (p: { prov: keyof typeof PROV; by: string }) => (p.prov === 'flynn' ? PROV.flynn.word : `${PROV[p.prov].word} · ${p.by}`);
 
+  /** Records whose words name other records: their long text has links (FT-1677). */
+  const linkIds = $derived(['decision', 'legacy_decision', 'status_update', 'open_loop'].includes(item?.kind ?? ''));
+
   /** A long value (Markdown, a checklist, a long line) takes the grid's full width. */
   const wide = (f: ItemField) => ['markdown', 'checklist', 'object'].includes(f.type) || fieldText(f).length > 48 || fieldText(f).includes('\n');
 
@@ -924,7 +928,7 @@
 <!-- one value, as text: a guess (an agent wrote it) or an unknown writer gets the dotted underline -->
 {#snippet plain(f: ItemField, text: string)}
   <!-- a long value is not underlined line by line: its label carries a badge instead (guessBadge) -->
-  {#if wide(f)}{text}{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
+  {#if wide(f)}{#if linkIds}<Linked {text} />{:else}{text}{/if}{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
 {/snippet}
 
 <!-- the mark of a long value (the description, Markdown, a checklist, long text): one small badge by
@@ -935,7 +939,7 @@
 {/snippet}
 
 {#snippet markdown(f: ItemField)}
-  <Markdown source={fieldText(f)} />
+  <Markdown source={fieldText(f)} ids={linkIds} />
 {/snippet}
 
 <!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->

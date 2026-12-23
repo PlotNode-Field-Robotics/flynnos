@@ -729,6 +729,23 @@ fn newer_retraction_supersedes_the_open_one() {
     assert!(r.mem.lines().iter().any(|l| l.contains("\"st\":\"s\"")));
 }
 
+/// FT-1705: a crash right after the first of the two writes keeps the change.
+#[test]
+fn a_crash_while_superseding_loses_no_open_retraction() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.deliver_retraction(&retraction(&s.id, 12, 1250, RClass::Behavioural));
+    let before = r.mem.lines().len();
+    r.sx.deliver_retraction(&retraction(&s.id, 12, 1300, RClass::Behavioural));
+    let torn = MemOpStore::new(r.clock.clone());
+    let day = r.mem.days()[0];
+    for line in r.mem.lines().iter().take(before + 1) {
+        torn.push_raw(day, line);
+    }
+    let open = open_over(&r.clock, &torn).open_retractions(&s.id);
+    assert_eq!(open.len(), 1, "{open:?}");
+}
+
 /// FT-1477: a lower class never replaces an open row that needs an ack.
 #[test]
 fn a_lower_class_never_replaces_an_open_safety_retraction() {

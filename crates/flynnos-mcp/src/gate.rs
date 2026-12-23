@@ -15,14 +15,15 @@
 //! - Footer: one short text block appended last to every result.
 //! - Card: `get @card` and `resources/read flynn://orientation/card`.
 
-use crate::core::{BEFORE_FIRST, Core, Ident, first_unseen};
+use crate::core::{BEFORE_FIRST, Core, Ident, first_unseen, id_str};
 use crate::result;
 use crate::sessions::gated;
 use flynnos_items::plan::parse_id;
 use flynnos_sextant::card::{Card, CardInput, CardSafe};
 use flynnos_sextant::footer::{FooterIn, Safe, footer, safe_from};
 use flynnos_sextant::gate::{GateMode, GateOutcome, GateView, Targets, Verdict, decide, is_exempt};
-use flynnos_sextant::{Principal, Resolved, Retraction};
+use flynnos_sextant::retract::{classify, compute};
+use flynnos_sextant::{Principal, RClass, Resolved, Retraction, Sextant};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 
@@ -104,6 +105,52 @@ where
     /// a session that is far behind.
     fn events_by_others(&self, sid: &str, cursor: Option<u64>) -> u64 {
         self.others_since(sid, cursor, self.brief_cfg.stale_after_events)
+    }
+
+    /// The items in the session's read log that another session changed or
+    /// commented on after it read them and after its cursor, newest change
+    /// first (FT-1649). A new read of a changed version drops the item. With
+    /// it: whether a brief has something to set out, that is, another session
+    /// wrote on a rule, a decision or the like (read or not), or a change
+    /// retracts what was read.
+    fn read_changed(&self, sx: &Sextant, sid: &str, cursor: Option<u64>) -> (Vec<String>, bool) {
+        let Some(c) = cursor else {
+            return (Vec::new(), false);
+        };
+        let lo = first_unseen(c);
+        let shown = sx.shown(sid);
+        let schema = self.store.schema();
+        let (mut found, due): (Vec<(u64, u64)>, bool) = self.store.read(|v, _| {
+            let theirs = |seq: u64, by: &str| seq >= lo && by != sid;
+            let due = !compute(sid, &shown, v).retractions.is_empty()
+                || v.items
+                    .values()
+                    .filter(|it| classify(it) != RClass::Informational)
+                    .any(|it| {
+                        let notes = v.comments.get(&it.id).into_iter().flatten();
+                        it.history.iter().any(|h| theirs(h.seq, &h.meta.session))
+                            || notes.into_iter().any(|n| theirs(n.seq, &n.meta.session))
+                    });
+            let found = shown
+                .iter()
+                .filter_map(|(id, read)| {
+                    let it = v.items.get(id).filter(|it| !schema.quiet(&it.kind))?;
+                    let new = |seq: u64, by: &str| seq >= lo && seq > read.m && by != sid;
+                    let hist = it.history.iter().filter(|h| new(h.seq, &h.meta.session));
+                    let notes = v.comments.get(id).into_iter().flatten();
+                    let notes = notes.filter(|n| new(n.seq, &n.meta.session));
+                    let last = hist.map(|h| h.seq).chain(notes.map(|n| n.seq)).max()?;
+                    Some((last, *id))
+                })
+                .collect();
+            (found, due)
+        });
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        let ids = self.store.read(|v, _| {
+            let name = |(_, id): (u64, u64)| id_str(self, v, id);
+            found.into_iter().map(name).collect()
+        });
+        (ids, due)
     }
 
     /// Events by others since `cursor`; exact above `limit`, else the cheap
@@ -420,6 +467,12 @@ where
         let session_capable = self
             .principal_of(who)
             .is_none_or(|p| p.can_write && !p.human);
+        // FT-1649: past the quiet count, which of the items it read changed
+        let changed = session
+            .as_ref()
+            .filter(|_| drift >= self.brief_cfg.drift_quiet)
+            .map(|s| self.read_changed(sx, &s.id, effective_cursor(s)));
+        let (changed, brief_due) = changed.map_or((None, false), |(c, due)| (Some(c), due));
         let text = footer(&FooterIn {
             head,
             has_session: session.is_some(),
@@ -432,6 +485,8 @@ where
             safe: footer_safe,
             drift,
             drift_quiet: self.brief_cfg.drift_quiet,
+            changed_read: changed.as_deref(),
+            brief_due,
             gate: note.gate.as_ref(),
         });
         // FT-977: clients show the structured answer when there is one, so
@@ -550,7 +605,13 @@ fn effective_cursor(s: &flynnos_sextant::Session) -> Option<u64> {
 
 /// Does a footer say something to act on, beyond the plain counts (FT-977)?
 fn footer_acts(text: &str) -> bool {
-    [" · drift:", " · ack:", " · gate:", "call brief"]
-        .iter()
-        .any(|k| text.contains(k))
+    [
+        " · drift:",
+        " · changed:",
+        " · ack:",
+        " · gate:",
+        "call brief",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
 }

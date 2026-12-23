@@ -5,6 +5,7 @@
   // says which); the header stays put while the rows scroll, and only the
   // table scrolls sideways. A row opens its ticket like a list row does.
   import BlockedMark from './BlockedMark.svelte';
+  import { day } from './find';
   import KindIcon from './KindIcon.svelte';
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
@@ -26,8 +27,7 @@
   }
   let { rows, sort, onsort, epicTitle, openId, fill = false, today = '' }: Props = $props();
 
-  const SHORT = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
-  const updatedText = (ms: number | null) => (ms === null ? '' : SHORT.format(ms));
+  const updatedText = (ms: number | null) => dueText(day(ms) ?? '');
 </script>
 
 <div class="tscroll" class:fill data-ticket-table>

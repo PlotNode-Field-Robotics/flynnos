@@ -276,3 +276,19 @@ test('signed out, the register is not shown: the page goes to sign-in', async ({
   await expect(page).toHaveURL(/\/signin$/);
   await expect(page.getByText('Synthetic new choice')).toHaveCount(0);
 });
+
+test('ids and addresses in a decision are links, the words kept exactly (FT-1677)', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  await mockApi(page, state);
+  await mockDecisions(page, state);
+  const text = 'Do FT-2 first,  see https://example.test/why <b>x</b>';
+  await page.route('**/api/v1/decisions/F-7', (route) =>
+    route.fulfill({ json: { ...ROWS[0], ...BASE, id: 'F-7', words: { text, label: 'owner', confirmed: true }, reading: 'Replaces D-90.' } }),
+  );
+  await page.goto('/decisions?id=F-7');
+  const words = page.getByTestId('words');
+  await expect(words.getByRole('link', { name: 'FT-2' })).toHaveAttribute('href', '/i/FT-2');
+  await expect(words.getByRole('link', { name: 'https://example.test/why' })).toHaveAttribute('href', 'https://example.test/why');
+  expect(await words.locator('blockquote').innerText()).toBe(text);
+  await expect(page.getByTestId('reading').getByRole('link', { name: 'D-90' })).toHaveAttribute('href', '/i/D-90');
+});

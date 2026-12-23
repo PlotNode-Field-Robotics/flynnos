@@ -597,7 +597,8 @@ pub fn start(
         build.clone(),
         stop.clone(),
     )
-    .with_hosts(&cfg.hosts, bound.port());
+    .with_hosts(&cfg.hosts, bound.port())
+    .with_time_zone(rt.config.time_zone.name());
     // the Home tiles (stage 3), read from the Home Assistant reader's snapshot
     state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
     // the registry (stage 5): kinds, fields and views as data. A data fault

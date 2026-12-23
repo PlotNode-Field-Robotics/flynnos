@@ -14,6 +14,7 @@ Review is a short stack of things an agent guessed or proposed and nobody has ve
 ## What you can do
 
 - **Read the card.** It shows the title, "Not confirmed", the kind and id, a few plain facts, a short note, who proposed it, and how sure the assessment was and why ("Nobody has assessed how sure this is." if no one did). A line above says how many are waiting. The most sure come first, and the ones you asked about go last.
+- **Open the record.** The id on the card is a link to it.
 - **Confirm.** Swipe right, press Confirm, or press the right arrow or `y`. It says the thing is real and its details are right. The ledger takes it only for a guess assessed at 90% or more, or from the owner. If it refuses, the page says so and keeps the card.
 - **Reject.** Swipe left, press Reject, or press the left arrow or `n`. It says this is not something to track. It stays stored but out of plain reads.
 - **Ask.** Swipe up, press Ask, or press the up arrow or `a`. It leaves a question on the item and sends the card to the end of the stack marked "Asked, waiting for an answer".

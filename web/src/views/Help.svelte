@@ -13,7 +13,8 @@
   import MarkNotes from '../lib/MarkNotes.svelte';
   import Sheet from '../lib/Sheet.svelte';
   import { ApiFailure } from '../lib/api';
-  import { navigateHref, route } from '../lib/router.svelte';
+  import { MENU } from '../lib/menu';
+  import { SCREENS, navigateHref, route } from '../lib/router.svelte';
   import { fetchGemList, fetchGemPage, MAX_FIND, parsePageParam, searchGem, type GemHit, type GemList, type GemPage, type GemRow } from '../lib/gem';
   import { addRecent, blockWith, findRows, groupOf, headings, hintOf, loadOpen, loadRecent, pieces, readable, saveOpen, sectionLabel, sectionOf, sections, statusDots, titleOf, type Heading } from '../lib/gemList.svelte';
   import { splitWide } from '../lib/ticketSplit.svelte';
@@ -342,6 +343,22 @@
     void loadPage(open);
   }
 
+  /** The screen a page is about, when it has an address of its own to open (FT-1677). */
+  const about = $derived.by(() => {
+    if (page?.kind !== 'web-screen') return null;
+    const s = SCREENS.find((x) => x.id === page!.slug);
+    if (!s) return null;
+    // Tickets and Codex open through their menu entry, which carries the query
+    const entry = MENU.find((m) => m.screen === s.id && !m.help);
+    return { href: entry?.href ?? s.href, key: entry?.key, label: entry?.label ?? s.label };
+  });
+
+  function openScreen(e: MouseEvent) {
+    if (!about || !plain(e)) return;
+    e.preventDefault();
+    navigateHref(about.href, about.key);
+  }
+
   /** A plain click; anything else (a new tab, say) is the browser's. */
   const plain = (e: MouseEvent) => !(e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey);
 
@@ -621,6 +638,7 @@
               <p class="notyet">This page is not written yet.</p>
             {:else}
               {#if hintOf(page)}<p class="sum" data-testid="help-meta">{hintOf(page)}</p>{/if}
+              {#if about}<p class="openit"><a href={about.href} onclick={openScreen}>Open {about.label}</a></p>{/if}
               {#if !room && toc.length > 1}
                 <details class="fold-toc">
                   <summary>On this page</summary>

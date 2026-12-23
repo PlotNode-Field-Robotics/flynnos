@@ -64,5 +64,7 @@ export function currentKey(view: string | null, search: string, picked: string |
 
 /** The entry lit right now: from the address and the entry picked for this history step, so Back and Forward follow. */
 export function litKey(): string | null {
+  // an open ticket is still Tickets (FT-1677); other records light nothing
+  if (route.view === 'item' && /^FT-\d+$/.test(route.id ?? '')) return 'tickets';
   return currentKey(route.view, route.view === null ? '' : route.search, route.menu);
 }

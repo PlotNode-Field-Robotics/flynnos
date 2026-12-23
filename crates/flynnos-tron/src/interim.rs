@@ -1021,6 +1021,7 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
+        let mut left = None;
         let Expanded {
             ops: expanded,
             reasons,
@@ -1029,7 +1030,15 @@ where
             undos,
             comments,
             comment_paths,
-        } = self.expand(who, ops)?;
+        } = match self.expand(who, ops, &mut left) {
+            Ok(x) => x,
+            Err(r) => {
+                return Err(match left {
+                    Some(left) => self.with_planner_problems(r, who, presented.as_ref(), left),
+                    None => r,
+                });
+            }
+        };
         self.refuse_comment_marks(who, &comments, &comment_paths)
             .map_err(|f| Refused {
                 problems: f.problems,
@@ -1641,7 +1650,9 @@ where
             comments,
             comment_paths,
             ..
-        } = self.expand(who, ops).map_err(ApplyErr::Refused)?;
+        } = self
+            .expand(who, ops, &mut None)
+            .map_err(ApplyErr::Refused)?;
         self.refuse_comment_marks(who, &comments, &comment_paths)
             .map_err(|f| {
                 ApplyErr::Refused(Refused {
@@ -2006,10 +2017,77 @@ where
         Ok(())
     }
 
+    /// FT-1644: an op refused before planning (a comment or note on a
+    /// `$handle`, a plugin op) must not hide what the planner finds in the
+    /// others. `left` is what would have been planned, and where each of
+    /// its ops sat in the request. A dry run: nothing is kept.
+    fn with_planner_problems(
+        &self,
+        mut r: Refused,
+        who: &Principal,
+        presented: Option<&Presented>,
+        (ops, paths): (Vec<Value>, Vec<String>),
+    ) -> Refused {
+        if ops.is_empty() {
+            return r;
+        }
+        // a plugin op still under its own name was refused above: the
+        // planner does not know it, and it may have written what a later
+        // op without a version counts on
+        let refused: Vec<bool> = ops
+            .iter()
+            .map(|o| {
+                o.get("op")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| self.plugins.is_op(n))
+            })
+            .collect();
+        let any_refused = refused.contains(&true);
+        let op_no = |path: &str| {
+            path.strip_prefix("/ops/")
+                .and_then(|p| p.split('/').next())
+                .and_then(|n| n.parse::<usize>().ok())
+        };
+        let Err(mut more) = self.reader.plan_as(
+            &who.actor(),
+            who.role() == Role::Owner,
+            presented,
+            &Value::Array(ops),
+            0,
+        ) else {
+            return r;
+        };
+        more.problems.retain(|p| {
+            !op_no(&p.path).is_some_and(|n| refused.get(n) == Some(&true))
+                && !(any_refused && p.code == "version_required")
+        });
+        more.conflicts
+            .retain(|c| !op_no(&c.path).is_some_and(|n| refused.get(n) == Some(&true)));
+        let mut more = crate::undo::remap_refused(more, &paths);
+        more.problems
+            .retain(|p| !r.problems.iter().any(|q| q.path == p.path));
+        r.problems.append(&mut more.problems);
+        r.conflicts.append(&mut more.conflicts);
+        // in op order (stable), and led by `conflict` only if all are
+        r.problems
+            .sort_by_key(|p| op_no(&p.path).unwrap_or(usize::MAX));
+        if r.problems.iter().any(|p| p.code != "conflict") {
+            r.lead = None;
+        }
+        r
+    }
+
     /// Caps and plugin ops, op by op, before the planner sees the batch.
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
-    fn expand(&self, who: &Principal, ops: &Value) -> Result<Expanded, Refused> {
+    /// A refusal of single ops also fills `left` with the ops that would
+    /// have been planned and their request paths.
+    fn expand(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        left: &mut Option<(Vec<Value>, Vec<String>)>,
+    ) -> Result<Expanded, Refused> {
         // a passkey step-up owner runs its few ops and nothing else (FT-466)
         if who.is_step_up() {
             let schema = &**self.plugins.schema();
@@ -2356,6 +2434,7 @@ where
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
                 .then_some("conflict");
+            *left = Some((out, paths));
             Err(Refused {
                 problems,
                 conflicts,

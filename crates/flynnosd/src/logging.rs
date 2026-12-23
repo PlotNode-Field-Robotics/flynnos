@@ -106,6 +106,23 @@ pub fn log(level: Level, msg: &str, fields: &[(&str, &str)]) {
     }
 }
 
+/// Places of the in-memory feed that the remote door's request noise may
+/// hold (FT-1713).
+const NOISE_PLACES: usize = 1000;
+
+/// The service's I/O TOWER bus. Anyone on the internet can write to the
+/// remote door's noise source, from as many addresses as they have, so it
+/// gets a share of the ring of its own: a flood never scrolls out a wrong
+/// PIN or a revoked grant.
+pub fn service_bus(clock: Arc<dyn iotower::Clock>) -> iotower::LogBus {
+    let noise = flynnos_mcp::remote::NOISE_SOURCE.to_string();
+    let cfg = iotower::Config {
+        source_caps: [(noise, NOISE_PLACES)].into(),
+        ..Default::default()
+    };
+    iotower::LogBus::new(cfg, clock).with_persist(Arc::new(AuthRecord))
+}
+
 /// Keeps the remote door's security record past a restart (FT-1511): the
 /// warnings and errors of source `flynnos.auth` are also written to stderr,
 /// which the journal (or launchd's log file) keeps. The configured log level
@@ -377,6 +394,35 @@ mod tests {
             [
                 r#"{"ts":"U","offset":"-07:00","level":"error","msg":"grant.approved","log":"flynnos.auth","grant":"g-1","source":"198.51.100.7"}"#
             ]
+        );
+    }
+
+    #[test]
+    fn a_noise_flood_from_many_addresses_leaves_a_wrong_pin_in_the_feed() {
+        use flynnos_mcp::remote::{AUDIT_SOURCE, NOISE_SOURCE};
+        let clock = Arc::new(iotower::ManualClock::new(0));
+        let bus = service_bus(clock.clone());
+        bus.log(AUDIT_SOURCE, iotower::Level::Warn, "pin.wrong", &[]);
+        bus.log(AUDIT_SOURCE, iotower::Level::Warn, "grant.revoked", &[]);
+        // more lines than the whole ring holds, slow enough that the
+        // source's rate limit lets every one in
+        for i in 0..6000 {
+            clock.advance(100);
+            let source = format!("192.0.2.{}", i % 250);
+            bus.log(
+                NOISE_SOURCE,
+                iotower::Level::Warn,
+                "authorize.rejected",
+                &[("source", &source)],
+            );
+        }
+        // only the noise lines say "rejected"; the oldest two are the record
+        let t = bus.tail(&iotower::Filter::default(), Some(0), 2);
+        let first: Vec<&str> = t.entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(first, ["pin.wrong", "grant.revoked"]);
+        assert_eq!(
+            bus.count(&iotower::Filter::default(), None),
+            NOISE_PLACES + 2
         );
     }
 
