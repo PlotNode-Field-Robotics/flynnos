@@ -92,6 +92,7 @@ read -r _ WANT ST KIND <<X
 $(grep '^sha256 ' "$X/log" | tail -n 1)
 X
 grep -v '^sha256 ' "$X/log" | tail -n 20 >&2
+[ "$RC" = 4 ] && exit 4 # not there on the device: the caller says so
 [ "$RC" = 0 ] && [ -n "$WANT" ] && [ "${ST:-9}" -le 1 ] || { echo "the copy is not complete; nothing was kept" >&2; exit 1; }
 sync "$X/part"
 [ "$(sha256sum < "$X/part" | cut -c 1-64)" = "$WANT" ] || { echo "what landed is not what was sent; nothing was kept" >&2; exit 6; }
@@ -605,6 +606,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_path_missing_on_the_device_ends_with_its_own_code() {
+        let d = fresh("missing");
+        let p = |s: &str| d.join(s).display().to_string();
+        let (c, says) = run(&d, &p("nothing"), &p("kept"), true);
+        assert_eq!(c, 4, "{says}");
+        assert!(
+            says.trim_end().ends_with(&format!(
+                "no such file or folder on the device: {}",
+                p("nothing")
+            )),
+            "{says}"
+        );
+        assert!(!d.join("kept").exists());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
