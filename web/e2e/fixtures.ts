@@ -1,4 +1,4 @@
-import { test as base, expect, type Page } from '@playwright/test';
+import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import { mockApi, newState, type MockState } from './mockapi';
 
 // Every test runs with a CSP-violation recorder. A violation of the page rules
@@ -48,6 +48,18 @@ export const test = base.extend<{ csp: string[]; bootSeen: boolean }>({
 });
 
 export { expect };
+
+/**
+ * Type into an item search box and pick the best match with Enter, once that
+ * match is drawn. The box searches the copy of the list on this device: with
+ * the list still on its way there is no match, and Enter does nothing.
+ */
+export async function pickByEnter(box: Locator, words: string) {
+  await box.fill(words);
+  const best = box.page().getByRole('list', { name: 'Matches' }).getByRole('button').first();
+  await expect(best).toContainText(words, { ignoreCase: true });
+  await box.press('Enter');
+}
 
 /**
  * Go to the app as a signed-in person: the auth API is mocked (mockapi.ts) and

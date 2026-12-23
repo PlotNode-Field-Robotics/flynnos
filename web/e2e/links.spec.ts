@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import { expect, openShell, test } from './fixtures';
+import { expect, openShell, pickByEnter, test } from './fixtures';
 import { newState, type MockItem } from './mockapi';
 
 // FT-690: a ticket's Links tab adds and removes links and sets the parent
@@ -67,8 +67,7 @@ test('an article offers only the relations that fit it', async ({ page }) => {
   const { state, panel } = await openLinks(page);
   await panel.getByTestId('add-link').click();
   const form = panel.getByTestId('link-form');
-  await form.getByRole('searchbox').fill('cdx-1');
-  await page.keyboard.press('Enter');
+  await pickByEnter(form.getByRole('searchbox'), 'cdx-1');
   const how = form.getByRole('combobox', { name: 'How they relate' });
   await expect(how.locator('option')).toHaveText(['Relates to', 'References', 'Referenced by']);
   await how.selectOption({ label: 'References' });
