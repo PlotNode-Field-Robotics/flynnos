@@ -284,6 +284,62 @@ fn fix_draft_is_alone_and_only_for_plan() {
     first_created(&apply(&a, &p, "k-draft-0302"));
 }
 
+#[test]
+fn a_ready_call_sent_back_unfilled_is_refused() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = a.make_item("task", json!({"title":"gate"}), "k-draft-0401");
+    let mut ops = creates(8);
+    ops.push(json!({"op":"update","id":id,"expected_version":"v:1",
+        "set":{"description":"x".repeat(4001)}}));
+    let sc = refused(a.call("plan", json!({ "ops": ops })), "invalid_argument");
+    let draft = sc["error"]["draft"]["id"].clone();
+    let unfilled = [
+        sc["error"]["legal_next"][0]["args"].clone(),
+        fix(&draft, json!("<your edits>")),
+        fix(&draft, json!([{"at":"/ops/8/set","set":{"<key>":"text"}}])),
+        fix(
+            &draft,
+            json!([{"at":"/ops/8","set":{"set":{"tags":["<fixed value>"]}}}]),
+        ),
+        fix(
+            &draft,
+            json!([{"add":{"op":"for_each","values":["<fixed value>"],
+                "template":{"op":"create","kind":"task","fields":{"title":"{value}"}}}}]),
+        ),
+    ];
+    for args in unfilled {
+        let sc = refused(a.call("plan", args), "invalid_argument");
+        assert!(sc.to_string().contains("hold a blank"), "{sc}");
+        assert!(sc.get("plan_id").is_none(), "{sc}");
+    }
+    // real text that only quotes a blank is text
+    a.ok(
+        "plan",
+        fix(
+            &draft,
+            json!([{"at":"/ops/8/set","set":{"description":"type <fixed value> here"}}]),
+        ),
+    );
+}
+
+#[test]
+fn a_bad_list_element_offers_the_whole_list() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let mut ops = creates(8);
+    ops[2]["fields"]["tags"] = json!(["a", "b", "c", "x".repeat(50)]);
+    let sc = refused(a.call("plan", json!({ "ops": ops })), "invalid_argument");
+    let mut ready = sc["error"]["legal_next"][0]["args"].clone();
+    assert_eq!(
+        ready["ops"][0]["edits"],
+        json!([{"at":"/ops/2/fields","set":{"tags":"<fixed value>"}}]),
+        "{sc}"
+    );
+    ready["ops"][0]["edits"][0]["set"]["tags"] = json!(["a", "b"]);
+    a.ok("plan", ready);
+}
+
 struct Secrets(Vec<KindSpec>);
 
 impl Schema for Secrets {

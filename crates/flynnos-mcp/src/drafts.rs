@@ -35,6 +35,23 @@ pub const TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const EDITS_SHOWN: usize = 20;
 const FORMS: &str = "edits: {at,set}, {at,unset:[keys]}, {at:\"/ops/N\",drop:true}, {add:{op},at?}; at counts the ops as refused";
 
+/// The blanks a ready call holds. A fix that still has one is refused, so a
+/// call sent back as given never writes one over real data.
+const FILL_VALUE: &str = "<fixed value>";
+const FILL_EDITS: &str = "<your edits>";
+const FILL_KEY: &str = "<key>";
+
+/// Is a blank left anywhere in `v`? Only the whole text counts: a sentence
+/// that quotes one is real text.
+fn unfilled(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == FILL_VALUE || s == FILL_EDITS,
+        Value::Array(a) => a.iter().any(unfilled),
+        Value::Object(m) => m.iter().any(|(k, v)| k == FILL_KEY || unfilled(v)),
+        _ => false,
+    }
+}
+
 struct Draft {
     id: String,
     by: Principal,
@@ -223,8 +240,15 @@ fn place(ops: &[Value], path: &str) -> Option<(String, String)> {
             _ => break,
         }
     }
-    let key = rest.next().unwrap_or("<key>").to_owned();
-    if at == format!("/ops/{n}") && here.get("template").is_some() {
+    let mut key = rest.next().unwrap_or(FILL_KEY).to_owned();
+    // `set` works on objects only: an element of a list means the whole list
+    let top = format!("/ops/{n}");
+    while here.is_array() {
+        key = at.split_off(at.rfind('/')? + 1);
+        at.pop();
+        here = ops[n].pointer(&at[top.len()..])?;
+    }
+    if at == top && here.get("template").is_some() && here.get(&key).is_none() {
         at.push_str("/template");
     }
     Some((at, key))
@@ -238,13 +262,11 @@ fn blanks(ops: &[Value], problems: &Value) -> Value {
         if let Some((here, key)) = found
             && (at.len() < EDITS_SHOWN || at.contains_key(&here))
         {
-            at.entry(here)
-                .or_default()
-                .insert(key, json!("<fixed value>"));
+            at.entry(here).or_default().insert(key, json!(FILL_VALUE));
         }
     }
     if at.is_empty() {
-        return json!("<your edits>");
+        return json!(FILL_EDITS);
     }
     at.into_iter()
         .map(|(at, set)| json!({"at": at, "set": set}))
@@ -399,6 +421,12 @@ where
                 "fix_draft is the only op in its call, with draft and edits; add other ops with {add:{op}}".into(),
             )));
         };
+        if fix.get("edits").is_some_and(unfilled) {
+            return Err(refuse((
+                "/ops/0/edits".into(),
+                "the edits still hold a blank from the ready call; put your own key and value in its place".into(),
+            )));
+        }
         let edits = match fix.get("edits") {
             None => &[][..],
             Some(Value::Array(e)) => e,
