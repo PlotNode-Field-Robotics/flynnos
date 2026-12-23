@@ -37,10 +37,6 @@ fn tok(rng: &mut Rng, alpha: &[u8], n: usize) -> String {
         .collect()
 }
 
-#[allow(warnings, clippy::all)]
-#[path = "tmp_old/scrub_old.rs"]
-mod old;
-
 fn fnv(h: &mut u64, s: &str) {
     for b in s.bytes() {
         *h ^= u64::from(b);
@@ -51,14 +47,9 @@ fn fnv(h: &mut u64, s: &str) {
 /// Run `lines` through one scrubber; fold every output into `h`.
 fn session(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
-    let mut before = old::Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
-        let was = before.scrub(l).text;
-        if was != r.text {
-            println!("MOVED\t{l:?}\t{was:?}\t{:?}", r.text);
-        }
         fnv(h, &r.text);
         fnv(h, &format!("{:?}\n", r.redactions.counts));
         outs.push(r.text);
@@ -920,10 +911,13 @@ fn families() {
     // `looks_secret` here went from false to true and none from true to false;
     // every changed scrub output went from visible to `<secret>` (the summary is in
     // `kill_scrub.rs`).
+    // The third (`contexts`) was re-blessed for FT-1568; 14 texts moved, all
+    // long `password=` values followed by `;z` or `"x y` with no space in
+    // front: the `;z` and the `"x` now go with the password.
     let want: [u64; 5] = [
         0xf3ea_9725_4d5d_9feb,
         0x3c3b_1e3e_89cf_7344,
-        0xc861_7524_a813_2e6d,
+        0xc377_e0a0_c6c0_788c,
         0x4e43_a9e9_acae_fcab,
         0xc7df_2d77_dca9_fd64,
     ];
