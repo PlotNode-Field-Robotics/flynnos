@@ -2863,7 +2863,7 @@ fn a_clock_stepped_back_does_not_stretch_a_wait() {
     assert!(!tentacle::util::due(kora_now + 1, kora_now, 60_000));
 }
 
-/// The package check needs about 108 MB next to the Tentacle's own 30 or so:
+/// The package check needs about 108 MB next to the Tentacle's own (up to 80):
 /// under a lower limit the kernel stalls every collector (FT-1768).
 #[test]
 fn the_service_leaves_room_for_the_package_check() {
