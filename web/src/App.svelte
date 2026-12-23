@@ -48,6 +48,8 @@
   let lateFailed = $state<Record<string, boolean>>({});
   /** The change stream gave up (a restart, a 502) and is being tried again. */
   let reconnecting = $state(false);
+  /** The build "Update ready" was put aside for; a newer one shows the row again. */
+  let putAside = $state<string | null>(null);
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -278,15 +280,17 @@
         <span>Reconnecting to the server</span>
       </div>
     {/if}
-    {#if updateReady()}
-      <div class="notice update" role="status">
-        <span>Update ready</span>
-        <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
-      </div>
-    {/if}
   </div>
   <div class="frame" class:rail={isRail()} class:full={shell.layout === 'hidden'}>
     <TopBar />
+    <!-- its own row, not floating: it must cover no control -->
+    {#if updateReady() && putAside !== String(status.webBuild)}
+      <div class="notice update" role="status">
+        <span>Update ready</span>
+        <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
+        <button class="btn btn-quiet" type="button" onclick={() => (putAside = String(status.webBuild))}>Later</button>
+      </div>
+    {/if}
     <main id="main" class="content">
       {#if Page}
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
@@ -356,8 +360,11 @@
   }
 
   .update {
+    justify-content: center;
     padding-right: var(--sp-2);
     border-color: var(--live);
+    border-width: 0 0 1px;
+    border-radius: 0;
   }
 
   .lost {

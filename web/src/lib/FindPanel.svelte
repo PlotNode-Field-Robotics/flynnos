@@ -26,13 +26,11 @@
   let input: HTMLInputElement | undefined = $state();
   let root: HTMLDivElement | undefined = $state();
   let query = $state('');
-  let picked = $state<string | null>(null);
 
   /** Empty the box and put the cursor in it. */
   export function focus(clear = true) {
     if (clear) {
       query = '';
-      picked = null;
       cap.phase = 'idle';
     }
     input?.focus();
@@ -47,8 +45,8 @@
     void localIndex.version;
     return searchItems(allItems(), parsed);
   });
-  const card = $derived<IndexItem | null>(hits.find((h) => h.id === picked) ?? hits[0] ?? null);
-  const others = $derived(hits.filter((h) => h !== card));
+  const card = $derived<IndexItem | null>(hits[0] ?? null);
+  const others = $derived(hits.slice(1));
 
   const cmds = $derived.by((): ActionSpec[] => {
     if (!commands || (parsed.scope !== 'all' && parsed.scope !== 'commands')) return [];
@@ -129,8 +127,9 @@
       else all[Math.min(to, all.length - 1)]?.focus();
     } else if (e.key === 'Enter' && document.activeElement === input) {
       e.preventDefault();
-      // never the capture button: a write needs a deliberate press
-      rowsIn().find((r) => !r.hasAttribute('data-find-do'))?.click();
+      // the best match, else the first command; never the capture button: a write needs a deliberate press
+      const best = root?.querySelector<HTMLElement>('[data-find-open]');
+      (best ?? rowsIn().find((r) => !r.hasAttribute('data-find-do')))?.click();
     }
   }
 
@@ -163,7 +162,7 @@
   });
 </script>
 
-<!-- the keys live on the wrapper: arrows move between rows, Enter takes the first -->
+<!-- the keys live on the wrapper: arrows move between rows, Enter opens the best match -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="find" bind:this={root} onkeydown={onkey}>
   <label class="field">
@@ -212,11 +211,14 @@
       <ul class="rows">
         {#each others as h (h.id)}
           <li>
-            <button type="button" data-find-row data-find-item={h.id} onclick={() => (picked = h.id)}>
+            <a href={itemHref(h.id)} data-find-row data-find-item={h.id} onclick={(e) => {
+              onrun?.();
+              openItem(e, h.id);
+            }}>
               <span class="id mono">{h.id}</span>
               <span class="t">{h.title || h.id}</span>
               {#if h.status}<span class="chip">{h.status}</span>{/if}
-            </button>
+            </a>
           </li>
         {/each}
         {#each cmds as a (a.id)}
@@ -392,6 +394,7 @@
     border-top: 1px solid var(--line);
   }
 
+  .rows a,
   .rows button {
     display: flex;
     align-items: center;
@@ -402,15 +405,19 @@
     background: transparent;
     border: 0;
     text-align: left;
+    color: inherit;
+    text-decoration: none;
   }
 
-  .rows button .t {
+  .rows .t {
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .rows a:hover,
+  .rows a:focus-visible,
   .rows button:hover,
   .rows button:focus-visible {
     background: var(--ink-3);
