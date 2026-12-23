@@ -896,7 +896,7 @@ where
     /// next full brief still reports everything this one did not show.
     fn session_brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
         // these would be dropped silently, and an ack must never seem done
-        let unused: Vec<ArgError> = ["since", "reconcile"]
+        let unused: Vec<ArgError> = ["since", "reconcile", "budget", "rules_v"]
             .into_iter()
             .filter(|k| args.get(*k).is_some())
             .map(|k| ArgError {
@@ -908,9 +908,33 @@ where
         if !unused.is_empty() {
             return error(
                 "invalid_argument",
-                "mode \"session\" takes no since and no reconcile".to_owned(),
+                "mode \"session\" takes only session and focus".to_owned(),
                 json!({}),
                 &unused,
+            );
+        }
+        // a focused project's own safety rules apply too, so a focus that
+        // names nothing is refused (before a session is minted)
+        let asked = args
+            .get("focus")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let focus = self.store.read(|v, _| {
+            asked
+                .and_then(|a| self.focus_hit(v, a))
+                .map(|it| id_str(self, v, it.id))
+        });
+        if let (Some(asked), None) = (asked, &focus) {
+            return error(
+                "invalid_argument",
+                format!("focus {asked:?} names no item or project"),
+                json!({}),
+                &[ArgError {
+                    argument: "/focus".into(),
+                    code: "invalid_argument",
+                    message: "send an item id or a project name, or leave focus out".into(),
+                }],
             );
         }
         let agent = who.actor.as_ref().map(|a| a.agent.as_str());
@@ -938,29 +962,25 @@ where
             (Some(sx), Some(sid)) => sx.open_retractions(sid),
             _ => Vec::new(),
         };
-        let asked = args.get("focus").and_then(Value::as_str);
-        let (rules, mut to_ack, marker, now) = self.store.read(|v, now| {
-            // a focused project's own safety rules apply too
-            let focus = asked
-                .and_then(|a| self.focus_hit(v, a))
-                .map(|it| id_str(self, v, it.id));
-            // acks owed: what is open, plus what a full brief would deliver
-            let mut to_ack: BTreeSet<u64> = BTreeSet::new();
+        let (rules, computed, marker, now) = self.store.read(|v, now| {
+            let mut computed = retract::Computed::default();
             if let Some(sid) = sid.as_deref() {
-                let mut computed = retract::compute(sid, &shown, v);
+                computed = retract::compute(sid, &shown, v);
                 self.procedure_retractions(sid, v, &mut computed);
-                let owed = computed.retractions.iter().chain(&open);
-                to_ack.extend(owed.filter(|r| r.class.ack_required()).map(|r| r.item));
             }
             let rules = self.rules_for(v, agent, focus.as_deref());
-            (rules, to_ack.len(), head_marker(v), now)
+            (rules, computed, head_marker(v), now)
         });
-        let ack_open: Vec<Retraction> = open
-            .into_iter()
-            .filter(|r| r.class.ack_required())
-            .collect();
-        to_ack = to_ack.max(ack_open.len());
-        let (safe, mut why) = self.safe_state(who, &ack_open, replaced);
+        // acks owed: what is open, plus what a full brief would deliver, so
+        // health says what a full brief's would. Nothing is delivered here.
+        let mut owed = open;
+        if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
+            let new = computed.retractions.into_iter();
+            owed.extend(new.filter(|r| sx.retraction(sid, &r.id).is_none()));
+        }
+        owed.retain(|r| r.class.ack_required());
+        let to_ack = owed.iter().map(|r| r.item).collect::<BTreeSet<_>>().len();
+        let (safe, mut why) = self.safe_state(who, &owed, replaced);
         if replaced {
             why.insert("session_replaced");
         }
