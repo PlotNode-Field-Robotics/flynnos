@@ -1,6 +1,8 @@
 # Playbook: msd_filling (PiKVM). FT-821 P5: the MSD partition (the images
 # the PiKVM offers as a USB drive) crossed the metrics collector's disk
-# warning. The notice when it drops back does not match. Record only:
+# warning. The notice when it drops back does not match. Since FT-1558 a
+# Tentacle says a full image store as disk_full (worded "nearly full"), which
+# this does not match: this is for Tentacles from before that. Record only:
 # nothing on the MSD is changed or deleted.
 [playbook.msd_filling]
 match     = { source = "metrics", template = "disk * is *% full", min_severity = "warning", fields = { mount = "/var/lib/kvmd/msd" }, device_role = "pikvm" }

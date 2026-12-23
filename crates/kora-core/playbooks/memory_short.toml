@@ -1,0 +1,15 @@
+# Playbook: memory_short (Memory and CPU). FT-1558. Memory that stays short
+# (Linux: under 10% available for 5 samples; Mac: critical memory pressure
+# for 5 samples). One incident until the Tentacle says it is over. Record
+# only: nothing is stopped or restarted.
+[playbook.memory_short]
+match     = { source = "metrics", min_severity = "warning", fields = { condition = "memory_short", state = "over" } }
+severity  = "normal"
+incident  = "group by subject for 1d"
+explain   = "Memory stays short on this device: {message}"
+remedy    = ["record:memory_short"]
+expect    = "Flynn finds which process holds the memory"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

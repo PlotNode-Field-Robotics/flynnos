@@ -10,7 +10,9 @@
 //! 5. **fingerprint and deduplicate**: identical events inside the window
 //!    become the first one at once, then one summary with the count;
 //! 6. the **local detectors**: a never-seen template (after a warm-up),
-//!    and disk and memory trends that will cross the threshold;
+//!    disk and memory trends that will cross the threshold, and what is
+//!    true for a while ([`crate::conditions`]): a full disk, short memory,
+//!    a scheduled job that stopped;
 //! 7. the **local playbooks**: kora-core's planner over the starter pack,
 //!    so the Tentacle still knows what it would do while ARCADE is away.
 //!    Plans are only ever recorded ([`Out::WouldHave`]); nothing here runs
@@ -41,6 +43,7 @@ use kora_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
 
 /// What comes out of the pipeline. Short-lived (handed straight to the
@@ -71,6 +74,8 @@ pub struct Settings {
     pub warmup_ms: i64,
     /// Trend threshold, percent.
     pub trend_threshold: f64,
+    /// A disk this full or fuller is reported ([`crate::conditions`]).
+    pub disk_full_pct: f64,
     /// Report a trend only when it crosses within this long.
     pub trend_horizon_ms: i64,
     /// The operating system every event is stamped with (`os` field), when
@@ -115,6 +120,7 @@ impl Settings {
             dedup_window_ms: 30_000,
             warmup_ms: 24 * 3600 * 1000,
             trend_threshold: 95.0,
+            disk_full_pct: 90.0,
             trend_horizon_ms: 7 * 24 * 3600 * 1000,
             os: None,
             update_marker: None,
@@ -155,6 +161,10 @@ pub struct PipelineState {
     /// Tentacle wrote.
     #[serde(default)]
     pub series: BTreeMap<String, Series>,
+    /// What is full, short or silent now, and each job's rhythm (FT-1558,
+    /// FT-1562). Absent in files an older Tentacle wrote.
+    #[serde(default)]
+    pub conditions: Conditions,
 }
 
 #[derive(Debug, Clone)]
@@ -190,16 +200,6 @@ const TREND_GAP_MS: i64 = 3 * 3600 * 1000;
 pub const TREND_FLOOR_PCT: f64 = 85.0;
 /// Most histories kept or restored.
 const MAX_SERIES: usize = 64;
-/// Memory is called short when available memory is under this share of the
-/// total (used at or above `100 - this`)...
-pub const MEM_LOW_PCT: f64 = 10.0;
-/// ...for this many samples in a row (the metrics collector samples about
-/// once a minute), a plain alert that needs no history: the early warning
-/// a trend cannot give before an out-of-memory kill.
-const MEM_LOW_SAMPLES: u32 = 5;
-/// Said again at most this often while it lasts.
-const MEM_LOW_REPEAT_MS: i64 = 3600 * 1000;
-
 /// Does a sampling interval allow a trend at all? A trend needs
 /// [`TREND_MIN_POINTS`] samples in a day, one per 10 minutes at most, and
 /// no silence over [`TREND_GAP_MS`]. Returns what is wrong, for the start-up
@@ -253,9 +253,11 @@ pub struct Pipeline {
     started_ms: i64,
     pending: BTreeMap<String, Pending>,
     series: BTreeMap<String, Series>,
-    /// Samples in a row with memory short, and when it was last said.
-    mem_low_run: u32,
-    mem_low_said_ms: Option<i64>,
+    conditions: Conditions,
+    /// Something started or ended since the state was last saved.
+    unsaved: bool,
+    /// When the timers last looked at were looked at.
+    timers_seen_ms: i64,
     /// Units whose stop just timed out, by unit, when (FT-1356).
     stop_timeouts: BTreeMap<String, i64>,
     /// When clean unmounts were read in the kernel log, newest last
@@ -361,8 +363,9 @@ impl Pipeline {
             started_ms: now_ms,
             pending: BTreeMap::new(),
             series: BTreeMap::new(),
-            mem_low_run: 0,
-            mem_low_said_ms: None,
+            conditions: Conditions::default(),
+            unsaved: false,
+            timers_seen_ms: 0,
             stop_timeouts: BTreeMap::new(),
             clean_unmounts: VecDeque::new(),
             deferred: Vec::new(),
@@ -413,6 +416,8 @@ impl Pipeline {
                 d
             })
             .collect();
+        self.conditions = st.conditions;
+        self.conditions.bound();
         // The trend histories: only well-formed ones, oldest first.
         self.series.clear();
         for (k, mut sr) in st.series.into_iter().take(MAX_SERIES) {
@@ -456,6 +461,7 @@ impl Pipeline {
             planner: self.planner.state().clone(),
             deferred: self.deferred.clone(),
             series: self.series.clone(),
+            conditions: self.conditions.clone(),
         })
     }
 
@@ -559,6 +565,9 @@ impl Pipeline {
     pub fn process(&mut self, raw: Event, now_ms: i64) -> Vec<Out> {
         self.stats.events_in += 1;
         let mut outs = Vec::new();
+        // the disk sample's mount before scrubbing: kept here, never sent
+        let mut raw = raw;
+        let mount_key = raw.fields.remove(FIELD_MOUNT_KEY);
         let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
@@ -575,6 +584,13 @@ impl Pipeline {
         let sample = e.fields.contains_key("sample");
         if sample {
             e.refresh_fingerprint();
+            // a second name for space another sample already covers (a
+            // Mac's sealed system volume and its data volume)
+            if e.fields.contains_key("shared_with") {
+                self.emit(e, now_ms, &mut outs);
+                return outs;
+            }
+            self.levels(&e, mount_key.as_deref(), now_ms, &mut outs);
             self.trends(&e, now_ms, &mut outs);
             self.emit(e, now_ms, &mut outs);
             return outs;
@@ -888,6 +904,106 @@ impl Pipeline {
         }
     }
 
+    /// Send what started or ended. A change is planned for once; a reminder
+    /// is only sent.
+    fn say(&mut self, said: Vec<Said>, now_ms: i64, outs: &mut Vec<Out>) {
+        for Said {
+            mut event,
+            reminder,
+            fresh,
+        } in said
+        {
+            self.unsaved = true;
+            if reminder {
+                self.stamp(&mut event, now_ms);
+                outs.push(Out::Event(event));
+                continue;
+            }
+            // a new trouble, not one flapping back: the local planner
+            // forgets the last episode, so this one is planned
+            if fresh && let Some(subject) = event.field("subject") {
+                let key = format!("subject={subject}");
+                let ids: &[&str] = match event.field("condition") {
+                    Some(conditions::DISK_FULL) => &["disk_full"],
+                    Some(conditions::MEMORY_SHORT) => &["memory_short"],
+                    Some(conditions::TIMERS_UNREAD) => &["timers_unread"],
+                    _ => &["backup_silent", "timer_missed"],
+                };
+                for id in ids {
+                    self.planner.resolved(id, &self.s.device, &key);
+                }
+            }
+            self.emit(event, now_ms, outs);
+        }
+    }
+
+    /// Has something started or ended since the last call? The state is then
+    /// worth saving at once: a lost "over" would never be said to end.
+    pub fn take_unsaved(&mut self) -> bool {
+        std::mem::take(&mut self.unsaved)
+    }
+
+    fn levels(&mut self, e: &Event, mount_key: Option<&str>, now_ms: i64, outs: &mut Vec<Out>) {
+        let mut said = Vec::new();
+        let number = |k: &str| e.fields.get(k).and_then(|v| v.parse::<f64>().ok());
+        let device = self.s.device.clone();
+        match e.fields.get("sample").map(String::as_str) {
+            Some("metrics") => {
+                // A Mac keeps memory full on purpose (cache, compression):
+                // its own memory-pressure reading says when it is short.
+                if self.s.os.as_deref() == Some("macos") {
+                    if let Some(level) = e.fields.get("memory_pressure") {
+                        self.conditions
+                            .memory_pressure(&device, e.time_ms, level, &mut said);
+                    }
+                } else if let Some(v) = number("mem_used_pct") {
+                    self.conditions
+                        .memory_used(&device, e.time_ms, v, &mut said);
+                }
+            }
+            Some("disk") => {
+                if let (Some(mount), Some(used_pct)) = (e.fields.get("mount"), number("used_pct")) {
+                    let d = DiskSample {
+                        mount,
+                        key: mount_key.unwrap_or(mount),
+                        used_pct,
+                        read_only: e.fields.get("ro").map(String::as_str) == Some("yes"),
+                    };
+                    self.conditions
+                        .disk(&device, e.time_ms, d, self.s.disk_full_pct, &mut said);
+                }
+            }
+            _ => {}
+        }
+        self.say(said, now_ms, outs);
+    }
+
+    /// The scheduled jobs: looked at when the systemd collector has a new
+    /// list of the timers.
+    fn jobs(&mut self, now_ms: i64, outs: &mut Vec<Out>) {
+        if let Some(unread) = self.s.units.as_ref().and_then(|i| i.timers_unread()) {
+            let mut said = Vec::new();
+            self.conditions
+                .timers_unread(&self.s.device, now_ms, unread, &mut said);
+            self.say(said, now_ms, outs);
+        }
+        let Some((at, timers)) = self
+            .s
+            .units
+            .as_ref()
+            .and_then(|i| i.timers_since(self.timers_seen_ms))
+        else {
+            return;
+        };
+        self.timers_seen_ms = at;
+        let mut said = Vec::new();
+        let sc = self.scrubbers.entry(Source::Metrics).or_default();
+        let mut scrub = |name: &str| sc.scrub(name).text;
+        self.conditions
+            .timers(&self.s.device, at, &timers, &mut scrub, &mut said);
+        self.say(said, now_ms, outs);
+    }
+
     fn trends(&mut self, e: &Event, now_ms: i64, outs: &mut Vec<Out>) {
         let (metric, subject, value) = match e.fields.get("sample").map(String::as_str) {
             Some("metrics") => match e
@@ -907,9 +1023,6 @@ impl Pipeline {
             },
             _ => return,
         };
-        if metric == "mem_used_pct" {
-            self.memory_floor(e, value, now_ms, outs);
-        }
         let key = format!("{metric}|{subject}");
         let threshold = self.s.trend_threshold;
         let horizon = self.s.trend_horizon_ms;
@@ -955,6 +1068,15 @@ impl Pipeline {
         while series.points.len() > SERIES_POINTS {
             series.points.pop_front();
         }
+        // Already reported as full or short: "it will be" adds nothing.
+        let already = if metric == "mem_used_pct" {
+            self.conditions.memory_is_short()
+        } else {
+            self.conditions.disk_is_full(&subject)
+        };
+        if already {
+            return;
+        }
         // Nothing is said until a day of samples exists, and not while the
         // value is under the floor: a trend that cannot matter yet is noise.
         if value < TREND_FLOOR_PCT {
@@ -993,46 +1115,6 @@ impl Pipeline {
         }
     }
 
-    /// A plain alert for memory that stays short (FT-1362): available memory
-    /// under [`MEM_LOW_PCT`] for [`MEM_LOW_SAMPLES`] samples in a row. It
-    /// needs no history, so it works in the first minute after an update and
-    /// on a fast leak a trend would see too late.
-    fn memory_floor(&mut self, e: &Event, used_pct: f64, now_ms: i64, outs: &mut Vec<Out>) {
-        // A Mac keeps memory full on purpose (cache, compression); its own
-        // memory-pressure sample says when it is short.
-        if self.s.os.as_deref() == Some("macos") {
-            return;
-        }
-        if used_pct < 100.0 - MEM_LOW_PCT {
-            self.mem_low_run = 0;
-            return;
-        }
-        self.mem_low_run = self.mem_low_run.saturating_add(1);
-        if self.mem_low_run < MEM_LOW_SAMPLES
-            || self
-                .mem_low_said_ms
-                .is_some_and(|t| now_ms - t < MEM_LOW_REPEAT_MS)
-        {
-            return;
-        }
-        self.mem_low_said_ms = Some(now_ms);
-        let f = Event::new(
-            &self.s.device,
-            Source::Metrics,
-            e.time_ms,
-            Severity::Warning,
-            format!(
-                "memory short: {:.0}% in use (available under {MEM_LOW_PCT:.0}%) for {} samples",
-                used_pct, self.mem_low_run
-            ),
-        )
-        .with_field("detector", "memory_floor")
-        .with_field("metric", "mem_used_pct")
-        .with_field("subject", "memory")
-        .with_field("used_pct", format!("{used_pct:.1}"));
-        self.admit(f, now_ms, outs);
-    }
-
     /// Close every dedup window older than the window.
     pub fn tick(&mut self, now_ms: i64) -> Vec<Out> {
         let mut outs = Vec::new();
@@ -1048,6 +1130,7 @@ impl Pipeline {
             }
         }
         self.end_of_windows(now_ms, &mut outs);
+        self.jobs(now_ms, &mut outs);
         outs
     }
 

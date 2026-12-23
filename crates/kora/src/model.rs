@@ -66,6 +66,25 @@ pub struct IncidentRecord {
     /// problem reopens its old incident instead of making a new one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reopens: u32,
+    /// Condition incidents only: how long it has gone without the daily
+    /// reminder while its device was reporting.
+    #[serde(default, skip_serializing_if = "Unheard::is_new")]
+    pub unheard: Unheard,
+}
+
+/// See [`IncidentRecord::unheard`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unheard {
+    /// The device's reporting time since the condition was last said.
+    pub ms: i64,
+    /// The last heartbeat counted.
+    pub beat_ms: i64,
+}
+
+impl Unheard {
+    fn is_new(&self) -> bool {
+        *self == Unheard::default()
+    }
 }
 
 fn is_zero(n: &u32) -> bool {

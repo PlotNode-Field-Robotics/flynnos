@@ -57,8 +57,10 @@
   // so a reload keeps it. Create opens the new ticket beside the list and
   // shows its row; Cancel or Escape goes back to the ticket shown before (or
   // the empty pane), asking first when something was typed. A phone keeps the
-  // sheet (lib/NewTicket.svelte), with the same form inside.
-  import { onMount, tick } from 'svelte';
+  // sheet (lib/NewTicket.svelte), with the same form inside. A window made
+  // narrow while something is typed keeps the pane's form, on its own in the
+  // screen: a fresh sheet would lose what was typed (FT-1522).
+  import { onMount, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import BlockedMark from '../lib/BlockedMark.svelte';
   import Board from '../lib/Board.svelte';
@@ -621,9 +623,11 @@
     formDirty = false;
   });
 
-  // a phone (or a window made narrow) with new=1 gets the sheet instead
-  $effect(() => {
-    if (!composing || !narrow) return;
+  // a phone (or a window made narrow) with new=1 gets the sheet instead, but never
+  // once something is typed: the pane's form stays then (FT-1522). Before the DOM
+  // updates, so a phone never draws the pane's form first.
+  $effect.pre(() => {
+    if (!composing || !narrow || untrack(() => formDirty)) return;
     composing = false;
     composeFrom = null;
     creating = true;
@@ -1092,7 +1096,7 @@
 {/if}
 
 {#snippet ticketsScreen()}
-  <div class="tickets" class:split class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
+  <div class="tickets" class:split class:solo={composing && narrow} class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
     <!-- the capture only guards a row click while the pane's form holds something (FT-670) -->
     <section class="list" id="tickets-list" aria-labelledby="tickets-h" data-ticket-list onclickcapture={guardRow}>
       <div class="lhead">
@@ -1320,13 +1324,15 @@
     </section>
 
     {#if narrow && tickets}
-      <button
-        class="fab"
-        type="button"
-        aria-label="New ticket"
-        data-new-ticket-open
-        onclick={startNew}><span aria-hidden="true">＋</span></button
-      >
+      {#if !composing}
+        <button
+          class="fab"
+          type="button"
+          aria-label="New ticket"
+          data-new-ticket-open
+          onclick={startNew}><span aria-hidden="true">＋</span></button
+        >
+      {/if}
       <Sheet open={sheetOpen} title="Filters" onclose={() => (sheetOpen = false)}>
         {#if sheetOpen}{@render filterSheet()}{/if}
       </Sheet>
@@ -1358,6 +1364,9 @@
       >
         <span class="grip" aria-hidden="true"></span>
       </div>
+    {/if}
+    <!-- one block for both widths, so narrowing never makes a second form (FT-1522) -->
+    {#if split || composing}
       <section class="detail" aria-label={composing && !openId ? 'New ticket' : 'Open ticket'} data-ticket-pane>
         {#if composing && !openId}
           <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} bind:maybeMade oncancel={cancelNew} oncreated={created} />
@@ -1645,6 +1654,16 @@
     min-height: 0;
     overflow: hidden;
     padding: 18px 28px 0;
+  }
+
+  /* narrowed while a ticket was being typed: the form has the screen (FT-1522) */
+  .tickets.solo .list {
+    display: none;
+  }
+
+  .tickets.solo .detail {
+    overflow: visible;
+    padding: 0;
   }
 
   .pick-one {

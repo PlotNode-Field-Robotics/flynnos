@@ -10,7 +10,10 @@
 //   tab);
 // - the path passes followAllowed (the twin of the server's allowlist);
 // - it is not on a page it must not be moved from (sign-in, enrol, security,
-//   or an address that is not a screen, such as a future approval page);
+//   approval, the extension's authorize tap, or an address that is not a
+//   screen): there the show is dropped;
+// - it is on a screen a show may move it from (MOVABLE_FROM); on any other
+//   screen the marker offers "Open" instead;
 // - nothing is mid-edit: no sheet or dialog open, no form field focused, no
 //   text typed in a text box (the Capture box, a hand-off note). Then the tab
 //   stays and the marker offers "Open" instead.
@@ -18,7 +21,7 @@
 // replay a reconnecting stream gets does not move it again.
 
 import { followAllowed, nameOf } from './followAllowed';
-import { goTo, here, pushHere, route, type ViewId } from './router.svelte';
+import { goTo, here, pushHere, route, screenOf, type ViewId } from './router.svelte';
 import { status } from './status.svelte';
 import type { ShowNotice } from './types';
 
@@ -28,8 +31,10 @@ const CHANNEL = 'flynn-follow';
 /** How many show seqs the device remembers as handled. */
 const SEEN_CAP = 20;
 
-/** Screens a show may move a tab away from (never sign-in, enrol, security or an unknown address). */
+/** Screens a show may move a tab away from; other screens are offered "Open". */
 const MOVABLE_FROM: readonly ViewId[] = ['home', 'search', 'capture', 'assets', 'more', 'github', 'item', 'views'];
+/** Screens where a show is dropped: no move and no offer (nor on an unknown address). */
+const NEVER_ON: readonly ViewId[] = ['signin', 'enrol', 'security', 'approve', 'ext-authorize'];
 /** Input types that hold typed text (a draft that a move would lose). */
 const TEXT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'number', 'password']);
 
@@ -53,7 +58,7 @@ class Follow {
   active = $state(true);
   /** The last show that moved this tab, and the screen it landed on. */
   shown = $state<(Shown & { at: string }) | null>(null);
-  /** A show that came while something was mid-edit: offered, not followed. */
+  /** A show that was not followed (mid-edit, or a screen it does not move from): offered. */
   pending = $state<Shown | null>(null);
   /**
    * Counts the times the address changed under the screen: a show's move, or
@@ -141,6 +146,11 @@ function markSeen(seq: number) {
 
 // ---- deciding ----
 
+/** Is this tab on a screen where a show is dropped? */
+function neverHere(): boolean {
+  return !screenOf(route.view) || NEVER_ON.includes(route.view as ViewId);
+}
+
 function midEdit(): boolean {
   if (route.sheet || document.querySelector('dialog[open]')) return true;
   const a = document.activeElement;
@@ -179,8 +189,8 @@ export function onShow(n: ShowNotice) {
   }
   // a page Flynn must not be moved from (Security, anything unknown): no move and
   // no offer either, so nothing appears there at a moment Claude picks
-  if (!MOVABLE_FROM.includes(route.view as ViewId)) return;
-  if (midEdit()) {
+  if (neverHere()) return;
+  if (!MOVABLE_FROM.includes(route.view as ViewId) || midEdit()) {
     follow.pending = to;
     return;
   }
@@ -191,6 +201,9 @@ export function onShow(n: ShowNotice) {
 export function openPending() {
   const p = follow.pending;
   if (!p || !followAllowed(p.path) || status.auth !== 'signed_in') return;
+  // a form with something typed objects to a page being left; ask it, as the top bar's "?" does
+  const free = dispatchEvent(new Event('beforeunload', { cancelable: true }));
+  if (!free && !confirm('Leave this page? What you typed here is lost.')) return;
   move(p);
 }
 
@@ -227,6 +240,12 @@ export function startFollow(): () => void {
   const onPop = () => {
     follow.moves += 1;
   };
+  // an offer made elsewhere is dropped on the way into a screen that takes none
+  const stopWatch = $effect.root(() => {
+    $effect(() => {
+      if (neverHere()) follow.pending = null;
+    });
+  });
   if (document.visibilityState === 'visible') claim();
   else follow.active = false;
   addEventListener('pointerdown', claim, { capture: true, passive: true });
@@ -238,6 +257,7 @@ export function startFollow(): () => void {
   document.addEventListener('visibilitychange', onVisible);
   return () => {
     onHide();
+    stopWatch();
     removeEventListener('pointerdown', claim, { capture: true });
     removeEventListener('keydown', claim, { capture: true });
     removeEventListener('focus', claim);

@@ -77,7 +77,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.43
+v=0.3.44
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -162,9 +162,43 @@ after the first release with this, a device waits 24 hours once. A hole of 3
 hours or more (a laptop that sleeps, a box that was off) starts the history
 again, and the Tentacle says so once as an info event, so **a laptop that
 sleeps rarely gets trend warnings**; that is the honest answer, not a fault.
-Memory also has a plain floor that needs no history: available memory under
-10% for five samples in a row (not on a Mac). At start the Tentacle logs a
+At start the Tentacle logs a
 sampling setting that can never reach the samples a trend needs.
+
+**Conditions (report only).** Three things are said when they start, again
+once a day while they last, and once when they end; Kora keeps one incident
+open in between, and what is on is saved in `pipeline.json`. An incident that
+goes without that daily word for 36 hours of the device's reporting time (not
+while it is silent or in planned work) is closed as no longer reported. One
+that comes back within a day of clearing is the same trouble: it is not
+suggested again.
+
+- A **disk** at or over `disk_warn_pct` (90) for two samples; over again once
+  under that minus 3 for two samples, or when it is unmounted. A file system
+  that is itself read-only is left out (except a PiKVM's image store); that
+  the service sandbox mounts everything read-only does not count. On a Mac
+  only the data volume is judged, not `/`, which shares its space.
+- **Memory** with under 10% available for five samples; over once under 85%
+  used for five. A Mac counts only `critical` memory pressure.
+- A **systemd timer** that stopped firing, whether or not the timer unit is
+  still running. It needs four intervals seen while the device stayed on (and
+  eight days for a job more often than every two days), and is late after the
+  larger of 1.5 usual and 1.25 longest intervals, plus an hour: a daily job
+  after about 37 hours, a weekly one after about ten and a half days. Only
+  time the device was watched without a 15-minute hole counts, so **a laptop
+  that sleeps nightly gets no report**. Disabled, masked, removed and one-off
+  timers are not reported. If
+  `systemctl show` fails three times in a row, the collector is shown as
+  degraded, Kora holds a `timers_unread` incident until it works again (and
+  closes no silent job meanwhile), and it is tried hourly.
+
+Not covered: cron jobs, user-session timers, Macs and OpenRC; a job that had
+already stopped before the Tentacle first saw it; calendar rhythms such as
+"days 1 to 7 of a month"; `OnBootSec`-only timers; a disk going from 90% to
+99% is not decided again; two disks sent under the same name share one
+incident; static timers stopped on purpose by their service; a disk mounted
+under `/home` or `/root`, which the service cannot see; a mergerfs pool
+itself (its member disks are watched).
 
 **Limits of the service.** `dist/tentacle.service` allows 256 MB and no swap,
 25% of a CPU and normal-lowest I/O priority. They were measured: the Tentacle
@@ -273,12 +307,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.43-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.44-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.43-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.44-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

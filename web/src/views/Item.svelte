@@ -63,7 +63,7 @@
   import { syncIndex } from '../lib/localIndex.svelte';
   import { answerQuestion, sayAnswer } from '../lib/questionAnswer';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
-  import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
+  import { homeOf, hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
   import { MAX_SUBJECT } from '../lib/captureKeys.svelte';
   import {
@@ -1144,6 +1144,11 @@
           <span class="claim" data-testid="claim-chip" title="Claimed: other sessions leave it alone until then">{item.claim.by} · until {clock.format(new Date(item.claim.until))}</span>
         {/if}
         <span class="end">
+          {#if homeOf(item.id)}
+            {@const home = homeOf(item.id)!}
+            <!-- this page only shows a note or a decision: its own screen is where it is worked on -->
+            <a class="btn small" data-testid="open-home" href={hrefFor(home.view, null, item.id)} onclick={(e) => linkClick(e, home.view, null, item.id)}>Open in {home.label}</a>
+          {/if}
           {#if editable}
             <span class="state" data-testid="save-state" data-state={saveState.state} role="status">● {saveState.word}</span>
           {/if}
