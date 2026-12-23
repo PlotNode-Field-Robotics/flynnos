@@ -443,6 +443,14 @@ impl<S: Sink> Engine<S> {
             );
             return refuse(self, &why);
         }
+        // Every write is range-checked and built from these four blocks; one
+        // that has stopped arriving must not be taken for what is true now.
+        let stale = [BlockId::Pd, BlockId::Ems, BlockId::Inv, BlockId::Mppt]
+            .into_iter()
+            .any(|b| self.snap.age(b, now).is_some_and(|a| a > BLOCK_FRESH));
+        if stale {
+            return refuse(self, "the unit's state is out of date");
+        }
         match controls::plan(key, payload, &self.snap) {
             Err(e) => refuse(self, &e),
             Ok(plan) => {
@@ -835,6 +843,22 @@ mod tests {
         let mut f = fixture("inv");
         f.payload[off] = val;
         f
+    }
+
+    #[test]
+    fn a_write_is_refused_when_the_state_it_is_checked_against_is_old() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        let late = t + BLOCK_FRESH + Duration::from_millis(1);
+        // The link is alive, but only the inverter module is still reporting.
+        e.on_frame(&fixture("inv"), late);
+        for (key, value) in [("ac_out", "OFF"), ("power_off", "PRESS")] {
+            assert!(e.command(key, value, late, "test").is_none(), "{key}");
+            assert!(e.last_write().contains("out of date"), "{}", e.last_write());
+        }
+        assert_eq!(e.pending_writes(), 0);
+        feed_all(&mut e, late);
+        assert!(e.command("ac_out", "OFF", late, "test").is_some());
     }
 
     #[test]

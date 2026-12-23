@@ -63,7 +63,8 @@ Each change is range-checked, sent, then confirmed by the unit's own next
 report. The result is in the log and in the **Last write** sensor. If the unit
 does not report the new value in `write_timeout_s`, the log says `MISMATCH`.
 One write at a time: a change sent while the previous one is still waiting
-for the unit is refused. **AC output off cuts power to whatever is plugged
+for the unit is refused, and so is any change while one of the unit's parts
+has not reported for 15 seconds. **AC output off cuts power to whatever is plugged
 into the AC sockets. Power off switches the whole unit off** (every output);
 it counts as confirmed only when the unit closes the link after the command was
 sent. If the Wi-Fi fails or the unit just goes silent, **Last write** says not
