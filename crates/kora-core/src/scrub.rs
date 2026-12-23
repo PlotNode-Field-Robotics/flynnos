@@ -83,8 +83,9 @@
 //!    `pass` keeps a counter or a status word (`pass=12`, `first pass: ok`)
 //!    (FT-1560);
 //! 7. e-mail addresses (and, after rule 11, any front of a local part left
-//!    over, also what `~`, `!` or `=` joins to it: no part of a long or odd
-//!    one shows, a key name in front (`to=`) stays, FT-1445);
+//!    over: no part of a long one shows; a random-looking run holding what
+//!    no address has (`$`, `!`, `=`, ...) goes whole, a key name in front
+//!    (`to=`) stays, FT-1445);
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
 //!    addresses (also with leading zeros, `010.000.002.001`), each replaced
@@ -349,7 +350,7 @@ struct Patterns {
     email: Regex,
     email_front: Regex,
     email_long: Regex,
-    email_joined: Regex,
+    address_run: Regex,
     key_prefix: Regex,
     odd_userinfo: Regex,
     home: Regex,
@@ -471,7 +472,7 @@ fn patterns() -> &'static Patterns {
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
             // `-u name:`, `-uname:`, `--user=name:`: up to the password.
             login_flag: r(
-                r#"(^|[\s(\[{,;"'`])(-[sSkfLvi]{0,6}u|--user|--proxy-user)([ \t]*=[ \t]*|[ \t]*)((?:\\*["'])?)(?:"[^"\n]{0,128}"|'[^'\n]{0,128}'|[^\s:"'=\-/][^\s:"']{0,127}):"#,
+                r#"(^|[\s(\[{,;"'`=|])(-[A-Za-z0-9#]{0,12}[uU]|--user|--proxy-user)((?:\\*["'])?[ \t]*,[ \t]*|[ \t]*=[ \t]*|[ \t]*)((?:\\*["'])?)(?:"[^"\n]{0,128}"|'[^'\n]{0,128}'|(?:[^\s:"'=\-/,][^\s:"',]{0,127})?):"#,
             ),
             // What follows a secret key's bare value when that value is
             // itself a key (`secret=api_key="x"`: the value `api_key=` ends
@@ -530,12 +531,12 @@ fn patterns() -> &'static Patterns {
             email_long: r(
                 r"((?:[A-Za-z0-9._%+\-]|<secret>)+)(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
             ),
-            // What `~`, `!` or `=` joins to the front of an address.
-            email_joined: r(
-                r"((?:[A-Za-z0-9._%+\-~!=]|<secret>)*[~!=])(<email>|<secret>@|@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)",
+            // Everything written against `@host.domain`, whatever it holds.
+            address_run: r(
+                r#"((?:<secret>|[^\s"'`<>@:/\\])+)(@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}\b)"#,
             ),
-            // `to=`, `--from=`, `user.email2=`: a name, not part of a token.
-            key_prefix: r(r"\A-{0,2}(?:[A-Za-z_][A-Za-z_.\-]{0,31}[0-9]{0,3}|[A-Z][A-Z0-9]{0,31}(?:_[A-Z0-9]{1,32}){1,6})=\z"),
+            // `to=`, `--from=`: a name in front of a value.
+            key_prefix: r(r"\A-{0,2}[A-Za-z_][A-Za-z0-9_.\-]{0,63}="),
             // `scheme://<userinfo>@host.domain`, whatever the user part
             // holds; judged in code (only what the e-mail rule cannot take
             // whole).
@@ -1632,6 +1633,35 @@ impl Scrubber {
         let again = forget_seen(&mut s, &mut seen);
         red.add("key_value", again);
 
+        // A token with characters no address has, in front of `@host` with no
+        // `scheme://`: judged as one, before the e-mail rule takes its end.
+        let mut n = 0u32;
+        s = p
+            .address_run
+            .replace_all(&s, |c: &Captures| {
+                let (run, host) = (&c[1], &c[2]);
+                let name = p.key_prefix.find(run).map_or("", |m| m.as_str());
+                // A random run in front of `=` is no key name.
+                let name = if name.split(['_', '.', '-', '=']).any(random_run) {
+                    ""
+                } else {
+                    name
+                };
+                let value = &run[name.len()..];
+                let plain = value.replace("<secret>", "");
+                let odd = plain
+                    .bytes()
+                    .any(|b| !b.is_ascii_alphanumeric() && !b"._%+-".contains(&b));
+                let core: String = plain.chars().filter(char::is_ascii_alphanumeric).collect();
+                if !odd || !(random_run(&core) || value.contains("<secret>")) {
+                    return c[0].to_string();
+                }
+                n += 1;
+                format!("{name}<secret>{host}")
+            })
+            .into_owned();
+        red.add("high_entropy", n);
+
         // 7. e-mail addresses.
         s = replace_count(&p.email, &s, "<email>", "email", &mut red);
 
@@ -1783,24 +1813,7 @@ impl Scrubber {
                 format!("<secret>{}", &c[2])
             })
             .into_owned();
-        let mut joined = 0u32;
-        s = p
-            .email_joined
-            .replace_all(&s, |c: &Captures| {
-                let (front, end) = (&c[1], &c[2]);
-                let shown = front.replace("<secret>", "");
-                if !shown.bytes().any(|b| b.is_ascii_alphanumeric()) || p.key_prefix.is_match(front)
-                {
-                    return c[0].to_string();
-                }
-                joined += 1;
-                match end.strip_prefix('@') {
-                    Some(_) => format!("<secret>{end}"),
-                    None => end.to_string(),
-                }
-            })
-            .into_owned();
-        red.add("high_entropy", fronts + long + joined);
+        red.add("high_entropy", fronts + long);
 
         // Half a token at the end of a caller's line: the rest may follow on
         // the next line, so an end that reads as the start of a secret goes
@@ -2511,6 +2524,24 @@ const SHORT_PASSWORDS: &[&str] = &[
     "wifipsk",
 ];
 
+/// Is the key in front of `val` the user of `-u "name:"`, with `val` opening
+/// at the quote that closes it?
+fn closes_login_user(before: &str, val: &str) -> bool {
+    let Some(q) = before
+        .chars()
+        .next_back()
+        .filter(|c| matches!(c, '"' | '\''))
+    else {
+        return false;
+    };
+    let mut rest = val.chars();
+    if rest.next() != Some(q) || !rest.next().is_none_or(|c| c.is_whitespace() || c == ',') {
+        return false;
+    }
+    let flag = before.trim_end_matches([' ', '\t', '=', ',', '"', '\'']);
+    flag.ends_with("-u") || flag.ends_with("--user")
+}
+
 /// The device's key/value rule: the value of a key whose name says it is a
 /// secret goes, the key stays.
 fn cut_keys(
@@ -2551,6 +2582,11 @@ fn cut_keys(
                 );
             }
             return Scan::Resume(val.start());
+        }
+        // `-u "apikey:" -H x`: the quote after the colon closes the
+        // login's user, and what follows is no value of it.
+        if sep.as_str() == ":" && closes_login_user(&s[..key.start()], val.as_str()) {
+            return Scan::Resume(val.start() + 1);
         }
         // `--token-value=x`: a long flag is judged like a flag.
         let flag_key = s[..key.start()].ends_with("--");
@@ -2688,67 +2724,145 @@ fn container_command(before: &str) -> bool {
         .any(|k| name.eq_ignore_ascii_case(k))
 }
 
-/// Where `-u` and `--user` name a login: for each command of a line that runs
-/// `curl` or `wget` or a registry login (`docker login`), the bytes from that
-/// word to the command's end. A separator inside quotes (`'a&b'`) does not
-/// end a command. One walk over the line.
-fn login_spans(s: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let (mut from, mut engine, mut word) = (None, false, 0);
-    let mut quote = None;
-    let mut before = ' ';
-    for (i, c) in s.char_indices().chain([(s.len(), '\n')]) {
-        let separator = c == '\n' || (quote.is_none() && "|&;(".contains(c));
-        if separator || c.is_whitespace() {
-            // `'curl`, `/usr/bin/wget`, the image `curlimages/curl:8` all
-            // count.
-            let w = s[word..i].trim_matches(['"', '\'', '`', '$', '\\', '(', ';']);
-            let w = w.rsplit('/').next().unwrap_or("");
-            let w = w.split(':').next().unwrap_or("").to_ascii_lowercase();
-            engine |= matches!(w.as_str(), "docker" | "podman" | "nerdctl" | "buildah");
-            if matches!(w.as_str(), "curl" | "wget") || (engine && w == "login") {
-                from = from.or(Some(i));
-            }
-            word = i + c.len_utf8();
-        }
-        if separator {
-            spans.extend(from.take().map(|from| (from, i)));
-            (engine, quote) = (false, None);
-        } else if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none()
-            && (c == '"' || c == '\'')
-            && (before.is_whitespace() || before == '=')
-        {
-            // Not the apostrophe of `can't`.
-            quote = Some(c);
-        }
-        before = c;
+/// Commands whose `-u` and `--user` name a user and a group, or no login at
+/// all: after a separator, one of them ends the login in front of it.
+const NOT_LOGIN: &[&str] = &[
+    "buildah", "chown", "chroot", "date", "docker", "install", "kubectl", "nerdctl", "podman",
+    "ps", "rsync", "runuser", "sort", "su", "sudo",
+];
+
+/// What joins a command word to the text around it: quotes, a key (`cmd=`,
+/// `msg="`), brackets and the commas of a JSON or argv list.
+const WORD_GLUE: &[char] = &[
+    '"', '\'', '`', '=', ':', ',', '[', ']', '{', '}', '(', ')', '<', '>', '$', '|', '&', ';', '\\',
+];
+
+/// A word's command name: no path, no `.exe`, in lower case.
+fn command_name(word: &str) -> String {
+    let w = word.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    match w.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => w,
     }
-    spans
+}
+
+/// Where `-u` and `--user` name a login, as changes along the text: from each
+/// position on there is none, or the command is a registry login
+/// (`Some(false)`) or `curl` / `wget` (`Some(true)`). One walk over the words.
+///
+/// Quotes are not followed, so that no quote, escape or `&` in an earlier
+/// argument can end a login: it goes on to the end of the line, unless a
+/// separator (`&&`, `||`, `|`, `;`, `&` on its own, or at the end of a word)
+/// is followed by a command of [`NOT_LOGIN`], which starts afresh. So does
+/// such a command inside `$(...)`, up to its `)`.
+fn login_changes(s: &str) -> Vec<(usize, Option<bool>)> {
+    let mut changes = Vec::new();
+    let mut start = 0;
+    for line in s.split_inclusive('\n') {
+        let (mut login, mut engine, mut separated) = (None, false, false);
+        let mut outer = Vec::new();
+        changes.push((start, login));
+        for word in line.split_whitespace() {
+            let at = start + (word.as_ptr() as usize - line.as_ptr() as usize);
+            let bare = word.trim_matches(['"', '\'', '`', '\\']);
+            let inner = bare.rsplit("$(").next().unwrap_or("");
+            let substitution = inner.len() < bare.len();
+            if substitution {
+                outer.push(login);
+            }
+            if (separated || substitution)
+                && NOT_LOGIN.contains(&command_name(inner.trim_end_matches([')', ';'])).as_str())
+            {
+                (login, engine) = (None, false);
+                changes.push((at, login));
+            }
+            let mut from = at;
+            for token in word.split_inclusive(WORD_GLUE) {
+                let name = command_name(token.trim_end_matches(WORD_GLUE));
+                engine |= matches!(name.as_str(), "docker" | "podman" | "nerdctl" | "buildah");
+                let curl = matches!(name.as_str(), "curl" | "wget");
+                if curl || (engine && name == "login") {
+                    login = Some(curl || login == Some(true));
+                    changes.push((from + token.trim_end_matches(WORD_GLUE).len(), login));
+                }
+                from += token.len();
+            }
+            if bare.ends_with(')')
+                && let Some(before) = outer.pop()
+            {
+                login = before;
+                changes.push((at + word.len(), login));
+            }
+            separated = matches!(word, "&" | "|")
+                || word.ends_with(';')
+                || word.ends_with("&&")
+                || word.ends_with("||");
+            engine &= !separated;
+        }
+        start += line.len();
+    }
+    changes
 }
 
 /// Where the password of a login that starts at `at` ends. `lead` is the
-/// quote the whole `user:password` opened with, or nothing.
+/// quote the whole `user:password` opened with (`"`, `'`, `\"`), or nothing.
 fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
     let line = s[at..].split('\n').next().unwrap_or("");
-    if let Some(q) = line.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        // `name:'pass word'`
-        return at + closing_quote(line, q).map_or(line.len(), |i| i + 1);
-    }
-    if !lead.is_empty() {
-        return at + line.find(lead).unwrap_or(line.len());
-    }
-    let ends = |rest: &str| {
-        rest.chars()
-            .next()
-            .is_none_or(|c| c.is_whitespace() || ";)|&,]}".contains(c))
+    let b = line.as_bytes();
+    // May a string end in front of `i`?
+    let boundary = |i: usize| {
+        b.get(i)
+            .is_none_or(|c| c.is_ascii_whitespace() || b",;:)]}|&<>".contains(c))
     };
-    // Up to white space, or a quote that closes what holds the pair; a
-    // password may itself hold `;`, `&` or `)`.
-    for (i, c) in line.char_indices() {
-        if c.is_whitespace() || (matches!(c, '"' | '\'') && ends(&line[i + 1..])) {
-            return at + line[..i].trim_end_matches('\\').len();
+    // The quote that closes one opened with `deep` backslashes, at or after
+    // `from`: where its own backslashes start, and the byte after it. Quotes
+    // behind more backslashes are part of the value.
+    let close = |from: usize, q: u8, deep: usize| {
+        let mut slashes = 0;
+        for (i, &c) in b.iter().enumerate().skip(from) {
+            if c == q
+                && if deep == 0 {
+                    q == b'\'' || slashes % 2 == 0
+                } else {
+                    slashes <= deep
+                }
+            {
+                return Some((i - if deep == 0 { 0 } else { slashes }, i + 1));
+            }
+            slashes = if c == b'\\' { slashes + 1 } else { 0 };
+        }
+        None
+    };
+    let mut i = 0;
+    if let Some(&q) = lead.as_bytes().last() {
+        let Some((end, after)) = close(0, q, lead.len() - 1) else {
+            return at + line.len();
+        };
+        if boundary(after) {
+            return at + end;
+        }
+        // `"a"b`: the word goes on.
+        i = after;
+    }
+    // A shell word: up to white space, or a quote that closes what holds the
+    // pair; quoted parts and escaped characters belong to it.
+    while i < b.len() {
+        match b[i] {
+            c if c.is_ascii_whitespace() => return at + i,
+            b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\'')) && boundary(i + 2) => {
+                return at + i;
+            }
+            b'\\' => i += 2,
+            q @ (b'"' | b'\'') => {
+                if (i > 0 || !lead.is_empty()) && boundary(i + 1) {
+                    return at + i;
+                }
+                let Some((_, after)) = close(i + 1, q, 0) else {
+                    return at + line.len();
+                };
+                i = after;
+            }
+            _ => i += 1,
         }
     }
     at + line.len()
@@ -2761,16 +2875,21 @@ fn cut_logins(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Str
     if !p.login_flag.is_match(s) {
         return s.to_string();
     }
-    let spans = login_spans(s);
+    let changes = login_changes(s);
     scan(&p.login_flag, s, |c| {
         let (Some(m), Some(flag), Some(gap), Some(lead)) = (c.get(0), c.get(2), c.get(3), c.get(4))
         else {
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
-        let next = spans.partition_point(|(_, end)| *end <= flag.start());
-        let login = spans
-            .get(next)
-            .is_some_and(|(from, _)| *from <= flag.start());
+        // Combined short flags (`-sIu`, `-4u`, `-U`) are curl's; a registry
+        // login has `-u`.
+        let login = changes
+            .partition_point(|(from, _)| *from <= flag.start())
+            .checked_sub(1)
+            .and_then(|i| changes[i].1)
+            .is_some_and(|curl| {
+                curl || (flag.as_str() == "--user" || flag.as_str().starts_with("-u"))
+            });
         // `--username:` is another flag, not `--user` with a glued value.
         let long = flag.as_str().starts_with("--") && gap.as_str().is_empty();
         if !login || long {
@@ -3131,6 +3250,11 @@ fn name_parts(name: &str) -> Vec<String> {
         }
     }
     parts
+}
+
+/// Do 12 or more letters and digits read as random rather than as words?
+fn random_run(run: &str) -> bool {
+    run.len() >= 12 && !run.bytes().all(|b| b.is_ascii_digit()) && wordiness(run) < 0.25
 }
 
 /// Does a key name say its value is a secret? Judged on its last part (or

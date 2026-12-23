@@ -223,3 +223,146 @@ fn update_and_drive_messages_stay() {
         assert_eq!(clean(line), line);
     }
 }
+
+/// Hostile shapes of a login: none of the marked parts may show.
+#[test]
+fn hostile_logins_show_no_password() {
+    let cases: &[(&str, &[&str])] = &[
+        // An escaped quote inside the quoted pair.
+        (
+            r#"curl -u "admin:Pa55\"word123" https://h.example/x"#,
+            &["Pa55", "word123"],
+        ),
+        (
+            r#"curl --user "admin:ab\"cdEF9!tail" https://h.example/x"#,
+            &["cdEF9", "tail"],
+        ),
+        (r#"curl -u admin:Pa55\"word123 h"#, &["Pa55", "word123"]),
+        (r#"curl -u 'admin:Pa55'\''word123' h"#, &["Pa55", "word123"]),
+        (r#"curl -u "admin:"qzvpw h"#, &["qzvpw"]),
+        (r#"curl -u admin:ab"c d"ef h"#, &["c d", "ef h"]),
+        // The command glued to a key or a bracket.
+        (r#"msg="curl -u admin:qzv http://h""#, &["qzv"]),
+        (r#"msg="docker login -u admin:qzv failed""#, &["qzv"]),
+        ("cmd=curl -u admin:qzv", &["qzv"]),
+        (r#"{"cmd":"curl -u admin:qzv http://h"}"#, &["qzv"]),
+        (r#"["CMD-SHELL","curl -u admin:qzv http://h"]"#, &["qzv"]),
+        ("argv=[curl -u admin:qzv]", &["qzv"]),
+        (r#"["curl","-u","admin:qzv"]"#, &["qzv"]),
+        (r#"["curl", "-u", "admin:qzv", "http://h"]"#, &["qzv"]),
+        (r#"['curl', '-u', 'admin:qzv']"#, &["qzv"]),
+        (r#"argv=[curl, -u, admin:qzv]"#, &["qzv"]),
+        (
+            r#"{\"cmd\":\"curl -u \\\"admin:q\\\\\\\"zv9\\\" h\"}"#,
+            &["zv9"],
+        ),
+        (r#"{"argv":["docker","login","-u","admin:qzv"]}"#, &["qzv"]),
+        // `.exe` and paths.
+        ("curl.exe -u admin:qzv h", &["qzv"]),
+        ("docker.exe login -u admin:qzv", &["qzv"]),
+        (r"C:\tools\curl.exe -u admin:qzv h", &["qzv"]),
+        ("/usr/local/bin/WGET --user=admin:qzv h", &["qzv"]),
+        // Combined short flags.
+        ("curl -sIu admin:qzv h", &["qzv"]),
+        ("curl -4u admin:qzv h", &["qzv"]),
+        ("curl -gu admin:qzv h", &["qzv"]),
+        ("curl -Nu admin:qzv h", &["qzv"]),
+        ("curl -kfsSLuadmin:qzv h", &["qzv"]),
+        ("curl -U proxy:qzv h", &["qzv"]),
+        // No user.
+        ("curl -u :qzvtok h", &["qzvtok"]),
+        ("curl --user :qzvtok h", &["qzvtok"]),
+        ("curl -u:qzvtok h", &["qzvtok"]),
+        ("curl --user=:qzvtok h", &["qzvtok"]),
+        // Separators and quotes in earlier arguments.
+        ("curl https://h/x?a=1&b=2 -u admin:qzv", &["qzv"]),
+        ("curl https://h/x;v=2 -u admin:qzv", &["qzv"]),
+        ("curl https://h/(a) -u admin:qzv", &["qzv"]),
+        (r#"curl -H "Cookie: a=1; b=2" -u admin:qzv h"#, &["qzv"]),
+        (r#"curl -d "a && b" -u admin:qzv h"#, &["qzv"]),
+        (r#"curl -d "say \"hi" -u admin:qzv h"#, &["qzv"]),
+        (r#"curl -H "t: $(date -u +%H:%M)" -u admin:qzv h"#, &["qzv"]),
+        (r#"curl $(cat url) -u admin:qzv"#, &["qzv"]),
+        (r#"sh -c "date; curl -u admin:qzv h""#, &["qzv"]),
+        ("true && sudo curl -u admin:qzv h", &["qzv"]),
+        ("x=$(curl -su admin:qzv h)", &["qzv"]),
+        ("curl h |& tee log; curl -u admin:qzv h", &["qzv"]),
+        // A password with what ends things elsewhere.
+        ("curl -u admin:q;z&v|w) h", &["q;z", "v|w"]),
+        ("curl -u CORP\\admin:qzv h", &["qzv"]),
+        ("curl -u \"admin:qzv,w]x\" h", &["qzv", "w]x"]),
+    ];
+    for (line, parts) in cases {
+        for out in [clean(line), cut_password_values(line)] {
+            for part in *parts {
+                assert!(!out.contains(part), "{line} -> {out}");
+            }
+        }
+    }
+}
+
+/// And what stays as it was written.
+#[test]
+fn hostile_keep_shapes_stay() {
+    for line in [
+        "docker run -u app:AppGroup img",
+        r#"["docker","run","-u","app:AppGroup","img"]"#,
+        "/usr/bin/docker exec -u root:root web ls",
+        r#"sh -c "curl -s http://h && docker run -u app:AppGroup img""#,
+        "curl -s http://h; docker run -u app:AppGroup img",
+        "curl -s http://h || sudo -u app:staff ls",
+        "sh -c 'wget -q h; date -u +%H:%M'",
+        "wget -q h && date -u +%H:%M",
+        "curl -s h | sort -u",
+        r#"curl -H "t: $(date -u +%H:%M)" h"#,
+        "x=$(date -u +%H:%M)",
+        "curl h\ndocker run -u app:AppGroup img",
+        r#"curl -u "apikey:" -H "X-Thing: 1" h"#,
+        r#"["curl","-u","apikey:","-H","X-Thing: 1"]"#,
+        r#"curl --user-agent "x:y" h"#,
+        "curl --username:abc",
+        "date -u +%H:%M",
+        "chown -R app:AppGroup /srv/data",
+        "curl -u admin h",
+    ] {
+        assert_eq!(clean(line), line);
+    }
+}
+
+#[test]
+fn a_random_run_before_a_host_shows_no_front() {
+    let head = ["zq7vk2mt", "4xpw"].concat();
+    let tail = ["gcyd", "ls8h"].concat();
+    for c in [
+        "$", "&", "*", ",", ";", "(", "#", "?", "^", "|", "{", "~", "!", "=",
+    ] {
+        let line = format!("login {head}{c}{tail}@host.example ok");
+        let out = clean(&line);
+        assert!(!out.contains(&head), "{line} -> {out}");
+        assert!(!out.contains(&tail), "{line} -> {out}");
+    }
+    let vowelless = ["zqvkmtxp", "wrbngcyd"].concat();
+    for line in [
+        format!("{vowelless}=@host.example"),
+        format!("to={head}{tail}!@host.example"),
+    ] {
+        let out = clean(&line);
+        assert!(
+            !out.contains(&vowelless) && !out.contains(&head),
+            "{line} -> {out}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_text_before_an_address_stays() {
+    for (line, want) in [
+        ("(bob@example.com)", "(<email>)"),
+        ("a,b@example.com", "a,<email>"),
+        ("x!=bob@example.com", "x!=<email>"),
+        ("(JohnSmith2024@example.com", "(<email>"),
+        ("alice,mwright@example.com", "alice,<email>"),
+    ] {
+        assert_eq!(clean(line), want, "{line}");
+    }
+}
