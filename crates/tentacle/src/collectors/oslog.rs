@@ -5,7 +5,7 @@
 //! (`dist/macos/org.flynnos.tentacle-oslog.plist`) runs only Apple's own
 //! `/usr/bin/log` ([`argv`], with the fixed [`PREDICATE`]) and appends its
 //! stdout to a file in a **root-owned** folder (`/var/db/tentacle-oslog`,
-//! root:wheel 0755; the file root 0644). The Tentacle's user can read the
+//! root:_tentacle 0750; the file 0640). The Tentacle's user can read the
 //! file but can neither replace it nor put a link in its place, so root
 //! never writes anywhere `_tentacle` chooses. No FlynnOS code runs as root.
 //!
@@ -13,8 +13,11 @@
 //! `/etc/newsyslog.d/` entry installed with the job): past its size it
 //! renames the file to `<path>.0`, makes a new empty one and stops the old
 //! `log` through its pid file; launchd starts a new `log`, which appends to
-//! the new file. The job's `SoftResourceLimits.FileSize` ([`DEFAULT_CAP`])
-//! is only a backstop for when newsyslog has not run yet.
+//! the new file. macOS runs newsyslog only about once an hour, so the job
+//! also runs it on the file each time it starts (FT-1852), and its
+//! `SoftResourceLimits.FileSize` ([`DEFAULT_CAP`]) makes a flood start it
+//! again: a full file stops `log`, the next start rotates it, and lines are
+//! read again within a minute. Lost: what was logged in between.
 //!
 //! **How the file is read ([`Tailer`]).** The Tentacle never writes,
 //! renames or deletes it. It keeps an offset and the file's inode (saved in
@@ -24,7 +27,9 @@
 //! open handle; once the path names a different file and has done so for
 //! [`SETTLE`] (so the old `log` has been stopped), it reads its old file to
 //! the end and moves to the new one at offset 0. After a restart, a cursor
-//! whose inode is now `<path>.0` resumes there first.
+//! whose inode is now `<path>.0` resumes there first. When the file was
+//! rotated twice before its end was reached, `<path>.0` is a newer file that
+//! was never read: it is read before the current one.
 //!
 //! Every file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the
 //! open descriptor itself (no window between check and use): a regular
@@ -59,8 +64,9 @@ pub const CHUNK: usize = 256 * 1024;
 /// Where the root job writes by default (a root-owned folder).
 pub const DEFAULT_PATH: &str = "/var/db/tentacle-oslog/oslog.ndjson";
 
-/// The root job's file size limit, a backstop: newsyslog rotates the file
-/// well before it.
+/// The root job's file size limit: newsyslog rotates the file well before
+/// it, except in a flood between two of its hourly runs. Then `log` stops
+/// here and the job's next start rotates the file.
 pub const DEFAULT_CAP: u64 = 64 * 1024 * 1024;
 
 /// What newsyslog renames the file to (`count` 1: one old file).
@@ -76,9 +82,20 @@ pub const SETTLE: Duration = Duration::from_secs(2);
 /// (sleep, wake, shutdown cause), software update failures and
 /// authentication failures. Not "all errors", which is thousands a
 /// minute.
+///
+/// Three kernel lines that filled the file within minutes are left out at
+/// the source (FT-1852), each by its whole shape and only at `Error`: the
+/// `SID ... fClientTask ... not found` line (whatever `log` puts for the
+/// task), the QUIC flow statistics line and the Skywalk `ifflags` line.
 pub const PREDICATE: &str = concat!(
     "(process == \"kernel\" AND (messageType == fault OR messageType == error",
-    " OR eventMessage CONTAINS[c] \"panic\"))",
+    " OR eventMessage CONTAINS[c] \"panic\")",
+    " AND NOT (messageType == error AND (",
+    "eventMessage LIKE \"SID: 0x* task: <*> buffer: 0x* buffer->fClientTask = 0x* not found\"",
+    " OR eventMessage LIKE \"necp_request_quic_netstats: req quic stats,",
+    " necp_client flow_registration flow_stats missing for pid *\"",
+    " OR eventMessage LIKE \"progress_indicators_for_interface - nstat get ifflags",
+    " and progressdigest resulted in Skywalk error, ifflags=*\")))",
     " OR (subsystem == \"com.apple.apfs\" AND (messageType == error OR messageType == fault))",
     " OR (eventMessage CONTAINS[c] \"I/O error\")",
     " OR (process == \"launchd\" AND (eventMessage CONTAINS[c] \"crashed\"",
@@ -138,7 +155,9 @@ fn rule(name: &str, identifier: &str, message: &str, upto: Severity, shape: Shap
 ///   in [`SYSTEM_PATHS`], with or without the kernel's "N duplicate
 ///   report(s) for" prefix. The summary names the processes;
 /// - four kernel lines that repeat all day (network statistics, QUIC flow
-///   statistics, `host_statistics64` size, an `SID` task line);
+///   statistics, `host_statistics64` size, an `SID` task line). [`PREDICATE`]
+///   now keeps all but the size line out of the file; their rules still
+///   count what an older job writes;
 /// - `sshd`'s "send failed: Invalid argument" from the name resolver, which
 ///   comes with every login.
 ///
@@ -594,9 +613,22 @@ impl Tailer {
         }
     }
 
+    /// Is `<path>.0` a file we never read: not `done` (the one read last),
+    /// and written no earlier than `since`? So it was rotated after `done`.
+    fn unread_rotated(&self, done: u64, since: Option<std::time::SystemTime>) -> bool {
+        let Ok(m) = self.rotated.symlink_metadata() else {
+            return false;
+        };
+        ino_at(&self.rotated) != Some(done)
+            && ino_at(&self.path) != Some(done)
+            && since.is_some_and(|s| m.modified().is_ok_and(|t| t >= s))
+    }
+
     /// Open the file to read: the rotated `<path>.0` when the saved
     /// position is in it (we stopped before reaching its end), else the
     /// file itself, at the saved offset when the saved inode is the same.
+    /// When the saved file is gone (rotated twice), a newer `<path>.0`
+    /// comes first.
     fn open(&mut self) -> std::io::Result<bool> {
         // What was read may be ahead of what is saved.
         let saved = self.handed.or_else(|| self.load_cursor());
@@ -619,7 +651,17 @@ impl Tailer {
             });
             return Ok(true);
         }
-        match open_checked(&self.path)? {
+        // When the position was saved: `.0` written since then is unread.
+        let saved_at = self
+            .cursor
+            .as_ref()
+            .and_then(|c| c.metadata().ok())
+            .and_then(|m| m.modified().ok());
+        let first = match saved {
+            Some((s_ino, _)) if self.unread_rotated(s_ino, saved_at) => &self.rotated,
+            _ => &self.path,
+        };
+        match open_checked(first)? {
             Some((f, ino)) => {
                 let len = f.metadata()?.len();
                 self.cur = Some(Current {
@@ -699,13 +741,20 @@ impl Tailer {
                     if m == CHUNK {
                         out.more = true;
                     } else {
+                        let done = c.ino;
+                        let since = c.file.metadata()?.modified().ok();
                         self.split(&buf, &mut out);
                         // A cut last line of a finished file never ends.
                         out.skipped += self.carry.len() as u64;
                         self.carry.clear();
                         self.cur = None;
-                        // Open the new file now, so commit() saves it.
-                        if let Some((f, ino)) = open_checked(&self.path)? {
+                        // Open the next file now, so commit() saves it.
+                        let next = if self.unread_rotated(done, since) {
+                            &self.rotated
+                        } else {
+                            &self.path
+                        };
+                        if let Some((f, ino)) = open_checked(next)? {
                             self.cur = Some(Current {
                                 file: f,
                                 ino,

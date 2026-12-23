@@ -48,7 +48,7 @@ for label in org.flynnos.tentacle org.flynnos.tentacle-oslog; do
   fi
   rm -f "$DAEMONS/$label.plist"
 done
-rm -f "$LIBEXEC/tentacle" "$LIBEXEC/tentacle.new"
+rm -f "$LIBEXEC/tentacle" "$LIBEXEC/tentacle.new" "$LIBEXEC/tentacle-oslog.prev.plist"
 rmdir "$LIBEXEC" 2> /dev/null || true
 rm -f /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf /var/db/tentacle-oslog/oslog.pid
 

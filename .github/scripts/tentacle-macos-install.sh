@@ -18,9 +18,10 @@
 #  4. newsyslog's rotation (forced): .0 holds the old lines, a new file is
 #     made with the right owner and mode, `log` is restarted into it, and
 #     the Tentacle follows by inode (its cursor names the new file);
-#  5. the file size backstop: a copy of the job with a 64 KiB limit dies
-#     with SIGXFSZ, launchd starts a new one, the file stays under the limit;
+#  5. a full file: a copy of the job with a 64 KiB limit dies with SIGXFSZ,
+#     the next start rotates the file and a new line arrives within 60 s;
 #  6. a second install keeps the key and leaves the unchanged log job alone;
+#     a changed log job is installed and reloaded;
 #  7. uninstall.sh --purge removes everything.
 # Every wait has a wall-clock deadline. Synthetic data only.
 set -euo pipefail
@@ -210,18 +211,26 @@ wait_for 60 "the Tentacle's cursor on the new file" \
 echo "- newsyslog rotation: .0 kept, a new root:_tentacle 0640 file, log restarted, the Tentacle followed by inode" >> "$summary"
 echo "4. newsyslog rotated, log restarted into the new file, the Tentacle followed (inode $new_ino)"
 
-# ---- 5. the file size backstop (SIGXFSZ) ----
+# ---- 5. a full file (SIGXFSZ) is rotated by the next start (FT-1852) ----
+# A copy of the job with its own folder: the same start line, a 64 KiB limit
+# and newsyslog past 32 KiB.
 LIMIT=65536
 sudo mkdir -p "$TEST_DIR"
+printf '%s\troot:wheel\t640\t1\t32\t*\tB\t%s\t15\n' "$TEST_DIR/o.ndjson" "$TEST_DIR/pid" > "$w/n.conf"
+sudo install -o root -g wheel -m 0644 "$w/n.conf" "$TEST_DIR/n.conf"
 sudo cp "/Library/LaunchDaemons/$OSLOG.plist" "$w/test.plist"
 sudo chown "$(id -u)" "$w/test.plist"
+cmd=$(plutil -extract ProgramArguments.2 raw "$w/test.plist")
+cmd=${cmd//\/etc\/newsyslog.d\/org.flynnos.tentacle-oslog.conf/$TEST_DIR\/n.conf}
+cmd=${cmd//\/var\/db\/tentacle-oslog\//$TEST_DIR\/}
+cmd=${cmd//oslog.ndjson/o.ndjson}
+cmd=${cmd//oslog.pid/pid}
+grep -q "newsyslog -s -f $TEST_DIR/n.conf $TEST_DIR/o.ndjson; " <<< "$cmd" \
+  || fail "the log job does not run newsyslog first: $cmd"
 plutil -replace Label -string "$TEST_JOB" "$w/test.plist"
 plutil -replace SoftResourceLimits.FileSize -integer "$LIMIT" "$w/test.plist"
 plutil -replace StandardErrorPath -string "$TEST_DIR/err" "$w/test.plist"
-plutil -replace ProgramArguments.2 -string \
-  "umask 027; exec /usr/bin/log stream --style ndjson --level default --predicate \"\$0\" >> $TEST_DIR/o.ndjson" \
-  "$w/test.plist"
-plutil -replace ThrottleInterval -integer 2 "$w/test.plist"
+plutil -replace ProgramArguments.2 -string "$cmd" "$w/test.plist"
 sudo install -o root -g wheel -m 0644 "$w/test.plist" "/Library/LaunchDaemons/$TEST_JOB.plist"
 sudo launchctl bootstrap system "/Library/LaunchDaemons/$TEST_JOB.plist"
 # The job may already have started and been stopped again (it is killed at
@@ -244,15 +253,19 @@ fill() { # fill UNTIL-COMMAND...: log 2 KiB lines until the command succeeds (90
 }
 # The log job is stopped at the limit and launchd counts a new run.
 fill bash -c "[ \"\$(sudo launchctl print system/$TEST_JOB | awk '\$1 == \"runs\" { print \$3; exit }')\" -gt '$r1' ]"
-sudo launchctl print "system/$TEST_JOB" | grep -iE 'last exit|terminat|runs' || true
-grep -qiE 'file size|signal = 25|SIGXFSZ' <<< "$(sudo launchctl print "system/$TEST_JOB")" \
-  || echo "note: launchd did not name SIGXFSZ as the last exit (see above)"
+full_at=$SECONDS
+# The promise: new lines are read again within a minute of the file filling.
+FILE=$TEST_DIR/o.ndjson probe_until 60 "tentacle-ci I/O error after full $RANDOM"
+back=$((SECONDS - full_at))
+[ "$back" -le 60 ] || fail "new lines took ${back}s after the file filled"
+sudo test -f "$TEST_DIR/o.ndjson.0" || fail "the full file was not rotated"
 sz=$(size "$TEST_DIR/o.ndjson")
 [ "$sz" -le "$LIMIT" ] || fail "the file is $sz bytes, past the $LIMIT limit"
+[ "$(size "$TEST_DIR/o.ndjson.0")" -le "$LIMIT" ] || fail "the old file is past the $LIMIT limit"
 sudo launchctl bootout "system/$TEST_JOB" || true
 sudo rm -rf "/Library/LaunchDaemons/$TEST_JOB.plist" "$TEST_DIR"
-echo "- the size backstop: log exits at the limit and launchd restarts it; the file stayed at $sz bytes (limit $LIMIT)" >> "$summary"
-echo "5. the size backstop stops log (new pid); the file stayed at $sz <= $LIMIT bytes"
+echo "- a full file: log stops at the limit, the next start rotates it, a new line arrived ${back}s later" >> "$summary"
+echo "5. a full file was rotated by the next start; a new line arrived ${back}s later"
 
 # ---- 6. a second install (an upgrade) ----
 install_it | tee "$w/install2.out"
@@ -263,6 +276,23 @@ wait_for 30 "the Tentacle running after the upgrade" running "$JOB"
 sleep 15
 running "$JOB" || fail "the Tentacle stopped after the upgrade"
 echo "6. a second install keeps the key and leaves the log job alone"
+# An upgrade from the job before FT-1852 (no newsyslog in its start line):
+# the new file is installed and the job reloaded.
+sudo cp "/Library/LaunchDaemons/$OSLOG.plist" "$w/old.plist"
+sudo chown "$(id -u)" "$w/old.plist"
+old=$(plutil -extract ProgramArguments.2 raw "$w/old.plist" | sed 's|/usr/sbin/newsyslog[^;]*; ||')
+plutil -replace ProgramArguments.2 -string "$old" "$w/old.plist"
+sudo launchctl bootout "system/$OSLOG"
+wait_for 30 "the log job gone" bash -c "! sudo launchctl print system/$OSLOG"
+sudo install -o root -g wheel -m 0644 "$w/old.plist" "/Library/LaunchDaemons/$OSLOG.plist"
+sudo launchctl bootstrap system "/Library/LaunchDaemons/$OSLOG.plist"
+wait_for 30 "the old log job running" running "$OSLOG"
+install_it | tee "$w/install3.out"
+grep -q "$OSLOG: loaded" "$w/install3.out" || fail "the upgrade did not reload the changed log job"
+cmp -s "$dist/macos/$OSLOG.plist" "/Library/LaunchDaemons/$OSLOG.plist" || fail "the new log job file is not installed"
+wait_for 30 "the new log job running" running "$OSLOG"
+grep -q "/usr/sbin/newsyslog" <<< "$(sudo launchctl print "system/$OSLOG")" || fail "launchd still runs the old log job"
+echo "6b. an upgrade reloads a changed log job"
 
 # ---- 7. uninstall --purge ----
 sudo bash "$dist/macos/uninstall.sh" --purge
