@@ -4,11 +4,6 @@
 resolver = "3"
 members = ["crates/*", "tools/*"]
 
-# Smaller binaries (a 2 GB box downloads and maps them).
-[profile.release]
-strip = true
-lto = "thin"
-
 [workspace.package]
 edition = "2024"
 rust-version = "1.97"
