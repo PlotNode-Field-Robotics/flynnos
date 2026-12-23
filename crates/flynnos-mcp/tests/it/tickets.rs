@@ -121,24 +121,12 @@ fn capture_in_one_apply_call_returns_the_new_ids() {
     assert!(err);
 }
 
-/// FT-344, FT-346 and FT-371 through the tools: a comment op in a plan names
-/// the comment call in `legal_next`; an already-fixed issue is logged in one
+/// FT-344, FT-346 and FT-371 through the tools: a comment op is taken by
+/// plan (FT-1665); an already-fixed issue is logged in one
 /// plan; tag takes add and remove.
 #[test]
 fn plan_ergonomics_through_the_tools() {
     let c = core();
-    let (r, err) = call(
-        &c,
-        "plan",
-        json!({"ops":[{"op":"comment","id":"FT-4","body":"seen it"}]}),
-    );
-    assert!(err);
-    // apply with the same ops first (FT-1040), then the comment call
-    assert_eq!(r["error"]["legal_next"][0]["tool"], json!("apply"), "{r}");
-    let next = &r["error"]["legal_next"][1];
-    assert_eq!(next["tool"], json!("comment"), "{r}");
-    assert_eq!(next["args"]["id"], json!("FT-4"));
-    assert_eq!(next["args"]["body"], json!("seen it"));
     // log a fixed issue: created closed, tagged and noted in one plan
     let r = plan_apply(
         &c,

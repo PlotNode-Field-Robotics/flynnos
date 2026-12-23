@@ -224,3 +224,135 @@ fn a_repeated_riding_comment_warns_in_plan_and_apply() {
     );
     assert_eq!(r["data"]["warnings"][0]["code"], "duplicate_comment", "{r}");
 }
+
+/// FT-1654, FT-1665: inline apply takes a link by id, alone or with tags and
+/// comments; a link that names a version or a new item still needs a plan,
+/// and so does anything beside a guarded update.
+#[test]
+fn an_inline_apply_takes_links_by_id() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let x = item(&a, "k-bc-0201");
+    let y = item(&a, "k-bc-0202");
+    let z = item(&a, "k-bc-0203");
+    // links alone
+    a.ok(
+        "apply",
+        json!({"ops":[{"op":"link","from":x,"type":"relates","to":y}],
+            "idempotency_key":"k-bc-0204"}),
+    );
+    let r = a.ok(
+        "apply",
+        json!({"ops":[
+            {"op":"link","from":x,"type":"relates","to":z},
+            {"op":"tag","id":x,"tags":["qa"]},
+            {"op":"comment","id":x,"body":"linked"}],
+            "idempotency_key":"k-bc-0205"}),
+    );
+    assert_eq!(r["data"]["comments"].as_array().unwrap().len(), 1, "{r}");
+    let w = work(&a, &x).to_string();
+    assert!(w.contains(&y) && w.contains(&z), "{w}");
+    // the guards stay
+    let v = v_of(&a, &y);
+    for (n, ops) in [
+        json!([{"op":"link","from":y,"type":"relates","to":z,"expected_version":v}]),
+        json!([{"op":"link","from":"$n","type":"relates","to":z}]),
+        json!([
+            {"op":"update","id":y,"expected_version":v,"set":{"status":"doing"}},
+            {"op":"link","from":y,"type":"relates","to":z}]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (sc, err) = a.call(
+            "apply",
+            json!({"ops":ops,"idempotency_key":format!("k-bc-021{n}")}),
+        );
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "not_supported", "{sc}");
+    }
+}
+
+/// FT-1731: a for_each of comments is taken by plan, alone or beside a
+/// guarded op, one comment per value.
+#[test]
+fn a_plan_takes_a_for_each_of_comments() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let x = item(&a, "k-bc-0301");
+    let y = item(&a, "k-bc-0302");
+    let each = json!({"op":"for_each","values":[x.clone(), y.clone()],
+        "template":{"op":"comment","id":"{value}","body":"batch note {i}"}});
+    let v = v_of(&a, &x);
+    let p = a.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"update","id":x,"expected_version":v,"set":{"status":"doing"}},
+            each]}),
+    );
+    assert_eq!(p["counts"]["comment"], 2, "{p}");
+    a.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-bc-0303"}),
+    );
+    assert_eq!(work(&a, &x)["comments"]["last"]["body"], "batch note 1");
+    assert_eq!(work(&a, &y)["comments"]["last"]["body"], "batch note 2");
+    // on its own too
+    let p = a.ok("plan", json!({"ops":[each]}));
+    assert_eq!(p["counts"]["comment"], 2, "{p}");
+    // and a template the planner would refuse is still refused
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"for_each","values":[x],
+            "template":{"op":"comment","id":"{value}","body":"{valu}"}}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("unknown placeholder"), "{sc}");
+}
+
+/// The op cap counts the comments a for_each expands to.
+#[test]
+fn a_for_each_of_comments_counts_against_the_op_cap() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let x = item(&a, "k-bc-0401");
+    let each = json!({"op":"for_each","values":vec![x.clone(); 200],
+        "template":{"op":"comment","id":"{value}","body":"note {i}"}});
+    a.ok("plan", json!({"ops":[each]}));
+    for extra in [
+        json!({"op":"comment","id":x,"body":"one more"}),
+        json!({"op":"tag","id":x,"tags":["qa"]}),
+    ] {
+        let (sc, err) = a.call("plan", json!({"ops":[each, extra]}));
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+        assert_eq!(sc["error"]["problems"][0]["path"], "/ops", "{sc}");
+        assert!(sc.to_string().contains("at most 200 ops"), "{sc}");
+    }
+}
+
+/// FT-1654: a claim gates an inline link from the claimed item as it gates a
+/// tag on it.
+#[test]
+fn an_inline_link_from_another_sessions_claimed_item_is_locked() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let x = item(&a, "k-bc-0501");
+    let y = item(&a, "k-bc-0502");
+    b.ok("claim", json!({"ids":[x],"idempotency_key":"k-bc-0503"}));
+    for (n, op) in [
+        json!({"op":"tag","id":x,"tags":["qa"]}),
+        json!({"op":"link","from":x,"type":"relates","to":y}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (sc, err) = a.call(
+            "apply",
+            json!({"ops":[op],"idempotency_key":format!("k-bc-051{n}")}),
+        );
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "locked", "{sc}");
+    }
+}

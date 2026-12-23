@@ -1,26 +1,27 @@
-//! FT-1040: a plan of only comments points at apply with the same ops,
-//! and a comment beside another op rides in the plan. Synthetic data.
+//! FT-1665 (was FT-1040): a plan takes comments on their own and beside
+//! other ops. Synthetic data.
 
 use crate::common::{RecordingDoor, agent, core_of, rich_schema};
 use serde_json::json;
 
 #[test]
-fn comments_alone_go_to_apply_and_beside_ops_ride_in_the_plan() {
+fn comments_are_taken_by_plan_alone_and_beside_ops() {
     let core = core_of(rich_schema());
     let a = RecordingDoor::new(&core, agent("a"));
     let x = a.make_item("task", json!({"title":"one","status":"todo"}), "k-cp-0001");
-    let ops = json!([{"op":"comment","id":x,"body":"seen"}]);
-    let (sc, err) = a.call("plan", json!({"ops":ops}));
-    assert!(err, "{sc}");
-    let next = &sc["error"]["legal_next"];
-    assert_eq!(next[0]["tool"], "apply", "{sc}");
-    assert_eq!(next[0]["args"]["ops"], ops, "{sc}");
-    assert_eq!(next[1]["tool"], "comment", "{sc}");
-    // the advice works as given, with a new key
-    let mut args = next[0]["args"].clone();
-    args["idempotency_key"] = json!("k-cp-0002");
-    a.ok("apply", args);
-    // beside another op a comment is taken by plan
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"comment","id":x,"body":"seen"}]}),
+    );
+    assert_eq!(p["counts"]["comment"], 1, "{p}");
+    let r = a.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-cp-0002"}),
+    );
+    assert_eq!(r["data"]["comments"].as_array().unwrap().len(), 1, "{r}");
+    // comments cannot be undone, so no undo is offered
+    assert!(r["data"].get("undo").is_none(), "{r}");
+    // beside another op a comment is taken by plan too
     a.ok(
         "plan",
         json!({"ops":[
