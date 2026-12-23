@@ -807,16 +807,17 @@ fn a_problem_that_keeps_coming_back_counts_up_on_one_row_and_asks_for_a_person()
         actions.contains("ticket") && !actions.contains("restart"),
         "{actions}"
     );
-    // asked once: it only counts from here
+    // the ask ended that episode: the next return is a new one
     back(&kora, &k, T0 + 8 * HOUR);
-    let after = only_row(&kora, "unit_failed");
-    assert_eq!(after["attempt"], 4);
-    assert_eq!(after["seen_count"], 5, "{after}");
-    // over (nothing for more than eight days): the count starts again
-    back(&kora, &k, T0 + 20 * DAY);
     let rows = listed(&kora, "unit_failed");
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows.iter().any(|r| r["attempt"] == 1), "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
+    assert_eq!(rows[0]["escalated"], false, "{rows:?}");
+    // and it counts up again on its own row
+    back(&kora, &k, T0 + 10 * HOUR);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 2, "{rows:?}");
 }
 
 /// The unit's line, sent on its own.
@@ -852,10 +853,10 @@ fn a_fault_that_never_stops_is_one_row_that_asks_for_a_person() {
     assert_eq!(asked["escalated"], true, "{asked}");
     assert_eq!(asked["time_ms"], T0 + 30 * MIN, "{asked}");
     drop(kora);
-    let kora = open_at(&t, T0 + HOUR);
+    let kora = open_at(&t, T0 + 31 * MIN);
     assert_eq!(first(&kora)["id"], asked["id"]);
     // two days of it: still the one row
-    for i in 12..(2 * DAY / (5 * MIN)) {
+    for i in 7..(2 * DAY / (5 * MIN)) {
         fails(&kora, &k, T0 + i * 5 * MIN);
     }
     let rows = listed(&kora, "unit_failed");
@@ -975,6 +976,104 @@ fn a_users_line_and_the_systems_do_not_share_a_count() {
     let rows = listed(&kora, "conflicting_packages");
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.iter().all(|r| r["attempt"] == 1), "{rows:?}");
+}
+
+#[test]
+fn an_ask_ends_the_episode_so_a_later_return_is_seen() {
+    let jellyfin = |at: i64| {
+        let msg = "jellyfin http check failed: connection refused";
+        Event::new("DV-4", Source::App, at, Severity::Error, msg)
+    };
+    let unit = |at: i64| unit_line("nightly-report.service", at);
+    type Line<'a> = &'a dyn Fn(i64) -> Event;
+    let cases: [(&str, Line); 2] = [("unit_failed", &unit), ("jellyfin_down", &jellyfin)];
+    for (playbook, line) in cases {
+        let t = Tmp::new("episode");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        // an hour of it: she asks
+        for i in 0..12 {
+            let at = T0 + i * 5 * MIN;
+            send(&kora, &k, "DV-4", vec![line(at)], at);
+        }
+        let before = listed(&kora, playbook);
+        assert_eq!(before[0]["escalated"], true, "{playbook}: {before:?}");
+        // fixed, closed, and back three days later
+        kora.with_real_mut(|e| e.close_stale(T0 + 3 * HOUR));
+        let at = T0 + 3 * DAY;
+        send(&kora, &k, "DV-4", vec![line(at)], at);
+        let rows = listed(&kora, playbook);
+        assert_eq!(rows.len(), before.len() + 1, "{playbook}: {rows:?}");
+        assert_eq!(rows[0]["attempt"], 1, "{playbook}: {rows:?}");
+        assert_eq!(rows[0]["escalated"], false, "{playbook}: {rows:?}");
+        // a fault that goes on for two days asks once
+        for i in 1..(2 * DAY / (5 * MIN)) {
+            let at = at + i * 5 * MIN;
+            send(&kora, &k, "DV-4", vec![line(at)], at);
+        }
+        let asked = listed(&kora, playbook)
+            .iter()
+            .filter(|r| r["escalated"] == true)
+            .count();
+        assert_eq!(asked, 2, "{playbook}");
+    }
+}
+
+#[test]
+fn a_devices_request_for_a_users_unit_does_not_raise_the_systems_row() {
+    let t = Tmp::new("devicescope");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    fails(&kora, &k, T0);
+    // the same unit name from a journal line: whose it is cannot be told
+    let mut copies = asking_copy(&unit_line("nightly-report.service", T0 + MIN));
+    for p in &mut copies {
+        p.trigger.source = Source::Journal;
+    }
+    let mut b = batch_of("DV-4", "b-user", vec![], vec![], T0 + MIN);
+    b.would_haves = copies;
+    assert_eq!(post(&kora, &k, &b, T0 + MIN).status, 200);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let asked: Vec<bool> = rows.iter().map(|r| r["escalated"] == true).collect();
+    assert_eq!(asked, [true, false], "{rows:?}");
+    // dated by the server, in Kora's words
+    assert_eq!(rows[0]["time_ms"], T0 + MIN, "{rows:?}");
+    assert!(
+        rows[0]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("a person needs to look"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_pair_stored_before_this_version_stays_one_row() {
+    let t = Tmp::new("oldpair");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let e = unit_line("nightly-report.service", T0);
+    let mut b = batch_of("DV-4", "b-pair", vec![e.clone()], vec![], T0);
+    b.would_haves = own_copy(&e);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    drop(kora);
+    // as main stored it when the device's copy asked: no note on either
+    let file = t.path().join("kora").join(REAL).join("would_haves.jsonl");
+    let lines: Vec<String> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let mut w: serde_json::Value = serde_json::from_str(l).unwrap();
+            if w["origin"] == "tentacle" {
+                w["plan"]["escalated"] = true.into();
+            }
+            w.to_string()
+        })
+        .collect();
+    std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+    let kora = open_at(&t, T0 + HOUR);
+    assert_eq!(only_row(&kora, "unit_failed")["copies"], 2);
 }
 
 #[test]
@@ -1267,4 +1366,42 @@ fn a_new_program_still_shows_after_four_and_after_a_score() {
     assert_eq!(rows.len(), 2, "{rows:?}");
     let said = rows[0]["issue"].as_str().unwrap();
     assert!(said.contains("(the newest: /usr/bin/g)"), "{said}");
+}
+
+#[test]
+fn the_shared_report_shows_the_latest_command_even_after_a_score() {
+    let t = Tmp::new("shared");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let run = |n: i64| {
+        let at = T0 + n * MIN;
+        let e = refused(&format!("name{n}"), &format!("/usr/bin/tool{n}"), at);
+        send(&kora, &k, "DV-4", vec![e], at);
+    };
+    let shared = || {
+        let mut rows = listed(&kora, "sudo_denied");
+        rows.retain(|r| r["issue"].as_str().unwrap().starts_with("Many different"));
+        rows
+    };
+    (0..8).for_each(run);
+    let rows = shared();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let said = format!("{}{}", rows[0]["issue"], rows[0]["evidence"][0]);
+    assert!(said.contains("name7 ran /usr/bin/tool7"), "{said}");
+    assert!(said.contains("COMMAND=/usr/bin/tool7"), "{said}");
+    // each scored row is followed by a new one, up to five a day
+    for n in 8..20 {
+        let id = shared()[0]["id"].as_str().unwrap().to_string();
+        kora.mark(
+            REAL,
+            &id,
+            Verdict::Noise,
+            "mine",
+            "flynn (portal)",
+            T0 + n * MIN,
+        )
+        .unwrap();
+        run(n);
+    }
+    assert_eq!(shared().len(), 5);
 }

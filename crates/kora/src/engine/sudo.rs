@@ -5,7 +5,9 @@
 //!
 //! Only lines sudo itself wrote count (the journal's `sudo` identifier).
 //! After [`MAX_USERS`] new names on a device in a day, the rest share one
-//! report that says so.
+//! report that says so, and names the latest of them and its command. Any
+//! local user can write as `sudo` (`logger -t sudo`); journald's own
+//! `_COMM` and `_UID` do not reach the server, so they cannot tell.
 //!
 //! The user and the program are read here, from the scrubbed line, into the
 //! fields the `sudo_denied` playbook asks for. The Tentacle does not set them,
@@ -27,6 +29,7 @@ const MAX_USERS: usize = 5;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// The one report of all further names. No real name has this character.
 const MANY: &str = "*";
+const UNUSUAL: &str = "a command with an unusual path";
 /// The one command that is known to be harmless, and where it writes.
 const TEE: &str = "/usr/bin/tee";
 const CA_DIR: &str = "/usr/local/share/ca-certificates/";
@@ -148,11 +151,13 @@ pub(super) fn denial(e: &Event) -> Option<Denial> {
         return None;
     }
     let command = rest.split_once("COMMAND=").map_or("", |(_, c)| c);
-    let program = command.split_whitespace().next().filter(|p| {
-        p.starts_with('/')
+    // a command whose path cannot be shown is still a command
+    let program = command.split_whitespace().next().map(|p| {
+        let plain = p.starts_with('/')
             && p.len() <= 128
             && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b));
+        if plain { p } else { UNUSUAL }
     });
     let caddy = caddy_tee(user, line);
     Some(Denial {
@@ -170,9 +175,13 @@ fn service_user(user: &str) -> bool {
 /// The report's text.
 fn words(user: &str, programs: &[String], service: bool, caddy: CaddyTee) -> String {
     if user == MANY {
-        return format!(
+        let mut s = format!(
             "Many different names (more than {MAX_USERS} in a day) were refused admin rights (sudo) here: nothing ran. That is itself worth a look."
         );
+        if let Some(latest) = programs.last() {
+            s.push_str(&format!(" The latest command refused: {latest}."));
+        }
+        return s;
     }
     let mut s = if programs.is_empty() {
         format!("{user} asked for admin rights (sudo) with no password it could give: nothing ran.")
@@ -224,13 +233,25 @@ impl Engine {
         today >= MAX_USERS
     }
 
+    /// The rows the shared report of a device has had in the last day.
+    fn shared_rows_today(&self, device: &str, now_ms: i64) -> usize {
+        let many = format!("sudo:{device}:{MANY}");
+        self.would_haves
+            .iter()
+            .filter(|w| w.plan.playbook == SUDO && now_ms.saturating_sub(w.received_ms) < DAY_MS)
+            .filter_map(|w| self.incidents.get(w.incident.as_deref()?))
+            .filter(|r| r.fingerprint == many)
+            .count()
+    }
+
     /// One refusal line: count it on the open report of its user, or make one.
     pub(super) fn sudo_denied(&mut self, e: &Event, mut d: Denial, now_ms: i64) -> Outcome {
         let mut out = Outcome::default();
-        if self.too_many_names(&e.device, &d.user, now_ms) {
+        let many = self.too_many_names(&e.device, &d.user, now_ms);
+        if many {
             d = Denial {
+                program: d.program.map(|p| format!("{} ran {p}", d.user)),
                 user: MANY.to_string(),
-                program: None,
                 caddy: CaddyTee::No,
                 terminal: true,
             };
@@ -295,24 +316,42 @@ impl Engine {
         } else {
             format!("{}: {} was refused admin rights", e.device, d.user)
         };
+        // the shared report shows its newest lines, one user's its first
+        if d.user == MANY {
+            rec.events.retain(|x| x.fingerprint != e.fingerprint);
+            rec.events.truncate(EVIDENCE_LINES - 1);
+        }
         if rec.events.iter().all(|x| x.fingerprint != e.fingerprint)
             && rec.events.len() < EVIDENCE_LINES
         {
-            rec.events.push(IncidentEvent {
-                fingerprint: e.fingerprint.clone(),
-                node: None,
-                first_ms: e.time_ms,
-                last_ms: e.time_ms,
-                count: 1,
-                message: message.clone(),
-            });
+            let at = if d.user == MANY { 0 } else { rec.events.len() };
+            rec.events.insert(
+                at,
+                IncidentEvent {
+                    fingerprint: e.fingerprint.clone(),
+                    node: None,
+                    first_ms: e.time_ms,
+                    last_ms: e.time_ms,
+                    count: 1,
+                    message: message.clone(),
+                },
+            );
         }
         let evidence = Self::evidence_of(rec);
         out.touched.push(id.clone());
         self.dirty.insert(id.clone());
 
         let mut programs = row.as_ref().map(|r| r.programs.clone()).unwrap_or_default();
-        let new_program = d.program.clone().filter(|p| !programs.contains(p));
+        let new_program = d.program.clone().filter(|p| {
+            if many {
+                programs.last() != Some(p)
+            } else {
+                !programs.contains(p)
+            }
+        });
+        if many && new_program.is_some() {
+            programs.clear();
+        }
         if new_program.is_some() && programs.len() >= MAX_SEEN_PROGRAMS {
             programs.remove(MAX_PROGRAMS);
         }
@@ -334,7 +373,9 @@ impl Engine {
             let completes = row.programs.is_empty();
             let worse = !completes && row.urgency.is_some_and(|u| urgency > u);
             let news = new_program.is_some() || was_caddy != caddy;
-            if !worse && !(scored && news) {
+            // the shared report gets only so many new rows a day
+            let full = many && self.shared_rows_today(&e.device, now_ms) >= MAX_USERS;
+            if !worse && !(scored && news && !full) {
                 let again = now_ms.saturating_sub(row.last_ms) >= SAME_REFUSAL_MS;
                 let shown = row.urgency.map_or(urgency, |u| u.max(urgency));
                 if news

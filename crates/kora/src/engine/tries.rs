@@ -10,9 +10,10 @@
 //! has passed and the problem is still seen, or when it returns after its
 //! check said it was gone. A line inside the cooldown moves nothing, so a
 //! fault that goes on reaches `max_tries`: the planner then escalates once
-//! (asks for a person) and stays quiet. The count starts over after
-//! [`PROBLEM_QUIET_MS`] with nothing seen, when the problem is over. If the
-//! unit's row is gone while the problem goes on, the same try is planned
+//! (asks for a person) and stays quiet. **The ask ends the episode**: once
+//! the problem has been quiet long enough for its incident to close, the next
+//! return starts at try 1 with a new row. Before the ask, the count starts
+//! over only after [`PROBLEM_QUIET_MS`] with nothing seen. If the unit's row is gone while the problem goes on, the same try is planned
 //! again, so there is a row.
 //!
 //! Action mode: a try will be counted by what its remedy did. That result
@@ -45,6 +46,9 @@ pub(super) struct Tries {
     /// Its check said it was gone: the next line is a return.
     #[serde(default)]
     recovered: bool,
+    /// She has asked for a person.
+    #[serde(default)]
+    asked: bool,
     /// The planner's key, which a unit of another scope can share.
     #[serde(default)]
     track: String,
@@ -128,7 +132,16 @@ impl Engine {
                 }
                 continue;
             };
-            if now_ms.saturating_sub(t.seen_ms) > PROBLEM_QUIET_MS {
+            let unseen = now_ms.saturating_sub(t.seen_ms);
+            // a device's ask counts too, said on the unit's row
+            let asked = t.asked
+                || c.row
+                    .as_deref()
+                    .and_then(|k| self.rows.get(k))
+                    .and_then(|r| self.would_have(&r.wh))
+                    .is_some_and(|w| w.plan.escalated);
+            let quiet = self.hold_ms(std::slice::from_ref(&c.playbook));
+            if unseen > PROBLEM_QUIET_MS || (asked && unseen > quiet) {
                 changed |= state.tracks.remove(&c.track).is_some();
                 self.tries.remove(&c.name);
                 continue;
@@ -166,6 +179,7 @@ impl Engine {
                     .iter()
                     .any(|x| x.outcome == CheckOutcome::Failed)
             });
+            let asks = plan.as_ref().is_some_and(|p| p.escalated);
             if gone {
                 if let Some(t) = self.tries.get_mut(&c.name) {
                     t.recovered = true;
@@ -197,6 +211,7 @@ impl Engine {
                     tried_ms: track.last_ms,
                     seen_ms: now_ms,
                     recovered: false,
+                    asked: asks || self.tries.get(&c.name).is_some_and(|t| t.asked),
                     track: c.track.clone(),
                 },
             );
@@ -216,7 +231,7 @@ impl Engine {
 }
 
 /// The words of a later try.
-fn say_tries(p: &mut WouldHave) {
+pub(super) fn say_tries(p: &mut WouldHave) {
     let before = p.attempt.saturating_sub(1);
     if p.escalated {
         let times = if before == 1 { "try" } else { "tries" };

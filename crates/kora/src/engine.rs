@@ -667,7 +667,24 @@ impl Engine {
         Ok(())
     }
 
-    fn keep_would_have(&mut self, w: StoredWouldHave) {
+    fn keep_would_have(&mut self, mut w: StoredWouldHave) {
+        // a device's ask for a person is never merged under a plan of Kora's
+        // that makes none. Said on the copy stored second, so what was stored
+        // before pairs as it did.
+        let pair = crate::score::pair_key(&w);
+        let apart = self.would_haves.iter().any(|o| {
+            let (dev, kora) = match w.origin {
+                Origin::Tentacle => (&w, o),
+                Origin::Kora => (o, &w),
+            };
+            o.origin != w.origin
+                && dev.plan.escalated
+                && !kora.plan.escalated
+                && crate::score::pair_key(o) == pair
+        });
+        if apart {
+            w.plan.notes.push(crate::score::APART.to_string());
+        }
         // FT-1363: a new log line is a note, not a suggestion: on real
         // devices it is no longer stored (old rows stay on disk, out of the
         // counts). The lab keeps them: it scores novelty.

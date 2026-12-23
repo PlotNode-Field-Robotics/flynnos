@@ -103,7 +103,13 @@ impl Engine {
     /// The row of `key`, while its problem is not over.
     pub(super) fn open_row(&self, key: &str, incident: Option<&str>, now_ms: i64) -> Option<&Row> {
         let row = self.rows.get(key)?;
-        self.would_have(&row.wh)?;
+        let w = self.would_have(&row.wh)?;
+        // an ask for a person ends the episode: quiet since for as long as
+        // closes an incident, what comes next is new
+        let quiet = self.hold_ms(std::slice::from_ref(&w.plan.playbook));
+        if w.plan.escalated && now_ms.saturating_sub(row.last_ms) > quiet {
+            return None;
+        }
         let others = || {
             row.incidents
                 .iter()
@@ -243,7 +249,11 @@ impl Engine {
     /// A device's own plan asks for a person. It is dropped only when Kora's
     /// row for the problem already does; else that row is raised, or one is
     /// made when there is none or it was scored.
-    fn device_asks(&mut self, w: StoredWouldHave, pair: String) {
+    fn device_asks(&mut self, mut w: StoredWouldHave, pair: String) {
+        // the row it raises or makes is dated by this server's clock, and
+        // says what Kora's own ask says
+        w.plan.at_ms = w.received_ms;
+        tries::say_tries(&mut w.plan);
         let counted = self
             .rows
             .iter()
@@ -264,7 +274,11 @@ impl Engine {
                     .find(|(_, r)| r.wh == *own)
                     .map(|(k, _)| k.clone())
             })
-            .or_else(|| plan_row(&w.plan, None));
+            // a plan says no scope. Only a journal line can be a user's unit
+            // here, so that one never picks the system's row by its name.
+            .or_else(|| {
+                plan_row(&w.plan, None).filter(|_| w.plan.trigger.source != Source::Journal)
+            });
         let Some(key) = key else {
             self.keep_would_have(w);
             return;
@@ -278,6 +292,7 @@ impl Engine {
             Some((wh, false)) if self.mark_history(&wh).is_empty() => {
                 self.say_on_row(&wh, &w.plan, w.received_ms);
                 if let Some(r) = self.rows.get_mut(&key) {
+                    r.last_ms = r.last_ms.max(w.received_ms);
                     keep_newest(&mut r.counted, pair, MAX_KEPT);
                 }
             }
