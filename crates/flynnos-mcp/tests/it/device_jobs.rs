@@ -200,6 +200,22 @@ fn a_job_ended_for_printing_too_much_says_so() {
     assert_eq!(l["running_jobs"], json!([]), "{l}");
 }
 
+/// FT-1717: a job that ended at a prompt says why its last line is missing.
+#[test]
+fn an_ended_job_says_when_an_unfinished_line_was_held_back() {
+    let r = rig();
+    *r.fake.says.lock().unwrap() = "hydrap0id timeout - 9 9 0 0\nPassword:".into();
+    let v = r.ok("device", run("yes"));
+    assert_eq!(v["output"]["stdout"], "", "{v}");
+    let note = v["output"]["held_back"].as_str().unwrap_or_default();
+    assert!(note.contains("unfinished last line was held back"), "{v}");
+    assert!(!v.to_string().contains("Password"), "{v}");
+    *r.fake.says.lock().unwrap() = "hydrap0id stopped - 5 5 0 0\ndone\n".into();
+    let v = r.ok("device", run("yes"));
+    assert_eq!(v["output"]["stdout"], "done\n", "{v}");
+    assert!(v["output"]["held_back"].is_null(), "{v}");
+}
+
 #[test]
 fn a_reboot_is_planned_work_for_kora_and_other_commands_are_not() {
     let r = rig();

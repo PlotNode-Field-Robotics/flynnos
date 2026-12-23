@@ -25,8 +25,149 @@ const UNHEARD_MS: i64 = 36 * 3600 * 1000;
 const BEAT_GAP_MS: i64 = 15 * 60 * 1000;
 /// Back within this long of clearing, it is the same trouble flapping.
 const SETTLED_MS: i64 = 24 * 3600 * 1000;
+/// A standing line said again sooner than this is the same saying: the
+/// daily sample, its line and the agent's summary of the lines.
+const SAME_SAYING_MS: i64 = 3600 * 1000;
+/// The update list said something waits this recently: a preferences sample
+/// that counts none (or has no count) does not close the line. The list is
+/// read once a day.
+const LISTED_MS: i64 = 36 * 3600 * 1000;
+
+/// The playbooks for what a Mac says again for as long as it holds (and
+/// again whenever its agent starts): kept like conditions.
+pub(super) const POSTURE: &str = "mac_posture_off";
+pub(super) const UPDATES: &str = "mac_updates_waiting";
+
+/// The playbook and subject of a standing Mac line.
+pub(super) fn standing_of(e: &Event) -> Option<(&'static str, &str)> {
+    if e.source != Source::Packages || e.field("os") != Some("macos") {
+        return None;
+    }
+    match (e.field("check")?, e.field("state")?) {
+        ("posture", "off") => Some((POSTURE, e.field("setting")?)),
+        ("softwareupdate", "waiting") => Some((UPDATES, "macos")),
+        _ => None,
+    }
+}
+
+/// The daily posture sample of a Mac.
+pub(super) fn is_posture_sample(e: &Event) -> bool {
+    e.source == Source::Packages
+        && e.field("os") == Some("macos")
+        && e.field("sample") == Some("posture")
+}
+
+/// The updates line as `softwareupdate --list` words it, with the names.
+pub(super) fn is_update_list(e: &Event) -> bool {
+    e.message.contains("update(s) waiting") && e.message.contains(": ")
+}
 
 impl Engine {
+    /// The posture sample carries all four settings, so it, not the lines,
+    /// decides what is open: the Tentacle folds the "is off" lines of one
+    /// minute into one. Each setting that is off (and not accepted) is raised
+    /// as its own condition, each that is on closes.
+    pub(super) fn posture_sample(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        self.standing_cleared(e, now_ms);
+        let mut out = Outcome::default();
+        for name in crate::config::POSTURE_SETTINGS {
+            if e.field(name) != Some("off") || self.is_accepted(&e.device, name) {
+                continue;
+            }
+            let line = Event::new(
+                &e.device,
+                Source::Packages,
+                e.time_ms,
+                Severity::Warning,
+                format!("macOS security setting {name} is off"),
+            )
+            .with_field("os", "macos")
+            .with_field("check", "posture")
+            .with_field("state", "off")
+            .with_field("setting", *name);
+            let one = self.condition(&line, POSTURE, name, now_ms);
+            out.plans.extend(one.plans);
+            out.touched.extend(one.touched);
+        }
+        out
+    }
+
+    /// The daily sample says a standing line no longer holds: close it.
+    pub(super) fn standing_cleared(&mut self, e: &Event, now_ms: i64) {
+        if e.source != Source::Packages || e.field("os") != Some("macos") {
+            return;
+        }
+        let over: Vec<String> = match e.field("sample") {
+            Some("posture") => e
+                .fields
+                .iter()
+                .filter(|(_, v)| v.as_str() == "on")
+                .map(|(name, _)| format!("{PREFIX}{}:{POSTURE}:{name}", e.device))
+                .collect(),
+            Some("softwareupdate")
+                if e.field("available") == Some("0")
+                    && self
+                        .listed
+                        .get(&e.device)
+                        .is_none_or(|t| now_ms.saturating_sub(*t) > LISTED_MS) =>
+            {
+                vec![format!("{PREFIX}{}:{UPDATES}:macos", e.device)]
+            }
+            _ => return,
+        };
+        for r in self.incidents.values_mut() {
+            if r.is_open() && over.contains(&r.fingerprint) {
+                r.closed_ms = Some(now_ms);
+                r.last_ms = e.time_ms.max(r.opened_ms);
+                self.dirty.insert(r.id.clone());
+            }
+        }
+    }
+
+    /// The newest plan Kora made for this standing line within its
+    /// playbook's cooldown. The updates line changes its text (count,
+    /// names), so any plan of its playbook on the device counts.
+    fn recent_standing(
+        &self,
+        device: &str,
+        playbook: &str,
+        key: &str,
+        now_ms: i64,
+    ) -> Option<&StoredWouldHave> {
+        let cooldown = self
+            .planner
+            .playbooks()
+            .iter()
+            .find(|p| p.id == playbook)?
+            .cooldown
+            .ms();
+        self.would_haves.iter().rev().find(|w| {
+            w.origin == Origin::Kora
+                && w.plan.device == device
+                && w.plan.playbook == playbook
+                && (playbook == UPDATES || w.plan.key == key)
+                && now_ms.saturating_sub(w.plan.at_ms) < cooldown
+        })
+    }
+
+    /// A device's own copy of a standing plan that Kora will not show: the
+    /// setting is accepted, or it repeats (a restarted agent) what she
+    /// already planned.
+    pub(super) fn unwanted_copy(&self, w: &StoredWouldHave, now_ms: i64) -> bool {
+        let p = &w.plan;
+        if p.playbook != POSTURE && p.playbook != UPDATES {
+            return false;
+        }
+        let accepted = p.playbook == POSTURE
+            && p.key
+                .strip_prefix("setting=")
+                .is_some_and(|s| self.is_accepted(&p.device, s));
+        accepted
+            || self
+                .recent_standing(&p.device, &p.playbook, &p.key, now_ms)
+                .is_some_and(|k| crate::score::pair_key(k) != crate::score::pair_key(w))
+    }
+
     /// The event's condition and subject, when it is about one. Only the
     /// Tentacle's own metrics events are believed, never a log line.
     pub(super) fn condition_of(e: &Event) -> Option<(&str, &str)> {
@@ -65,13 +206,24 @@ impl Engine {
             }
             return out;
         }
+        let standing = standing_of(e).is_some();
         if let Some(id) = open {
+            let mut again = false;
             if let Some(r) = self.incidents.get_mut(&id) {
+                if standing {
+                    r.title = format!("{}: {}", e.device, clean(&e.message, 120));
+                }
+                again = !standing || e.time_ms.saturating_sub(r.last_ms) >= SAME_SAYING_MS;
                 r.last_ms = r.last_ms.max(e.time_ms);
-                r.count = r.count.saturating_add(1);
+                if again {
+                    r.count = r.count.saturating_add(1);
+                }
                 r.severity = r.severity.max(e.severity);
                 r.cause.message = clean(&e.message, 300);
                 r.unheard = Unheard::default();
+            }
+            if again {
+                self.count_repeat(&id, now_ms);
             }
             self.dirty.insert(id);
             return out;
@@ -120,7 +272,22 @@ impl Engine {
                 self.planner.resolved(&playbook, &e.device, &key);
             }
         }
-        let planned = self.planner.plan(e, &ctx);
+        // a standing line already planned for within the cooldown (an agent
+        // restart, an update, an incident that had closed) is not planned again
+        let recent = standing
+            .then(|| {
+                self.planner
+                    .playbooks()
+                    .iter()
+                    .filter(|p| matching.contains(&p.id))
+                    .find_map(|p| self.recent_standing(&e.device, &p.id, &plan_key(p, e), now_ms))
+                    .map(|w| (w.plan.id.clone(), w.plan.urgency))
+            })
+            .flatten();
+        let planned = match recent {
+            Some(_) => Default::default(),
+            None => self.planner.plan(e, &ctx),
+        };
         let reopens = old.as_ref().map_or(0, |r| r.reopens.saturating_add(1));
         let id = old.as_ref().map_or_else(
             || hash::id("cinc-", &[&fingerprint, &now_ms.to_string()]),
@@ -128,6 +295,9 @@ impl Engine {
         );
         let message = clean(&e.message, 300);
         let mut urgency = sev_urgency(e.severity);
+        if let Some((_, u)) = &recent {
+            urgency = urgency.max(*u);
+        }
         for p in &planned.plans {
             urgency = urgency.max(p.urgency);
         }
@@ -174,6 +344,11 @@ impl Engine {
         let evidence = Self::evidence_of(&rec);
         rec.would_haves
             .extend(planned.plans.iter().map(|p| p.id.clone()));
+        if let Some((id, _)) = recent
+            && !rec.would_haves.contains(&id)
+        {
+            rec.would_haves.push(id);
+        }
         self.incidents.insert(id.clone(), rec);
         for plan in planned.plans {
             out.plans.push(plan.id.clone());

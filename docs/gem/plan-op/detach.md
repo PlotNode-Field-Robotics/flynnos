@@ -7,7 +7,7 @@ spec_hash: fbf1af37de498991
 
 # detach
 
-Removes an attachment from an item. The file itself stays.
+Removes an attachment from an item. The file itself stays stored.
 
 ## What it needs
 
@@ -16,7 +16,7 @@ Removes an attachment from an item. The file itself stays.
 
 ## What comes back
 
-A plan row for the link removed. When no item has the file attached any more, its cleanup clock starts: it is removed after 30 days unattached. Undo puts the attachment back as a new link.
+A plan row for the link removed. The file stays in the store: there is no cleanup yet, and nothing can erase it, also when no item has it attached. Undo puts the attachment back as a new link.
 
 ## When it fails
 

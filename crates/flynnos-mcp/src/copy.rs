@@ -472,6 +472,7 @@ mod name_tests {
             stdout_shown: 0,
             stderr_bytes: stderr.len(),
             stderr_shown: stderr.len(),
+            held_back: false,
         }
     }
 

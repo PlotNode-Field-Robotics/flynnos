@@ -582,6 +582,26 @@ fn roots_may_not_be_slash_or_overlap_the_stores() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// FT-1554: the store's use shows against its quota.
+#[test]
+fn system_shows_blob_usage_against_the_quota() {
+    let t = t_with("usage", true);
+    let blobs = || {
+        let r = t.ok("get", json!({"ids":["@system"],"fields":["blobs"]}));
+        r["items"][0]["fields"]["blobs"].clone()
+    };
+    let limit = flynnos_mcp::blobs::DEFAULT_QUOTA;
+    assert_eq!(
+        blobs(),
+        json!({"used_bytes":0,"limit_bytes":limit,"pct":0.0})
+    );
+    t.ok(
+        "upload",
+        json!({"files":[{"text":"12345","filename":"a.txt"}],"idempotency_key":"k-usage-0001"}),
+    );
+    assert_eq!(blobs()["used_bytes"], 5);
+}
+
 #[test]
 fn a_reused_key_stores_no_bytes() {
     let t = t_with("reuse", true);

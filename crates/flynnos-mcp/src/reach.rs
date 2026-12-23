@@ -191,6 +191,12 @@ pub(crate) fn job_json(device: &str, no: u64, j: &JobReport) -> Value {
             ));
         }
     }
+    // while it runs this is normal; once it ended, the reader must know
+    if j.held_back && j.state != JobState::Running {
+        o["output"]["held_back"] = json!(
+            "an unfinished last line was held back, it could hold part of a secret; the command may have been waiting for input"
+        );
+    }
     match j.state {
         JobState::Running => {
             o["next_call"] = json!({"tool": "device",

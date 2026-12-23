@@ -1108,3 +1108,96 @@ fn the_http_listener_routes_the_grant_path() {
         404
     );
 }
+
+/// FT-1437: a watched device marked off on purpose. A watcher saying it
+/// cannot be reached is not news; anything else it says about it counts.
+#[test]
+fn a_watcher_saying_a_device_off_on_purpose_is_unreachable_raises_nothing() {
+    let t = Tmp::new("offwatched");
+    let log: kora::Log = Arc::new(|_: Level, _: &str| {});
+    let kora = Kora::open(
+        KoraConfig {
+            enabled: true,
+            off_on_purpose: vec!["DV-10".into()],
+            ..KoraConfig::default()
+        },
+        &t.path().join("kora"),
+        Arc::new(Dir),
+        Arc::new(kora::store::utc_day),
+        log,
+        T0,
+    )
+    .unwrap();
+    let k = granted(&kora, T0);
+    let mut off = about("DV-10", Source::App, T0);
+    off.severity = Severity::Critical;
+    let mut on = about("DV-11", Source::App, T0);
+    on.severity = Severity::Critical;
+    let other = Event::new(
+        "DV-10",
+        Source::App,
+        T0,
+        Severity::Critical,
+        "the player app keeps crashing",
+    );
+    let r = post(
+        &kora,
+        &k,
+        &batch_of(W, "b-1", vec![off, on, other], vec![], T0),
+        T0,
+    );
+    assert_eq!(r.status, 200, "{r:?}");
+    let v = kora.unexplained_view(T0);
+    let devices: Vec<&str> = v["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["device"].as_str())
+        .collect();
+    assert!(
+        devices.contains(&"DV-11") && devices.contains(&"DV-10"),
+        "{v}"
+    );
+    let text = v.to_string();
+    assert!(text.contains("keeps crashing"), "{v}");
+    assert_eq!(text.matches("not answering").count(), 1, "{v}");
+    // only the device's own reachability is dropped: these are news
+    let news = [
+        "array offline",
+        "battery status unavailable",
+        "Offline uncorrectable sector count 8",
+        "jellyfin service unavailable",
+    ];
+    let events = news
+        .iter()
+        .enumerate()
+        .map(|(n, msg)| {
+            let source = if n == 0 { Source::Network } else { Source::App };
+            Event::new("DV-10", source, T0 + 1, Severity::Critical, *msg)
+        })
+        .collect();
+    let r = post(
+        &kora,
+        &k,
+        &batch_of(W, "b-2", events, vec![], T0 + 1),
+        T0 + 1,
+    );
+    assert_eq!(r.status, 200, "{r:?}");
+    let text = kora.unexplained_view(T0 + 1).to_string();
+    for msg in news {
+        assert!(text.contains(msg), "{msg}: {text}");
+    }
+    let h = kora.health_view(T0);
+    let row = h["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "DV-10")
+        .unwrap()
+        .clone();
+    assert_eq!(row["state"], "off_on_purpose", "{row}");
+    assert_eq!(
+        row["note"],
+        "listed as off on purpose, no heartbeat from it"
+    );
+}
