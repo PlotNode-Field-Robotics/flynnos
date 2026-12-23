@@ -1047,10 +1047,11 @@ mod tests {
     #[test]
     fn the_prev_copy_is_announced_and_rollback_checks_it() {
         let s = install(&inst(), false);
-        let copy = s.find("keep 0755 \"$R/$p\"").unwrap();
+        let copy = s.find("keep 0755 \"$R/usr/local/bin/tentacle\"").unwrap();
+        let act = s.find("keep 0755 \"$R/usr/libexec/tentacle-act\"").unwrap();
         let said = s.find("echo FLEET_PREV_SAVED").unwrap();
         let run = s.find("sudo -n bash \"$D/install.sh\"").unwrap();
-        assert!(copy < said && said < run);
+        assert!(copy < act && act < said && said < run);
         assert!(PREV_SAVED == "FLEET_PREV_SAVED");
         for pikvm in [false, true] {
             let r = rollback(pikvm, Version(0, 3, 21));
@@ -1215,7 +1216,7 @@ mod tests {
         let script = rollback_in(&d.to_string_lossy(), false, Version(0, 3, 1));
         let run = |steps: u32| {
             let s = format!(
-                "n=0\nsudo() {{ shift; n=$((n+1)); [ $n -le {steps} ] || exit 9; \"$@\"; }}\nsystemctl() {{ :; }}\n{script}"
+                "cut=0\nsudo() {{ shift; cut=$((cut+1)); [ $cut -le {steps} ] || exit 9; \"$@\"; }}\nsystemctl() {{ :; }}\n{script}"
             );
             std::process::Command::new("bash")
                 .args(["-c", &s])
