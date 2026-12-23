@@ -37,12 +37,6 @@ fn tok(rng: &mut Rng, alpha: &[u8], n: usize) -> String {
         .collect()
 }
 
-#[path = "tmp_old/compare.rs"]
-mod compare;
-#[allow(warnings, clippy::all)]
-#[path = "tmp_old/scrub_old.rs"]
-mod old;
-
 fn fnv(h: &mut u64, s: &str) {
     for b in s.bytes() {
         *h ^= u64::from(b);
@@ -53,11 +47,9 @@ fn fnv(h: &mut u64, s: &str) {
 /// Run `lines` through one scrubber; fold every output into `h`.
 fn session(h: &mut u64, lines: &[String]) -> Vec<String> {
     let mut s = Scrubber::new();
-    let mut before = old::Scrubber::new();
     let mut outs = Vec::new();
     for l in lines {
         let r = s.scrub(l);
-        compare::compare(l, &before.scrub(l).text, &r.text, true);
         fnv(h, &r.text);
         fnv(h, &format!("{:?}\n", r.redactions.counts));
         outs.push(r.text);
