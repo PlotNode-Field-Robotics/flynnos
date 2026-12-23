@@ -459,6 +459,18 @@ pub(super) fn settle(
         cx.state.clear_pending(&d.id);
         // a download that keeps being refused (HTTP error, certificate) will
         // not mend itself: one ticket after three runs. Network drops never.
+        if code == Some(23) && fire_at(cx, d, 23, 1) {
+            let key = format!("tentacle-update-disk-{}-{}", cx.v.version, d.id);
+            let subject = clean(
+                &format!("{}: no room to download Tentacle {}", d.name, cx.v.version),
+                80,
+            );
+            let body = format!(
+                "tentacle-fleet could not write the download of {} on {} (curl exit 23): the disk is probably full. Nothing was changed; the other devices are updated. Parent: {}.",
+                cx.v.version, d.name, cx.cfg.epic
+            );
+            let _ = cx.flynn.file_ticket(&key, &subject, &body);
+        }
         if let Some(c @ (22 | 60)) = code
             && fire_at(cx, d, c, 3)
         {
@@ -487,6 +499,18 @@ pub(super) fn settle(
             "the install did not go through ({}); the old Tentacle {have} is still running and nothing was changed; tried again next run",
             clean(why, 160)
         ));
+    }
+    // the connection was lost and the new one runs: judge it by its health
+    if code.is_none() && hl.active && hl.version == Some(cx.v.version) {
+        match check_health_for(cx, d, cx.v.version, None, false) {
+            Ok(()) => {
+                cx.unsure = false;
+                cx.state.clear_pending(&d.id);
+                return Outcome::Updated(have.to_string());
+            }
+            Err(e) if cx.blind => return super::rollout::result_unknown(cx, &e),
+            Err(_) => {}
+        }
     }
     let note = restore(cx, d, have);
     let why = clean(why, 200);
@@ -598,6 +622,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             prev: have,
             pikvm: false,
             mac: true,
+            generation: None,
         },
     ) {
         return Outcome::Unreachable(format!("cannot record the install start: {e}"));
@@ -686,7 +711,12 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     };
     let why = match why {
         Some(w) => Some(w),
-        None => super::rollout::check_health(cx, d, Some(started), false).err(),
+        None => match super::rollout::check_health(cx, d, Some(started), false) {
+            Ok(()) => None,
+            // Kora or the Mac could not be asked: that says nothing about it
+            Err(e) if cx.blind => return super::rollout::result_unknown(cx, &e),
+            Err(e) => Some(e),
+        },
     };
     let Some(why) = why else {
         cx.state.clear_pending(&d.id);

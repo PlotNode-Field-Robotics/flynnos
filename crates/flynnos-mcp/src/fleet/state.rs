@@ -13,6 +13,9 @@ pub struct Pending {
     pub pikvm: bool,
     /// A Mac (launchd, not systemd): settled and put back with the Mac scripts.
     pub mac: bool,
+    /// NixOS: the system generation that was current before the switch, the
+    /// only one a settle may go back to.
+    pub generation: Option<u64>,
 }
 
 const MAC_HOLD: &str = "hold-mac";
@@ -235,22 +238,14 @@ impl State {
     /// it is not healthy. File `installing-<device>`: `target prev kind`.
     pub fn set_pending(&self, dev: &str, p: &Pending) -> Result<(), String> {
         let f = self.dev_file("installing", dev)?;
-        std::fs::write(
-            f,
-            format!(
-                "{} {} {}",
-                p.target,
-                p.prev,
-                if p.mac {
-                    "mac"
-                } else if p.pikvm {
-                    "pikvm"
-                } else {
-                    "linux"
-                }
-            ),
-        )
-        .map_err(|e| format!("pending file: {e}"))
+        let kind = match p.generation {
+            Some(n) => format!("nixos {n}"),
+            None if p.mac => "mac".into(),
+            None if p.pikvm => "pikvm".into(),
+            None => "linux".into(),
+        };
+        std::fs::write(f, format!("{} {} {kind}", p.target, p.prev))
+            .map_err(|e| format!("pending file: {e}"))
     }
 
     pub fn pending(&self, dev: &str) -> Option<Pending> {
@@ -260,11 +255,17 @@ impl State {
         let target = Version::parse(it.next()?)?;
         let prev = Version::parse(it.next()?)?;
         let kind = it.next()?;
+        // a NixOS record without its generation is not one to act on
+        let generation = match kind {
+            "nixos" => Some(it.next()?.parse().ok()?),
+            _ => None,
+        };
         Some(Pending {
             target,
             prev,
             pikvm: kind == "pikvm",
             mac: kind == "mac",
+            generation,
         })
     }
 
@@ -381,16 +382,56 @@ impl State {
         }
     }
 
-    /// Was the ticket about this device being behind already filed for this
-    /// release line (`0.3`)?
-    pub fn behind_told(&self, dev: &str, line: &str) -> bool {
-        self.dev_file("behind-told", &format!("{dev}-{line}"))
+    /// Was something already said once (a ticket filed)? Kept as
+    /// `told-<key>`.
+    pub fn told(&self, key: &str) -> bool {
+        self.dev_file("told", key).is_ok_and(|f| f.exists())
+    }
+
+    pub fn set_told(&self, key: &str) {
+        if let Ok(f) = self.dev_file("told", key) {
+            let _ = std::fs::write(f, "");
+        }
+    }
+
+    /// Was the ticket about this device being behind already filed, for this
+    /// kind (`off`, `broken`, `behind`) and release line (`0.3`)?
+    pub fn behind_told(&self, dev: &str, kind: &str, line: &str) -> bool {
+        self.dev_file("behind-told", &format!("{dev}-{kind}-{line}"))
             .is_ok_and(|f| f.exists())
     }
 
-    pub fn set_behind_told(&self, dev: &str, line: &str) {
-        if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{line}")) {
+    pub fn set_behind_told(&self, dev: &str, kind: &str, line: &str) {
+        if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{kind}-{line}")) {
             let _ = std::fs::write(f, "");
+        }
+    }
+
+    /// The device is current again: a later problem is a new one. A device
+    /// that was only off keeps its mark, so that one that is often off is not
+    /// ticketed again and again.
+    pub fn clear_behind_told(&self, dev: &str) {
+        for kind in ["broken", "behind"] {
+            for line in self.ids(&format!("behind-told-{dev}-{kind}-")) {
+                if let Ok(f) = self.dev_file("behind-told", &format!("{dev}-{kind}-{line}")) {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+    }
+
+    /// What the last real look at a device found: `plain`, `mac`, or
+    /// `ha <app version> <ms>` for the Home Assistant app.
+    pub fn kind(&self, dev: &str) -> Option<String> {
+        let f = self.dev_file("kind", dev).ok()?;
+        std::fs::read_to_string(f).ok().map(|t| t.trim().to_owned())
+    }
+
+    pub fn note_kind(&self, dev: &str, kind: &str) {
+        if self.kind(dev).as_deref() != Some(kind)
+            && let Ok(f) = self.dev_file("kind", dev)
+        {
+            let _ = std::fs::write(f, kind);
         }
     }
 
@@ -777,6 +818,7 @@ mod tests {
             prev: Version(0, 3, 21),
             pikvm: true,
             mac: false,
+            generation: None,
         };
         assert!(s.pending("DV-5").is_none());
         s.set_pending("DV-5", &p).unwrap();
