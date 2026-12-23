@@ -225,8 +225,9 @@ are both left unanswered.
 
 **ZFS (FT-1580).** One disk sample per pool, from `zpool list` (asked only
 when something ZFS is mounted), at `/`, else the root dataset's mount point,
-else the shortest one. A dataset that is nearly full by its own figures and
-fuller than its pool (a quota) gets its own sample too. The ARC above its floor counts as available memory. If `zpool`
+else the shortest one. A dataset that is nearly full by its own figures,
+fuller than its pool and clearly shorter of room than the pool's other
+datasets (a quota; ZFS slop alone is not one) gets its own sample too. The ARC above its floor counts as available memory. If `zpool`
 is missing or keeps failing, an event says so once and the figures are per
 dataset (marked `zfs=per_dataset`), which cannot close a report that pool
 figures had a part in.

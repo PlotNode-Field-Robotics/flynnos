@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::collectors::metrics::{
-    ZPOOL_LIST, arc_reclaimable_kb, parse_zpool, pool_of, says_read_only,
+    ZPOOL_LIST, arc_reclaimable_kb, parse_zpool, pool_of, says_read_only, short_of_room,
 };
 use crate::util::run_cmd;
 
@@ -553,14 +553,59 @@ impl Prober {
             .filter(|o| o.code == Some(0))
             .and_then(|o| {
                 parse_zpool(&String::from_utf8_lossy(&o.stdout)).remove(pool_of(&zfs.source))
-            })
-            .map(|p| p.used_pct());
-        // the pool, or the dataset's own quota: either above is above
-        let own = self.disk_used_pct(mount);
-        if pool.is_some_and(|u| u > n) || own.is_some_and(|u| u > n) {
+            });
+        // the pool, or the dataset at a quota of its own, as the samples
+        // judge it
+        let source = zfs.source.clone();
+        let mut others: BTreeMap<String, String> = mount_lines(&host)
+            .filter(|m| m.fstype == "zfs" && m.source != source)
+            .filter(|m| pool_of(&m.source) == pool_of(&source))
+            .map(|m| (m.source, m.target))
+            .collect();
+        while others.len() > 32 {
+            others.pop_last();
+        }
+        let mut ask = vec![mount.to_string()];
+        ask.extend(others.into_values());
+        let rows = self.df_rows(&ask);
+        let Some(pool) = pool else {
+            // without the pool the dataset's own figure can say yes, never no
+            return rows.filter(|r| r[0].0 > n).map(|_| true);
+        };
+        if pool.used_pct() > n {
             return Some(true);
         }
-        pool.and(own).map(|_| false)
+        let rows = rows?;
+        let (fill, avail) = rows[0];
+        let others = rows[1..].iter().map(|r| r.1).max();
+        Some(fill > n && fill > pool.used_pct() && short_of_room(avail, &pool, others))
+    }
+
+    /// `df` of these paths: how full each is (percent) and what it has free
+    /// (bytes), in order.
+    fn df_rows(&self, paths: &[String]) -> Option<Vec<(f64, u64)>> {
+        let mut argv = vec![self.df.to_string(), "-Pk".to_string()];
+        argv.extend_from_slice(paths);
+        let o = self.run_probe(&argv).filter(|o| o.code == Some(0))?;
+        let rows: Vec<(f64, u64)> = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                // `source total used available capacity% mount point`
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let cap = f.iter().position(|w| w.ends_with('%'))?;
+                let avail: u64 = f.get(cap.checked_sub(1)?)?.parse().ok()?;
+                let used: u64 = f.get(cap.checked_sub(2)?)?.parse().ok()?;
+                let all = used.saturating_add(avail);
+                let fill = if all == 0 {
+                    0.0
+                } else {
+                    used as f64 / all as f64 * 100.0
+                };
+                Some((fill, avail.saturating_mul(1024)))
+            })
+            .collect();
+        (rows.len() == paths.len()).then_some(rows)
     }
 
     fn disk_used_pct(&self, mount: &str) -> Option<f64> {

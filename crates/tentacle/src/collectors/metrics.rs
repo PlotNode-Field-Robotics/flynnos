@@ -282,6 +282,19 @@ fn zpool_list() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// Has a dataset clearly less room than its pool gives, as with a quota?
+/// `others` is the most any other mounted dataset of the pool has free:
+/// without a quota they all have the same, after slop and parity, which the
+/// pool's own `free` still counts. A dataset mounted alone is held against
+/// that `free` less the slop (a 32nd of the pool, at most 128 GiB).
+pub fn short_of_room(avail: u64, pool: &Zpool, others: Option<u64>) -> bool {
+    let slop = (pool.alloc.saturating_add(pool.free) / 32).min(128 << 30);
+    let room = others
+        .unwrap_or_else(|| pool.free.saturating_sub(slop))
+        .min(pool.free);
+    avail < room - room / 4
+}
+
 /// The pool a ZFS mount source (`pool/dataset`, `pool/ds@snap`) is in.
 pub fn pool_of(source: &str) -> &str {
     source.split(['/', '@']).next().unwrap_or(source)
@@ -387,6 +400,8 @@ pub struct Metrics {
     zpool_said: bool,
     /// The fill that counts as nearly full.
     disk_limit: f64,
+    /// This round's list of datasets was cut short.
+    list_cut: bool,
 }
 
 impl Metrics {
@@ -412,6 +427,7 @@ impl Metrics {
             zpool_failures: 0,
             zpool_said: false,
             disk_limit: 90.0,
+            list_cut: false,
         }
     }
 
@@ -504,8 +520,15 @@ impl Metrics {
 /// fill, `pct\0mount` pairs: a dataset's open report is kept and closed from
 /// it. Taken off by the pipeline, never sent.
 pub const FIELD_ZFS_QUIET: &str = "tentacle.zfs_quiet";
+/// The field on the disk samples of a round whose list of disks or datasets
+/// was cut short: a disk that is not in it may still be there. Taken off by
+/// the pipeline, never sent.
+pub const FIELD_LIST_CUT: &str = "tentacle.list_cut";
 /// Most datasets listed there.
 const QUIET_MAX: usize = 256;
+
+/// Most disks sampled in one round.
+const MAX_DISKS: usize = 64;
 
 /// What one disk sample stands for.
 enum Figures {
@@ -513,7 +536,7 @@ enum Figures {
     Fs,
     /// A whole ZFS pool, from `zpool list`, with its datasets that are not
     /// sampled.
-    Pool(Zpool, String),
+    Pool(Zpool, String, bool),
     /// A dataset over the limit and fuller than its pool: at its quota.
     Quota,
     /// A ZFS dataset on its own, because the pool could not be read.
@@ -521,11 +544,12 @@ enum Figures {
 }
 
 impl Metrics {
-    /// How full a mount is by its own figures, as `df` says it.
-    fn own_fill(&self, target: &str) -> Option<f64> {
+    /// How full a mount is by its own figures, as `df` says it, and what it
+    /// has free.
+    fn own_fill(&self, target: &str) -> Option<(f64, u64)> {
         let st = (self.statvfs)(Path::new(target)).ok()?;
         let used = st.total.saturating_sub(st.free) as f64;
-        (st.total > 0).then(|| pct(used, used + st.avail as f64))
+        (st.total > 0).then(|| (pct(used, used + st.avail as f64), st.avail))
     }
 
     /// The mounts to sample: one per file system, and one per ZFS pool when
@@ -604,34 +628,52 @@ impl Metrics {
                     m.target.clone(),
                 )
             });
+            let own: Vec<Option<(f64, u64)>> =
+                list.iter().map(|m| self.own_fill(&m.target)).collect();
+            let at_quota = |i: usize| {
+                let Some((fill, avail)) = own[i] else {
+                    return false;
+                };
+                let others = own
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .filter_map(|(_, o)| o.map(|o| o.1))
+                    .max();
+                fill >= self.disk_limit
+                    && fill > pool.used_pct()
+                    && short_of_room(avail, pool, others)
+            };
             let mut list = list.into_iter();
             let Some(mut first) = list.next() else {
                 continue;
             };
             first.read_only = read_only;
             let mut quiet = Vec::new();
-            for m in list {
-                let Some(own) = self.own_fill(&m.target) else {
+            for (i, m) in list.enumerate().map(|(i, m)| (i + 1, m)) {
+                let Some((fill, _)) = own[i] else {
                     continue;
                 };
-                if own >= self.disk_limit && own > pool.used_pct() {
+                if at_quota(i) {
                     all.push((m, Figures::Quota));
                 } else if quiet.len() < 2 * QUIET_MAX {
-                    quiet.push(own.to_string());
+                    quiet.push(fill.to_string());
                     quiet.push(cut(&m.target, 400).to_string());
+                } else {
+                    self.list_cut = true;
                 }
             }
-            all.push((first, Figures::Pool(pool.clone(), quiet.join("\0"))));
+            let figures = Figures::Pool(pool.clone(), quiet.join("\0"), at_quota(0));
+            all.push((first, figures));
         }
         all
     }
 
     fn disks(&mut self, device: &str, now_ms: i64, mounts: Vec<Mount>, out: &mut Vec<Event>) {
-        for (m, figures) in self
-            .by_pool(device, now_ms, mounts, out)
-            .into_iter()
-            .take(64)
-        {
+        self.list_cut = false;
+        let listed = self.by_pool(device, now_ms, mounts, out);
+        let was_cut = self.list_cut || listed.len() > MAX_DISKS;
+        for (m, figures) in listed.into_iter().take(MAX_DISKS) {
             let Ok(st) = (self.statvfs)(Path::new(&m.target)) else {
                 continue;
             };
@@ -643,14 +685,10 @@ impl Metrics {
             let usable = used + st.avail as f64;
             let own = pct(used, usable);
             // the pool's own dataset may be at a quota too
-            let at_quota = match &figures {
-                Figures::Pool(p, _) => own >= self.disk_limit && own > p.used_pct(),
-                Figures::Quota => true,
-                _ => false,
-            };
+            let at_quota = matches!(figures, Figures::Quota | Figures::Pool(_, _, true));
             let (used_pct, free) = match &figures {
                 // the root dataset's own `avail` leaves out parity and slop
-                Figures::Pool(p, _) if !at_quota => (p.used_pct(), p.free.min(st.avail)),
+                Figures::Pool(p, _, false) => (p.used_pct(), p.free.min(st.avail)),
                 _ => (own, st.avail),
             };
             let mut e = Event::new(
@@ -670,7 +708,7 @@ impl Metrics {
             match figures {
                 Figures::Fs => {}
                 Figures::Quota => e = e.with_field("zfs", "dataset"),
-                Figures::Pool(_, quiet) => {
+                Figures::Pool(_, quiet, _) => {
                     e = e.with_field("zfs", if at_quota { "dataset" } else { "pool" });
                     if !quiet.is_empty() {
                         e = e.with_field(FIELD_ZFS_QUIET, quiet);
@@ -680,6 +718,9 @@ impl Metrics {
             }
             if m.read_only {
                 e = e.with_field("ro", "yes");
+            }
+            if was_cut {
+                e = e.with_field(FIELD_LIST_CUT, "yes");
             }
             out.push(e);
         }

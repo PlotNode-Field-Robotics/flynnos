@@ -9,7 +9,7 @@ use kora_core::{Event, Severity};
 use tentacle::collectors::Poll;
 use tentacle::collectors::kmsg::parse_record;
 use tentacle::collectors::metrics::{
-    FIELD_ZFS_QUIET, Metrics, arc_reclaimable_kb, parse_mountinfo,
+    FIELD_LIST_CUT, FIELD_ZFS_QUIET, Metrics, arc_reclaimable_kb, parse_mountinfo,
 };
 use tentacle::conditions::{Conditions, DiskSample};
 use tentacle::pipeline::{Out, Pipeline, Settings};
@@ -80,9 +80,12 @@ fn zfs_prober(d: &Path, pool: u32, own: u32) -> Prober {
         &d.join("zpool"),
         &format!("printf 'tank\\t100\\t{pool}\\t{}\\n'", 100 - pool),
     );
+    let free = 100 - own;
     script(
         &d.join("df"),
-        &format!("printf 'head\\nx 100 {own} 1 {own}%% /tank\\n'"),
+        &format!(
+            "echo head; shift; for m in \"$@\"; do echo \"x 100 {own} {free} {own}% $m\"; done"
+        ),
     );
     prober(d)
         .with_zpool(d.join("zpool").to_str().unwrap())
@@ -810,4 +813,130 @@ fn verify_release_checks_the_tag_the_digest_and_the_installer() {
         !run("ahead", "another installer\n"),
         "a different installer"
     );
+}
+
+/// Two pools, one at 89% and one at 92%, each with a small root dataset and
+/// one holding nearly everything. Neither has a quota, so both datasets of a
+/// pool have the same free: the pool's less its slop.
+fn slop_figures(p: &Path) -> Result<FsStat, String> {
+    let (used, avail) = match p.to_str().unwrap_or("") {
+        "/a" => (1, 79),
+        "/a/big" => (889, 79),
+        "/b" => (1, 49),
+        _ => (919, 49),
+    };
+    Ok(FsStat {
+        total: used + avail,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn zfs_slop_alone_gives_no_second_report() {
+    for (root, pool) in [("/a", "p\t1000\t890\t110\n"), ("/b", "p\t1000\t920\t80\n")] {
+        // with the pool's own dataset mounted, and the big one alone
+        for alone in [false, true] {
+            let d = tmp(&format!("slop{}-{alone}", &root[1..]));
+            let mut table = format!("41 1 0:51 / {root}/big rw - zfs p/big rw\n");
+            if !alone {
+                table += &format!("40 1 0:50 / {root} rw - zfs p rw\n");
+            }
+            put(&d, "proc/self/mountinfo", &table);
+            let out = pool.to_string();
+            let mut m = metrics(&d, move || Ok(out.clone())).with_statvfs(slop_figures);
+            let (disks, _) = round(&mut m, 0);
+            assert_eq!(disks.len(), 1, "{root} {alone}: {disks:?}");
+            assert_eq!(field(&disks[0], "zfs"), "pool", "{root} {alone}");
+        }
+    }
+}
+
+#[test]
+fn the_check_takes_slop_for_slop_too() {
+    let d = tmp("probe-slop");
+    put(
+        &d,
+        "proc/self/mountinfo",
+        "40 1 0:50 / /a rw - zfs p rw\n41 1 0:51 / /a/big rw - zfs p/big rw\n",
+    );
+    script(&d.join("zpool"), "printf 'p\\t1000\\t890\\t110\\n'");
+    script(
+        &d.join("df"),
+        "echo head; shift; for m in \"$@\"; do case $m in /a) echo \"p 80 1 79 2% $m\" ;; *) echo \"p/big 968 889 79 92% $m\" ;; esac; done",
+    );
+    let p = prober(&d)
+        .with_zpool(d.join("zpool").to_str().unwrap())
+        .with_df(d.join("df").to_str().unwrap());
+    assert_eq!(p.answer("disk_used_above:/a/big:90", T0), Some(false));
+}
+
+static CUT_FREE: AtomicU64 = AtomicU64::new(0);
+
+fn cut_figures(p: &Path) -> Result<FsStat, String> {
+    let avail = if p.ends_with("zz/full") {
+        CUT_FREE.load(Ordering::Relaxed)
+    } else {
+        990
+    };
+    Ok(FsStat {
+        total: 1000,
+        avail,
+        free: avail,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn a_report_past_the_lists_end_is_not_closed_as_unmounted() {
+    let d = tmp("cut-list");
+    let few = "40 1 0:50 / /tank rw - zfs tank rw\n\
+               41 1 0:51 / /tank/zz/full rw - zfs tank/zz/full rw\n";
+    let many: String = (0..300)
+        .map(|i| {
+            format!(
+                "{} 1 0:{} / /tank/d{i:03} rw - zfs tank/d{i:03} rw\n",
+                100 + i,
+                100 + i
+            )
+        })
+        .collect();
+    put(&d, "proc/self/mountinfo", few);
+    let mut m = metrics(&d, || Ok("tank\t1000\t100\t900\n".into()))
+        .with_statvfs(cut_figures)
+        .with_disk_limit(90.0);
+    let mut s = Settings::new("DV-0");
+    s.disk_full_pct = 90.0;
+    let mut p = Pipeline::new(s, 0).unwrap();
+    let mut said = Vec::new();
+    let mut run = |m: &mut Metrics, n: i64, said: &mut Vec<String>| {
+        let mut out = Vec::new();
+        m.poll("DV-0", T0 + n * MIN5, &mut out).unwrap();
+        for e in out {
+            for o in p.process(e, T0 + n * MIN5) {
+                if let Out::Event(e) = o {
+                    assert!(!e.fields.contains_key(FIELD_LIST_CUT), "never sent");
+                    if e.message.starts_with("disk ") && !e.message.starts_with("disk sample") {
+                        said.push(e.message);
+                    }
+                }
+            }
+        }
+    };
+    for n in 0..3 {
+        run(&mut m, n, &mut said);
+    }
+    assert_eq!(said.len(), 1, "{said:?}");
+    CUT_FREE.store(990, Ordering::Relaxed);
+    put(&d, "proc/self/mountinfo", &format!("{few}{many}"));
+    for n in 3..15 {
+        run(&mut m, n, &mut said);
+    }
+    assert_eq!(said.len(), 1, "not in the list is not gone: {said:?}");
+    put(&d, "proc/self/mountinfo", few);
+    for n in 15..19 {
+        run(&mut m, n, &mut said);
+    }
+    assert!(said[1].contains("back under"), "{said:?}");
 }

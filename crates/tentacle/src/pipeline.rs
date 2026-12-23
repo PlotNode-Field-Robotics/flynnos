@@ -46,7 +46,7 @@ use kora_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::collectors::metrics::FIELD_ZFS_QUIET;
+use crate::collectors::metrics::{FIELD_LIST_CUT, FIELD_ZFS_QUIET};
 use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
 
@@ -583,6 +583,7 @@ impl Pipeline {
         let mut raw = raw;
         let mount_key = raw.fields.remove(FIELD_MOUNT_KEY);
         let quiet = raw.fields.remove(FIELD_ZFS_QUIET);
+        let list_cut = raw.fields.remove(FIELD_LIST_CUT).is_some();
         let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
@@ -600,6 +601,9 @@ impl Pipeline {
         if sample {
             e.refresh_fingerprint();
             self.levels(&e, mount_key.as_deref(), now_ms, &mut outs);
+            if list_cut {
+                self.conditions.disk_list_was_cut();
+            }
             if let Some(q) = quiet {
                 self.quiet_datasets(e.time_ms, &q, now_ms, &mut outs);
             }

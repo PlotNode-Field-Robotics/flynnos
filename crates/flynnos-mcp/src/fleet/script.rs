@@ -127,7 +127,7 @@ fn fetch_and_check(i: &Install, ro_on_exit: bool) -> String {
         f
     );
     let cleanup = if ro_on_exit {
-        "rm -rf \"$W\"; ro || echo 'ro failed: run ro by hand' >&2"
+        "rm -rf \"$W\" || true; ro || echo 'ro failed: run ro by hand' >&2"
     } else {
         "rm -rf \"$W\""
     };
@@ -1042,6 +1042,23 @@ mod tests {
         let r = rollback(true, Version(0, 3, 21));
         assert!(r.contains("rw\ntrap 'ro' EXIT"));
         assert!(!rollback(false, Version(0, 3, 21)).contains("rw"));
+    }
+
+    #[test]
+    fn a_pikvm_goes_back_to_ro_even_when_cleaning_up_fails() {
+        let s = install(&inst(), true);
+        let cleanup = s.lines().find(|l| l.starts_with("cleanup() {")).unwrap();
+        let run = format!(
+            "set -euo pipefail\nrm() {{ return 1; }}\nro() {{ echo went-ro; }}\nW=/nonexistent\n{cleanup}\ntrap cleanup EXIT\nfalse\n"
+        );
+        let o = std::process::Command::new("bash")
+            .args(["-c", &run])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("went-ro"),
+            "{o:?}"
+        );
     }
 
     #[test]

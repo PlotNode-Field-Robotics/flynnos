@@ -119,6 +119,9 @@ struct Job {
 /// What is saved across restarts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Conditions {
+    /// This sampling round's list of disks was cut short.
+    #[serde(default)]
+    list_cut: bool,
     /// By a hash of the mount point as the device has it, never sent.
     #[serde(default)]
     disks: BTreeMap<String, Level>,
@@ -364,14 +367,21 @@ impl Conditions {
             .any(|(k, l)| k != key && l.over && l.subject == subject)
     }
 
+    /// The round's list was cut short: a disk that is not in it may still
+    /// be mounted, so none counts as gone for it.
+    pub fn disk_list_was_cut(&mut self) {
+        self.list_cut = true;
+    }
+
     /// A new round of disk samples: a full disk that stopped appearing is
     /// no longer mounted, so it is over.
     fn new_disk_round(&mut self, device: &str, t: i64, out: &mut Vec<Said>) {
         let last = self.disk_round_ms;
         self.disk_round_ms = t;
+        let cut_short = std::mem::take(&mut self.list_cut);
         let mut gone = Vec::new();
         self.disks.retain(|_, l| {
-            if l.round_ms == last {
+            if l.round_ms == last || cut_short {
                 return true;
             }
             l.missed += 1;
