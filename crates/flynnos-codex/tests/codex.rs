@@ -434,6 +434,52 @@ fn only_the_owner_pins_or_unpins() {
     t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"edited"}}]));
 }
 
+/// FT-1548: an agent cannot move a flynn-saw claim to another model or
+/// firmware, or change when or under which id he saw it.
+#[test]
+fn an_agent_cannot_move_a_flynn_saw_claim() {
+    let t = boot();
+    let id = t.article(json!({"title":"Meter"}));
+    t.run_owner(
+        json!([{"op":"add_claim","id":id,"claim":{"text":"Fan is loud","mark":"flynn-saw",
+        "applies":{"model":"Test 6000","hw_rev":"B","firmware":"3.2"}}}]),
+    );
+    let his = t.item(&id).fields["claims"][0].clone();
+    for (key, value) in [
+        (
+            "applies",
+            json!({"model":"Test 6000","hw_rev":"B","firmware":"4.0"}),
+        ),
+        (
+            "applies",
+            json!({"model":"Test 9000","hw_rev":"B","firmware":"3.2"}),
+        ),
+        ("applies", Value::Null),
+        ("at", json!("2027-01-15")),
+    ] {
+        let mut moved = his.clone();
+        if value.is_null() {
+            moved.as_object_mut().unwrap().remove(key);
+        } else {
+            moved[key] = value;
+        }
+        let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+            "set":{"claims":[moved]},"reason":"tidy"}]));
+        assert!(first_problem(&r).contains("CDX-014"), "{key}: {r:?}");
+    }
+    // nor give his claim's id to another one
+    let mut taken = his.clone();
+    taken["id"] = json!("c9");
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"id":his["id"],"text":"mine","mark":"tested"}, taken]},
+        "reason":"tidy"}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    // as it stands, with a claim of its own beside it: fine
+    t.run(json!([{"op":"add_claim","id":id,"reason":"manual",
+        "claim":{"text":"10 A max","mark":"source-says"}}]));
+    assert_eq!(t.item(&id).fields["claims"][0], his);
+}
+
 #[test]
 fn a_snippet_survives_letters_that_change_size_when_lower_cased() {
     let t = boot();
