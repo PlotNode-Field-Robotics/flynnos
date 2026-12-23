@@ -326,7 +326,9 @@ All report only: nothing is installed, restarted or repaired.
 - With automatic security updates on (apt: `unattended-upgrade`, its timer
   and `APT::Periodic::Unattended-Upgrade`; dnf: a `dnf-automatic` timer that
   applies), a security update is reported only after it has waited 36 hours of
-  polls. If that cannot be read, they count as off.
+  polls, counted by package name. A setting that cannot be read keeps its last
+  answer (never read counts as off). An open report ends only when no security
+  update waits, and a failed `apt-get` or `dnf` ends nothing.
 - What each manager can tell: apt names security, other and held packages and
   the reboot's packages (`/run/reboot-required.pkgs`); dnf names security and
   other updates and what `needs-restarting` lists, not holds; pacman names

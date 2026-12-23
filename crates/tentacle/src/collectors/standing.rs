@@ -87,6 +87,9 @@ struct Kept {
     waited: BTreeMap<String, i64>,
     #[serde(default)]
     looked_ms: i64,
+    /// Whether automatic updates were on, the last time it could be read.
+    #[serde(default)]
+    auto: Option<bool>,
 }
 
 /// What a collector has said and not yet taken back.
@@ -124,6 +127,13 @@ impl Standing {
         {
             self.written.clone_from(&self.kept);
         }
+    }
+
+    /// The automatic-updates setting: what was read, or the last answer
+    /// when it could not be. Never read at all counts as off.
+    pub fn auto(&mut self, read: Option<bool>) -> bool {
+        self.kept.auto = read.or(self.kept.auto);
+        self.kept.auto.unwrap_or(false)
     }
 
     /// Is this said and not taken back?

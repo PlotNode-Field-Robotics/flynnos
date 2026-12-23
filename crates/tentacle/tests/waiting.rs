@@ -14,6 +14,7 @@ use tentacle::collectors::Poll;
 use tentacle::collectors::packages::{self, AUTO_GRACE_MS, Packages};
 use tentacle::collectors::smart::Smart;
 use tentacle::pipeline::{Out, Pipeline, Settings};
+use tentacle::util::CmdOutput;
 
 const T0: i64 = 1_800_000_000_000;
 const MIN: i64 = 60_000;
@@ -40,9 +41,15 @@ fn script(root: &Path, file: &str, body: &str) {
 /// An apt device whose simulation says what `upgrade.txt` holds.
 fn apt_root(name: &str) -> PathBuf {
     let root = tmp(name);
-    let say = |f: &str| format!("#!/bin/sh\ncat \"{}\"\n", root.join(f).display());
-    script(&root, "usr/bin/apt-get", &say("upgrade.txt"));
-    script(&root, "usr/bin/apt-config", &say("periodic.txt"));
+    // says `<what>.txt` and ends as `<what>.code` says
+    let say = |what: &str| {
+        let at = root.join(what).display().to_string();
+        format!("#!/bin/sh\ncat \"{at}.txt\"\nexit \"$(cat \"{at}.code\")\"\n")
+    };
+    script(&root, "usr/bin/apt-get", &say("upgrade"));
+    script(&root, "usr/bin/apt-config", &say("periodic"));
+    put(&root, "upgrade.code", "0");
+    put(&root, "periodic.code", "0");
     put(&root, "upgrade.txt", "");
     put(&root, "periodic.txt", "");
     put(&root, "var/lib/dpkg/lock", "");
@@ -228,7 +235,7 @@ fn with_automatic_updates_on_only_what_a_daily_run_left_is_reported() {
     for i in 1..5 {
         assert!(standing(&poll(&mut c, T0 + i * 6 * HOUR)).is_empty(), "{i}");
     }
-    put(&root, "upgrade.txt", &security("pg-ssl", "1.2"));
+    put(&root, "upgrade.txt", &security("pg-web", "2.0"));
     assert!(standing(&poll(&mut c, T0 + 30 * HOUR)).is_empty());
     // the device was off for days: that was no chance to install it
     let mut t = T0 + 200 * HOUR;
@@ -244,7 +251,7 @@ fn with_automatic_updates_on_only_what_a_daily_run_left_is_reported() {
         said,
         [(
             "security waiting".to_string(),
-            "1 security updates pending: pg-ssl (automatic updates have not installed them)"
+            "1 security updates pending: pg-web (automatic updates have not installed them)"
                 .to_string()
         )]
     );
@@ -376,4 +383,143 @@ fn the_tools_own_words_are_read() {
     let many: Vec<String> = (0..40).map(|i| format!("pg-package-{i:02}")).collect();
     let list = packages::name_list(&many, 40);
     assert_eq!(list, "pg-package-00, pg-package-01 and 38 more");
+}
+
+/// Polls every 6 hours from `from` to `to`, and every standing line said.
+fn every_six_hours(c: &mut Packages, from: i64, to: i64) -> Vec<(String, String)> {
+    (from..=to)
+        .step_by(6)
+        .flat_map(|h| standing(&poll(c, T0 + h * HOUR)))
+        .collect()
+}
+
+#[test]
+fn a_failed_simulation_ends_nothing_and_keeps_the_ages() {
+    // an open report: apt-get failing, or killed, says nothing about it
+    let root = apt_root("aptfail");
+    let mut c = collector(&root);
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    assert_eq!(standing(&poll(&mut c, T0)).len(), 1);
+    put(&root, "upgrade.txt", "");
+    put(&root, "upgrade.code", "100");
+    let failed = poll(&mut c, T0 + 6 * HOUR);
+    assert!(standing(&failed).is_empty(), "{failed:?}");
+    assert!(
+        failed
+            .iter()
+            .any(|e| e.message == "apt-get -s upgrade failed (exit 100)"),
+        "{failed:?}"
+    );
+    script(&root, "usr/bin/apt-get", "#!/bin/sh\nkill -9 $$\n");
+    assert!(standing(&poll(&mut c, T0 + 12 * HOUR)).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+
+    // and the 36 hours are not started again
+    let root = apt_root("aptages");
+    automatic_updates_on(&root);
+    let mut c = collector(&root);
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    assert!(every_six_hours(&mut c, 0, 30).is_empty());
+    put(&root, "upgrade.code", "100");
+    assert!(every_six_hours(&mut c, 36, 36).is_empty());
+    put(&root, "upgrade.code", "0");
+    assert_eq!(every_six_hours(&mut c, 42, 42).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_newer_version_is_as_old_and_an_open_report_ends_only_when_none_waits() {
+    let root = apt_root("versions");
+    automatic_updates_on(&root);
+    let mut c = collector(&root);
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    assert!(every_six_hours(&mut c, 0, 24).is_empty());
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.2"));
+    let said = every_six_hours(&mut c, 30, 36);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, "security waiting");
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.3"));
+    let said = every_six_hours(&mut c, 42, 42);
+    assert!(
+        said.iter().all(|(w, _)| w == "security waiting"),
+        "{said:?}"
+    );
+    // the old one is installed while a fresh one waits: still open
+    put(&root, "upgrade.txt", &security("pg-web", "2.0"));
+    assert_eq!(
+        every_six_hours(&mut c, 48, 48),
+        [(
+            "security waiting".to_string(),
+            "1 security updates pending: pg-web".to_string()
+        )]
+    );
+    put(&root, "upgrade.txt", "");
+    assert_eq!(every_six_hours(&mut c, 54, 54)[0].0, "security cleared");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_setting_that_cannot_be_read_keeps_its_last_answer() {
+    let root = apt_root("aptconfig");
+    automatic_updates_on(&root);
+    let mut c = collector(&root);
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    assert!(every_six_hours(&mut c, 0, 0).is_empty());
+    put(&root, "periodic.code", "1");
+    assert!(every_six_hours(&mut c, 6, 6).is_empty(), "still on");
+    // a restart remembers it too
+    let mut c = collector(&root);
+    assert!(every_six_hours(&mut c, 12, 12).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+
+    // never read: off
+    let root = apt_root("aptconfig-never");
+    automatic_updates_on(&root);
+    put(&root, "periodic.code", "1");
+    put(&root, "upgrade.txt", &security("pg-ssl", "1.1"));
+    assert_eq!(every_six_hours(&mut collector(&root), 0, 0).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dnf4_and_dnf5_advisories_name_their_packages_and_headers_are_not_counted() {
+    let dnf5 = include_str!("fixtures/dnf5-advisory-security.txt");
+    let dnf4 = "Last metadata expiration check: 0:01:00 ago.\n\
+                FEDORA-2026-ab12 Important/Sec. pg-ssl-libs-1:3.2.1-4.fc41.x86_64\n";
+    assert_eq!(
+        packages::dnf_security_pkgs(dnf5),
+        [
+            ("pg-ssl-libs".to_string(), "1:3.2.1-4.fc41".to_string()),
+            ("pg-web".to_string(), "2.0-1.fc41".to_string())
+        ]
+    );
+    assert_eq!(packages::parse_dnf_security(dnf5), 2);
+    assert_eq!(packages::parse_dnf_security(dnf4), 1);
+    let ran = |code, stdout: &str| CmdOutput {
+        code: Some(code),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    };
+    let p = packages::dnf_pending(&ran(0, ""), Ok(ran(0, dnf5)));
+    assert_eq!(p.security, 2);
+}
+
+#[test]
+fn a_drive_that_will_not_open_as_scsi_is_asked_as_sat() {
+    let dir = tmp("sat");
+    script(
+        &dir,
+        "smartctl",
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *--scan*) echo '{\"devices\":[{\"name\":\"/dev/x\",\"type\":\"scsi\"}]}' ;;\n\
+         *\"-d sat\"*) echo '{\"device\":{\"name\":\"/dev/x\"},\"smart_status\":{\"passed\":true}}' ;;\n\
+         *) echo '{\"smartctl\":{\"exit_status\":2},\"device\":{\"name\":\"/dev/x\"}}'; exit 2 ;;\n\
+         esac\n",
+    );
+    let tool = dir.join("smartctl").display().to_string();
+    let mut s = Smart::new(tool, Vec::new(), Duration::from_secs(60));
+    let out = poll(&mut s, T0);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].field("passed"), Some("true"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

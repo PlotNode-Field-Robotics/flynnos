@@ -106,6 +106,29 @@ pub fn parse_apt(text: &str) -> Pending {
     p
 }
 
+/// The apt result. A simulation that did not end with exit 0 (100, a signal)
+/// says nothing about what waits: the counts are unknown, never zero.
+pub fn apt_pending(o: &CmdOutput) -> Pending {
+    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&o.stderr));
+    let p = parse_apt(&text);
+    if o.code == Some(0) {
+        return p;
+    }
+    let code = o
+        .code
+        .map_or_else(|| "killed".to_string(), |c| format!("exit {c}"));
+    let mut problems = p.problems;
+    problems.push(format!("apt-get -s upgrade failed ({code})"));
+    Pending {
+        updates_unknown: true,
+        security_unknown: true,
+        problems,
+        ..Pending::default()
+    }
+}
+
 fn add_name(names: &mut Vec<String>, n: Option<&str>) {
     if let Some(n) = n
         && names.len() < MAX_NAMES
@@ -120,24 +143,30 @@ fn add_security(list: &mut Vec<(String, String)>, name: &str, version: &str) {
     }
 }
 
-/// The packages `dnf updateinfo list --security` names, from the last
-/// column of each advisory: `name-[epoch:]version-release.arch`.
+/// The package one advisory line names, as (name, `[epoch:]version-release`):
+/// dnf4 puts `name-[epoch:]version-release.arch` last, dnf5 puts it before
+/// the date and time it was issued. A header names none.
+fn advisory_package(line: &str) -> Option<(&str, &str)> {
+    const ARCHES: [&str; 8] = [
+        "x86_64", "aarch64", "noarch", "i686", "armv7hl", "ppc64le", "s390x", "src",
+    ];
+    line.split_whitespace().find_map(|word| {
+        let (nevr, arch) = word.rsplit_once('.')?;
+        if !ARCHES.contains(&arch) {
+            return None;
+        }
+        let release = nevr.rfind('-')?;
+        let version = nevr.get(..release)?.rfind('-')?;
+        let (name, rest) = (nevr.get(..version)?, nevr.get(version + 1..)?);
+        (!name.is_empty() && rest.starts_with(|c: char| c.is_ascii_digit())).then_some((name, rest))
+    })
+}
+
+/// The packages `dnf updateinfo list --security` names (dnf4 and dnf5).
 pub fn dnf_security_pkgs(text: &str) -> Vec<(String, String)> {
     let mut v = Vec::new();
-    for l in text.lines() {
-        if l.split_whitespace().count() < 3 || l.starts_with("Last metadata") {
-            continue;
-        }
-        let Some((nevr, _arch)) = l.split_whitespace().last().and_then(|n| n.rsplit_once('.'))
-        else {
-            continue;
-        };
-        let mut parts = nevr.rsplitn(3, '-');
-        if let (Some(release), Some(version), Some(name)) =
-            (parts.next(), parts.next(), parts.next())
-        {
-            add_security(&mut v, name, &format!("{version}-{release}"));
-        }
+    for (name, version) in text.lines().filter_map(advisory_package) {
+        add_security(&mut v, name, version);
     }
     v
 }
@@ -180,7 +209,7 @@ pub fn parse_dnf_check(text: &str) -> u64 {
 /// Parse `dnf updateinfo list --security`: one advisory per line.
 pub fn parse_dnf_security(text: &str) -> u64 {
     text.lines()
-        .filter(|l| l.split_whitespace().count() >= 3 && !l.starts_with("Last metadata"))
+        .filter(|l| advisory_package(l).is_some())
         .count() as u64
 }
 
@@ -388,8 +417,8 @@ fn base_events(device: &str, now_ms: i64, mgr: Manager, p: &Pending, reboot: boo
         }
     }
     let mut out = vec![sample.with_field("reboot_required", reboot.to_string())];
-    // dnf has no sync database: its failure is in `problems`.
-    if p.updates_unknown && mgr != Manager::Dnf {
+    // only pacman has a sync database: the others say why in `problems`.
+    if p.updates_unknown && mgr == Manager::Pacman {
         match p.sync_db_age_s {
             Some(age) if age >= SYNC_DB_STALE_S => out.push(
                 Event::new(
@@ -514,7 +543,8 @@ fn security_report(
     now_ms: i64,
     p: &Pending,
     waiting: &[String],
-    auto: bool,
+    // whether automatic updates are on, and left these behind
+    (auto, left_behind): (bool, bool),
     reboot: bool,
 ) -> Event {
     let n = match waiting.len() {
@@ -525,7 +555,7 @@ fn security_report(
     if !waiting.is_empty() {
         msg.push_str(&format!(": {}", name_list(waiting, NAMES_SECURITY)));
     }
-    if auto {
+    if left_behind {
         msg.push_str(" (automatic updates have not installed them)");
     }
     let others: Vec<String> = p
@@ -833,9 +863,9 @@ impl Packages {
         }
     }
 
-    /// Does the device install security updates by itself? Anything that
-    /// cannot be read is "no".
-    fn auto_security(&self, mgr: Manager) -> bool {
+    /// Does the device install security updates by itself? `None`: the
+    /// setting could not be read this time.
+    fn auto_security(&self, mgr: Manager) -> Option<bool> {
         // an enabled timer is a link in timers.target.wants; a masked one is
         // a link to /dev/null
         let timer = |name: &str| {
@@ -849,7 +879,7 @@ impl Packages {
                 if !self.at("/usr/bin/unattended-upgrade").exists()
                     || !timer("apt-daily-upgrade.timer")
                 {
-                    return false;
+                    return Some(false);
                 }
                 let bin = self.at("/usr/bin/apt-config");
                 let argv = [
@@ -857,17 +887,23 @@ impl Packages {
                     "dump".into(),
                     "APT::Periodic".into(),
                 ];
-                run_cmd(&argv, Duration::from_secs(30)).is_ok_and(|o| {
-                    o.code == Some(0) && apt_periodic_on(&String::from_utf8_lossy(&o.stdout))
-                })
+                let o = run_cmd(&argv, Duration::from_secs(30)).ok()?;
+                (o.code == Some(0)).then(|| apt_periodic_on(&String::from_utf8_lossy(&o.stdout)))
             }
             Manager::Dnf => {
-                timer("dnf-automatic-install.timer")
-                    || ((timer("dnf-automatic.timer") || timer("dnf5-automatic.timer"))
-                        && std::fs::read_to_string(self.at("/etc/dnf/automatic.conf"))
-                            .is_ok_and(|c| dnf_applies(&c)))
+                if timer("dnf-automatic-install.timer") {
+                    return Some(true);
+                }
+                if !timer("dnf-automatic.timer") && !timer("dnf5-automatic.timer") {
+                    return Some(false);
+                }
+                match std::fs::read_to_string(self.at("/etc/dnf/automatic.conf")) {
+                    Ok(c) => Some(dnf_applies(&c)),
+                    // no file of its own: dnf's default applies nothing
+                    Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(false),
+                }
             }
-            Manager::Pacman => false,
+            Manager::Pacman => Some(false),
         }
     }
 
@@ -883,33 +919,49 @@ impl Packages {
     ) {
         let waiting_reboot = reboot.as_ref().is_some_and(|(r, _)| *r);
         if !p.security_unknown && !p.updates_unknown {
-            let auto = p.security > 0 && self.auto_security(mgr);
-            let keys: Vec<String> = p
-                .security_pkgs
-                .iter()
-                .map(|(n, v)| format!("{n} {v}"))
-                .collect();
-            // a poll counts as its own interval at most: time off is not
-            // time the daily run had
-            let gap_max = i64::try_from(self.interval.as_millis())
-                .unwrap_or(i64::MAX)
-                .saturating_add(3_600_000);
-            let old = self.standing.waited(&keys, now_ms, gap_max, AUTO_GRACE_MS);
-            let waiting: Vec<String> = p
-                .security_pkgs
-                .iter()
-                .zip(old)
-                .filter(|(_, old)| !auto || *old)
-                .map(|((n, _), _)| n.clone())
-                .collect();
-            // a count with no names cannot be aged: said as it stands
-            if !waiting.is_empty() || (p.security > 0 && p.security_pkgs.is_empty()) {
-                let auto = auto && !waiting.is_empty();
-                let line = security_report(device, now_ms, p, &waiting, auto, waiting_reboot);
-                self.standing.holds(standing::SECURITY, line, out);
-            } else {
+            if p.security == 0 {
+                self.standing.waited(&[], now_ms, 0, AUTO_GRACE_MS);
                 self.standing
                     .ended(standing::SECURITY, device, Source::Packages, now_ms, out);
+            } else {
+                let read = self.auto_security(mgr);
+                let auto = self.standing.auto(read);
+                // by name: a newer version of one still waiting is as old
+                let names: Vec<String> = p.security_pkgs.iter().map(|(n, _)| n.clone()).collect();
+                // a poll counts as its own interval at most: time off is not
+                // time the daily run had
+                let gap_max = i64::try_from(self.interval.as_millis())
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(3_600_000);
+                // a count with no names says nothing about their ages
+                let old = if names.is_empty() {
+                    Vec::new()
+                } else {
+                    self.standing.waited(&names, now_ms, gap_max, AUTO_GRACE_MS)
+                };
+                let mut waiting: Vec<String> = names
+                    .iter()
+                    .zip(old)
+                    .filter(|(_, old)| !auto || *old)
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                let left_behind = auto && !waiting.is_empty();
+                // an open report is not over while any still waits
+                if waiting.is_empty() && self.standing.is_open(standing::SECURITY) {
+                    waiting.clone_from(&names);
+                }
+                // a count with no names cannot be aged: said as it stands
+                if !waiting.is_empty() || names.is_empty() {
+                    let line = security_report(
+                        device,
+                        now_ms,
+                        p,
+                        &waiting,
+                        (auto, left_behind),
+                        waiting_reboot,
+                    );
+                    self.standing.holds(standing::SECURITY, line, out);
+                }
             }
         }
         if !p.updates_unknown {
@@ -1054,10 +1106,7 @@ impl Packages {
                     ],
                     t,
                 )?;
-                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-                text.push('\n');
-                text.push_str(&String::from_utf8_lossy(&o.stderr));
-                parse_apt(&text)
+                apt_pending(&o)
             }
             Manager::Dnf => {
                 let o = run_cmd(&s(&["dnf", "-q", "--cacheonly", "check-update"]), t)?;

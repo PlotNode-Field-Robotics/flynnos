@@ -1,0 +1,3 @@
+Name             Type     Severity  Package                              Issued
+FEDORA-2026-ab12 security Important pg-ssl-libs-1:3.2.1-4.fc41.x86_64    2026-12-01 01:02:03
+FEDORA-2026-cd34 security Moderate  pg-web-2.0-1.fc41.noarch             2026-12-02 04:05:06

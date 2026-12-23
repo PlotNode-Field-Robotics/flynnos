@@ -561,10 +561,11 @@ impl Poll for Smart {
             // A SATA disk behind a USB bridge or an HBA is scanned as
             // `scsi` and then answers with no health data: ask it again
             // as `-d sat`.
+            // Opening it as `scsi` may fail outright; `sat` may still work.
             if kind == "scsi"
-                && res
+                && !res
                     .as_ref()
-                    .is_ok_and(|r| r.passed.is_none() && r.model.is_none())
+                    .is_ok_and(|r| r.passed.is_some() || r.model.is_some())
             {
                 let mut sat = argv.clone();
                 if let Some(i) = sat.iter().position(|a| a == "scsi") {
