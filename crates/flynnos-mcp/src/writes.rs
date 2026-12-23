@@ -1781,16 +1781,13 @@ where
         if !bad.is_empty() {
             return arg_refused(self.def(op), &bad);
         }
-        // `medium` and `tag` are taken as the words they mean
-        let worded = args.get("ops").and_then(crate::op_words::read);
-        let mut mapped = Vec::new();
+        // a where filter's `tag` is taken as `tags`
         let respelled;
-        let args = match worded {
+        let args = match args.get("ops").and_then(crate::op_words::read) {
             None => args,
-            Some(w) => {
-                mapped = w.mapped;
+            Some(ops) => {
                 let mut a = args.clone();
-                a["ops"] = w.ops;
+                a["ops"] = ops;
                 respelled = a;
                 &respelled
             }
@@ -1834,7 +1831,6 @@ where
                 let counts = json!(p.counts);
                 let warnings: Vec<Value> = p.warnings.iter().map(|w| w.to_json()).collect();
                 let mut pv = p.preview;
-                crate::op_words::note(&mut pv, &mapped);
                 let mut omitted = 0;
                 if args["preview"].as_str() != Some("full") {
                     compact_preview(&mut pv);
@@ -2156,7 +2152,7 @@ where
         };
         let key = Self::key_of(args);
         let worded = args.get("ops").and_then(crate::op_words::read);
-        let inline = worded.as_ref().map(|w| &w.ops).or_else(|| args.get("ops"));
+        let inline = worded.as_ref().or_else(|| args.get("ops"));
         if inline.is_some() == args.get("plan_id").is_some() {
             return arg_refused(
                 self.def(op),
@@ -3127,8 +3123,8 @@ fn link_words(
 
 /// FT-1653: a two-way link is stored lower id first, so its record does not
 /// say which end the writer named first. Echo the order of the sent link or
-/// unlink op; with no op to go by (a replay, a link on a create), claim no
-/// direction.
+/// unlink op; when no such op names both ends (a link made by a `for_each`
+/// or in a create's `links`, an unlink by `LK-n`), claim no direction.
 fn two_way_words(
     r: &flynnos_links::LinkRecord,
     gone: bool,

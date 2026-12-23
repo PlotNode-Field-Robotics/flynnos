@@ -102,6 +102,43 @@ fn medium_is_normal_and_the_preview_says_so() {
     assert_eq!(f["priority"], "normal", "{g}");
 }
 
+/// FT-1642: a word a for_each fills in is mapped like one sent as it is.
+#[test]
+fn medium_from_a_for_each_value_is_normal() {
+    let c = core();
+    let p = ok(
+        &c,
+        "plan",
+        json!({"ops": [{"op": "for_each", "values": ["medium"], "template":
+            {"op": "create", "kind": "bug", "subject": "fan stalls", "severity": "{value}"}}]}),
+    );
+    let mapped = p["preview"][0]["mapped"].to_string();
+    assert!(mapped.contains("severity medium → normal"), "{p}");
+    ok(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-words-0151"}),
+    );
+    let g = ok(&c, "get", json!({"ids": ["FT-1"], "view": "full"}));
+    assert_eq!(g["items"][0]["fields"]["severity"], "normal", "{g}");
+}
+
+/// FT-1642: an update's `set` says the mapping in its preview row.
+#[test]
+fn an_update_of_medium_says_it_was_mapped() {
+    let c = core();
+    task(&c, "older work", "k-words-0161");
+    let g = ok(&c, "get", json!({"ids": ["FT-1"]}));
+    let p = ok(
+        &c,
+        "plan",
+        json!({"ops": [{"op": "update", "id": "FT-1",
+            "expected_version": g["items"][0]["v"], "set": {"priority": "medium"}}]}),
+    );
+    let mapped = p["preview"][0]["mapped"].to_string();
+    assert!(mapped.contains("priority medium → normal"), "{p}");
+}
+
 /// FT-1645: the syntax guide shows the create handle, and what it shows
 /// plans as written.
 #[test]
