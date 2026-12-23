@@ -5,7 +5,7 @@
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_devices::fake::FakeDevice;
 use flynnos_devices::{Grant, Hub, NoCredentials, parse_devices};
-use flynnos_items::store::CounterRng;
+use flynnos_items::store::{CounterRng, Rng};
 use flynnos_items::{ManualClock, TestSchema};
 use flynnos_tron::{DeviceApplyErr, Done, Plugins, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
@@ -603,4 +603,86 @@ fn a_failed_call_keeps_its_outcome_across_a_restart() {
     assert_eq!(o.steps[1]["index"], 1);
     assert!(fake.ran().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan numbers that count down, so the newest plan has the lowest one.
+struct Falling(std::sync::atomic::AtomicU64);
+impl Rng for Falling {
+    fn fill(&self, buf: &mut [u8]) {
+        let n = self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        for (b, x) in buf.iter_mut().rev().zip(n.to_be_bytes().iter().rev()) {
+            *b = *x;
+        }
+    }
+}
+
+fn falling(clock: &Arc<ManualClock>, hub: Arc<Hub>) -> Tron<MemStore> {
+    Tron::boot(
+        MemStore::new(),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig {
+            owner_verifier: None,
+            exporter: None,
+            devices: Some(hub),
+        },
+        clock.clone(),
+        Arc::new(Falling(std::sync::atomic::AtomicU64::new(1_000_000))),
+    )
+    .unwrap()
+}
+
+/// A plan that writes `key`, made a millisecond after the last.
+fn next_plan(t: &Tron<MemStore>, clock: &ManualClock, key: &str) -> u64 {
+    clock.advance(1);
+    t.plan_devices(&me(), &Grant::all(), &json!([set(key, "1")]))
+        .unwrap()
+        .n
+}
+
+#[test]
+fn an_evicted_device_plan_is_the_oldest_and_its_apply_runs_nothing() {
+    let (fake, h) = hub();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let t = falling(&clock, h);
+    // 32 are held: the 33rd makes room
+    let n: Vec<u64> = (0..33)
+        .map(|i| next_plan(&t, &clock, &format!("k{i}")))
+        .collect();
+    assert!(n.windows(2).all(|w| w[1] < w[0]), "newer numbers are lower");
+    assert!(matches!(
+        t.apply_devices(&me(), &Grant::all(), n[0], "evicted")
+            .unwrap_err(),
+        DeviceApplyErr::NotFound
+    ));
+    assert!(actions(&t).is_empty(), "nothing ran");
+    assert_eq!(fake.value("lab", "k0"), None);
+    for i in [1, 31, 32] {
+        let key = format!("k{i}");
+        applied(t.apply_devices(&me(), &Grant::all(), n[i], &key).unwrap());
+        assert_eq!(fake.value("lab", &key).as_deref(), Some("1"));
+    }
+}
+
+#[test]
+fn an_expired_device_plan_makes_room_before_any_live_one() {
+    let (fake, h) = hub();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let t = falling(&clock, h);
+    let first = next_plan(&t, &clock, "old");
+    clock.advance(flynnos_tron::PLAN_TTL_MS / 2);
+    let live: Vec<u64> = (0..31)
+        .map(|i| next_plan(&t, &clock, &format!("k{i}")))
+        .collect();
+    clock.advance(flynnos_tron::PLAN_TTL_MS / 2);
+    next_plan(&t, &clock, "new");
+    assert!(matches!(
+        t.apply_devices(&me(), &Grant::all(), first, "expired")
+            .unwrap_err(),
+        DeviceApplyErr::NotFound
+    ));
+    assert_eq!(fake.value("lab", "old"), None);
+    applied(
+        t.apply_devices(&me(), &Grant::all(), live[0], "oldest-live")
+            .unwrap(),
+    );
 }

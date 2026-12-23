@@ -483,15 +483,18 @@ where
         let mut im = self.im();
         im.prune(now);
         im.device_plans.retain(|_, p| p.expires_ms > now);
-        // at most 32 live plans per agent: drop the oldest
-        let mine: Vec<u64> = im
+        // at most 32 live plans per agent: drop the oldest. Plan numbers are
+        // random, so age is the expiry; the number only settles plans made
+        // in the same millisecond
+        let mut mine: Vec<(i64, u64)> = im
             .device_plans
             .iter()
             .filter(|(_, p)| p.who.agent() == who.agent())
-            .map(|(n, _)| *n)
+            .map(|(n, p)| (p.expires_ms, *n))
             .collect();
         if mine.len() >= 32 {
-            for n in &mine[..mine.len() - 31] {
+            mine.sort_unstable();
+            for (_, n) in &mine[..mine.len() - 31] {
                 im.device_plans.remove(n);
             }
         }
