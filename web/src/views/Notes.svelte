@@ -34,7 +34,8 @@
     type NoteRow,
     type Who,
   } from '../lib/notes';
-  import { hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
+  import { guardLeave, hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
+  import { status } from '../lib/status.svelte';
   import { failText, tagsOf } from '../lib/ticketEdit';
   import { addAll, pick } from '../lib/upload';
 
@@ -62,6 +63,8 @@
   let unsaved = $state('');
   /** The text and tags the editor started from: what a save is compared with. */
   let base = $state<{ body: string; tags: string[] } | null>(null);
+  /** Counts the drafts started: a save that answers late touches only its own. */
+  let draftNo = 0;
   /** The tags a new note's editor started with. */
   let newTags = '';
   let linking = $state(false);
@@ -118,6 +121,21 @@
     return () => ctl.abort();
   });
 
+  // someone else may have changed the open note: read it again on a live change
+  // and when the tab comes back. Only `one` is read anew, never the draft; an
+  // editor whose note moved shows both texts (changedElsewhere).
+  function reread() {
+    // a save on its way reads it again itself
+    if (!busy && route.id) oneReload += 1;
+  }
+  let seenSeq = status.lastSeq;
+  $effect(() => {
+    const seq = status.lastSeq;
+    if (seq === seenSeq) return;
+    seenSeq = seq;
+    untrack(reread);
+  });
+
   // a different note opened: leave the editor and the messages behind
   let shownId: string | null = null;
   $effect(() => {
@@ -140,7 +158,8 @@
       : mode === 'edit' && base !== null && (draftBody !== base.body || !sameTags(tagsOf(draftTags), base.tags)),
   );
 
-  // closing or reloading the tab (and the top bar's "?") asks first
+  // any way out of the screen (the router asks: Back, Search, the palette) and
+  // closing or reloading the tab (and the top bar's "?") ask first
   $effect(() => {
     if (!dirty) return;
     // read again when asked: the draft may just have been given up
@@ -148,7 +167,11 @@
       if (dirty) e.preventDefault();
     };
     addEventListener('beforeunload', onLeave);
-    return () => removeEventListener('beforeunload', onLeave);
+    const unguard = guardLeave(mayDrop);
+    return () => {
+      removeEventListener('beforeunload', onLeave);
+      unguard();
+    };
   });
 
   /** May the editor be left? Asks when that would lose something typed. */
@@ -232,6 +255,7 @@
   function startNew() {
     if (!mayDrop()) return;
     mode = 'new';
+    draftNo += 1;
     draftBody = '';
     draftTags = tag;
     newTags = tag;
@@ -247,19 +271,34 @@
       problem = 'Write something first.';
       return;
     }
+    const mine = draftNo;
+    const sent = { body: draftBody, tags: tagsOf(draftTags) };
+    const sentTags = draftTags;
     let made = '';
     const ok = await act(async () => {
-      made = await createNote(draftBody, tagsOf(draftTags), null);
+      made = await createNote(sent.body, sent.tags, null);
     }, 'Saved.');
-    if (ok && made) {
-      mode = 'read';
-      unsaved = '';
-      navigate('notes', null, made);
-    } else keepUnsaved();
+    // left, or another draft begun, while the answer was on its way: not ours to touch
+    if (draftNo !== mine || mode !== 'new') return;
+    if (!ok || !made) return keepUnsaved();
+    const more = draftBody !== sent.body || draftTags !== sentTags;
+    mode = 'read';
+    unsaved = '';
+    // the draft goes on as an edit of the made note, so opening it keeps the editor
+    if (more) shownId = made;
+    navigate('notes', null, made);
+    if (more) {
+      mode = 'edit';
+      base = sent;
+      said = SAVED_SOME;
+    }
   }
+
+  const SAVED_SOME = 'Saved. What you typed since is not saved yet.';
 
   function startEdit(n: Note) {
     mode = 'edit';
+    draftNo += 1;
     draftBody = n.body;
     draftTags = n.tags.join(', ');
     base = { body: n.body, tags: [...n.tags] };
@@ -307,10 +346,21 @@
       mode = 'read';
       return;
     }
-    if (await act(() => updateNote(n.id, n.v, set, unset), 'Saved.')) {
-      mode = 'read';
-      unsaved = '';
-    } else keepUnsaved();
+    const mine = draftNo;
+    const sent = { body: draftBody, tags };
+    const sentTags = draftTags;
+    const ok = await act(() => updateNote(n.id, n.v, set, unset), 'Saved.');
+    // another note, or another draft, is on screen by now: not ours to touch
+    if (draftNo !== mine || route.id !== n.id) return;
+    if (!ok) return keepUnsaved();
+    unsaved = '';
+    if (draftBody === sent.body && draftTags === sentTags) mode = 'read';
+    else if (mode === 'edit') {
+      // typed since Save: the editor stays, now compared with what was saved
+      base = sent;
+      if (one?.v === n.v) one = { ...n, ...sent };
+      said = SAVED_SOME;
+    }
   }
 
   async function tick(n: Note, line: number, box: HTMLInputElement) {
@@ -378,6 +428,7 @@
 </script>
 
 <svelte:window onclickcapture={guardLinks} />
+<svelte:document onvisibilitychange={() => document.visibilityState === 'visible' && reread()} />
 
 {#snippet who_chip(n: NoteRow)}
   <span class="by" class:agent={!n.mine}>{byWords(n)}</span>
