@@ -45,7 +45,9 @@ expect = "off"
 kind = "service"
 match = ["unit=once.service"]
 expect = "running"
+"#;
 
+const TYPO: &str = r#"
 [node.gone]
 kind = "service"
 match = ["unit=typo.service"]
@@ -178,22 +180,17 @@ fn installed(list: &[&str]) -> UnitReport {
 /// Everything the map expects running is running.
 fn good() -> StateReport {
     StateReport {
-        units: Some(Section {
-            items: Some(names(&["web.service", "ssh.service"])),
-        }),
+        units: Some(Section::of(names(&["web.service", "ssh.service"]))),
         oneshot: names(&["once.service"]),
-        mounts: Some(Section {
-            items: Some(names(&["/", "/mnt/data"])),
-        }),
-        containers: Some(Section {
-            items: Some(vec![container("proxy", "running")]),
-        }),
+        mounts: Some(Section::of(names(&["/", "/mnt/data"]))),
+        containers: Some(Section::of(vec![container("proxy", "running")])),
         installed: Some(installed(&[
             "web.service",
             "ssh.service",
             "old.service",
             "once.service",
         ])),
+        installed_over: false,
     }
 }
 
@@ -208,9 +205,7 @@ fn container(name: &str, state: &str) -> ContainerState {
 /// `good()` with the web service stopped.
 fn web_down() -> StateReport {
     let mut r = good();
-    r.units = Some(Section {
-        items: Some(names(&["ssh.service"])),
-    });
+    r.units = Some(Section::of(names(&["ssh.service"])));
     r
 }
 
@@ -223,7 +218,12 @@ struct Box_ {
 
 impl Box_ {
     fn new(tag: &str) -> Box_ {
+        Box_::with_map(tag, MAP)
+    }
+
+    fn with_map(tag: &str, map: &str) -> Box_ {
         let tmp = Tmp::new(tag);
+        std::fs::write(tmp.path().join("maps/DV-13.toml"), map).unwrap();
         let lines = Lines::default();
         let kora = open(tmp.path(), &lines, T0);
         let key = enrol(&kora);
@@ -266,6 +266,34 @@ impl Box_ {
             .clone()
     }
 
+    fn web_rows(&self) -> Vec<Value> {
+        let mut rows = self.rows();
+        rows.retain(|r| r.to_string().contains("web.service"));
+        rows
+    }
+
+    /// Start the server again, later.
+    fn restart(self, at: i64) -> Box_ {
+        let Box_ {
+            tmp,
+            lines,
+            kora,
+            key,
+        } = self;
+        drop(kora);
+        let kora = open(tmp.path(), &lines, at);
+        Box_ {
+            tmp,
+            lines,
+            kora,
+            key,
+        }
+    }
+
+    fn set_map(&self, text: &str) {
+        std::fs::write(self.tmp.path().join("maps/DV-13.toml"), text).unwrap();
+    }
+
     fn open_incidents(&self) -> Vec<String> {
         self.kora.with_real(|e| {
             e.incidents()
@@ -291,36 +319,38 @@ impl Box_ {
 
 #[test]
 fn a_stopped_service_is_one_record_after_ten_minutes_and_closes_when_back() {
-    let b = Box_::new("stopped");
+    let b = Box_::with_map("stopped", &format!("{MAP}{TYPO}"));
     b.run(T0, T0 + 4 * MIN, &good());
     assert!(b.rows().is_empty());
     let down = T0 + 6 * MIN;
     b.run(down, down + 8 * MIN, &web_down());
-    assert!(b.rows().is_empty(), "not ten minutes yet");
+    assert!(b.web_rows().is_empty(), "not ten minutes yet");
     b.run(down + 10 * MIN, down + 30 * MIN, &web_down());
-    let rows = b.rows();
+    // the never-installed one in the map is a row too
+    let rows = b.web_rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     let text = rows[0].to_string();
     assert!(text.contains("web.service"), "{text}");
     assert!(text.contains("Kora changes nothing"), "{text}");
     assert!(!text.contains("restart_unit"), "{text}");
-    assert_eq!(b.open_incidents().len(), 1);
+    assert_eq!(b.open_incidents().len(), 2);
     let h = b.health(down + 30 * MIN);
     assert_eq!(h["expected"], 5, "{h}");
     assert_eq!(h["off"], 1, "{h}");
     assert_eq!(h["missing"], 1, "{h}");
     assert_eq!(h["running"], 2, "{h}");
     assert_eq!(h["not_installed"], json!(["typo.service"]), "{h}");
+    assert_eq!(h["notes"], json!([]), "{h}");
     assert_eq!(h["one_shot_ignored"], json!(["once.service"]), "{h}");
     b.run(down + 32 * MIN, down + 34 * MIN, &good());
-    assert!(b.open_incidents().is_empty());
+    assert_eq!(b.open_incidents().len(), 1, "typo.service stays");
     // said once, not at every report
     assert_eq!(b.said("typo.service is not installed"), 1);
     assert_eq!(b.said("once.service is a one-shot"), 1);
     // down again the same day: the same row, counted
     let again = down + 2 * HOUR;
     b.run(again, again + 12 * MIN, &web_down());
-    let rows = b.rows();
+    let rows = b.web_rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["seen_count"], 2, "{rows:?}");
 }
@@ -330,9 +360,7 @@ fn an_update_or_a_recreated_container_is_not_reported() {
     let b = Box_::new("update");
     b.run(T0, T0 + 2 * MIN, &good());
     let mut recreating = web_down();
-    recreating.containers = Some(Section {
-        items: Some(vec![]),
-    });
+    recreating.containers = Some(Section::of(vec![]));
     b.run(T0 + 4 * MIN, T0 + 12 * MIN, &recreating);
     b.run(T0 + 14 * MIN, T0 + 40 * MIN, &good());
     assert!(b.rows().is_empty(), "{:?}", b.rows());
@@ -342,12 +370,8 @@ fn an_update_or_a_recreated_container_is_not_reported() {
 fn a_stopped_container_and_a_lost_mount_are_each_one_record() {
     let b = Box_::new("others");
     let mut r = good();
-    r.containers = Some(Section {
-        items: Some(vec![container("proxy", "exited")]),
-    });
-    r.mounts = Some(Section {
-        items: Some(names(&["/"])),
-    });
+    r.containers = Some(Section::of(vec![container("proxy", "exited")]));
+    r.mounts = Some(Section::of(names(&["/"])));
     b.run(T0, T0 + 30 * MIN, &r);
     let rows = b.rows();
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -361,9 +385,7 @@ fn what_is_off_on_purpose_is_never_reported() {
     let b = Box_::new("off");
     b.run(T0, T0 + 30 * MIN, &good());
     let mut r = good();
-    r.units = Some(Section {
-        items: Some(names(&["web.service", "old.service"])),
-    });
+    r.units = Some(Section::of(names(&["web.service", "old.service"])));
     b.run(T0 + 32 * MIN, T0 + 60 * MIN, &r);
     assert!(b.rows().is_empty(), "{:?}", b.rows());
 }
@@ -372,16 +394,16 @@ fn what_is_off_on_purpose_is_never_reported() {
 fn unknown_and_absent_are_never_missing() {
     let b = Box_::new("unknown");
     let unknown = StateReport {
-        units: Some(Section { items: None }),
-        mounts: Some(Section { items: None }),
-        containers: Some(Section { items: None }),
+        units: Some(Section::default()),
+        mounts: Some(Section::default()),
+        containers: Some(Section::default()),
         ..StateReport::default()
     };
     b.run(T0, T0 + 30 * MIN, &unknown);
     b.run(T0 + 32 * MIN, T0 + 60 * MIN, &StateReport::default());
     assert!(b.rows().is_empty(), "{:?}", b.rows());
     let h = b.health(T0 + 60 * MIN);
-    assert_eq!(h["unknown"], 5, "{h}");
+    assert_eq!(h["unknown"], 4, "{h}");
     // unknown starts the ten minutes again
     let at = T0 + 62 * MIN;
     b.run(at, at + 8 * MIN, &web_down());
@@ -398,7 +420,7 @@ fn a_silent_device_is_judged_only_by_what_it_reports() {
     b.run(T0 + HOUR, T0 + HOUR + 8 * MIN, &web_down());
     b.kora.tick(T0 + 2 * HOUR, None);
     assert!(b.rows().is_empty(), "{:?}", b.rows());
-    assert_eq!(b.health(T0 + 2 * HOUR)["unknown"], 5);
+    assert_eq!(b.health(T0 + 2 * HOUR)["unknown"], 4);
 }
 
 #[test]
@@ -431,12 +453,11 @@ fn a_report_that_waited_judges_nothing() {
 
 #[test]
 fn a_restart_of_the_server_makes_no_burst_and_loses_nothing() {
-    let mut b = Box_::new("restart");
+    let b = Box_::new("restart");
     b.run(T0, T0 + 20 * MIN, &web_down());
     assert_eq!(b.rows().len(), 1);
     let at = T0 + 22 * MIN;
-    drop(b.kora);
-    b.kora = open(b.tmp.path(), &b.lines, at);
+    let b = b.restart(at);
     b.run(at, at + 20 * MIN, &web_down());
     assert_eq!(b.rows().len(), 1, "{:?}", b.rows());
     assert_eq!(b.open_incidents().len(), 1);
@@ -527,22 +548,22 @@ fn a_hostile_report_is_taken_and_believed_in_nothing() {
     let b = Box_::new("hostile");
     let many: Vec<String> = (0..5000).map(|i| format!("u{i}.service")).collect();
     let hostile = StateReport {
-        units: Some(Section {
-            items: Some(many.clone()),
-        }),
+        units: Some(Section::of(many.clone())),
         oneshot: names(&["\u{1b}[31m", &"x".repeat(10_000)]),
-        mounts: Some(Section { items: Some(many) }),
-        containers: Some(Section {
-            items: Some(vec![container(&"n".repeat(5000), "running\n"); 200]),
-        }),
+        mounts: Some(Section::of(many)),
+        containers: Some(Section::of(vec![
+            container(&"n".repeat(5000), "running\n");
+            200
+        ])),
         installed: Some(UnitReport {
             digest: "nonsense".into(),
             names: Some(names(&["a b\n.service"])),
         }),
+        ..StateReport::default()
     };
     b.run(T0, T0 + 30 * MIN, &hostile);
     assert!(b.rows().is_empty(), "{:?}", b.rows());
-    assert_eq!(b.health(T0 + 30 * MIN)["unknown"], 5);
+    assert_eq!(b.health(T0 + 30 * MIN)["unknown"], 4);
     // and the raw store does not keep the reports
     let size: u64 = walk(&b.tmp.path().join("kora"));
     assert!(size < 1 << 20, "{size}");
@@ -580,4 +601,172 @@ fn a_map_that_is_refused_judges_nothing_and_says_why() {
     assert!(b.rows().is_empty());
     assert_eq!(b.said("dependency map DV-13.toml refused"), 1);
     assert_eq!(b.health(T0 + 30 * MIN), Value::Null);
+}
+
+/// Without `web.service` anywhere on the device.
+fn web_removed() -> StateReport {
+    let mut r = web_down();
+    r.installed = Some(installed(&["ssh.service", "old.service", "once.service"]));
+    r
+}
+
+#[test]
+fn a_removed_package_is_reported_as_not_installed() {
+    let b = Box_::new("removed");
+    b.run(T0, T0 + 4 * MIN, &good());
+    b.run(T0 + 6 * MIN, T0 + 14 * MIN, &web_removed());
+    assert!(b.rows().is_empty(), "not ten minutes yet");
+    b.run(T0 + 16 * MIN, T0 + 30 * MIN, &web_removed());
+    let rows = b.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let text = rows[0].to_string();
+    assert!(text.contains("is not installed on this device"), "{text}");
+    let h = b.health(T0 + 30 * MIN);
+    assert_eq!(h["not_installed"], json!(["web.service"]), "{h}");
+    // installed again and running
+    b.run(T0 + 32 * MIN, T0 + 34 * MIN, &good());
+    assert!(b.open_incidents().is_empty());
+}
+
+#[test]
+fn a_unit_that_was_never_installed_is_one_record() {
+    let b = Box_::with_map("never", TYPO);
+    b.run(T0, T0 + HOUR, &good());
+    let rows = b.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0]
+            .to_string()
+            .contains("typo.service is not installed on this device"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn an_older_row_does_not_hide_a_later_stop() {
+    let b = Box_::new("oldrow");
+    let failed = Event::new(
+        "DV-13",
+        Source::Systemd,
+        T0,
+        Severity::Error,
+        "web.service: Failed with result 'exit-code'.",
+    )
+    .with_unit("web.service");
+    let unhealthy = Event::new(
+        "DV-13",
+        Source::Docker,
+        T0,
+        Severity::Error,
+        "container health_status: unhealthy",
+    )
+    .with_container("proxy");
+    let batch = batch_of("b-old", vec![failed, unhealthy], vec![], T0);
+    assert_eq!(post(&b.kora, &b.key, &batch, T0).status, 200);
+    // both come back and are seen running, then are stopped cleanly
+    b.run(T0 + 2 * MIN, T0 + 6 * MIN, &good());
+    let mut r = web_down();
+    r.containers = Some(Section::of(vec![container("proxy", "exited")]));
+    b.run(T0 + 8 * MIN, T0 + 24 * MIN, &r);
+    let text = json!(b.rows()).to_string();
+    assert_eq!(b.rows().len(), 2, "{text}");
+    assert!(text.contains("unit web.service"), "{text}");
+    assert!(text.contains("container proxy"), "{text}");
+}
+
+#[test]
+fn an_open_item_is_written_at_most_hourly_and_closes_at_once() {
+    let b = Box_::new("saves");
+    let saved = |b: &Box_| lines_with(&b.tmp.path().join("kora"), "expected_missing:unit");
+    b.run(T0, T0 + 20 * MIN, &web_down());
+    let first = saved(&b);
+    assert!(first >= 1);
+    b.run(T0 + 22 * MIN, T0 + 5 * HOUR, &web_down());
+    assert!(saved(&b) <= first + 6, "{} then {}", first, saved(&b));
+    let before = saved(&b);
+    b.send(T0 + 5 * HOUR + 2 * MIN, 100_000, Some(good()));
+    assert!(saved(&b) > before, "the close is written");
+}
+
+/// Lines holding `what` in every incidents file under `dir`.
+fn lines_with(dir: &Path, what: &str) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                lines_with(&p, what)
+            } else if e.file_name() == "incidents.jsonl" {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .lines()
+                    .filter(|l| l.contains(what))
+                    .count()
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn an_item_the_map_drops_is_closed_at_the_next_start() {
+    let turned_off = MAP.replacen("expect = \"running\"", "expect = \"off\"", 1);
+    let gone = "[node.plain]\nkind = \"service\"\nmatch = [\"unit=web.service\"]\n";
+    for (tag, map) in [
+        ("turnedoff", Some(turned_off.as_str())),
+        ("entrygone", Some(gone)),
+        ("mapgone", None),
+    ] {
+        let b = Box_::new(tag);
+        b.run(T0, T0 + 20 * MIN, &web_down());
+        assert_eq!(b.open_incidents().len(), 1, "{tag}");
+        match map {
+            Some(m) => b.set_map(m),
+            None => std::fs::remove_file(b.tmp.path().join("maps/DV-13.toml")).unwrap(),
+        }
+        // no report needed
+        let b = b.restart(T0 + 22 * MIN);
+        assert!(b.open_incidents().is_empty(), "{tag}");
+    }
+    // a refused map is still there: nothing closes
+    let b = Box_::new("refusedlater");
+    b.run(T0, T0 + 20 * MIN, &web_down());
+    b.set_map("[node.a]\nkind = \"service\"\nexpect = \"maybe\"\n");
+    let b = b.restart(T0 + 22 * MIN);
+    assert_eq!(b.open_incidents().len(), 1);
+}
+
+#[test]
+fn too_many_is_said_once_and_in_health() {
+    let b = Box_::new("over");
+    let mut r = good();
+    r.mounts = Some(Section::over());
+    r.installed = None;
+    r.installed_over = true;
+    b.run(T0, T0 + 30 * MIN, &r);
+    let notes = b.health(T0 + 30 * MIN)["notes"].to_string();
+    assert!(notes.contains("unknown: too many mounts"), "{notes}");
+    assert!(notes.contains("too many unit files"), "{notes}");
+    assert_eq!(b.said("too many mounts"), 1);
+    assert!(b.rows().is_empty(), "{:?}", b.rows());
+    b.send(T0 + 32 * MIN, 100_000, Some(good()));
+    assert_eq!(b.health(T0 + 32 * MIN)["notes"], json!([]));
+}
+
+#[test]
+fn a_part_unknown_for_six_hours_is_said_in_health() {
+    let b = Box_::new("blind");
+    let mut r = good();
+    r.containers = Some(Section::default());
+    b.run(T0, T0 + 5 * HOUR, &r);
+    assert_eq!(b.health(T0 + 5 * HOUR)["notes"], json!([]));
+    b.run(T0 + 5 * HOUR + 2 * MIN, T0 + 6 * HOUR + 2 * MIN, &r);
+    let notes = b.health(T0 + 6 * HOUR + 2 * MIN)["notes"].to_string();
+    assert!(
+        notes.contains("containers have been unknown for 6 hours"),
+        "{notes}"
+    );
+    assert!(b.rows().is_empty(), "{:?}", b.rows());
 }

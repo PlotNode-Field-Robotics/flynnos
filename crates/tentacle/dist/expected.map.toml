@@ -3,10 +3,13 @@
 #
 # A node with a unit=, container= or mount= match may say:
 #   expect = "running"  Kora records it (and changes nothing) when it is
-#                       missing or not active in every report for 10 minutes;
+#                       missing, not active or not installed in every report
+#                       for 10 minutes;
 #   expect = "off"      it is off on purpose and is never reported.
 # No expect: the node is topology only. A unit with no suffix is a .service;
-# for a one-shot service list its timer. `why` is one line for people.
+# for a one-shot service list its timer, for a socket-activated one its
+# .socket. `why` is one line for people. An older server refuses a map with
+# these lines: remove them before going back to one.
 
 [node.data_disk]
 kind   = "mount"

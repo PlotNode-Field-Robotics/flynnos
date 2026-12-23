@@ -40,13 +40,17 @@ fn set(list: &[&str]) -> BTreeSet<String> {
 fn mounts_are_read_without_the_systems_own() {
     let got = parse_mounts(MOUNTS);
     assert!(got.contains("/mnt/my data"));
-    assert!(!got.contains("/mnt/later"), "an automount point is not one");
+    // an automount point that nothing has touched since boot, or that
+    // unmounted when idle, is there
+    assert!(got.contains("/mnt/later"));
+    // its automount unit gone: no line, so it is missing
+    assert!(!parse_mounts("/dev/sda1 / ext4 rw 0 0\n").contains("/mnt/later"));
     let d = tmp("mounts");
     let inv = StateInventory::new(300_000);
     let r = reporter(&d, &inv, false, false).report(T0).unwrap();
     assert_eq!(
         r.mounts.unwrap().items.unwrap(),
-        vec!["/".to_string(), "/mnt/my data".to_string()]
+        ["/", "/mnt/later", "/mnt/my data"].map(String::from)
     );
     // no systemd, no docker: those parts are not there at all
     assert!(r.units.is_none() && r.containers.is_none() && r.installed.is_none());
@@ -103,14 +107,18 @@ fn too_much_is_unknown_and_odd_names_are_left_out() {
     };
     inv.set_containers(Some(vec![c("fine"), c("a b\n"), c(&"x".repeat(5000))]), T0);
     let got = r.report(T0).unwrap();
-    assert!(got.units.unwrap().items.is_none());
+    let units = got.units.unwrap();
+    assert!(units.over && units.items.is_none());
     assert_eq!(got.containers.unwrap().items.unwrap(), vec![c("fine")]);
     let at = T0 + REPORT_EVERY_MS;
     inv.set_containers(
         Some((0..=MAX_CONTAINERS).map(|i| c(&format!("c{i}"))).collect()),
         at,
     );
-    assert!(r.report(at).unwrap().containers.unwrap().items.is_none());
+    let containers = r.report(at).unwrap().containers.unwrap();
+    assert!(containers.over && containers.items.is_none());
+    inv.set_installed_over(true);
+    assert!(r.report(at + REPORT_EVERY_MS).unwrap().installed_over);
 }
 
 #[test]
@@ -183,10 +191,10 @@ fn a_poll_tells_active_one_shot_and_installed_units() {
         &script,
         "#!/bin/sh\n\
          case \"$*\" in\n\
-           list-unit-files*) printf 'web.service enabled\\nonce.service enabled\\nidle.service disabled\\n' ;;\n\
+           list-unit-files*) printf 'web.service enabled\\nonce.service enabled\\nidle.service disabled\\nkeep.service enabled\\n' ;;\n\
            list-units*) echo '[{\"unit\":\"web.service\",\"active\":\"active\"},{\"unit\":\"once.service\",\"active\":\"inactive\"}]' ;;\n\
-           *ActiveState*) printf 'Id=web.service\\nNames=web.service www.service\\nActiveState=active\\nType=simple\\n\\nId=once.service\\nNames=once.service\\nActiveState=inactive\\nType=oneshot\\n' ;;\n\
-           *) printf 'Id=idle.service\\nNames=idle.service\\nType=simple\\n' ;;\n\
+           *ActiveState*) printf 'Id=web.service\\nNames=web.service www.service\\nActiveState=active\\nType=simple\\n\\nId=once.service\\nNames=once.service\\nActiveState=inactive\\nType=oneshot\\nRemainAfterExit=no\\n\\nId=wg.service\\nNames=wg.service\\nActiveState=active\\nType=oneshot\\nRemainAfterExit=yes\\n' ;;\n\
+           *) printf 'Id=idle.service\\nNames=idle.service\\nType=simple\\n\\nId=keep.service\\nType=oneshot\\nRemainAfterExit=yes\\n' ;;\n\
          esac\n",
     )
     .unwrap();
@@ -201,13 +209,22 @@ fn a_poll_tells_active_one_shot_and_installed_units() {
     .with_state(inv.clone());
     sd.poll("DV-1", T0, &mut Vec::new()).unwrap();
     let seen = inv.units(T0).unwrap();
-    assert_eq!(seen.active, set(&["web.service", "www.service"]));
+    // a one-shot that remains after exit is judged like any service
+    assert_eq!(
+        seen.active,
+        set(&["web.service", "wg.service", "www.service"])
+    );
     assert_eq!(seen.oneshot, set(&["once.service"]));
     let mut r = reporter(&d, &inv, true, false);
     let report: StateReport = r.report(T0).unwrap();
     assert_eq!(
         report.installed.unwrap().names.unwrap(),
-        ["idle.service", "once.service", "web.service"]
+        [
+            "idle.service",
+            "keep.service",
+            "once.service",
+            "web.service"
+        ]
     );
     // systemctl gone: unknown, never "nothing is active"
     std::fs::remove_file(&script).unwrap();

@@ -135,10 +135,8 @@ fn old_and_new_heartbeats_read_both_ways() {
 #[test]
 fn unknown_and_empty_and_absent_stay_apart() {
     let report = StateReport {
-        units: Some(Section { items: None }),
-        mounts: Some(Section {
-            items: Some(Vec::new()),
-        }),
+        units: Some(Section::default()),
+        mounts: Some(Section::of(Vec::new())),
         containers: None,
         ..StateReport::default()
     };
@@ -149,8 +147,6 @@ fn unknown_and_empty_and_absent_stay_apart() {
     assert!(back.units.unwrap().read(10).is_none());
     assert_eq!(back.mounts.unwrap().read(10), Some(&[][..]));
     // over the limit is not believed
-    let many = Section {
-        items: Some(vec![ContainerState::default(); 3]),
-    };
+    let many = Section::of(vec![ContainerState::default(); 3]);
     assert!(many.read(2).is_none());
 }

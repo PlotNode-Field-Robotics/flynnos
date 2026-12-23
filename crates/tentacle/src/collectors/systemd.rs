@@ -298,6 +298,17 @@ pub fn names_where(text: &str, keep: impl Fn(&str) -> bool) -> BTreeSet<String> 
         .collect()
 }
 
+/// Every name of the one-shot services in `systemctl show` output that are
+/// meant to end. One with `RemainAfterExit=yes` (`wg-quick@`) stays active,
+/// so it can be watched like any other.
+pub fn plain_oneshots(text: &str) -> BTreeSet<String> {
+    let kept: Vec<&str> = text
+        .split("\n\n")
+        .filter(|b| !b.lines().any(|l| l == "RemainAfterExit=yes"))
+        .collect();
+    names_where(&kept.join("\n\n"), |l| l == "Type=oneshot")
+}
+
 /// The unit files in `systemctl list-unit-files --no-legend`.
 pub fn parse_unit_files(text: &str) -> BTreeSet<String> {
     text.lines()
@@ -576,7 +587,7 @@ impl Systemd {
                 self.systemctl.clone(),
                 "show".into(),
                 "--no-pager".into(),
-                "--property=Id,ActiveState,Result,NRestarts,Type,Names".into(),
+                "--property=Id,ActiveState,Result,NRestarts,Type,Names,RemainAfterExit".into(),
                 "--".into(),
             ];
             argv.extend(chunk.iter().cloned());
@@ -592,7 +603,7 @@ impl Systemd {
             let text = String::from_utf8_lossy(&o.stdout);
             states.extend(parse_show(&text));
             oneshots.extend(parse_oneshots(&text));
-            oneshot_names.extend(names_where(&text, |l| l == "Type=oneshot"));
+            oneshot_names.extend(plain_oneshots(&text));
             active.extend(names_where(&text, |l| {
                 matches!(l, "ActiveState=active" | "ActiveState=reloading")
             }));
@@ -632,6 +643,7 @@ impl Systemd {
                 oneshot.extend(i.oneshot.iter().cloned());
                 // one too long to send whole is not sent: what it left out
                 // would read as "not installed"
+                state.set_installed_over(i.units.len() > MAX_UNITS);
                 if i.units.len() <= MAX_UNITS {
                     state.installed.set(i.units.clone(), now_ms);
                 } else {
@@ -675,7 +687,7 @@ impl Systemd {
                 self.systemctl.as_str(),
                 "show",
                 "--no-pager",
-                "--property=Id,Type,Names",
+                "--property=Id,Type,Names,RemainAfterExit",
                 "--",
             ]
             .map(String::from)
@@ -683,7 +695,7 @@ impl Systemd {
             argv.extend(chunk.iter().cloned());
             let o = run_cmd(&argv, CALL_TIMEOUT).ok()?;
             let text = String::from_utf8_lossy(&o.stdout);
-            oneshot.extend(names_where(&text, |l| l == "Type=oneshot"));
+            oneshot.extend(plain_oneshots(&text));
         }
         Some(Installed { units, oneshot })
     }

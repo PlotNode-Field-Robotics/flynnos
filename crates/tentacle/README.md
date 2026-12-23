@@ -461,8 +461,12 @@ unknown.
 The list of what should run is in the device's dependency map on the server
 (`dist/expected.map.toml` is an example): `expect = "running"` or `"off"`.
 Kora records an `expected_missing` would-have when an item expected running
-is missing or not active in every report for 10 minutes, closes it when the
-item is back, and changes nothing. A device that is silent, just booted or in
+is missing, not active or not installed in every report for 10 minutes,
+closes it when the item is back, and changes nothing. A plain one-shot service
+is not watched (list its timer); one with `RemainAfterExit=yes` is. A mount
+behind an automount counts while its automount point is there. For a
+socket-activated service list its `.socket`. Before going back to an older
+server, remove the `expect` and `why` lines: it refuses a map that has them. A device that is silent, just booted or in
 a planned window is not judged.
 
 ### Planned work (FT-1367)

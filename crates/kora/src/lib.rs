@@ -409,10 +409,17 @@ fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 
 /// Load `<maps_dir>/<DV-n>.toml` for every file there.
 pub fn load_maps(dir: &Path, log: &Log) -> BTreeMap<String, DependencyMap> {
+    read_maps(dir, log).0
+}
+
+/// [`load_maps`], and the devices whose map file is there but was not loaded;
+/// `None` when the folder cannot be read at all.
+fn read_maps(dir: &Path, log: &Log) -> (BTreeMap<String, DependencyMap>, Option<BTreeSet<String>>) {
     let mut out = BTreeMap::new();
+    let mut kept = BTreeSet::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         log(Level::Warn, "kora: the maps folder cannot be read");
-        return out;
+        return (out, None);
     };
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
@@ -429,17 +436,23 @@ pub fn load_maps(dir: &Path, log: &Log) -> BTreeMap<String, DependencyMap> {
             Some(Ok(m)) => {
                 out.insert(dev.to_string(), m);
             }
-            Some(Err(e)) => log(
-                Level::Warn,
-                &format!("kora: dependency map {name} refused: {e}"),
-            ),
-            None => log(
-                Level::Warn,
-                &format!("kora: dependency map {name} cannot be read"),
-            ),
+            Some(Err(e)) => {
+                kept.insert(dev.to_string());
+                log(
+                    Level::Warn,
+                    &format!("kora: dependency map {name} refused: {e}"),
+                );
+            }
+            None => {
+                kept.insert(dev.to_string());
+                log(
+                    Level::Warn,
+                    &format!("kora: dependency map {name} cannot be read"),
+                );
+            }
         }
     }
-    out
+    (out, Some(kept))
 }
 
 impl Kora {
@@ -491,9 +504,18 @@ impl Kora {
             real_store,
             planner()?,
         );
-        if let Some(m) = &cfg.maps_dir {
-            for (dev, map) in load_maps(m, &log) {
-                real.set_map(&dev, map);
+        let (maps, kept) = cfg.maps_dir.as_deref().map_or_else(
+            || (BTreeMap::new(), Some(BTreeSet::new())),
+            |m| read_maps(m, &log),
+        );
+        for (dev, map) in maps {
+            real.set_map(&dev, map);
+        }
+        // FT-1374: what a map no longer expects is over
+        if let Some(kept) = kept {
+            real.close_dropped_expected(&kept, now_ms);
+            if let Err(e) = real.flush() {
+                log(Level::Warn, &format!("kora: {e}"));
             }
         }
         let lab = Engine::open(

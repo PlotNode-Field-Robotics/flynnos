@@ -98,15 +98,42 @@ pub struct Section<T> {
     /// What there was; `None`: it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<T>>,
+    /// Why there are none: there were more than a report carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 impl<T> Default for Section<T> {
     fn default() -> Self {
-        Section { items: None }
+        Section {
+            items: None,
+            over: false,
+        }
     }
 }
 
 impl<T> Section<T> {
+    /// A section read whole.
+    pub fn of(items: Vec<T>) -> Section<T> {
+        Section {
+            items: Some(items),
+            over: false,
+        }
+    }
+
+    /// A section with more in it than `max`.
+    pub fn over() -> Section<T> {
+        Section {
+            items: None,
+            over: true,
+        }
+    }
+
+    /// Had it more than `max`?
+    pub fn too_many(&self, max: usize) -> bool {
+        self.over || self.items.as_ref().is_some_and(|i| i.len() > max)
+    }
+
     /// The items, if the section was read and is within `max`. One over the
     /// limit is not believed: what it left out is not known.
     pub fn read(&self, max: usize) -> Option<&[T]> {
@@ -144,4 +171,7 @@ pub struct StateReport {
     /// changed, else its digest alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<UnitReport>,
+    /// There are more unit files than a list carries: none is sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installed_over: bool,
 }

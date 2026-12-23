@@ -231,6 +231,8 @@ A folder of dependency maps, one `<device id>.toml` per device (for example `DV-
 
 A node with a `unit=`, `container=` or `mount=` match may also say `expect = "running"` (Kora records `expected_missing` when it has not been running for 10 minutes, and changes nothing) or `expect = "off"` (off on purpose, never reported), with an optional one-line `why`. Any other value refuses that whole map, and the log says why.
 
+For a socket-activated service list its `.socket` (the service itself is stopped while idle). Before going back to an older server, remove every `expect` and `why` line: an older server does not know them and refuses the whole map, and with it the topology.
+
 ```toml
 [kora]
 maps_dir = "/etc/flynnos/kora-maps"
