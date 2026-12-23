@@ -1120,12 +1120,15 @@ pub fn run(opts: Options) -> Result<(), String> {
         }
     }
     notify.stopping();
+    // FT-1565: what a collector holds back is taken first. That waits for its
+    // last read, so what it sent on the way out is in the queue below.
+    let held: Vec<Event> = held.iter().flat_map(|take| take()).collect();
     // Take what is already queued, then close every window.
     if !lp.drain_now(&rx, &mut pipeline, &mut sinks, SHUTDOWN_DRAIN) {
         log("stop: events still queued; they are read again on the next start");
     }
     // FT-1565: a die held back for a recreate is sent now, not lost.
-    for e in held.iter().flat_map(|take| take()) {
+    for e in held {
         for o in pipeline.process(e, now_ms()) {
             sinks.put(&o);
         }

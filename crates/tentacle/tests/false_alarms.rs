@@ -200,14 +200,18 @@ fn a_die_held_when_the_tentacle_stops_is_handed_over() {
     };
     let kill = line("kill", serde_json::json!({"name": "web", "signal": "9"}));
     let die = line("die", serde_json::json!({"name": "web", "exitCode": "137"}));
-    write!(s, "HTTP/1.1 200 OK\r\n\r\n{kill}\n{die}\n").unwrap();
+    s.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{kill}\n").as_bytes())
+        .unwrap();
     let first = rx.recv_timeout(Duration::from_secs(10)).expect("the kill");
     assert_eq!(first.event.fields["action"], "kill");
+    // Docker has sent the die, and the collector may not have read it yet
+    s.write_all(format!("{die}\n").as_bytes()).unwrap();
     stop.store(true, Ordering::Relaxed);
-    t.join().unwrap().unwrap();
-    assert!(rx.try_recv().is_err(), "not sent from a stopping collector");
+    // taken at once, as the agent does: it waits for the last read
     let held = take();
     assert_eq!(die_of(&held).fields["exit_code"], "137");
+    t.join().unwrap().unwrap();
+    assert!(rx.try_recv().is_err(), "not sent from a stopping collector");
     assert!(take().is_empty(), "handed over once");
     let _ = std::fs::remove_dir_all(&dir);
 }

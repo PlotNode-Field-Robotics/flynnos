@@ -8,7 +8,7 @@
 //! unhealthy*`).
 
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
@@ -319,11 +319,42 @@ impl Lines {
     }
 }
 
+/// What the collector shares with the agent, which takes what is held when
+/// it stops.
+#[derive(Default)]
+struct Shared {
+    stops: Mutex<StopFilter>,
+    /// The event stream is being read.
+    reading: Mutex<bool>,
+    read_to_end: Condvar,
+}
+
+/// Longest the stop waits for the last read (the read times out after 1 s).
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+impl Shared {
+    fn filter(&self) -> MutexGuard<'_, StopFilter> {
+        self.stops.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_reading(&self, yes: bool) {
+        *self.reading.lock().unwrap_or_else(PoisonError::into_inner) = yes;
+        self.read_to_end.notify_all();
+    }
+
+    fn wait_until_read(&self) {
+        let reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.read_to_end
+                .wait_timeout_while(reading, STOP_WAIT, |r| *r),
+        );
+    }
+}
+
 /// The Docker collector.
 pub struct Docker {
     socket: String,
-    /// Shared with the agent, which takes what is held when it stops.
-    stops: Arc<Mutex<StopFilter>>,
+    shared: Arc<Shared>,
 }
 
 impl Docker {
@@ -331,12 +362,8 @@ impl Docker {
     pub fn new(socket: String) -> Docker {
         Docker {
             socket,
-            stops: Arc::default(),
+            shared: Arc::default(),
         }
-    }
-
-    fn filter(stops: &Mutex<StopFilter>) -> MutexGuard<'_, StopFilter> {
-        stops.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -351,17 +378,21 @@ impl Collector for Docker {
         // Tentacle is stopping the agent takes it instead: an event sent
         // from here then may arrive after the queue was last read.
         if !sink.stopped() {
-            let held = Self::filter(&self.stops).due(i64::MAX);
+            let held = self.shared.filter().due(i64::MAX);
             for e in held {
                 sink.emit(e);
             }
         }
+        self.shared.set_reading(false);
         res
     }
 
     fn on_stop(&self) -> Option<StopFlush> {
-        let stops = Arc::clone(&self.stops);
-        Some(Box::new(move || Self::filter(&stops).due(i64::MAX)))
+        let shared = Arc::clone(&self.shared);
+        Some(Box::new(move || {
+            shared.wait_until_read();
+            shared.filter().due(i64::MAX)
+        }))
     }
 }
 
@@ -382,6 +413,7 @@ impl Docker {
             .map_err(|e| format!("docker socket: {}", e.kind()))?;
         s.write_all(request().as_bytes())
             .map_err(|e| format!("docker request: {}", e.kind()))?;
+        self.shared.set_reading(true);
         let mut head = Vec::new();
         let mut buf = vec![0u8; 16 * 1024];
         // Read the head.
@@ -419,6 +451,7 @@ impl Docker {
         let mut lines = Lines::default();
         let mut decoded = Vec::new();
         let mut pending = body_start;
+        let mut last = false;
         loop {
             decoded.clear();
             if h.chunked {
@@ -436,7 +469,7 @@ impl Docker {
             let now = crate::util::now_ms();
             let mut out = Vec::new();
             {
-                let mut stops = Self::filter(&self.stops);
+                let mut stops = self.shared.filter();
                 for e in events {
                     out.extend(stops.push(e, now));
                 }
@@ -450,7 +483,14 @@ impl Docker {
             }
             pending.clear();
             if sink.stopped() {
-                return Ok(());
+                if last {
+                    return Ok(());
+                }
+                // what Docker has already sent is read before going: a die
+                // left in the socket would never be seen again
+                last = true;
+                read_waiting(&mut s, &mut pending);
+                continue;
             }
             match s.read(&mut buf) {
                 Ok(0) => return Err("docker closed the connection".into()),
@@ -470,5 +510,20 @@ impl Docker {
         sink.set_idle("Docker needs a unix socket");
         while sink.sleep(Duration::from_secs(3600)) {}
         Ok(())
+    }
+}
+
+/// Take what is already in the socket, without waiting, and no more than 1 MiB.
+#[cfg(unix)]
+fn read_waiting(s: &mut std::os::unix::net::UnixStream, into: &mut Vec<u8>) {
+    if s.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 16 * 1024];
+    while into.len() < MAX_CHUNK {
+        match s.read(&mut buf) {
+            Ok(n) if n > 0 => into.extend_from_slice(&buf[..n]),
+            _ => return,
+        }
     }
 }
