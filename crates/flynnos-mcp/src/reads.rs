@@ -685,6 +685,131 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
     any
 }
 
+/// What a row of a cut page keeps when its long texts alone are not enough.
+const ROW_CORE: &[&str] = &[
+    "id",
+    "cursor",
+    "device",
+    "playbook",
+    "urgency",
+    "received",
+    "received_ms",
+    "escalated",
+    "seen_count",
+    "issue",
+    "score",
+    "shortened",
+];
+
+/// Shorten the texts of a row to `cap` bytes and its lists to `items`. The
+/// id and the cursor stay whole. Returns whether anything was cut.
+fn shorten_row(x: &mut Value, cap: usize, items: usize) -> bool {
+    let mut any = false;
+    match x {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                if !matches!(k.as_str(), "id" | "cursor" | "shortened") {
+                    any |= shorten_row(v, cap, items);
+                }
+            }
+        }
+        Value::Array(a) => {
+            if a.len() > items {
+                a.truncate(items);
+                any = true;
+            }
+            for v in a {
+                any |= shorten_row(v, cap, items);
+            }
+        }
+        Value::String(t) if t.len() > cap => {
+            let mut keep = cap;
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            t.truncate(keep);
+            t.push('\u{2026}');
+            any = true;
+        }
+        _ => {}
+    }
+    any
+}
+
+/// Drop rows off the end of a page of two or more until it fits `room` or one
+/// is left. Each row is measured once: this runs with the store's read side
+/// held, and a page has up to 500 rows.
+fn drop_rows(j: &mut Value, room: usize) {
+    let mut rows = match j["fields"]["would_haves"].as_array_mut() {
+        Some(a) => std::mem::take(a),
+        None => return,
+    };
+    let total = rows.len();
+    // the page without its rows, with stand-ins for what changes with them
+    j["fields"]["next_cursor"] = Value::Null;
+    j["cut"]["would_haves"] = json!({"shown": 0, "total": total});
+    let empty = size_of(j) - size_of(&Value::Null) - 1;
+    let sizes: Vec<usize> = rows.iter().map(size_of).collect();
+    let mut sum: usize = sizes.iter().sum();
+    let mut shown = total;
+    while shown > 1 {
+        shown -= 1;
+        sum -= sizes[shown];
+        let next = &rows[shown - 1]["cursor"];
+        // the rows and the commas between them, the cursor, the count
+        let size = empty + sum + (shown - 1) + size_of(next) + shown.to_string().len();
+        if size <= room {
+            break;
+        }
+    }
+    rows.truncate(shown);
+    j["fields"]["next_cursor"] = rows[shown - 1]["cursor"].clone();
+    j["cut"]["would_haves"]["shown"] = json!(shown);
+    j["fields"]["would_haves"] = Value::Array(rows);
+}
+
+/// Cut a page of `@kora/would-haves` to `room` bytes (FT-1439): rows come off
+/// the end, then the last one left has its texts shortened. One row always
+/// stays, even past `room`, and `next_cursor` is after the last row shown, so
+/// a walk always moves on. Without a `next_cursor` there are no more rows.
+fn fit_page(j: &mut Value, room: usize) -> bool {
+    let total = j["fields"]["would_haves"].as_array().map_or(0, Vec::len);
+    if total == 0 || size_of(j) <= room {
+        return false;
+    }
+    j["fields"]["page_cut"] =
+        json!("cut to fit max_bytes: add cursor=<next_cursor> to the id for the next rows");
+    if total > 1 && size_of(j) > room {
+        drop_rows(j, room);
+    }
+    // how to ask and what this is are said elsewhere too: the row comes first
+    if size_of(j) > room
+        && let Some(f) = j["fields"].as_object_mut()
+    {
+        f.remove("more");
+        f.remove("note");
+    }
+    for (cap, items) in [(2000, 20), (400, 8), (120, 3), (40, 1)] {
+        if size_of(j) <= room {
+            break;
+        }
+        if shorten_row(&mut j["fields"]["would_haves"][0], cap, items) {
+            j["fields"]["would_haves"][0]["shortened"] =
+                json!("long texts cut: ask again with a larger max_bytes");
+        }
+    }
+    if size_of(j) > room
+        && let Some(row) = j["fields"]["would_haves"][0].as_object_mut()
+    {
+        row.retain(|k, _| ROW_CORE.contains(&k.as_str()));
+        row.insert(
+            "shortened".into(),
+            json!("long texts cut: ask again with a larger max_bytes"),
+        );
+    }
+    true
+}
+
 /// The Codex's article kind.
 const ARTICLE: &str = "article";
 
@@ -2116,6 +2241,49 @@ where
                 ));
             }
         }
+        // Registries are read before the store, so a slow collector never
+        // holds the store's read side.
+        // The viewer's reads can start a worker each: at most
+        // VIEW_IDS_PER_GET of them per call, the rest answer "busy".
+        let mut views = 0usize;
+        let registries: BTreeMap<String, Option<Value>> = targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::Registry(r) if r.starts_with("@view/") => {
+                    views += 1;
+                    Some((
+                        r.clone(),
+                        if views > crate::view::VIEW_IDS_PER_GET {
+                            Some(crate::view::busy_item(r))
+                        } else {
+                            self.registry_item(r, view, &sel, who, max_bytes)
+                        },
+                    ))
+                }
+                Target::Registry(r) => {
+                    Some((r.clone(), self.registry_item(r, view, &sel, who, max_bytes)))
+                }
+                Target::Item(_) | Target::Other(_) => None,
+            })
+            .collect();
+        // a registry that could not answer its query (`@kora/would-haves?..`,
+        // FT-1439) is an id not understood
+        let refused: Vec<String> = registries
+            .iter()
+            .filter_map(|(r, j)| {
+                let why = j.as_ref()?["fields"]["bad_query"].as_str()?;
+                errs.push((
+                    json!(r),
+                    ArgError {
+                        argument: "/ids".into(),
+                        code: "invalid_argument",
+                        message: why.to_string(),
+                    },
+                ));
+                Some(r.clone())
+            })
+            .collect();
+        targets.retain(|t| !matches!(t, Target::Registry(r) if refused.contains(r)));
         // one id that is not understood no longer refuses the whole batch
         // (FT-579): the others are answered and it is listed under
         // invalid_ids; only a call with nothing understood is refused
@@ -2131,32 +2299,6 @@ where
         let invalid: Vec<Value> = errs
             .iter()
             .map(|(x, e)| json!({"id": x, "argument": e.argument, "message": e.message}))
-            .collect();
-        // Registries are read before the store, so a slow collector never
-        // holds the store's read side.
-        // The viewer's reads can start a worker each: at most
-        // VIEW_IDS_PER_GET of them per call, the rest answer "busy".
-        let mut views = 0usize;
-        let registries: BTreeMap<&str, Option<Value>> = targets
-            .iter()
-            .filter_map(|t| match t {
-                Target::Registry(r) if r.starts_with("@view/") => {
-                    views += 1;
-                    Some((
-                        r.as_str(),
-                        if views > crate::view::VIEW_IDS_PER_GET {
-                            Some(crate::view::busy_item(r))
-                        } else {
-                            self.registry_item(r, view, &sel, who, max_bytes)
-                        },
-                    ))
-                }
-                Target::Registry(r) => Some((
-                    r.as_str(),
-                    self.registry_item(r, view, &sel, who, max_bytes),
-                )),
-                Target::Item(_) | Target::Other(_) => None,
-            })
             .collect();
         let mut warnings: Vec<String> = Vec::new();
         if let Some(l) = &sel
@@ -2344,7 +2486,15 @@ where
                         continue;
                     }
                     let mut small = j.clone();
-                    if fit_item(&mut small, share.max(MIN_FIT).min(room.max(MIN_FIT))) {
+                    let fit = share.max(MIN_FIT).min(room.max(MIN_FIT));
+                    // a page of rows is cut its own way: it never loses its
+                    // place (FT-1439)
+                    let cut_one = if small["fields"]["would_haves"].is_array() {
+                        fit_page(&mut small, fit)
+                    } else {
+                        fit_item(&mut small, fit)
+                    };
+                    if cut_one {
                         if !items.is_empty() && size_of(&small) + 1 > room {
                             // nothing more to cut and still too big
                             cut = true;
@@ -3680,5 +3830,53 @@ mod b8_near_field_tests {
             near_field("descriptoin", &k).as_deref(),
             Some("description")
         );
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    /// How rows were dropped before they were measured once each.
+    fn old_way(j: &mut Value, room: usize) {
+        let total = j["fields"]["would_haves"].as_array().map_or(0, Vec::len);
+        let mut shown = total;
+        while shown > 1 && size_of(j) > room {
+            if let Some(rows) = j["fields"]["would_haves"].as_array_mut() {
+                rows.pop();
+                shown = rows.len();
+                let next = rows.last().map(|r| r["cursor"].clone());
+                j["fields"]["next_cursor"] = next.unwrap_or(Value::Null);
+            }
+            j["cut"]["would_haves"] = json!({"shown": shown, "total": total});
+        }
+    }
+
+    #[test]
+    fn a_page_of_500_rows_keeps_what_dropping_one_by_one_would() {
+        // rows and cursors of many lengths, with bytes JSON escapes
+        let rows: Vec<Value> = (0..500usize)
+            .map(|i| {
+                json!({"id": format!("wh-{i}"), "cursor": "c".repeat(1 + i % 37),
+                    "issue": "\"\u{e9}\n".repeat(i % 11)})
+            })
+            .collect();
+        for next in [None, Some("w1.r.1.1.0123456789abcdef")] {
+            let mut page = json!({"id": "@kora/would-haves", "kind": "registry",
+                "fields": {"total": 500, "would_haves": rows.clone(), "page_cut": "cut"}});
+            if let Some(c) = next {
+                page["fields"]["next_cursor"] = json!(c);
+            }
+            let whole = size_of(&page);
+            // from a page that nearly fits down to one with a row or a few
+            let near = (0..120).map(|n| whole - 1 - n);
+            let spread = (400..whole).step_by(3989);
+            for room in near.chain(spread) {
+                let (mut new, mut old) = (page.clone(), page.clone());
+                drop_rows(&mut new, room);
+                old_way(&mut old, room);
+                assert_eq!(new, old, "room {room}");
+            }
+        }
     }
 }

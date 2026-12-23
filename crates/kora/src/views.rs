@@ -3,11 +3,12 @@
 //! are; every string from a device was scrubbed on the device and is shown
 //! as outside data (`provenance`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
 use crate::grants::GrantState;
+use crate::listing::{self, Cursor, Place};
 use crate::model::{IncidentRecord, LAB, REAL, StoredWouldHave};
 use crate::{Kora, lock, utc_time};
 
@@ -17,6 +18,8 @@ pub const PROVENANCE: &str =
 
 /// Most rows a list view gives.
 pub const MAX_ROWS: usize = 500;
+/// The most stored playbook names, beyond the pack's, an error lists.
+const MAX_ECHOED_NAMES: usize = 20;
 /// Most rows one device shows in the unexplained-errors view.
 const MAX_DIGEST_ROWS: usize = 40;
 
@@ -113,7 +116,13 @@ pub struct WouldHaveQuery {
     pub playbook: Option<String>,
     /// Only those with no mark yet.
     pub unscored: bool,
+    /// Only those with a mark.
+    pub scored: bool,
+    /// Only those received then or later (unix ms).
+    pub since_ms: Option<i64>,
     pub limit: Option<usize>,
+    /// Go on after the page that gave this.
+    pub cursor: Option<Cursor>,
 }
 
 impl Kora {
@@ -418,11 +427,11 @@ impl Kora {
             // FT-1360: the unexplained-errors digest
             "unexplained" => Some(self.unexplained_view(now_ms)),
             "incidents" => Some(self.incidents_view(true, REAL, 50, now_ms)),
-            "would-haves" => Some(self.would_haves_view(&WouldHaveQuery {
-                ns: Some(REAL.to_string()),
-                limit: Some(50),
-                ..WouldHaveQuery::default()
-            })),
+            // FT-1439: `would-haves?playbook=..&cursor=..` filters and pages
+            "would-haves" => Some(self.would_haves_listing("")),
+            q if q.starts_with("would-haves?") => {
+                Some(self.would_haves_listing(&q["would-haves?".len()..]))
+            }
             // FT-1126: the would-have tickets, newest first, for the brief
             "open-ticket-would-haves" => Some(self.would_haves_view(&WouldHaveQuery {
                 ns: Some(REAL.to_string()),
@@ -449,50 +458,168 @@ impl Kora {
         }
     }
 
+    /// `get @kora/would-haves[?query]` (FT-1439): the Portal's list, filtered
+    /// and paged. A query that cannot be answered comes back as `bad_query`,
+    /// which the MCP refuses the id with.
+    fn would_haves_listing(&self, query: &str) -> Value {
+        let offset = |ms| self.home_offset.get().map_or(0, |f| f(ms));
+        let (q, since_read) = match listing::parse(query, &offset)
+            .and_then(|(q, read)| self.known(q).map(|q| (q, read)))
+        {
+            Ok(q) => q,
+            Err(why) => return json!({"bad_query": why}),
+        };
+        let mut out = self.would_haves_view(&q);
+        if let Some(read) = since_read {
+            out["since_read"] = json!(read);
+        }
+        out["more"] = json!(
+            "filter and page in the id: get @kora/would-haves?playbook=&device=&day=YYYY-MM-DD&since=YYYY-MM-DDTHH:MM (home time, or add Z)&unscored (or scored)&limit=&cursor=<next_cursor>; ns=lab is the Proving Ground"
+        );
+        out
+    }
+
+    /// `q`, when its device and playbook are ones Kora knows.
+    fn known(&self, q: WouldHaveQuery) -> Result<WouldHaveQuery, String> {
+        let g = lock(&self.inner);
+        let eng = if q.ns.as_deref() == Some(LAB) {
+            &g.lab
+        } else {
+            &g.real
+        };
+        if let Some(p) = q.playbook.as_deref() {
+            let mut all: BTreeSet<&str> = kora_core::pack::PLAYBOOK_FILES
+                .iter()
+                .map(|(f, _)| f.trim_end_matches(".toml"))
+                .collect();
+            let stored: BTreeSet<&str> = eng
+                .would_haves()
+                .map(|w| w.plan.playbook.as_str())
+                .collect();
+            if !all.contains(p) && !stored.contains(p) {
+                // a device writes the names it sends: only name-shaped ones
+                // are said back, and only so many
+                let named = |s: &&str| {
+                    s.len() <= 40
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                };
+                let more: Vec<&str> = stored
+                    .into_iter()
+                    .filter(|s| !all.contains(s) && named(s))
+                    .take(MAX_ECHOED_NAMES)
+                    .collect();
+                all.extend(more);
+                let all: Vec<&str> = all.into_iter().collect();
+                return Err(format!(
+                    "unknown playbook {p:.40}; the playbooks are {}",
+                    all.join(", ")
+                ));
+            }
+        }
+        if let Some(d) = q.device.as_deref() {
+            let mut all: BTreeSet<&str> =
+                eng.would_haves().map(|w| w.plan.device.as_str()).collect();
+            all.extend(g.enrol.all().iter().map(|e| e.device.as_str()));
+            all.extend(g.hb.keys().map(String::as_str));
+            all.extend(self.cfg.off_on_purpose.iter().map(String::as_str));
+            for r in g.grants.all() {
+                all.extend(r.grant.subjects.iter().map(String::as_str));
+            }
+            if !all.contains(d) {
+                let all: Vec<String> = all.iter().map(|d| crate::enrol_safe(d, 64)).collect();
+                return Err(format!(
+                    "unknown device {d:.40}; the devices are {}",
+                    all.join(", ")
+                ));
+            }
+        }
+        Ok(q)
+    }
+
     /// "What Kora would have done": newest first, with evidence lines,
-    /// preconditions, the exact actions and the expected result.
+    /// preconditions, the exact actions and the expected result. More rows
+    /// than `limit` are read page by page with `next_cursor` ([`listing`]).
     pub fn would_haves_view(&self, q: &WouldHaveQuery) -> Value {
         let g = lock(&self.inner);
         let ns = q.ns.as_deref().unwrap_or(REAL);
         let eng = if ns == LAB { &g.lab } else { &g.real };
         let limit = q.limit.unwrap_or(100).min(MAX_ROWS);
-        let mut total = 0usize;
-        let mut rows = Vec::new();
+        let as_of = q.cursor.as_ref().map_or_else(
+            || eng.would_haves().map(|w| w.received_ms).max().unwrap_or(0),
+            |c| c.as_of,
+        );
+        let by_id: HashMap<&str, &StoredWouldHave> =
+            eng.would_haves().map(|w| (w.plan.id.as_str(), w)).collect();
         // one row per event (the device's copy and Kora's count once), old
         // `new_template` notes left out (FT-1363)
         let (groups, _) = crate::score::groups(eng);
-        for grp in groups.iter().rev() {
+        let mut matching: Vec<(Place, &crate::score::Group<'_>)> = Vec::new();
+        for grp in &groups {
             let w = grp.head;
-            let mark = crate::score::verdict_of(eng, grp);
+            // the row's place and event time as of the walk's first page
+            let Some((place, at_ms)) = listing::place(grp, &by_id, as_of) else {
+                continue;
+            };
+            let scored = crate::score::verdict_of(eng, grp).is_some();
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
-                || q.day
-                    .as_deref()
-                    .is_some_and(|d| d != (self.day)(w.plan.at_ms))
-                || (q.unscored && mark.is_some())
+                || q.day.as_deref().is_some_and(|d| d != (self.day)(at_ms))
+                || q.since_ms.is_some_and(|s| place.0 < s)
+                || (q.unscored && scored)
+                || (q.scored && !scored)
             {
                 continue;
             }
-            total += 1;
-            if rows.len() < limit {
-                let mut row = would_have_row(w, mark);
-                row["copies"] = json!(grp.ids.len());
-                // FT-1436, FT-1864: the repeats of one problem count here
-                if let Some((count, last_ms)) = eng.seen_of(&w.plan.id) {
-                    row["seen_count"] = json!(count);
-                    row["last_seen_ms"] = json!(last_ms);
-                }
-                // the explain line of the incident it belongs to
-                row["explain"] = match w.incident.as_deref() {
-                    Some(i) if ns != LAB => self.explain_field(i),
-                    _ => Value::Null,
-                };
-                rows.push(row);
-            }
+            matching.push((place, grp));
         }
-        json!({"ns": if ns == LAB { LAB } else { REAL }, "mode": "warn", "total": total,
+        matching.sort_by(|a, b| b.0.cmp(&a.0));
+        let total = matching.len();
+        let mut left = matching
+            .into_iter()
+            .filter(|(p, _)| q.cursor.as_ref().is_none_or(|c| *p < c.after));
+        let mut rows = Vec::new();
+        for (place, grp) in left.by_ref().take(limit) {
+            let w = grp.head;
+            let mut row = would_have_row(w, crate::score::verdict_of(eng, grp));
+            row["received_ms"] = json!(w.received_ms);
+            // with its zone, so that `since` reads it back as this instant
+            let secs = w.received_ms.div_euclid(1000).rem_euclid(60);
+            row["received"] = json!(format!(
+                "{}:{secs:02}Z",
+                utc_time(w.received_ms).replace(' ', "T")
+            ));
+            row["copies"] = json!(grp.ids.len());
+            // FT-1436, FT-1864: the repeats of one problem count here
+            row["seen_count"] = json!(w.plan.trigger.count);
+            if let Some((count, last_ms)) = eng.seen_of(&w.plan.id) {
+                row["seen_count"] = json!(count);
+                row["last_seen_ms"] = json!(last_ms);
+            }
+            // the explain line of the incident it belongs to
+            row["explain"] = match w.incident.as_deref() {
+                Some(i) if ns != LAB => self.explain_field(i),
+                _ => Value::Null,
+            };
+            row["cursor"] = json!(
+                Cursor {
+                    lab: ns == LAB,
+                    as_of,
+                    after: place,
+                }
+                .text()
+            );
+            rows.push(row);
+        }
+        let more = left.next().is_some();
+        let next = rows.last().filter(|_| more).map(|r| r["cursor"].clone());
+        let mut out = json!({"ns": if ns == LAB { LAB } else { REAL }, "mode": "warn", "total": total,
                "would_haves": rows, "provenance": PROVENANCE,
-               "note": "warn mode: Kora did none of this; each row says what she would have done"})
+               "note": "warn mode: Kora did none of this; each row says what she would have done"});
+        if let Some(next) = next {
+            out["next_cursor"] = next;
+        }
+        out
     }
 
     /// The "unexplained errors" digest (FT-1360): per device, the error
