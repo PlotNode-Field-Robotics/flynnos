@@ -749,6 +749,7 @@ fn the_names_in_a_summary_are_few() {
         message: "Process *".into(),
         upto: Severity::Notice,
         level: Severity::Info,
+        shape: Default::default(),
     };
     let mut r = Rollup::new(vec![rule], false, 60);
     for i in 0..8 {
