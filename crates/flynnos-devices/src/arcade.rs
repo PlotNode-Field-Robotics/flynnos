@@ -105,6 +105,9 @@ pub const DEPLOYED_BINS: &[&str] = &[
     "flynnos-previewd",
     "flynnos-copy",
     "flynnos-periscope",
+    "flynnos-resolver",
+    "flynnos",
+    "tentacle-fleet",
 ];
 
 /// The most units the allowlist holds.

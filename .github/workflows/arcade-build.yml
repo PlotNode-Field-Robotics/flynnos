@@ -207,11 +207,14 @@ jobs:
           restore-keys: arcade-build-cargo-rustup-1.29.3-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build in Debian 12
+        env:
+          # the commit, in serverInfo.version (flynnos-mcp)
+          FLYNNOS_BUILD_SHA: ${{ steps.meta.outputs.shortsha }}
         run: |
           mkdir -p "$RUNNER_TEMP/cargo/registry" "$RUNNER_TEMP/cargo/git"
           # registry and git are mounted into the container's CARGO_HOME
           # (/tmp/cargo); target/ is in /src already
-          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR \
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR -e FLYNNOS_BUILD_SHA \
             -v "$RUNNER_TEMP/cargo/registry:/tmp/cargo/registry" \
             -v "$RUNNER_TEMP/cargo/git:/tmp/cargo/git" \
             debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
@@ -286,6 +289,15 @@ jobs:
           grep -q 'flynnos-copy-notify' "$u"
           for t in scripts/flynnos-copy.timer scripts/flynnos-copy-egress.timer; do
             grep -q '^OnCalendar=' "$t"
+          done
+          # the copy reads the ledger: no start in the backup's outage, the random
+          # delay (20 min) included
+          t=scripts/flynnos-copy.timer
+          grep '^OnCalendar=' "$t" | cut -d= -f2- | while IFS= read -r c; do
+            out=$(TZ=UTC systemd-analyze calendar --iterations=30 "$c")
+            if printf '%s\n' "$out" | grep -E '(Next elapse|Iter\.)' | grep -E ' (02:[4-5][0-9]|03:[0-5][0-9]):' > /dev/null; then
+              echo "$t: '$c' can start while the 03:00 backup has flynnosd stopped" >&2; exit 1
+            fi
           done
           # PERISCOPE: its own user, sandboxed, the hub's data hidden
           u=scripts/flynnos-periscope.service
