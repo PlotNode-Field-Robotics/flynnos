@@ -104,9 +104,9 @@ impl Engine {
     pub(super) fn open_row(&self, key: &str, incident: Option<&str>, now_ms: i64) -> Option<&Row> {
         let row = self.rows.get(key)?;
         let w = self.would_have(&row.wh)?;
-        // an ask for a person ends the episode: quiet since for as long as
-        // closes an incident, what comes next is new
-        let quiet = self.hold_ms(std::slice::from_ref(&w.plan.playbook));
+        // an ask for a person ends the episode: after a long enough quiet,
+        // what comes next is new
+        let quiet = self.episode_quiet_ms(&w.plan.playbook);
         if w.plan.escalated && now_ms.saturating_sub(row.last_ms) > quiet {
             return None;
         }
@@ -265,20 +265,15 @@ impl Engine {
             .iter()
             .find(|o| o.origin == Origin::Kora && pair_key(o) == pair)
             .map(|o| o.plan.id.clone());
-        let key = counted
-            .clone()
-            .or_else(|| {
-                let own = own.as_ref()?;
-                self.rows
-                    .iter()
-                    .find(|(_, r)| r.wh == *own)
-                    .map(|(k, _)| k.clone())
-            })
-            // a plan says no scope. Only a journal line can be a user's unit
-            // here, so that one never picks the system's row by its name.
-            .or_else(|| {
-                plan_row(&w.plan, None).filter(|_| w.plan.trigger.source != Source::Journal)
-            });
+        let key = counted.clone().or_else(|| {
+            let own = own.as_ref()?;
+            self.rows
+                .iter()
+                .find(|(_, r)| r.wh == *own)
+                .map(|(k, _)| k.clone())
+        });
+        // a plan says no scope, so a unit's name alone never picks a row: the
+        // ask for a line Kora neither counted nor planned is listed by itself
         let Some(key) = key else {
             self.keep_would_have(w);
             return;

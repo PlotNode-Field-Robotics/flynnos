@@ -807,17 +807,17 @@ fn a_problem_that_keeps_coming_back_counts_up_on_one_row_and_asks_for_a_person()
         actions.contains("ticket") && !actions.contains("restart"),
         "{actions}"
     );
-    // the ask ended that episode: the next return is a new one
+    // asked once: it only counts from here
     back(&kora, &k, T0 + 8 * HOUR);
+    let after = only_row(&kora, "unit_failed");
+    assert_eq!(after["attempt"], 4);
+    assert_eq!(after["seen_count"], 5, "{after}");
+    // the ask ended that episode: after two quiet days a return is new
+    back(&kora, &k, T0 + 4 * DAY);
     let rows = listed(&kora, "unit_failed");
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
     assert_eq!(rows[0]["escalated"], false, "{rows:?}");
-    // and it counts up again on its own row
-    back(&kora, &k, T0 + 10 * HOUR);
-    let rows = listed(&kora, "unit_failed");
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0]["attempt"], 2, "{rows:?}");
 }
 
 /// The unit's line, sent on its own.
@@ -895,12 +895,17 @@ fn a_devices_request_for_a_person_is_never_lost() {
         assert_eq!(only_row(&kora, "unit_failed")["escalated"], false);
         // Kora's count is behind the device's
         send_with_copy(&kora, &k, T0 + 2 * MIN, line);
-        let row = only_row(&kora, "unit_failed");
+        let rows = listed(&kora, "unit_failed");
+        // without the line it is not known to be the row's unit
+        assert_eq!(rows.len(), if line { 1 } else { 2 }, "{line}: {rows:?}");
+        let row = rows[0].clone();
         assert_eq!(row["escalated"], true, "{line}: {row}");
         assert_eq!(row["time_ms"], T0 + 2 * MIN, "{line}: {row}");
-        // the row asks: the next one adds nothing
-        send_with_copy(&kora, &k, T0 + 4 * MIN, line);
-        assert_eq!(only_row(&kora, "unit_failed")["id"], row["id"], "{line}");
+        if line {
+            // the row asks: the next one adds nothing
+            send_with_copy(&kora, &k, T0 + 4 * MIN, line);
+            assert_eq!(only_row(&kora, "unit_failed")["id"], row["id"]);
+        }
     }
 }
 
@@ -1025,13 +1030,12 @@ fn a_devices_request_for_a_users_unit_does_not_raise_the_systems_row() {
     let kora = open_at(&t, T0);
     let k = enrol(&kora, "DV-4", T0);
     fails(&kora, &k, T0);
-    // the same unit name from a journal line: whose it is cannot be told
-    let mut copies = asking_copy(&unit_line("nightly-report.service", T0 + MIN));
-    for p in &mut copies {
-        p.trigger.source = Source::Journal;
-    }
-    let mut b = batch_of("DV-4", "b-user", vec![], vec![], T0 + MIN);
-    b.would_haves = copies;
+    // a user's unit of the same name, as a device sends it: the line says its
+    // scope, which Kora's playbook does not match; the plan says none
+    let plain = unit_line("nightly-report.service", T0 + MIN);
+    let users = plain.clone().with_field("unit_scope", "user:1000");
+    let mut b = batch_of("DV-4", "b-user", vec![users], vec![], T0 + MIN);
+    b.would_haves = asking_copy(&plain);
     assert_eq!(post(&kora, &k, &b, T0 + MIN).status, 200);
     let rows = listed(&kora, "unit_failed");
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -1046,6 +1050,68 @@ fn a_devices_request_for_a_users_unit_does_not_raise_the_systems_row() {
             .contains("a person needs to look"),
         "{rows:?}"
     );
+}
+
+#[test]
+fn a_fault_that_keeps_on_at_any_pace_is_one_row() {
+    for (step, span) in [(5 * MIN, 2 * DAY), (HOUR, 3 * DAY), (DAY, 7 * DAY)] {
+        let t = Tmp::new("pace");
+        let kora = open_at(&t, T0);
+        let k = enrol(&kora, "DV-4", T0);
+        for i in 0..span / step {
+            let at = T0 + i * step;
+            fails(&kora, &k, at);
+            if step > 45 * MIN {
+                kora.with_real_mut(|e| e.close_stale(at + 45 * MIN));
+            }
+        }
+        let row = only_row(&kora, "unit_failed");
+        assert_eq!(row["escalated"], true, "every {step}: {row}");
+    }
+}
+
+#[test]
+fn a_dns_fault_now_and_then_makes_no_more_than_a_row_a_line() {
+    let t = Tmp::new("dnspace");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    // no probe name, so no network samples hold the line back
+    let line = |at: i64| {
+        let e = net(at, Severity::Error, "dns probe failed for example.org");
+        send(&kora, &k, "DV-4", vec![e], at);
+        kora.with_real_mut(|e| e.close_stale(at + 35 * MIN));
+    };
+    (0..36).for_each(|i| line(T0 + i * 40 * MIN));
+    let day = listed(&kora, "dns_failing").len();
+    assert!((1..=36).contains(&day), "{day}");
+    line(T0 + 4 * DAY);
+    let rows = listed(&kora, "dns_failing");
+    assert_eq!(rows.len(), day + 1, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
+}
+
+#[test]
+fn a_problem_that_had_asked_before_the_upgrade_shows_when_it_returns() {
+    let t = Tmp::new("upgrade");
+    let kora = open_at(&t, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    for i in 0..7 {
+        fails(&kora, &k, T0 + i * 5 * MIN);
+    }
+    let asked = only_row(&kora, "unit_failed");
+    assert_eq!(asked["escalated"], true, "{asked}");
+    drop(kora);
+    // as main saved it: the planner's count, and none of Kora's own
+    let file = t.path().join("kora").join(REAL).join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(state.as_object_mut().unwrap().remove("tries").is_some());
+    std::fs::write(&file, state.to_string()).unwrap();
+    let kora = open_at(&t, T0 + 3 * DAY);
+    fails(&kora, &k, T0 + 3 * DAY);
+    let rows = listed(&kora, "unit_failed");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["attempt"], 1, "{rows:?}");
 }
 
 #[test]

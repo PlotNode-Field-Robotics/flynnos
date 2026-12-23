@@ -10,10 +10,9 @@
 //! has passed and the problem is still seen, or when it returns after its
 //! check said it was gone. A line inside the cooldown moves nothing, so a
 //! fault that goes on reaches `max_tries`: the planner then escalates once
-//! (asks for a person) and stays quiet. **The ask ends the episode**: once
-//! the problem has been quiet long enough for its incident to close, the next
-//! return starts at try 1 with a new row. Before the ask, the count starts
-//! over only after [`PROBLEM_QUIET_MS`] with nothing seen. If the unit's row is gone while the problem goes on, the same try is planned
+//! (asks for a person) and stays quiet. **The ask ends the episode**: after a
+//! quiet of [`Engine::episode_quiet_ms`] the next return starts at try 1 with
+//! a new row. Before the ask, the count starts over only after [`PROBLEM_QUIET_MS`] with nothing seen. If the unit's row is gone while the problem goes on, the same try is planned
 //! again, so there is a row.
 //!
 //! Action mode: a try will be counted by what its remedy did. That result
@@ -28,6 +27,8 @@ use kora_core::playbook::Playbook;
 
 /// Most problems counted; the one unseen longest goes first.
 const MAX_TRIES: usize = 2000;
+/// The quiet that ends an episode of a problem whose row counts up.
+const ROW_EPISODE_QUIET_MS: i64 = 48 * 60 * 60 * 1000;
 /// Verbs that change nothing.
 const RECORD_VERBS: &[&str] = &["record", "alert", "ticket", "verify", "run_maintenance"];
 
@@ -63,6 +64,7 @@ pub(super) struct Counted {
     track: String,
     /// The key of its unit's row, where it has one.
     row: Option<String>,
+    max_tries: u32,
 }
 
 fn changes_something(pb: &Playbook) -> bool {
@@ -73,6 +75,21 @@ fn changes_something(pb: &Playbook) -> bool {
 }
 
 impl Engine {
+    /// How long a problem must be quiet, after an ask for a person, before
+    /// its next return is a new episode with a new row. A unit or container
+    /// row counts up and stays visible, so it takes two days: with less, a
+    /// unit failing every hour, or daily, made a row again and again. Any
+    /// other playbook has no such row, so nothing but a new one would show
+    /// the return: its incident window.
+    pub(super) fn episode_quiet_ms(&self, playbook: &str) -> i64 {
+        let window = self.hold_ms(&[playbook.to_string()]);
+        if UNIT_PLAYBOOKS.contains(&playbook) {
+            window.max(ROW_EPISODE_QUIET_MS)
+        } else {
+            window
+        }
+    }
+
     /// Before planning for an event: put Kora's counts in the planner.
     pub(super) fn recall_tries(
         &mut self,
@@ -113,6 +130,7 @@ impl Engine {
                     name: format!("{}|{what}", p.id),
                     track: format!("{}|{}|{key}", p.id, e.device),
                     row,
+                    max_tries: p.max_tries,
                 };
                 (c, p.cooldown.ms())
             })
@@ -123,24 +141,30 @@ impl Engine {
         let mut state = self.planner.state().clone();
         let mut changed = false;
         for (c, cooldown) in &counted {
+            let quiet = self.episode_quiet_ms(&c.playbook);
             let Some(t) = self.tries.get(&c.name) else {
                 // a user's unit and the system's of one name share the
                 // planner's key: neither takes the other's count. A count
-                // from before this version, which nobody claims, stands.
-                if self.tries.values().any(|o| o.track == c.track) {
+                // from before this version, which nobody claims, stands,
+                // unless it had asked and has been quiet since.
+                let spent = state.tracks.get(&c.track).is_some_and(|t| {
+                    t.tries > c.max_tries && now_ms.saturating_sub(t.last_ms) > quiet
+                });
+                if spent || self.tries.values().any(|o| o.track == c.track) {
                     changed |= state.tracks.remove(&c.track).is_some();
                 }
                 continue;
             };
             let unseen = now_ms.saturating_sub(t.seen_ms);
-            // a device's ask counts too, said on the unit's row
+            // a device's ask counts too, said on the unit's row; a count past
+            // the limit has asked, whatever version stored it
             let asked = t.asked
+                || t.tries > c.max_tries
                 || c.row
                     .as_deref()
                     .and_then(|k| self.rows.get(k))
                     .and_then(|r| self.would_have(&r.wh))
                     .is_some_and(|w| w.plan.escalated);
-            let quiet = self.hold_ms(std::slice::from_ref(&c.playbook));
             if unseen > PROBLEM_QUIET_MS || (asked && unseen > quiet) {
                 changed |= state.tracks.remove(&c.track).is_some();
                 self.tries.remove(&c.name);
