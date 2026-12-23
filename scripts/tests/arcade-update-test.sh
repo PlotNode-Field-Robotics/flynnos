@@ -356,6 +356,12 @@ if [ -n "${ATTEST_ERR:-}" ] && [ "$1 $2" = "attestation verify" ] && [ "$3" != -
   exit 1
 fi
 EOF
+# journalctl: what the previous flynnosd logged at its start ($BOX/journal)
+cat > "$x/stub/journalctl" << 'EOF'
+#!/usr/bin/env bash
+echo "journalctl $*" >> "$STUB_LOG"
+cat "$BOX/journal" 2> /dev/null
+EOF
 chmod +x "$x"/stub/*
 
 # flynnos-mcp of a version: ok answers; dead says nothing; noread fails the read;
@@ -861,6 +867,7 @@ box ok
 rm -f "$x/state/arcade-failed"
 up BREAKS=1 && no "unhealthy rollback: exit 0"
 says "unhealthy rollback" 'rollback FAILED for bbbbbbb'
+grep -q 'CANNOT READ' "$x/out" && no "unhealthy rollback: blamed the ledger with nothing in the journal"
 for t in 1 2; do
   up && no "unhealthy rollback, later run: exit 0"
   says "unhealthy rollback, later run" 'NOT HEALTHY after the rollback'
@@ -872,6 +879,32 @@ rm "$x/broken"
 up || no "unhealthy rollback, repaired: exit $? $(cat "$x/out")"
 [ ! -s "$x/out" ] || no "unhealthy rollback, repaired: not quiet: $(cat "$x/out")"
 grep -q 'restart flynnosd' "$x/log" && no "unhealthy rollback, repaired: restarted"
+
+# FT-1624: after the rollback the previous build refuses the ledger: said
+# plainly, without the journal's own lines. Its three start errors, made up
+release bbbbbbb 2 sick
+for why in 'ledger does not read: synthetic-detail' \
+  'ledger has 2 records this version cannot read (first at seq 7)' \
+  'the ledger is not usable: synthetic-detail'; do
+  c="old build refuses ($why)"
+  box ok
+  rm -f "$x/state/arcade-failed"
+  echo "error: the kernel did not start: $why" > "$x/journal"
+  up BREAKS=1 && no "$c: exit 0"
+  is_old "$c"
+  says "$c" 'rollback FAILED for bbbbbbb'
+  says "$c" '^flynnos-update: the previous build CANNOT READ newer records .*ledger NOT changed, no safety copy'
+  grep -q 'ledger was NOT changed' "$x/state/arcade-update.log" || no "$c: the run's log does not say the ledger is untouched"
+  grep -qE 'synthetic-detail|seq 7' "$x/out" "$x/state/arcade-update.log" && no "$c: a journal line was repeated"
+  grep -q '^journalctl --namespace=flynnos -u flynnosd --since @[0-9]' "$x/log" || no "$c: the journal was not read from the rollback on"
+done
+# a rollback that works says nothing about the ledger, whatever the journal holds
+box ok
+rm -f "$x/state/arcade-failed"
+up && no "rollback works: exit 0"
+is_old "rollback works"
+grep -q 'CANNOT READ' "$x/out" && no "rollback works: blamed the ledger"
+rm -f "$x/journal"
 
 # FT-1708: a run by hand with the Portal down still requires MCP of the new build
 MCP_NEW=dead release bbbbbbb 2 ok
