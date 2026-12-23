@@ -1142,10 +1142,12 @@ fn quota_over_two(p: &Path) -> Result<FsStat, String> {
     })
 }
 
-fn tank_and_data(data_options: &str) -> String {
+/// `data` is the file system's own options (after ` - `), which is where
+/// read-only is read from.
+fn tank_and_data(data: &str) -> String {
     format!(
         "40 1 0:50 / /tank rw - zfs tank rw\n\
-         41 1 0:51 / /tank/data {data_options} - zfs tank/data rw\n"
+         41 1 0:51 / /tank/data rw - zfs tank/data {data}\n"
     )
 }
 
@@ -1161,6 +1163,8 @@ fn a_full_dataset_set_read_only_keeps_the_report_open() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("/tank nearly full: 98% used"), "{said:?}");
     put(&d, "proc/self/mountinfo", &tank_and_data("ro"));
+    let (disks, _) = round(&mut m, 4);
+    assert_eq!(field(&disks[0], "used_pct"), "40", "{disks:?}");
     let said = disk_reports(&mut m, &mut p, 4..12);
     assert!(said.is_empty(), "{said:?}");
     // room again, still read-only: now it ends
