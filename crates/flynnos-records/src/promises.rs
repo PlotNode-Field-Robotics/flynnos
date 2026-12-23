@@ -5,6 +5,7 @@
 
 use crate::kinds::OPEN_LOOP;
 use flynnos_items::model::{ItemState, View};
+use flynnos_items::schema::HomeZone;
 use serde_json::{Value, json};
 
 /// Words and phrases that put work off.
@@ -81,9 +82,11 @@ fn text(it: &ItemState, f: &str) -> Option<String> {
     it.fields.get(f).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// Open loops whose due date is before today (UTC), oldest due first.
-pub fn overdue_loops(view: &View, now: i64) -> Vec<Value> {
-    let today = date_of(now);
+/// Open loops whose due date is before today in the home zone `zone` (UTC
+/// without one), oldest due first.
+pub fn overdue_loops(view: &View, now: i64, zone: Option<&HomeZone>) -> Vec<Value> {
+    let offset_s = zone.map_or(0, |z| z(now));
+    let today = date_of(now.saturating_add(i64::from(offset_s) * 1000));
     let mut rows: Vec<(String, Value)> = view
         .items
         .values()
@@ -141,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn dates_are_utc_days() {
+    fn date_of_reads_the_day() {
         assert_eq!(date_of(0), "1970-01-01");
         assert_eq!(date_of(1_796_558_400_000), "2026-12-06");
     }

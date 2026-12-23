@@ -93,6 +93,7 @@ The whole split lives in one table, `plan::RULES` in `crates/flynnos-config/src/
 
 - **A generation** is one recorded setup: `meta.toml` (number, parent, time, kind, author, reason), the `flynnos.toml` it came from and the generated files. Kinds: `apply`, `adopt` (the first record of what is already in place), `rollback`, `revert`. Generations are never changed after they are written.
 - **Order of an apply, so a crash never leaves half a setup:** (with `--try`) write the pending marker first; take the lock; plan against what is on disk and refuse if the plan differs from the one previewed (`--expect HASH`) or needs a yes it lacks; write each changed file atomically (restoring the earlier ones if a later one fails); record the generation. A crash after the files but before the record is repaired by the next apply. Only generated setup files are touched; the data dir is never written, so a rollback cannot lose data.
+- **Each change is recorded in the ledger** (RL-47): who, why, the machine, the generation and the names of the changed settings, never their values. On Linux as root, for the installed files, the record is made before anything is written, and nothing is written if it fails; The way back from a `--try` never waits on the ledger: `revert-now` tries to record first and goes back with a warning if it cannot; `revert-due` records after the files are restored. `--unrecorded` (with `--yes`) is for bootstrap only, while the ledger service is not up.
 - **`flynnos rollback [N]`** writes generation N back as a *new* generation, so history is never erased. Anything it replaces is copied to the state dir's `saved/` first.
 - **`--try SECS`** applies and then goes back by itself unless `flynnos keep` comes in time. Use it for any change that could cut off the one making it (for example over ssh). While a try is waiting nothing else can be applied. Going back restarts `flynnosd` when its file is written.
 - **`flynnos revert-now`** aborts a waiting try and goes back immediately.
@@ -100,10 +101,9 @@ The whole split lives in one table, `plan::RULES` in `crates/flynnos-config/src/
 
 ## 5. Phase 2 (not built)
 
-1. **TRON records each apply** as a ledger event (who, why, the generation), so config history is in DISC and PORTAL can show it. Generations live on disk only until then.
-2. **`authorized_keys` generated** from `flynnos.toml` (forced commands per client, `--agent` / `--human`), so a client is added in one place. A new or changed credential stays NEEDS-YES.
-3. **The Claude app's MCP JSON generated** for the Mac.
-4. **MCP config tools** so Claude changes config through a tool call (F-017: never by editing the file directly).
-5. **The systemd unit** and the `[remote]`, `[ssh]` and CA settings fully under the file, with the Knowledge Store's settings (#84 is built alongside it, F-035 #2).
-6. **A config page in the System panel** (#212) showing the current generation and any pending try.
-7. **Per-device sections** (`[[device]]`) are parsed and checked today; the plugins that read them (Home Assistant, Solar Assistant and the rest of `devices.md` step 5) are not built.
+1. **`authorized_keys` generated** from `flynnos.toml` (forced commands per client, `--agent` / `--human`), so a client is added in one place. A new or changed credential stays NEEDS-YES.
+2. **The Claude app's MCP JSON generated** for the Mac.
+3. **MCP config tools** so Claude changes config through a tool call (F-017: never by editing the file directly).
+4. **The systemd unit** and the `[remote]`, `[ssh]` and CA settings fully under the file, with the Knowledge Store's settings (#84 is built alongside it, F-035 #2).
+5. **A config page in the System panel** (#212) showing the current generation and any pending try.
+6. **Per-device sections** (`[[device]]`) are parsed and checked today; the plugins that read them (Home Assistant, Solar Assistant and the rest of `devices.md` step 5) are not built.
