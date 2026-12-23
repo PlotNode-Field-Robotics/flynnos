@@ -3,7 +3,8 @@
 //! 1. **normalise** into a [`kora_core::Event`] (device id, sizes within
 //!    the wire limits);
 //! 2. **scrub** the message and every field value with a stateful
-//!    [`Scrubber`] per source, before anything else sees the text;
+//!    [`Scrubber`] per source, which keeps each unit's or container's lines
+//!    apart, before anything else sees the text;
 //! 3. **strip the unit prefix** (`foo.service: `, `sshd[123]: `) so the
 //!    template is about the message, not who wrote it;
 //! 4. **Drain**: learn the template and set its id;
@@ -547,8 +548,18 @@ impl Pipeline {
     }
 
     fn scrub(&mut self, mut e: Event) -> Event {
+        // Each unit or container is a writer of its own: a key block or a
+        // split secret of one must not reach into another's lines.
+        let writer = match (&e.unit, &e.container) {
+            (None, None) => e.fields.get("identifier").cloned().unwrap_or_default(),
+            (unit, container) => format!(
+                "{}\0{}",
+                unit.as_deref().unwrap_or(""),
+                container.as_deref().unwrap_or("")
+            ),
+        };
         let sc = self.scrubbers.entry(e.source).or_default();
-        let s = sc.scrub(&e.message);
+        let s = sc.scrub_stream(&writer, &e.message);
         self.stats.redactions += u64::from(s.redactions.total());
         e.message = s.text;
         for v in e.fields.values_mut() {
@@ -557,7 +568,7 @@ impl Pipeline {
             if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
                 continue;
             }
-            let s = sc.scrub(v);
+            let s = sc.scrub_field(&writer, v);
             self.stats.redactions += u64::from(s.redactions.total());
             *v = crate::collectors::cut(&s.text, MAX_FIELD_VALUE).to_string();
         }
@@ -1026,7 +1037,7 @@ impl Pipeline {
         self.timers_seen_ms = at;
         let mut said = Vec::new();
         let sc = self.scrubbers.entry(Source::Metrics).or_default();
-        let mut scrub = |name: &str| sc.scrub(name).text;
+        let mut scrub = |name: &str| sc.scrub_field(name, name).text;
         self.conditions
             .timers(&self.s.device, at, &timers, &mut scrub, &mut said);
         self.say(said, now_ms, outs);

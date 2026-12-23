@@ -825,10 +825,13 @@ fn the_corpus_scrubs_the_way_it_did() {
     // longer ends the cut; two padding `=` of a four-`=` tail stay). Nothing
     // else that was hidden is shown: a token in front of `@host.example` still
     // reads `<email>` with its host.
+    // The third (`fixed`) was re-blessed for FT-1560; one line moved, compared
+    // with the old output, and only hides more: `pw=` is a password name now,
+    // so its value and the copies of it go.
     let want: [u64; 4] = [
         0x5ee8_3e02_ccb3_e208,
         0xa0aa_d6a3_5509_d4ed,
-        0x9f55_e9d1_1404_bf72,
+        0xc5d7_599e_2e72_1d40,
         0xce1e_8fbc_37af_4f2d,
     ];
     assert_eq!(got, want, "digests now: {got:#018x?}");
