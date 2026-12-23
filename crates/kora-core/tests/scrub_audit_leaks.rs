@@ -374,7 +374,14 @@ fn a_key_logged_with_text_in_front_is_hidden() {
             // an ordinary line of the same writer in between
             if i < 6 {
                 assert_eq!(s.scrub_stream("app", FAILED).text, FAILED, "{line}");
-                detector_reads(&mut s, "app", DETECTOR_LINES[i % 3]);
+                // odd tokens go, what a detector reads stays
+                let out = s.scrub_stream("app", DETECTOR_LINES[i % 3]).text;
+                let read = [
+                    "Failed password for root from <ip4:1> port 22",
+                    "Accepted publickey for root from <ip4:1> port 22",
+                    "example.service: Main process exited, code=exited, status=",
+                ];
+                assert!(out.starts_with(read[i % 3]), "{out}");
             }
         }
         assert_eq!(s.scrub_stream("app", "restarted now").text, "restarted now");
@@ -416,4 +423,47 @@ fn a_word_of_another_writer_stays_up_to_fifteen_letters() {
     assert_eq!(s.scrub_stream("other", &word).text, word);
     let longer = "q".repeat(16);
     assert_eq!(s.scrub_stream("other", &longer).text, "<private-key>");
+}
+
+/// Logs whose front differs between the BEGIN line and the body: a word
+/// more on the BEGIN line, text after the body, a changing glued front.
+const UNMATCHED: [fn(usize, &str) -> String; 3] = [
+    |i, line| {
+        let key = if i == 0 { " key:" } else { "" };
+        format!("Dec 22 10:00:{i:02}{key} {line}")
+    },
+    |_, line| format!("{{\"log\":\"{line}\\n\",\"stream\":\"stderr\"}}"),
+    |i, line| format!("{{\"ts\":{},\"msg\":\"{line}\"}}", 171_201 + i),
+];
+
+#[test]
+fn a_key_behind_an_unmatched_front_is_hidden() {
+    let long = ["Qm7xLp2z"; 8].concat();
+    let short = ["b8Qx", "7w=="].concat();
+    for wrap in UNMATCHED {
+        // the short line alone, and after more long lines than end a block
+        for longs in [0, 1, usize::from(MAX_PEM_GAP) + 4] {
+            let mut s = Scrubber::new();
+            s.scrub_stream("app", &wrap(0, &marker("BEGIN")));
+            let mut body = vec![&long; longs];
+            body.push(&short);
+            for (i, line) in body.into_iter().enumerate() {
+                let line = wrap(i + 1, line);
+                let out = s.scrub_stream("app", &line).text;
+                for part in ["Qm7x", "Lp2z", "b8Qx", "7w=="] {
+                    assert!(!out.contains(part), "{line} -> {out}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_login_in_the_writers_own_block_still_reads() {
+    let mut s = Scrubber::new();
+    s.scrub_stream("app", &marker("BEGIN"));
+    assert_eq!(
+        s.scrub_stream("app", DETECTOR_LINES[0]).text,
+        "Failed password for root from <ip4:1> port 22 <private-key>"
+    );
 }

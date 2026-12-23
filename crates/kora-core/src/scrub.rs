@@ -21,7 +21,8 @@
 //!    redacted (see [`Scrubber`]). Inside an open block only key body lines
 //!    are redacted (one token of base64, the header lines of an encrypted
 //!    key, a blank line, also behind text like what stood in front of the
-//!    marker); other lines are scrubbed as usual, and
+//!    marker); other lines of that writer are scrubbed as usual and then
+//!    lose every base64 run that is not a word or a number, and
 //!    [`MAX_PEM_GAP`] of them in a row end the block (FT-1561). A caller
 //!    with several writers names each one ([`Scrubber::scrub_stream`]), so
 //!    that one writer's open block or split secret is not another's; only a
@@ -627,8 +628,7 @@ impl Front {
     }
 
     /// Is this a key body line, or a header or blank line of one, behind the
-    /// same front? A token of 40 base64 characters or more counts behind any
-    /// front, a shorter one behind as many words as the marker had.
+    /// same front: as many words as the marker had?
     fn covers(&self, part: &str) -> bool {
         let total = part.split_whitespace().count();
         let Some(last) = part.split_whitespace().next_back() else {
@@ -657,7 +657,7 @@ impl Front {
         }
         let token = last.strip_prefix(self.glued.as_str()).unwrap_or(last);
         let token = token.trim_matches(AROUND);
-        base64_token(token) && (token.len() >= 40 || total == self.words + 1)
+        base64_token(token) && total == self.words + 1
     }
 }
 
@@ -716,6 +716,86 @@ fn key_body_line(line: &str, front: Option<&Front>) -> bool {
                 || base64_token(t)
                 || front.is_some_and(|f| f.covers(part))
         })
+}
+
+/// The runs of base64 characters in a line, each with its `=` padding.
+/// Literal escapes (`\n`, `\r`, `\t`, `\uXXXX`) stand between runs; an
+/// escaped `/` is part of one.
+fn base64_runs(s: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let b = s.as_bytes();
+    let in_run = |c: u8| c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            if b[i] == b'\\' {
+                let mut j = i;
+                while j < b.len() && b[j] == b'\\' {
+                    j += 1;
+                }
+                let code = b.get(j + 1..j + 5);
+                i = match b.get(j) {
+                    Some(b'n' | b'r' | b't') => j + 1,
+                    Some(b'u') if code.is_some_and(|c| c.iter().all(u8::is_ascii_hexdigit)) => {
+                        j + 5
+                    }
+                    _ => j,
+                };
+                continue;
+            }
+            if !in_run(b[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < b.len() {
+                if in_run(b[i]) {
+                    i += 1;
+                } else if b[i..].starts_with(b"\\/") {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            while i < b.len() && b[i] == b'=' {
+                i += 1;
+            }
+            return Some((start, i));
+        }
+        None
+    })
+}
+
+/// Could a run be key text? Four characters or more that are neither a
+/// word (one case, or a first capital) nor a decimal number.
+fn key_token(t: &str) -> bool {
+    let core = t.trim_end_matches('=').as_bytes();
+    let padded = t.len() - core.len();
+    if t.len() < 4 || core.is_empty() || (padded == 0 && core.iter().all(u8::is_ascii_digit)) {
+        return false;
+    }
+    let word = core.len() <= MAX_WORD
+        && padded < 2
+        && core.iter().all(u8::is_ascii_alphabetic)
+        && (core.iter().all(u8::is_ascii_uppercase)
+            || core[1..].iter().all(u8::is_ascii_lowercase));
+    !word
+}
+
+/// In a writer's own open key block, on a line that is not taken whole:
+/// redact every run that could be key text, whatever stands around it.
+fn cut_key_tokens(s: &str, n: &mut u32) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut done = 0;
+    for (start, end) in base64_runs(s) {
+        if key_token(&s[start..end]) {
+            out.push_str(&s[done..start]);
+            out.push_str("<private-key>");
+            done = end;
+            *n += 1;
+        }
+    }
+    out.push_str(&s[done..]);
+    out
 }
 
 /// Is a line one ordinary word (`restarted`, `Done`)? Base64 of that length
@@ -1019,6 +1099,12 @@ impl Scrubber {
             }
         };
 
+        // A line of the writer's own block that is not taken whole loses its
+        // possible key text token by token, at the end. A long token is key
+        // body, so such a line does not count towards the end of the block.
+        let mut own_rest = depth == 0 && self.pem.is_some() && !body_shaped;
+        let long_token = own_rest && base64_runs(&s).any(|(start, end)| end - start >= 40);
+
         // The rest of a secret cut at the end of the line before.
         let mut late_carry = None;
         match self.carry.take() {
@@ -1144,6 +1230,7 @@ impl Scrubber {
             match p.private_key_end.find(&s) {
                 Some(end) => {
                     s = format!("<private-key>{}", &s[end.end()..]);
+                    own_rest = false;
                     red.add("private_key", 1);
                 }
                 None => {
@@ -1152,6 +1239,8 @@ impl Scrubber {
                         s = "<private-key>".to_string();
                         pem.gap = 0;
                         red.add("private_key", 1);
+                    } else if long_token {
+                        pem.gap = 0;
                     } else {
                         pem.gap = pem.gap.saturating_add(1);
                     }
@@ -1734,6 +1823,13 @@ impl Scrubber {
             if self.carry.is_none() && truncated_bytes == 0 {
                 self.carry = ends_in_password(&s);
             }
+        }
+
+        // 13. possible key text left on a line of the writer's own block.
+        if own_rest {
+            let mut n = 0u32;
+            s = cut_key_tokens(&s, &mut n);
+            red.add("private_key", n);
         }
 
         if truncated_bytes > 0 {
