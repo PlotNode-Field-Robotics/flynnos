@@ -30,10 +30,13 @@ use crate::store::Store;
 
 mod condition;
 mod problems;
+mod repeats;
 mod settings;
+mod supervisor;
 
 pub(crate) use problems::readable;
 pub use problems::{PROBLEM_QUIET_MS, Problem};
+pub use repeats::{RAISE_HOURS, THIN_HOURS};
 
 /// Would-haves kept in memory (all are on disk).
 pub const RECENT_WOULD_HAVES: usize = 5000;
@@ -106,6 +109,15 @@ struct Saved {
     /// When each device's update list last said something waits.
     #[serde(default)]
     listed: BTreeMap<String, i64>,
+    /// The hours in which each app logged errors (FT-1850).
+    #[serde(default)]
+    repeats: BTreeMap<String, repeats::AppErrors>,
+    /// When this server last started.
+    #[serde(default)]
+    starts: Vec<i64>,
+    /// The time of the newest supervisor sample handled, by device.
+    #[serde(default)]
+    sampled: BTreeMap<String, i64>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -186,6 +198,12 @@ pub struct Engine {
     own: BTreeMap<String, String>,
     /// When each device's update list last said something waits.
     listed: BTreeMap<String, i64>,
+    /// The error hours of each app ([`repeats`]).
+    repeats: BTreeMap<String, repeats::AppErrors>,
+    /// The latest starts of this server.
+    starts: Vec<i64>,
+    /// The newest supervisor sample handled, by device ([`supervisor`]).
+    sampled: BTreeMap<String, i64>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -301,6 +319,9 @@ impl Engine {
         let mut problems = None;
         let mut own = BTreeMap::new();
         let mut listed = BTreeMap::new();
+        let mut app_errors = BTreeMap::new();
+        let mut starts = Vec::new();
+        let mut sampled = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -311,6 +332,9 @@ impl Engine {
             problems = saved.problems;
             own = saved.own;
             listed = saved.listed;
+            app_errors = saved.repeats;
+            starts = saved.starts;
+            sampled = saved.sampled;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -351,6 +375,9 @@ impl Engine {
             grown: None,
             own,
             listed,
+            repeats: app_errors,
+            starts,
+            sampled,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -686,6 +713,12 @@ impl Engine {
         if rec.kind == IncidentKind::Cross {
             evidence.extend(self.member_lines(&rec.id, &names));
         }
+        // a repeating app's row outlives its counts: example lines only (the
+        // row's own counter says how many)
+        let repeating = Self::is_repeating(rec);
+        if repeating {
+            evidence = rec.events.iter().map(|e| clean(&e.message, 300)).collect();
+        }
         let device = rec.devices.first().cloned().unwrap_or_default();
         let plan = WouldHave {
             v: WOULD_HAVE_V,
@@ -703,7 +736,7 @@ impl Engine {
                 template: None,
                 message: rec.cause.message.clone(),
                 time_ms: rec.last_ms,
-                count: rec.count,
+                count: if repeating { 1 } else { rec.count },
                 unit: None,
                 container: None,
             },
@@ -737,6 +770,7 @@ impl Engine {
         let wants = |r: &IncidentRecord| {
             r.kind == IncidentKind::Silence
                 || r.severity == Severity::Critical
+                || Self::is_repeating(r)
                 || r.would_haves.iter().any(|id| {
                     self.would_have(id)
                         .is_some_and(|w| self.plan_wants_ticket(&w.plan))
@@ -748,6 +782,11 @@ impl Engine {
                     .incidents
                     .values()
                     .any(|r| r.cross.as_deref() == Some(rec.id.as_str()) && wants(r)))
+    }
+
+    /// An app's repeating errors ([`repeats`]): no playbook, yet a problem.
+    pub fn is_repeating(rec: &IncidentRecord) -> bool {
+        rec.fingerprint.starts_with(repeats::PREFIX)
     }
 
     /// A plan counts when its problem is still there (no check failed) and
@@ -833,6 +872,9 @@ impl Engine {
             };
             &held
         };
+        if e.source == Source::App && e.field("sample") == Some("supervisor") {
+            return self.supervisor_sample(e, now_ms);
+        }
         if condition::is_posture_sample(e) {
             return self.posture_sample(e, now_ms);
         }
@@ -919,6 +961,8 @@ impl Engine {
             if notice != Notice::None {
                 self.record_critical_notice(e, notice, now_ms);
             }
+            // one that keeps coming back is said once, for the app (FT-1850)
+            out.touched.extend(self.note_app_error(e, now_ms));
             return out;
         }
         let core = self.grouper.ingest(map, e).clone();
@@ -1732,6 +1776,7 @@ impl Engine {
     pub fn close_stale(&mut self, now_ms: i64) -> Vec<String> {
         let mut closed = Vec::new();
         self.retire_unexplained(now_ms);
+        self.close_quiet_repeats(now_ms);
         for core in self.grouper.close_stale(now_ms) {
             let rid = self
                 .alias
@@ -1771,6 +1816,8 @@ impl Engine {
                 // a condition ends when the device says so, not by quiet
                 && !r.fingerprint.starts_with(condition::PREFIX)
                 && !r.fingerprint.starts_with("updater")
+                // ends after a day without the error
+                && !Self::is_repeating(r)
                 && now_ms.saturating_sub(r.last_ms) > holds.get(&r.id).copied().unwrap_or(window)
             {
                 r.closed_ms = Some(now_ms);
@@ -1827,6 +1874,9 @@ impl Engine {
                 .map(|(id, own)| (id.clone(), own.clone()))
                 .collect(),
             listed: self.listed.clone(),
+            repeats: self.repeats.clone(),
+            starts: self.starts.clone(),
+            sampled: self.sampled.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

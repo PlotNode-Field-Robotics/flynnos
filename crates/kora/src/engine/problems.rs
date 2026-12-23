@@ -87,6 +87,9 @@ struct About {
     /// Its fingerprint (not for a cross-device one).
     line: Option<String>,
     incidents: Vec<String>,
+    /// How much it adds to a row's count: the lines of a repeating app
+    /// (FT-1850), else one.
+    times: u64,
 }
 
 impl Problem {
@@ -204,7 +207,10 @@ impl Engine {
     /// The incident's own problem.
     pub(super) fn own_problem(&self, r: &IncidentRecord) -> String {
         // a condition, a silence: the fingerprint says all of it
-        if r.kind != IncidentKind::Events || r.fingerprint.starts_with(condition::PREFIX) {
+        if r.kind != IncidentKind::Events
+            || r.fingerprint.starts_with(condition::PREFIX)
+            || Self::is_repeating(r)
+        {
             return r.fingerprint.clone();
         }
         if let Some(own) = self.own.get(&r.id) {
@@ -299,18 +305,24 @@ impl Engine {
                 names: names.into_iter().collect(),
                 line: None,
                 incidents,
+                times: 1,
             };
         }
         About {
             names: vec![self.own_problem(rec)],
             line: Some(rec.fingerprint.clone()),
             incidents,
+            times: if Self::is_repeating(rec) {
+                rec.count
+            } else {
+                1
+            },
         }
     }
 
     fn count_on(&mut self, i: usize, about: About, now_ms: i64) -> String {
         let p = &mut self.problems[i];
-        p.count = p.count.saturating_add(1);
+        p.count = p.count.saturating_add(about.times);
         p.last_ms = now_ms;
         if let Some(line) = about.line {
             push_bounded(&mut p.lines, line);
@@ -445,7 +457,7 @@ impl Engine {
             cross,
             wh,
             fingerprint: rec.fingerprint.clone(),
-            count: 1,
+            count: about.times,
             last_ms: now_ms,
             urgency: rec.urgency,
         });
@@ -476,9 +488,14 @@ impl Engine {
 
     /// An incident that only counts (no output of its own) was said again.
     pub(super) fn count_repeat(&mut self, incident: &str, now_ms: i64) {
+        self.count_lines(incident, 1, now_ms);
+    }
+
+    /// [`Engine::count_repeat`] for `n` sightings at once.
+    pub(super) fn count_lines(&mut self, incident: &str, n: u64, now_ms: i64) {
         for p in &mut self.problems {
             if p.incidents.iter().any(|i| i == incident) {
-                p.count = p.count.saturating_add(1);
+                p.count = p.count.saturating_add(n);
                 p.last_ms = now_ms;
             }
         }
@@ -539,6 +556,7 @@ mod tests {
         });
         let whole = serde_json::json!({
             "updater": {}, "planner": null, "units": {"by": {}}, "held_silence": {},
+            "repeats": {}, "starts": [], "sampled": {},
             "problems": [problem.clone()], "own": {}, "listed": {},
         });
         let loads =

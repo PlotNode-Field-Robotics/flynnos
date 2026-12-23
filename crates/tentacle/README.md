@@ -89,7 +89,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.52
+v=0.3.53
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -383,12 +383,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.52-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.53-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.52-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.53-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 
@@ -471,6 +471,9 @@ Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
   `token_env` (checked only when the collector is on). No redirects, no proxy,
   and one deadline per poll (30 s, or the interval when shorter, never under
   1 s; `interval_s = 0` is refused when the collector is on).
+  Each sample lists the open issue types, unhealthy and unsupported reasons
+  (`open_issues`, `open_unhealthy`, `open_unsupported`); Kora raises one
+  report-only item per name and closes it when the name leaves the list.
 
 ## macOS
 

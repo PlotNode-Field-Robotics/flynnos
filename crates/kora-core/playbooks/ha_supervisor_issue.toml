@@ -1,0 +1,15 @@
+# Playbook: ha_supervisor_issue (Home Assistant, FT-1851). Kora makes the
+# event herself from the list of open Supervisor issues, unhealthy and
+# unsupported reasons in the Tentacle's supervisor sample. Record and ticket
+# only: nothing restarts Home Assistant or updates firmware.
+[playbook.ha_supervisor_issue]
+match     = { source = "app", fields = { check = "ha_supervisor" } }
+severity  = "normal"
+incident  = "group by subject for 1d"
+explain   = "{message}"
+remedy    = ["record:ha_supervisor_issue"]
+expect    = "the Supervisor drops it, or Flynn decides what to do"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

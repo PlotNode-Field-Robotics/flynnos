@@ -2173,7 +2173,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "tentacle"
-version = "0.3.52"
+version = "0.3.53"
 dependencies = [
  "kora",
  "kora-core",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "tentacle-act"
-version = "0.3.52"
+version = "0.3.53"
 dependencies = [
  "kora-core",
  "libc",

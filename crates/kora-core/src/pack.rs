@@ -15,6 +15,10 @@ use crate::playbook::{self, Playbook};
 /// The embedded playbook files, by file name.
 pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
     (
+        "ha_supervisor_issue.toml",
+        include_str!("../playbooks/ha_supervisor_issue.toml"),
+    ),
+    (
         "alpine_repo_unreachable.toml",
         include_str!("../playbooks/alpine_repo_unreachable.toml"),
     ),
