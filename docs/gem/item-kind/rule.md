@@ -54,7 +54,7 @@ The brief serves a rule only when it is `live`, not voided or closed, its `confi
 {"op":"create","kind":"rule","fields":{"code":"RULE-S-99","group":"S","text":"Never print a key","strength":"safety","scope":"all","decisions":["F-001"]}}
 ```
 
-Then the owner confirms it: `{"op":"confirm","id":"RL-4","note":"yes, always"}`.
+Then the owner confirms it at the version he read: `sudo flynnosd owner confirm RL-4 v:1`, or in an ops file `{"op":"confirm","id":"RL-4","expected_version":"v:1","note":"yes, always"}`.
 
 ## See also
 
