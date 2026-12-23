@@ -2,7 +2,7 @@
  * pack ids, names and values are made up, shaped like what the readers publish. */
 export const NOW = Date.now();
 const st = (id, state, attrs = {}) => ({ entity_id: id, state: String(state), attributes: attrs, last_changed: new Date(NOW - 3 * 3600e3).toISOString(), last_updated: new Date(NOW - 4e3).toISOString() });
-export function states({ topo = false, down = false, dis = false, red = false, eg4gone = false, wangone = false, fo = '' } = {}) {
+export function states({ topo = false, down = false, dis = false, red = false, eg4gone = false, wangone = false, wanmissing = false, fo = '' } = {}) {
   const S = {}; const add = (id, state, a) => { S[id] = st(id, state, a); };
   const PACKS = [['aa01', 85, 7.8], ['bb02', 91, 7.1], ['cc03', 93, 6.4], ['dd04', 81, 8.3], ['ee05', 81, 8.1], ['ff06', 72, 9.0]];
   /* dis: the bank is discharging about 485 W at 91 % of ~30 kWh, so the runtime is a day or more (multi-day case) */
@@ -29,7 +29,7 @@ export function states({ topo = false, down = false, dis = false, red = false, e
   const g = { 'sensor.arcade_cpu_usage': [23, '%'], 'sensor.arcade_memory_usage': [41, '%'], 'sensor.arcade_disk_usage': [64, '%'], 'sensor.arcade_cpu_thermal_0_temperature': [136, '°F'], 'sensor.arcade_cpu_load': [0.82, ''], 'sensor.arcade_eth0_rx': [4.1, 'Mbit/s'], 'sensor.arcade_eth0_tx': [33.8, 'Mbit/s'], 'sensor.arcade_memory_use': [13400, 'MiB'], 'sensor.arcade_memory_free': [19300, 'MiB'], 'sensor.arcade_disk_used': [1228, 'GiB'], 'sensor.arcade_disk_size': [1920, 'GiB'] };
   Object.entries(g).forEach(([id, [v, u]]) => add(id, v, { unit_of_measurement: u, friendly_name: id.replace('sensor.', '') }));
   add('sensor.arcade_uptime', new Date(NOW - 6.2 * 86400e3).toISOString(), { device_class: 'timestamp' });
-  add('binary_sensor.eero_wan_status', 'on', { device_class: 'connectivity' });
+  add('binary_sensor.eero_network_wan_up', 'on', { device_class: 'connectivity' });
   add('weather.home', 'sunny', { temperature: 61, temperature_unit: '°F', humidity: 40, cloud_coverage: 8, wind_speed: 6, wind_speed_unit: 'mph', attribution: 'Weather forecast from met.no, delivered by the Norwegian Meteorological Institute.' });
   add('sensor.sun_next_setting', new Date(new Date(NOW).setHours(17, 24, 0, 0)).toISOString(), { device_class: 'timestamp' }); add('sensor.sun_next_dawn', new Date(NOW + 6e4).toISOString(), { device_class: 'timestamp' });
   add('update.core_update', 'on', { friendly_name: 'Core update', latest_version: '2026.12.1', in_progress: false }); add('update.reader_update', 'off', { friendly_name: 'Reader update', in_progress: false });
@@ -49,7 +49,8 @@ export function states({ topo = false, down = false, dis = false, red = false, e
   }
   /* a stopped reader: every entity it made stays in HA as unavailable */
   if (eg4gone) Object.keys(S).filter((k) => /\.eg4_/.test(k)).forEach((k) => { S[k].state = 'unavailable'; });
-  if (wangone) S['binary_sensor.eero_wan_status'].state = 'unavailable';
+  if (wangone) S['binary_sensor.eero_network_wan_up'].state = 'unavailable';
+  if (wanmissing) delete S['binary_sensor.eero_network_wan_up'];
   /* FlynnOS status export, ids as HA makes them from device "ARCADE FlynnOS" + entity name
    * (crates/flynnos-ha-export/src/entities.rs). fo = 'stale': one stale backup; 'dead': exporter gone,
    * 'unk': one problem flag is unknown, the rest are off. */
