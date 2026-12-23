@@ -100,7 +100,7 @@ A link is stored **once**, as its own record: `LK-n {from, type, to, note? ≤50
 
 `anchor` (from W3C Web Annotation): `{"page":212}` or `{"quote":"torque spec","prefix?":"…","suffix?":"…"}`.
 
-**Soft delete.** `void` hides an item; its links stay stored, are hidden from normal reads, and each one is listed in `brief.dangling` until someone unlinks it or reopens the item. Nothing is ever erased except blob bytes on `forget` (§6).
+**Soft delete.** `void` hides an item; its links stay stored, are hidden from normal reads, and each one is listed in `brief.dangling` until someone unlinks it or reopens the item. Nothing is ever erased; erasing blob bytes with `forget` is planned (§6).
 
 **Registry API.** `LinkRule {type, from: Namespaces, to: Namespaces, max_out?, max_in?, acyclic, requires?}`; `Namespace {prefix, plugin, resolve(&ref) -> Exists|Voided|Missing, title(&ref)}`.
 
@@ -232,7 +232,7 @@ Imports create assets with `confirm=unconfirmed`, hidden from default finds (`st
 
 - **Store:** `<data_dir>/blobs/sha256/ab/cdef…`, write-once (temp file, fsync, rename, fsync dir). The id carries the algorithm. Same bytes are stored once.
 - **Blob record** (a ledger event, not an item): `{hash, size, mime (sniffed from bytes, never the extension), first_seen, by}`.
-- **Attaching** is a link `attachment` with `meta{filename, caption}`; `detach` unlinks. A blob with no live attachment links for 30 days (config) is removed by cleanup. `forget` (owner only) removes the bytes now and leaves the record marked `forgotten`.
+- **Attaching** is a link `attachment` with `meta{filename, caption}`; `detach` unlinks. **Not built yet (FT-1554):** nothing is cleaned up or erasable; a stored blob stays, also after `detach`, and the store only grows toward its quota (`get @system` shows `blobs.used_bytes` against `blobs.limit_bytes`). Planned: a blob with no live attachment links for 30 days (config) is removed by cleanup, and `forget` (owner only) removes the bytes now and leaves the record marked `forgotten`.
 - **Limits:** 512 MiB per blob, store quota in config; over the limit is `payload_too_large`.
 - **Upload paths:** a local path (stdio agents, only under configured roots), base64 ≤1 MiB inline, or `POST /blobs` on the HTTP transport (web view, phone). URL fetch comes later (needs an HTTP client).
 - **Derivatives**, keyed `(hash, deriver, version)`, made by a separate worker process with time and memory limits: image thumbnail (EXIF stripped; GPS dropped unless the owner turns it on per item), PDF page count + text + first-page render, archive manifest from the central directory or tar headers only. Archive guards: entry cap 10,000, total uncompressed cap 4 GiB, ratio cap 100, no nested expansion, refuse `..`, absolute paths, symlinks and overlapping entries.

@@ -254,6 +254,8 @@ pub struct JobReport {
     /// How much of that is in this report, in bytes.
     pub stdout_shown: usize,
     pub stderr_shown: usize,
+    /// An unfinished last line of either output was left out.
+    pub held_back: bool,
 }
 
 /// Why a device could not be reached or would not do it.
@@ -720,7 +722,8 @@ impl Reach {
             Some(Ok(mut r)) => {
                 let hide = self.masker();
                 let want = bytes.min(OUTPUT_MAX);
-                (r.stdout, r.stdout_shown) = to_show(
+                let (out_held, err_held);
+                (r.stdout, r.stdout_shown, out_held) = to_show(
                     &hide,
                     &r.stdout,
                     r.stdout_bytes,
@@ -728,7 +731,7 @@ impl Reach {
                     want,
                     r.state,
                 );
-                (r.stderr, r.stderr_shown) = to_show(
+                (r.stderr, r.stderr_shown, err_held) = to_show(
                     &hide,
                     &r.stderr,
                     r.stderr_bytes,
@@ -736,6 +739,7 @@ impl Reach {
                     want,
                     r.state,
                 );
+                r.held_back = out_held || err_held;
                 Ok(r)
             }
             Some(Err(w)) if w == "gone" => failed(
@@ -845,8 +849,9 @@ fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> 
 /// its `total` bytes came as `raw`; the last `want` are shown. Everything is
 /// masked first and cut after, and nothing next to a cut is trusted: what
 /// may be the rest of a secret goes (FT-1608). Only a job that is `Done`
-/// printed its last word whole. While it runs, a line not finished yet is
-/// held back: no detector knows half a token (FT-1717).
+/// printed its last word whole. In any other state (running, or ended by a
+/// stop, a time limit, ...) a line not finished is held back: no detector
+/// knows half a token (FT-1717).
 fn to_show(
     hide: &Masker,
     raw: &str,
@@ -854,21 +859,22 @@ fn to_show(
     sent: usize,
     want: usize,
     state: JobState,
-) -> (String, usize) {
+) -> (String, usize, bool) {
     let mut text = if total > sent {
         hide.text_cut_at_start(raw, LOOK_BACK)
     } else {
         hide.text(raw)
     };
+    let mut held = false;
     if state != JobState::Done {
+        let whole = text.len();
         text = hide.trim_partial_tail(&text);
-    }
-    if state == JobState::Running {
         // `\r` ends a line too: progress output redraws with it
         text.truncate(text.rfind(['\n', '\r']).map_or(0, |i| i + 1));
+        held = text.len() < whole;
     }
     if total <= want {
-        return (text, sent);
+        return (text, sent, held);
     }
     let mut at = text.len().saturating_sub(want);
     while !text.is_char_boundary(at) {
@@ -882,7 +888,7 @@ fn to_show(
     }
     let text = text.split_off(at);
     let n = text.len();
-    (text, n)
+    (text, n, held)
 }
 
 /// Never half there: another call may be reading it.
@@ -939,6 +945,7 @@ fn parse(out: &[u8]) -> Option<Result<JobReport, String>> {
         stderr_bytes: n(total_err),
         stdout_shown: n(shown_out),
         stderr_shown: n(shown_err),
+        held_back: false,
     }))
 }
 
@@ -1407,6 +1414,20 @@ boot() {"#;
         std::fs::write(dir.join("why"), "").unwrap();
         let o = r.check(&m, 0, "J-1", 0, 100).unwrap();
         assert_eq!((o.state, o.exit), (JobState::Lost, None));
+    }
+
+    /// FT-1717: a job that was cut off can leave half a token as its last line.
+    #[test]
+    fn an_ended_job_that_is_not_done_shows_no_unfinished_line() {
+        use JobState::{Lost, OutputLimit, Stopped, Timeout};
+        let hide = Masker::new([SECRET.to_owned()]);
+        let show = |raw: &str, state| to_show(&hide, raw, raw.len(), raw.len(), 100, state).0;
+        for state in [Stopped, Timeout, OutputLimit, Lost] {
+            for half in ["Authorization: Bearer tuvw0123", "ghp_tuvw"] {
+                assert_eq!(show(&format!("one\n{half}"), state), "one\n", "{state:?}");
+            }
+            assert_eq!(show("one\nall done\n", state), "one\nall done\n");
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power
 | `devices` | `{configured}`: how many devices are configured. It does not contact them. `null` without the `devices:read` scope. |
 | `up` | the same list as [health](../registry/health.md). `null` without the scope or when no checker runs. |
 | `ledger` | `seq` and `head`, the chain head in full. |
+| `blobs` | the file store against its quota: `used_bytes` (the files recorded in the ledger), `limit_bytes` and `pct`. Nothing is removed from the store yet, so `used_bytes` only grows. `null` when the server has no blob store. |
 | `knowledge` | `{built: false}`. |
 | `collector`, `source`, `at_ms`, `collected_ms`, `not_collected` | where the readings came from and when. |
 
