@@ -1718,3 +1718,30 @@ fn a_confirm_at_a_version_that_moved_is_refused_not_merged() {
     ok(run(&t, &owner(&t), at(&ver(&t, &r))));
     assert_eq!(field(&t, &r, "state"), json!("confirmed"));
 }
+
+#[test]
+fn a_goes_live_edit_between_the_confirm_plan_and_apply_is_refused() {
+    let t = boot();
+    let r = propose(&t, "RULE-S-09", "safety");
+    let who = owner(&t);
+    let confirm = json!([{"op":"confirm","id":r,"expected_version":ver(&t,&r)}]);
+    let p = t.plan(&who, &confirm, None).expect("the confirm plans");
+    // lands after the plan: goes_live is not in the content hash, and confirm
+    // does not write it
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &r, json!({"goes_live":"on_switch"}))]),
+    ));
+    let after_edit = ver(&t, &r);
+    let e = match t.apply(&who, p.n, &key()) {
+        Ok(_) => panic!("the owner confirmed a start time he did not read"),
+        Err(e) => fail(e),
+    };
+    assert!(e.contains("conflict"), "{e}");
+    assert!(e.contains("changed since the confirm was planned"), "{e}");
+    // nothing was written
+    assert_eq!(ver(&t, &r), after_edit);
+    assert_eq!(field(&t, &r, "state"), json!("proposed"));
+    assert_eq!(field(&t, &r, "confirmed_hash"), Value::Null);
+}
