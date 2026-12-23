@@ -7,8 +7,10 @@
 # numbers; never the text) go to one open issue in the private repo
 # PlotNode-Field-Robotics/everything-app, filed by the last step of the scan
 # job, which runs on every run (and does nothing when there is nothing to
-# report). The repository variable PRIVACY_REPORT_MODE can be set to `none` to
-# turn the private report off.
+# report). The one count that is printed is of files that were not read (binary
+# or too large): it depends on the repository alone, never on what matched. The
+# repository variable PRIVACY_REPORT_MODE can be set to `none` to turn the
+# private report off.
 #
 # The owner's private list never leaves his machine. He turns it into salted
 # hashes with `privacy-hash` (see the README) and stores them as the secret

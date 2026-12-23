@@ -13,7 +13,11 @@
 //!   writes pull requests, issues and comments this way);
 //! * `--report FILE`: the places, as markdown;
 //! * `--places FILE`: the number of places (0 when clean or skipped);
-//! * `--status FILE`: one word, `skipped` (no secret), `clean` or `found`.
+//! * `--status FILE`: one word, `skipped` (no secret), `found`, `partial` (no
+//!   match, but some files were not read) or `clean`.
+//!
+//! When files were skipped (binary or too large) their counts are printed on
+//! stderr, whether or not anything matched.
 //!
 //! Exit 0 whenever the scan ran, matches or not: this never blocks anything,
 //! the workflow reads the status. Exit 0 with a notice when the secret is not
@@ -90,10 +94,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if let Some(p) = &report_path {
         fs::write(p, &text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
     }
+    // Stderr, because the workflow discards stdout.
+    let note = scan.not_scanned();
+    if let Some(note) = &note {
+        eprintln!("::notice::privacy-scan: {note}");
+    }
     write_places(scan.places.len())?;
-    write_status(if scan.places.is_empty() {
-        "clean"
-    } else {
-        "found"
+    write_status(match (scan.places.is_empty(), note) {
+        (false, _) => "found",
+        (true, Some(_)) => "partial",
+        (true, None) => "clean",
     })
 }
