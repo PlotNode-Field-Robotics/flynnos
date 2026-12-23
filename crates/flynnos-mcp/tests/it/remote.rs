@@ -1133,11 +1133,13 @@ async fn the_origin_may_carry_the_default_port() {
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
 }
 
+/// FT-1519: over the limit a bad token still gets 401 with
+/// `WWW-Authenticate`, so the client refreshes; only the logging stops.
 #[tokio::test]
 async fn bad_tokens_at_mcp_are_limited_per_source() {
     let h = h();
-    let mut limited = false;
-    for _ in 0..(MCP_FAIL_PER_MIN + 5) {
+    let n = MCP_FAIL_PER_MIN + 5;
+    for _ in 0..n {
         let r = h
             .mcp(
                 "fos_at_nope",
@@ -1146,23 +1148,19 @@ async fn bad_tokens_at_mcp_are_limited_per_source() {
                 &[("cf-connecting-ip", "198.51.100.20")],
             )
             .await;
-        if r.status == StatusCode::TOO_MANY_REQUESTS {
-            limited = true;
-            break;
-        }
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        let w = r.header("www-authenticate");
+        assert!(w.contains("error=\"invalid_token\""), "{w}");
     }
-    assert!(limited);
-    // another source is not affected, and a request with no token (discovery) is not counted
-    let r = h
-        .mcp(
-            "fos_at_nope",
-            None,
-            json!({}),
-            &[("cf-connecting-ip", "198.51.100.21")],
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let logged = |what: &str| -> u64 {
+        h.entries(NOISE_SOURCE)
+            .iter()
+            .filter(|e| e.message == what)
+            .map(|e| e.count)
+            .sum()
+    };
+    assert!(logged("rs.unauthorized") <= u64::from(MCP_FAIL_PER_MIN));
+    assert!(logged("rs.rate_limited") >= 1);
 }
 
 #[tokio::test]
@@ -1189,9 +1187,9 @@ async fn others_on_a_shared_address_cannot_lock_the_owner_out() {
             )
             .await;
     }
-    // the junk is limited by now
+    // the junk is limited by now; at /mcp it still hears 401 (FT-1519)
     let r = h.mcp("fos_at_more", None, json!({}), &shared).await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     // a valid token from the same address still works on /mcp and /token
     let r = h
         .mcp(

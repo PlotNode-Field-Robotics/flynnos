@@ -261,8 +261,9 @@ where
         .map(|_| ())
     }
 
-    /// The newest time (epoch s) the asset's last-seen readings hold. Read
-    /// from the ledger, so a restart does not write again.
+    /// The time (epoch s) the asset's last written last-seen reading holds.
+    /// Read from the ledger, so a restart does not write again. Not the
+    /// largest time: one from a bad clock would stay it (FT-1719).
     fn last_seen_written(&self, asset: &str) -> Option<u64> {
         self.tron.reader().read(|v, _| {
             flynnos_assets::computed::readings(v)
@@ -270,7 +271,8 @@ where
                     text(r, "asset") == Some(asset) && text(r, "meter") == Some(METER_LAST_SEEN)
                 })
                 .filter_map(|r| text(r, "value")?.strip_prefix(ANSWERED_AT)?.parse().ok())
-                .max()
+                // by number: the last one written
+                .last()
         })
     }
 

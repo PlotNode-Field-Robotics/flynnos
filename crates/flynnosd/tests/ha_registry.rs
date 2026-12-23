@@ -285,6 +285,36 @@ fn another_floor_listed_first_does_not_run_the_places_import_again() {
     assert_eq!(items(&tron, "place").len(), 2);
 }
 
+/// FT-1719: an import from before the finished-write, whose first place Flynn
+/// had made himself, runs again when another floor is listed first. It must
+/// not make a voided place again.
+#[test]
+fn an_import_that_runs_again_does_not_recreate_a_voided_place() {
+    let (tron, s) = rig();
+    // what such an import left: the adopted first place carries its mark
+    // without the finished reason, the rest were made with theirs
+    let place = |name: &str, kind: &str, mark: &str, key: &str| {
+        flynn_does(
+            &tron,
+            json!({"op":"create","kind":"place",
+                "fields":{"name":name,"type":kind,"ha_id":mark}}),
+            key,
+        );
+    };
+    place("Ground floor", "area", "floor:ground", "k-old-1");
+    place("Garage", "room", "area:garage", "k-old-2");
+    place("Yard", "room", "area:yard", "k-old-3");
+    void_place(&tron, "Garage", "k-void-1");
+    let r = s.sync(&with_a_new_first_floor(), true).unwrap();
+    // only the new floor is made
+    assert_eq!((r.places_created, r.places_adopted), (1, 0));
+    assert!(
+        items(&tron, "place")
+            .iter()
+            .all(|(_, f)| f["name"] != "Garage")
+    );
+}
+
 #[test]
 fn an_import_whose_first_place_was_flynns_own_is_not_run_again() {
     let (tron, s) = rig();

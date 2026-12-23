@@ -39,7 +39,7 @@ Plans and applies a file of changes as the owner, all or nothing.
 
 Changes: whatever the ops in the file do. The rules still judge every op; being the owner only lifts the owner-only ones.
 
-The file is a JSON list of ops, or `{"ops": [...]}` as the `plan` tool takes it. If one op has a problem, nothing is written and each problem is printed with its path and a fix when there is one.
+The file is a JSON list of ops, or `{"ops": [...]}` as the `plan` tool takes it. If one op has a problem, nothing is written and each problem is printed with its path and a fix when there is one. A file is applied once: run it again, say after the command gave up waiting, and it answers that it was already applied. To apply the same ops again on purpose, change the file (a blank line is enough).
 
 ```
 sudo flynnosd owner apply ops.json
