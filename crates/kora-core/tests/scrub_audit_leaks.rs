@@ -274,16 +274,18 @@ const LONG_A: &str = "Qm7xVb2nKd9w";
 
 #[test]
 fn copies_of_a_password_go_too() {
+    // No cue word in front of the copy and text after it, so that only the
+    // rule for copies can take it.
     for tail in [",", ";", "&", "}", "\"", ",\"", ".)", ",Lp2z", ";Lp2z"] {
         for key in ["password", "db_pass"] {
-            let line = format!("{key}={LONG_A}{tail} token {LONG_A} rejected");
+            let line = format!("{key}={LONG_A}{tail} got {LONG_A} from them");
             let out = clean(&line);
             assert!(
                 !out.contains(LONG_A) && !out.contains("Lp2z"),
                 "{line} -> {out}"
             );
             // the copy with its punctuation
-            let line = format!("{key}={LONG_A}{tail} got {LONG_A}{tail} rejected");
+            let line = format!("{key}={LONG_A}{tail} got {LONG_A}{tail} from them");
             let out = clean(&line);
             assert!(
                 !out.contains(LONG_A) && !out.contains("Lp2z"),
@@ -292,7 +294,7 @@ fn copies_of_a_password_go_too() {
         }
     }
     // one that opens with punctuation
-    let line = format!("password=;{LONG_A}, token {LONG_A} rejected");
+    let line = format!("password=;{LONG_A}, got {LONG_A} from them");
     let out = clean(&line);
     assert!(!out.contains(LONG_A), "{line} -> {out}");
 }
@@ -300,10 +302,10 @@ fn copies_of_a_password_go_too() {
 #[test]
 fn a_pair_inside_a_value_still_hides_what_follows_it() {
     for line in [
-        format!("password={A},token: {LONG_A}"),
-        format!("password={A},secret {LONG_A}"),
-        format!("db_pass: token {LONG_A}"),
-        format!("psk: password {LONG_A}"),
+        format!("password={A},token: {LONG_A} end"),
+        format!("password={A},secret {LONG_A} end"),
+        format!("db_pass: token {LONG_A} end"),
+        format!("psk: password {LONG_A} end"),
     ] {
         let out = clean(&line);
         assert!(!out.contains(LONG_A), "{line} -> {out}");
