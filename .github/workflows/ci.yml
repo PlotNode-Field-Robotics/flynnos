@@ -713,6 +713,9 @@ jobs:
     if: ${{ needs.updater-changes.outputs.updater == 'true' && github.event_name != 'push' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    # the forge-morning test needs UTF-8: do not rest on the runner's default
+    env:
+      LANG: C.UTF-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -722,12 +725,21 @@ jobs:
           STEP: The self-update units keep their guards
         run: |
           s="$RUNNER_TEMP/guards.sh"
+          # one step with that name, holding only name and run: any other key
+          # (env, if, shell, ...) would be dropped here without a word
           python3 -I -c 'import os, sys, yaml
+          name = os.environ["STEP"]
           steps = yaml.safe_load(open(".github/workflows/arcade-build.yml"))["jobs"]["build"]["steps"]
-          sys.stdout.write("".join(x["run"] for x in steps if x.get("name") == os.environ["STEP"]))' > "$s"
-          # a renamed or emptied step must not pass as "nothing to check"
-          grep -qF 'bash scripts/tests/arcade-update-test.sh' "$s" \
-            || { echo "::error::step '$STEP' with the updater test not found in arcade-build.yml"; exit 1; }
+          found = [x for x in steps if x.get("name") == name]
+          if len(found) != 1 or set(found[0]) != {"name", "run"}:
+              sys.exit(f"::error::arcade-build.yml needs one step {name!r} with only name and run: update the extraction in ci.yml")
+          sys.stdout.write(found[0]["run"])' > "$s"
+          # each test must still be a whole, uncommented line: an emptied or
+          # thinned step must not pass as "nothing to check"
+          for t in arcade-update arcade-tv-update arcade-forge-morning; do
+            grep -qE "^ *bash scripts/tests/$t-test\.sh$" "$s" \
+              || { echo "::error::step '$STEP' in arcade-build.yml no longer runs scripts/tests/$t-test.sh"; exit 1; }
+          done
           bash -e "$s"
 
   # The one check branch protection requires. It fails if any job above
