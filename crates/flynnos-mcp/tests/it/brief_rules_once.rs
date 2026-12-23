@@ -258,7 +258,7 @@ fn parked_ready_work_never_falls_through_to_work_not_ready() {
     let p = call(
         "plan",
         json!({"ops":[
-            {"op":"create","kind":"task","subject":"synthetic task",
+            {"op":"create","kind":"task","subject":"synthetic task","status":"todo",
              "body":"WAKE: the part arrives -> fit it"},
             {"op":"create","kind":"idea","subject":"synthetic idea"}]}),
     );
@@ -268,6 +268,8 @@ fn parked_ready_work_never_falls_through_to_work_not_ready() {
     );
     let parked = brief(&c, json!({}));
     let task = parked["next"][0]["id"].clone();
+    // the task is ready work, the idea is not
+    assert!(parked["next"][0].get("ready").is_none(), "{parked}");
     assert_eq!(parked["next"][1]["ready"], json!(false), "{parked}");
     assert_eq!(parked["next_action"]["kind"], "wait", "{parked}");
     assert!(parked["next_action"].get("item").is_none(), "{parked}");

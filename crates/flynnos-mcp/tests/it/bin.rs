@@ -299,8 +299,17 @@ fn http_over_a_ledger_serves_the_configured_brief() {
     assert_eq!(rule["text"], "Never touch the test pump.", "{out}");
 }
 
-/// Writes one synthetic safety rule record into a new ledger file, then lets
-/// the file go so the binary can open it (FT-1791).
+/// Accepts the one synthetic owner proof [`seed_safety_rule`] sends.
+struct SeedOwner;
+impl flynnos_tron::OwnerVerifier for SeedOwner {
+    fn verify(&self, session: &str, p: &flynnos_tron::OwnerProof) -> bool {
+        p.signed == session.as_bytes()
+    }
+}
+
+/// Writes one synthetic safety rule record into a new ledger file and has the
+/// owner confirm it (only a confirmed rule is served), then lets the file go
+/// so the binary can open it (FT-1791).
 fn seed_safety_rule(ledger: &std::path::Path) {
     use disc_store_file::{FileStore, Recovery, SyncPolicy};
     use flynnos_items::store::{CounterRng, ManualClock};
@@ -308,13 +317,17 @@ fn seed_safety_rule(ledger: &std::path::Path) {
     let tron = flynnos_tron::Tron::boot(
         FileStore::open(ledger, SyncPolicy::Always, Recovery::Refuse).unwrap(),
         flynnos_mcp::default_plugins(&zone).unwrap(),
-        flynnos_tron::TronConfig::default(),
+        flynnos_tron::TronConfig {
+            owner_verifier: Some(std::sync::Arc::new(SeedOwner)),
+            ..Default::default()
+        },
         std::sync::Arc::new(ManualClock::new(1_796_472_000_000)),
         std::sync::Arc::new(CounterRng::default()),
     )
     .unwrap();
+    let tron = std::sync::Arc::new(tron);
     let core = flynnos_mcp::Core::new(
-        std::sync::Arc::new(tron),
+        tron.clone(),
         flynnos_mcp::Config {
             read_only: false,
             human: false,
@@ -337,6 +350,23 @@ fn seed_safety_rule(ledger: &std::path::Path) {
     call(
         "apply",
         serde_json::json!({"plan_id": plan["plan_id"], "idempotency_key": "k-seed-0001"}),
+    );
+    let cli = flynnos_tron::Principal::cli("owner-cli", "cli-1");
+    let proof = flynnos_tron::OwnerProof {
+        key_id: "owner-key".into(),
+        signed: b"cli-1".to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    let owner = tron.owner(&cli, &proof).expect("a valid owner proof");
+    let confirm = serde_json::json!([{"op":"confirm","id":"RL-1","note":"chat: yes"}]);
+    let plan = tron
+        .plan(&owner, &confirm, None)
+        .map_err(|r| format!("{:?}", r.problems))
+        .expect("the confirm plans");
+    let done = tron.apply(&owner, plan.n, "k-seed-0002");
+    assert!(
+        matches!(done, Ok(flynnos_tron::Done::Applied(_))),
+        "not confirmed"
     );
 }
 
