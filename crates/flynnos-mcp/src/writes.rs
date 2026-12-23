@@ -1679,11 +1679,12 @@ where
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                for (n, value) in values.iter().take(flynnos_items::plan::MAX_OPS).enumerate() {
-                    let value = value
-                        .as_str()
-                        .map_or_else(|| value.to_string(), str::to_owned);
-                    let copy = flynnos_items::plan::subst_template(&o["template"], n + 1, &value);
+                for n in 0..values.len().min(flynnos_items::plan::MAX_OPS) {
+                    // the planner names a value that cannot fill the template
+                    let Ok(copy) = flynnos_items::plan::subst_template(&o["template"], values, n)
+                    else {
+                        continue;
+                    };
                     let at = format!("/ops/{i}/template/where/filter");
                     let mut found = self.where_refusals(&copy["where"], &at);
                     if found.is_empty() {
@@ -1832,7 +1833,9 @@ where
                 let warnings: Vec<Value> = p.warnings.iter().map(|w| w.to_json()).collect();
                 let mut pv = p.preview;
                 let mut omitted = 0;
-                if args["preview"].as_str() != Some("full") {
+                if args["preview"].as_str() == Some("brief") {
+                    pv = brief_preview(pv, &warnings);
+                } else if args["preview"].as_str() != Some("full") {
                     compact_preview(&mut pv);
                     (pv, omitted) = slim_preview(pv, &warnings);
                 }
@@ -2763,14 +2766,7 @@ fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
     if rows.len() <= COMPACT_ROWS {
         return (rows, 0);
     }
-    let warned = |at: &str| {
-        !at.is_empty()
-            && warnings.iter().any(|w| {
-                w["path"]
-                    .as_str()
-                    .is_some_and(|p| p == at || p.starts_with(&format!("{at}/")))
-            })
-    };
+    let warned = |at: &str| warnings.iter().any(|w| warns_at(w, at));
     let mut dropped = 0;
     let mut kept = Vec::with_capacity(rows.len());
     for mut row in rows {
@@ -2787,6 +2783,59 @@ fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
         kept.push(row);
     }
     (collapse_bulk(kept, &warned), dropped)
+}
+
+/// `preview:"brief"` (FT-1655): one short row per preview row: what it does,
+/// to which item (a create: kind, subject, handle), under which parent, and
+/// the codes of its warnings. `warnings` and `counts` stay whole.
+fn brief_preview(rows: Vec<Value>, warnings: &[Value]) -> Vec<Value> {
+    rows.into_iter()
+        .map(|row| {
+            let mut out = serde_json::Map::new();
+            for k in [
+                "op",
+                "kind",
+                "id",
+                "handle",
+                "from",
+                "type",
+                "to",
+                "link",
+                "parent",
+                "count",
+                "no_change",
+            ] {
+                // a create has no id yet, only a note that says so
+                let unassigned = k == "id" && row["op"] == "create";
+                if let Some(v) = row.get(k).filter(|v| !v.is_null() && !unassigned) {
+                    out.insert(k.into(), v.clone());
+                }
+            }
+            let fields = &row["fields"];
+            if let Some(s) = fields.get("subject").or_else(|| fields.get("title")) {
+                out.insert("subject".into(), s.clone());
+            }
+            let at = row["at"].as_str().unwrap_or("");
+            let codes: Vec<&Value> = warnings
+                .iter()
+                .filter(|w| warns_at(w, at))
+                .map(|w| &w["code"])
+                .collect();
+            if !codes.is_empty() {
+                out.insert("warnings".into(), json!(codes));
+            }
+            Value::Object(out)
+        })
+        .collect()
+}
+
+/// Is warning `w` about the preview row at `at`, or something inside it?
+fn warns_at(w: &Value, at: &str) -> bool {
+    !at.is_empty()
+        && w["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix(at))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The first item id (`FT-12`, `CP-3`) in a text.
@@ -3199,9 +3248,9 @@ fn is_placeholder(v: &Value) -> bool {
 }
 
 /// Does anything inside `v` (strings, array items, object keys and values)
-/// pull in a for_each value ({value} or {prev})?
+/// pull in a for_each value ({value}, {value.key} or {prev})?
 fn uses_substitution(v: &Value) -> bool {
-    let hit = |x: &str| x.contains("{value}") || x.contains("{prev}");
+    let hit = |x: &str| x.contains("{value}") || x.contains("{value.") || x.contains("{prev}");
     match v {
         Value::String(x) => hit(x),
         Value::Array(a) => a.iter().any(uses_substitution),
@@ -3303,7 +3352,8 @@ fn placeholder_at(ops: &Value, sensitive: &dyn Fn(&str) -> bool) -> Vec<String> 
             .flatten()
             .enumerate()
         {
-            if is_placeholder(v) {
+            // an object value is refused for a placeholder in any member
+            if holds_placeholder(v) {
                 at.push(pointer(&[
                     "ops".into(),
                     i.clone(),

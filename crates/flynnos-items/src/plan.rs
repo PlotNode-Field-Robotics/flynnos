@@ -41,6 +41,10 @@ const MAX_SPLIT: usize = 10;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
+/// Largest object value of a for_each (serialized bytes), and the most text
+/// one copy may take from it (FT-1659). A ticket body is longer than
+/// [`MAX_VALUE_CHARS`]; every filled field keeps its own limit.
+pub const MAX_OBJECT_VALUE_BYTES: usize = MAX_TEMPLATE_BYTES;
 /// A date in this year or later gets a `far_future_date` warning.
 const FAR_YEAR: u32 = 2100;
 pub const DUPLICATE_THRESHOLD: f64 = 0.6;
@@ -1577,7 +1581,7 @@ impl<'a> Parser<'a> {
             _ => {
                 self.bad(
                     &format!("{path}/values"),
-                    "values must be a non-empty list of strings or numbers",
+                    "values must be a non-empty list of strings, numbers or objects",
                 );
                 return Some(Vec::new());
             }
@@ -1621,7 +1625,8 @@ impl<'a> Parser<'a> {
         // FT-617: a misspelt placeholder would stay as literal text in
         // every copy; refuse it where it sits
         let mut unknown = Vec::new();
-        unknown_placeholders(tmpl, &format!("{path}/template"), &mut unknown);
+        let dotted = has_objects(&values);
+        unknown_placeholders(tmpl, &format!("{path}/template"), dotted, &mut unknown);
         if !unknown.is_empty() {
             for (at, name) in unknown {
                 let mut pr = Problem::new(
@@ -1661,25 +1666,11 @@ impl<'a> Parser<'a> {
         let mut instances = Vec::with_capacity(values.len());
         let mut prev = String::new();
         for (k, val) in values.iter().enumerate() {
-            let sval = match val {
-                Value::String(s) if s.chars().count() > MAX_VALUE_CHARS => {
-                    self.bad(
-                        &format!("{path}/values/{k}"),
-                        format!("a value is longer than {MAX_VALUE_CHARS} characters"),
-                    );
-                    continue;
-                }
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => {
-                    self.bad(
-                        &format!("{path}/values/{k}"),
-                        "each value must be a string or a number",
-                    );
-                    continue;
-                }
-            };
-            let inst = subst(tmpl, k + 1, &sval, &prev);
+            if let Some(m) = value_problem(tmpl, val, dotted) {
+                self.bad(&format!("{path}/values/{k}"), m);
+                continue;
+            }
+            let inst = subst(tmpl, k + 1, val, dotted, &prev);
             if let Some(h) = inst.get("as").and_then(Value::as_str) {
                 prev = h.to_owned();
             }
@@ -2884,7 +2875,8 @@ impl<'a> Parser<'a> {
 }
 
 /// Replace `{i}`, `{value}`, `{prev}` in every string of `v`.
-/// The names a for_each template may use in braces.
+/// The names a for_each template may use in braces; a list holding objects
+/// also takes `{value.key}`.
 const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
 
 /// Where a template uses `{prev}` (FT-903): it is the previous copy's
@@ -2892,7 +2884,7 @@ const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
 fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
     match v {
         Value::String(s) => {
-            if template_tokens(s).contains(&Tok::Name("prev")) {
+            if template_tokens(s, false).contains(&Tok::Name("prev")) {
                 out.push(path.to_owned());
             }
         }
@@ -2914,12 +2906,13 @@ fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
 /// Every `{name}` in the template's strings that is not a placeholder, with
 /// the pointer of the string it sits in. A name is a letter or `_` and then
 /// letters, digits or `_`, so JSON or other braces in a text stay allowed.
-fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
+fn unknown_placeholders(v: &Value, path: &str, dotted: bool, out: &mut Vec<(String, String)>) {
     match v {
         Value::String(s) => {
-            for t in template_tokens(s) {
+            for t in template_tokens(s, dotted) {
                 if let Tok::Name(name) = t
                     && !PLACEHOLDERS.contains(&name)
+                    && member(name).is_none()
                 {
                     out.push((path.to_owned(), name.to_owned()));
                 }
@@ -2927,13 +2920,13 @@ fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) 
         }
         Value::Array(a) => {
             for (k, x) in a.iter().enumerate() {
-                unknown_placeholders(x, &format!("{path}/{k}"), out);
+                unknown_placeholders(x, &format!("{path}/{k}"), dotted, out);
             }
         }
         Value::Object(m) => {
             for (k, x) in m {
                 let k2 = k.replace('~', "~0").replace('/', "~1");
-                unknown_placeholders(x, &format!("{path}/{k2}"), out);
+                unknown_placeholders(x, &format!("{path}/{k2}"), dotted, out);
             }
         }
         _ => {}
@@ -2958,9 +2951,16 @@ fn is_ident(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The `key` of a `value.key` name.
+fn member(name: &str) -> Option<&str> {
+    name.strip_prefix("value.").filter(|k| is_ident(k))
+}
+
 /// A template string as text, escaped words and placeholders, left to
-/// right. Only a word in braces is a placeholder; other braces are text.
-fn template_tokens(s: &str) -> Vec<Tok<'_>> {
+/// right. Only a word in braces (with `dotted`, also `value.key`) is a
+/// placeholder; other braces are text.
+fn template_tokens(s: &str, dotted: bool) -> Vec<Tok<'_>> {
+    let is_name = |n: &str| is_ident(n) || (dotted && member(n).is_some());
     let mut out = Vec::new();
     let mut i = 0;
     let mut lit = 0;
@@ -2968,7 +2968,7 @@ fn template_tokens(s: &str) -> Vec<Tok<'_>> {
         let a = i + off;
         if s[a..].starts_with("{{")
             && let Some(end) = s[a + 2..].find("}}")
-            && is_ident(&s[a + 2..a + 2 + end])
+            && is_name(&s[a + 2..a + 2 + end])
         {
             out.push(Tok::Text(&s[lit..a]));
             out.push(Tok::Escaped(&s[a + 2..a + 2 + end]));
@@ -2977,7 +2977,7 @@ fn template_tokens(s: &str) -> Vec<Tok<'_>> {
             continue;
         }
         if let Some(end) = s[a + 1..].find('}')
-            && is_ident(&s[a + 1..a + 1 + end])
+            && is_name(&s[a + 1..a + 1 + end])
         {
             out.push(Tok::Text(&s[lit..a]));
             out.push(Tok::Name(&s[a + 1..a + 1 + end]));
@@ -3042,38 +3042,133 @@ fn near(got: &str, want: &str) -> bool {
     edits + (l.len() - y) + (s.len() - x) <= 1 && want.len() > 1
 }
 
-fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
+/// Only a list holding an object takes `{value.key}`: without one the same
+/// text stays as written.
+fn has_objects(values: &[Value]) -> bool {
+    values.iter().any(Value::is_object)
+}
+
+/// A string or a number as the text it fills in.
+fn scalar(v: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match v {
+        Value::String(s) => Some(s.as_str().into()),
+        Value::Number(n) => Some(n.to_string().into()),
+        _ => None,
+    }
+}
+
+/// Why `value` cannot fill `template`, if it cannot.
+fn value_problem(template: &Value, value: &Value, dotted: bool) -> Option<String> {
+    let object = match value {
+        Value::String(s) if s.chars().count() > MAX_VALUE_CHARS => {
+            return Some(format!(
+                "a value is longer than {MAX_VALUE_CHARS} characters"
+            ));
+        }
+        Value::String(_) | Value::Number(_) => false,
+        Value::Object(m)
+            if !m.is_empty() && m.iter().all(|(k, x)| is_ident(k) && scalar(x).is_some()) =>
+        {
+            true
+        }
+        _ => {
+            return Some(
+                "each value must be a string, a number, or an object of strings and numbers".into(),
+            );
+        }
+    };
+    if object && value.to_string().len() > MAX_OBJECT_VALUE_BYTES {
+        return Some(format!(
+            "an object value is larger than {MAX_OBJECT_VALUE_BYTES} bytes"
+        ));
+    }
+    if !dotted {
+        return None;
+    }
+    let mut filled = 0;
+    let misfit = fill_problem(template, value, &mut filled);
+    if misfit.is_none() && object && filled > MAX_OBJECT_VALUE_BYTES {
+        return Some(format!(
+            "the template fills in more than {MAX_OBJECT_VALUE_BYTES} bytes from this value; use each key once"
+        ));
+    }
+    misfit
+}
+
+/// The first placeholder of `template` that `value` has nothing for; adds
+/// up in `filled` the bytes the others take from it.
+fn fill_problem(template: &Value, value: &Value, filled: &mut usize) -> Option<String> {
+    match template {
+        Value::String(s) => template_tokens(s, true).into_iter().find_map(|t| {
+            let Tok::Name(name) = t else { return None };
+            let found = match member(name) {
+                Some(k) => value.get(k),
+                None if name == "value" => Some(value),
+                None => return None,
+            };
+            match found.and_then(scalar) {
+                Some(x) => {
+                    *filled += x.len();
+                    None
+                }
+                None if name == "value" => {
+                    Some("{value} cannot take an object; write {value.key}".into())
+                }
+                None => Some(format!(
+                    "the template uses {{{name}}}; this value has no such key"
+                )),
+            }
+        }),
+        Value::Array(a) => a.iter().find_map(|x| fill_problem(x, value, filled)),
+        Value::Object(m) => m.values().find_map(|x| fill_problem(x, value, filled)),
+        _ => None,
+    }
+}
+
+fn subst(v: &Value, i: usize, value: &Value, dotted: bool, prev: &str) -> Value {
     match v {
         // one pass: a value holding "{prev}" stays as it is, and
         // `{{word}}` is the literal `{word}` (FT-781)
         Value::String(s) => Value::String(
-            template_tokens(s)
+            template_tokens(s, dotted)
                 .into_iter()
                 .map(|t| match t {
-                    Tok::Text(x) => x.to_owned(),
-                    Tok::Escaped(w) => format!("{{{w}}}"),
-                    Tok::Name("i") => i.to_string(),
-                    Tok::Name("value") => value.to_owned(),
-                    Tok::Name("prev") => prev.to_owned(),
-                    Tok::Name(w) => format!("{{{w}}}"),
+                    Tok::Text(x) => x.into(),
+                    Tok::Escaped(w) => format!("{{{w}}}").into(),
+                    Tok::Name("i") => i.to_string().into(),
+                    Tok::Name("value") => scalar(value).unwrap_or_default(),
+                    Tok::Name("prev") => prev.into(),
+                    Tok::Name(w) => match member(w) {
+                        Some(k) => value.get(k).and_then(scalar).unwrap_or_default(),
+                        None => format!("{{{w}}}").into(),
+                    },
                 })
-                .collect(),
+                .collect::<Vec<std::borrow::Cow<'_, str>>>()
+                .concat(),
         ),
-        Value::Array(a) => Value::Array(a.iter().map(|x| subst(x, i, value, prev)).collect()),
+        Value::Array(a) => {
+            Value::Array(a.iter().map(|x| subst(x, i, value, dotted, prev)).collect())
+        }
         Value::Object(m) => Value::Object(
             m.iter()
-                .map(|(k, x)| (k.clone(), subst(x, i, value, prev)))
+                .map(|(k, x)| (k.clone(), subst(x, i, value, dotted, prev)))
                 .collect(),
         ),
         o => o.clone(),
     }
 }
 
-/// A for_each template piece with `{i}` and `{value}` filled in, the way
-/// the planner does it (FT-1245: the note of a close template is turned
-/// into a comment per value before the planner sees the template).
-pub fn subst_template(v: &Value, i: usize, value: &str) -> Value {
-    subst(v, i, value, "")
+/// A for_each template piece filled in for `values[k]`, the way the planner
+/// does it (FT-1245: the note of a close template is turned into a comment
+/// per value before the planner sees the template). `Err` says why that
+/// value cannot fill it.
+pub fn subst_template(v: &Value, values: &[Value], k: usize) -> Result<Value, String> {
+    let dotted = has_objects(values);
+    let value = values.get(k).ok_or("no such value")?;
+    match value_problem(v, value, dotted) {
+        Some(m) => Err(m),
+        None => Ok(subst(v, k + 1, value, dotted, "")),
+    }
 }
 
 /// The copies the `for_each` op `e` at `path` stands for, as the planner
