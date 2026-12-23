@@ -22,6 +22,11 @@ fn a_key_marker_in_one_unit_leaves_another_units_lines_alone() {
     let failed = "Failed with result 'exit-code'.";
     assert_eq!(say(&mut p, "a.service", 1, &marker), "<private-key>");
     assert_eq!(say(&mut p, "b.service", 2, failed), failed);
+    // Its body line is hidden. It reads the same as the marker line did, so
+    // it may be folded into that event rather than sent again.
+    let before = p.stats.redactions;
     let body = "q".repeat(24);
-    assert_eq!(say(&mut p, "a.service", 3, &body), "<private-key>");
+    let out = say(&mut p, "a.service", 3, &body);
+    assert!(out.is_empty() || out == "<private-key>", "{out}");
+    assert_eq!(p.stats.redactions, before + 1);
 }
