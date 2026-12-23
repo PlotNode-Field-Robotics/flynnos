@@ -177,6 +177,8 @@ cat >> "$work/Caddyfile" << STUB
 http://127.0.0.1:18091 {
 	header /api/v1/blob/* Content-Security-Policy "$blob_csp"
 	header /api/v1/approvals* Content-Security-Policy "$approvals_csp"
+	header /api/v1/blob/thumb Cache-Control "private, max-age=3600"
+	header /api/v1/health Cache-Control "max-age=60"
 	respond "stub-daemon"
 }
 STUB
@@ -204,6 +206,17 @@ for p in /api/v1 /api/v1/health /api/ext/v1/x /events; do
   expect_body "$p" stub-daemon yes
   expect_csp "$p" "$app_csp"
 done
+
+# a thumbnail or PDF page keeps the daemon's own cache header (FT-1476);
+# everywhere else under the API is no-store, whatever the daemon says
+expect_cache() { # path value
+  got=$(head_of "$1" | tr -d '\r' | sed -n 's/^cache-control: //Ip')
+  if [ "$got" = "$2" ]; then pass "$1 cache is: $2"; else fail "$1 cache is '$got', wanted '$2'"; fi
+}
+expect_cache /api/v1/blob/thumb "private, max-age=3600"
+expect_cache /api/v1/blob/x no-store
+expect_cache /api/v1/health no-store
+expect_cache /api/v1 no-store
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails check(s) failed"
