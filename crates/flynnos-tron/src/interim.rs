@@ -2170,6 +2170,7 @@ where
             // per value), as the plain op does
             let mut template_note: Option<Value> = None;
             let o_has_reason = op.get("reason").is_some();
+            let o_values = op.get("values").cloned().unwrap_or_default();
             if op.get("op").and_then(Value::as_str) == Some("for_each")
                 && let Some(o) = op.as_object_mut()
                 && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
@@ -2184,6 +2185,19 @@ where
                         )
                         .fix("give the reason once: on the for_each, or in the template"),
                     );
+                }
+                // checked here, where the template still has its note
+                if let Some(values) = o_values.as_array() {
+                    let whole = Value::Object(t.clone());
+                    for (k, key) in flynnos_items::plan::unused_value_keys(&whole, values) {
+                        problems.push(Problem::new(
+                            format!("{path}/values/{k}/{key}"),
+                            "invalid_argument",
+                            format!(
+                                "the template never uses {{value.{key}}}; use it or drop the key"
+                            ),
+                        ));
+                    }
                 }
                 if matches!(
                     t.get("op").and_then(Value::as_str),

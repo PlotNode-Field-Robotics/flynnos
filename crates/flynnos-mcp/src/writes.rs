@@ -2785,40 +2785,74 @@ fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
     (collapse_bulk(kept, &warned), dropped)
 }
 
-/// `preview:"brief"` (FT-1655): one short row per preview row: what it does,
-/// to which item (a create: kind, subject, handle), under which parent, and
-/// the codes of its warnings. `warnings` and `counts` stay whole.
+/// Keys of a preview row that are text, or bookkeeping of the full preview.
+const BRIEF_DROPS: [&str; 12] = [
+    "i",
+    "at",
+    "advisory",
+    "would_assign",
+    "chars",
+    "from_version",
+    "note",
+    "extra_note",
+    "answer",
+    "inverse",
+    "targets",
+    "expires_in_s",
+];
+
+/// `preview:"brief"` (FT-1655): each row without its text. It may leave out
+/// bodies, notes and values, never what changes or which item, so a key not
+/// named here stays. The codes of a row's warnings go on the row; `warnings`
+/// and `counts` stay whole.
 fn brief_preview(rows: Vec<Value>, warnings: &[Value]) -> Vec<Value> {
     rows.into_iter()
         .map(|row| {
-            let mut out = serde_json::Map::new();
-            for k in [
-                "op",
-                "kind",
-                "id",
-                "handle",
-                "from",
-                "type",
-                "to",
-                "link",
-                "parent",
-                "count",
-                "no_change",
-            ] {
-                // a create has no id yet, only a note that says so
-                let unassigned = k == "id" && row["op"] == "create";
-                if let Some(v) = row.get(k).filter(|v| !v.is_null() && !unassigned) {
-                    out.insert(k.into(), v.clone());
-                }
+            let at = row["at"].as_str().unwrap_or("").to_owned();
+            let Value::Object(mut out) = row else {
+                return row;
+            };
+            // a create has no id yet, only a note that says so
+            if out.get("op") == Some(&json!("create")) {
+                out.remove("id");
             }
-            let fields = &row["fields"];
-            if let Some(s) = fields.get("subject").or_else(|| fields.get("title")) {
+            if let Some(fields) = out.remove("fields")
+                && let Some(s) = fields.get("subject").or_else(|| fields.get("title"))
+            {
                 out.insert("subject".into(), s.clone());
             }
-            let at = row["at"].as_str().unwrap_or("");
+            if let Some(Value::Array(changes)) = out.remove("changes") {
+                let names: Vec<Value> = changes.iter().map(|c| c["field"].clone()).collect();
+                out.insert("changed".into(), json!(names));
+            }
+            if let Some(Value::Object(moved)) = out.get("moved_to_extra") {
+                let names: Vec<String> = moved.keys().cloned().collect();
+                out.insert("moved_to_extra".into(), json!(names));
+            }
+            for k in BRIEF_DROPS {
+                out.remove(k);
+            }
+            // a move keeps `to_parent: null`: that is the top level
+            for k in ["parent", "handle", "status"] {
+                if out.get(k).is_some_and(Value::is_null) {
+                    out.remove(k);
+                }
+            }
+            out.retain(|_, v| {
+                !(v.as_array().is_some_and(Vec::is_empty)
+                    || v.as_object().is_some_and(serde_json::Map::is_empty))
+            });
+            // the ids and statuses stay; the sentence that repeats them goes
+            for k in ["waiting", "knock_ons", "still_waiting", "kept"] {
+                if let Some(Value::Array(list)) = out.get_mut(k) {
+                    for entry in list.iter_mut().filter_map(Value::as_object_mut) {
+                        entry.remove("text");
+                    }
+                }
+            }
             let codes: Vec<&Value> = warnings
                 .iter()
-                .filter(|w| warns_at(w, at))
+                .filter(|w| warns_at(w, &at))
                 .map(|w| &w["code"])
                 .collect();
             if !codes.is_empty() {

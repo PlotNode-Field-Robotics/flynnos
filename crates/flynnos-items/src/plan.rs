@@ -3158,6 +3158,41 @@ fn subst(v: &Value, i: usize, value: &Value, dotted: bool, prev: &str) -> Value 
     }
 }
 
+/// The object values of a for_each that carry a key `template` never uses,
+/// each with the first such key: a misspelt key would otherwise drop its
+/// text without a word (FT-1659). `template` is the whole one as sent, its
+/// `note` included.
+pub fn unused_value_keys(template: &Value, values: &[Value]) -> Vec<(usize, String)> {
+    fn used<'a>(v: &'a Value, out: &mut BTreeSet<&'a str>) {
+        match v {
+            Value::String(s) => {
+                for t in template_tokens(s, true) {
+                    if let Tok::Name(name) = t {
+                        out.extend(member(name));
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| used(x, out)),
+            Value::Object(m) => m.values().for_each(|x| used(x, out)),
+            _ => {}
+        }
+    }
+    let mut names = BTreeSet::new();
+    used(template, &mut names);
+    values
+        .iter()
+        .take(MAX_OPS)
+        .enumerate()
+        .filter_map(|(k, v)| {
+            let key = v
+                .as_object()?
+                .keys()
+                .find(|x| is_ident(x) && !names.contains(x.as_str()))?;
+            Some((k, key.clone()))
+        })
+        .collect()
+}
+
 /// A for_each template piece filled in for `values[k]`, the way the planner
 /// does it (FT-1245: the note of a close template is turned into a comment
 /// per value before the planner sees the template). `Err` says why that
