@@ -29,7 +29,7 @@ An `update`:
 - `not_permitted`: an agent confirming a rule, instruction or procedure, or an asset below 0.9 (`AS-002`).
 - `illegal_state`: a rule, instruction or procedure that is not `proposed`; an asset that is confirmed already; or a procedure whose files do not match its digest.
 - `invalid_argument`: `digest` sent for a rule or instruction, or a bad `note`, or an unknown property. For a procedure with no `digest`, the reply says to read it first.
-- `conflict`: the `digest` named is not the procedure's digest. Read the record again.
+- `conflict`: the `digest` named is not the procedure's digest, or the `expected_version` sent for a rule or instruction is not its current one (any change since, even a tag). Read the record again.
 - `not_found`: `id` is not a live asset, rule, instruction or procedure. An id made in the same plan (`$handle`) is refused for records.
 
 ## Example

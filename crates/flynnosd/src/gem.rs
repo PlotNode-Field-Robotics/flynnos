@@ -127,7 +127,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "owner confirm",
-        "owner confirm ID [DIGEST]",
+        "owner confirm ID [DIGEST|v:N]",
         "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",
     ),
     (

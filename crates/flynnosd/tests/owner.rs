@@ -388,6 +388,13 @@ fn a_rule_is_confirmed_only_at_the_version_the_owner_read() {
     assert!(o.status.success(), "{}", text(&o));
     let o = b.owner(&["confirm", "RL-1", "v:1"], Some(&uid()));
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(
+        text(&o).contains("changed since it was read"),
+        "{}",
+        text(&o)
+    );
+    let o = b.owner(&["show", "RL-1"], Some(&uid()));
+    assert!(text(&o).contains("RL-1 v:2 (proposed)"), "{}", text(&o));
 
     let o = b.owner(&["confirm", "RL-1", "v:2"], Some(&uid()));
     assert!(o.status.success(), "{}", text(&o));
