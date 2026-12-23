@@ -117,9 +117,9 @@ fn a_handle_error_hides_no_field_error() {
     let (sc, err) = a.call(
         "plan",
         json!({"ops":[
-            {"op":"create","kind":"build","as":"$b","fields":{"subject":long,"acceptance":["torqued"]}},
+            {"op":"create","kind":"build","as":"$b","fields":{"subject":long,"acceptance":[{"text":"torqued","done":"no"}]}},
             {"op":"comment","id":"$b","body":"too early"},
-            {"op":"record_meter","where":{"all":true},"meter":"hours","value":1},
+            {"op":"add_category","where":{"all":true}},
             {"op":"create","kind":"task","fields":{"subject":long}}
         ]}),
     );
@@ -133,12 +133,13 @@ fn a_handle_error_hides_no_field_error() {
         "/ops/0/fields/subject",
         "/ops/0/fields/acceptance/0",
         "/ops/1/id",
+        "/ops/2/where",
         "/ops/3/fields/subject",
     ] {
         assert!(paths.contains(&want), "{want}: {sc}");
     }
     // the plugin op is refused for its own reason, not as an unknown op
-    assert!(paths.iter().any(|p| p.starts_with("/ops/2")), "{sc}");
     assert!(!sc.to_string().contains("unknown op"), "{sc}");
     assert!(!sc.to_string().contains("not defined"), "{sc}");
+    assert!(!sc.to_string().contains("plan_id"), "{sc}");
 }
