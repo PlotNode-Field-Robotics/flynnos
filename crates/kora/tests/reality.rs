@@ -234,6 +234,8 @@ fn the_unit_list_in_a_heartbeat_gives_her_own_plans_their_restart() {
 fn a_digest_alone_keeps_the_list_alive_and_silence_ages_it_out() {
     let t = Tmp::new("age");
     let kora = open(t.path());
+    // every plan kept as its own row, to read each one (FT-1864 folds repeats)
+    kora.set_act_mode(true);
     let k = enrol(&kora, "DV-13", T0);
     let r = report(&["b.service"], true);
     post(
