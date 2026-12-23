@@ -1895,9 +1895,7 @@ where
         );
         let version_next = self.version_required_next(&mut problems, ops);
         let mut extra = json!({"problems": problems});
-        if let Some(next) = comment_hint(&r.problems, ops) {
-            extra["legal_next"] = next;
-        } else if let Some(next) = own {
+        if let Some(next) = own {
             extra["legal_next"] = next;
         } else if let Some(next) = locked_comment_next(&problems, Some(ops)) {
             extra["legal_next"] = next;
@@ -2418,7 +2416,14 @@ where
                 // offer undo only where it can work (an undo is planned:
                 // `tool` says so, FT-946): a receipt that voided or
                 // re-kinded an item is refused by undo
-                let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
+                // nor where it only added comments, which stay (FT-1665)
+                let only_comments = !comment_nos.is_empty()
+                    && c.touched.is_empty()
+                    && c.links.is_empty()
+                    && c.created.is_empty();
+                let undo_hint = (!nothing
+                    && !only_comments
+                    && self.store.read(|v, _| receipt_undoable(v, &c)))
                     .then(|| json!({"tool": "plan", "op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
                 // the touched items are `items` only: no `object` repeating
                 // a lone item, no constant keys (FT-640)
@@ -2721,38 +2726,6 @@ fn locked_comment_next(problems: &[Value], ops: Option<&Value>) -> Option<Value>
         })
         .collect();
     (!rows.is_empty()).then(|| json!(rows))
-}
-
-/// A plan of only `comment` ops has nothing to preview (comments are never
-/// locked; beside other ops they ride in the plan, FT-467): the legal next
-/// step is apply with the same ops, then the comment tool for one (FT-1040).
-fn comment_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
-    let p = problems
-        .iter()
-        .find(|p| p.message.starts_with("comments alone are not a plan op"))?;
-    let op = ops.pointer(p.path.strip_suffix("/op")?.strip_prefix("/ops")?);
-    let text = |k: &str| {
-        op.and_then(|o| o.get(k))
-            .and_then(Value::as_str)
-            .filter(|s| !s.starts_with('$'))
-    };
-    let key = "k-<8 to 128 characters, new for each call>";
-    Some(json!([
-        {
-            "tool": "apply",
-            "why": "comments need no plan: apply takes the same ops as they are",
-            "args": {"ops": ops, "idempotency_key": key}
-        },
-        {
-            "tool": "comment",
-            "why": "or make one comment with its own call",
-            "args": {
-                "id": text("id").unwrap_or("FT-12"),
-                "body": text("body").unwrap_or("..."),
-                "idempotency_key": key
-            }
-        }
-    ]))
 }
 
 /// What a masked re-plan carries where a Sensitive value was.
