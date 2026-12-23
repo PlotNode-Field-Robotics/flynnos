@@ -17,6 +17,10 @@
     // a bench meter: the case, its screen and two jacks
     meter: 'M4 5h16v14H4zM7 8h7v5H7zM16.5 9h.01M9 16.5h.01M15 16.5h.01',
     views: 'M4 5h16v14H4zM4 10h16M10 10v9',
+    // a briefcase: who is on which job
+    work: 'M4 8h16v11H4zM9 8V5h6v3M4 13h16',
+    // a box with a tick: what waits for a yes or a no
+    review: 'M5 5h14v14H5zM8.5 12l2.5 2.5 4.5-5',
     github: 'M7 4v10m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm10-6a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0c0 4-10 3-10 8',
     changes: 'M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4M12 8v4l3 2',
     more: 'M6 12h.01M12 12h.01M18 12h.01',
