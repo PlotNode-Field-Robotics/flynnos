@@ -3,8 +3,12 @@
 //! failing". Kora now keeps, per app of a device, the hours of the last day
 //! in which it logged one. At [`RAISE_HOURS`] of them she opens one incident
 //! for the app (all its error templates together), which gets one suggestion
-//! that counts up. It closes after [`QUIET_MS`] with no such line.
-//! Report only.
+//! that counts lines up. It closes when no more than [`THIN_HOURS`] of the
+//! last day had one. Report only.
+//!
+//! "Since when" and the line count are those of the present run: a run that
+//! is older than a day and down to [`THIN_HOURS`] starts over from what is
+//! left of it.
 //!
 //! An app is the container the Tentacle names (only the Docker daemon's word
 //! is believed there), else the unit. Lines of `docker.service` with no
@@ -20,9 +24,10 @@ const HOUR_MS: i64 = 3600 * 1000;
 /// bad evening a handful.
 pub const RAISE_HOURS: usize = 16;
 const WINDOW_HOURS: i64 = 24;
-/// No line for this long: it is over. A daily hiccup does not end it, and a
+/// This few hours of the last [`WINDOW_HOURS`] with a line is not a run any
+/// more. Far below [`RAISE_HOURS`], so it cannot open and close in turn; a
 /// return within eight days counts on the same suggestion.
-pub const QUIET_MS: i64 = 24 * HOUR_MS;
+pub const THIN_HOURS: usize = 2;
 /// Around a start of this server (a restart or an update) errors are ours.
 const BEFORE_START_MS: i64 = 10 * 60 * 1000;
 const AFTER_START_MS: i64 = 5 * 60 * 1000;
@@ -42,28 +47,81 @@ pub(super) struct Sample {
     count: u64,
 }
 
-/// What is kept about one app.
+/// The lines of one clock hour.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct AppErrors {
-    /// Hours since 1970 with a line, only those of the last day.
-    #[serde(default)]
-    hours: BTreeSet<i64>,
-    /// Since when.
+pub(super) struct Hour {
     #[serde(default)]
     first_ms: i64,
     #[serde(default)]
-    last_ms: i64,
+    lines: u64,
+}
+
+/// What is kept about one app.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct AppErrors {
+    /// The hours (since 1970) of the last day that had a line.
+    #[serde(default)]
+    hours: BTreeMap<i64, Hour>,
+    /// Since when, and how many lines, in the present run.
+    #[serde(default)]
+    first_ms: i64,
     #[serde(default)]
     lines: u64,
+    #[serde(default)]
+    last_ms: i64,
     #[serde(default)]
     samples: Vec<Sample>,
     #[serde(default)]
     incident: Option<String>,
 }
 
+impl AppErrors {
+    /// Forget the hours that left the window ending at `hour`.
+    fn prune(&mut self, hour: i64) {
+        self.hours.retain(|h, _| hour - h < WINDOW_HOURS);
+    }
+
+    /// Has the run been going for longer than the window?
+    fn aged(&self, hour: i64) -> bool {
+        hour - self.first_ms.div_euclid(HOUR_MS) >= WINDOW_HOURS
+    }
+
+    /// The run is now what is left in the window.
+    fn start_over(&mut self) {
+        self.first_ms = self
+            .hours
+            .values()
+            .map(|h| h.first_ms)
+            .min()
+            .unwrap_or(self.last_ms);
+        self.lines = self.hours.values().map(|h| h.lines).sum();
+    }
+}
+
+/// What a word says when it stands where a level does: `Some(true)` for an
+/// error, `Some(false)` for a lower one, `None` when it is no level.
+fn level_of(word: &str) -> Option<bool> {
+    let bare = word.trim_matches(['[', ']', '(', ')', ':']);
+    // `ERROR:logger:text`
+    let level = bare.split(':').next().unwrap_or(bare);
+    let bracketed = word.starts_with('[');
+    match level {
+        "ERROR" | "ERR" | "CRITICAL" | "FATAL" | "FTL" => Some(true),
+        "TRACE" | "DEBUG" | "DBG" | "VRB" | "INFO" | "INF" | "NOTICE" | "WARNING" | "WARN"
+        | "WRN" => Some(false),
+        "Error" | "Fatal" if bracketed => Some(true),
+        "Trace" | "Debug" | "Info" | "Warn" if bracketed => Some(false),
+        _ => None,
+    }
+}
+
 /// Does the line itself say it is an error? The journal's level is not
 /// enough: Docker logs all of stderr as an error, so sshd logins, s6's
 /// `preinit: info:` and bare continuation lines arrive as errors too.
+///
+/// The first level named at the start of the line decides. Before it may
+/// stand only a time, a `-` or `|`, a bracketed name and a logger name with a
+/// `-` after it. Else a `level=` pair says it.
 fn says_error(message: &str) -> bool {
     let time_like = |t: &str| {
         let t = t.trim_matches(['[', ']']);
@@ -71,16 +129,47 @@ fn says_error(message: &str) -> bool {
             && t.chars()
                 .all(|c| c.is_ascii_digit() || ":.,-+/TZ".contains(c))
     };
-    let logfmt = message
+    let dash = |t: &str| matches!(t, "-" | "|");
+    let words: Vec<&str> = message.split_whitespace().take(10).collect();
+    // the bracket that closes the group we are inside, `[Server thread]`
+    let mut inside = None;
+    for (i, word) in words.iter().enumerate() {
+        if let Some(close) = inside {
+            if word.ends_with(close) {
+                inside = None;
+            }
+            continue;
+        }
+        if time_like(word) || dash(word) {
+            continue;
+        }
+        if let Some(error) = level_of(word) {
+            return error;
+        }
+        let close = match word.chars().next() {
+            Some('[') => Some(']'),
+            Some('(') => Some(')'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            if !word.trim_end_matches(':').ends_with(close) {
+                inside = Some(close);
+            }
+            continue;
+        }
+        let logger = words.get(i + 1).is_some_and(|w| dash(w));
+        if !logger {
+            break;
+        }
+    }
+    message
         .split_whitespace()
-        .any(|t| matches!(t, "level=error" | "level=fatal"));
-    let Some(word) = message.split_whitespace().take(5).find(|t| !time_like(t)) else {
-        return logfmt;
-    };
-    let level = word.trim_matches(['[', ']', '(', ')', ':']);
-    logfmt
-        || matches!(level, "ERROR" | "ERR" | "CRITICAL" | "FATAL" | "FTL")
-        || (word.starts_with('[') && matches!(level, "Error" | "Fatal"))
+        .find_map(|w| {
+            let w = w.to_ascii_lowercase();
+            let value = w.strip_prefix("level=")?.trim_matches(['"', '\'', ',']);
+            Some(matches!(value, "error" | "fatal" | "critical"))
+        })
+        .unwrap_or(false)
 }
 
 /// The app's name, and its key on this device.
@@ -130,6 +219,13 @@ impl Engine {
             return None;
         }
         let (app, key) = app_of(e)?;
+        // the window ends now: a line a device held back for a day says
+        // nothing about the present
+        let hour = e.time_ms.div_euclid(HOUR_MS);
+        let now_hour = now_ms.max(e.time_ms).div_euclid(HOUR_MS);
+        if now_hour - hour >= WINDOW_HOURS {
+            return None;
+        }
         if !self.repeats.contains_key(&key) && self.repeats.len() >= MAX_APPS {
             let oldest = self
                 .repeats
@@ -138,32 +234,37 @@ impl Engine {
                 .map(|(k, _)| k.clone())?;
             self.repeats.remove(&oldest);
         }
-        // quiet for a whole day, and no tick has seen it yet: a new trouble
-        if self
-            .repeats
-            .get(&key)
-            .is_some_and(|a| e.time_ms.saturating_sub(a.last_ms) >= QUIET_MS)
-        {
-            self.end_repeat(&key, now_ms);
-        }
+        let count = e.count.max(1);
         let a = self.repeats.entry(key.clone()).or_default();
-        if a.lines == 0 {
-            a.first_ms = e.time_ms;
+        a.prune(now_hour);
+        // thin with this line's hour in it: the run before it is over
+        let left = a.hours.len() + usize::from(!a.hours.contains_key(&hour));
+        if left <= THIN_HOURS && (a.incident.is_some() || a.aged(now_hour)) {
+            self.end_run(&key, now_ms);
         }
+        let a = self.repeats.get_mut(&key)?;
+        if a.hours.is_empty() {
+            a.first_ms = e.time_ms;
+            a.lines = 0;
+            a.samples.clear();
+        }
+        let h = a.hours.entry(hour).or_insert(Hour {
+            first_ms: e.time_ms,
+            lines: 0,
+        });
+        h.first_ms = h.first_ms.min(e.time_ms);
+        h.lines = h.lines.saturating_add(count);
         a.first_ms = a.first_ms.min(e.time_ms);
         a.last_ms = a.last_ms.max(e.time_ms);
-        a.lines = a.lines.saturating_add(e.count.max(1));
-        a.hours.insert(e.time_ms.div_euclid(HOUR_MS));
-        let newest = a.last_ms.div_euclid(HOUR_MS);
-        a.hours.retain(|h| newest - h < WINDOW_HOURS);
+        a.lines = a.lines.saturating_add(count);
         let template = e.template.clone().unwrap_or_else(|| e.fingerprint.clone());
         if let Some(s) = a.samples.iter_mut().find(|s| s.template == template) {
-            s.count = s.count.saturating_add(e.count.max(1));
+            s.count = s.count.saturating_add(count);
         } else if a.samples.len() < MAX_SAMPLES {
             a.samples.push(Sample {
                 template,
                 message: clean(&e.message, 240),
-                count: e.count.max(1),
+                count,
             });
         }
         let open = a
@@ -173,10 +274,10 @@ impl Engine {
         if let Some(id) = open {
             if let Some(r) = self.incidents.get_mut(&id) {
                 r.last_ms = r.last_ms.max(e.time_ms);
-                r.count = r.count.saturating_add(e.count.max(1));
+                r.count = r.count.saturating_add(count);
                 self.dirty.insert(id.clone());
             }
-            self.count_repeat(&id, now_ms);
+            self.count_lines(&id, count, now_ms);
             return None;
         }
         if a.hours.len() < RAISE_HOURS {
@@ -184,11 +285,10 @@ impl Engine {
         }
         let fingerprint = format!("{PREFIX}{key}");
         let id = hash::id("rinc-", &[&fingerprint, &now_ms.to_string()]);
+        // the row keeps these words: nothing in them may go stale
         let title = format!(
-            "{}: {app} keeps logging errors, in {} of the last {WINDOW_HOURS} hours, {} lines since {} UTC",
+            "{}: {app} began logging errors in most hours at {} UTC",
             e.device,
-            a.hours.len(),
-            a.lines,
             crate::utc_time(a.first_ms),
         );
         let events = a
@@ -236,11 +336,22 @@ impl Engine {
         Some(id)
     }
 
-    /// Forget an app's count and close its incident.
-    fn end_repeat(&mut self, key: &str, now_ms: i64) {
-        let Some(id) = self.repeats.remove(key).and_then(|a| a.incident) else {
+    /// The run is over, the next one is what the window still holds. An open
+    /// incident closes; what it counted is on its row, so the hours kept
+    /// count again but not their lines.
+    fn end_run(&mut self, key: &str, now_ms: i64) {
+        let Some(a) = self.repeats.get_mut(key) else {
             return;
         };
+        a.start_over();
+        a.samples.clear();
+        let Some(id) = a.incident.take() else {
+            return;
+        };
+        for h in a.hours.values_mut() {
+            h.lines = 0;
+        }
+        a.lines = 0;
         if let Some(r) = self.incidents.get_mut(&id)
             && r.is_open()
         {
@@ -249,23 +360,29 @@ impl Engine {
         }
     }
 
-    /// Close what stayed away for [`QUIET_MS`], and any incident whose count
-    /// is gone (pushed out, or a lost state file).
+    /// Close what is down to [`THIN_HOURS`], forget what has nothing left in
+    /// the window, and close any incident whose count is gone (pushed out, or
+    /// a lost state file).
     pub(super) fn close_quiet_repeats(&mut self, now_ms: i64) {
-        let quiet: Vec<String> = self
-            .repeats
-            .iter()
-            .filter(|(_, a)| now_ms.saturating_sub(a.last_ms) >= QUIET_MS)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in quiet {
-            self.end_repeat(&key, now_ms);
+        let hour = now_ms.div_euclid(HOUR_MS);
+        let mut over = Vec::new();
+        for (key, a) in &mut self.repeats {
+            a.prune(hour);
+            if a.hours.is_empty() || (a.incident.is_some() && a.hours.len() <= THIN_HOURS) {
+                over.push(key.clone());
+            }
+        }
+        for key in over {
+            self.end_run(&key, now_ms);
+            if self.repeats.get(&key).is_some_and(|a| a.hours.is_empty()) {
+                self.repeats.remove(&key);
+            }
         }
         for r in self.incidents.values_mut() {
             if r.is_open()
-                && r.fingerprint
-                    .strip_prefix(PREFIX)
-                    .is_some_and(|k| !self.repeats.contains_key(k))
+                && r.fingerprint.strip_prefix(PREFIX).is_some_and(|k| {
+                    self.repeats.get(k).and_then(|a| a.incident.as_deref()) != Some(r.id.as_str())
+                })
             {
                 r.closed_ms = Some(now_ms);
                 self.dirty.insert(r.id.clone());
@@ -287,6 +404,19 @@ mod tests {
             "[2026-01-02 03:04:05.678 +00:00] [ERR] [1] x: y",
             "[Error] ApplicationService: it failed",
             "time=\"2026-01-02T03:04:05Z\" level=error msg=\"x\"",
+            // Python's default format
+            "ERROR:aiohttp.server:Error handling request",
+            "CRITICAL:root:out of memory",
+            // time - name - level - text
+            "2026-01-02 10:00:00,123 - myapp - ERROR - fetch failed",
+            "2026-01-02 10:00:00,123 - ERROR - fetch failed",
+            // bracketed names before the level
+            "[10:00:00] [main] ERROR x",
+            "[10:00:00] [Server thread] ERROR x",
+            // logfmt, any case
+            "level=ERROR msg=x",
+            "ts=2026-01-02T03:04:05Z Level=Error msg=x",
+            "level=\"error\" msg=x",
         ] {
             assert!(says_error(yes), "{yes}");
         }
@@ -298,6 +428,15 @@ mod tests {
             "13:16:38 INFO [x] no ERROR here",
             "Error reading the thing",
             "[Warn] HttpClient: HTTP Error",
+            "INFO:aiohttp.access:ERROR page served",
+            "WARNING:root:ERROR follows",
+            "2026-01-02 10:00:00,123 - myapp - INFO - no ERROR - here",
+            "2026-01-02 10:00:00,123 - myapp - fetch ERROR",
+            "[10:00:00] [main] INFO ERROR x",
+            "[10:00:00] [main] ran ERROR x",
+            "level=info msg=\"level=error\"",
+            "level=warn msg=x",
+            "INFO retrying, level=error was seen",
             "",
         ] {
             assert!(!says_error(no), "{no}");

@@ -1094,10 +1094,11 @@ fn an_app_failing_for_31_hours_is_one_suggestion_across_a_restart_and_closes() {
     replay(&kora, &k, 16..21, failing);
     let before = repeat_rows(&kora);
     assert_eq!(before.len(), 1, "{before:?}");
-    assert!(
-        before[0].0.contains("app_example keeps logging errors"),
-        "{before:?}"
-    );
+    let since = kora::utc_time(T0 + HOUR + 5 * MIN);
+    let words = format!("app_example began logging errors in most hours at {since} UTC");
+    assert!(before[0].0.contains(&words), "{before:?}");
+    // three lines that call themselves errors, four times an hour, 20 hours
+    assert_eq!(before[0].1, 3 * 4 * 20, "the row counts lines");
 
     drop(kora);
     let kora = open(dir.path(), |_| {}, T0 + 20 * HOUR + 58 * MIN);
@@ -1110,16 +1111,84 @@ fn an_app_failing_for_31_hours_is_one_suggestion_across_a_restart_and_closes() {
     );
     assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
 
-    let last = T0 + 31 * HOUR + 50 * MIN;
-    kora.tick(last + 23 * HOUR, None);
-    assert_eq!(
-        open_with_prefix(&kora, "repeat:"),
-        1,
-        "not yet quiet for a day"
-    );
-    kora.tick(last + 25 * HOUR, None);
+    assert_eq!(after[0].0, before[0].0, "the words do not change");
+
+    // the last line is in hour 31: three of the last 24 hours at +52, two at +54
+    kora.tick(T0 + 52 * HOUR + 50 * MIN, None);
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 1, "three hours left");
+    kora.tick(T0 + 53 * HOUR + 50 * MIN, None);
     assert_eq!(open_with_prefix(&kora, "repeat:"), 0);
     assert_eq!(repeat_rows(&kora).len(), 1);
+}
+
+/// The one repeating incident that is open: since when, and how many lines.
+fn open_repeat(kora: &Kora) -> Option<(i64, u64)> {
+    kora.with_real(|e| {
+        e.incidents()
+            .find(|r| r.is_open() && r.fingerprint.starts_with("repeat:"))
+            .map(|r| (r.opened_ms, r.count))
+    })
+}
+
+fn one_error(at: i64) -> Vec<Event> {
+    vec![app_line(at, "t-a", "17:15:32 ERROR [main] fetch failed")]
+}
+
+#[test]
+fn since_when_and_the_count_are_those_of_the_present_run() {
+    let dir = Tmp::new("repeat-run");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    // one error a day for three weeks, then it fails every hour
+    for day in 0..21 {
+        let at = T0 + day * DAY + HOUR;
+        send(&kora, &k, "DV-6", one_error(at), at);
+    }
+    let start = 21 * 24;
+    replay(&kora, &k, start..start + 20, one_error);
+    let (since, lines) = open_repeat(&kora).expect("open");
+    assert!(since >= T0 + 20 * DAY, "not three weeks back: {since}");
+    assert!(lines <= 4 * 20 + 1, "{lines}");
+}
+
+#[test]
+fn a_stray_line_a_day_cannot_hold_it_open_and_a_return_counts_on_the_row() {
+    let dir = Tmp::new("repeat-stray");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    replay(&kora, &k, 1..20, one_error);
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
+    let first = repeat_rows(&kora);
+    for day in 1..5 {
+        let at = T0 + 20 * HOUR + day * DAY;
+        send(&kora, &k, "DV-6", one_error(at), at);
+        kora.tick(at + MIN, None);
+        assert_eq!(open_with_prefix(&kora, "repeat:"), 0, "day {day}");
+    }
+    // it takes most of a day again, and it is the same row
+    replay(&kora, &k, 120..133, one_error);
+    kora.tick(T0 + 133 * HOUR, None);
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 0, "14 hours");
+    replay(&kora, &k, 133..140, one_error);
+    kora.tick(T0 + 140 * HOUR, None);
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
+    let rows = repeat_rows(&kora);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].1 > first[0].1, "{first:?} {rows:?}");
+}
+
+#[test]
+fn lines_held_back_for_days_raise_nothing_about_the_past() {
+    let dir = Tmp::new("repeat-late");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    // 20 hours of errors, all sent two days later
+    let late = T0 + 68 * HOUR;
+    for h in 1..21 {
+        send(&kora, &k, "DV-6", one_error(T0 + h * HOUR), late + h * MIN);
+    }
+    assert!(repeat_rows(&kora).is_empty());
+    assert_eq!(open_with_prefix(&kora, "repeat:"), 0);
 }
 
 #[test]
@@ -1308,4 +1377,54 @@ fn two_supervisor_types_are_two_rows_and_one_gone_while_off_closes() {
         later,
     );
     assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+}
+
+#[test]
+fn a_held_supervisor_sample_neither_closes_nor_reopens() {
+    let dir = Tmp::new("supervisor-late");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let at = |n: i64| T0 + n * HOUR;
+    let sample = |kora: &Kora, time: i64, issues: &str, sent: i64| {
+        send(
+            kora,
+            &k,
+            "DV-6",
+            vec![supervisor_sample(time, issues, "")],
+            sent,
+        );
+    };
+    sample(&kora, at(5), RPI, at(5));
+    // an older one with nothing open arrives late, also after a restart
+    sample(&kora, at(4), "", at(6));
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+    drop(kora);
+    let kora = open(dir.path(), |_| {}, at(7));
+    sample(&kora, at(3), "", at(7));
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+    // and an older one cannot bring back what is closed
+    sample(&kora, at(8), "", at(8));
+    sample(&kora, at(6), RPI, at(9));
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 0);
+}
+
+#[test]
+fn a_clock_that_ran_ahead_once_does_not_block_later_samples() {
+    let dir = Tmp::new("supervisor-ahead");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let at = T0 + HOUR;
+    // a year ahead: taken as the time it arrived
+    let ahead = supervisor_sample(at + 365 * DAY, RPI, "");
+    send(&kora, &k, "DV-6", vec![ahead], at);
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 1);
+    let next = at + MIN;
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![supervisor_sample(next, "", "")],
+        next,
+    );
+    assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 0);
 }

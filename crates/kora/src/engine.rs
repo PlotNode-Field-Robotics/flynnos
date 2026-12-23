@@ -36,7 +36,7 @@ mod supervisor;
 
 pub(crate) use problems::readable;
 pub use problems::{PROBLEM_QUIET_MS, Problem};
-pub use repeats::{QUIET_MS as REPEAT_QUIET_MS, RAISE_HOURS};
+pub use repeats::{RAISE_HOURS, THIN_HOURS};
 
 /// Would-haves kept in memory (all are on disk).
 pub const RECENT_WOULD_HAVES: usize = 5000;
@@ -115,6 +115,9 @@ struct Saved {
     /// When this server last started.
     #[serde(default)]
     starts: Vec<i64>,
+    /// The time of the newest supervisor sample handled, by device.
+    #[serde(default)]
+    sampled: BTreeMap<String, i64>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -199,6 +202,8 @@ pub struct Engine {
     repeats: BTreeMap<String, repeats::AppErrors>,
     /// The latest starts of this server.
     starts: Vec<i64>,
+    /// The newest supervisor sample handled, by device ([`supervisor`]).
+    sampled: BTreeMap<String, i64>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -316,6 +321,7 @@ impl Engine {
         let mut listed = BTreeMap::new();
         let mut app_errors = BTreeMap::new();
         let mut starts = Vec::new();
+        let mut sampled = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -328,6 +334,7 @@ impl Engine {
             listed = saved.listed;
             app_errors = saved.repeats;
             starts = saved.starts;
+            sampled = saved.sampled;
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -370,6 +377,7 @@ impl Engine {
             listed,
             repeats: app_errors,
             starts,
+            sampled,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -705,6 +713,12 @@ impl Engine {
         if rec.kind == IncidentKind::Cross {
             evidence.extend(self.member_lines(&rec.id, &names));
         }
+        // a repeating app's row outlives its counts: example lines only (the
+        // row's own counter says how many)
+        let repeating = Self::is_repeating(rec);
+        if repeating {
+            evidence = rec.events.iter().map(|e| clean(&e.message, 300)).collect();
+        }
         let device = rec.devices.first().cloned().unwrap_or_default();
         let plan = WouldHave {
             v: WOULD_HAVE_V,
@@ -722,7 +736,7 @@ impl Engine {
                 template: None,
                 message: rec.cause.message.clone(),
                 time_ms: rec.last_ms,
-                count: rec.count,
+                count: if repeating { 1 } else { rec.count },
                 unit: None,
                 container: None,
             },
@@ -1862,6 +1876,7 @@ impl Engine {
             listed: self.listed.clone(),
             repeats: self.repeats.clone(),
             starts: self.starts.clone(),
+            sampled: self.sampled.clone(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

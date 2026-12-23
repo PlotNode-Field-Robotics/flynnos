@@ -5,6 +5,9 @@
 //! not its "added" and "cleared" lines, decides: the agent says "added"
 //! again after every restart, folds lines of the same shape into one, and
 //! never says "cleared" for what went away while it was off.
+//!
+//! A sample older than the newest one handled for its device (a batch that
+//! was held back) is not believed.
 
 use super::*;
 
@@ -16,6 +19,10 @@ const LISTS: [(&str, &str); 3] = [
     ("open_unhealthy", "unhealthy"),
     ("open_unsupported", "unsupported"),
 ];
+
+/// A remembered sample time further ahead of now than this came from a clock
+/// that was wrong, and does not count.
+const AHEAD_MS: i64 = 5 * 60 * 1000;
 
 /// One plain sentence. Only a meaning read in the Supervisor's source is
 /// given; anything else is named and called unknown.
@@ -40,6 +47,17 @@ impl Engine {
     /// without a list (an older Tentacle, a failed read) changes nothing.
     pub(super) fn supervisor_sample(&mut self, e: &Event, now_ms: i64) -> Outcome {
         let mut out = Outcome::default();
+        if !LISTS.iter().any(|(field, _)| e.field(field).is_some()) {
+            return out;
+        }
+        if self
+            .sampled
+            .get(&e.device)
+            .is_some_and(|t| e.time_ms < *t && *t <= now_ms.saturating_add(AHEAD_MS))
+        {
+            return out;
+        }
+        self.sampled.insert(e.device.clone(), e.time_ms);
         for (field, what) in LISTS {
             let Some(list) = e.field(field) else {
                 continue;
