@@ -736,6 +736,38 @@ fn shorten_row(x: &mut Value, cap: usize, items: usize) -> bool {
     any
 }
 
+/// Drop rows off the end of a page of two or more until it fits `room` or one
+/// is left. Each row is measured once: this runs with the store's read side
+/// held, and a page has up to 500 rows.
+fn drop_rows(j: &mut Value, room: usize) {
+    let mut rows = match j["fields"]["would_haves"].as_array_mut() {
+        Some(a) => std::mem::take(a),
+        None => return,
+    };
+    let total = rows.len();
+    // the page without its rows, with stand-ins for what changes with them
+    j["fields"]["next_cursor"] = Value::Null;
+    j["cut"]["would_haves"] = json!({"shown": 0, "total": total});
+    let empty = size_of(j) - size_of(&Value::Null) - 1;
+    let sizes: Vec<usize> = rows.iter().map(size_of).collect();
+    let mut sum: usize = sizes.iter().sum();
+    let mut shown = total;
+    while shown > 1 {
+        shown -= 1;
+        sum -= sizes[shown];
+        let next = &rows[shown - 1]["cursor"];
+        // the rows and the commas between them, the cursor, the count
+        let size = empty + sum + (shown - 1) + size_of(next) + shown.to_string().len();
+        if size <= room {
+            break;
+        }
+    }
+    rows.truncate(shown);
+    j["fields"]["next_cursor"] = rows[shown - 1]["cursor"].clone();
+    j["cut"]["would_haves"]["shown"] = json!(shown);
+    j["fields"]["would_haves"] = Value::Array(rows);
+}
+
 /// Cut a page of `@kora/would-haves` to `room` bytes (FT-1439): rows come off
 /// the end, then the last one left has its texts shortened. One row always
 /// stays, even past `room`, and `next_cursor` is after the last row shown, so
@@ -747,15 +779,8 @@ fn fit_page(j: &mut Value, room: usize) -> bool {
     }
     j["fields"]["page_cut"] =
         json!("cut to fit max_bytes: add cursor=<next_cursor> to the id for the next rows");
-    let mut shown = total;
-    while shown > 1 && size_of(j) > room {
-        if let Some(rows) = j["fields"]["would_haves"].as_array_mut() {
-            rows.pop();
-            shown = rows.len();
-            let next = rows.last().map(|r| r["cursor"].clone());
-            j["fields"]["next_cursor"] = next.unwrap_or(Value::Null);
-        }
-        j["cut"]["would_haves"] = json!({"shown": shown, "total": total});
+    if total > 1 && size_of(j) > room {
+        drop_rows(j, room);
     }
     // how to ask and what this is are said elsewhere too: the row comes first
     if size_of(j) > room
@@ -3805,5 +3830,53 @@ mod b8_near_field_tests {
             near_field("descriptoin", &k).as_deref(),
             Some("description")
         );
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    /// How rows were dropped before they were measured once each.
+    fn old_way(j: &mut Value, room: usize) {
+        let total = j["fields"]["would_haves"].as_array().map_or(0, Vec::len);
+        let mut shown = total;
+        while shown > 1 && size_of(j) > room {
+            if let Some(rows) = j["fields"]["would_haves"].as_array_mut() {
+                rows.pop();
+                shown = rows.len();
+                let next = rows.last().map(|r| r["cursor"].clone());
+                j["fields"]["next_cursor"] = next.unwrap_or(Value::Null);
+            }
+            j["cut"]["would_haves"] = json!({"shown": shown, "total": total});
+        }
+    }
+
+    #[test]
+    fn a_page_of_500_rows_keeps_what_dropping_one_by_one_would() {
+        // rows and cursors of many lengths, with bytes JSON escapes
+        let rows: Vec<Value> = (0..500usize)
+            .map(|i| {
+                json!({"id": format!("wh-{i}"), "cursor": "c".repeat(1 + i % 37),
+                    "issue": "\"\u{e9}\n".repeat(i % 11)})
+            })
+            .collect();
+        for next in [None, Some("w1.r.1.1.0123456789abcdef")] {
+            let mut page = json!({"id": "@kora/would-haves", "kind": "registry",
+                "fields": {"total": 500, "would_haves": rows.clone(), "page_cut": "cut"}});
+            if let Some(c) = next {
+                page["fields"]["next_cursor"] = json!(c);
+            }
+            let whole = size_of(&page);
+            // from a page that nearly fits down to one with a row or a few
+            let near = (0..120).map(|n| whole - 1 - n);
+            let spread = (400..whole).step_by(3989);
+            for room in near.chain(spread) {
+                let (mut new, mut old) = (page.clone(), page.clone());
+                drop_rows(&mut new, room);
+                old_way(&mut old, room);
+                assert_eq!(new, old, "room {room}");
+            }
+        }
     }
 }

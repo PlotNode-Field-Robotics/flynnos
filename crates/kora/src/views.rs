@@ -584,7 +584,11 @@ impl Kora {
             let mut row = would_have_row(w, crate::score::verdict_of(eng, grp));
             row["received_ms"] = json!(w.received_ms);
             // with its zone, so that `since` reads it back as this instant
-            row["received"] = json!(format!("{}Z", utc_time(w.received_ms).replace(' ', "T")));
+            let secs = w.received_ms.div_euclid(1000).rem_euclid(60);
+            row["received"] = json!(format!(
+                "{}:{secs:02}Z",
+                utc_time(w.received_ms).replace(' ', "T")
+            ));
             row["copies"] = json!(grp.ids.len());
             // FT-1436, FT-1864: the repeats of one problem count here
             row["seen_count"] = json!(w.plan.trigger.count);

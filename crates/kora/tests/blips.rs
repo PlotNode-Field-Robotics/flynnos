@@ -1648,8 +1648,15 @@ fn since_is_home_time_and_the_answer_says_how_it_was_read() {
     assert_eq!(units(&q("2027-01-15T01:00")), ["bravo", "alpha"]);
     // a row's `received` reads back as the same instant
     let received = home["would_haves"][0]["received"].as_str().unwrap();
-    assert_eq!(received, "2027-01-15T09:00Z");
+    assert_eq!(received, "2027-01-15T09:00:00Z");
     assert_eq!(units(&q(received)), ["bravo"]);
+    // to the second: an earlier row of the same minute is left out
+    unit_fails(&kora, &k, "charlie", T0 + 2 * HOUR + 10_000);
+    unit_fails(&kora, &k, "delta", T0 + 2 * HOUR + 37_000);
+    let newest = page(&kora, "playbook=unit_failed&limit=1");
+    let received = newest["would_haves"][0]["received"].as_str().unwrap();
+    assert_eq!(received, "2027-01-15T10:00:37Z");
+    assert_eq!(units(&q(received)), ["delta"]);
 }
 
 #[test]
