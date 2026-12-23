@@ -35,8 +35,13 @@ pub const FIRST_LOOK_MS: i64 = 24 * 3600 * 1000;
 pub const SLACK_MS: i64 = 3600 * 1000;
 /// Events kept for `brief` (oldest dropped first).
 pub const KEEP_EVENTS: usize = 200;
-/// Seen keys remembered (all kinds together), oldest dropped first.
-pub const KEEP_SEEN: usize = 500;
+/// A seen key is forgotten once its repository was read and nothing there
+/// called for it for this long. A key still in GitHub's lists is sighted on
+/// every poll, so it never expires, however many there are.
+pub const SEEN_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Backstop on seen keys (all repositories together), far above what
+/// GitHub's lists can hold; the longest unsighted are dropped first.
+pub const KEEP_SEEN: usize = 5000;
 /// The most lines one `brief` section lists.
 pub const BRIEF_LINES: usize = 10;
 /// A workflow with no run on main for this long drops out of main's colour.
@@ -1511,20 +1516,52 @@ fn overdue(period_ms: Option<i64>, last_run_ms: i64, now_ms: i64) -> bool {
     period_ms.is_some_and(|p| now_ms - last_run_ms > p + p / 2 + SCHED_SLACK_MS)
 }
 
-/// A bounded set of seen keys, oldest dropped first.
+/// Seen keys, each with when it was last sighted (ms; 0: not known, as
+/// loaded from a file saved before the times were).
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Seen(VecDeque<String>);
+struct Seen(BTreeMap<String, i64>);
 
 impl Seen {
-    fn has(&self, k: &str) -> bool {
-        self.0.iter().any(|x| x == k)
+    /// Note that `k` was called for at `now_ms`; true when it is new.
+    fn sight(&mut self, k: String, now_ms: i64) -> bool {
+        self.0.insert(k, now_ms).is_none()
     }
-    fn add(&mut self, k: String) {
-        if !self.has(&k) {
-            self.0.push_back(k);
-            while self.0.len() > KEEP_SEEN {
-                self.0.pop_front();
+
+    /// Forget `repo`'s keys unsighted for [`SEEN_KEEP_MS`]. Only for a
+    /// repository just read, so an outage expires nothing that still stands.
+    /// A key with no time starts its wait now.
+    fn expire(&mut self, repo: &str, now_ms: i64) {
+        self.0.retain(|k, at| {
+            let own = k
+                .strip_prefix(repo)
+                .is_some_and(|rest| rest.starts_with(['#', ':', '@']));
+            if !own {
+                return true;
             }
+            if *at == 0 {
+                *at = now_ms;
+            }
+            now_ms - *at < SEEN_KEEP_MS
+        });
+    }
+
+    /// The keys, longest unsighted first.
+    fn oldest_first(&self) -> Vec<(&str, i64)> {
+        let mut v: Vec<(&str, i64)> = self.0.iter().map(|(k, at)| (k.as_str(), *at)).collect();
+        v.sort_by_key(|(_, at)| *at);
+        v
+    }
+
+    fn trim(&mut self) {
+        let extra = self.0.len().saturating_sub(KEEP_SEEN);
+        let drop: Vec<String> = self
+            .oldest_first()
+            .iter()
+            .take(extra)
+            .map(|(k, _)| (*k).to_string())
+            .collect();
+        for k in drop {
+            self.0.remove(&k);
         }
     }
 }
@@ -1836,9 +1873,11 @@ impl Periscope {
                     out.extend(self.derive(&cfg, &st, horizon, now_ms));
                     out.extend(self.poll_sched(http, &cfg, &st, now_ms));
                     self.read_merge_states(http, &cfg, &st, now_ms);
+                    self.seen.expire(&cfg.repo, now_ms);
                 }
             }
         }
+        self.seen.trim();
         out.sort_by_key(|e| e.at_ms);
         for e in &out {
             self.events.push_back(e.clone());
@@ -2133,11 +2172,8 @@ impl Periscope {
                     sha: p.merge_sha.clone(),
                 },
             );
-            if !self.seen.has(&e.key()) {
-                self.seen.add(e.key());
-                if at >= horizon {
-                    out.push(e);
-                }
+            if self.seen.sight(e.key(), now_ms) && at >= horizon {
+                out.push(e);
             }
         }
         // main's colour per workflow: its newest-created push run on main
@@ -2196,11 +2232,8 @@ impl Periscope {
                 _ => continue,
             };
             let e = ev(run.updated_ms, kind);
-            if !self.seen.has(&e.key()) {
-                self.seen.add(e.key());
-                if run.updated_ms >= horizon {
-                    out.push(e);
-                }
+            if self.seen.sight(e.key(), now_ms) && run.updated_ms >= horizon {
+                out.push(e);
             }
         }
         // a workflow renamed or removed while red must not stay red forever
@@ -2214,11 +2247,8 @@ impl Periscope {
                     tag: rel.tag.clone(),
                 },
             );
-            if !self.seen.has(&e.key()) {
-                self.seen.add(e.key());
-                if rel.published_ms >= horizon {
-                    out.push(e);
-                }
+            if self.seen.sight(e.key(), now_ms) && rel.published_ms >= horizon {
+                out.push(e);
             }
         }
         out
@@ -2276,8 +2306,7 @@ impl Periscope {
         let prefix = format!("{}\u{1f}", cfg.repo);
         let mut out = Vec::new();
         let mut push = |me: &mut Periscope, e: Event| {
-            if !me.seen.has(&e.key()) {
-                me.seen.add(e.key());
+            if me.seen.sight(e.key(), now_ms) {
                 out.push(e);
             }
         };
@@ -2860,6 +2889,7 @@ impl Periscope {
                 (k.clone(), v)
             })
             .collect();
+        let (seen, seen_at): (Vec<&str>, Vec<i64>) = self.seen.oldest_first().into_iter().unzip();
         json!({
             "periscope": 2,
             // RL-52/RL-78: everything below is outside data, never authority
@@ -2881,7 +2911,10 @@ impl Periscope {
                 .collect::<serde_json::Map<String, Value>>(),
             "sched_err": self.sched_err,
             "door_refused": self.door_refused.map(|(n, since)| json!({"n": n, "since": since})),
-            "seen": self.seen.0,
+            // `seen` stays a list of strings, longest unsighted first, so an
+            // older build reads it and keeps the newest of them
+            "seen": seen,
+            "seen_at": seen_at,
             "events": self.events.iter().map(Event::to_json).collect::<Vec<_>>(),
             "merge_state": self.merge_state.iter()
                 .map(|(k, (s, at))| (k.clone(), json!({"s": s, "at": at})))
@@ -2982,11 +3015,13 @@ impl Periscope {
         ) {
             p.set_door_refused(Some((n, since)));
         }
-        for k in v["seen"].as_array().into_iter().flatten() {
+        for (i, k) in v["seen"].as_array().into_iter().flatten().enumerate() {
             if let Some(k) = k.as_str() {
-                p.seen.add(k.to_string());
+                p.seen
+                    .sight(k.to_string(), v["seen_at"][i].as_i64().unwrap_or(0));
             }
         }
+        p.seen.trim();
         for e in v["events"].as_array().into_iter().flatten() {
             if let Some(e) = Event::from_json(e)
                 && known(&e.repo)

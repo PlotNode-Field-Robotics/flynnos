@@ -758,6 +758,74 @@ fn a_restart_reports_nothing_twice_and_drops_removed_repos() {
 }
 
 #[test]
+fn more_than_five_hundred_events_then_a_replay_tell_nothing_twice() {
+    let mut gh = Fake::default();
+    let mut repos = Vec::new();
+    for r in 0..20 {
+        let name = format!("example/app{r}");
+        let prs: Vec<Value> = (1..=30)
+            .map(|n| pr(n, "m", "closed", Some("2026-01-10T11:30:00Z")))
+            .collect();
+        let rels: Vec<Value> = (1..=5)
+            .map(|n| {
+                json!({"tag_name": format!("v{n}"), "published_at": "2026-01-10T11:30:00Z",
+                       "draft": false})
+            })
+            .collect();
+        // one repository's nightly is bad: told with no look-back horizon
+        let runs: Vec<Value> = if r == 0 {
+            [(3, 9), (2, 8), (1, 7)]
+                .map(|(id, day)| {
+                    let mut x = nightly(id, day, "failure");
+                    x["head_repository"]["full_name"] = json!(name);
+                    x
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        gh.set(&name, json!(prs), json!(runs), json!(rels));
+        repos.push(RepoCfg::new(&name, "core"));
+    }
+    let mut p = Periscope::new(repos.clone());
+    let first = p.poll(&mut gh, ms(T0));
+    assert!(first.len() > 700, "{}", first.len());
+    assert_eq!(sched_kinds(&first).len(), 1);
+    assert!(p.poll(&mut gh, ms(T0) + 60_000).is_empty());
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let mut q = Periscope::from_json(repos, &saved);
+    assert!(q.poll(&mut gh, ms(T0) + 120_000).is_empty());
+}
+
+#[test]
+fn a_state_file_without_seen_times_loads_and_stale_keys_expire() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([pr(1, "m", "closed", Some("2026-01-10T11:30:00Z"))]),
+        json!([]),
+        json!([]),
+    );
+    let repos = vec![RepoCfg::new("example/app", "core")];
+    // the old format: `seen` alone, no `seen_at`
+    let old = json!({"periscope": 2, "seen": ["example/app@gone", "example/app#1:merged"]});
+    let mut p = Periscope::from_json(repos.clone(), &old);
+    assert!(p.poll(&mut gh, ms(T0)).is_empty());
+    // the key nothing calls for waits from the first read, then goes
+    let later = ms(T0) + SEEN_KEEP_MS - 1;
+    p.poll(&mut gh, later);
+    assert_eq!(p.to_json()["seen"].as_array().map(Vec::len), Some(2));
+    p.poll(&mut gh, later + 1);
+    let saved = p.to_json();
+    assert_eq!(saved["seen"], json!(["example/app#1:merged"]));
+    assert_eq!(saved["seen_at"], json!([later + 1]));
+    assert_eq!(
+        Periscope::from_json(repos, &saved).to_json()["seen_at"],
+        saved["seen_at"]
+    );
+}
+
+#[test]
 fn events_round_trip_through_json() {
     let e = Event {
         repo: "example/app".into(),
