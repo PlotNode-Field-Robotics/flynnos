@@ -491,7 +491,9 @@ fn runs(kora: &Kora, k: &Ed25519KeyPair, unit: &str, from: i64, n: i64) {
 
 #[test]
 fn a_unit_failing_every_half_hour_is_one_row_that_counts_up() {
-    for unit in [UPDATER, "nightly-report.service"] {
+    // our own updater never escalates; another unit does on its fourth try
+    // without a recovery, so it gets fewer runs here
+    for (unit, more) in [(UPDATER, 4), ("nightly-report.service", 1)] {
         let t = Tmp::new("unitrows");
         let kora = open_at(&t, T0);
         let k = enrol(&kora, "DV-4", T0);
@@ -501,11 +503,11 @@ fn a_unit_failing_every_half_hour_is_one_row_that_counts_up() {
         assert_eq!(first[0]["copies"], 2, "{unit}: {first:?}");
         drop(kora);
         let kora = open_at(&t, T0 + HOUR);
-        runs(&kora, &k, unit, T0 + HOUR, 4);
+        runs(&kora, &k, unit, T0 + HOUR, more);
         let rows = listed(&kora, "unit_failed");
         assert_eq!(rows.len(), 1, "{unit}: {rows:?}");
         assert_eq!(rows[0]["id"], first[0]["id"]);
-        assert_eq!(rows[0]["seen_count"], 6, "{unit}: {rows:?}");
+        assert_eq!(rows[0]["seen_count"], 2 + more, "{unit}: {rows:?}");
         // over (closed, then nothing for more than eight days): a new row
         kora.tick(T0 + 4 * HOUR, None);
         runs(&kora, &k, unit, T0 + 10 * DAY, 1);
