@@ -4,6 +4,9 @@ import { LINK, addVirtualAuthenticator, mockApi, newState } from './mockapi';
 // Pinning a Codex article (FT-1557): the sheet says what is being pinned, and
 // the write takes a passkey check (the owner step-up).
 
+// a passkey needs a host name; the default address is an IP
+test.use({ baseURL: 'http://localhost:4173' });
+
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
 
 function article() {
@@ -23,11 +26,10 @@ async function start(page: import('@playwright/test').Page) {
   const state = newState({ detail: { 'CDX-1': article() } });
   await mockApi(page, state);
   await addVirtualAuthenticator(page);
-  await page.goto('/enrol');
-  await page.evaluate((h) => (location.hash = h), LINK);
-  await page.reload();
+  await page.goto(`/enrol#${LINK}`);
+  await page.getByLabel('Name this device').fill('Synthetic test phone');
   await page.getByRole('button', { name: 'Make the passkey' }).click();
-  await expect(page.getByRole('button', { name: 'Make the passkey' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
   await page.goto('/i/CDX-1');
   return state;
 }
