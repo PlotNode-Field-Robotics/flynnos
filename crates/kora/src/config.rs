@@ -356,6 +356,15 @@ pub fn valid_repo(s: &str) -> bool {
     matches!(s.split_once('/'), Some((o, n)) if ok(o) && ok(n) && !n.contains('/'))
 }
 
+/// A refused value as the error shows it (`toml::Value` has no `Display`
+/// without the crate's writer, which the daemon does not ask for).
+fn shown(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => format!("{s:?}"),
+        other => format!("a {}", other.type_str()),
+    }
+}
+
 /// A list of device ids, without repeats.
 fn device_list(t: &mut toml::Table, key: &str) -> Result<Vec<String>, ConfigError> {
     let want = format!("a list of at most {MAX_SLEEPY} device ids such as \"DV-7\"");
@@ -370,7 +379,7 @@ fn device_list(t: &mut toml::Table, key: &str) -> Result<Vec<String>, ConfigErro
                             out.push(d);
                         }
                     }
-                    other => return Err(invalid(key, &format!("{want}, not {other}"))),
+                    other => return Err(invalid(key, &format!("{want}, not {}", shown(&other)))),
                 }
             }
         }
@@ -410,7 +419,10 @@ fn accepted_settings(
                 other => {
                     return Err(invalid(
                         KEY,
-                        &format!("one of {names} for {device}; unknown setting {other}"),
+                        &format!(
+                            "one of {names} for {device}; unknown setting {}",
+                            shown(&other)
+                        ),
                     ));
                 }
             }
