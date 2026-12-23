@@ -21,6 +21,8 @@
 #      the side units that ran before still run, and MCP (as agents use it: a
 #      hello, the tool list and one read, as the service user);
 #      on any failure puts the previous files back, restarts, and exits 1.
+#      If the previous build then does not start because it cannot read newer
+#      records in the ledger, it says so; the ledger is never changed.
 #      The MCP check is required only when it worked on the install before the
 #      update, so a machine where it cannot run never blames a build for it.
 #      A build that fails ONLY the MCP or side-unit check is rolled back and
@@ -648,6 +650,14 @@ put_back() { # $1 = folder, $2 = file
     && sudo mv -f "$1/.$2.new" "$1/$2"
 }
 undo_step() { "$@" || { undo_bad=1; err "this step of the rollback failed: $*"; }; }
+# Did flynnosd, since $1 (epoch seconds), refuse the ledger over records it
+# cannot read? These are its own start errors. Only picks the words to say: no
+# journal line is printed, and a journal that cannot be read says nothing.
+# (no grep -q: journalctl must be read to its end, or pipefail sees it fail)
+refused_ledger() {
+  sudo journalctl --namespace=flynnos -u "$SERVICE" --since "@$1" -o cat --no-pager 2> /dev/null \
+    | grep -E 'ledger does not read:|records this version cannot read|the ledger is not usable:' > /dev/null
+}
 # Put everything back as it was before the update. Nothing in here stops it half
 # way: no failing step, no signal. The caller exits 1 after it.
 undo_update() { # $1 = why, for the failed list
@@ -678,6 +688,7 @@ undo_update() { # $1 = why, for the failed list
     *) undo_step flip_web "$p_web" ;;
   esac
   rollback_ok=0
+  since=$(date +%s)
   if plain_ok && running_is "$BIN_DIR/flynnosd"; then
     rollback_ok=1 # stopped before the restart: the old one never went away
   elif restart_service && wait_for plain_ok && running_is "$BIN_DIR/flynnosd"; then
@@ -728,6 +739,12 @@ undo_update() { # $1 = why, for the failed list
   else
     err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"
     journal "rollback FAILED for $p_sha: the previous files are back but not healthy; check sudo journalctl --namespace=flynnos -u $SERVICE$capped"
+    if refused_ledger "$since"; then
+      err "THE PREVIOUS BUILD CANNOT READ NEWER RECORDS IN THE LEDGER (most likely written by build $p_sha), so it does not start."
+      err "The ledger was NOT changed: do not cut, edit or delete it. This update took NO safety copy."
+      err "Go forward to a build that reads it: a newer one installs by itself; FORCE=1, by hand, tries $p_sha again."
+      journal "the previous build CANNOT READ newer records in the ledger (from $p_sha?); ledger NOT changed, no safety copy taken; go forward to a build that reads it"
+    fi
   fi
 }
 
