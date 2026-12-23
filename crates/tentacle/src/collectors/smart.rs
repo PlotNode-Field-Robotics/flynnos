@@ -6,10 +6,12 @@
 //! are never read into an event.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Poll, cut};
 use crate::util::run_cmd;
@@ -313,12 +315,48 @@ pub fn events(device: &str, now_ms: i64, r: &Reading, prev: Option<&Reading>) ->
     out
 }
 
+/// What is kept of a reading across restarts, so that a counter that rose
+/// while the Tentacle was down is still seen (FT-1582). Health verdicts are
+/// left out: a failing disk is said again after a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    model: Option<String>,
+    power_cycles: Option<u64>,
+    power_on_hours: Option<u64>,
+    counters: BTreeMap<String, (u32, String, bool, u64)>,
+}
+
+/// Largest memory file read back.
+const MAX_MEMORY: u64 = 256 * 1024;
+
+impl Kept {
+    /// The earlier reading of the same disk this stands for. Another disk
+    /// under the same name (another model, or fewer hours) is not compared.
+    fn before(&self, now: &Reading) -> Option<Reading> {
+        (self.model == now.model && now.power_on_hours >= self.power_on_hours).then(|| Reading {
+            device: now.device.clone(),
+            model: self.model.clone(),
+            power_cycles: self.power_cycles,
+            power_on_hours: self.power_on_hours,
+            counters: self.counters.clone(),
+            // unknown, so that a verdict now is said
+            passed: None,
+            temp_c: None,
+            nvme_critical: None,
+            nvme_used_pct: None,
+        })
+    }
+}
+
 /// The SMART poller.
 pub struct Smart {
     smartctl: String,
     devices: Vec<String>,
     interval: Duration,
     last: BTreeMap<String, Reading>,
+    /// Where the counters are kept, and what is in it.
+    memory: Option<PathBuf>,
+    kept: BTreeMap<String, Kept>,
 }
 
 impl Smart {
@@ -329,6 +367,43 @@ impl Smart {
             devices,
             interval,
             last: BTreeMap::new(),
+            memory: None,
+            kept: BTreeMap::new(),
+        }
+    }
+
+    /// Keep the counters in `path` across restarts.
+    #[must_use]
+    pub fn with_memory(mut self, path: PathBuf) -> Smart {
+        let mut text = Vec::new();
+        if std::fs::File::open(&path)
+            .is_ok_and(|f| f.take(MAX_MEMORY).read_to_end(&mut text).is_ok())
+        {
+            self.kept = serde_json::from_slice(&text).unwrap_or_default();
+        }
+        self.memory = Some(path);
+        self
+    }
+
+    fn remember(&mut self) {
+        let Some(path) = &self.memory else { return };
+        let mut kept = self.kept.clone();
+        for (dev, r) in &self.last {
+            kept.insert(
+                dev.clone(),
+                Kept {
+                    model: r.model.clone(),
+                    power_cycles: r.power_cycles,
+                    power_on_hours: r.power_on_hours,
+                    counters: r.counters.clone(),
+                },
+            );
+        }
+        if kept != self.kept
+            && let Ok(text) = serde_json::to_vec(&kept)
+            && crate::util::write_atomic(path, &text, 0o600).is_ok()
+        {
+            self.kept = kept;
         }
     }
 }
@@ -392,12 +467,18 @@ impl Poll for Smart {
             }
             match res {
                 Ok(r) => {
-                    out.extend(events(device, now_ms, &r, self.last.get(&dev)));
+                    let prev = self
+                        .last
+                        .get(&dev)
+                        .cloned()
+                        .or_else(|| self.kept.get(&dev).and_then(|k| k.before(&r)));
+                    out.extend(events(device, now_ms, &r, prev.as_ref()));
                     self.last.insert(dev, r);
                 }
                 Err(e) => errors.push(format!("{dev}: {e}")),
             }
         }
+        self.remember();
         if errors.is_empty() {
             Ok(())
         } else {

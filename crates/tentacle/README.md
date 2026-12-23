@@ -77,7 +77,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.3.47
+v=0.3.49
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -210,6 +210,22 @@ it started could pass its own time limit. The programs it starts count too:
 for minutes and slowed every collector down (FT-1768). The PiKVM drop-in keeps its tighter
 48 MB (with swap allowed there).
 
+## When the device itself has trouble (FT-1577, FT-1578, FT-1582)
+
+- **Full disk, or a spool that cannot be written.** Reading the logs pauses:
+  what could not be spooled waits in memory (at most 512 items), the journal
+  and unified-log positions stay where they are, and the spool is tried once a
+  second. The log says so, and an event says how long it lasted. A restart in
+  the meantime reads those lines again. Events from other collectors that do
+  not fit their queue meanwhile are dropped and counted. A batch is not sent
+  while its id cannot be recorded in the spool, so Kora may hear nothing.
+- **Positions** are saved only after the spool is synced to disk, at most 5 s
+  behind, so a power cut repeats a few lines and skips none.
+- **A damaged spool** loses the damaged lines only. A file that cannot be read
+  to its end is kept beside the new one as `spool.jsonl.damaged`.
+- **A collector or the push thread that panics** is started again, and an
+  event says so.
+
 ## When Kora refuses a batch (FT-1570)
 
 Every refusal backs off. What Kora refuses is kept and tried again later, not
@@ -330,12 +346,12 @@ bash dist/verify-release.sh --target aarch64-unknown-linux-musl
 # It downloads the pinned release, runs gh attestation verify
 # --signer-workflow --source-ref on both files and sha256sum -c --strict,
 # then prints the scp line, for example:
-scp /tmp/tmp.XXXX/tentacle-0.3.47-aarch64-unknown-linux-musl.tar.gz \
+scp /tmp/tmp.XXXX/tentacle-0.3.49-aarch64-unknown-linux-musl.tar.gz \
   /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
 
 # On the device, from a copy of the dist/ folder:
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
-  --tarball /root/tentacle-0.3.47-aarch64-unknown-linux-musl.tar.gz \
+  --tarball /root/tentacle-0.3.49-aarch64-unknown-linux-musl.tar.gz \
   --sums /root/SHA256SUMS --attested-elsewhere
 ```
 

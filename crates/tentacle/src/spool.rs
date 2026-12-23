@@ -19,12 +19,16 @@
 //!   `seq`, and is left out of batches. The refusals per **shape** (kind and
 //!   source) are recorded too, and a held shape's items are left out as
 //!   well. Both marks survive a restart. An older Tentacle skips the lines.
-//! * On open the file is read back; a torn last line (power cut while
-//!   writing) is skipped.
+//! * On open the file is read back as bytes; a line that is damaged (torn
+//!   by a power cut, not UTF-8, not JSON) is skipped and the lines after it
+//!   are still read. A file that cannot be read to its end is kept beside
+//!   the new one as `spool.jsonl.damaged` (FT-1578).
+//! * An append that fails is cut off again, so the next record never joins
+//!   onto half a line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use kora_core::Severity;
@@ -34,6 +38,9 @@ use crate::util::write_atomic;
 
 /// The hard ceiling is this many times the cap.
 pub const HARD_FACTOR: u64 = 4;
+
+/// Longest line read back; a longer one is damage (a record is far smaller).
+const MAX_SPOOL_LINE: u64 = 16 * 1024 * 1024;
 
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -139,6 +146,10 @@ pub struct Spool {
     pub dropped_hard: u64,
     batch: Option<(String, Vec<u64>)>,
     shapes: BTreeMap<String, Shape>,
+    /// A failed append left half a line that could not be cut off.
+    torn: bool,
+    /// An fsync failed: the next sync writes the whole file again.
+    resync: bool,
 }
 
 impl Spool {
@@ -158,6 +169,8 @@ impl Spool {
             batch: None,
             parked: BTreeSet::new(),
             shapes: BTreeMap::new(),
+            torn: false,
+            resync: false,
         }
     }
 
@@ -169,52 +182,14 @@ impl Spool {
         s.path = Some(path.clone());
         match File::open(&path) {
             Ok(f) => {
-                let mut r = BufReader::new(f);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match r.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            s.file_bytes += n as u64;
-                            if !line.ends_with('\n') {
-                                // Torn last line.
-                                continue;
-                            }
-                            if let Ok(a) = serde_json::from_str::<AckLine>(line.trim_end()) {
-                                for seq in a.ack {
-                                    s.remove(seq);
-                                }
-                                s.settle_batch();
-                            } else if let Ok(p) = serde_json::from_str::<ParkLine>(line.trim_end())
-                            {
-                                for seq in p.seqs {
-                                    s.mark(seq, p.park);
-                                }
-                            } else if let Ok(r) =
-                                serde_json::from_str::<ShapesLine>(line.trim_end())
-                            {
-                                s.shapes = r.shapes;
-                            } else if let Ok(b) = serde_json::from_str::<BatchLine>(line.trim_end())
-                            {
-                                s.batch = Some((b.batch, b.seqs));
-                            } else if let Ok(l) = serde_json::from_str::<Line>(line.trim_end())
-                                && l.seq != u64::MAX
-                                && !s.items.contains_key(&l.seq)
-                            {
-                                s.next_seq = s.next_seq.max(l.seq.saturating_add(1));
-                                s.insert(Item {
-                                    seq: l.seq,
-                                    sev: l.sev,
-                                    kind: l.kind,
-                                    shape: shape_name(l.kind, &l.body),
-                                    body: l.body,
-                                    bytes: n as u64,
-                                });
-                            }
-                        }
-                        Err(_) => break,
-                    }
+                if let Err(e) = s.read_back(BufReader::new(f)) {
+                    // Rewriting now would delete what was not read.
+                    let kept = dir.join("spool.jsonl.damaged");
+                    std::fs::rename(&path, &kept).map_err(|e| format!("spool: {}", e.kind()))?;
+                    eprintln!(
+                        "tentacle: spool: cannot read it all ({}); kept as spool.jsonl.damaged",
+                        e.kind()
+                    );
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -225,6 +200,61 @@ impl Spool {
         s.compact()?;
         s.enforce_cap();
         Ok(s)
+    }
+
+    /// Take in the lines of a spool file, skipping the damaged ones.
+    fn read_back(&mut self, mut r: impl BufRead) -> std::io::Result<()> {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = (&mut r).take(MAX_SPOOL_LINE).read_until(b'\n', &mut line)?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.file_bytes += n as u64;
+            if !line.ends_with(b"\n") {
+                // A torn last line, or a line too long to be a record.
+                if n as u64 == MAX_SPOOL_LINE {
+                    r.skip_until(b'\n')?;
+                }
+                continue;
+            }
+            // A torn sector can leave NULs in front of a good line.
+            let start = line.iter().position(|b| *b != 0).unwrap_or(line.len());
+            if let Ok(text) = std::str::from_utf8(&line[start..]) {
+                self.read_record(text.trim_end(), (line.len() - start) as u64);
+            }
+        }
+    }
+
+    fn read_record(&mut self, text: &str, bytes: u64) {
+        if let Ok(a) = serde_json::from_str::<AckLine>(text) {
+            for seq in a.ack {
+                self.remove(seq);
+            }
+            self.settle_batch();
+        } else if let Ok(p) = serde_json::from_str::<ParkLine>(text) {
+            for seq in p.seqs {
+                self.mark(seq, p.park);
+            }
+        } else if let Ok(r) = serde_json::from_str::<ShapesLine>(text) {
+            self.shapes = r.shapes;
+        } else if let Ok(b) = serde_json::from_str::<BatchLine>(text) {
+            self.batch = Some((b.batch, b.seqs));
+        } else if let Ok(l) = serde_json::from_str::<Line>(text)
+            && l.seq != u64::MAX
+            && !self.items.contains_key(&l.seq)
+        {
+            self.next_seq = self.next_seq.max(l.seq.saturating_add(1));
+            self.insert(Item {
+                seq: l.seq,
+                sev: l.sev,
+                kind: l.kind,
+                shape: shape_name(l.kind, &l.body),
+                body: l.body,
+                bytes,
+            });
+        }
     }
 
     fn insert(&mut self, it: Item) {
@@ -275,7 +305,7 @@ impl Spool {
         if let Ok(mut text) = serde_json::to_string(mark) {
             text.push('\n');
             let _ = self.append(&text);
-            self.sync();
+            let _ = self.sync();
         }
     }
 
@@ -318,7 +348,11 @@ impl Spool {
             bytes,
         });
         self.enforce_cap();
-        self.maybe_compact()?;
+        // The item is stored: a rewrite that fails must not be answered as
+        // a failed push, or it would be pushed twice.
+        if let Err(e) = self.maybe_compact() {
+            eprintln!("tentacle: spool: {e}");
+        }
         Ok(seq)
     }
 
@@ -337,8 +371,17 @@ impl Spool {
             self.file = Some(o.open(path).map_err(|e| format!("spool: {}", e.kind()))?);
         }
         if let Some(f) = self.file.as_mut() {
-            f.write_all(text.as_bytes())
-                .map_err(|e| format!("spool write: {}", e.kind()))?;
+            let before = f.metadata().map(|m| m.len());
+            // Close a half line an earlier append left.
+            let start = if self.torn { "\n" } else { "" };
+            if let Err(e) = f
+                .write_all(start.as_bytes())
+                .and_then(|()| f.write_all(text.as_bytes()))
+            {
+                self.torn = !before.is_ok_and(|n| f.set_len(n).is_ok());
+                return Err(format!("spool write: {}", e.kind()));
+            }
+            self.torn = false;
         }
         self.file_bytes += text.len() as u64;
         Ok(())
@@ -475,7 +518,7 @@ impl Spool {
         .map_err(|_| "spool: cannot encode".to_string())?;
         text.push('\n');
         self.append(&text)?;
-        self.sync();
+        let _ = self.sync();
         self.batch = Some((id.to_string(), seqs.to_vec()));
         Ok(())
     }
@@ -545,18 +588,29 @@ impl Spool {
             out.extend_from_slice(t.as_bytes());
             out.push(b'\n');
         }
-        self.file = None;
+        // The old handle is kept until the new file is in place, so that a
+        // failed rewrite leaves `sync` something to flush.
         write_atomic(&path, &out, 0o600)?;
+        self.file = None;
+        self.torn = false;
         self.file_bytes = out.len() as u64;
         Ok(())
     }
 
-    /// Flush and fsync the file.
-    pub fn sync(&mut self) {
-        if let Some(f) = self.file.as_mut() {
-            let _ = f.flush();
-            let _ = f.sync_data();
+    /// Flush and fsync the file. After a failed fsync the system may have
+    /// thrown the written pages away, so the next call writes all of it
+    /// again.
+    pub fn sync(&mut self) -> Result<(), String> {
+        if self.resync {
+            self.compact()?;
+            self.resync = false;
+        } else if let Some(f) = self.file.as_mut()
+            && let Err(e) = f.flush().and_then(|()| f.sync_data())
+        {
+            self.resync = true;
+            return Err(format!("spool sync: {}", e.kind()));
         }
+        Ok(())
     }
 
     /// Items waiting.

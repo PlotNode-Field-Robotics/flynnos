@@ -35,9 +35,11 @@
 //! `os=macos`, so the existing playbooks see it and the Mac ones can
 //! tell. [`parse_line`] has no cfg, so it is tested on Linux.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
@@ -513,7 +515,7 @@ pub struct Tailer {
     cur: Option<Current>,
     /// The start of a line whose end has not arrived yet.
     carry: Vec<u8>,
-    saved: Option<(u64, u64)>,
+    handed: Option<(u64, u64)>,
 }
 
 /// The inode at `p`, without following a link.
@@ -544,7 +546,7 @@ impl Tailer {
             settle: SETTLE,
             cur: None,
             carry: Vec::new(),
-            saved: None,
+            handed: None,
         }
     }
 
@@ -563,30 +565,32 @@ impl Tailer {
         Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
     }
 
-    /// Save the position: the start of the line not yet whole (so a
-    /// restart reads that line again from its start). Written to a
-    /// temporary file, synced, then renamed over the cursor. Call it once
-    /// the lines of the last pass were handed on.
-    pub fn commit(&mut self) {
+    /// The position to save, when it moved since the last call: the start
+    /// of the line not yet whole (so a restart reads that line again from
+    /// its start).
+    pub fn position(&mut self) -> Option<Mark> {
         let (Some(path), Some(c)) = (&self.cursor, &self.cur) else {
-            return;
+            return None;
         };
         let now = (c.ino, c.offset.saturating_sub(self.carry.len() as u64));
-        if self.saved == Some(now) {
-            return;
+        if self.handed == Some(now) {
+            return None;
         }
-        let mut tmp = path.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let write = || -> std::io::Result<()> {
-            use std::io::Write;
-            let mut f = File::create(&tmp)?;
-            f.write_all(format!("v1 {} {}\n", now.0, now.1).as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, path)
-        };
-        if write().is_ok() {
-            self.saved = Some(now);
+        self.handed = Some(now);
+        Some(Mark {
+            cursor: path.clone(),
+            ino: now.0,
+            offset: now.1,
+        })
+    }
+
+    /// Save the position now. Call it only once the lines of the last pass
+    /// are safe.
+    pub fn commit(&mut self) {
+        if let Some(m) = self.position()
+            && !m.save()
+        {
+            self.handed = None;
         }
     }
 
@@ -594,7 +598,8 @@ impl Tailer {
     /// position is in it (we stopped before reaching its end), else the
     /// file itself, at the saved offset when the saved inode is the same.
     fn open(&mut self) -> std::io::Result<bool> {
-        let saved = self.load_cursor();
+        // What was read may be ahead of what is saved.
+        let saved = self.handed.or_else(|| self.load_cursor());
         let at = |ino: u64, len: u64| match saved {
             Some((i, off)) if i == ino && off <= len => off,
             _ => 0,
@@ -721,9 +726,62 @@ impl Tailer {
     }
 }
 
+/// A read position: in which file (by inode), and where.
+#[derive(Debug, Clone)]
+pub struct Mark {
+    cursor: PathBuf,
+    ino: u64,
+    offset: u64,
+}
+
+impl Mark {
+    /// Write the cursor file: a temporary file, synced, then renamed.
+    fn save(&self) -> bool {
+        let text = format!("v1 {} {}\n", self.ino, self.offset);
+        crate::util::write_atomic(&self.cursor, text.as_bytes(), 0o600).is_ok()
+    }
+}
+
+/// Most positions waiting to be saved; past this the newest takes the
+/// last one's place.
+const MAX_MARKS: usize = 256;
+
+/// The positions the collector has read to, each with how many events it had
+/// handed over by then. The agent saves one only when that many are on disk
+/// (FT-1577).
+#[derive(Debug, Clone, Default)]
+pub struct Positions(Arc<Mutex<VecDeque<(u64, Mark)>>>);
+
+impl Positions {
+    fn add(&self, sent: u64, mark: Mark) {
+        if let Ok(mut q) = self.0.lock() {
+            if q.len() >= MAX_MARKS {
+                q.pop_back();
+            }
+            q.push_back((sent, mark));
+        }
+    }
+
+    /// Is a position waiting to be saved?
+    pub fn waiting(&self) -> bool {
+        self.0.lock().is_ok_and(|q| !q.is_empty())
+    }
+
+    /// The first `handled` events are on disk: save the newest position that
+    /// covers no more than those.
+    pub fn commit(&self, handled: u64) {
+        let Ok(mut q) = self.0.lock() else { return };
+        let n = q.iter().take_while(|(sent, _)| *sent <= handled).count();
+        if n > 0 && q.get(n - 1).is_some_and(|(_, m)| m.save()) {
+            q.drain(..n);
+        }
+    }
+}
+
 /// The collector.
 pub struct Oslog {
     tailer: Tailer,
+    positions: Positions,
     interval: Duration,
     /// Routine chatter, counted into summaries (FT-1377).
     rollup: Rollup,
@@ -734,6 +792,7 @@ impl Oslog {
     pub fn new(path: PathBuf, interval: Duration, cursor: Option<PathBuf>) -> Oslog {
         Oslog {
             tailer: Tailer::new(path, cursor),
+            positions: Positions::default(),
             interval,
             rollup: Rollup::new(quiet_rules(), false, QUIET_WINDOW_S),
         }
@@ -752,6 +811,10 @@ impl Collector for Oslog {
         "oslog"
     }
 
+    fn positions(&self) -> Option<Positions> {
+        Some(self.positions.clone())
+    }
+
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
         loop {
             if sink.stopped() {
@@ -765,18 +828,19 @@ impl Collector for Oslog {
             if p.missing {
                 sink.set_idle("no unified log file yet (the oslog launchd job writes it)");
             }
+            let mut handed_over = true;
             for line in &p.lines {
                 if let Some(e) = parse_line(sink.device(), line) {
                     if self.rollup.add(&e, now_ms()) {
                         continue;
                     }
-                    sink.emit(e);
+                    handed_over &= sink.emit_kept(e);
                 }
             }
             flush_quiet(&mut self.rollup, sink, false);
             if p.skipped > 0 {
                 let device = sink.device().to_string();
-                sink.emit(
+                handed_over &= sink.emit_kept(
                     Event::new(
                         device,
                         Source::Journal,
@@ -791,8 +855,11 @@ impl Collector for Oslog {
                     .with_field("identifier", "tentacle"),
                 );
             }
-            // The lines are handed on: now save the position.
-            self.tailer.commit();
+            // The lines are handed on. The agent saves the position once
+            // they are on disk.
+            if handed_over && let Some(mark) = self.tailer.position() {
+                self.positions.add(sink.sent(), mark);
+            }
             if !p.more && !sink.sleep(self.interval) {
                 flush_quiet(&mut self.rollup, sink, true);
                 return Ok(());

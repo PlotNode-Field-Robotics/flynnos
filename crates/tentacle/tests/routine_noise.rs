@@ -458,6 +458,10 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
             "app_core_mosquitto",
             "s6-rc: info: service legacy-services successfully started",
         ),
+        (
+            "app_core_mosquitto",
+            "/package/admin/s6-overlay/libexec/preinit: info: container permissions are fine",
+        ),
     ] {
         let e = container(ident, msg);
         assert_eq!(e.severity, Severity::Info, "{msg}");
@@ -476,6 +480,14 @@ fn ha_routine_lines_are_stored_as_info_and_failures_keep_their_level() {
             "Failed password for root from 192.0.2.10 port 5000 ssh2",
         ),
         ("app_core_ssh", "s6-rc: warning: unable to start service x"),
+        (
+            "app_core_ssh",
+            "/package/admin/s6-overlay/libexec/preinit: fatal: unable to set up /run",
+        ),
+        (
+            "app_core_ssh",
+            "/usr/local/bin/example: info: not one of s6's own",
+        ),
         (
             "app_core_ssh",
             "Disconnected from user root 192.0.2.10 port 5000 after an error",

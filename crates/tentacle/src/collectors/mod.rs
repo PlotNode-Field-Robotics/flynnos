@@ -30,13 +30,14 @@ pub mod systemd;
 pub mod udev;
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use kora_core::Event;
 use kora_core::wire::CollectorState;
+use kora_core::{Event, Severity, Source};
 
 use crate::util::now_ms;
 
@@ -117,6 +118,11 @@ pub struct Sink {
     pub queue_full: Arc<AtomicU64>,
     /// Has this collector read anything or polled well at least once?
     worked: AtomicBool,
+    /// Events handed to the pipeline since the start.
+    sent: u64,
+    /// An event with a position to keep was not handed over (the Tentacle
+    /// was stopping): no later one may be, or the position would pass it.
+    lost_place: bool,
 }
 
 impl Sink {
@@ -139,7 +145,14 @@ impl Sink {
             budget: Budget::new(per_min, now_ms()),
             queue_full,
             worked: AtomicBool::new(false),
+            sent: 0,
+            lost_place: false,
         }
+    }
+
+    /// Events handed to the pipeline since the start.
+    pub fn sent(&self) -> u64 {
+        self.sent
     }
 
     /// Has the collector worked at least once since the Tentacle started?
@@ -185,39 +198,71 @@ impl Sink {
 
     /// Send one event (within the budget).
     pub fn emit(&mut self, event: Event) {
-        self.emit_raw(event, None);
+        self.send(event, None, false);
     }
 
-    /// Send one event with its stream position.
+    /// Send one event read from a file or stream whose position is saved: a
+    /// full queue is waited for, not dropped into (FT-1577). False when it
+    /// could not be handed over, so the position must not move past it.
+    pub fn emit_kept(&mut self, event: Event) -> bool {
+        self.send(event, None, true)
+    }
+
+    /// Send one event with its stream position. With one, a full queue is
+    /// waited for, as in [`Sink::emit_kept`].
     pub fn emit_raw(&mut self, event: Event, cursor: Option<Cursor>) {
+        let wait = cursor.is_some();
+        self.send(event, cursor, wait);
+    }
+
+    fn send(&mut self, event: Event, cursor: Option<Cursor>, wait: bool) -> bool {
+        if wait && self.lost_place {
+            self.queue_full.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let now = now_ms();
         if !self.budget.take(now) {
+            // Dropped on purpose, and counted.
             self.note_budget();
-            return;
+            return true;
         }
-        match self.tx.try_send(Raw {
+        let mut raw = Raw {
             collector: self.name,
             event,
             cursor,
-        }) {
-            Ok(()) => {
-                self.worked.store(true, Ordering::Relaxed);
-                self.update(|s| {
-                    s.ok = true;
-                    s.last_event_ms = Some(now);
-                    if s.error
-                        .as_deref()
-                        .is_some_and(|e| !e.starts_with("over budget"))
-                    {
-                        s.error = None;
+        };
+        loop {
+            match self.tx.try_send(raw) {
+                Ok(()) => {
+                    self.sent += 1;
+                    self.worked.store(true, Ordering::Relaxed);
+                    self.update(|s| {
+                        s.ok = true;
+                        s.last_event_ms = Some(now);
+                        if s.error
+                            .as_deref()
+                            .is_some_and(|e| !e.starts_with("over budget"))
+                        {
+                            s.error = None;
+                        }
+                    });
+                    return true;
+                }
+                Err(TrySendError::Full(back)) => {
+                    if wait && !self.stopped() {
+                        raw = back;
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
                     }
-                })
-            }
-            Err(TrySendError::Full(_)) => {
-                self.queue_full.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.stop.store(true, Ordering::Relaxed);
+                    self.lost_place |= wait;
+                    self.queue_full.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.stop.store(true, Ordering::Relaxed);
+                    self.lost_place |= wait;
+                    return false;
+                }
             }
         }
     }
@@ -390,6 +435,11 @@ pub trait Collector: Send {
     fn on_stop(&self) -> Option<StopFlush> {
         None
     }
+    /// The read positions this collector leaves for the agent to save once
+    /// the events before them are on disk.
+    fn positions(&self) -> Option<oslog::Positions> {
+        None
+    }
 }
 
 /// A polled collector.
@@ -456,28 +506,81 @@ impl<P: Poll> Collector for Polled<P> {
     }
 }
 
+/// The first pause before something that failed or panicked runs again.
+pub const RESTART_PAUSE: Duration = Duration::from_secs(5);
+/// The longest one.
+const MAX_RESTART_PAUSE: Duration = Duration::from_secs(300);
+
+/// Run `body` until it returns. A panic in it is caught (FT-1582): `panicked`
+/// is told, and after a growing pause `body` runs again.
+pub fn keep_running<S>(
+    state: &mut S,
+    stopped: impl Fn(&S) -> bool,
+    first_pause: Duration,
+    mut body: impl FnMut(&mut S),
+    mut panicked: impl FnMut(&mut S),
+) {
+    let mut pause = first_pause;
+    while catch_unwind(AssertUnwindSafe(|| body(state))).is_err() {
+        panicked(state);
+        let until = Instant::now() + pause;
+        while Instant::now() < until && !stopped(state) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if stopped(state) {
+            return;
+        }
+        pause = (pause * 2).min(MAX_RESTART_PAUSE);
+    }
+}
+
 /// Run a collector on its own thread, restarting it with a growing pause
-/// (5 s up to 5 min) when it fails.
-pub fn spawn(
-    mut c: Box<dyn Collector>,
-    mut sink: Sink,
+/// (5 s up to 5 min) when it fails or panics.
+pub fn spawn(c: Box<dyn Collector>, sink: Sink) -> std::io::Result<std::thread::JoinHandle<()>> {
+    spawn_with(c, sink, RESTART_PAUSE)
+}
+
+/// [`spawn`] with its own first pause.
+pub fn spawn_with(
+    c: Box<dyn Collector>,
+    sink: Sink,
+    first_pause: Duration,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(format!("tentacle-{}", c.name()))
         .spawn(move || {
-            let mut pause = Duration::from_secs(5);
-            loop {
-                match c.run(&mut sink) {
-                    Ok(()) => return,
-                    Err(e) => {
-                        note_failure(&sink, &e);
+            let mut running = (c, sink);
+            keep_running(
+                &mut running,
+                |(_, sink)| sink.stopped(),
+                first_pause,
+                |(c, sink)| {
+                    let mut pause = first_pause;
+                    while let Err(e) = c.run(sink) {
+                        note_failure(sink, &e);
                         if !sink.sleep(pause) {
                             return;
                         }
-                        pause = (pause * 2).min(Duration::from_secs(300));
+                        pause = (pause * 2).min(MAX_RESTART_PAUSE);
                     }
-                }
-            }
+                },
+                |(c, sink)| {
+                    // The panic's own words may quote a log line, so they
+                    // stay in this Tentacle's own log.
+                    let name = c.name();
+                    sink.set_error("panicked; starting it again");
+                    let e = Event::new(
+                        sink.device(),
+                        Source::App,
+                        now_ms(),
+                        Severity::Error,
+                        format!("collector {name} panicked and is started again"),
+                    )
+                    .with_field("component", "tentacle")
+                    .with_field("collector", name);
+                    sink.emit(e);
+                },
+            );
         })
 }
 

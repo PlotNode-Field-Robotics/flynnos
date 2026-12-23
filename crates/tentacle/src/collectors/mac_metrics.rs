@@ -348,28 +348,35 @@ impl MacMetrics {
                 mac(Severity::Notice, "thermal limit lifted".into()).with_field("check", "thermal"),
             );
         }
-        // `/` is the sealed, read-only system volume and shares its space
-        // with the data volume: only the data volume is judged.
-        let data = "/System/Volumes/Data";
-        let has_data = disks.iter().any(|(m, st)| m == data && st.total > 0);
+        // `/` is the sealed, read-only system volume and draws on the same
+        // free space as the data volume: while the two say the same, one
+        // sample covers both, and a full disk is reported once (FT-1569).
+        let data = disks
+            .iter()
+            .find(|(m, st)| m == "/System/Volumes/Data" && st.total > 0)
+            .map(|(_, st)| st);
         for (mount, st) in disks {
-            if st.total == 0 {
+            if st.total == 0 || (mount == "/" && data.is_some_and(|d| same_space(d, st))) {
                 continue;
             }
             let used = st.total.saturating_sub(st.free) as f64;
             let used_pct = pct(used, used + st.avail as f64);
-            let mut e = mac(Severity::Info, format!("disk sample {mount}"))
+            let e = mac(Severity::Info, format!("disk sample {mount}"))
                 .with_field("sample", "disk")
                 .with_field("mount", cut(mount, 200))
                 .with_field("used_pct", used_pct.to_string())
                 .with_field("free_bytes", st.avail.to_string())
                 .with_field("inodes_free", st.inodes_free.to_string());
-            if mount == "/" && has_data {
-                e = e.with_field("shared_with", data);
-            }
             out.push(e);
         }
     }
+}
+
+/// Do two mounts report one pool of free space? The two are read a moment
+/// apart, so free space may differ by up to 1% of the size.
+fn same_space(a: &crate::sys::FsStat, b: &crate::sys::FsStat) -> bool {
+    let near = a.total / 100;
+    a.total == b.total && a.free.abs_diff(b.free) <= near && a.avail.abs_diff(b.avail) <= near
 }
 
 fn stdout_of(argv: &[&str]) -> Result<String, String> {
