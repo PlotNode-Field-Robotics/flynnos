@@ -1787,6 +1787,7 @@ fn password_end(s: &str, key_start: usize, sep: &str, at: usize) -> Option<usize
         return None;
     }
     let before = &s[..key_start];
+    work::add(2 * before.len());
     let query = before.ends_with(['?', '&']);
     Some(line_end(s, before, at, |c| {
         c.is_whitespace() || (query && "&#\"'".contains(c))
@@ -1802,6 +1803,7 @@ fn line_end(s: &str, before: &str, at: usize, stop: impl Fn(char) -> bool) -> us
     let rest = &s[at..];
     let mut slashes = None;
     for (i, c) in rest.char_indices() {
+        work::add(1);
         if c == '\n' || c == '\r' || stop(c) {
             return at + i;
         }
@@ -1867,6 +1869,7 @@ fn cut_cookies(p: &Patterns, s: &str, n: &mut u32) -> String {
         }
         let end = line_end(s, &s[..sep.start()], at, |_| false);
         // A cookie is `name=value`; `cookie: not found` is prose.
+        work::add(end - at);
         if !s[at..end].contains('=') {
             return Scan::Resume(at);
         }
@@ -4106,5 +4109,43 @@ mod mutant_tests {
         let closed = format!("'{}'", "a".repeat(300));
         let s = format!("{closed}tail more");
         assert_eq!(value_end(&s, closed.len(), &closed), closed.len());
+    }
+}
+
+/// Bytes walked while looking for where values end, counted in tests.
+mod work {
+    #[cfg(test)]
+    std::thread_local! {
+        pub static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[inline]
+    pub fn add(_n: usize) {
+        #[cfg(test)]
+        STEPS.with(|s| s.set(s.get() + _n));
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_matches_cost_work_in_step_with_the_line() {
+        for piece in [
+            "password=ab,",
+            "db_pass=ab,",
+            "pass=1,",
+            "?password=ab",
+            "cookie:a ",
+            "cookie:[a ",
+            "set-cookie: ",
+        ] {
+            let line = piece.repeat(16 * 1024 / piece.len());
+            work::STEPS.with(|s| s.set(0));
+            Scrubber::new().clean(&line);
+            let steps = work::STEPS.with(std::cell::Cell::get);
+            assert!(steps <= 8 * line.len(), "{piece:?}: {steps}");
+        }
     }
 }

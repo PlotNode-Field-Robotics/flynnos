@@ -113,9 +113,15 @@ fn cookie_headers_go_whole() {
         "curl -H \"Cookie: a={A}; b={B}\" http://web.example/x"
     ));
     assert!(out.ends_with("\" http://web.example/x"), "{out}");
+    let prose = "loading cookie: session expired, retrying";
     assert_eq!(
         clean("loading cookie: not found"),
-        clean(&clean("loading cookie: not found"))
+        "loading cookie: <secret> found"
+    );
+    assert!(
+        clean(prose).ends_with(" expired, retrying"),
+        "{}",
+        clean(prose)
     );
 }
 
@@ -183,4 +189,148 @@ fn a_forgotten_writer_does_not_leak_the_rest_of_its_key() {
         );
     }
     assert_eq!(s.scrub_stream("unit-0", FAILED).text, FAILED);
+}
+
+/// Lines a detector reads; a key block elsewhere must not hide them.
+const DETECTOR_LINES: [&str; 3] = [
+    "Failed password for root from 192.0.2.1 port 22 ssh2",
+    "Accepted publickey for root from 192.0.2.1 port 22 ssh2: ED25519 SHA256:Zx9yW8vU7tS6rQ5pO4nM3lK2jI1hG0fEdCbAq7Rw3Tk",
+    "example.service: Main process exited, code=exited, status=1/FAILURE",
+];
+
+/// The line as a scrubber with nothing open writes it.
+fn detector_reads(s: &mut Scrubber, writer: &str, line: &str) {
+    let out = s.scrub_stream(writer, line).text;
+    assert_eq!(out, clean(line), "{writer}: {line}");
+}
+
+#[test]
+fn after_an_eviction_other_lines_stay_readable() {
+    let mut s = Scrubber::new();
+    for i in 0..=MAX_STREAMS {
+        s.scrub_stream(&format!("unit-{i}"), &marker("BEGIN"));
+    }
+    // at once, from writers with no state
+    for (i, line) in DETECTOR_LINES.iter().enumerate() {
+        detector_reads(&mut s, &format!("new-{i}"), line);
+    }
+    // the rest of the evicted key stays hidden
+    for line in body() {
+        assert_eq!(
+            s.scrub_stream("unit-0", &line).text,
+            "<private-key>",
+            "{line}"
+        );
+    }
+    // and still after a long while, for one writer line after line
+    for _ in 0..1000 {
+        for line in DETECTOR_LINES {
+            detector_reads(&mut s, "sshd", line);
+        }
+    }
+}
+
+#[test]
+fn a_silent_writers_open_block_expires() {
+    let mut s = Scrubber::new();
+    s.scrub_stream("quiet", &marker("BEGIN"));
+    for _ in 0..5000 {
+        s.scrub_stream("busy", "request served");
+    }
+    // nothing is open any more
+    assert_eq!(s.scrub_stream("other", "restarted").text, "restarted");
+}
+
+#[test]
+fn the_fallback_after_an_eviction_expires() {
+    let mut s = Scrubber::new();
+    for i in 0..=MAX_STREAMS {
+        s.scrub_stream(&format!("unit-{i}"), &marker("BEGIN"));
+    }
+    for _ in 0..10_000 {
+        s.scrub_stream("busy", "request served");
+    }
+    assert_eq!(s.scrub_stream("other", "restarted").text, "restarted");
+}
+
+#[test]
+fn a_key_that_changes_writer_stays_hidden() {
+    let mut s = Scrubber::new();
+    s.scrub_stream("example.service\0", &marker("BEGIN"));
+    for line in body() {
+        assert_eq!(
+            s.scrub_stream("example", &line).text,
+            "<private-key>",
+            "{line}"
+        );
+    }
+    detector_reads(&mut s, "example", DETECTOR_LINES[0]);
+    s.scrub_stream("example.service\0", &marker("END"));
+    assert_eq!(s.scrub_stream("example", "restarted").text, "restarted");
+}
+
+/// Twelve characters and more, so that copies are looked for.
+const LONG_A: &str = "Qm7xVb2nKd9w";
+
+#[test]
+fn copies_of_a_password_go_too() {
+    for tail in [",", ";", "&", "}", "\"", ",\"", ".)", ",Lp2z", ";Lp2z"] {
+        for key in ["password", "db_pass"] {
+            let line = format!("{key}={LONG_A}{tail} token {LONG_A} rejected");
+            let out = clean(&line);
+            assert!(
+                !out.contains(LONG_A) && !out.contains("Lp2z"),
+                "{line} -> {out}"
+            );
+            // the copy with its punctuation
+            let line = format!("{key}={LONG_A}{tail} got {LONG_A}{tail} rejected");
+            let out = clean(&line);
+            assert!(
+                !out.contains(LONG_A) && !out.contains("Lp2z"),
+                "{line} -> {out}"
+            );
+        }
+    }
+    // one that opens with punctuation
+    let line = format!("password=;{LONG_A}, token {LONG_A} rejected");
+    let out = clean(&line);
+    assert!(!out.contains(LONG_A), "{line} -> {out}");
+}
+
+#[test]
+fn a_pair_inside_a_value_still_hides_what_follows_it() {
+    for line in [
+        format!("password={A},token: {LONG_A}"),
+        format!("password={A},secret {LONG_A}"),
+        format!("db_pass: token {LONG_A}"),
+        format!("psk: password {LONG_A}"),
+    ] {
+        let out = clean(&line);
+        assert!(!out.contains(LONG_A), "{line} -> {out}");
+    }
+}
+
+#[test]
+fn connection_strings_keep_the_next_pair() {
+    let v = [A, B].concat();
+    assert_eq!(
+        clean(&format!("Server=db;Password={v};Database=app")),
+        "Server=db;Password=<secret>;Database=app"
+    );
+    assert_eq!(
+        clean(&format!("Password={v};Server=db;User Id=sa")),
+        "Password=<secret>;Server=db;User Id=sa"
+    );
+    // no `name=` after the `;`: it is all password
+    gone(&format!("Password={A};{B}"));
+    gone(&format!("Password={A};{B};Database=app"));
+    gone(&format!("Password={A};{B}=="));
+    // The limit: a password that holds `;word=x` reads as two pairs, and
+    // `word=x` stays.
+    assert_eq!(
+        clean(&format!("Password={A};word={B}")),
+        format!("Password=<secret>;word={B}")
+    );
+    assert_eq!(clean("pass=12,fail=0"), "pass=12,fail=0");
+    assert_eq!(clean("pass=12,fail=0,skip=1"), "pass=12,fail=0,skip=1");
 }
