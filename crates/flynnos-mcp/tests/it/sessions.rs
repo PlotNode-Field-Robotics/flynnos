@@ -418,6 +418,10 @@ fn sessions_live_lists_only_live_ones_and_counts_the_rest() {
     let t = t(true);
     let a = who("desk-a");
     let old = t.sx.mint("desk-old", Door::Ssh, "c");
+    // nothing left out yet: no hint
+    let none = t.ok("get", json!({"ids":["@sessions"]}), &a);
+    let f = &none["items"][0]["fields"];
+    assert!(f.get("not_live_more").is_none(), "{none}");
     // 31 minutes on: the first is idle, the second is live
     t.clock.advance(31 * 60_000);
     let now = t.sx.mint("desk-new", Door::Ssh, "c");
@@ -435,6 +439,8 @@ fn sessions_live_lists_only_live_ones_and_counts_the_rest() {
     assert_eq!(rows[0]["id"], json!(now.id), "{live}");
     assert_eq!(rows[0]["status"], "live", "{live}");
     assert_eq!(f["not_live"], 1, "{live}");
+    let more = &f["not_live_more"]["arguments"]["ids"];
+    assert_eq!(*more, json!(["@sessions/all"]), "{live}");
     assert!(rows.iter().all(|r| r["id"] != json!(old.id)), "{live}");
 }
 

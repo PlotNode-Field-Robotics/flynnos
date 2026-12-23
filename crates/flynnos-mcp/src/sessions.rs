@@ -345,6 +345,10 @@ where
         });
         if live_only {
             out["not_live"] = json!(idle_hidden);
+            if idle_hidden > 0 {
+                out["not_live_more"] =
+                    json!({"tool": "get", "arguments": {"ids": ["@sessions/all"]}});
+            }
         }
         out
     }
