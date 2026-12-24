@@ -891,3 +891,49 @@ fn a_miss_about_a_digest_row_or_an_incident_belongs_to_one_occurrence() {
     apply(&kora, &p2, "k-occ-0003", T0 + 20).unwrap();
     assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 2);
 }
+
+#[test]
+fn after_a_restart_a_new_plan_has_a_new_id_and_key_and_a_used_key_stays_used() {
+    let t = Tmp::new("restart");
+    let kora = with_rows(&t);
+    let base = kora_rows(&kora)[0].clone();
+    let more = add_rows(&kora, &base, "DV-13", "again", &[1, 2]);
+    let ops =
+        |id: &str, v: &str| json!([{"op": "kora_score", "target": id, "verdict": v, "note": "n"}]);
+    let first = kora
+        .score_plan(&ops(&more[0], "right"), &who(), T0)
+        .unwrap();
+    let key = first["next_call"]["arguments"]["idempotency_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = apply(&kora, &first, &key, T0 + 1).unwrap();
+    assert_eq!(done["marked"], 1);
+    drop(kora);
+
+    // the restarted server, and the same agent on a new session
+    let kora = open(t.path());
+    let mut again = who();
+    again.session = "s-2-bbbb".into();
+    let second = kora
+        .score_plan(&ops(&more[1], "right"), &again, T0 + 2)
+        .unwrap();
+    assert_ne!(second["plan_id"], first["plan_id"]);
+    let new_key = second["next_call"]["arguments"]["idempotency_key"]
+        .as_str()
+        .unwrap();
+    assert_ne!(new_key, key);
+    // the used key with another plan is refused, and nothing is written
+    let e = apply_as(&kora, &second, &key, &again, T0 + 3).unwrap_err();
+    assert_eq!(e.code, "idempotency_key_reused");
+    assert!(kora.with_real(|e| !e.marks().contains_key(&more[1])));
+    // a true retry of the first call still answers its result
+    let retry = apply_as(&kora, &first, &key, &again, T0 + 4).unwrap();
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["marked"], 1);
+    // and the new plan's mark lands under its own key
+    let done = apply_as(&kora, &second, new_key, &again, T0 + 5).unwrap();
+    assert_eq!(done["marked"], 1);
+    assert!(done["replayed"] != true);
+    assert!(kora.with_real(|e| e.marks().contains_key(&more[1])));
+}

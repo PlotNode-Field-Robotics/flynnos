@@ -589,6 +589,10 @@ impl Kora {
         for w in real.open_warnings.iter().chain(lab.open_warnings.iter()) {
             log(Level::Warn, w);
         }
+        let (score_plans, warning) = score::Book::load(dir);
+        if let Some(w) = warning {
+            log(Level::Warn, &w);
+        }
         let kora = Kora {
             cfg,
             dir: dir.to_path_buf(),
@@ -627,7 +631,7 @@ impl Kora {
             explain: explain::store::Store::open(dir),
             config_errors,
             ingest_off: Mutex::new(None),
-            score_plans: Mutex::new(score::Book::default()),
+            score_plans: Mutex::new(score_plans),
         };
         Ok(kora)
     }

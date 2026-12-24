@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 /// The op names this module takes.
 pub const OPS: [&str; 2] = ["kora_score", "kora_miss"];
 
-/// The plan ids Kora's scoring makes (`pl-k3`): they never collide with the
-/// kernel's `pl-<number>`.
+/// The plan ids Kora's scoring makes (`pl-k` and a random number): they never
+/// collide with the kernel's `pl-<number>`.
 pub const PLAN_PREFIX: &str = "pl-k";
 
 fn is_kora_op(o: &Value) -> bool {
@@ -47,6 +47,13 @@ pub(crate) fn is_mixed(ops: &Value) -> bool {
 pub(crate) fn is_plan_id(id: &str) -> bool {
     id.strip_prefix(PLAN_PREFIX)
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The kernel key of the comment a scoring plan applied under `key` leaves on
+/// the log ticket. It is how the kernel knows, also after a restart, that
+/// `key` was spent on Kora's marks.
+pub(crate) fn audit_key(key: &str) -> String {
+    format!("kora-score-{key}")
 }
 
 fn code_of(c: &'static str) -> &'static str {
@@ -106,6 +113,10 @@ where
                 json!({}),
             );
         };
+        // a key the kernel already holds stands for another request
+        if let Some(rc) = self.tron.key_used(&actor.agent, key) {
+            return self.reused(op, key, rc);
+        }
         let now = self.store.read(|_, now| now);
         match apply(
             plan_id,
@@ -159,11 +170,13 @@ where
             audit["marked"],
             audit["verdicts"],
         );
-        let ckey = format!("kora-score-{key}");
+        let ckey = audit_key(key);
         match self
             .tron
             .comment(&self.principal(actor), item, &body, &ckey)
         {
+            Ok(flynnos_tron::Done::Reused { .. }) => json!({"written": false, "on": log,
+                "why": "this idempotency_key already noted another plan"}),
             Ok(_) => json!({"written": true, "on": log}),
             Err(f) => json!({"written": false, "on": log, "why": f.message}),
         }

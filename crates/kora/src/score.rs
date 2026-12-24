@@ -13,6 +13,11 @@
 //!   agent name and door the connection came through, as [`Who::Agent`]. It
 //!   is shown and counted apart, Flynn's mark on the same row always wins,
 //!   and every mark stays in `marks.jsonl` (a correction keeps its history).
+//! * **A key is used once (FT-1877).** A plan id is a random number, so no
+//!   restart hands the same one out again, and the keys already applied are
+//!   kept in `score_keys.json`: the same key with the same plan answers the
+//!   first result again, with another plan it is refused, also after a
+//!   restart.
 //! * **Once per event.** The device and Kora each store a plan for the same
 //!   event. They are paired by device, playbook, the triggering event's
 //!   fingerprint and its own time (never by text alone) and count once.
@@ -25,9 +30,12 @@
 //!   (RL-55); nothing here reads a mark to act.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Mutex;
 
 use kora_core::hash;
+use ring::rand::SecureRandom;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
@@ -58,7 +66,9 @@ const MAX_OPS: usize = 20;
 const PLAN_TTL_MS: i64 = 15 * 60_000;
 /// Plans waiting, and finished keys remembered.
 const MAX_PLANS: usize = 50;
-const MAX_DONE: usize = 100;
+const MAX_DONE: usize = 1000;
+/// Where the finished keys are kept, in Kora's folder.
+const KEYS_FILE: &str = "score_keys.json";
 
 // ---------------------------------------------------------------- pairing
 
@@ -738,11 +748,33 @@ struct PlanRec {
     ops: Vec<Planned>,
     /// Rows the plan covers in all: `apply` must say the same number.
     rows: u64,
-    /// A short digest of the plan, for the ledger comment.
+    /// A short digest of the plan's rows and verdicts, for the ledger
+    /// comment.
     digest: String,
+    /// The order the plans were made in (their numbers are random).
+    made: u64,
 }
 
 impl Planned {
+    /// What this op would write, one line per row: id, verdict and note.
+    fn marks_as_text(&self) -> Vec<String> {
+        let line = |id: &str, v: Verdict, note: &str| format!("{id}\n{}\n{note}", v.as_str());
+        match self {
+            Planned::Score {
+                verdict,
+                note,
+                targets,
+                misses,
+                ..
+            } => targets
+                .iter()
+                .map(|t| line(t, *verdict, note))
+                .chain(misses.iter().map(|m| line(&m.target, m.verdict, &m.note)))
+                .collect(),
+            Planned::Miss { mark, .. } => vec![line(&mark.target, mark.verdict, &mark.note)],
+        }
+    }
+
     /// The ids this op writes marks on.
     fn ids(&self) -> Vec<&str> {
         match self {
@@ -761,10 +793,66 @@ impl Planned {
 /// The plans waiting and the keys already applied.
 #[derive(Default)]
 pub struct Book {
-    next: u64,
+    /// Plans made since this start, for [`PlanRec::made`].
+    made: u64,
     open: BTreeMap<u64, PlanRec>,
-    /// (idempotency key, plan id, the result it gave)
-    done: VecDeque<(String, String, Value)>,
+    /// The keys applied, oldest first; also in [`KEYS_FILE`].
+    done: VecDeque<Done>,
+}
+
+/// One applied key: whose, for which plan, and the result it gave.
+#[derive(Serialize, Deserialize)]
+struct Done {
+    agent: String,
+    key: String,
+    plan: String,
+    result: Value,
+}
+
+impl Book {
+    /// The keys applied before this start. A missing file is an empty book;
+    /// one that cannot be read is too, and the second value says so.
+    pub(crate) fn load(dir: &Path) -> (Book, Option<String>) {
+        let mut book = Book::default();
+        let path = dir.join(KEYS_FILE);
+        let read = crate::files::read_capped(&path, 16 << 20)
+            .map(|b| serde_json::from_slice::<VecDeque<Done>>(&b));
+        let warning = match read {
+            Ok(Ok(done)) => {
+                book.done = done;
+                None
+            }
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(e.to_string()),
+        };
+        let warning = warning.map(|e| format!("kora: {KEYS_FILE} not read: {e}"));
+        (book, warning)
+    }
+
+    fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(&self.done).map_err(std::io::Error::other)?;
+        crate::files::write_atomic(&dir.join(KEYS_FILE), &bytes)
+    }
+
+    /// A plan number no restart hands out again: random, 48 bits, never 0.
+    fn number(&self) -> Result<u64, Refusal> {
+        let rng = ring::rand::SystemRandom::new();
+        for _ in 0..8 {
+            let mut raw = [0u8; 8];
+            if rng.fill(&mut raw[2..]).is_err() {
+                break;
+            }
+            let n = u64::from_be_bytes(raw);
+            if n != 0 && !self.open.contains_key(&n) {
+                return Ok(n);
+            }
+        }
+        Err(Refusal {
+            code: "internal_error",
+            message: "no random source for a plan number; no plan was made".into(),
+        })
+    }
 }
 
 /// The kinds of op [`Kora::score_plan`] takes.
@@ -930,20 +1018,22 @@ impl Kora {
             }
         }
         let plan_digest = {
-            let mut ids: Vec<&str> = planned.iter().flat_map(Planned::ids).collect();
-            ids.sort_unstable();
-            hash::id("", &ids)
+            let mut marks: Vec<String> = planned.iter().flat_map(Planned::marks_as_text).collect();
+            marks.sort_unstable();
+            hash::id("", &marks.iter().map(String::as_str).collect::<Vec<_>>())
         };
         let mut book = lock_book(&self.score_plans);
         book.open.retain(|_, p| p.expires_ms > now_ms);
         while book.open.len() >= MAX_PLANS {
-            let Some(first) = book.open.keys().next().copied() else {
+            let oldest = book.open.iter().min_by_key(|(_, p)| p.made);
+            let Some(oldest) = oldest.map(|(n, _)| *n) else {
                 break;
             };
-            book.open.remove(&first);
+            book.open.remove(&oldest);
         }
-        book.next += 1;
-        let n = book.next;
+        let n = book.number()?;
+        book.made += 1;
+        let made = book.made;
         book.open.insert(
             n,
             PlanRec {
@@ -951,11 +1041,13 @@ impl Kora {
                 expires_ms: now_ms + PLAN_TTL_MS,
                 ops: planned,
                 rows: total_rows as u64,
-                digest: plan_digest,
+                digest: plan_digest.clone(),
+                made,
             },
         );
+        drop(book);
         let pid = format!("pl-k{n}");
-        let digest = hash::id("", &[&pid, &total_rows.to_string(), &by]);
+        let digest = hash::id("", &[&pid, &plan_digest, &by]);
 
         Ok(json!({
             "plan_id": pid,
@@ -1323,7 +1415,8 @@ impl Kora {
 
     /// `apply` of a plan [`Kora::score_plan`] made: writes the marks. Only
     /// the caller that made the plan can apply it; a retry under the same
-    /// key gives the first result again.
+    /// key gives the first result again, also after a restart, and the key
+    /// with another plan is refused.
     pub fn score_apply(
         &self,
         plan_id: &str,
@@ -1344,8 +1437,12 @@ impl Kora {
             .ok_or_else(not_found)?;
         let rec = {
             let mut book = lock_book(&self.score_plans);
-            if let Some((_, pid, res)) = book.done.iter().find(|(k, _, _)| k == key) {
-                if pid != plan_id {
+            let used = book
+                .done
+                .iter()
+                .find(|d| d.agent == caller.agent && d.key == key);
+            if let Some(d) = used {
+                if d.plan != plan_id {
                     return Err(Refusal {
                         code: "idempotency_key_reused",
                         message: format!(
@@ -1353,7 +1450,7 @@ impl Kora {
                         ),
                     });
                 }
-                let mut r = res.clone();
+                let mut r = d.result.clone();
                 r["replayed"] = json!(true);
                 return Ok(r);
             }
@@ -1528,10 +1625,22 @@ impl Kora {
                 "marked": written, "verdicts": verdicts},
         });
         let mut book = lock_book(&self.score_plans);
-        book.done
-            .push_back((key.to_string(), plan_id.to_string(), res.clone()));
+        book.done.push_back(Done {
+            agent: caller.agent.clone(),
+            key: key.to_string(),
+            plan: plan_id.to_string(),
+            result: res.clone(),
+        });
         while book.done.len() > MAX_DONE {
             book.done.pop_front();
+        }
+        // the marks are stored: a key that cannot be saved is remembered
+        // until the next restart, and the log says so
+        if let Err(e) = book.save(&self.dir) {
+            self.log(
+                crate::Level::Warn,
+                &format!("kora: {KEYS_FILE} not saved: {e}"),
+            );
         }
         Ok(res)
     }
