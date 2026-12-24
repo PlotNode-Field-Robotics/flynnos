@@ -787,9 +787,10 @@ pub enum Silence {
     Off,
 }
 
-/// Asked about each silent target, with when its silence began and the time
-/// now. Asked at every check, so it follows the device list.
-pub type SilentOff = Box<dyn Fn(&TargetConfig, i64, i64) -> Silence + Send>;
+/// Told what every check of a target found, so it follows the device list:
+/// whether the target answered, when its silence began and the time now. The
+/// verdict counts only for a silent target.
+pub type SilentOff = Box<dyn Fn(&TargetConfig, bool, i64, i64) -> Silence + Send>;
 
 /// An always-on device of the list as the last look left it, and the targets
 /// that are at one of its addresses.
@@ -887,6 +888,12 @@ impl Monitor {
         }
         let mut fx = Vec::new();
         t.last_check_ms = Some(now_ms);
+        // at once, not after the second look: an answer says its device is on
+        if let Some(ask) = &self.silent_off
+            && (r.seen || r.state != State::Down)
+        {
+            ask(&t.cfg, r.seen, now_ms, now_ms);
+        }
         let was_good = matches!(t.state, State::Up | State::Updating);
         if r.state.is_bad() && was_good && !t.confirming {
             // look again soon before calling it; the shown line keeps its
@@ -905,7 +912,7 @@ impl Monitor {
             && r.failed == Some(Level::Reachable)
             && let Some(ask) = &self.silent_off
         {
-            match ask(&t.cfg, t.bad_since_ms.unwrap_or(now_ms), now_ms) {
+            match ask(&t.cfg, false, t.bad_since_ms.unwrap_or(now_ms), now_ms) {
                 Silence::Off => r.state = State::Off,
                 Silence::Hold => hold = true,
                 Silence::Alarm => {}
@@ -1106,11 +1113,28 @@ impl Board {
         *self.devices.lock().unwrap_or_else(|e| e.into_inner()) = d;
     }
 
+    /// As the last look judged them, except that one with a watched address
+    /// answering at its last check is not down.
     pub fn devices(&self) -> Vec<WatchedDevice> {
-        self.devices
+        let targets = self.snapshot();
+        let mut devices = self
+            .devices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        for d in &mut devices {
+            let answers = targets.iter().any(|t| {
+                d.targets.contains(&t.id)
+                    && t.last_check_ms.is_some()
+                    && t.last_seen_ms == t.last_check_ms
+            });
+            if d.status.state == State::Down && answers {
+                d.status.state = State::Up;
+                d.status.why = None;
+                d.status.failed = None;
+            }
+        }
+        devices
     }
 
     /// `get @health`: the `fields` of the registry item.

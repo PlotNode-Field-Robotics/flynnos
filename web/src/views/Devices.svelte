@@ -482,7 +482,7 @@
                   <dd data-testid="always-on">{open.always_on ? 'Yes: silence means down' : 'No: silence means off'}</dd>
                   <dt>Seen</dt>
                   <dd>
-                    {#if open.up !== null && open.checked_ms !== null}{open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
+                    {#if open.up !== null && open.checked_ms !== null}{open.login_silent ? 'A watched address answered, the login did not,' : open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
                   </dd>
                 {/if}
                 <dt>Last used</dt>

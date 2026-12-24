@@ -633,6 +633,37 @@ fn a_silent_port_on_a_device_that_answers_still_alarms() {
     assert_eq!(run.r.items("question").len(), 1);
 }
 
+/// FT-1798: only the login is silent while a watched address answers: the
+/// machine is on. When that goes silent too, down after the usual wait.
+#[test]
+fn a_device_with_a_watched_address_answering_is_not_down() {
+    let mut run = Run::new(Some(("ha.example", true)));
+    *run.r.reach.0.lock().unwrap() = Ok(9);
+    run.set_answers(false);
+    run.run(30, 900);
+    assert_eq!(run.r.state(), State::Up);
+    assert_eq!(down(&run.r.board), 0);
+    assert!(run.r.items("question").is_empty());
+    assert_eq!(
+        run.reach.verdict("DV-1", 1_900_000),
+        flynnos_devices::reach::Verdict::LoginSilent
+    );
+
+    *run.r.reach.0.lock().unwrap() = Err("timed out".into());
+    run.run(905, 1100);
+    assert_eq!(down(&run.r.board), 0);
+    run.run(1105, 1500);
+    assert_eq!(down(&run.r.board), 1);
+    assert_eq!(run.open(), ["bench is Down (up:DV-1)"]);
+    assert_eq!(run.r.items("question").len(), 1);
+
+    // the address answers again: not down at once, the question at the look
+    *run.r.reach.0.lock().unwrap() = Ok(9);
+    run.run(1505, 2040);
+    assert_eq!(down(&run.r.board), 0);
+    assert!(run.open().is_empty(), "{:?}", run.open());
+}
+
 /// FT-1798: after a restart the judge knows nothing, and still drops the
 /// question of a device that is no longer marked.
 #[test]

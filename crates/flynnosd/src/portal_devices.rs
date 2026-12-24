@@ -22,7 +22,7 @@
 //! or device to article); a voided article is left out.
 
 use crate::devices::LOOK_EVERY_S;
-use flynnos_devices::reach::Reach;
+use flynnos_devices::reach::{Reach, Verdict};
 use flynnos_items::ids::display;
 use flynnos_items::model::ItemState;
 use flynnos_portal_api::DeviceSource;
@@ -217,6 +217,10 @@ where
                         .reach
                         .as_ref()
                         .is_some_and(|r| r.down_since(&id, now).is_some());
+                let login_silent = self
+                    .reach
+                    .as_ref()
+                    .is_some_and(|r| r.verdict(&id, now) == Verdict::LoginSilent);
                 json!({
                     "id": id, "state": "ready",
                     "v": flynnos_items::engine::version_token(it.version),
@@ -233,7 +237,8 @@ where
                     "login": match tame(text(it, "login"), shown::LOGIN, false) {
                         l if l.is_empty() => "claude".to_owned(), l => l },
                     "tags": tags(it),
-                    "up": fresh.map(|s| s.up),
+                    "up": fresh.map(|s| s.up || login_silent),
+                    "login_silent": login_silent,
                     "always_on": always_on,
                     "down": down,
                     "checked_ms": seen.as_ref().map(|s| s.at_ms),

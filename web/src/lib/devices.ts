@@ -78,6 +78,8 @@ export interface ReadyDevice extends DeviceBase {
   always_on?: boolean;
   /** Marked always on and silent for long enough (FT-1798). */
   down?: boolean;
+  /** On (a watched address answers) but its login does not. */
+  login_silent?: boolean;
   /** When the last look was, even when it is too old to say. */
   checked_ms: number | null;
   last_used_ms: number | null;

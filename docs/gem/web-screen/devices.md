@@ -29,7 +29,7 @@ Up or off is what the last look found; the page never contacts a device when it 
 
 ## Always on and Down
 
-A device marked **always on** says so on its tile and when open. Only such a device can show **Down** (a filled square and the word): it has not answered for five minutes. Without the mark, a silent device is Off. Ask Claude in a chat to set or remove the mark.
+A device marked **always on** says so on its tile and when open. Only such a device can show **Down** (a filled square and the word): it has not answered for five minutes. Without the mark, a silent device is Off. A device whose login is silent while a watched address of it answers is Up, and the open device says the login did not answer. Ask Claude in a chat to set or remove the mark.
 
 ## What is never shown
 

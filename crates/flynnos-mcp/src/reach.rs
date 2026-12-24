@@ -6,6 +6,7 @@ use crate::core::{Core, Ident, id_str};
 use crate::job_note;
 use crate::result::{error, read_ok};
 use flynnos_devices::plugin::Scope;
+use flynnos_devices::reach::Verdict;
 use flynnos_devices::reach::{
     Failed, JobReport, JobState, LIMIT_DEFAULT_MIN, LIMIT_MAX_MIN, MAX_COMMAND, Machine,
     OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
@@ -853,7 +854,7 @@ fn live(
     };
     let state = if now - s.at_ms > flynnos_devices::reach::STALE_LOOK_MS {
         "unknown"
-    } else if s.up {
+    } else if s.up || r.verdict(id, now) == Verdict::LoginSilent {
         "up"
     } else if marked && r.down_since(id, now).is_some() {
         // FT-1798: only an always-on device is ever down
@@ -938,7 +939,12 @@ where
             .map(|it| {
                 let id = flynnos_items::ids::display(it.id);
                 let (state, ago) = live(self.reach.as_deref(), &id, now, always_on(it));
+                let login_silent = self
+                    .reach
+                    .as_deref()
+                    .is_some_and(|r| r.verdict(&id, now) == Verdict::LoginSilent);
                 let word = match state {
+                    "up" if login_silent => "Up, login not answering",
                     "up" => "Up",
                     "off" => "Off",
                     "down" => "Down",

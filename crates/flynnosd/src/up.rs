@@ -22,7 +22,7 @@ use flynnos_devices::health::{
     Board, Checks, Effect, Level, Monitor, Reach, Silence, State, TargetConfig, TargetStatus,
     WatchedDevice, evaluate,
 };
-use flynnos_devices::reach::STALE_LOOK_MS;
+use flynnos_devices::reach::{STALE_LOOK_MS, Verdict};
 use flynnos_items::ids::display;
 use flynnos_platform::Shutdown;
 use flynnos_tron::{ApplyErr, Done, Principal, Tron};
@@ -190,7 +190,8 @@ pub fn always_on(v: &flynnos_items::model::View) -> Vec<(String, String)> {
 /// The monitor's question about a silent target (FT-1798): is it a listed
 /// device that is silent too? Read from the looks already made; nothing is
 /// contacted here. No match or a doubtful one, a device that answered since
-/// the target fell silent (so the port alone is silent), or no recent look:
+/// the target fell silent or has another watched address answering (so this
+/// port alone is silent), or no recent look:
 /// the target's own alarm. A device silent but not yet for long (or not looked
 /// at since): the alarm waits. Silent as long as "down" needs: Off, and
 /// [`DeviceJudge`] speaks for it if it is always on.
@@ -202,15 +203,23 @@ where
     S: disc::Store + Send + Sync + 'static,
     S::Error: std::fmt::Debug,
 {
-    Box::new(move |cfg, since, now| {
-        let Some(m) = tron
+    Box::new(move |cfg, answered, since, now| {
+        let listed = tron
             .reader()
-            .read(|v, _| flynnos_mcp::reach::listed_at(v, &cfg.host))
-        else {
+            .read(|v, _| flynnos_mcp::reach::listed_at(v, &cfg.host));
+        reach.heard(
+            &cfg.id,
+            listed.as_ref().map(|m| m.id.as_str()),
+            answered,
+            now,
+        );
+        let Some(m) = listed.filter(|_| !answered) else {
             return Silence::Alarm;
         };
-        if reach.down_since(&m.id, now).is_some() {
-            return Silence::Off;
+        match reach.verdict(&m.id, now) {
+            Verdict::Down(_) => return Silence::Off,
+            Verdict::LoginSilent => return Silence::Alarm,
+            _ => {}
         }
         match reach.seen(&m.id) {
             Some(s) if now - s.at_ms <= STALE_LOOK_MS && (!s.up || s.at_ms < since) => {
@@ -301,6 +310,7 @@ impl DeviceJudge {
             let state = match fresh {
                 _ if since.is_some() => State::Down,
                 Some(s) if s.up => State::Up,
+                Some(_) if reach.verdict(id, now) == Verdict::LoginSilent => State::Up,
                 Some(_) => State::Off,
                 None => State::Unknown,
             };

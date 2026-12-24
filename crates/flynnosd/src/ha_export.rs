@@ -574,6 +574,16 @@ mod tests {
                 ("DV-2", State::Down)
             ]
         );
+
+        // a target of that machine answers: it stays as it is
+        let board = Board::new();
+        let mut web = status("web", State::Up);
+        (web.last_check_ms, web.last_seen_ms) = (Some(9), Some(9));
+        board.publish(vec![web]);
+        board.publish_devices(vec![device("DV-1", &["web"])]);
+        let list = up_entries(&board.snapshot(), &board.devices());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, State::Up);
     }
 
     // ---- per-asset devices (FT-304) and the Install button (FT-310)

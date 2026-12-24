@@ -383,6 +383,31 @@ pub struct Seen {
 /// the service's two-minute look).
 pub const STALE_LOOK_MS: i64 = 360_000;
 
+/// How long a watched address that answered still counts as answering: longer
+/// than the longest gap the Up list leaves between two checks.
+const HEARD_MS: i64 = 960_000;
+
+/// What is true of a device now (FT-1798): the one place it is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// No recent look.
+    Unknown,
+    Up,
+    /// The login does not answer, a watched address of it does: it is on.
+    LoginSilent,
+    /// Silent, not yet long enough to say more.
+    Off,
+    /// Silent since then: "down" for a device marked always on.
+    Down(i64),
+}
+
+/// The last answer of one watched address of a device.
+struct Heard {
+    device: String,
+    answering: bool,
+    at_ms: Option<i64>,
+}
+
 /// Reaches devices. One per service.
 pub struct Reach {
     /// `<data>/secrets/ssh`: the key and the known hosts.
@@ -393,6 +418,8 @@ pub struct Reach {
     seen: Mutex<BTreeMap<String, Seen>>,
     /// When each device that does not answer now was first silent.
     silent: Mutex<BTreeMap<String, i64>>,
+    /// The watched addresses that are a device's, by target id.
+    heard: Mutex<BTreeMap<String, Heard>>,
     in_flight: Mutex<usize>,
     /// The most bytes one output file of a job may hold.
     file_max: u64,
@@ -442,6 +469,7 @@ impl Reach {
             secrets: Arc::new(NoCredentials),
             seen: Mutex::default(),
             silent: Mutex::default(),
+            heard: Mutex::default(),
             in_flight: Mutex::new(0),
             file_max: OUTPUT_FILE_MAX,
             screens: Default::default(),
@@ -479,24 +507,79 @@ impl Reach {
         self.lock_seen().get(id).cloned()
     }
 
-    /// When the silence of a device began, if it counts as down (FT-1798): the
-    /// last look is recent, found no answer, and none has answered for as long
-    /// as the Up list waits before it raises ([`DEFAULT_ALERT_S`]), so one
-    /// missed look says nothing. Only meant for a device marked always on.
+    /// What a check of the watched address `target` found, and the listed
+    /// device that address is (`None`: of no one device).
+    pub fn heard(&self, target: &str, device: Option<&str>, answered: bool, now_ms: i64) {
+        let mut heard = self.heard.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(device) = device else {
+            heard.remove(target);
+            return;
+        };
+        let last = heard
+            .get(target)
+            .filter(|h| h.device == device)
+            .and_then(|h| h.at_ms);
+        heard.insert(
+            target.to_owned(),
+            Heard {
+                device: device.to_owned(),
+                answering: answered,
+                at_ms: if answered { Some(now_ms) } else { last },
+            },
+        );
+    }
+
+    /// Decide what a device is from the looks and the watched addresses. It
+    /// is down only when the last look is recent and found no answer, no
+    /// watched address of it answers now, and neither has for as long as the
+    /// Up list waits before it raises ([`DEFAULT_ALERT_S`]), so one missed
+    /// look or check says nothing.
     ///
     /// [`DEFAULT_ALERT_S`]: crate::health::DEFAULT_ALERT_S
-    pub fn down_since(&self, id: &str, now_ms: i64) -> Option<i64> {
-        let seen = self.seen(id)?;
-        if seen.up || now_ms - seen.at_ms > STALE_LOOK_MS {
-            return None;
+    pub fn verdict(&self, id: &str, now_ms: i64) -> Verdict {
+        let Some(seen) = self.seen(id).filter(|s| now_ms - s.at_ms <= STALE_LOOK_MS) else {
+            return Verdict::Unknown;
+        };
+        if seen.up {
+            return Verdict::Up;
         }
-        let since = *self
+        let mut last = None;
+        for h in self
+            .heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|h| h.device == id)
+        {
+            if h.answering && h.at_ms.is_some_and(|at| now_ms - at <= HEARD_MS) {
+                return Verdict::LoginSilent;
+            }
+            last = last.max(h.at_ms);
+        }
+        let first = self
             .silent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(id)?;
-        let after = (crate::health::DEFAULT_ALERT_S * 1000) as i64;
-        (seen.at_ms - since >= after).then_some(since)
+            .get(id)
+            .copied();
+        let Some(first) = first else {
+            return Verdict::Off;
+        };
+        let since = first.max(last.unwrap_or(first));
+        if seen.at_ms - since >= (crate::health::DEFAULT_ALERT_S * 1000) as i64 {
+            Verdict::Down(since)
+        } else {
+            Verdict::Off
+        }
+    }
+
+    /// When the silence of a device began, if it counts as down. Only meant
+    /// for a device marked always on.
+    pub fn down_since(&self, id: &str, now_ms: i64) -> Option<i64> {
+        match self.verdict(id, now_ms) {
+            Verdict::Down(since) => Some(since),
+            _ => None,
+        }
     }
 
     /// Write down the identity the setup line gave, when there is one. Only
