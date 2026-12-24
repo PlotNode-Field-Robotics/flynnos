@@ -308,7 +308,6 @@ impl Engine {
             Some(_) => Default::default(),
             None => self.planner.plan(e, &ctx),
         };
-        let reopens = old.as_ref().map_or(0, |r| r.reopens.saturating_add(1));
         let id = old.as_ref().map_or_else(
             || hash::id("cinc-", &[&fingerprint, &now_ms.to_string()]),
             |r| r.id.clone(),
@@ -358,9 +357,16 @@ impl Engine {
             // one ticket and one alert cooldown for the recurring trouble
             ticket: old.as_ref().and_then(|r| r.ticket.clone()),
             alerted_ms: old.as_ref().and_then(|r| r.alerted_ms),
-            reopens,
+            reopens: old.as_ref().map_or(0, |r| r.reopens),
+            returned_ms: old
+                .as_ref()
+                .map(|r| r.returned_ms.clone())
+                .unwrap_or_default(),
             unheard: Unheard::default(),
         };
+        if old.is_some() {
+            rec.came_back(now_ms);
+        }
         let evidence = Self::evidence_of(&rec);
         rec.would_haves
             .extend(planned.plans.iter().map(|p| p.id.clone()));

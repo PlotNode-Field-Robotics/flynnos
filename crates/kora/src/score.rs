@@ -26,6 +26,13 @@
 //! * **Once per event.** The device and Kora each store a plan for the same
 //!   event. They are paired by device, playbook, the triggering event's
 //!   fingerprint and its own time (never by text alone) and count once.
+//! * **Each occurrence apart (FT-1402).** An incident that comes back is a
+//!   new occurrence: a `missed` record names the incident and which time it
+//!   was, so two returns are two records and one return marked twice is one.
+//!   A suggestion's row is scored the same way: each return that has no row
+//!   of its own is one more occurrence of the row, scored and counted beside
+//!   the earlier ones, which keep their marks. Within one occurrence Flynn's
+//!   mark wins; a mark never reaches another occurrence.
 //! * **No notes.** A new log line (`new_template`) is a note, not a
 //!   suggestion: on real devices it is no longer stored and the old rows
 //!   are left out of every count.
@@ -45,7 +52,8 @@ use serde_json::{Value, json};
 
 use crate::engine::Engine;
 use crate::model::{
-    MAX_NOTE, MISS_PREFIX, Mark, NOTE_PLAYBOOK, Origin, REAL, StoredWouldHave, Verdict, Who,
+    IncidentRecord, MAX_NOTE, MISS_PREFIX, Mark, NOTE_PLAYBOOK, Origin, REAL, StoredWouldHave,
+    Verdict, Who,
 };
 use crate::store::{DAY_MS, parse_day};
 use crate::{DayFn, Inner, Kora, lock, utc_time};
@@ -186,14 +194,12 @@ pub fn groups(eng: &Engine) -> (Vec<Group<'_>>, Pairing) {
     (gs.into_iter().map(|(_, g, _)| g).collect(), pairing)
 }
 
-/// The mark that counts for a suggestion, over every copy's history:
-/// Flynn's newest mark if there is one (it wins over every agent). Else an
-/// agent's `wrong` that stands: nobody else can wash it out. A `wrong` is
-/// only retired by Flynn, or by the same agent in the same session marking
-/// the row again (with a note). Else the newest agent mark.
-pub fn verdict_of<'a>(eng: &'a Engine, g: &Group<'_>) -> Option<&'a Mark> {
-    let mut all: Vec<&Mark> = g.ids.iter().flat_map(|id| eng.mark_history(id)).collect();
-    all.sort_by_key(|m| m.at_ms);
+/// The mark that counts among those of one occurrence of a suggestion,
+/// oldest first: Flynn's newest mark if there is one (it wins over every
+/// agent). Else an agent's `wrong` that stands: nobody else can wash it out.
+/// A `wrong` is only retired by Flynn, or by the same agent in the same
+/// session marking the row again (with a note). Else the newest agent mark.
+fn counting<'a>(all: &[&'a Mark]) -> Option<&'a Mark> {
     if let Some(f) = all.iter().rev().find(|m| m.who == Who::Flynn) {
         return Some(f);
     }
@@ -207,6 +213,228 @@ pub fn verdict_of<'a>(eng: &'a Engine, g: &Group<'_>) -> Option<&'a Mark> {
         }
     }
     all.last().copied()
+}
+
+// ------------------------------------------------------------- occurrences
+
+/// One occurrence of a suggestion's row.
+pub(crate) struct Occurrence<'a> {
+    /// The return that started it; None for the first.
+    pub since: Option<i64>,
+    /// The mark that counts for it.
+    pub mark: Option<&'a Mark>,
+}
+
+impl Occurrence<'_> {
+    /// What names it, in a row and in a mark: the return's time, 0 for the
+    /// first.
+    pub fn value(&self) -> i64 {
+        self.since.unwrap_or(0)
+    }
+}
+
+/// A row's scored occurrences, oldest first, and last the one it is in now,
+/// scored or not.
+pub(crate) struct Occurrences<'a> {
+    list: Vec<Occurrence<'a>>,
+    /// Returns since the last scored occurrence, when the current one is not
+    /// scored; 0 otherwise.
+    pub back: u32,
+}
+
+impl<'a> Occurrences<'a> {
+    pub fn all(&self) -> &[Occurrence<'a>] {
+        &self.list
+    }
+
+    /// The mark of the occurrence it is in now.
+    pub fn current(&self) -> Option<&'a Mark> {
+        self.list.last().and_then(|o| o.mark)
+    }
+
+    /// The return that started the occurrence it is in now.
+    pub fn since(&self) -> Option<i64> {
+        self.list.last().and_then(|o| o.since)
+    }
+
+    /// The mark of the occurrence `of` (as [`Occurrence::value`] names it);
+    /// the outer None: the row has no such occurrence.
+    pub fn at(&self, of: i64) -> Option<Option<&'a Mark>> {
+        self.list.iter().find(|o| o.value() == of).map(|o| o.mark)
+    }
+
+    pub fn scored(&self) -> bool {
+        self.list.iter().any(|o| o.mark.is_some())
+    }
+}
+
+/// The occurrences of every row, by the head's id.
+///
+/// A return of a row's incident belongs to the row that was the newest of
+/// that incident and playbook when it came: a return that got a row of its
+/// own is that row, not an occurrence of the older one. Which occurrence a
+/// mark is of is written on it; one that says none is of the latest return
+/// known from before it was made, else of the first. The scored ones come
+/// from the marks alone, so none goes away when the engine forgets a return
+/// or an incident.
+pub(crate) fn occurrences<'a>(
+    eng: &'a Engine,
+    gs: &[Group<'a>],
+) -> HashMap<&'a str, Occurrences<'a>> {
+    let folded = eng.counted_incidents();
+    let incidents_of = |w: &'a StoredWouldHave| {
+        let mut ids: Vec<&'a str> = w.incident.as_deref().into_iter().collect();
+        ids.extend(folded.get(w.plan.id.as_str()).into_iter().flatten());
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    // when each row of an incident and playbook was received
+    let mut rows: HashMap<(&str, &str), BTreeSet<i64>> = HashMap::new();
+    for g in gs {
+        let w = g.head;
+        for i in incidents_of(w) {
+            rows.entry((i, w.plan.playbook.as_str()))
+                .or_default()
+                .insert(w.received_ms);
+        }
+    }
+    let mut out = HashMap::new();
+    for g in gs {
+        let w = g.head;
+        let mut returns: Vec<i64> = Vec::new();
+        for i in incidents_of(w) {
+            let next = rows
+                .get(&(i, w.plan.playbook.as_str()))
+                .and_then(|at| at.range(w.received_ms.saturating_add(1)..).next().copied());
+            returns.extend(
+                eng.returns_of(i)
+                    .into_iter()
+                    .filter(|t| *t > w.received_ms && next.is_none_or(|n| *t < n)),
+            );
+        }
+        returns.sort_unstable();
+        returns.dedup();
+        let mut marks: Vec<&Mark> = g.ids.iter().flat_map(|id| eng.mark_history(id)).collect();
+        marks.sort_by_key(|m| m.at_ms);
+        let mut by: BTreeMap<Option<i64>, Vec<&Mark>> = BTreeMap::new();
+        for m in marks {
+            let of = match m.of_return_ms {
+                Some(0) => None,
+                Some(t) => Some(t),
+                None => returns.iter().rev().find(|t| **t <= m.at_ms).copied(),
+            };
+            by.entry(of).or_default().push(m);
+        }
+        let marked = by.keys().next_back().copied();
+        let now = returns.last().copied().max(marked.flatten());
+        let mut list: Vec<Occurrence<'a>> = by
+            .into_iter()
+            .map(|(since, ms)| Occurrence {
+                since,
+                mark: counting(&ms),
+            })
+            .collect();
+        let mut back = 0;
+        if marked != Some(now) {
+            list.push(Occurrence {
+                since: now,
+                mark: None,
+            });
+            if let Some(last) = marked {
+                let n = returns.iter().filter(|t| Some(**t) > last).count();
+                back = u32::try_from(n).unwrap_or(u32::MAX);
+            }
+        }
+        out.insert(w.plan.id.as_str(), Occurrences { list, back });
+    }
+    out
+}
+
+/// Does `m`, stored under an id of `inc`, speak of the occurrence `inc` is
+/// in now? A mark stored before occurrences were named does, unless a return
+/// was recorded after it was made.
+fn of_this_occurrence(m: &Mark, inc: &IncidentRecord) -> bool {
+    match m.occurrence {
+        Some(n) => n == inc.occurrence(),
+        None => inc.returned_ms.last().is_none_or(|t| m.at_ms >= *t),
+    }
+}
+
+/// The id the `missed` mark of the current occurrence of `inc` is stored
+/// under: the one that already has it (a `miss-` record, or the incident id
+/// a Portal mark used), else a new record's.
+fn occurrence_record(eng: &Engine, ns: &str, inc: &IncidentRecord) -> String {
+    // the first occurrence keeps the id records had before (the open time)
+    let first = hash::id(
+        MISS_PREFIX,
+        &[ns, "incident", &inc.id, &inc.opened_ms.to_string()],
+    );
+    let new = if inc.reopens == 0 {
+        first.clone()
+    } else {
+        hash::id(
+            MISS_PREFIX,
+            &[ns, "incident", &inc.id, "return", &inc.reopens.to_string()],
+        )
+    };
+    [new.as_str(), first.as_str(), inc.id.as_str()]
+        .into_iter()
+        .find(|id| {
+            eng.marks()
+                .get(*id)
+                .is_some_and(|m| of_this_occurrence(m, inc))
+        })
+        .map_or_else(|| new.clone(), str::to_string)
+}
+
+/// The record of the occurrence `n` of `inc`: the current one's, else the
+/// stored one that names it. None: that occurrence was not marked in its time.
+fn record_of(eng: &Engine, ns: &str, inc: &IncidentRecord, n: u32) -> Option<String> {
+    if n == inc.occurrence() {
+        return Some(occurrence_record(eng, ns, inc));
+    }
+    eng.marks()
+        .values()
+        .find(|m| m.incident.as_deref() == Some(inc.id.as_str()) && m.occurrence == Some(n))
+        .map(|m| m.target.clone())
+}
+
+/// Which occurrence a mark of one row or incident is to be of.
+#[derive(Clone, Copy)]
+enum Named {
+    /// The one it is in now.
+    Current,
+    /// What a page sent with the mark.
+    Page(Option<i64>),
+}
+
+/// The `missed` mark of the current occurrence of `inc`, without its writer.
+fn occurrence_mark(
+    ns: &str,
+    target: String,
+    inc: &IncidentRecord,
+    note: &str,
+    now_ms: i64,
+) -> Mark {
+    Mark {
+        ns: ns.to_string(),
+        target,
+        verdict: Verdict::Missed,
+        by: String::new(),
+        at_ms: now_ms,
+        note: note.to_string(),
+        who: Who::Agent,
+        door: None,
+        session: None,
+        device: inc.devices.first().cloned(),
+        event_ms: Some(inc.last_ms),
+        playbook: inc.playbooks.first().cloned(),
+        template: Some(inc.fingerprint.clone()),
+        incident: Some(inc.id.clone()),
+        occurrence: Some(inc.occurrence()),
+        of_return_ms: None,
+    }
 }
 
 // ------------------------------------------------------------------ counts
@@ -228,6 +456,8 @@ struct Row {
     /// the same, of which an agent marked
     ag: [u64; 4],
     unscored: u64,
+    /// Of `unscored`: rows scored before, whose problem came back (FT-1402).
+    returned: u64,
 }
 
 fn four(a: &[u64; 4]) -> Value {
@@ -256,9 +486,18 @@ impl Row {
     }
 
     fn json(&self) -> Value {
-        json!({"would_haves": self.would_haves, "agreed": self.n[0], "wrong": self.n[1],
-               "noise": self.n[2], "missed": self.n[3], "unscored": self.unscored,
-               "scored": self.scored(), "by_agent": four(&self.ag)})
+        let mut v = json!({"would_haves": self.would_haves, "agreed": self.n[0],
+               "wrong": self.n[1], "noise": self.n[2], "missed": self.n[3],
+               "unscored": self.unscored, "scored": self.scored(), "by_agent": four(&self.ag)});
+        self.say_returned(&mut v);
+        v
+    }
+
+    /// Only when there are any.
+    fn say_returned(&self, v: &mut Value) {
+        if self.returned > 0 {
+            v["returned_since_score"] = json!(self.returned);
+        }
     }
 }
 
@@ -378,28 +617,52 @@ fn compute(day: &DayFn, eng: &Engine) -> Computed {
         free_misses: 0,
     };
     let mut known: HashSet<&str> = HashSet::new();
+    let occ = occurrences(eng, &gs);
     for g in &gs {
         let w = g.head;
         known.extend(g.ids.iter().copied());
-        let v = verdict_of(eng, g);
-        c.by_day.entry(day(w.plan.at_ms)).or_default().add(v);
-        c.by_pb.entry(w.plan.playbook.clone()).or_default().add(v);
-        c.total.add(v);
-        let p = c
-            .proof
-            .entry((w.plan.playbook.clone(), w.plan.device.clone()))
-            .or_default();
-        match v.map(|m| (m.verdict, m.who)) {
-            Some((Verdict::Agreed, who)) => {
-                let t = w.plan.at_ms;
-                match who {
-                    Who::Flynn => p.flynn.add(t, day(t)),
-                    Who::Agent => p.agents.add(t, day(t)),
-                }
+        let Some(of) = occ.get(w.plan.id.as_str()) else {
+            continue;
+        };
+        // a row is one right towards the proof, however often it came back;
+        // every wrong counts (FT-1402)
+        let (mut flynn_right, mut agent_right) = (false, false);
+        for o in of.all() {
+            // a later occurrence counts when it came back
+            let t = o.since.unwrap_or(w.plan.at_ms);
+            let returned = u64::from(o.mark.is_none() && of.back > 0);
+            for row in [
+                c.by_day.entry(day(t)).or_default(),
+                c.by_pb.entry(w.plan.playbook.clone()).or_default(),
+                &mut c.total,
+            ] {
+                row.add(o.mark);
+                row.returned += returned;
             }
-            Some((Verdict::Wrong, _)) => p.wrong += 1,
-            Some((Verdict::Noise, _)) => p.noise += 1,
-            _ => {}
+            let p = c
+                .proof
+                .entry((w.plan.playbook.clone(), w.plan.device.clone()))
+                .or_default();
+            match o.mark.map(|m| (m.verdict, m.who)) {
+                Some((Verdict::Agreed, Who::Flynn)) => flynn_right = true,
+                Some((Verdict::Agreed, Who::Agent)) => agent_right = true,
+                Some((Verdict::Wrong, _)) => p.wrong += 1,
+                Some((Verdict::Noise, _)) => p.noise += 1,
+                _ => {}
+            }
+        }
+        if flynn_right || agent_right {
+            let p = c
+                .proof
+                .entry((w.plan.playbook.clone(), w.plan.device.clone()))
+                .or_default();
+            let t = w.plan.at_ms;
+            let side = if flynn_right {
+                &mut p.flynn
+            } else {
+                &mut p.agents
+            };
+            side.add(t, day(t));
         }
     }
     for m in marks.values() {
@@ -435,15 +698,21 @@ fn pairing_json(p: &Pairing) -> Value {
            "old_notes_left_out": p.notes_left_out})
 }
 
-/// The counted would-haves of today, and how many of all have no mark.
+/// The counted would-haves of today, and how many of all are to score: the
+/// occurrence they are in has no mark. The scorecard's `unscored` is the
+/// same number.
 pub(crate) fn counts(eng: &Engine, today: &str, day: &DayFn) -> (u64, u64) {
     let (gs, _) = groups(eng);
     let (mut today_n, mut unscored) = (0u64, 0u64);
+    let occ = occurrences(eng, &gs);
     for g in &gs {
         if day(g.head.plan.at_ms) == today {
             today_n += 1;
         }
-        if verdict_of(eng, g).is_none() {
+        if occ
+            .get(g.head.plan.id.as_str())
+            .is_some_and(|o| o.current().is_none())
+        {
             unscored += 1;
         }
     }
@@ -562,9 +831,11 @@ impl Kora {
         };
         let c = compute(&self.day, eng);
         let line = |r: &Row| {
-            json!({"scored": r.scored(), "right": r.n[0], "wrong": r.n[1], "noise": r.n[2],
-                   "missed": r.n[3], "unscored": r.unscored,
-                   "scored_by_agent": r.ag.iter().sum::<u64>()})
+            let mut v = json!({"scored": r.scored(), "right": r.n[0], "wrong": r.n[1],
+                   "noise": r.n[2], "missed": r.n[3], "unscored": r.unscored,
+                   "scored_by_agent": r.ag.iter().sum::<u64>()});
+            r.say_returned(&mut v);
+            v
         };
         let by_playbook: Vec<Value> = busiest(&c.by_pb)
             .iter()
@@ -609,6 +880,24 @@ impl Kora {
         self.mark_as(ns, target, verdict, note, by, Who::Flynn, None, now_ms)
     }
 
+    /// [`Kora::mark`] from a page, which names the occurrence it showed
+    /// (FT-1402). One that names none is refused for a row that came back and
+    /// is not scored since: it may have been loaded before that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_shown(
+        &self,
+        ns: &str,
+        target: &str,
+        verdict: Verdict,
+        note: &str,
+        by: &str,
+        occurrence: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Mark, String> {
+        let at = Named::Page(occurrence);
+        self.mark_at(ns, target, verdict, note, by, Who::Flynn, None, at, now_ms)
+    }
+
     /// [`Kora::mark`] with who made it and the door it came through. A mark
     /// on a suggestion is stored on the Kora copy of the event.
     #[allow(clippy::too_many_arguments)]
@@ -621,6 +910,23 @@ impl Kora {
         by: &str,
         who: Who,
         door: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Mark, String> {
+        let at = Named::Current;
+        self.mark_at(ns, target, verdict, note, by, who, door, at, now_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_at(
+        &self,
+        ns: &str,
+        target: &str,
+        verdict: Verdict,
+        note: &str,
+        by: &str,
+        who: Who,
+        door: Option<&str>,
+        at: Named,
         now_ms: i64,
     ) -> Result<Mark, String> {
         let target = target.trim();
@@ -652,6 +958,9 @@ impl Kora {
             event_ms: None,
             playbook: None,
             template: None,
+            incident: None,
+            occurrence: None,
+            of_return_ms: None,
         };
         if target.starts_with(MISS_PREFIX) {
             let old = eng
@@ -666,6 +975,8 @@ impl Kora {
             m.event_ms = old.event_ms;
             m.playbook = old.playbook.clone();
             m.template = old.template.clone();
+            m.incident = old.incident.clone();
+            m.occurrence = old.occurrence;
         } else {
             // a device's copy counted on a row is not listed: a mark on it
             // would be seen nowhere
@@ -681,13 +992,31 @@ impl Kora {
                     "{target} is a device's copy counted on another row: mark that row{row}"
                 ));
             }
-            let head = groups(eng)
-                .0
-                .iter()
-                .find(|g| g.ids.contains(&target))
+            let gs = groups(eng).0;
+            let row = gs.iter().find(|g| g.ids.contains(&target));
+            // a mark on a row is of the occurrence it names, else of the one
+            // the row is in now
+            let occ = occurrences(eng, &gs);
+            if let Some(of) = row.and_then(|g| occ.get(g.head.plan.id.as_str())) {
+                let now = of.since().unwrap_or(0);
+                m.of_return_ms = Some(match at {
+                    Named::Page(Some(v)) if of.at(v).is_some() => v,
+                    Named::Page(Some(v)) => {
+                        return Err(format!("{target} has no occurrence {v}: reload"));
+                    }
+                    Named::Page(None) if now != 0 && of.current().is_none() => {
+                        return Err(format!(
+                            "this came back, reload: {target} has a return that is not scored, and the mark does not say which occurrence it is of"
+                        ));
+                    }
+                    Named::Page(None) | Named::Current => now,
+                });
+            }
+            let head = row
                 .map(|g| g.head.plan.id.clone())
                 .or_else(|| eng.would_have(target).map(|w| w.plan.id.clone()));
-            let known_inc = eng.incident(target).is_some();
+            let inc = eng.incident(target);
+            let known_inc = inc.is_some();
             match verdict {
                 Verdict::Missed if !known_inc && head.is_none() => {
                     return Err(format!("no incident or would-have {target} in {ns}"));
@@ -699,6 +1028,39 @@ impl Kora {
             }
             if let Some(h) = head {
                 m.target = h;
+            } else if let Some(inc) = inc.filter(|_| verdict == Verdict::Missed) {
+                // a miss on an incident is of the occurrence it names, else
+                // of the one it is in now; a first one is stored under the
+                // incident's own id, as before
+                let n = match at {
+                    Named::Page(Some(v)) => u32::try_from(v).unwrap_or(0),
+                    _ => inc.occurrence(),
+                };
+                let id = record_of(eng, ns, inc, n)
+                    .ok_or_else(|| format!("no record of occurrence {n} of {target}: reload"))?;
+                let old = eng.marks().get(&id);
+                let stored =
+                    old.is_some_and(|o| n != inc.occurrence() || of_this_occurrence(o, inc));
+                m.incident = Some(inc.id.clone());
+                m.occurrence = Some(n);
+                if n != inc.occurrence() {
+                    if let Some(old) = old {
+                        m.device = old.device.clone();
+                        m.event_ms = old.event_ms;
+                        m.playbook = old.playbook.clone();
+                        m.template = old.template.clone();
+                    }
+                    m.target = id;
+                } else if stored || inc.reopens > 0 {
+                    m.target = id;
+                    if m.is_miss_record() {
+                        let of = occurrence_mark(ns, String::new(), inc, "", now_ms);
+                        m.device = of.device;
+                        m.event_ms = of.event_ms;
+                        m.playbook = of.playbook;
+                        m.template = of.template;
+                    }
+                }
             }
         }
         eng.add_mark(m.clone())?;
@@ -706,7 +1068,107 @@ impl Kora {
     }
 }
 
+/// One occurrence as `plan` shows it: the one `inc` is in, whether it is
+/// marked, and the earlier ones that have a record.
+fn occurrence_json(eng: &Engine, inc: &IncidentRecord, record: &str) -> Value {
+    let marked = eng
+        .marks()
+        .get(record)
+        .filter(|m| of_this_occurrence(m, inc));
+    let mut earlier: Vec<(u32, &Mark)> = eng
+        .marks()
+        .values()
+        .filter(|m| m.incident.as_deref() == Some(inc.id.as_str()))
+        .filter_map(|m| Some((m.occurrence?, m)))
+        .filter(|(n, _)| *n != inc.occurrence())
+        .collect();
+    earlier.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    let earlier: Vec<Value> = earlier
+        .iter()
+        .take(crate::model::MAX_RETURNS)
+        .map(|(n, m)| {
+            json!({"occurrence": n, "record": m.target, "verdict": m.verdict.as_str(),
+                   "who": m.who.as_str()})
+        })
+        .collect();
+    let mut v = json!({"incident": inc.id, "record": record, "occurrence": inc.occurrence(),
+        "opened": utc_time(inc.opened_ms), "last": utc_time(inc.last_ms),
+        "open": inc.is_open(), "already_marked": marked.map(|m| m.verdict.as_str()),
+        "recorded_earlier": earlier});
+    // not known for a return from before the times were kept
+    if let Some(t) = inc.returned_ms.last() {
+        v["came_back"] = json!(utc_time(*t));
+    }
+    v
+}
+
 // -------------------------------------------------- MCP: plan, then apply
+
+/// How many of the marks just stored count: all but those on an occurrence,
+/// or a record, that Flynn has marked.
+fn counted_of(eng: &Engine, stored: &[Mark]) -> u64 {
+    let (gs, _) = groups(eng);
+    let occ = occurrences(eng, &gs);
+    let counts = |m: &&Mark| {
+        let row = gs
+            .iter()
+            .find(|g| g.ids.contains(&m.target.as_str()))
+            .and_then(|g| occ.get(g.head.plan.id.as_str()));
+        match row {
+            Some(o) => o
+                .all()
+                .iter()
+                .find(|o| o.value() == m.of_return_ms.unwrap_or(0))
+                .and_then(|o| o.mark)
+                .is_some_and(|x| x.who != Who::Flynn),
+            None => eng.marks().get(&m.target) == Some(*m),
+        }
+    };
+    stored.iter().filter(counts).count() as u64
+}
+
+/// The first id of `ops` whose row or incident is in another occurrence than
+/// when it was planned.
+fn came_back_since(g: &Inner, ops: &[Planned]) -> Option<String> {
+    for op in ops {
+        let Planned::Score {
+            ns,
+            targets,
+            misses,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let eng = if *ns == crate::model::LAB {
+            &g.lab
+        } else {
+            &g.real
+        };
+        let planned = misses
+            .iter()
+            .filter(|m| m.current)
+            .filter_map(|m| m.mark.incident.as_deref().zip(m.mark.occurrence));
+        for (id, planned) in planned {
+            // one that has only left memory has not come back
+            if eng.incident(id).is_some_and(|i| i.occurrence() > planned) {
+                return Some(id.to_string());
+            }
+        }
+        let (gs, _) = groups(eng);
+        let occ = occurrences(eng, &gs);
+        for t in targets.iter().filter(|t| t.current) {
+            let now = gs
+                .iter()
+                .find(|g| g.ids.contains(&t.id.as_str()))
+                .and_then(|g| occ.get(g.head.plan.id.as_str()));
+            if now.is_some_and(|o| Some(o.since().unwrap_or(0)) > t.of) {
+                return Some(t.id.clone());
+            }
+        }
+    }
+    None
+}
 
 /// Who is calling through the MCP: the agent name and the door come from
 /// the connection (the transport), never from the call's arguments.
@@ -736,17 +1198,32 @@ enum Planned {
         ns: &'static str,
         verdict: Verdict,
         note: String,
-        /// Would-have ids (the Kora copy) or `miss-` ids kept or withdrawn.
-        targets: Vec<String>,
-        /// `missed` on an incident: one record for the incident as it was
-        /// opened at that time. A problem that comes back is not covered
-        /// per occurrence yet: FT-1402.
-        misses: Vec<Mark>,
+        targets: Vec<Target>,
+        /// `missed` on an incident: one record for the occurrence it was in
+        /// when planned (FT-1402).
+        misses: Vec<Miss>,
     },
     Miss {
         ns: &'static str,
-        mark: Mark,
+        mark: Box<Mark>,
     },
+}
+
+/// One id a `kora_score` op writes a mark on.
+struct Target {
+    /// A would-have (the Kora copy) or a `miss-` record kept or withdrawn.
+    id: String,
+    /// For a would-have: the occurrence of its row the mark is of.
+    of: Option<i64>,
+    /// It is the one the row was in when planned, not one that was named.
+    current: bool,
+}
+
+/// One miss record a `kora_score` op writes.
+struct Miss {
+    mark: Mark,
+    /// Of the occurrence the incident was in when planned, not a named one.
+    current: bool,
 }
 
 struct PlanRec {
@@ -775,8 +1252,12 @@ impl Planned {
                 ..
             } => targets
                 .iter()
-                .map(|t| line(t, *verdict, note))
-                .chain(misses.iter().map(|m| line(&m.target, m.verdict, &m.note)))
+                .map(|t| line(&t.id, *verdict, note))
+                .chain(
+                    misses
+                        .iter()
+                        .map(|m| line(&m.mark.target, m.mark.verdict, &m.mark.note)),
+                )
                 .collect(),
             Planned::Miss { mark, .. } => vec![line(&mark.target, mark.verdict, &mark.note)],
         }
@@ -789,8 +1270,8 @@ impl Planned {
                 targets, misses, ..
             } => targets
                 .iter()
-                .map(String::as_str)
-                .chain(misses.iter().map(|m| m.target.as_str()))
+                .map(|t| t.id.as_str())
+                .chain(misses.iter().map(|m| m.mark.target.as_str()))
                 .collect(),
             Planned::Miss { mark, .. } => vec![mark.target.as_str()],
         }
@@ -1131,7 +1612,16 @@ impl Kora {
     ) -> Result<(Planned, Value), Refusal> {
         only(
             o,
-            &["op", "ns", "target", "targets", "where", "verdict", "note"],
+            &[
+                "op",
+                "ns",
+                "target",
+                "targets",
+                "where",
+                "occurrence",
+                "verdict",
+                "note",
+            ],
         )?;
         let ns = ns_of(o)?;
         let verdict = match o.get("verdict").and_then(Value::as_str) {
@@ -1159,8 +1649,25 @@ impl Kora {
         if picked != 1 {
             return Err(bad("send exactly one of target, targets or where"));
         }
-        let mut rows: Vec<&Group<'_>> = Vec::new();
-        let mut incident_targets: Vec<String> = Vec::new();
+        if o.contains_key("occurrence") && !o.contains_key("target") {
+            return Err(bad(
+                "occurrence goes with target; in targets give {id, occurrence}",
+            ));
+        }
+        let occ = occurrences(eng, &gs);
+        let current = |g: &Group<'_>| {
+            occ.get(g.head.plan.id.as_str())
+                .and_then(Occurrences::current)
+        };
+        let since = |g: &Group<'_>| {
+            occ.get(g.head.plan.id.as_str())
+                .and_then(Occurrences::since)
+                .unwrap_or(0)
+        };
+        // each row with the occurrence it is marked for, and whether that is
+        // the current one by default
+        let mut rows: Vec<(&Group<'_>, i64, bool)> = Vec::new();
+        let mut incident_targets: Vec<(String, Option<i64>)> = Vec::new();
         if let Some(w) = o.get("where") {
             let w = w
                 .as_object()
@@ -1192,31 +1699,64 @@ impl Kora {
                 if pb.as_deref().is_some_and(|x| x != p.playbook)
                     || dev.as_deref().is_some_and(|x| x != p.device)
                     || day.as_deref().is_some_and(|x| x != (self.day)(p.at_ms))
-                    || (!all && verdict_of(eng, grp).is_some())
+                    || (!all && current(grp).is_some())
                 {
                     continue;
                 }
-                rows.push(grp);
+                rows.push((grp, since(grp), true));
             }
         } else {
-            let ids: Vec<&str> = match (o.get("target"), o.get("targets")) {
-                (Some(t), None) => vec![t.as_str().ok_or_else(|| bad("target is an id"))?],
+            let named = |v: Option<&Value>| match v {
+                None => Ok(None),
+                Some(v) => v
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .map(Some)
+                    .ok_or_else(|| bad("occurrence is the number the row or the plan shows")),
+            };
+            let ids: Vec<(&str, Option<i64>)> = match (o.get("target"), o.get("targets")) {
+                (Some(t), None) => vec![(
+                    t.as_str().ok_or_else(|| bad("target is an id"))?,
+                    named(o.get("occurrence"))?,
+                )],
                 (None, Some(ts)) => {
                     let a = ts
                         .as_array()
                         .filter(|a| !a.is_empty() && a.len() <= 200)
                         .ok_or_else(|| bad("targets is a list of 1 to 200 ids"))?;
                     a.iter()
-                        .map(|t| t.as_str().ok_or_else(|| bad("targets are ids")))
-                        .collect::<Result<_, _>>()?
+                        .map(|t| match t.as_object() {
+                            Some(t) => {
+                                only(t, &["id", "occurrence"])?;
+                                let id = t.get("id").and_then(Value::as_str);
+                                Ok((
+                                    id.ok_or_else(|| bad("targets are ids"))?,
+                                    named(t.get("occurrence"))?,
+                                ))
+                            }
+                            None => Ok((t.as_str().ok_or_else(|| bad("targets are ids"))?, None)),
+                        })
+                        .collect::<Result<_, Refusal>>()?
                 }
                 _ => return Err(bad("send exactly one of target, targets or where")),
             };
-            for id in ids {
+            for (id, named) in ids {
                 let id = id.trim();
                 if let Some(grp) = gs.iter().find(|x| x.ids.contains(&id)) {
-                    if !rows.iter().any(|r| std::ptr::eq(*r, grp)) {
-                        rows.push(grp);
+                    let of = named.unwrap_or_else(|| since(grp));
+                    if named.is_some()
+                        && occ
+                            .get(grp.head.plan.id.as_str())
+                            .and_then(|o| o.at(of))
+                            .is_none()
+                    {
+                        return Err(Refusal {
+                            code: "not_found",
+                            message: format!("{id:.64} has no occurrence {of}"),
+                        });
+                    }
+                    if !rows.iter().any(|r| std::ptr::eq(r.0, grp) && r.1 == of) {
+                        rows.push((grp, of, named.is_none()));
                     }
                 } else if (verdict == Verdict::Missed && eng.incident(id).is_some())
                     || (id.starts_with(MISS_PREFIX)
@@ -1225,8 +1765,9 @@ impl Kora {
                 {
                     // an incident, or a missed record kept (missed) or
                     // withdrawn (noise)
-                    if !incident_targets.iter().any(|t| t == id) {
-                        incident_targets.push(id.to_string());
+                    let one = (id.to_string(), named);
+                    if !incident_targets.contains(&one) {
+                        incident_targets.push(one);
                     }
                 } else {
                     return Err(Refusal {
@@ -1274,13 +1815,20 @@ impl Kora {
         let (mut flynn_won, mut replaces_own, mut other_agents, mut copies) =
             (0u64, 0u64, 0u64, 0u64);
         let mut other_wrongs_stand = 0u64;
-        for grp in &rows {
+        let came_back = rows
+            .iter()
+            .filter(|(g, _, current)| {
+                *current && occ.get(g.head.plan.id.as_str()).is_some_and(|o| o.back > 0)
+            })
+            .count();
+        for (grp, of, _) in &rows {
             let p = &grp.head.plan;
             count_into(&mut by_pb, &p.playbook);
             count_into(&mut by_dev, &p.device);
             count_into(&mut by_day, &(self.day)(p.at_ms));
             copies += grp.ids.len() as u64 - 1;
-            match verdict_of(eng, grp) {
+            let marked = occ.get(p.id.as_str()).and_then(|o| o.at(*of));
+            match marked.flatten() {
                 Some(m) if m.who == Who::Flynn => flynn_won += 1,
                 Some(m) if me(m) => replaces_own += 1,
                 Some(m) => {
@@ -1296,55 +1844,81 @@ impl Kora {
         let sample: Vec<Value> = rows
             .iter()
             .take(5)
-            .map(|grp| {
+            .map(|(grp, of, _)| {
                 let p = &grp.head.plan;
-                json!({"id": p.id, "device": p.device, "playbook": p.playbook,
-                       "time": utc_time(p.at_ms)})
+                let mut v = json!({"id": p.id, "device": p.device, "playbook": p.playbook,
+                       "time": utc_time(p.at_ms)});
+                if *of != 0 {
+                    v["occurrence"] = json!(of);
+                }
+                v
             })
             .collect();
-        let mut targets: Vec<String> = rows.iter().map(|grp| grp.head.plan.id.clone()).collect();
-        let mut misses: Vec<Mark> = Vec::new();
+        let mut targets: Vec<Target> = rows
+            .iter()
+            .map(|(grp, of, current)| Target {
+                id: grp.head.plan.id.clone(),
+                of: Some(*of),
+                current: *current,
+            })
+            .collect();
+        let mut misses: Vec<Miss> = Vec::new();
         let mut occurrences: Vec<Value> = Vec::new();
-        for t in &incident_targets {
+        for (t, named) in &incident_targets {
             match eng.incident(t) {
                 Some(inc) if !t.starts_with(MISS_PREFIX) => {
-                    let id = hash::id(
-                        MISS_PREFIX,
-                        &[ns, "incident", t, &inc.opened_ms.to_string()],
-                    );
-                    occurrences.push(json!({"incident": t, "record": id,
-                        "opened": utc_time(inc.opened_ms)}));
-                    misses.push(Mark {
-                        ns: ns.to_string(),
-                        target: id,
-                        verdict: Verdict::Missed,
-                        by: String::new(),
-                        at_ms: now_ms,
-                        note: note.clone(),
-                        who: Who::Agent,
-                        door: None,
-                        session: None,
-                        device: inc.devices.first().cloned(),
-                        event_ms: Some(inc.last_ms),
-                        playbook: inc.playbooks.first().cloned(),
-                        template: Some(inc.fingerprint.clone()),
+                    let n =
+                        named.map_or_else(|| inc.occurrence(), |v| u32::try_from(v).unwrap_or(0));
+                    let id = record_of(eng, ns, inc, n)
+                        .filter(|_| n >= 1)
+                        .ok_or_else(|| Refusal {
+                            code: "not_found",
+                            message: format!(
+                                "no record of occurrence {n} of {t:.64}: it was not marked in its time"
+                            ),
+                        })?;
+                    let mut mark = occurrence_mark(ns, id.clone(), inc, &note, now_ms);
+                    if n == inc.occurrence() {
+                        occurrences.push(occurrence_json(eng, inc, &id));
+                    } else {
+                        // an earlier one keeps what its record says
+                        let old = eng.marks().get(&id);
+                        mark.device = old.and_then(|m| m.device.clone());
+                        mark.event_ms = old.and_then(|m| m.event_ms);
+                        mark.playbook = old.and_then(|m| m.playbook.clone());
+                        mark.template = old.and_then(|m| m.template.clone());
+                        mark.occurrence = Some(n);
+                        occurrences
+                            .push(json!({"incident": inc.id, "record": id, "occurrence": n}));
+                    }
+                    misses.push(Miss {
+                        mark,
+                        current: named.is_none(),
                     });
                 }
-                _ => targets.push(t.clone()),
+                _ if named.is_some() => {
+                    return Err(bad("a missed record is one occurrence: send no occurrence"));
+                }
+                _ => targets.push(Target {
+                    id: t.clone(),
+                    of: None,
+                    current: false,
+                }),
             }
         }
         let preview = json!({
             "op": "kora_score", "ns": ns, "verdict": verdict.as_str(), "rows": n,
             "incident_rows": incident_targets.len(),
             "occurrences": occurrences,
-            "occurrence_note": "the record names the incident as opened at that time; it says nothing about later returns of the problem",
+            "occurrence_note": "a record is for one occurrence of the incident, the one it is in now (1 when it opened, one more per return); a later return is not covered and is scored again. recorded_earlier lists the earlier ones that have a record: send its occurrence to correct one. One that was not marked in its time cannot be marked now; a mark stored before occurrences were named is not listed",
+            "rows_back_since_scored": came_back,
             "device_copies_covered": copies,
             "by_playbook": by_pb, "by_device": by_dev, "by_day": by_day,
             "flynn_already_marked": flynn_won,
             "replaces_your_earlier_mark": replaces_own,
             "other_agents_marks_on_these_rows": other_agents,
             "other_agents_wrongs_that_stay": other_wrongs_stand,
-            "history_note": "your mark is added to the history; Flynn's mark wins over yours, and another agent's wrong stays counted until Flynn or that agent in its own session corrects it",
+            "history_note": "your mark is added to the history; Flynn's mark of the same occurrence wins over yours, and another agent's wrong stays counted until Flynn or that agent in its own session corrects it",
             "sample": sample,
             "planned_at": utc_time(now_ms),
         });
@@ -1461,6 +2035,9 @@ impl Kora {
             event_ms: Some(event_ms),
             playbook: playbook.clone(),
             template: template.clone(),
+            incident: old.and_then(|m| m.incident.clone()),
+            occurrence: old.and_then(|m| m.occurrence),
+            of_return_ms: None,
         };
         let preview = json!({
             "op": "kora_miss", "ns": ns, "id": id, "rows": 1,
@@ -1469,6 +2046,7 @@ impl Kora {
             "correction": old.is_some(),
             "already_recorded": already,
         });
+        let mark = Box::new(mark);
         Ok((Planned::Miss { ns, mark }, preview))
     }
 
@@ -1602,6 +2180,18 @@ impl Kora {
             day_marks += a;
             day_misses += b;
         }
+        // what was planned must still be the occurrence that is marked: a
+        // return in between is not covered unseen (FT-1402)
+        if let Some(what) = came_back_since(&g, &rec.ops) {
+            drop(g);
+            give_up(0);
+            return Err(Refusal {
+                code: "conflict",
+                message: format!(
+                    "{what:.64} came back since the plan, plan again. Nothing was written"
+                ),
+            });
+        }
         let mut new_misses = 0u64;
         let mut new_marks = 0u64;
         for op in &rec.ops {
@@ -1652,10 +2242,22 @@ impl Kora {
                         *ns,
                         misses
                             .iter()
-                            .cloned()
+                            .map(|m| m.mark.clone())
+                            // the record is looked up again: Flynn may have
+                            // marked this occurrence since the plan
+                            .map(|mut m| {
+                                if let Some(inc) =
+                                    m.incident.as_deref().and_then(|i| eng.incident(i))
+                                    && let Some(n) = m.occurrence
+                                    && let Some(id) = record_of(eng, ns, inc, n)
+                                {
+                                    m.target = id;
+                                }
+                                m
+                            })
                             .chain(targets.iter().map(|t| Mark {
                                 ns: (*ns).to_string(),
-                                target: t.clone(),
+                                target: t.id.clone(),
                                 verdict: *verdict,
                                 by: String::new(),
                                 at_ms: now_ms,
@@ -1667,10 +2269,13 @@ impl Kora {
                                 event_ms: None,
                                 playbook: None,
                                 template: None,
+                                incident: None,
+                                occurrence: None,
+                                of_return_ms: t.of,
                             }))
                             .collect(),
                     ),
-                    Planned::Miss { ns, mark } => (*ns, vec![mark.clone()]),
+                    Planned::Miss { ns, mark } => (*ns, vec![(**mark).clone()]),
                 };
                 if op_ns != ns {
                     continue;
@@ -1691,6 +2296,8 @@ impl Kora {
                         m.event_ms = old.event_ms;
                         m.playbook = old.playbook.clone();
                         m.template = old.template.clone();
+                        m.incident = old.incident.clone();
+                        m.occurrence = old.occurrence;
                     }
                     // the row must still be there (it can age out of memory)
                     if !is_miss
@@ -1726,10 +2333,7 @@ impl Kora {
                 });
             }
             written += n_batch;
-            counted += copy
-                .iter()
-                .filter(|m| eng.marks().get(&m.target) == Some(*m))
-                .count() as u64;
+            counted += counted_of(eng, &copy);
         }
         drop(g);
         let res = json!({
@@ -1737,7 +2341,7 @@ impl Kora {
             "kept_as_history_only": written - counted,
             "missed_records": misses, "skipped_gone": skipped,
             "marked_as": {"who": "agent", "by": by, "door": door, "session": session},
-            "note": "history_only: Flynn's mark on that row wins, yours stays in the history",
+            "note": "history_only: Flynn's mark on that occurrence wins, yours stays in the history",
             "audit": {"agent": by, "session": session, "door": door,
                 "plan": plan_id, "plan_digest": rec.digest, "rows": rec.rows,
                 "marked": written, "verdicts": verdicts},

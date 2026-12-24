@@ -66,6 +66,11 @@ pub struct IncidentRecord {
     /// problem reopens its old incident instead of making a new one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reopens: u32,
+    /// When it came back, oldest first, the newest [`MAX_RETURNS`]
+    /// (FT-1402), by this server's clock. A return from before this list
+    /// was kept is counted in `reopens` and has no time here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned_ms: Vec<i64>,
     /// Condition incidents only: how long it has gone without the daily
     /// reminder while its device was reporting.
     #[serde(default, skip_serializing_if = "Unheard::is_new")]
@@ -91,9 +96,25 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// Most return times kept for one incident.
+pub const MAX_RETURNS: usize = 20;
+
 impl IncidentRecord {
     pub fn is_open(&self) -> bool {
         self.closed_ms.is_none()
+    }
+
+    /// It was closed and is back: one more occurrence.
+    pub fn came_back(&mut self, now_ms: i64) {
+        self.reopens = self.reopens.saturating_add(1);
+        self.returned_ms.push(now_ms);
+        let over = self.returned_ms.len().saturating_sub(MAX_RETURNS);
+        self.returned_ms.drain(..over);
+    }
+
+    /// Which occurrence it is in: 1 when it opened, one more per return.
+    pub fn occurrence(&self) -> u32 {
+        self.reopens.saturating_add(1)
     }
 }
 
@@ -250,6 +271,18 @@ pub struct Mark {
     /// an incident's problem: the template (fingerprint) it was about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// A `missed` record of an incident (FT-1402): the incident, and which
+    /// occurrence of it ([`IncidentRecord::occurrence`]). Marks stored
+    /// before say neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u32>,
+    /// A mark on a suggestion's row (FT-1402): which occurrence of the row,
+    /// named by the return that started it, 0 for the first. None is what
+    /// marks stored before say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_return_ms: Option<i64>,
 }
 
 impl Mark {

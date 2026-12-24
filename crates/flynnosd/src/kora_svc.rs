@@ -442,10 +442,13 @@ impl flynnos_portal_api::KoraSource for PortalKora {
         verdict: &str,
         note: &str,
         by: &str,
+        occurrence: Option<i64>,
     ) -> Result<Value, String> {
         let v = kora::model::Verdict::parse(verdict)
             .ok_or("verdict is agreed, missed, wrong or noise")?;
-        let m = self.0.mark(ns, target, v, note, by, now_ms())?;
+        let m = self
+            .0
+            .mark_shown(ns, target, v, note, by, occurrence, now_ms())?;
         serde_json::to_value(m).map_err(|e| e.to_string())
     }
 }

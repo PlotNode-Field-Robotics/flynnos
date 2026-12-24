@@ -291,11 +291,273 @@ fn a_refusal_is_said_at_once_even_during_an_outage() {
 
 #[test]
 fn a_long_retry_after_is_not_taken_for_a_sleep() {
+    // past 720 s the quarter on top is longer than the gap allowed
+    for asked in [300_000, 1_000_000, 3_600_000] {
+        let mut log = PushLog::default();
+        let apart = asked + asked / 4;
+        let lines: Vec<String> = (0..4)
+            .filter_map(|i| log.failed_away(1_000 + i * apart, "x", asked))
+            .collect();
+        assert!(!lines.is_empty(), "{asked}");
+    }
+}
+
+#[test]
+fn a_clock_set_back_leaves_nothing_counted() {
+    // flapping, then the clock is set back an hour
     let mut log = PushLog::default();
+    let t = 10_000_000;
+    for i in 0..3 {
+        assert_eq!(log.failed_away(t + i * 60_000, "x", 0), None);
+        assert_eq!(log.delivered(t + i * 60_000 + 50_000), None);
+    }
+    // the same again after it: counted from nothing, so said as late as the
+    // first time would be, and no sooner or later
+    let t = t - 3_600_000;
     let lines: Vec<String> = (0..4)
-        .filter_map(|i| log.failed_away(1_000 + i * 300_000, "x", 300_000))
+        .filter_map(|i| {
+            let at = t + i * 60_000;
+            let line = log.failed_away(at, "x", 0);
+            assert_eq!(log.delivered(at + 50_000), None);
+            line
+        })
         .collect();
-    assert!(!lines.is_empty());
+    assert_eq!(lines.len(), 0, "{lines:?}");
+    let line = log.failed_away(t + 4 * 60_000, "x", 0).unwrap();
+    assert!(line.contains("200s of the last 600s"), "{line}");
+}
+
+#[test]
+fn a_still_refused_item_does_not_work_again() {
+    let mut log = PushLog::default();
+    assert!(
+        log.failed(1_000, "Kora answered HTTP 500 to a x item")
+            .is_some()
+    );
+    log.still_refused(2_000);
+    assert!(log.is_failing());
+    assert!(log.delivered(3_000).unwrap().contains("works again"));
+    // and a quiet outage that ends in a refusal is forgotten
+    assert_eq!(log.failed_away(10_000, "connection failed", 0), None);
+    log.still_refused(20_000);
+    assert!(!log.is_failing());
+}
+
+#[test]
+fn items_tried_on_their_own_can_leave_another_way() {
+    let (mut p, _) = pusher(vec![Ok((400, None))]);
+    let sp = spool_with(1);
+    assert!(!push::has_probe_items(&sp.lock().unwrap()));
+    assert!(matches!(
+        p.step(&sp, 1_000, &mut Vec::new()),
+        Step::Parked(_)
+    ));
+    assert!(push::has_probe_items(&sp.lock().unwrap()));
+    let seqs: Vec<u64> = sp.lock().unwrap().parked().map(|i| i.seq).collect();
+    sp.lock().unwrap().ack(&seqs).unwrap();
+    assert!(!push::has_probe_items(&sp.lock().unwrap()));
+}
+
+/// She took an item tried on its own and the answer was lost: it is tried
+/// again before another of its shape can get through and unpark it.
+#[test]
+fn a_lost_answer_is_asked_for_again_before_another_item() {
+    let (mut p, ids) = pusher(vec![
+        Ok((400, None)), // both
+        Ok((400, None)), // one, parked
+        Ok((400, None)), // the other, parked
+        Err("timed out"),
+        Ok((502, None)),
+        Ok((200, None)),
+        Ok((200, None)),
+    ]);
+    let sp = spool_with(2);
+    let mut now = 1_000_000;
+    for _ in 0..1000 {
+        if sp.lock().unwrap().depth() == 0 {
+            break;
+        }
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    let ids = ids.lock().unwrap();
+    assert!(ids.len() >= 7, "{ids:?}");
+    assert!(ids[3].starts_with("p-"), "{ids:?}");
+    assert_eq!(ids[4], ids[3], "{ids:?}");
+    assert_eq!(ids[5], ids[3], "{ids:?}");
+    assert_ne!(ids[6], ids[3], "{ids:?}");
+}
+
+/// Never answers a batch with the poisoned line in it; takes all else,
+/// unless everything is down.
+struct Poisoned {
+    down: Arc<Mutex<bool>>,
+    posts: Arc<Mutex<Vec<String>>>,
+}
+
+impl push::Transport for Poisoned {
+    fn post(
+        &self,
+        _path: &str,
+        body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        let text = String::from_utf8_lossy(body).into_owned();
+        self.posts.lock().unwrap().push(text.clone());
+        if *self.down.lock().unwrap() || text.contains("poisoned") {
+            return Err("timed out".into());
+        }
+        Ok(push::Response {
+            status: 200,
+            body: b"{}".to_vec(),
+            retry_after_s: None,
+        })
+    }
+}
+
+fn beat(seq: u64) -> kora_core::Heartbeat {
+    kora_core::Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: "DV-13".into(),
+        time_ms: 1000,
+        seq,
+        tentacle_version: tentacle::VERSION.into(),
+        interval_ms: 60_000,
+        uptime_s: 5,
+        spool_depth: 0,
+        spool_dropped: 0,
+        parked: 0,
+        held: 0,
+        collectors: Default::default(),
+        units: None,
+        state: None,
+    }
+}
+
+/// The same item, this time in the batches: as after a restart, when a
+/// success put it back into one.
+#[test]
+fn a_batch_that_never_gets_an_answer_is_split_down_to_its_item() {
+    let posts: Arc<Mutex<Vec<String>>> = Default::default();
+    let down = Arc::new(Mutex::new(true));
+    let mut p = push::Pusher::new(
+        Box::new(Poisoned {
+            down: down.clone(),
+            posts: posts.clone(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(3);
+    for line in ["poisoned", "after one", "after two"] {
+        let e = Event::new("DV-13", Source::Journal, 1, Severity::Info, line);
+        let v = serde_json::to_value(&e).unwrap();
+        sp.lock()
+            .unwrap()
+            .push(Kind::Event, Severity::Info, v)
+            .unwrap();
+    }
+    let mut now = 1_000_000;
+    let mut notes = Vec::new();
+    // an outage, however long, splits nothing
+    for n in 0..100 {
+        p.heartbeat(beat(n));
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    assert_eq!(sp.lock().unwrap().depth(), 6);
+    assert_eq!(sp.lock().unwrap().parked().count(), 0);
+    *down.lock().unwrap() = false;
+    for n in 0..2000 {
+        if n % 4 == 0 {
+            p.heartbeat(beat(100 + n));
+        }
+        p.step(&sp, now, &mut Vec::new());
+        notes.extend(p.take_notes());
+        now += 500;
+    }
+    let sp = sp.lock().unwrap();
+    let left: Vec<String> = sp
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.body.to_string())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("poisoned"), "{left:?}");
+    assert_eq!(sp.parked().count(), 1);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].contains("poisoned"), "{notes:?}");
+}
+
+#[test]
+fn an_item_that_never_gets_an_answer_does_not_hold_up_the_rest() {
+    let down = Arc::new(Mutex::new(true));
+    let posts: Arc<Mutex<Vec<String>>> = Default::default();
+    let mut p = push::Pusher::new(
+        Box::new(Poisoned {
+            down: down.clone(),
+            posts: posts.clone(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(2);
+    let other = |line: &str, source: Source| {
+        let e = Event::new("DV-13", source, 1, Severity::Info, line);
+        sp.lock()
+            .unwrap()
+            .push(
+                Kind::Event,
+                Severity::Info,
+                serde_json::to_value(&e).unwrap(),
+            )
+            .unwrap();
+    };
+    // the newest, so it is tried first
+    other("poisoned", Source::Journal);
+    let all: Vec<u64> = sp
+        .lock()
+        .unwrap()
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.seq)
+        .collect();
+    sp.lock().unwrap().set_parked(&all, true);
+    let mut now = 1_000_000;
+    // an outage, however long, does not use up its turns
+    for _ in 0..50 {
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    {
+        let posts = posts.lock().unwrap();
+        assert!(posts.len() > 10, "{}", posts.len());
+        assert!(posts.iter().all(|b| b.contains("poisoned")), "{posts:?}");
+    }
+    *down.lock().unwrap() = false;
+    for n in 0..1000 {
+        // other pushes get through meanwhile, between its tries
+        if n % 3 == 0 {
+            other("other traffic", Source::Kmsg);
+        }
+        p.step(&sp, now, &mut Vec::new());
+        now += 500;
+    }
+    let sp = sp.lock().unwrap();
+    let left: Vec<String> = sp
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.body.to_string())
+        .filter(|b| !b.contains("other traffic"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("poisoned"), "{left:?}");
+    assert_eq!(sp.parked().count(), 1);
 }
 
 #[test]

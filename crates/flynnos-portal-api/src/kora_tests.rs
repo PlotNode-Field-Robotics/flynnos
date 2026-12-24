@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 struct Fake {
     seen: Mutex<Vec<(String, BTreeMap<String, String>)>>,
     scores: Mutex<Vec<(String, String, String, String)>>,
+    occurrences: Mutex<Vec<Option<i64>>>,
 }
 
 impl KoraSource for Fake {
@@ -27,6 +28,7 @@ impl KoraSource for Fake {
         verdict: &str,
         _: &str,
         by: &str,
+        occurrence: Option<i64>,
     ) -> Result<Value, String> {
         if verdict == "maybe" {
             return Err("verdict is agreed, missed, wrong or noise".into());
@@ -35,6 +37,7 @@ impl KoraSource for Fake {
             .lock()
             .unwrap()
             .push((ns.into(), target.into(), verdict.into(), by.into()));
+        self.occurrences.lock().unwrap().push(occurrence);
         Ok(json!({"ok": true}))
     }
 }
@@ -125,6 +128,11 @@ async fn a_score_is_taken_by_post_only_and_the_writer_is_the_session() {
             "flynn (portal)".into()
         )
     );
+    // the occurrence the page showed reaches Kora
+    let body = json!({"target": "wh-1", "verdict": "wrong", "occurrence": 0});
+    let r = send(&app, post("/api/v1/kora/score", &body, Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(*fake.occurrences.lock().unwrap(), vec![None, Some(0)]);
     // a body cannot name the writer; bad shapes are 400
     let r = send(
         &app,

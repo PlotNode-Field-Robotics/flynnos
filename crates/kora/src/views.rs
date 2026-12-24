@@ -576,13 +576,17 @@ impl Kora {
         // `new_template` notes left out (FT-1363)
         let (groups, _) = crate::score::groups(eng);
         let mut matching: Vec<(Place, &crate::score::Group<'_>)> = Vec::new();
+        // each occurrence of a row is scored apart (FT-1402)
+        let occ = crate::score::occurrences(eng, &groups);
         for grp in &groups {
             let w = grp.head;
             // the row's place and event time as of the walk's first page
             let Some((place, at_ms)) = listing::place(grp, &by_id, as_of) else {
                 continue;
             };
-            let scored = crate::score::verdict_of(eng, grp).is_some();
+            let of = occ.get(w.plan.id.as_str());
+            let scored = of.is_some_and(crate::score::Occurrences::scored);
+            let unscored = of.is_none_or(|o| o.current().is_none());
             // a row that counts up is found by when it was last seen too
             let last = eng.seen_of(&w.plan.id).or(w.seen).map(|(_, l)| l);
             if q.device.as_deref().is_some_and(|d| d != w.plan.device)
@@ -592,7 +596,7 @@ impl Kora {
                 })
                 || q.since_ms
                     .is_some_and(|s| place.0.max(last.unwrap_or(0)) < s)
-                || (q.unscored && scored)
+                || (q.unscored && !unscored)
                 || (q.scored && !scored)
             {
                 continue;
@@ -607,7 +611,8 @@ impl Kora {
         let mut rows = Vec::new();
         for (place, grp) in left.by_ref().take(limit) {
             let w = grp.head;
-            let mut row = would_have_row(w, crate::score::verdict_of(eng, grp));
+            let of = occ.get(w.plan.id.as_str());
+            let mut row = would_have_row(w, of.and_then(crate::score::Occurrences::current));
             row["received_ms"] = json!(w.received_ms);
             // with its zone, so that `since` reads it back as this instant
             let secs = w.received_ms.div_euclid(1000).rem_euclid(60);
@@ -616,6 +621,39 @@ impl Kora {
                 utc_time(w.received_ms).replace(' ', "T")
             ));
             row["copies"] = json!(grp.ids.len());
+            if let Some(of) = of {
+                // what a mark sends to say which occurrence it was shown;
+                // left out for the first (0)
+                if let Some(since) = of.since() {
+                    row["occurrence"] = json!(since);
+                }
+                if of.back > 0 {
+                    row["returned_since_score"] = json!(of.back);
+                }
+                // the marks of the occurrences before this one
+                let marked: Vec<_> = of
+                    .all()
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .filter_map(|o| Some((o, o.mark?)))
+                    .collect();
+                let cut = marked.len().saturating_sub(crate::model::MAX_RETURNS);
+                if cut > 0 {
+                    row["earlier_scores_left_out"] = json!(cut);
+                }
+                let earlier: Vec<Value> = marked
+                    .into_iter()
+                    .take(crate::model::MAX_RETURNS)
+                    .map(|(o, m)| {
+                        json!({"occurrence": o.value(), "came_back": o.since.map(utc_time),
+                               "verdict": m.verdict.as_str(), "who": m.who.as_str(), "by": m.by})
+                    })
+                    .collect();
+                if !earlier.is_empty() {
+                    row["earlier_scores"] = json!(earlier);
+                }
+            }
             // FT-1436, FT-1864: the repeats of one problem count here
             row["seen_count"] = json!(w.plan.trigger.count);
             if let Some((count, last_ms)) = eng.seen_of(&w.plan.id).or(w.seen) {

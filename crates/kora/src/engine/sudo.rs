@@ -304,10 +304,11 @@ impl Engine {
                 ticket: None,
                 alerted_ms: None,
                 reopens: 0,
+                returned_ms: Vec::new(),
                 unheard: Default::default(),
             });
         if rec.closed_ms.take().is_some() {
-            rec.reopens = rec.reopens.saturating_add(1);
+            rec.came_back(now_ms);
         }
         rec.last_ms = rec.last_ms.max(e.time_ms);
         rec.count = rec.count.saturating_add(1);

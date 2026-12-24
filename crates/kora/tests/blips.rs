@@ -2129,14 +2129,53 @@ fn a_pikvm_unit_back_within_two_quiet_days_counts_up_and_later_is_new() {
     let query = format!("would-haves?playbook=kvmd_down&day={day}");
     let found = kora.mcp_view(&query, T0 + 31 * HOUR).unwrap();
     assert_eq!(found["total"], 2, "{found}");
-    // 49 quiet hours: a new row, unscored; the old one keeps its score
+    // 49 quiet hours: a new row, unscored; the old one keeps its score, as
+    // that of the time it was marked: its return at 30 hours is scored apart
+    // (FT-1402)
     kora.tick(T0 + 32 * HOUR, None);
     otg_restart(&kora, &k, 0, T0 + 79 * HOUR);
     let rows = listed(&kora, "kvmd_down");
     assert_eq!(rows.len(), 3, "{rows:?}");
-    assert!(!row_of(&rows, &id)["score"].is_null(), "{rows:?}");
+    let old = row_of(&rows, &id);
+    assert_eq!(old["earlier_scores"][0]["verdict"], "noise", "{old}");
+    assert_eq!(old["returned_since_score"], 1, "{old}");
+    assert!(old["score"].is_null(), "{old}");
+    let totals = kora.scorecard(REAL, 14)["totals"].clone();
+    assert_eq!(totals["noise"], 1, "{totals}");
     assert_ne!(rows[0]["id"], first["id"], "{rows:?}");
     assert!(rows[0]["score"].is_null(), "{rows:?}");
+}
+
+/// FT-1402: however often it came back, one row is one right towards the
+/// proof.
+#[test]
+fn one_row_right_after_ten_returns_is_not_ready_to_discuss() {
+    let t = Tmp::new("kvmdproof");
+    let kora = open_pikvm(&t, true, false, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let right = |id: &str, at: i64| {
+        kora.mark(REAL, id, Verdict::Agreed, "n", "flynn (portal)", at)
+            .unwrap();
+    };
+    otg_restart(&kora, &k, 0, T0);
+    let id = only_row(&kora, "kvmd_down")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    right(&id, T0 + MIN);
+    // back within two quiet days each time: the same row, over 16 days
+    for n in 1..=10 {
+        let at = T0 + n * 40 * HOUR;
+        kora.tick(at - HOUR, None);
+        otg_restart(&kora, &k, 0, at);
+        assert_eq!(only_row(&kora, "kvmd_down")["id"].as_str(), Some(&*id));
+        right(&id, at + MIN);
+    }
+    let card = kora.scorecard(REAL, 60);
+    assert_eq!(card["totals"]["agreed"], 11, "{card}");
+    let proof = &card["proof"][0];
+    assert_eq!(proof["ready_to_discuss"], false, "{proof}");
+    assert_eq!(proof["with_flynn"]["agreed"], 1, "{proof}");
 }
 
 #[test]
