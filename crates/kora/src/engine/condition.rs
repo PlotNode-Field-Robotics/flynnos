@@ -18,15 +18,23 @@
 //! `over` opens nothing that is over.
 //!
 //! **Which is older.** A Tentacle numbers what it says ([`FIELD_ORDER`]), and
-//! the number is all that counts: clocks do not matter, and another epoch
-//! (the device lost its state) is taken. Without a number (an older
-//! Tentacle, or the summary of folded lines) the device's own time decides,
+//! when this message and the last one taken both have one, the number is all
+//! that counts: clocks do not matter, and another epoch (the device lost its
+//! state) is taken. Otherwise (an older Tentacle, or the summary of folded
+//! lines) the device's own time decides,
 //! as sent, never pulled back to Kora's clock: older than the last one and
 //! the last one not later than the batch's send time. When what was last
 //! heard is later than that, the clock was set back and the message is
 //! taken. One case is still dropped without numbers: a clock set back while
 //! the device was offline, with the message sent after the new clock passed
 //! the last one heard.
+//!
+//! **A count that went back** (the state folder restored, and a clock too
+//! slow to make up for it). A held message was made long before it is sent;
+//! a new one is not. So the second lower number of a device that was made
+//! within [`FRESH_MS`] of being sent, later and higher than the first, with
+//! no number at or past the highest taken in between, means that the count
+//! went back: that message is taken and the device's marks are forgotten.
 
 use super::*;
 use crate::model::Unheard;
@@ -39,6 +47,12 @@ pub(super) const PREFIX: &str = "cond:";
 /// ago goes first.
 const MAX_HEARD: usize = 4096;
 
+/// A message sent this soon after it was made was not held back.
+const FRESH_MS: i64 = 10 * 60 * 1000;
+/// A device clock put right between making and sending, this much at most.
+const FRESH_SLACK_MS: i64 = 60 * 1000;
+/// Most lines about late messages waiting to be logged.
+const MAX_LATE_NOTES: usize = 256;
 /// Most devices and conditions whose late drops are logged apart.
 const MAX_LATE_LINES: usize = 256;
 /// One line per device and condition about late drops, this often at most.
@@ -54,6 +68,14 @@ pub(super) struct Heard {
     order: Option<(String, u64)>,
 }
 
+/// A lower number that was new when sent: maybe the device's count went back.
+#[derive(Debug, Clone)]
+pub(super) struct Behind {
+    epoch: String,
+    n: u64,
+    said_ms: i64,
+}
+
 /// What the event being processed says of when it was made, on the device's
 /// own terms.
 #[derive(Debug, Clone)]
@@ -61,6 +83,8 @@ pub(super) struct Made {
     /// Its time as sent.
     time_ms: i64,
     order: Option<(String, u64)>,
+    /// A daily sample, which is read after the lines of its own reading.
+    sample: bool,
 }
 
 impl Made {
@@ -73,6 +97,7 @@ impl Made {
         Made {
             time_ms: e.time_ms,
             order,
+            sample: e.field("sample").is_some(),
         }
     }
 }
@@ -229,49 +254,121 @@ impl Engine {
         };
         let (device, condition) = (name(), name());
         let key = format!("{device}:{condition}");
-        if self.late_lines.len() >= MAX_LATE_LINES && !self.late_lines.contains_key(&key) {
-            return;
+        if self.late_lines.len() >= MAX_LATE_LINES
+            && !self.late_lines.contains_key(&key)
+            && let Some(oldest) = self
+                .late_lines
+                .iter()
+                .min_by_key(|(_, (said_ms, _))| *said_ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.late_lines.remove(&oldest);
         }
         let (said_ms, since) = self.late_lines.entry(key).or_insert((0, 0));
         *since += 1;
         if *said_ms == 0 || !(0..LATE_LINE_MS).contains(&now_ms.saturating_sub(*said_ms)) {
-            self.late_notes.push(format!(
+            let line = format!(
                 "kora: {device}: dropped {since} late {condition} message(s), older than one already taken"
-            ));
+            );
             (*said_ms, *since) = (now_ms, 0);
+            self.late_note(line);
         }
+    }
+
+    fn late_note(&mut self, line: String) {
+        if self.late_notes.len() < MAX_LATE_NOTES {
+            self.late_notes.push(line);
+        }
+    }
+
+    /// The highest number taken from `device` in `epoch`.
+    fn highest(&self, device: &str, epoch: &str) -> Option<u64> {
+        let prefix = format!("{PREFIX}{device}:");
+        self.heard
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(_, h)| h.order.as_ref())
+            .filter(|(e, _)| e == epoch)
+            .map(|(_, n)| *n)
+            .max()
+    }
+
+    /// A lower number than the last: has the device's count gone back (see
+    /// the module)? When it has, the marks of the device are forgotten.
+    fn went_back(&mut self, device: &str, epoch: &str, n: u64, said_ms: i64) -> bool {
+        let fresh = self.sent_ms.is_some_and(|sent| {
+            (-FRESH_SLACK_MS..=FRESH_MS).contains(&sent.saturating_sub(said_ms))
+        });
+        if !fresh {
+            return false;
+        }
+        match self.behind.get(device) {
+            Some(b) if b.epoch == epoch && n > b.n && said_ms > b.said_ms => {}
+            Some(b) if b.epoch == epoch => return false,
+            _ => {
+                let epoch = epoch.to_string();
+                let first = Behind { epoch, n, said_ms };
+                self.behind.insert(device.to_string(), first);
+                return false;
+            }
+        }
+        self.behind.remove(device);
+        let prefix = format!("{PREFIX}{device}:");
+        for (k, h) in &mut self.heard {
+            if k.starts_with(&prefix) {
+                h.order = None;
+            }
+        }
+        self.late_note(format!(
+            "kora: {device}: its message numbers went back (a restored state folder?); following them again"
+        ));
+        true
     }
 
     /// Is this message about `fingerprint` older than the last one taken
     /// (see the module)? When it is not, it is remembered as the last.
     fn came_late(&mut self, fingerprint: &str, time_ms: i64, now_ms: i64) -> bool {
-        let (said_ms, order) = match &self.made {
-            Some(m) => (m.time_ms, m.order.clone()),
-            None => (time_ms, None),
+        let (said_ms, order, sample) = match &self.made {
+            Some(m) => (m.time_ms, m.order.clone(), m.sample),
+            None => (time_ms, None, false),
         };
+        let device = fingerprint.split(':').nth(1).unwrap_or_default();
         let heard = self.heard.get(fingerprint);
-        let by_order = match (&order, heard.and_then(|h| h.order.as_ref())) {
-            (Some((epoch, n)), Some((last_epoch, last))) => Some(epoch == last_epoch && n < last),
-            _ => None,
+        // the sample of a reading whose line was taken just now: the same
+        // saying, and the line's mark stays
+        if sample && heard.is_some_and(|h| h.said_ms == said_ms) {
+            return false;
+        }
+        let last = heard.and_then(|h| h.order.clone());
+        let late = match (&order, &last) {
+            (Some((epoch, n)), Some((last_epoch, last_n))) if epoch == last_epoch => {
+                n < last_n && !self.went_back(device, epoch, *n, said_ms)
+            }
+            (Some(_), Some(_)) => false,
+            _ => {
+                let last = heard.map(|h| h.said_ms).or_else(|| {
+                    // an incident from before this was remembered
+                    self.incidents
+                        .values()
+                        .filter(|r| r.fingerprint == fingerprint)
+                        .map(|r| r.last_ms)
+                        .max()
+                });
+                matches!((last, self.sent_ms), (Some(last), Some(sent))
+                    if said_ms < last && last <= sent)
+            }
         };
-        let late = by_order.unwrap_or_else(|| {
-            let last = heard.map(|h| h.said_ms).or_else(|| {
-                // an incident from before this was remembered
-                self.incidents
-                    .values()
-                    .filter(|r| r.fingerprint == fingerprint)
-                    .map(|r| r.last_ms)
-                    .max()
-            });
-            matches!((last, self.sent_ms), (Some(last), Some(sent))
-                if said_ms < last && last <= sent)
-        });
         if late {
             self.note_late(fingerprint, now_ms);
             return true;
         }
-        // a message without a number leaves the one before it
-        let order = order.or_else(|| heard.and_then(|h| h.order.clone()));
+        // a count that goes on past all that was taken did not go back
+        if let Some((epoch, n)) = &order
+            && self.behind.contains_key(device)
+            && self.highest(device, epoch).is_none_or(|top| *n >= top)
+        {
+            self.behind.remove(device);
+        }
         let heard = Heard {
             said_ms,
             at_ms: now_ms,

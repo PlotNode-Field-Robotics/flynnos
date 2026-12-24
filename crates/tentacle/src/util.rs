@@ -50,6 +50,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> 
         })
 }
 
+/// [`write_atomic`], then sync the folder too, so that a power cut cannot
+/// lose the rename. A file system that will not sync a folder is let be.
+/// Not for files written often: it is one more flush of the disk.
+pub fn write_durable(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_atomic(path, bytes, mode)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
 /// Lower-case hex.
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);

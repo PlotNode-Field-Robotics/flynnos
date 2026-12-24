@@ -301,6 +301,8 @@ pub struct Engine {
     /// Late drops by device and condition: the last line, and those since.
     late_lines: BTreeMap<String, (i64, u64)>,
     late_notes: Vec<String>,
+    /// Devices whose count may have gone back (FT-1785).
+    behind: BTreeMap<String, condition::Behind>,
     /// The incidents counted on rows that were replaced, by their
     /// would-have: their returns stay with it (FT-1911).
     past_rows: BTreeMap<String, Vec<String>>,
@@ -523,6 +525,7 @@ impl Engine {
             late_dropped,
             late_lines: BTreeMap::new(),
             late_notes: Vec::new(),
+            behind: BTreeMap::new(),
             past_rows,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,

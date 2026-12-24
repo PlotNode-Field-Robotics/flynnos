@@ -817,7 +817,10 @@ impl Pipeline {
         summary.time_ms = p.first_repeat_ms;
         // it says again what was said before: Kora goes by its time, as a
         // number given now would make it the newest (FT-1785)
-        if crate::order::is_ordered(&summary) {
+        if crate::order::is_ordered(&summary)
+            && (summary.fields.len() < MAX_FIELDS
+                || summary.fields.contains_key(kora_core::wire::FIELD_ORDER))
+        {
             summary
                 .fields
                 .insert(kora_core::wire::FIELD_ORDER.into(), String::new());

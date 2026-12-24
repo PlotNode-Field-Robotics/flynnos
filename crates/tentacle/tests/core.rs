@@ -2959,7 +2959,7 @@ fn the_said_number_only_goes_up_and_a_folded_summary_gets_none() {
     let mut order = tentacle::order::Order::open(&dir);
     let first = numbered(&mut order);
     let second = numbered(&mut order);
-    assert_eq!(second, (first.0.clone(), first.1 + 1));
+    assert!(second.0 == first.0 && second.1 > first.1, "{second:?}");
     // over a restart, also one that saved nothing on the way out
     let third = numbered(&mut tentacle::order::Order::open(&dir));
     assert!(third.0 == first.0 && third.1 > second.1, "{third:?}");
@@ -2982,5 +2982,47 @@ fn the_said_number_only_goes_up_and_a_folded_summary_gets_none() {
     let mut again = summary.clone();
     order.stamp(&mut again);
     assert_eq!(again.fields[FIELD_ORDER], "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restored_or_odd_count_file_still_goes_up() {
+    use kora_core::wire::{FIELD_ORDER, MAX_FIELDS};
+    use tentacle::order::Order;
+    let dir = tmp("order-restored");
+    let file = dir.join("said_order");
+    let condition = || {
+        Event::new("DV-13", Source::Metrics, 1, Severity::Warning, "disk full")
+            .with_field("condition", "disk_full")
+    };
+    let said = |order: &mut Order, clock: i64| {
+        let mut e = condition();
+        order.stamp_at(&mut e, clock);
+        let (epoch, n) = e.fields[FIELD_ORDER].split_once(':').unwrap();
+        (epoch.to_string(), n.parse::<u64>().unwrap())
+    };
+    let clock = 1_800_000_000_000;
+    // an old copy of the file put back: the clock takes it past
+    std::fs::write(&file, "abc 5\n").unwrap();
+    let mut order = Order::open(&dir);
+    assert_eq!(said(&mut order, clock), ("abc".into(), clock as u64));
+    // a clock that is behind (before time sync) does not take it back
+    assert_eq!(said(&mut order, 0).1, clock as u64 + 1);
+    assert_eq!(said(&mut order, -5).1, clock as u64 + 2);
+    // and one that comes right is followed, without a restart
+    assert_eq!(said(&mut order, clock + 9000).1, clock as u64 + 9000);
+    // an absurd clock is not believed, an absurd file starts again
+    assert_eq!(said(&mut order, i64::MAX).1, clock as u64 + 9001);
+    std::fs::write(&file, format!("abc {}\n", u64::MAX)).unwrap();
+    let (epoch, n) = said(&mut Order::open(&dir), clock);
+    assert!(epoch != "abc" && n == clock as u64, "{epoch} {n}");
+    // no room for another field: none is added
+    let mut full = condition();
+    for i in 0..MAX_FIELDS - 1 {
+        full = full.with_field(format!("f{i}"), "x");
+    }
+    order.stamp_at(&mut full, clock);
+    assert_eq!(full.fields.len(), MAX_FIELDS);
+    assert!(!full.fields.contains_key(FIELD_ORDER));
     let _ = std::fs::remove_dir_all(&dir);
 }
