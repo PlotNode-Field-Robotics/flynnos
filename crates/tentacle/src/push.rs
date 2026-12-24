@@ -44,6 +44,10 @@
 //!   a time, a held or parked item is tried again. A parked one that Kora
 //!   takes unparks its shape. A hold ends when none of its items is left in
 //!   the spool (the cap dropped them);
+//! * an item that gets no answer while other pushes do is parked. After
+//!   [`SILENT_LIMIT`] in a row with no item answered, it is the path for
+//!   items that fails, not the items: no more are split or parked, and now
+//!   and then the newest item is tried on its own, to see (FT-1911);
 //! * after a refusal, heartbeats travel on their own, with their own
 //!   backoff, so they keep flowing whenever Kora takes them;
 //! * heartbeats taken for a batch go back in the queue if the batch cannot
@@ -105,6 +109,9 @@ const TLS_WHY: &str = "TLS error";
 /// more than this looks like a Kora and a Tentacle that do not agree on the
 /// shape, where every one would be refused.
 pub const PARK_LIMIT: u32 = 5;
+/// Most items parked for getting no answer with no item answered in between:
+/// past this the items are not what is wrong.
+pub const SILENT_LIMIT: u32 = 3;
 /// How long before looking again for an item of a held shape that has none.
 const PROBE_IDLE_MS: i64 = 5_000;
 /// Most items of a shape remembered as tried.
@@ -758,6 +765,25 @@ struct Lost {
 /// through, it is parked and the next item has its turn.
 const MAX_UNANSWERED: u32 = 3;
 
+/// Whether this answer says that the path for items works.
+fn answers_items(status: u16) -> bool {
+    matches!(status, 200..=299 | 400 | 413)
+}
+
+/// Count one more item parked for silence, with the line or lines it is
+/// worth.
+fn count_silent(run: &mut u32, notes: &mut Vec<String>, name: &str) {
+    notes.push(silent_note(name));
+    *run = run.saturating_add(1);
+    if *run == SILENT_LIMIT {
+        notes.push(format!(
+            "{SILENT_LIMIT} items in a row got no answer while other pushes got through: \
+             it is Kora's path for items that fails, not the items. No more are split or \
+             parked until she answers one"
+        ));
+    }
+}
+
 impl Probe {
     fn new(max: Duration, now: i64) -> Probe {
         let mut wait = Backoff::new(max);
@@ -884,6 +910,10 @@ pub struct Pusher {
     silent: BTreeSet<u64>,
     /// The batch that got no answer, and how often.
     lost: Option<Lost>,
+    /// Items parked for silence since an item was last answered.
+    silent_run: u32,
+    /// Past [`SILENT_LIMIT`]: try the newest item on its own.
+    look: bool,
     /// Lines for the local log ([`Pusher::take_notes`]).
     notes: Vec<String>,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
@@ -939,6 +969,8 @@ impl Pusher {
             taken: 0,
             silent: BTreeSet::new(),
             lost: None,
+            silent_run: 0,
+            look: false,
             notes: Vec::new(),
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
@@ -971,7 +1003,8 @@ impl Pusher {
     /// other pushes get through (heartbeats go on their own meanwhile, to
     /// see), something in it is what she never answers: after
     /// [`MAX_UNANSWERED`] such sends it is halved, down to the one item,
-    /// which is parked. None: send it again as it is.
+    /// which is parked. None: send it again as it is, which is also all that
+    /// is done once [`SILENT_LIMIT`] items in a row were parked so.
     fn batch_unanswered(&mut self, spool: &Mutex<Spool>, p: &Sealed, now: i64) -> Option<Step> {
         self.trouble = true;
         let times = match self.lost.as_ref().filter(|l| l.seqs == p.seqs) {
@@ -987,6 +1020,11 @@ impl Pusher {
             });
             return None;
         }
+        if self.silent_run >= SILENT_LIMIT {
+            self.lost = None;
+            self.look = true;
+            return None;
+        }
         let mut sp = spool.lock().ok()?;
         // Seal again, under a new id.
         self.lost = None;
@@ -994,7 +1032,11 @@ impl Pusher {
         sp.clear_batch();
         self.requeue_heartbeats(p.batch.heartbeats.clone());
         self.backoff.ok();
-        self.backoff.fail(now);
+        // her `Retry-After` is waited out, split or not
+        match self.away {
+            Some(Some(s)) => self.backoff.fail_away(now, Some(s)),
+            _ => self.backoff.fail(now),
+        }
         if p.seqs.len() > 1 {
             self.cur_max = p.seqs.len() / 2;
             return Some(Step::Retry(
@@ -1007,7 +1049,7 @@ impl Pusher {
         sp.set_parked(&[seq], true);
         drop(sp);
         if self.silent.insert(seq) {
-            self.notes.push(silent_note(&name));
+            count_silent(&mut self.silent_run, &mut self.notes, &name);
         }
         Some(Step::Retry(format!("a {name} item gets no answer")))
     }
@@ -1307,13 +1349,17 @@ impl Pusher {
                 });
             } else {
                 probe.unanswered = None;
+                // one parked before stays so; a held one is not parked
+                // while it is the path that fails
                 if let Ok(mut sp) = spool.lock()
-                    && !sp.is_parked(seq)
+                    && (was_parked || self.silent_run < SILENT_LIMIT)
                 {
-                    sp.set_parked(&[seq], true);
-                }
-                if self.silent.insert(seq) {
-                    self.notes.push(silent_note(&name));
+                    if !sp.is_parked(seq) {
+                        sp.set_parked(&[seq], true);
+                    }
+                    if self.silent.insert(seq) {
+                        count_silent(&mut self.silent_run, &mut self.notes, &name);
+                    }
                 }
             }
         }
@@ -1326,6 +1372,9 @@ impl Pusher {
         };
         if away.is_none() && resp.status != 429 {
             probe.unanswered = None;
+        }
+        if away.is_none() && answers_items(resp.status) {
+            self.silent_run = 0;
         }
         let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
         if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
@@ -1396,6 +1445,73 @@ impl Pusher {
         }
     }
 
+    /// The path for items gets no answer: try the newest one on its own, so
+    /// that a few bad items at the front cannot hold the rest for ever. Its
+    /// `batch_id` is the item's, so it is not taken twice.
+    fn step_look(
+        &mut self,
+        spool: &Mutex<Spool>,
+        now: i64,
+        events: &mut Vec<Event>,
+    ) -> Option<Step> {
+        let (seq, batch) = {
+            let sp = spool.lock().ok()?;
+            let item = *sp.peek_open(usize::MAX).last()?;
+            let mut batch = self.batch_of(probe_id(item), now, Vec::new());
+            if !matches!(add_item(&mut batch, item), Added::Yes) {
+                return None;
+            }
+            (item.seq, batch)
+        };
+        self.probed = true;
+        let resp = match self.send(&batch) {
+            Ok((r, _)) => r,
+            Err(e) => {
+                self.backoff.after(now, self.away);
+                return Some(Step::Retry(e));
+            }
+        };
+        if self.away.is_none() && answers_items(resp.status) {
+            self.silent_run = 0;
+        }
+        let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
+        Some(match resp.status {
+            200..=299 => {
+                self.taken += 1;
+                self.backoff.ok();
+                let in_batch = self.pending.as_ref().is_some_and(|p| p.seqs.contains(&seq));
+                if let Ok(mut sp) = spool.lock() {
+                    if let Some(name) = sp.get(seq).map(|i| sp.shape_of(i).to_string()) {
+                        sp.set_shape(&name, Shape::default());
+                    }
+                    if let Err(e) = sp.ack(&[seq]) {
+                        events.push(push_event(
+                            &self.device,
+                            Severity::Error,
+                            format!("spool: {e}"),
+                        ));
+                    }
+                    if in_batch {
+                        sp.clear_batch();
+                    }
+                }
+                // sealed again, without it
+                if in_batch && let Some(p) = self.pending.take() {
+                    self.requeue_heartbeats(p.batch.heartbeats);
+                }
+                Step::Delivered {
+                    items: 1,
+                    orders: reply.orders,
+                }
+            }
+            429 => self.slow_down(now, resp.retry_after_s),
+            _ => {
+                self.backoff.after(now, self.away);
+                Step::Retry(answered(&resp))
+            }
+        })
+    }
+
     /// Send one batch (or wait). Self-events to record go to `events`.
     pub fn step(&mut self, spool: &Mutex<Spool>, now: i64, events: &mut Vec<Event>) -> Step {
         self.away = None;
@@ -1418,6 +1534,12 @@ impl Pusher {
         }
         if !self.backoff.ready(now) {
             return Step::Waiting;
+        }
+        if std::mem::take(&mut self.look)
+            && self.silent_run >= SILENT_LIMIT
+            && let Some(s) = self.step_look(spool, now, events)
+        {
+            return s;
         }
         if self.pending.is_none() {
             let sealed = {
@@ -1457,6 +1579,9 @@ impl Pusher {
                 return Step::Retry(e);
             }
         };
+        if self.away.is_none() && !p.seqs.is_empty() && answers_items(resp.status) {
+            self.silent_run = 0;
+        }
         let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
         let mut done = |me: &mut Pusher| {
             me.pending = None;

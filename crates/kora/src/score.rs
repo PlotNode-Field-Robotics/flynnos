@@ -963,6 +963,9 @@ impl Kora {
             of_return_ms: None,
         };
         if target.starts_with(MISS_PREFIX) {
+            if matches!(at, Named::Page(Some(_))) {
+                return Err("a missed record is one occurrence: send no occurrence".into());
+            }
             let old = eng
                 .marks()
                 .get(target)

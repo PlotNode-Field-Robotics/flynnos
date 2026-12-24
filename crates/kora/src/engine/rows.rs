@@ -143,7 +143,7 @@ impl Engine {
     fn new_row(&mut self, key: String, w: &StoredWouldHave) {
         // a replaced row's sightings still have their device copies coming
         let counted = self.rows.remove(&key).map_or_else(Vec::new, |r| {
-            self.keep_seen(&r.wh, r.count, r.last_ms);
+            self.retire(&r);
             r.counted
         });
         let row = Row {
@@ -194,9 +194,22 @@ impl Engine {
         self.replace_would_have(w);
     }
 
+    /// A row is going: write what it saw on its would-have, and keep the
+    /// incidents counted on it, so that their returns stay with it.
+    fn retire(&mut self, row: &Row) {
+        self.keep_seen(&row.wh, row.count, row.last_ms);
+        if row.incidents.is_empty() {
+            return;
+        }
+        let kept = self.past_rows.entry(row.wh.clone()).or_default();
+        for i in &row.incidents {
+            keep_newest(kept, i.clone(), MAX_KEPT);
+        }
+    }
+
     fn insert_row(&mut self, key: String, row: Row) {
         if let Some(old) = self.rows.insert(key, row) {
-            self.keep_seen(&old.wh, old.count, old.last_ms);
+            self.retire(&old);
         }
         while self.rows.len() > MAX_ROWS {
             let Some(oldest) = self
@@ -208,7 +221,7 @@ impl Engine {
                 break;
             };
             if let Some(old) = self.rows.remove(&oldest) {
-                self.keep_seen(&old.wh, old.count, old.last_ms);
+                self.retire(&old);
             }
         }
     }
@@ -277,7 +290,7 @@ impl Engine {
                     && let Some(old) = self.rows.get(&key).cloned()
                 {
                     // the row is the one that asks
-                    self.keep_seen(&old.wh, old.count, old.last_ms);
+                    self.retire(&old);
                     if let Some(r) = self.rows.get_mut(&key) {
                         r.wh.clone_from(&id);
                         r.urgency = r.urgency.max(Some(w.plan.urgency));
@@ -490,13 +503,19 @@ impl Engine {
     }
 
     /// The incidents counted on each row, by its would-have, besides the
-    /// one the would-have names: a unit's row and a problem's.
+    /// one the would-have names: a unit's row (also one since replaced) and
+    /// a problem's.
     pub(crate) fn counted_incidents(&self) -> HashMap<&str, Vec<&str>> {
         let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
         for r in self.rows.values() {
             out.entry(r.wh.as_str())
                 .or_default()
                 .extend(r.incidents.iter().map(String::as_str));
+        }
+        for (wh, incidents) in &self.past_rows {
+            out.entry(wh.as_str())
+                .or_default()
+                .extend(incidents.iter().map(String::as_str));
         }
         for (wh, incidents) in self.problems.iter().filter_map(|p| p.counted_on_row()) {
             out.entry(wh)
@@ -515,5 +534,68 @@ impl Engine {
             .values()
             .find(|r| r.wh == would_have)
             .map(|r| (r.count, r.last_ms))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{DeviceDirectory, DeviceInfo, Kora, KoraConfig, Level};
+
+    const T0: i64 = 1_800_000_000_000;
+    const DAY: i64 = 86_400_000;
+
+    struct Dir;
+
+    impl DeviceDirectory for Dir {
+        fn device(&self, _: &str) -> Option<DeviceInfo> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_replaced_row_keeps_the_returns_of_the_incidents_counted_on_it() {
+        let dir = std::env::temp_dir().join(format!("kora-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = KoraConfig {
+            enabled: true,
+            ..KoraConfig::default()
+        };
+        let log: crate::Log = Arc::new(|_: Level, _: &str| {});
+        let day = Arc::new(crate::store::utc_day);
+        let kora = Kora::open(cfg, &dir, Arc::new(Dir), day, log, T0).unwrap();
+        kora.with_real_mut(|e| {
+            let line = Event::new(
+                "DV-4",
+                Source::Systemd,
+                T0,
+                Severity::Error,
+                "nightly-report.service: Failed with result 'exit-code'.",
+            )
+            .with_unit("nightly-report.service");
+            e.process(&line, T0);
+            let (key, row) = e
+                .rows
+                .iter()
+                .next()
+                .map(|(k, r)| (k.clone(), r.wh.clone()))
+                .expect("a row");
+            // another incident counted on it, which came back
+            if let Some(r) = e.rows.get_mut(&key) {
+                r.incidents.push("cinc-other".into());
+            }
+            e.returns.insert("cinc-other".into(), vec![T0 + 1000]);
+            let mut next = e.would_have(&row).cloned().expect("its would-have");
+            next.plan.id = "wh-next".into();
+            next.received_ms = T0 + 3 * DAY;
+            e.new_row(key, &next);
+            e.keep_would_have(next);
+            let (groups, _) = crate::score::groups(e);
+            let occ = crate::score::occurrences(e, &groups);
+            assert_eq!(occ[row.as_str()].since(), Some(T0 + 1000));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

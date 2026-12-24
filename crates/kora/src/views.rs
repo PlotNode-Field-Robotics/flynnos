@@ -105,6 +105,9 @@ pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>)
     })
 }
 
+/// Most occurrences a row names beyond those whose score it shows.
+const MAX_LEFT_OUT_NAMED: usize = 200;
+
 /// A filter on the would-have list.
 #[derive(Debug, Clone, Default)]
 pub struct WouldHaveQuery {
@@ -641,6 +644,14 @@ impl Kora {
                 let cut = marked.len().saturating_sub(crate::model::MAX_RETURNS);
                 if cut > 0 {
                     row["earlier_scores_left_out"] = json!(cut);
+                    // the older ones, so that each can still be named
+                    let older: Vec<i64> = marked
+                        .iter()
+                        .skip(crate::model::MAX_RETURNS)
+                        .take(MAX_LEFT_OUT_NAMED)
+                        .map(|(o, _)| o.value())
+                        .collect();
+                    row["earlier_occurrences_left_out"] = json!(older);
                 }
                 let earlier: Vec<Value> = marked
                     .into_iter()

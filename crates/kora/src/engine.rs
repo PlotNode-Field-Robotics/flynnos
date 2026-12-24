@@ -167,6 +167,9 @@ struct Saved {
     /// The last condition message taken (FT-1785).
     #[serde(default)]
     heard: BTreeMap<String, condition::Heard>,
+    /// The incidents of replaced rows (FT-1911).
+    #[serde(default)]
+    past_rows: BTreeMap<String, Vec<String>>,
     /// The unit files installed on each device (FT-1374).
     #[serde(default)]
     installed: DeviceUnits,
@@ -253,9 +256,9 @@ pub struct Engine {
     /// Silence incidents whose plan a window kept quiet, to the end of
     /// that window: if the device is still silent then, the plan is made.
     held_silence: BTreeMap<String, (String, i64)>,
-    /// The fleet updater's failed runs in a row, by device.
     /// Saved: when incidents came back.
     returns: BTreeMap<String, Vec<i64>>,
+    /// The fleet updater's failed runs in a row, by device.
     updater: BTreeMap<String, UpdaterRuns>,
     /// The security settings accepted as off, by device (FT-1437).
     accepted: BTreeMap<String, BTreeSet<String>>,
@@ -289,6 +292,9 @@ pub struct Engine {
     heard: BTreeMap<String, condition::Heard>,
     /// The send time of the batch being processed ([`Engine::set_sent`]).
     sent_ms: Option<i64>,
+    /// The incidents counted on rows that were replaced, by their
+    /// would-have: their returns stay with it (FT-1911).
+    past_rows: BTreeMap<String, Vec<String>>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -414,6 +420,7 @@ impl Engine {
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
         let mut heard = BTreeMap::new();
+        let mut past_rows = BTreeMap::new();
         let mut tries = BTreeMap::new();
         let mut installed = DeviceUnits::default();
         let mut watch = BTreeMap::new();
@@ -437,6 +444,7 @@ impl Engine {
             folded = saved.folded;
             clocks = saved.clocks;
             heard = saved.heard;
+            past_rows = saved.past_rows;
             tries = saved.tries;
             installed = saved.installed;
             watch = saved
@@ -500,6 +508,7 @@ impl Engine {
             clocks,
             heard,
             sent_ms: None,
+            past_rows,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -2135,6 +2144,15 @@ impl Engine {
         for id in &ids {
             self.keep_returns(id);
         }
+        // bounded: only those of a suggestion still in memory
+        if self.past_rows.len() > RECENT_WOULD_HAVES / 2 {
+            let kept: BTreeSet<&str> = self
+                .would_haves
+                .iter()
+                .map(|w| w.plan.id.as_str())
+                .collect();
+            self.past_rows.retain(|wh, _| kept.contains(wh.as_str()));
+        }
         // bounded: only those a suggestion still in memory is about
         if self.returns.len() > RECENT_WOULD_HAVES {
             let folded = self.counted_incidents();
@@ -2179,6 +2197,7 @@ impl Engine {
             tries: self.tries.clone(),
             clocks: self.clocks.clone(),
             heard: self.heard.clone(),
+            past_rows: self.past_rows.clone(),
             installed: self.installed.clone(),
             watch: self
                 .watch
