@@ -223,3 +223,47 @@ test('opening another note over a draft asks first', async ({ page }) => {
   await away.click();
   await expect(page).toHaveURL(/\/notes$/);
 });
+
+// FT-1640 (item 6): the list beside the open note is read again too
+const ELSEWHERE = () => row({ id: 'NT-5', first_line: 'Synthetic note from elsewhere', preview: 'Synthetic note from elsewhere', body: 'Synthetic note from elsewhere' });
+const listReads = (calls: string[]) => calls.filter((c) => c === 'GET /notes').length;
+
+test('a burst of live changes reads the list once; the new note shows and search and draft stay', async ({ page }) => {
+  const state = await openShell(page, '/notes', { notes: [EDITED()], eventsRetryMs: 100 });
+  const main = page.getByRole('main');
+  await expect(main.getByRole('link', { name: /Synthetic fence plan/ })).toBeVisible();
+  const search = main.locator('input[type="search"]');
+  await search.fill('Synthetic');
+  await expect.poll(() => listReads(state.calls)).toBe(2);
+  await main.getByRole('button', { name: 'New note' }).click();
+  const box = main.getByRole('textbox', { name: 'Note', exact: true });
+  await box.fill('a synthetic unsaved thought');
+  state.notes.push(ELSEWHERE());
+  state.events.push(...[990, 991, 992].map((seq) => `event: changed\ndata: {"kind":"item","id":"NT-5","seq":${seq}}\n\n`));
+  // on a phone the list is out of sight behind the draft, so count the row, not its visibility
+  await expect(main.locator('a.row', { hasText: 'Synthetic note from elsewhere' })).toHaveCount(1);
+  expect(listReads(state.calls)).toBe(3);
+  await expect(search).toHaveValue('Synthetic');
+  await expect(box).toHaveValue('a synthetic unsaved thought');
+});
+
+test('coming back to the tab reads the list again, and a failed read keeps it', async ({ page }) => {
+  const state = await openShell(page, '/notes', { notes: [EDITED()] });
+  const main = page.getByRole('main');
+  await expect(main.getByRole('link', { name: /Synthetic fence plan/ })).toBeVisible();
+  const back = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  state.notes.push(ELSEWHERE());
+  await back();
+  await expect(main.getByRole('link', { name: /Synthetic note from elsewhere/ })).toBeVisible();
+  let failed = 0;
+  await page.route('**/api/v1/notes', (r) => {
+    failed += 1;
+    return r.abort('failed');
+  });
+  await back();
+  await expect.poll(() => failed).toBe(1);
+  // give the page the time to show a failure, were it going to
+  await page.waitForTimeout(300);
+  await expect(main.getByRole('link', { name: /Synthetic note from elsewhere/ })).toBeVisible();
+  await expect(main.getByText('The notes could not be loaded')).toHaveCount(0);
+});
