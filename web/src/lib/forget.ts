@@ -51,7 +51,7 @@ export interface LooseFile {
   name_hidden: boolean;
   /** Codex articles an older version of which names the file. */
   older?: string[];
-  /** No item ever held it. */
+  /** It waits for a page: never attached to anything. */
   never_used: boolean;
   /** What it was taken off, when that may be named; `removed_at` when that
    * item was itself removed. */
@@ -65,7 +65,7 @@ export interface LooseList {
   /** The never used first, then newest first; at most 200. */
   files: LooseFile[];
   total: number;
-  /** How many of `total` no item ever held. */
+  /** How many of `total` were never attached. */
   never: number;
   /** Files only records that are never named here use: a count. */
   hidden: number;

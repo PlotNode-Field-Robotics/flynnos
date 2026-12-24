@@ -20,7 +20,7 @@ use crate::Tron;
 use crate::principal::{Principal, Role};
 use flynnos_items::canon::hash_value;
 use flynnos_items::ids::display;
-use flynnos_items::model::{ATTACHMENT, Event, ItemState, View, id_of_ref, utc_date};
+use flynnos_items::model::{ATTACHMENT, ItemState, View, id_of_ref, utc_date};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::Problem;
 use flynnos_items::store::Failure;
@@ -218,7 +218,7 @@ pub struct Loose {
     pub private: bool,
     /// The Codex articles an older version of which names it.
     pub older: Vec<String>,
-    /// No item ever held it ([`View::never_used_blobs`]).
+    /// It waits for a page ([`View::never_used_blobs`]).
     pub never_used: bool,
     /// What it was taken off, when that may be named.
     pub from: Option<WasOn>,
@@ -242,19 +242,12 @@ fn was_on<'a>(view: &'a View, of: &BTreeSet<&'a str>) -> BTreeMap<&'a str, (i64,
             .get(&id)
             .filter(|i| !HIDDEN_KINDS.contains(&i.kind.as_str()))
     };
-    let mut note = |hash: &'a str, it: &ItemState, t: i64| {
-        let removed_at = it.voided.then(|| {
-            let voided = it.history.iter().rev();
-            voided
-                .filter(|h| matches!(h.ev, Event::Voided {}))
-                .map(|h| h.meta.t)
-                .next()
-                .unwrap_or(it.updated.t)
-        });
-        let t = removed_at.unwrap_or(t);
-        if of.contains(hash) && out.get(hash).is_none_or(|(was, _)| *was < t) {
+    // the use that ended last wins; `removed_at` only when voiding ended it
+    let mut note = |hash: &'a str, it: &ItemState, ended: i64| {
+        if of.contains(hash) && out.get(hash).is_none_or(|(was, _)| *was < ended) {
+            let removed_at = it.voided_at().filter(|t| *t <= ended);
             let item = display(it.id);
-            out.insert(hash, (t, WasOn { item, removed_at }));
+            out.insert(hash, (ended, WasOn { item, removed_at }));
         }
     };
     for r in view.links.records() {
@@ -262,12 +255,13 @@ fn was_on<'a>(view: &'a View, of: &BTreeSet<&'a str>) -> BTreeMap<&'a str, (i64,
             && let Some((hash, _)) = view.blobs.get_key_value(h)
             && let Some(it) = id_of_ref(&r.from).and_then(named)
         {
-            note(hash, it, r.removed.as_ref().map_or(0, |x| x.at));
+            let off = r.removed.as_ref().map_or(i64::MAX, |x| x.at);
+            note(hash, it, off.min(it.voided_at().unwrap_or(i64::MAX)));
         }
     }
     for it in view.items.keys().copied().filter_map(named) {
-        for hash in view.blobs_ever_held(it) {
-            note(hash, it, it.updated.t);
+        for (hash, ended) in view.blob_ends(it) {
+            note(hash, it, ended);
         }
     }
     out

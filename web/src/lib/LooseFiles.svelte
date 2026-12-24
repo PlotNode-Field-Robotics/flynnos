@@ -54,6 +54,7 @@
       {#each groups as g (g.id)}
         <section aria-labelledby={`loose-${g.id}-h`} data-testid={`loose-${g.id}`}>
           <h3 id={`loose-${g.id}-h`}>{g.title} ({g.count})</h3>
+          {#if !g.files.length}<p class="hint">These are not shown: the list is full with the files above.</p>{/if}
           <ul>
             {#each g.files as f (f.blob)}
               <li data-loose={hexOf(f)}>

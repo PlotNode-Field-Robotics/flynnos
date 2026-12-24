@@ -397,14 +397,12 @@ fn a_file_an_older_article_version_names_is_said_to_be_used() {
     };
     assert_eq!(older(&was), json!([art]), "{list}");
     assert_eq!(older(&never), json!([]), "{list}");
-    // named only by an older version: taken off, not waiting
-    assert_eq!(list["never"], 1, "{list}");
-    let off = rows.iter().find(|f| f["never_used"] == false).unwrap();
-    assert_eq!(
-        off["from"],
-        json!({"item": art, "removed_at": null}),
-        "{list}"
-    );
+    // named only by an older version: waiting, and the row says the article
+    assert_eq!(list["never"], 2, "{list}");
+    assert!(rows.iter().all(|f| f["from"] == Value::Null), "{list}");
+    t.cmds.core.tron.reader().read(|v, _| {
+        assert_eq!(flynnos_codex::files::waiting(v).len(), 2);
+    });
     assert_eq!(read(&t, &was)["older"], json!([art]));
     let _ = std::fs::remove_dir_all(&dir);
 }

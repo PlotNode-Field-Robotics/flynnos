@@ -15,6 +15,7 @@ use std::sync::Arc;
 struct T {
     core: Core<MemStore>,
     dir: PathBuf,
+    clock: Arc<ManualClock>,
 }
 
 impl Drop for T {
@@ -66,7 +67,7 @@ fn boot_with(tag: &str, plugins: Plugins) -> T {
         )
         .unwrap(),
     );
-    T { core, dir }
+    T { core, dir, clock }
 }
 
 fn who() -> Ident {
@@ -441,9 +442,9 @@ fn only_loose_uploads_wait_for_an_article() {
     assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
 }
 
-/// FT-1554: what a removed page held, by attachment, by a comment or in an
-/// older version of its text, is not waiting and is not offered to be put
-/// back; a file never used is.
+/// FT-1554: what a removed page held, by attachment or by a comment, is not
+/// waiting and is not offered to be put back; a file never used is, and so is
+/// one only an older version of a text names.
 #[test]
 fn a_removed_pages_files_are_not_offered_again() {
     let t = boot("wait-voided");
@@ -477,12 +478,54 @@ fn a_removed_pages_files_are_not_offered_again() {
     );
     let l = get(&t, "@codex", "full");
     let needs = &l["fields"]["needs"];
-    assert_eq!(needs["waiting_count"], 1, "{l}");
+    assert_eq!(needs["waiting_count"], 2, "{l}");
     let offered = needs["waiting_files"].to_string();
     assert!(offered.contains(&never), "{l}");
-    for gone in [&attached, &said, &older] {
+    assert!(offered.contains(&older), "{l}");
+    for gone in [&attached, &said] {
         assert!(!offered.contains(gone.as_str()), "{l}");
     }
+}
+
+/// FT-1554: the list says what a file was last on by when each use ended,
+/// not by when an item it had left long before was removed.
+#[test]
+fn a_loose_file_was_on_what_it_left_last() {
+    let t = boot("wait-last");
+    let r = t.ok(
+        "upload",
+        json!({"files":[{"base64":b64(&[9; 32]),"filename":"f.bin"}],"idempotency_key":"key-up-last-001"}),
+    );
+    let blob = r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned();
+    t.apply(
+        json!([{"op":"create","kind":"article","as":"$a","fields":{"title":"First"}},
+            {"op":"attach","id":"$a","blob":blob,"filename":"f.bin"},
+            {"op":"create","kind":"article","as":"$b","fields":{"title":"Second"}},
+            {"op":"attach","id":"$b","blob":blob,"filename":"f.bin"}]),
+        "key-apply-last-1",
+    );
+    let off = |id: &str, key: &str| {
+        t.clock.advance(60_000);
+        let lk = get(&t, id, "work")["attachments"][0]["lk"].clone();
+        t.apply(json!([{"op":"detach","link":lk}]), key);
+    };
+    off("CDX-1", "key-apply-last-2");
+    off("CDX-2", "key-apply-last-3");
+    t.clock.advance(60_000);
+    let v = get(&t, "CDX-1", "work")["v"].clone();
+    t.apply(
+        json!([{"op":"void","id":"CDX-1","expected_version":v,"reason":"synthetic"}]),
+        "key-apply-last-4",
+    );
+    let from = t.core.store.read(|v, _| {
+        let u = flynnos_tron::interim::forget::unattached(v, 10);
+        u.files[0].from.clone().unwrap()
+    });
+    assert_eq!(
+        (from.item.as_str(), from.removed_at),
+        ("CDX-2", None),
+        "{blob}"
+    );
 }
 
 /// FT-1554: a file taken off a person record is neither counted as waiting

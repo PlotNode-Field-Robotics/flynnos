@@ -121,3 +121,9 @@ test('with only files from removed things the chip says so and opens them', asyn
   await expect(page.getByTestId('loose-removed')).toContainText('old photo.png');
   await expect(page.getByTestId('loose-never')).toHaveCount(0);
 });
+
+test('a group the cap left no room for says its files are not shown', async ({ page }) => {
+  await start(page, { loose: { files: [row(ZIP_HASH, ['parts list.zip'])], total: 2, never: 1, hidden: 0 } });
+  await chip(page).click();
+  await expect(page.getByTestId('loose-removed')).toContainText('These are not shown');
+});
