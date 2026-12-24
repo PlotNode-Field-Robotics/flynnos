@@ -18,8 +18,10 @@
 //! report (active units, containers, mounts), which is matched against the
 //! dependency map and not kept.
 //!
-//! The work for names is bounded per batch ([`MAX_NAME_COST`]); a name past
-//! it is hidden without being judged.
+//! The work for names is bounded per batch, the unit and container fields and
+//! the lists apart from the words of message text ([`MAX_NAME_COST`],
+//! [`MAX_WORD_COST`]): a name past its share is hidden without being judged,
+//! and Kora's log says so.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -30,9 +32,13 @@ use kora_core::reality::{MAX_UNITS, UnitReport};
 use kora_core::wire::{MAX_FIELD_VALUE, MAX_ID, MAX_MESSAGE, safe_arg};
 use kora_core::{Event, Heartbeat, Scrubber, WouldHave};
 
-/// Most scrubber runs one batch spends on names. A full unit list takes
-/// about a third of it.
+/// Most scrubber runs one batch spends on unit and container fields and on
+/// lists. A full unit list takes about a third of it.
 const MAX_NAME_COST: usize = 20_000;
+
+/// The same for unit names written in text. Log lines are anyone's words, so
+/// they have their own share.
+const MAX_WORD_COST: usize = 5_000;
 
 /// Old names and what took their place.
 type Renames = Vec<(String, String)>;
@@ -53,9 +59,29 @@ pub(crate) struct Arrival<'a> {
     /// Names judged in this batch: a unit is named by many events, and
     /// judging one runs the scrubber several times.
     judged: RefCell<HashMap<String, Judged>>,
-    /// Scrubber runs spent on names, see [`MAX_NAME_COST`].
-    spent: Cell<usize>,
+    /// Scrubber runs spent on fields and lists, and on words of text.
+    spent: Share,
+    spent_words: Share,
     lists: &'a ListCache,
+}
+
+/// One share of the work for names.
+#[derive(Default)]
+struct Share {
+    spent: Cell<usize>,
+    out: Cell<bool>,
+}
+
+impl Share {
+    fn take(&self, cost: usize, max: usize) -> bool {
+        let spent = self.spent.get().saturating_add(cost);
+        if spent > max {
+            self.out.set(true);
+            return false;
+        }
+        self.spent.set(spent);
+        true
+    }
 }
 
 /// What the scrubber makes of one name.
@@ -79,7 +105,8 @@ impl<'a> Arrival<'a> {
         Arrival {
             key,
             judged: RefCell::default(),
-            spent: Cell::new(0),
+            spent: Share::default(),
+            spent_words: Share::default(),
             lists,
         }
     }
@@ -90,16 +117,30 @@ impl<'a> Arrival<'a> {
         crate::batch::hex(&t.as_ref()[..TAG_LEN / 2])
     }
 
-    /// Judge a name, or `None` when the batch has spent its share.
-    fn try_judge(&self, n: &str) -> Option<Judged> {
+    /// What ran out in this batch, for the log.
+    pub(crate) fn ran_out(&self) -> Option<&'static str> {
+        match (self.spent.out.get(), self.spent_words.out.get()) {
+            (false, false) => None,
+            (true, false) => Some("unit and container names or lists"),
+            (false, true) => Some("names in message text"),
+            (true, true) => Some("unit and container names or lists, and names in message text"),
+        }
+    }
+
+    /// Judge a name, or `None` when its share (`word`: found in text) is
+    /// spent.
+    fn try_judge(&self, n: &str, word: bool) -> Option<Judged> {
         if let Some(j) = self.judged.borrow().get(n) {
             return Some(j.clone());
         }
-        let spent = self.spent.get().saturating_add(name_cost(n));
-        if spent > MAX_NAME_COST {
+        let (share, max) = if word {
+            (&self.spent_words, MAX_WORD_COST)
+        } else {
+            (&self.spent, MAX_NAME_COST)
+        };
+        if !share.take(name_cost(n), max) {
             return None;
         }
-        self.spent.set(spent);
         let clean = clean_name(n, |v| self.tag(v));
         let mut kept = Vec::new();
         if clean.is_none() {
@@ -118,8 +159,8 @@ impl<'a> Arrival<'a> {
         Some(j)
     }
 
-    fn judge(&self, n: &str) -> Judged {
-        self.try_judge(n).unwrap_or_else(|| Judged {
+    fn judge(&self, n: &str, word: bool) -> Judged {
+        self.try_judge(n, word).unwrap_or_else(|| Judged {
             clean: Some(hidden_name(n, |v| self.tag(v))),
             kept: Vec::new(),
         })
@@ -129,7 +170,7 @@ impl<'a> Arrival<'a> {
         let Some(n) = name else {
             return;
         };
-        let j = self.judge(n);
+        let j = self.judge(n, false);
         names.kept.extend(j.kept);
         if let Some(clean) = j.clean {
             names.changed.push((n.clone(), clean.clone()));
@@ -164,9 +205,9 @@ impl<'a> Arrival<'a> {
         }
         // keys, checks and targets change only where a changed name stands
         for (old, new) in &names.changed {
-            w.key = w.key.replace(old, new);
+            w.key = replace_name(&w.key, old, new);
             for p in &mut w.preconditions {
-                p.check = p.check.replace(old, new);
+                p.check = replace_name(&p.check, old, new);
             }
             for a in w.actions.iter_mut().flat_map(|s| s.args.iter_mut()) {
                 if a == old {
@@ -216,7 +257,7 @@ impl<'a> Arrival<'a> {
         }
         let mut renames = Vec::new();
         for n in names {
-            let Some(j) = self.try_judge(n) else {
+            let Some(j) = self.try_judge(n, false) else {
                 *report = None;
                 return Vec::new();
             };
@@ -236,7 +277,7 @@ impl<'a> Arrival<'a> {
         }
         let mut t = s.clone();
         for (old, new) in &names.changed {
-            t = t.replace(old.as_str(), new);
+            t = replace_name(&t, old, new);
         }
         let mut kept = names.kept.clone();
         let t = self.unit_words(&t, &mut kept);
@@ -279,7 +320,7 @@ impl<'a> Arrival<'a> {
             }
             if word.len() > MAX_ID {
                 out.push_str("<name>");
-            } else if let Some(clean) = self.judge(word).clean {
+            } else if let Some(clean) = self.judge(word, true).clean {
                 out.push_str(&clean);
             } else {
                 let stem = word.rsplit_once('.').map_or(word, |(stem, _)| stem);
@@ -295,6 +336,36 @@ impl<'a> Arrival<'a> {
         }
         out
     }
+}
+
+/// `s` with `new` for `old`. A name hidden unread may be any short word
+/// (`db`), so it is replaced only where it stands as a word of its own.
+fn replace_name(s: &str, old: &str, new: &str) -> String {
+    if !new.starts_with("<name>~") {
+        return s.replace(old, new);
+    }
+    if old.is_empty() {
+        return s.to_string();
+    }
+    // a `.` goes on a word only with a letter or digit behind it
+    let goes_on = |mut chars: &mut dyn Iterator<Item = char>| match chars.next() {
+        Some('.') => (&mut chars).next().is_some_and(char::is_alphanumeric),
+        Some(c) => c.is_alphanumeric() || c == '_' || c == '-',
+        None => false,
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut from = 0;
+    for (at, _) in s.match_indices(old) {
+        let end = at + old.len();
+        if goes_on(&mut s[..at].chars().rev()) || goes_on(&mut s[end..].chars()) {
+            continue;
+        }
+        out.push_str(&s[from..at]);
+        out.push_str(new);
+        from = end;
+    }
+    out.push_str(&s[from..]);
+    out
 }
 
 /// What stands for a name put aside.
@@ -340,4 +411,22 @@ fn shieldable(stem: &str) -> bool {
         .rsplit_once('.')
         .is_some_and(|(_, last)| last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic()));
     plain && !instance.contains('@') && !domain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_name;
+
+    #[test]
+    fn a_hidden_short_name_replaces_whole_words_only() {
+        let hidden = "<name>~00000000";
+        assert_eq!(
+            replace_name(
+                "db: dbus and my-db, db.example up; restart db.",
+                "db",
+                hidden
+            ),
+            format!("{hidden}: dbus and my-db, db.example up; restart {hidden}.")
+        );
+    }
 }

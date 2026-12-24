@@ -966,6 +966,12 @@ impl Kora {
             .iter_mut()
             .map(|h| arrival.heartbeat(&device, h))
             .collect();
+        if let Some(what) = arrival.ran_out() {
+            self.log(
+                Level::Warn,
+                &format!("kora: a batch from {device} had too many names: {what} past the share were hidden or dropped unread"),
+            );
+        }
         let mut g = lock(&self.inner);
         // what may have changed meanwhile: the key revoked, its grant, or
         // the same batch taken by another request

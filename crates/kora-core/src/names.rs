@@ -51,6 +51,21 @@ const HEX_ID_MIN: usize = 8;
 /// Most pieces a name is judged in: more is no real name.
 const MAX_PIECES: usize = 48;
 
+/// Templates whose instance is an escaped path or a volume of one.
+const PATH_TEMPLATES: &[&str] = &[
+    "blockdev",
+    "systemd-backlight",
+    "systemd-cryptsetup",
+    "systemd-fsck",
+    "systemd-growfs",
+    "systemd-hibernate-resume",
+    "systemd-makefs",
+    "systemd-mkswap",
+    "systemd-pcrfs",
+    "systemd-quotacheck",
+    "systemd-validatefs",
+];
+
 /// Display connectors, as in `card1-HDMI-A-1`.
 const CONNECTORS: &[&str] = &[
     "HDMI-A",
@@ -209,28 +224,56 @@ fn holds_key(s: &str) -> bool {
         .any(|k| SECRET_KINDS.contains(k) && !matches!(*k, "high_entropy" | "split"))
 }
 
-/// What the judge makes of one half of a name.
-enum Part {
-    Ordinary,
-    Private(String),
-    /// Too many pieces to be a name.
-    NoName,
+/// Does the text hold anything the scrubber knows by its shape (a key, an
+/// address), not only by looking random?
+fn holds_shape(s: &str) -> bool {
+    Scrubber::new()
+        .scrub(s)
+        .redactions
+        .counts
+        .keys()
+        .any(|k| !matches!(*k, "high_entropy" | "split" | "escape"))
 }
 
-/// One half of a name, judged piece by piece and, where it is escaped, as a
-/// whole.
-fn clean_part(part: &str, path: bool, hex: bool) -> Part {
-    let decoded = unescape(part);
-    let split = if path || part.contains("\\x") {
+/// What one half of a name is split at, if it is judged in pieces.
+fn split_at(part: &str, path: bool) -> Option<char> {
+    if path || part.contains("\\x") {
         Some('-')
     } else if part.starts_with("k8s_") {
         Some('_')
     } else {
         None
-    };
-    if split.is_some_and(|c| part.matches(c).count() >= MAX_PIECES) {
-        return Part::NoName;
     }
+}
+
+/// Is the name too long, or a half of it in too many pieces, to be a name?
+/// Such a one is never judged.
+fn no_name(name: &str) -> bool {
+    if name.len() > MAX_ID {
+        return true;
+    }
+    let suffix = suffix_of(name);
+    let stem = &name[..name.len() - suffix.len()];
+    let path = PATH_SUFFIXES.contains(&suffix);
+    let many =
+        |part: &str| split_at(part, path).is_some_and(|c| part.matches(c).count() >= MAX_PIECES);
+    match stem.split_once('@') {
+        Some((template, instance)) if !suffix.is_empty() => many(template) || many(instance),
+        _ => many(stem),
+    }
+}
+
+/// What the judge makes of one half of a name.
+enum Part {
+    Ordinary,
+    Private(String),
+}
+
+/// One half of a name, judged piece by piece and, where it is escaped, as a
+/// whole. `of_path` says it is the escaped path a template unit is for.
+fn clean_part(part: &str, path: bool, hex: bool, of_path: bool) -> Part {
+    let decoded = unescape(part);
+    let split = split_at(part, path || of_path);
     let pieces: Vec<String> = match split {
         // `-` stands for `/`; a real one is escaped
         Some('-') => part.split('-').map(unescape).collect(),
@@ -242,14 +285,19 @@ fn clean_part(part: &str, path: bool, hex: bool) -> Part {
     };
     let mut private = pieces.iter().any(|p| {
         let p = without_ids(p, hex);
-        scrubbed(&p) != p
+        if of_path {
+            // a disk's label or id looks random: only known shapes count
+            holds_shape(&p)
+        } else {
+            scrubbed(&p) != p
+        }
     });
     // A token written with literal dashes falls apart into pieces. In a
     // mount or device name those dashes are slashes, and a long path is no
     // secret by its look alone.
-    if !private && part.contains("\\x") {
+    if !private && (of_path || part.contains("\\x")) {
         let whole = without_ids(&decoded, hex);
-        private = if path {
+        private = if path || of_path {
             holds_key(&whole)
         } else {
             scrubbed(&whole) != whole
@@ -284,6 +332,9 @@ pub fn hidden_name(name: &str, tag: impl FnOnce(&str) -> String) -> String {
 
 /// What judging `name` costs, in runs of the scrubber, at most.
 pub fn name_cost(name: &str) -> usize {
+    if no_name(name) {
+        return 1;
+    }
     let dashes = name.bytes().filter(|b| matches!(b, b'-' | b'_')).count();
     4 + dashes.min(MAX_PIECES)
 }
@@ -303,7 +354,7 @@ fn cleaned(stem: &str) -> bool {
 /// name; give it a secret key, or a short secret in the name could be
 /// guessed from the tag.
 pub fn clean_name(name: &str, tag: impl FnOnce(&str) -> String) -> Option<String> {
-    if name.len() > MAX_ID {
+    if no_name(name) {
         return Some(hidden_name(name, tag));
     }
     let suffix = suffix_of(name);
@@ -315,24 +366,25 @@ pub fn clean_name(name: &str, tag: impl FnOnce(&str) -> String) -> Option<String
     let hex = path || ID_PREFIXES.iter().any(|p| stem.starts_with(p));
     let clean = match stem.split_once('@') {
         Some((template, instance)) if !suffix.is_empty() => {
+            let of_path = PATH_TEMPLATES.contains(&template)
+                || instance.starts_with("dev-disk-")
+                || instance.starts_with("dev-mapper-");
             match (
-                clean_part(template, path, hex),
-                clean_part(instance, path, hex),
+                clean_part(template, path, hex, false),
+                clean_part(instance, path, hex || of_path, of_path),
             ) {
-                (Part::NoName, _) | (_, Part::NoName) => return Some(hidden_name(name, tag)),
                 (Part::Ordinary, Part::Ordinary) => return None,
                 (t, i) => {
                     let text = |p: Part, was: &str| match p {
                         Part::Private(clean) => clean,
-                        _ => was.to_string(),
+                        Part::Ordinary => was.to_string(),
                     };
                     format!("{}@{}", text(t, template), text(i, instance))
                 }
             }
         }
-        _ => match clean_part(stem, path, hex) {
+        _ => match clean_part(stem, path, hex, false) {
             Part::Ordinary => return None,
-            Part::NoName => return Some(hidden_name(name, tag)),
             Part::Private(clean) => clean,
         },
     };

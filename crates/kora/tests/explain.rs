@@ -1086,3 +1086,67 @@ fn an_address_that_ends_like_a_unit_is_scrubbed() {
     assert!(stored.contains("getty@tty1.service"), "{stored}");
     assert!(stored.contains("job@39.service"), "{stored}");
 }
+
+/// Log lines full of crafted unit names spend only their own share: the
+/// real unit's name and the list are still there.
+#[test]
+fn crafted_words_do_not_hide_real_names() {
+    let t = Tmp::new("crafted");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let event =
+        |message: String| Event::new("DV-13", Source::Journal, T0, Severity::Info, &message);
+    // too many pieces to be names, then many that are judged
+    let mut events: Vec<Event> = [60, 40]
+        .iter()
+        .flat_map(|dashes| {
+            (0..4).map(move |m| {
+                (0..100)
+                    .map(|i| format!("{}{m}x{i}\\x401.service ", "-".repeat(*dashes)))
+                    .collect::<String>()
+            })
+        })
+        .map(event)
+        .collect();
+    let mut real = event("real".into());
+    real.unit = Some("sync@bob@example.com.service".into());
+    events.push(real);
+    let names = ["nginx.service", "sync@amy@example.com.service"];
+    let heartbeat = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "device": "DV-13",
+        "time_ms": T0,
+        "seq": 1,
+        "tentacle_version": "0.3.0",
+        "interval_ms": 60_000,
+        "uptime_s": 100,
+        "spool_depth": 0,
+        "spool_dropped": 0,
+        "units": {"digest": digest(&names), "names": names},
+    }))
+    .unwrap();
+    let b = Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-1".into(),
+        sent_ms: T0,
+        events,
+        heartbeats: vec![heartbeat],
+        would_haves: Vec::new(),
+    };
+    let body = serde_json::to_vec(&b).unwrap();
+    let reply = kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(&k, &body),
+        &body,
+        T0,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let stored = everything_stored(t.path());
+    assert!(stored.contains("nginx.service"), "list dropped");
+    // bob's and amy's units, tagged and not hidden unread
+    assert!(stored.matches("sync@<email>~").count() >= 2, "{stored}");
+}

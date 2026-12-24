@@ -197,3 +197,38 @@ fn a_name_that_is_no_name_is_hidden_whole() {
         assert_eq!(clean_name(&out, tag), None, "{out}");
     }
 }
+
+/// A template unit for a path (fsck of a disk) keeps its name: a label or a
+/// disk id that only looks random is no secret.
+#[test]
+fn units_for_a_disk_path_stay() {
+    let mut names = Vec::new();
+    for path in [
+        "dev-disk-by\\x2dlabel-QZRVK",
+        "dev-disk-by\\x2dlabel-QZTWM",
+        "dev-disk-by\\x2duuid-A7C4\\x2dE2F9",
+        "dev-disk-by\\x2did-ata\\x2dMADEUP_SSD_870_EVO_1TB_S0X0NX0R000000A",
+        "dev-disk-by\\x2did-nvme\\x2dMadeUp_SSD_980_PRO_1TB_S0X0NX0R000000B\\x2dpart1",
+    ] {
+        names.push(format!("systemd-fsck@{path}.service"));
+        names.push(format!("blockdev@{path}.target"));
+        names.push(format!("systemd-growfs@{path}.service"));
+    }
+    for name in names {
+        assert_eq!(clean_name(&name, tag), None, "{name}");
+    }
+}
+
+#[test]
+fn a_known_key_in_a_disk_path_goes() {
+    let slack = ["xoxb", "-123456789012-", "AbCdEfGhIjKlMnOpQrStUvWx"].concat();
+    let github = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+    for name in [
+        format!("systemd-fsck@dev-{slack}.service"),
+        format!("blockdev@dev-disk-by\\x2dlabel-{slack}.target"),
+        format!("systemd-fsck@dev-disk-by\\x2dlabel-{github}.service"),
+    ] {
+        let out = clean_name(&name, tag).expect("changed");
+        assert!(!out.contains("AbCdEf"), "{name} -> {out}");
+    }
+}
