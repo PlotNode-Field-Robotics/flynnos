@@ -9,15 +9,30 @@
 //! its secret), so such a unit shows as a new one once.
 //!
 //! Left alone: the Tentacle's own check answers and planned-work field (made
-//! by its code from names it had cleaned) and numbers.
+//! by its code from names it had cleaned), numbers, and the state report
+//! (judged and not kept as sent; a Tentacle leaves private names out of it,
+//! and scrubbing its lists on every report would cost more than the batch).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use kora_core::names::{TAG_LEN, clean_name};
-use kora_core::reality::UnitReport;
+use kora_core::reality::MAX_UNITS;
 use kora_core::wire::{MAX_FIELD_VALUE, MAX_MESSAGE, safe_arg};
 use kora_core::{Event, Heartbeat, Scrubber, WouldHave};
 
 pub(crate) struct Arrival<'a> {
-    pub key: &'a [u8],
+    key: &'a [u8],
+    /// Names judged in this batch: a unit is named by many events, and
+    /// judging one runs the scrubber several times.
+    judged: RefCell<HashMap<String, Judged>>,
+}
+
+/// What the scrubber makes of one name.
+#[derive(Clone)]
+struct Judged {
+    clean: Option<String>,
+    kept: Vec<String>,
 }
 
 /// The names of one item: those cleaned (old, new) and those kept that the
@@ -29,29 +44,47 @@ struct Names {
     kept: Vec<String>,
 }
 
-impl Arrival<'_> {
-    fn name(&self, name: &mut Option<String>, names: &mut Names) {
-        let Some(n) = name else {
-            return;
-        };
+impl<'a> Arrival<'a> {
+    pub(crate) fn new(key: &'a [u8]) -> Arrival<'a> {
+        Arrival {
+            key,
+            judged: RefCell::default(),
+        }
+    }
+
+    fn judge(&self, n: &str) -> Judged {
+        if let Some(j) = self.judged.borrow().get(n) {
+            return j.clone();
+        }
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.key);
         let tag = |v: &str| {
             let t = ring::hmac::sign(&key, v.as_bytes());
             crate::batch::hex(&t.as_ref()[..TAG_LEN / 2])
         };
-        match clean_name(n, tag) {
-            Some(clean) => {
-                names.changed.push((n.clone(), clean.clone()));
-                *n = clean;
-            }
-            None => {
-                let stem = n.rsplit_once('.').map_or(n.as_str(), |(stem, _)| stem);
-                for v in [n.as_str(), stem] {
-                    if !v.is_empty() && Scrubber::new().clean(v) != v {
-                        names.kept.push(v.to_string());
-                    }
+        let clean = clean_name(n, tag);
+        let mut kept = Vec::new();
+        if clean.is_none() {
+            let stem = n.rsplit_once('.').map_or(n, |(stem, _)| stem);
+            for v in [n, stem] {
+                if !v.is_empty() && Scrubber::new().clean(v) != v {
+                    kept.push(v.to_string());
                 }
             }
+        }
+        let j = Judged { clean, kept };
+        self.judged.borrow_mut().insert(n.to_string(), j.clone());
+        j
+    }
+
+    fn name(&self, name: &mut Option<String>, names: &mut Names) {
+        let Some(n) = name else {
+            return;
+        };
+        let j = self.judge(n);
+        names.kept.extend(j.kept);
+        if let Some(clean) = j.clean {
+            names.changed.push((n.clone(), clean.clone()));
+            *n = clean;
         }
     }
 
@@ -98,38 +131,26 @@ impl Arrival<'_> {
         }
     }
 
-    /// A heartbeat: the collectors' errors scrubbed, and no unit or
-    /// container name the scrubber would change. A Tentacle leaves those out
-    /// itself, so a list that holds one is not to be trusted: the unit list
-    /// is then dropped whole (Kora knows nothing about its units), and a
-    /// state report loses those rows.
+    /// A heartbeat: the collectors' errors scrubbed, and no unit list that
+    /// holds a name the scrubber would change. A Tentacle leaves such names
+    /// out itself, so the list is then dropped whole (Kora knows nothing
+    /// about that device's units). A list over the cap is dropped unread:
+    /// Kora would not take it.
     pub(crate) fn heartbeat(&self, h: &mut Heartbeat) {
         for c in h.collectors.values_mut() {
             if let Some(e) = &mut c.error {
                 self.text(e, &Names::default(), MAX_MESSAGE);
             }
         }
-        let ordinary = |n: &String| {
-            let mut name = Some(n.clone());
-            self.name(&mut name, &mut Names::default());
-            name.as_deref() == Some(n.as_str())
-        };
-        let private = |u: &UnitReport| u.names.iter().flatten().any(|n| !ordinary(n));
-        if h.units.as_ref().is_some_and(private) {
+        let refused = h
+            .units
+            .as_ref()
+            .and_then(|u| u.names.as_ref())
+            .is_some_and(|list| {
+                list.len() > MAX_UNITS || list.iter().any(|n| self.judge(n).clean.is_some())
+            });
+        if refused {
             h.units = None;
-        }
-        let Some(state) = &mut h.state else {
-            return;
-        };
-        if state.installed.as_ref().is_some_and(private) {
-            state.installed = None;
-        }
-        if let Some(list) = state.units.as_mut().and_then(|s| s.items.as_mut()) {
-            list.retain(ordinary);
-        }
-        state.oneshot.retain(ordinary);
-        if let Some(list) = state.containers.as_mut().and_then(|s| s.items.as_mut()) {
-            list.retain(|c| ordinary(&c.name));
         }
     }
 

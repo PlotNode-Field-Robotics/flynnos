@@ -821,6 +821,18 @@ impl Kora {
             e.fields.remove(kora_core::planned::FIELD_PLANNED);
             e.fields.remove(kora_core::planned::FIELD_AFTER_WINDOW);
         }
+        // FT-1378: scrubbed again before it is stored or judged, and before
+        // Kora's lock is taken: a full batch is seconds of work
+        let arrival = arrival::Arrival::new(&self.name_key);
+        for e in &mut b.events {
+            arrival.event(e);
+        }
+        for w in &mut b.would_haves {
+            arrival.would_have(w);
+        }
+        for h in &mut b.heartbeats {
+            arrival.heartbeat(h);
+        }
         let mut g = lock(&self.inner);
         let seen = g.enrol.standing(&b.device, &key, now_ms);
         match seen.standing {
@@ -933,19 +945,6 @@ impl Kora {
             w.events = w.events.saturating_add(n);
         }
 
-        // FT-1378: scrubbed again before it is stored or judged
-        let arrival = arrival::Arrival {
-            key: &self.name_key,
-        };
-        for e in &mut b.events {
-            arrival.event(e);
-        }
-        for w in &mut b.would_haves {
-            arrival.would_have(w);
-        }
-        for h in &mut b.heartbeats {
-            arrival.heartbeat(h);
-        }
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
         for h in &b.heartbeats {

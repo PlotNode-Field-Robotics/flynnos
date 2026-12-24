@@ -225,3 +225,40 @@ fn no_combination_of_forms_shows_a_secret() {
         &shown[..shown.len().min(40)]
     );
 }
+
+/// The worst patterns on a line of 16 KiB, the longest one scrubbed, twenty
+/// times each: the test's own duration in CI over twenty is the cost.
+fn twenty_times(piece: &str) {
+    let line = format!("curl {}", piece.repeat(16 * 1024 / piece.len()));
+    let line = &line[..line.len().min(16 * 1024)];
+    let started = Instant::now();
+    for _ in 0..20 {
+        Scrubber::new().scrub(line);
+    }
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
+fn sixteen_kib_of_quotes() {
+    twenty_times(r#""a' "b" 'c" -u x:y "#);
+}
+
+#[test]
+fn sixteen_kib_of_curl() {
+    twenty_times("curl -u a:b ;curl ");
+}
+
+#[test]
+fn sixteen_kib_of_separators() {
+    twenty_times("x; | && ;docker || sudo -u a:b curl ");
+}
+
+#[test]
+fn sixteen_kib_of_login_flags() {
+    twenty_times("-u a:b ");
+}
+
+#[test]
+fn sixteen_kib_of_backslashes() {
+    twenty_times(r#"\\\\\\" \\; -u \"a:b\\\" "#);
+}
