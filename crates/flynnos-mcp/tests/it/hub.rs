@@ -224,7 +224,7 @@ fn hub_pids(ledger: &Path) -> Vec<i32> {
 }
 
 /// Stops every hub of a ledger when a test ends, pass or fail.
-struct Hubs(PathBuf);
+pub(crate) struct Hubs(pub(crate) PathBuf);
 
 impl Drop for Hubs {
     fn drop(&mut self) {
