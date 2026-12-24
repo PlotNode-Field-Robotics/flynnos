@@ -24,7 +24,7 @@ use flynnos_sextant::footer::Safe;
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
 use flynnos_sextant::rules::{
-    NoRules, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
+    NoRules, RuleGaps, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
 };
 use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -229,7 +229,12 @@ pub struct BriefCfg {
     /// FT-442: session handle to the `rules_v` last sent in full (memory
     /// only: after a restart the rules are simply sent again).
     rules_sent: Arc<Mutex<HashMap<String, String>>>,
+    /// FT-1879: the rule gaps at the ledger head they were worked out for.
+    pub(crate) gaps_seen: Arc<Mutex<Option<GapsAt>>>,
 }
+
+/// The ledger head (`None`: empty) and the rule gaps there.
+pub(crate) type GapsAt = (Option<u64>, RuleGaps);
 
 impl Default for BriefCfg {
     fn default() -> Self {
@@ -259,6 +264,7 @@ impl Default for BriefCfg {
             kora_score_log: String::new(),
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
+            gaps_seen: Arc::default(),
         }
     }
 }
@@ -992,8 +998,13 @@ where
         o.push("marker", json!(marker_text(marker)));
         o.push("session", json!(sid));
         o.push("now_local", json!(self.local(now)));
-        if safe != Safe::Yes {
-            o.push("health", json!({"safe": safe.as_str(), "why": why}));
+        let missing_line = self.rule_gaps().1;
+        if safe != Safe::Yes || missing_line.is_some() {
+            let mut health = json!({"safe": safe.as_str(), "why": why});
+            if let Some(line) = missing_line {
+                health["rules_missing"] = json!(line);
+            }
+            o.push("health", health);
         }
         if to_ack > 0 {
             o.push("retractions_to_ack", json!(to_ack));
@@ -1312,6 +1323,9 @@ where
             "wake_outdated",
             "store_degraded",
             "session_replaced",
+            "rule_altered",
+            "no_safety_rules",
+            "rule_waiting",
         ];
         let why_list: Vec<&str> = order.iter().copied().filter(|w| why.contains(w)).collect();
 
@@ -1403,7 +1417,10 @@ where
                 .is_some_and(|h| *h == rv),
             _ => false,
         };
-        let rules_unchanged = session_has || req.rules_v.as_deref() == Some(rv.as_str());
+        // FT-1879: with a rule altered, nobody is told "unchanged"
+        let (missing, missing_line, _) = self.rule_gaps();
+        let rules_unchanged = !missing.contains(&"rule_altered")
+            && (session_has || req.rules_v.as_deref() == Some(rv.as_str()));
         o.push("rules_v", json!(rv));
         if rules_unchanged {
             o.push("rules", rules_json(&safety_rules(&g.rules)));
@@ -1445,12 +1462,13 @@ where
         o.push("door", self.door_block(who));
         o.push("now_local", json!(g.now_local));
         o.push("today", json!(g.today));
-        o.push(
-            "health",
-            json!({"safe": safe.as_str(), "why": why_list, "gate_mode": cfg.gate.as_str(),
-                   "card": if card_signed { "signed" } else { "unsigned" },
-                   "verified_to": null}),
-        );
+        let mut health = json!({"safe": safe.as_str(), "why": why_list,
+            "gate_mode": cfg.gate.as_str(),
+            "card": if card_signed { "signed" } else { "unsigned" }, "verified_to": null});
+        if let Some(line) = missing_line {
+            health["rules_missing"] = json!(line);
+        }
+        o.push("health", health);
         if let Some(mut d) = g.drift.clone() {
             d["basis"] = json!(basis_name);
             let age = prior_brief_ms
@@ -3068,8 +3086,10 @@ fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
         {
             slim.insert("safe".into(), sf.clone());
         }
-        if let Some(c) = h.get("card") {
-            slim.insert("card".into(), c.clone());
+        for k in ["card", "rules_missing"] {
+            if let Some(x) = h.get(k) {
+                slim.insert(k.into(), x.clone());
+            }
         }
         if slim.is_empty() {
             o.remove("health");

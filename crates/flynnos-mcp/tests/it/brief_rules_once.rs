@@ -282,3 +282,300 @@ fn parked_ready_work_never_falls_through_to_work_not_ready() {
     let free = brief(&c, json!({}));
     assert_eq!(free["next_action"]["item"], task, "{free}");
 }
+
+/// FT-1879: a brief says when a rule is out of force, over the real records
+/// source on a ledger without their CLU rules (an agent can alter a rule).
+mod missing {
+    use super::*;
+    use flynnos_sextant::rules::RuleGaps;
+    use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Plugins, Principal};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Verifier;
+    impl OwnerVerifier for Verifier {
+        fn verify(&self, _session: &str, p: &OwnerProof) -> bool {
+            p.signature == b"ok"
+        }
+    }
+
+    struct Rig {
+        core: Core<MemStore>,
+        tron: Arc<Tron<MemStore>>,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            Rig::with(Arc::new(flynnos_records::RecordRules))
+        }
+
+        fn with(rules: Arc<dyn RuleSource + Send + Sync>) -> Rig {
+            let clock = Arc::new(ManualClock::new(1_796_472_000_000));
+            let zone = HomeZone::default();
+            let z = zone.clone();
+            let mut b = Plugins::builder();
+            b.add(flynnos_tickets::plugin(Arc::new(move |ms| z.date(ms))))
+                .unwrap();
+            b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+                .unwrap();
+            b.add(flynnos_tickets::blobs_plugin()).unwrap();
+            b.add(flynnos_codex::plugin()).unwrap();
+            b.add(flynnos_projects::plugin()).unwrap();
+            let mut records = flynnos_records::plugin();
+            records.rules.rules.clear();
+            b.add(records).unwrap();
+            let tron = Arc::new(
+                Tron::boot(
+                    MemStore::new(),
+                    b.build(),
+                    TronConfig {
+                        owner_verifier: Some(Arc::new(Verifier)),
+                        exporter: None,
+                        devices: None,
+                    },
+                    clock.clone(),
+                    Arc::new(CounterRng::default()),
+                )
+                .unwrap(),
+            );
+            let sx = Sextant::open(
+                Box::new(MemOpStore::new(clock.clone())),
+                clock,
+                Arc::new(CounterRng::default()),
+                SextantConfig::default(),
+            )
+            .unwrap();
+            let mut cfg = BriefCfg::default();
+            cfg.rules = rules;
+            let core = Core::new(
+                tron.clone(),
+                Config {
+                    read_only: false,
+                    human: false,
+                    default_actor: None,
+                    time_zone: zone,
+                },
+            )
+            .with_sextant(Arc::new(sx))
+            .with_brief_cfg(cfg);
+            Rig { core, tron }
+        }
+
+        fn owner(&self) -> Principal {
+            let proof = OwnerProof {
+                key_id: "owner-key".into(),
+                signed: b"cli-1".to_vec(),
+                signature: b"ok".to_vec(),
+            };
+            let cli = Principal::cli("owner-cli", "cli-1");
+            self.tron.owner(&cli, &proof).unwrap()
+        }
+
+        fn write(&self, who: &Principal, op: Value) -> Vec<String> {
+            let p = self.tron.plan(who, &json!([op]), None).unwrap();
+            let key = format!("k-missing-{:06}", p.n);
+            let Ok(Done::Applied(a)) = self.tron.apply(who, p.n, &key) else {
+                panic!("not applied");
+            };
+            a.committed
+                .created
+                .iter()
+                .map(|c| flynnos_items::ids::display(c.0))
+                .collect()
+        }
+
+        fn propose(&self, code: &str, strength: &str) -> String {
+            let agent = Principal::mcp("claude", "s1");
+            let fields = json!({"code":code,"group":"S","text":format!("text of {code}"),
+                "strength":strength,"scope":"all","decisions":["F-069.3"]});
+            self.write(&agent, json!({"op":"create","kind":"rule","fields":fields}))
+                .remove(0)
+        }
+
+        fn live(&self, code: &str, strength: &str) -> String {
+            let r = self.propose(code, strength);
+            self.write(&self.owner(), json!({"op":"confirm","id":r}));
+            r
+        }
+
+        fn set(&self, id: &str, set: Value) {
+            self.update(&Principal::mcp("claude", "s1"), id, set);
+        }
+
+        fn update(&self, who: &Principal, id: &str, set: Value) {
+            let n = flynnos_items::plan::parse_id(&**self.tron.reader().schema(), id).unwrap();
+            let v = self
+                .tron
+                .reader()
+                .read(|v, _| format!("v:{}", v.items[&n].version));
+            self.write(
+                who,
+                json!({"op":"update","id":id,"expected_version":v,"set":set,"reason":"test"}),
+            );
+        }
+
+        fn health(b: &Value) -> (String, Vec<String>) {
+            let why = b["health"]["why"].as_array().unwrap();
+            (
+                b["health"]["rules_missing"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                why.iter().map(|w| w.as_str().unwrap().to_owned()).collect(),
+            )
+        }
+    }
+
+    #[test]
+    fn a_fresh_install_and_a_proposed_or_retired_rule_are_quiet() {
+        let t = Rig::new();
+        let b = brief(&t.core, json!({}));
+        assert_eq!(Rig::health(&b).0, "", "{b}");
+        assert!(!Rig::health(&b).1.contains(&"no_safety_rules".to_owned()));
+        t.propose("RULE-S-01", "safety");
+        t.live("RULE-S-02", "safety");
+        let gone = t.live("RULE-W-01", "must");
+        t.write(&t.owner(), json!({"op":"retire","id":gone,"by":"F-070"}));
+        for args in [json!({}), json!({"mode":"session"})] {
+            let b = brief(&t.core, args);
+            assert!(!b.to_string().contains("rules_missing"), "{b}");
+            assert!(!b.to_string().contains("rule_altered"), "{b}");
+            assert!(!b.to_string().contains("no_safety_rules"), "{b}");
+        }
+    }
+
+    #[test]
+    fn an_altered_rule_is_named_and_its_text_is_not_shown() {
+        let t = Rig::new();
+        t.live("RULE-S-01", "safety");
+        let r = t.live("RULE-W-01", "must");
+        let before = brief(&t.core, json!({}));
+        t.set(&r, json!({"text":"synthetic altered words"}));
+
+        let b = brief(&t.core, json!({"rules_v": before["rules_v"]}));
+        assert_ne!(b["rules_v"], before["rules_v"]);
+        assert!(b.get("rules_note").is_none(), "{b}");
+        let (line, why) = Rig::health(&b);
+        assert_eq!(
+            line,
+            format!(
+                "{r} was changed after Flynn confirmed it; it is not in force here. Ask Flynn."
+            )
+        );
+        assert!(why.contains(&"rule_altered".to_owned()), "{why:?}");
+        assert_eq!(b["health"]["safe"], "no");
+        assert!(!b["rules"].to_string().contains("synthetic altered"));
+        assert!(!b["health"].to_string().contains("synthetic altered"));
+
+        // holding the current rules_v is still not told "unchanged"
+        let again = brief(&t.core, json!({"rules_v": b["rules_v"]}));
+        assert!(again.get("rules_note").is_none(), "{again}");
+
+        // a small budget keeps the line
+        let small = brief(&t.core, json!({"budget": 500}));
+        assert_eq!(small["health"]["rules_missing"], json!(line), "{small}");
+
+        let s = brief(&t.core, json!({"mode":"session"}));
+        assert_eq!(s["health"]["rules_missing"], json!(line), "{s}");
+        assert_eq!(s["health"]["safe"], "no");
+        assert!(!s.to_string().contains("synthetic altered"), "{s}");
+    }
+
+    #[test]
+    fn losing_the_last_safety_rule_is_said() {
+        let t = Rig::new();
+        let r = t.live("RULE-S-01", "safety");
+        t.write(&t.owner(), json!({"op":"retire","id":r,"by":"F-070"}));
+        for args in [json!({}), json!({"mode":"session"})] {
+            let b = brief(&t.core, args);
+            let (line, why) = Rig::health(&b);
+            assert_eq!(line, "No safety rule is in force. Ask Flynn.");
+            assert!(why.contains(&"no_safety_rules".to_owned()));
+            assert!(!why.contains(&"rule_altered".to_owned()));
+        }
+    }
+
+    fn put_back() -> Value {
+        json!({"state":"proposed","text":"synthetic altered words"})
+    }
+
+    #[test]
+    fn a_rule_an_agent_put_back_is_named_with_the_agent() {
+        let t = Rig::new();
+        t.live("RULE-S-01", "safety");
+        let mine = t.live("RULE-W-01", "must");
+        let r = t.live("RULE-W-02", "must");
+        t.update(&t.owner(), &mine, put_back());
+        let before = brief(&t.core, json!({}));
+        assert_eq!(Rig::health(&before).0, "", "the owner's own step: {before}");
+        t.set(&r, put_back());
+
+        let line = format!(
+            "{r} was in force; claude changed it and it now waits for Flynn's yes. It is not in force here."
+        );
+        let b = brief(&t.core, json!({"rules_v": before["rules_v"]}));
+        assert_ne!(b["rules_v"], before["rules_v"]);
+        assert_eq!(Rig::health(&b).0, line);
+        assert!(Rig::health(&b).1.contains(&"rule_waiting".to_owned()));
+        assert_eq!(b["health"]["safe"], before["health"]["safe"]);
+        assert!(!b["rules"].to_string().contains("synthetic altered"));
+        // the new rules_v is truthfully unchanged, and the line still comes
+        let again = brief(&t.core, json!({"rules_v": b["rules_v"]}));
+        assert!(again.get("rules_note").is_some(), "{again}");
+        assert_eq!(Rig::health(&again).0, line);
+        let small = brief(&t.core, json!({"budget": 500}));
+        assert_eq!(small["health"]["rules_missing"], json!(line), "{small}");
+        let s = brief(&t.core, json!({"mode":"session"}));
+        assert_eq!(s["health"]["rules_missing"], json!(line), "{s}");
+        assert!(!s.to_string().contains("synthetic altered"), "{s}");
+
+        t.write(&t.owner(), json!({"op":"confirm","id":r}));
+        let b = brief(&t.core, json!({}));
+        assert_eq!(Rig::health(&b).0, "", "{b}");
+    }
+
+    /// The store here has no CLU rules: with them an agent cannot do this.
+    #[test]
+    fn a_waiting_safety_rule_is_not_safe_and_many_are_counted() {
+        let t = Rig::new();
+        t.live("RULE-S-01", "safety");
+        let safety = t.live("RULE-S-02", "safety");
+        t.set(&safety, put_back());
+        let b = brief(&t.core, json!({}));
+        assert_eq!(b["health"]["safe"], "no", "{b}");
+        for n in 1..=6 {
+            let r = t.live(&format!("RULE-W-0{n}"), "must");
+            t.set(&r, put_back());
+        }
+        let line = Rig::health(&brief(&t.core, json!({}))).0;
+        assert!(line.starts_with("7 rules were in force"), "{line}");
+        assert!(line.contains(" and 2 more."), "{line}");
+        assert_eq!(line.matches("(changed by claude)").count(), 5, "{line}");
+    }
+
+    /// The records source, counting how often the gaps are worked out.
+    struct Counting(Arc<AtomicUsize>);
+
+    impl RuleSource for Counting {
+        fn rules(&self, view: &View) -> Vec<RuleRow> {
+            flynnos_records::RecordRules.rules(view)
+        }
+        fn gaps(&self, view: &View) -> RuleGaps {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            flynnos_records::RecordRules.gaps(view)
+        }
+    }
+
+    #[test]
+    fn the_gaps_are_worked_out_again_only_after_a_write() {
+        let worked = Arc::new(AtomicUsize::new(0));
+        let t = Rig::with(Arc::new(Counting(worked.clone())));
+        let r = t.live("RULE-W-01", "must");
+        brief(&t.core, json!({}));
+        brief(&t.core, json!({}));
+        assert_eq!(worked.load(Ordering::Relaxed), 1);
+        t.set(&r, put_back());
+        let b = brief(&t.core, json!({}));
+        assert_eq!(worked.load(Ordering::Relaxed), 2);
+        assert!(Rig::health(&b).0.starts_with(&r), "{b}");
+    }
+}

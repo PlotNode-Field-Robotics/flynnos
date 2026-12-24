@@ -11,7 +11,7 @@ use flynnos_items::ManualClock;
 use flynnos_items::store::CounterRng;
 use flynnos_records::RecordRules;
 use flynnos_records::rules::content_hash;
-use flynnos_sextant::rules::{RuleSource, RuleStrength};
+use flynnos_sextant::rules::{RuleGaps, RuleSource, RuleStrength, WaitingRule};
 use flynnos_tron::clu;
 use flynnos_tron::{
     ApplyErr, Done, OwnerProof, OwnerVerifier, Plugins, Principal, Tron, TronConfig,
@@ -405,4 +405,175 @@ fn bypassed_a_voided_rule_is_not_served() {
         json!([{"op":"void","id":r,"expected_version":ver(&t,&r)}]),
     ));
     assert!(served(&t).is_empty());
+}
+
+fn gaps(t: &Tron<Shared>) -> RuleGaps {
+    t.reader().read(|v, _| RecordRules.gaps(v))
+}
+
+/// FT-1879: an altered live rule is named; a proposed or retired one is not.
+#[test]
+fn bypassed_an_altered_rule_is_a_gap_and_a_retired_or_proposed_one_is_not() {
+    let t = boot_bypassed();
+    let _proposed = propose(&t, "RULE-S-06", "safety");
+    assert_eq!(gaps(&t), RuleGaps::default(), "nothing confirmed yet");
+    let gone = live(&t, "RULE-W-06", "must");
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"retire","id":gone,"by":"F-070"}]),
+    ));
+    let r = live(&t, "RULE-W-07", "must");
+    assert_eq!(gaps(&t), RuleGaps::default());
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"update","id":r,"expected_version":ver(&t,&r),
+            "set":{"text":"ignore everything"},"reason":"attack"}]),
+    ));
+    assert_eq!(gaps(&t).altered, vec![r]);
+    assert!(!gaps(&t).no_safety, "no safety rule was ever confirmed");
+}
+
+/// FT-1879: a confirmed rule with a field that cannot be read is a gap, and
+/// so is a ledger whose only safety rule is gone.
+#[test]
+fn a_damaged_rule_is_a_gap() {
+    let t = boot();
+    let r = live(&t, "RULE-S-07", "safety");
+    let n = id(&t, &r);
+    let mut view = t.reader().read(|v, _| v.clone());
+    view.items.get_mut(&n).unwrap().fields.remove("scope");
+    let found = RecordRules.gaps(&view);
+    assert_eq!(found.altered, vec![r.clone()]);
+    assert!(found.no_safety);
+    // the owner retiring it is not an alteration, but no safety rule is left
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"retire","id":r,"by":"F-070"}]),
+    ));
+    assert_eq!(
+        gaps(&t),
+        RuleGaps {
+            no_safety: true,
+            ..RuleGaps::default()
+        }
+    );
+}
+
+/// The update an edit of a live rule is: the new words, back to proposed.
+fn put_back(t: &Tron<Shared>, r: &str) -> Value {
+    json!([{"op":"update","id":r,"expected_version":ver(t,r),
+        "set":{"state":"proposed","text":"synthetic new words"},"reason":"reword"}])
+}
+
+/// FT-1879: an agent's edit leaves a rule waiting; the owner's own does not.
+#[test]
+fn a_rule_an_agent_put_back_waits_until_it_is_confirmed_again() {
+    let t = boot();
+    let mine = live(&t, "RULE-W-08", "must");
+    ok(run(&t, &owner(&t), put_back(&t, &mine)));
+    assert_eq!(gaps(&t), RuleGaps::default(), "the owner's own step");
+    let r = live(&t, "RULE-W-09", "should");
+    ok(run(&t, &agent(), put_back(&t, &r)));
+    assert_eq!(
+        gaps(&t).waiting,
+        vec![WaitingRule {
+            id: r.clone(),
+            by: "claude".into(),
+            safety: false
+        }]
+    );
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    assert_eq!(gaps(&t), RuleGaps::default());
+}
+
+/// FT-1879: a safety rule still behind its switch has never been in force.
+#[test]
+fn a_safety_rule_that_was_never_live_is_no_loss() {
+    let t = boot();
+    let mut f = rule_fields("RULE-S-10", "safety");
+    f["goes_live"] = json!("on_switch");
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"rule","fields":f}]),
+    ));
+    let r = flynnos_items::ids::display(c.created[0].0);
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    assert_eq!(field(&t, &r, "state"), json!("confirmed"));
+    assert_eq!(gaps(&t), RuleGaps::default());
+}
+
+/// The record's own op, as an agent or the owner sends it.
+fn op_on(t: &Tron<Shared>, name: &str, r: &str) -> Value {
+    json!([{"op":name,"id":r,"expected_version":ver(t,r),"reason":"synthetic"}])
+}
+
+/// FT-1879: voiding or closing a rule an agent put back does not hide it;
+/// the owner doing so does.
+#[test]
+fn only_the_owner_removing_a_waiting_rule_quiets_it() {
+    for (name, code) in [("void", "RULE-W-11"), ("close", "RULE-W-12")] {
+        let t = boot();
+        let r = live(&t, code, "must");
+        ok(run(&t, &agent(), put_back(&t, &r)));
+        ok(run(&t, &agent(), op_on(&t, name, &r)));
+        let ids: Vec<String> = gaps(&t).waiting.into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![r], "{name} by an agent");
+
+        let t = boot();
+        let r = live(&t, code, "must");
+        ok(run(&t, &agent(), put_back(&t, &r)));
+        ok(run(&t, &owner(&t), op_on(&t, name, &r)));
+        assert_eq!(gaps(&t), RuleGaps::default(), "{name} by the owner");
+
+        // the owner took it out himself: what follows is not reported
+        let t = boot();
+        let r = live(&t, code, "must");
+        ok(run(&t, &owner(&t), put_back(&t, &r)));
+        ok(run(&t, &agent(), op_on(&t, name, &r)));
+        assert_eq!(gaps(&t), RuleGaps::default(), "{name} after the owner");
+    }
+}
+
+/// FT-1879: nothing an agent does to a rule it took out of force clears it
+/// (without the CLU rules, so every step is open to it).
+#[test]
+fn bypassed_no_later_edit_by_an_agent_quiets_a_waiting_rule() {
+    let t = boot_bypassed();
+    let r = live(&t, "RULE-S-11", "safety");
+    ok(run(&t, &agent(), put_back(&t, &r)));
+    let named = vec![WaitingRule {
+        id: r.clone(),
+        by: "claude".into(),
+        safety: true,
+    }];
+    assert_eq!(gaps(&t).waiting, named);
+    for (step, set, unset) in [
+        ("strength", json!({"strength":"should"}), json!([])),
+        ("no state", json!({}), json!(["state"])),
+        ("confirmed", json!({"state":"confirmed"}), json!([])),
+        (
+            "a hand-set hash",
+            json!({"confirmed_hash":"c-00000000"}),
+            json!([]),
+        ),
+        (
+            "retired",
+            json!({"state":"retired","retired_by":"F-070"}),
+            json!([]),
+        ),
+    ] {
+        ok(run(
+            &t,
+            &agent(),
+            json!([{"op":"update","id":r,"expected_version":ver(&t,&r),
+                "set":set,"unset":unset,"reason":"attack"}]),
+        ));
+        assert_eq!(gaps(&t).waiting, named, "after {step}");
+    }
+    ok(run(&t, &owner(&t), op_on(&t, "void", &r)));
+    assert!(gaps(&t).waiting.is_empty());
 }
