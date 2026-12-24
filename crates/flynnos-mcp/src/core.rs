@@ -1009,7 +1009,7 @@ where
                 };
                 // the blob store against its quota: a sum over the ledger's
                 // records (no directory walk) less the forgotten ones; null
-                // without a store. Nothing is cleaned up or erased yet (FT-1554)
+                // without a store. Nothing is deleted automatically (F-104)
                 snap["blobs"] = self.uploads.as_ref().map_or(Value::Null, |u| {
                     let used: u64 = self.store.read(|v, _| {
                         v.blobs

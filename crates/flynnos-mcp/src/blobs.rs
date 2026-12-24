@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Largest inline base64 file (decoded), tickets-spec §6.
@@ -486,6 +487,14 @@ pub fn add_resource_links(r: &mut CallToolResult) {
     r.content.extend(links);
 }
 
+/// A test's stand-in for what another thread does while an upload writes.
+#[cfg(test)]
+type Hook = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    static AFTER_WRITE: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+}
+
 /// Largest blob `resources/read` returns (base64 in one JSON answer).
 pub const MAX_READ: u64 = 8 * 1024 * 1024;
 /// `resources/read` calls served at once (each can hold about 8 MiB of
@@ -525,6 +534,94 @@ impl Drop for ReadSlot {
         *m.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
         cv.notify_one();
     }
+}
+
+/// Delete what is left of forgotten files (F-103): each mark in the preview
+/// cache first, then the stored bytes, then the whole preview cache. Run
+/// after every forget and at every start; the ledger is the record of what
+/// must be gone, so a crash or a failure anywhere is finished by the next
+/// run. A hash whose purge finished is recorded beside its mark and costs
+/// only a look that its bytes are absent. Returns one line per thing that
+/// could not be done.
+pub fn purge_forgotten(blobs_dir: &Path, hashes: &[String]) -> Vec<String> {
+    let mut failed = Vec::new();
+    let cache = flynnos_preview::Cache::new(blobs_dir.with_file_name("previews"));
+    let ids: Vec<flynnos_blobs::BlobId> = hashes
+        .iter()
+        .filter_map(|h| format!("sha256:{h}").parse().ok())
+        .filter(|id| {
+            let at = flynnos_blobs::BlobStore::path_in(blobs_dir, id);
+            let absent = std::fs::symlink_metadata(at)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            !(absent && cache.is_purged(id))
+        })
+        .collect();
+    if ids.is_empty() {
+        return failed;
+    }
+    let mut marked = Vec::with_capacity(ids.len());
+    for id in &ids {
+        match cache.mark_forgotten(id) {
+            Ok(()) => marked.push(*id),
+            Err(e) => failed.push(format!("{id}: cannot mark it in the preview cache: {e}")),
+        }
+    }
+    let up = Uploads {
+        dir: blobs_dir.to_path_buf(),
+        roots: Vec::new(),
+        max_file: flynnos_blobs::StoreConfig::default().max_file_bytes,
+        max_total: DEFAULT_QUOTA,
+    };
+    match up.open() {
+        Ok(store) => marked.retain(|id| match store.forget(id) {
+            Ok(()) => true,
+            Err(e) => {
+                failed.push(format!("{id}: the bytes are still there: {e}"));
+                false
+            }
+        }),
+        Err(e) => {
+            marked.clear();
+            failed.push(format!(
+                "the bytes are still there, the blob store cannot be opened: {e}"
+            ));
+        }
+    }
+    if let Err(e) = cache.wipe() {
+        failed.push(format!("the preview cache was not cleared: {e}"));
+        return failed;
+    }
+    for id in &marked {
+        if let Err(e) = cache.mark_purged(id) {
+            failed.push(format!("{id}: cannot record that its purge finished: {e}"));
+        }
+    }
+    failed
+}
+
+/// [`purge_forgotten`] in the background, after each of `waits`, until it
+/// does everything.
+pub fn retry_purge(
+    blobs_dir: PathBuf,
+    hashes: Vec<String>,
+    waits: &[Duration],
+    log: fn(&str),
+) -> Option<JoinHandle<()>> {
+    let waits = waits.to_vec();
+    std::thread::Builder::new()
+        .name("purge-retry".into())
+        .spawn(move || {
+            for wait in waits {
+                std::thread::sleep(wait);
+                let failed = purge_forgotten(&blobs_dir, &hashes);
+                if failed.is_empty() {
+                    return;
+                }
+                failed.iter().for_each(|why| log(why));
+            }
+        })
+        .map_err(|e| log(&format!("no thread to try again in: {e}")))
+        .ok()
 }
 
 /// The stored bytes of blob `hex` in the store at `dir`, at most `max`,
@@ -586,6 +683,28 @@ where
             })
             .ok_or(ReadErr::NotFound)?;
         self.stored_bytes(hex, MAX_READ)
+    }
+
+    fn forgotten_hashes(&self) -> Vec<String> {
+        self.store
+            .read(|v, _| v.forgotten.keys().cloned().collect())
+    }
+
+    /// Run the purge again in the background, after each of `waits`, until it
+    /// does everything; `log` gets each thing that still could not be done.
+    pub fn retry_purge(&self, waits: &[Duration], log: fn(&str)) -> Option<JoinHandle<()>> {
+        let dir = self.uploads.as_ref()?.dir.clone();
+        retry_purge(dir, self.forgotten_hashes(), waits, log)
+    }
+
+    /// [`purge_forgotten`] for every file this ledger says is forgotten.
+    pub fn purge_forgotten(&self) -> Vec<String> {
+        let hashes = self.forgotten_hashes();
+        match &self.uploads {
+            Some(up) => purge_forgotten(&up.dir, &hashes),
+            None if hashes.is_empty() => Vec::new(),
+            None => vec!["this server has no blob store; nothing was deleted".into()],
+        }
     }
 
     /// "forgotten by Flynn on <date>" for a forgotten file, the date in the
@@ -895,11 +1014,7 @@ where
             });
         }
         // before a replay is answered and before any byte is written
-        if let Some(note) = recs.iter().find_map(|r| self.forgotten_note(&r.hash)) {
-            return Err(StoreErr::Forgotten(format!(
-                "that file was {note}; nothing was stored"
-            )));
-        }
+        self.refuse_forgotten(&recs)?;
         if let Some(d) = self.tron.upload_seen(who, &recs, key) {
             return Ok((recs, Ok(d)));
         }
@@ -913,17 +1028,42 @@ where
         // then the bytes (content-addressed: a retry stores nothing new),
         // then one ledger batch for the hashes not yet recorded
         let store = up.open().map_err(StoreErr::Blob)?;
-        for (s, r) in srcs.into_iter().zip(&recs) {
-            let put = match s {
-                Src::File(f, _) => store.put(f.take(up.max_file + 1)),
-                Src::Bytes(b, _) => store.put_bytes(&b),
+        // F-103: the blob lock is ours now. A forget committed before this is
+        // seen here; one committed after waits for the lock to delete
+        self.refuse_forgotten(&recs)?;
+        let mut written = Vec::with_capacity(srcs.len());
+        let done = (|| {
+            for (s, r) in srcs.into_iter().zip(&recs) {
+                let put = match s {
+                    Src::File(f, _) => store.put(f.take(up.max_file + 1)),
+                    Src::Bytes(b, _) => store.put_bytes(&b),
+                }
+                .map_err(StoreErr::Blob)?;
+                written.push(put.id);
+                if put.id.hex() != r.hash {
+                    return Err(StoreErr::Changed);
+                }
             }
-            .map_err(StoreErr::Blob)?;
-            if put.id.hex() != r.hash {
-                return Err(StoreErr::Changed);
+            #[cfg(test)]
+            if let Some(f) = AFTER_WRITE.take() {
+                f();
+            }
+            Ok(self.tron.record_blobs_named(who, &recs, &names, key))
+        })();
+        // and no byte of a forgotten hash stays, whichever way this ended. A
+        // failure here shows in `verify`, and every start tries again
+        for id in written {
+            if self.forgotten_note(&id.hex()).is_some() {
+                let _ = store.forget(&id);
             }
         }
-        let done = self.tron.record_blobs_named(who, &recs, &names, key);
+        let done = done?;
+        // never a success for a file that was forgotten while it was stored
+        if let Some(note) = recs.iter().find_map(|r| self.forgotten_note(&r.hash)) {
+            return Err(StoreErr::Forgotten(format!(
+                "that file was {note}; its bytes were not kept"
+            )));
+        }
         // ingest: previews are made in the background, by the host
         if let (Ok(Done::Applied(_)), Some(p)) = (&done, &self.previews) {
             for r in &recs {
@@ -931,6 +1071,15 @@ where
             }
         }
         Ok((recs, done))
+    }
+
+    fn refuse_forgotten(&self, recs: &[BlobIn]) -> Result<(), StoreErr> {
+        match recs.iter().find_map(|r| self.forgotten_note(&r.hash)) {
+            Some(note) => Err(StoreErr::Forgotten(format!(
+                "that file was {note}; nothing was stored"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Store one file the host already holds in memory (the Portal's upload
@@ -1189,6 +1338,59 @@ mod tests {
         assert!(base64_decode("a").is_none());
         assert!(base64_decode("aG=s").is_none());
         assert!(base64_decode("aGVsbG8*").is_none());
+    }
+
+    /// F-103: a forget committed after an upload's last check, while its
+    /// bytes are being written.
+    #[test]
+    fn a_forget_during_the_write_leaves_no_bytes_and_no_success() {
+        use std::sync::Arc;
+        let zone = flynnos_platform::HomeZone::default();
+        let tron = Arc::new(
+            flynnos_tron::Tron::boot(
+                disc_store_file::MemStore::new(),
+                crate::default_plugins(&zone).unwrap(),
+                flynnos_tron::TronConfig::default(),
+                Arc::new(flynnos_items::store::SystemClock),
+                Arc::new(flynnos_items::store::OsRng),
+            )
+            .unwrap(),
+        );
+        let dir =
+            std::env::temp_dir().join(format!("flynnos-mcp-midforget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = crate::Core::new(
+            Arc::clone(&tron),
+            crate::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        )
+        .with_uploads(Uploads::new(dir.clone(), &[], None, DEFAULT_QUOTA).unwrap());
+        let who = Principal::mcp("desk-a".to_owned(), "desk-a-conn".to_owned());
+        let send = |key: &str| {
+            core.upload_bytes(&who, b"synthetic midway".to_vec(), key)
+                .unwrap()
+        };
+        let hash = send("k-midforget-1").map(|(r, _)| r.hash).ok().unwrap();
+        let at = hash.clone();
+        AFTER_WRITE.set(Some(Box::new(move || {
+            let me = Principal::web_owner("flynn", "portal:s1", "pk1");
+            let report = tron
+                .reader()
+                .read(|v, _| flynnos_tron::interim::forget::report(v, &at))
+                .unwrap();
+            let ops = serde_json::json!([{"op": "forget_file",
+                "blob": format!("blob:sha256:{at}"), "uses": report.uses()}]);
+            let plan = tron.forget_plan(&me, &ops).unwrap();
+            assert!(tron.forget_apply(&me, plan.n, "k-midforget-f").is_ok());
+        })));
+        assert!(matches!(send("k-midforget-2"), Err(StoreErr::Forgotten(_))));
+        let id: flynnos_blobs::BlobId = format!("sha256:{hash}").parse().unwrap();
+        assert!(!flynnos_blobs::BlobStore::path_in(&dir, &id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// FT-1486 (MCPBR-13): a broken blob store is not "payload too large".

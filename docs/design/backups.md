@@ -12,6 +12,10 @@ The ledger: the Sea of Possibilities tickets, assets, links, comments, attachmen
 
 **Never in a backup (F-039 #5):** the `auth/` folder (remote grants and the PIN hash, #162) and the secrets store `<data>/secrets/` (0700, never exported, `docs/design/remote-mcp.md`, `docs/design/devices.md` §9). After a restore, the PIN is set again and device credentials are added again; nothing secret rides in a backup file. Config is separate: generations in the config state dir (`docs/design/config.md`); `flynnos.toml` names secrets but never holds one.
 
+## Forgotten files (F-103, FT-1554)
+
+Backups **do** hold the bytes of stored files. A file Flynn forgets is deleted from the live box, but the exports made before the forget still hold it: ARCADE keeps the last 14, and how long the Mac keeps its copies is set on the Mac, not in this repository. The preview cache is not exported. After restoring an export older than a forget, forget those files again (`docs/runbooks/restore-sea/SKILL.md`). An export that runs while a file is being forgotten either holds a consistent copy or fails and is run again.
+
 ## Stage 1: ARCADE nightly, then the Mac pulls (now)
 
 1. **03:17 Phoenix time on ARCADE** (systemd `sea-backup.timer`, `Persistent=true`): `/usr/local/sbin/sea-backup` stops `flynnosd` for a few seconds, runs `flynnosd export` (which replays the whole hash chain and compares it with the signed checkpoints before writing), restarts the service, and only if the export succeeded installs it as `sea-YYYY-MM-DD.flynnosx` with a `.sha256` file beside it. A failed export installs nothing, so the previous good files stay. The last **14** exports are kept; the result is logged to the journal as `sea-backup`.

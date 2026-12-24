@@ -801,3 +801,61 @@ fn check_config_checks_the_records_section() {
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o).contains("records.quiet_min"), "{}", text(&o));
 }
+
+/// F-103: a forget whose purge never ran (a crash) is finished by the start.
+#[test]
+fn run_deletes_what_is_left_of_a_forgotten_file() {
+    let b = Box_::new("purge");
+    b.write_config(free_port());
+    let data = b.data();
+    std::fs::create_dir_all(&data).unwrap();
+    let hash = {
+        let store =
+            FileStore::open(&data.join("disc.seg"), SyncPolicy::Always, Recovery::Refuse).unwrap();
+        let zone = flynnos_platform::HomeZone::default();
+        let tron = std::sync::Arc::new(
+            flynnos_tron::Tron::boot(
+                store,
+                flynnos_mcp::default_plugins(&zone).unwrap(),
+                flynnos_tron::TronConfig::default(),
+                std::sync::Arc::new(flynnos_items::store::SystemClock),
+                std::sync::Arc::new(flynnos_items::store::OsRng),
+            )
+            .unwrap(),
+        );
+        let core = flynnos_mcp::Core::new(
+            std::sync::Arc::clone(&tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        )
+        .with_uploads(
+            flynnos_mcp::blobs::Uploads::new(data.join("blobs"), &[], None, 1 << 30).unwrap(),
+        );
+        let agent = flynnos_tron::Principal::mcp("desk-a".to_owned(), "desk-a-s1".to_owned());
+        let sent = core
+            .upload_bytes(&agent, b"synthetic left over".to_vec(), "k-purge-up-1")
+            .unwrap();
+        let hash = sent.map(|(r, _)| r.hash).ok().unwrap();
+        let me = flynnos_tron::Principal::web_owner("flynn", "portal:s1", "pk1");
+        let report = tron
+            .reader()
+            .read(|v, _| flynnos_tron::interim::forget::report(v, &hash))
+            .unwrap();
+        let ops = serde_json::json!([{"op": "forget_file",
+            "blob": format!("blob:sha256:{hash}"), "uses": report.uses()}]);
+        let plan = tron.forget_plan(&me, &ops).unwrap();
+        assert!(tron.forget_apply(&me, plan.n, "k-purge-forget").is_ok());
+        hash
+    };
+    let id: flynnos_blobs::BlobId = format!("sha256:{hash}").parse().unwrap();
+    let bytes = flynnos_blobs::BlobStore::path_in(&data.join("blobs"), &id);
+    assert!(bytes.is_file());
+    let mut d = b.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
+    wait_for(|| !bytes.exists(), "the purge at start");
+    d.kill().unwrap();
+    d.wait().unwrap();
+}

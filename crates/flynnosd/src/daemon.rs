@@ -4,6 +4,7 @@ use crate::commands::Ctx;
 use crate::config::Config;
 use crate::health::{self, Status};
 use crate::logging;
+use crate::portal::forget::{PURGE_RETRIES, log_purge};
 use crate::store;
 use disc_store_file::FileStore;
 use flynnos_items::store::{OsRng, SystemClock};
@@ -363,6 +364,21 @@ fn serve_mcp_socket(
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
+}
+
+/// Finish deleting every forgotten file (F-103): a crash or a failed delete
+/// left the ledger saying it is gone. A failure is logged and `verify` shows
+/// it; the service starts all the same.
+fn purge_forgotten(tron: &Tron<FileStore>, data: &std::path::Path) {
+    let hashes: Vec<String> = tron
+        .reader()
+        .read(|v, _| v.forgotten.keys().cloned().collect());
+    let blobs = data.join("blobs");
+    let failed = flynnos_mcp::blobs::purge_forgotten(&blobs, &hashes);
+    failed.iter().for_each(|why| log_purge(why));
+    if !failed.is_empty() {
+        flynnos_mcp::blobs::retry_purge(blobs, hashes, &PURGE_RETRIES, log_purge);
+    }
 }
 
 /// The blob store beside the ledger, for `upload` and every reader of
@@ -761,6 +777,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     )
     .map_err(|e| format!("the kernel did not start: {e}"))?;
     flynnos_mcp::check_ledger(&tron).map_err(|e| format!("the ledger is not usable: {e}"))?;
+    purge_forgotten(&tron, data);
     logging::info(
         "store open",
         &[

@@ -543,6 +543,22 @@ fn signal_of(_: &std::process::ExitStatus) -> String {
     "no code".into()
 }
 
+/// The cache's folder of marks for forgotten files ([`Cache::mark_forgotten`]).
+const FORGOTTEN_DIR: &str = "forgotten";
+
+/// The lock file among the marks: a write of a result holds it shared from
+/// its look at the mark to its rename, a new mark takes it alone. A file
+/// lock, so it holds between processes that share the cache too.
+const FORGET_LOCK: &str = "LOCK";
+
+/// Put a folder's added and removed names on stable storage.
+fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// What a job on a forgotten file is answered.
+const FORGOTTEN_REASON: &str = "the file was forgotten";
+
 /// Final results on disk, one file per (blob hash, media type, deriver
 /// version, pdfium id): `<dir>/<deriver>-v<version>/ab/<key>.json`. The
 /// directories are 0700; a write goes to a fresh randomly named file
@@ -569,6 +585,122 @@ impl Cache {
             dir: dir.into(),
             max_view_bytes: MAX_VIEW_CACHE,
         }
+    }
+
+    /// The mark that says `blob` was forgotten: nothing made from it is kept.
+    fn forgotten_mark(&self, blob: &flynnos_blobs::BlobId) -> PathBuf {
+        self.dir.join(FORGOTTEN_DIR).join(blob.hex())
+    }
+
+    fn is_forgotten(&self, blob: &flynnos_blobs::BlobId) -> bool {
+        std::fs::symlink_metadata(self.forgotten_mark(blob)).is_ok()
+    }
+
+    /// The record beside the mark that the purge of `blob` finished.
+    fn purged_record(&self, blob: &flynnos_blobs::BlobId) -> PathBuf {
+        self.forgotten_mark(blob).with_extension("done")
+    }
+
+    /// Did a purge of `blob` finish since it was last marked?
+    pub fn is_purged(&self, blob: &flynnos_blobs::BlobId) -> bool {
+        std::fs::symlink_metadata(self.purged_record(blob)).is_ok()
+    }
+
+    /// Record, on stable storage, that the purge of `blob` finished.
+    pub fn mark_purged(&self, blob: &flynnos_blobs::BlobId) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.purged_record(blob))?
+            .sync_all()?;
+        sync_dir(&self.dir.join(FORGOTTEN_DIR))
+    }
+
+    /// The open lock file, not yet locked; unlocked when dropped.
+    fn forget_lock(&self) -> std::io::Result<File> {
+        let dir = self.dir.join(FORGOTTEN_DIR);
+        make_private_dirs(&dir)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(FORGET_LOCK))
+    }
+
+    /// Mark `blob` as forgotten, before [`Cache::wipe`]: a result being
+    /// written is in place first, so the wipe removes it, and a later one
+    /// sees the mark and is not written. A record of an earlier finished
+    /// purge goes: this one has not finished.
+    pub fn mark_forgotten(&self, blob: &flynnos_blobs::BlobId) -> std::io::Result<()> {
+        let lock = self.forget_lock()?;
+        lock.lock()?;
+        match std::fs::remove_file(self.purged_record(blob)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.forgotten_mark(blob))?;
+        f.sync_all()?;
+        sync_dir(&self.dir.join(FORGOTTEN_DIR))
+    }
+
+    /// Remove every cached result; the marks stay. The whole cache, because a
+    /// key is a hash of several inputs and does not say which file it is of.
+    pub fn wipe(&self) -> std::io::Result<()> {
+        fn files(dir: &std::path::Path) -> std::io::Result<()> {
+            let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+            let list = match std::fs::read_dir(dir) {
+                Ok(l) => l,
+                Err(e) if gone(&e) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            for e in list {
+                let e = e?;
+                let done = match e.file_type() {
+                    Ok(t) if t.is_dir() => files(&e.path()),
+                    Ok(_) => std::fs::remove_file(e.path()),
+                    Err(x) => Err(x),
+                };
+                match done {
+                    Err(x) if !gone(&x) => return Err(x),
+                    _ => {}
+                }
+            }
+            // also when nothing was left: an earlier wipe may not have synced
+            match sync_dir(dir) {
+                Err(x) if !gone(&x) => Err(x),
+                _ => Ok(()),
+            }
+        }
+        let list = match std::fs::read_dir(&self.dir) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for e in list {
+            let e = e?;
+            if e.file_name() == FORGOTTEN_DIR {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                files(&e.path())?;
+            } else {
+                std::fs::remove_file(e.path())?;
+            }
+        }
+        sync_dir(&self.dir)
+    }
+
+    /// The output of a job that ran while its file was forgotten is dropped.
+    fn unless_forgotten(&self, blob: &flynnos_blobs::BlobId, o: Outcome) -> Outcome {
+        if self.is_forgotten(blob) {
+            return failed(FORGOTTEN_REASON);
+        }
+        o
     }
 
     /// Remove the least recently used viewer entries until they fit
@@ -710,6 +842,13 @@ impl Cache {
         if !matches!(job, Job::Preview) && o.kind() == "error" {
             return Ok(());
         }
+        // nothing of a forgotten file is written at all. Held to the rename;
+        // the job itself ran without it
+        let lock = self.forget_lock()?;
+        lock.lock_shared()?;
+        if self.is_forgotten(blob) {
+            return Ok(());
+        }
         let p = self.path(&Self::key(blob, media, pdfium, job), job);
         let dir = p.parent().unwrap_or(&self.dir).to_path_buf();
         make_private_dirs(&dir)?;
@@ -727,6 +866,7 @@ impl Cache {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &p)?;
+        drop(lock);
         if !matches!(job, Job::Preview) {
             self.trim_views();
         }
@@ -762,7 +902,7 @@ impl Cache {
         }
         let o = make();
         let _ = self.put_job(blob, media, pdfium, job, &o);
-        o
+        self.unless_forgotten(blob, o)
     }
 
     /// The cached result of `job`, or run the worker once on `file` (the
@@ -786,7 +926,7 @@ impl Cache {
         }
         let o = w.run_job(file, media, job);
         let _ = self.put_job(blob, media, pid, job, &o);
-        o
+        self.unless_forgotten(blob, o)
     }
 }
 

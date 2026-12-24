@@ -15,7 +15,7 @@ Swaps an attachment for a newer version of the same file: the viewer's save. The
 - `from`: the blob the edit started from.
 - `blob`: the new version, from `upload`. It may not equal `from`.
 
-Both files must be plain text for now (a picture cannot replace a note). Every save is a new blob, so nothing is lost: the old bytes stay in the store (there is no cleanup yet). No version of the item is needed.
+Both files must be plain text for now (a picture cannot replace a note). Every save is a new blob, so nothing is lost: the old bytes stay in the store (nothing is deleted automatically). No version of the item is needed.
 
 ## What comes back
 

@@ -2,6 +2,9 @@
 //! (the software authenticator stands in for Face ID), the real runner and
 //! TRON with the default plugins. Synthetic data only.
 
+/// Forgetting a file (FT-1554).
+mod forget_tests;
+
 use super::*;
 use disc_store_file::MemStore;
 use flynnos_auth::portal_session::{
