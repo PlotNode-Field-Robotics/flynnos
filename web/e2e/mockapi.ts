@@ -133,7 +133,7 @@ export interface MockState {
   /** Stored files POST /owner/file knows, by hex hash (FT-1554). */
   storedFiles: Record<string, StoredFileMock>;
   /** What GET /owner/files answers; null: it fails. Absent: no such files. */
-  loose?: { files: { blob: string; names: string[]; name_hidden: boolean; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; hidden: number } | null;
+  loose?: { files: { blob: string; names: string[]; name_hidden: boolean; older?: string[]; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; hidden: number } | null;
   /** The next forget is done, but the server could not delete everything. */
   purgeIncomplete?: boolean;
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */

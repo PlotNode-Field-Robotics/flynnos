@@ -74,3 +74,22 @@ test('a list that cannot be read says so, and can be asked again', async ({ page
   await list.getByRole('button', { name: 'Try again' }).click();
   await expect(page.getByTestId('loose-empty')).toHaveText('There are no such files now.');
 });
+
+test('after the last file is forgotten the list can still be closed', async ({ page }) => {
+  await start(page, {
+    storedFiles: { [ZIP_HASH]: stored },
+    loose: { files: [{ ...row(ZIP_HASH, ['parts list.zip']), older: ['CDX-1'] }], total: 1, hidden: 0 },
+  });
+  await chip(page).click();
+  const list = page.getByTestId('loose-files');
+  await expect(list).toContainText('An older version of CDX-1 uses this.');
+  await list.getByLabel('More for parts list.zip').click();
+  await list.getByTestId('forget-open').click();
+  await page.getByLabel('I understand this cannot be undone').check();
+  await page.getByTestId('forget-passkey').click();
+  await expect(page.getByTestId('forget-note')).toContainText('Forgotten.');
+  await page.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+  await expect(page.getByTestId('loose-empty')).toBeVisible();
+  await chip(page).click();
+  await expect(list).toHaveCount(0);
+});

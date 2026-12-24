@@ -692,6 +692,10 @@ impl View {
     }
 }
 
+/// The kinds whose items are counted and never named: people records and
+/// Flynn's marks (RL-53, FT-715).
+pub const HIDDEN_KINDS: [&str; 2] = ["person", crate::MARK_KIND];
+
 /// What stands where the text pulled out of a forgotten file was.
 pub const FORGOTTEN_TEXT: &str = "(the file was forgotten; its text is not shown)";
 
@@ -950,6 +954,58 @@ impl View {
             })
             .map(|(h, b)| (h.as_str(), b))
             .collect()
+    }
+
+    /// Each recorded file that any version of `it`'s fields names.
+    pub fn blobs_ever_named<'a>(&'a self, it: &ItemState) -> BTreeSet<&'a str> {
+        let mut out = BTreeSet::new();
+        let mut scan = |fields: &FieldMap| {
+            for v in fields.values() {
+                self.hashes_in(v, &mut |h| {
+                    out.insert(h);
+                });
+            }
+        };
+        scan(&it.fields);
+        for h in &it.history {
+            match &h.ev {
+                Event::Created { fields, .. } => scan(fields),
+                Event::Patched { set, before, .. } | Event::KindChanged { set, before, .. } => {
+                    scan(set);
+                    scan(before);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every recorded file that an item of a hidden kind uses or once used:
+    /// no name, hash or bytes of it are offered to anyone who did not have it.
+    pub fn hidden_blobs(&self) -> BTreeSet<&str> {
+        let hidden = |id: u64| {
+            self.items
+                .get(&id)
+                .is_some_and(|i| HIDDEN_KINDS.contains(&i.kind.as_str()))
+        };
+        let mut out: BTreeSet<&str> = BTreeSet::new();
+        for r in self.links.records() {
+            if let Ref::Blob(h) = &r.to
+                && id_of_ref(&r.from).is_some_and(hidden)
+                && let Some((hash, _)) = self.blobs.get_key_value(h)
+            {
+                out.insert(hash);
+            }
+        }
+        for it in self.items.values().filter(|i| hidden(i.id)) {
+            out.extend(self.blobs_ever_named(it));
+        }
+        for c in self.comments.values().flatten().filter(|c| hidden(c.item)) {
+            self.hashes_of(&c.body, &mut |h| {
+                out.insert(h);
+            });
+        }
+        out
     }
 
     /// Each recorded file whose hash stands anywhere in `text`.

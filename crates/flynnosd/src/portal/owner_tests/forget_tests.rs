@@ -330,3 +330,39 @@ fn an_agent_is_not_shown_the_list() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FT-1554: a file only an older version of an article names is listed, and
+/// the list and the forget sheet say which article.
+#[test]
+fn a_file_an_older_article_version_names_is_said_to_be_used() {
+    let (t, dir) = rig_with_files("older");
+    let was = stored(&t, "synthetic old picture", "k-older-up-1");
+    let never = stored(&t, "synthetic never named", "k-older-up-2");
+    as_agent(
+        &t,
+        json!([{"op": "create", "kind": "article",
+                "fields": {"title": "Synthetic page", "body": format!("see blob:sha256:{was}")}}]),
+        "k-older-art",
+    );
+    let art = t.cmds.core.tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "article").unwrap();
+        flynnos_items::ids::display(it.id)
+    });
+    assert!(read(&t, &was).get("older").is_none());
+    as_agent(
+        &t,
+        json!([{"op": "update", "id": art, "expected_version": version(&t, &art),
+                "set": {"body": "no file now"}}]),
+        "k-older-upd",
+    );
+    let list = listed(&t);
+    let rows = list["files"].as_array().unwrap();
+    let older = |hash: &str| {
+        let blob = format!("blob:sha256:{hash}");
+        rows.iter().find(|f| f["blob"] == blob).unwrap()["older"].clone()
+    };
+    assert_eq!(older(&was), json!([art]), "{list}");
+    assert_eq!(older(&never), json!([]), "{list}");
+    assert_eq!(read(&t, &was)["older"], json!([art]));
+    let _ = std::fs::remove_dir_all(&dir);
+}

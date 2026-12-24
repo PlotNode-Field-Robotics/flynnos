@@ -437,6 +437,34 @@ fn only_loose_uploads_wait_for_an_article() {
     assert_eq!(l["fields"]["needs"]["waiting_count"], 2, "{l}");
 }
 
+/// FT-1554: a file taken off a person record is counted as waiting, and its
+/// hash is not offered to whoever reads `@codex`.
+#[test]
+fn a_file_taken_off_a_person_is_counted_and_not_offered() {
+    let t = boot("wait-hidden");
+    let up = |byte: u8, key: &str| -> String {
+        let r = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[byte; 32]),"filename":"f.bin"}],"idempotency_key":key}),
+        );
+        r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+    };
+    let private = up(1, "key-up-1554-001");
+    let loose = up(2, "key-up-1554-002");
+    t.apply(
+        json!([{"op":"create","kind":"person","as":"$p","fields":{"full_name":"Synthetic Person"}},
+            {"op":"attach","id":"$p","blob":private,"filename":"f.bin"}]),
+        "key-apply-1554-1",
+    );
+    t.apply(json!([{"op":"detach","link":"LK-1"}]), "key-apply-1554-2");
+    let l = get(&t, "@codex", "full");
+    let needs = &l["fields"]["needs"];
+    assert_eq!(needs["waiting_count"], 2, "{l}");
+    let offered = needs["waiting_files"].to_string();
+    assert!(offered.contains(&loose), "{l}");
+    assert!(!offered.contains(&private), "{l}");
+}
+
 /// FT-898: under a byte budget @codex cuts its lists (waiting files) and
 /// keeps the usage examples whole, so they can still be sent.
 #[test]

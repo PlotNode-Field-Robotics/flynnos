@@ -34,6 +34,8 @@ export interface FileReport {
   blockers: string[];
   text_stays_in_history: boolean;
   forgotten?: { at: number };
+  /** Codex articles an older version of which names the file. */
+  older?: string[];
 }
 
 export function readFile(hex: string): Promise<FileReport> {
@@ -47,6 +49,8 @@ export interface LooseFile {
   names: string[];
   /** A record that is never named here once used it: no name, no download. */
   name_hidden: boolean;
+  /** Codex articles an older version of which names the file. */
+  older?: string[];
   mime: string;
   size: number;
   uploaded: { at: number; by: string };

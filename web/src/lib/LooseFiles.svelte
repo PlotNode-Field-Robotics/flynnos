@@ -7,6 +7,7 @@
   import ForgetFile from './ForgetFile.svelte';
   import { listLoose, type LooseFile, type LooseList } from './forget';
   import { sizeText } from './item';
+  import { itemHref } from './router.svelte';
 
   let { onchanged }: { /** Read the page behind again. */ onchanged: () => void } = $props();
 
@@ -47,6 +48,7 @@
             <p><strong>{nameOf(f)}</strong></p>
             <p class="hint">{f.mime}, {sizeText(f.size)}</p>
             <p class="hint">Uploaded {day.format(new Date(f.uploaded.at))} by {f.uploaded.by}</p>
+            {#each f.older ?? [] as id (id)}<p>An older version of <a href={itemHref(id)}>{id}</a> uses this.</p>{/each}
             {#if !f.name_hidden}<a href={`/api/v1/owner/files/${hexOf(f)}`} download>Download to look at it</a>{/if}
             <FileMore name={f.names[0] ?? `the file of ${sizeText(f.size)}`} onforget={() => sheet?.open(hexOf(f))} />
           </li>

@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const FORGET_FILE: &str = "forget_file";
 
 /// The kinds whose items a report counts and never names (the Portal's
-/// hidden kinds: people records and Flynn's marks, RL-53, FT-715).
-pub const HIDDEN_KINDS: [&str; 2] = ["person", flynnos_items::MARK_KIND];
+/// hidden kinds).
+pub use flynnos_items::model::HIDDEN_KINDS;
 
 /// Planned forgets held at once; a new one drops the oldest.
 const MAX_HELD: usize = 16;
@@ -216,6 +216,8 @@ pub struct Loose {
     /// A hidden kind once used it: its name is not said and its bytes are
     /// not given out.
     pub private: bool,
+    /// The Codex articles an older version of which names it.
+    pub older: Vec<String>,
 }
 
 /// The files on nothing.
@@ -227,6 +229,25 @@ pub struct Unattached {
     pub total: usize,
     /// Stored files that only hidden kinds use: a count, never listed.
     pub hidden: usize,
+}
+
+/// For each file, the Codex articles that named it in an older version and no
+/// longer use it: rolling one back would want the file again. It reads every
+/// article's history, so only the owner's reads call it.
+pub fn older_versions(view: &View) -> BTreeMap<&str, Vec<String>> {
+    let users = view.blob_users();
+    let mut out: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for it in view.items.values() {
+        if it.kind != "article" || it.voided {
+            continue;
+        }
+        for hash in view.blobs_ever_named(it) {
+            if !users.get(hash).is_some_and(|u| u.contains(&(it.id, true))) {
+                out.entry(hash).or_default().push(display(it.id));
+            }
+        }
+    }
+    out
 }
 
 /// [`View::unused_blobs`], newest first and at most `cap`, with what may
@@ -252,13 +273,11 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
     let total = found.len();
     found.sort_by_key(|(_, b)| std::cmp::Reverse((b.meta.t, b.no)));
     found.truncate(cap);
+    let private = view.hidden_blobs();
+    let mut older = older_versions(view);
     let mut names: BTreeMap<&str, BTreeSet<String>> = found
         .iter()
-        .filter(|(h, _)| {
-            !users
-                .get(h)
-                .is_some_and(|u| u.iter().any(|(i, _)| secret(i)))
-        })
+        .filter(|(h, _)| !private.contains(h))
         .map(|(h, _)| (*h, BTreeSet::new()))
         .collect();
     for r in view.links.records() {
@@ -297,6 +316,7 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
                 uploaded_at: b.meta.t,
                 uploaded_by: b.meta.agent.clone(),
                 private: said.is_none(),
+                older: older.remove(hash).unwrap_or_default(),
                 names: said.unwrap_or_default().into_iter().collect(),
             }
         })

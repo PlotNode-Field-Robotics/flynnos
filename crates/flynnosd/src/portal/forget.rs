@@ -4,7 +4,7 @@
 //! deletes the bytes once the record is committed.
 
 use super::*;
-use flynnos_tron::interim::forget::{Report, report, unattached};
+use flynnos_tron::interim::forget::{Report, older_versions, report, unattached};
 use std::time::Duration;
 
 /// The waits before a purge that failed is tried again: an upload may hold
@@ -75,8 +75,13 @@ where
     /// `POST /api/v1/owner/file`: one stored file, for a signed-in session.
     pub(super) fn read_file(&self, blob: &str) -> CommandReply {
         let found = blob.strip_prefix("blob:sha256:").and_then(|hash| {
-            let r = self.core.tron.reader().read(|v, _| report(v, hash))?;
-            Some(read_json(hash, &r))
+            self.core.tron.reader().read(|v, _| {
+                let mut j = read_json(hash, &report(v, hash)?);
+                if let Some(ids) = older_versions(v).get(hash) {
+                    j["older"] = json!(ids);
+                }
+                Some(j)
+            })
         });
         match found {
             Some(body) => CommandReply {
@@ -105,6 +110,7 @@ where
                     "blob": format!("blob:sha256:{}", f.hash),
                     "names": f.names,
                     "name_hidden": f.private,
+                    "older": f.older,
                     "mime": f.mime,
                     "size": f.size,
                     "uploaded": {"at": f.uploaded_at, "by": f.uploaded_by},
