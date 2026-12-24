@@ -1,97 +1,146 @@
 //! The real transport against a local server whose TLS is wrong (FT-1376):
 //! each is a refusal that is said at once, never an outage. The certificates
-//! are made here, by `openssl`, for names that do not exist.
+//! and their keys are made here at run time with `ring`, for names that do not
+//! exist. No outside program: the virtual ARCADE twins have no `openssl`
+//! (FT-46).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
-use rustls::pki_types::pem::PemObject;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tentacle::keys::DeviceKey;
 use tentacle::push::{self, Https, Transport};
 use tentacle::spool::{Kind, Spool};
 
-fn openssl(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("openssl")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "openssl {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+/// One DER value: a tag, the length, the content.
+fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    let n = body.len();
+    let mut out = vec![tag];
+    match n {
+        0..=127 => out.push(n as u8),
+        128..=255 => out.extend([0x81, n as u8]),
+        _ => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(body);
+    out
 }
 
-/// A test CA (`ca.pem`) and one certificate of it for `san`.
-fn certs(name: &str, san: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("tentacle-tls-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    openssl(
-        &d,
-        &[
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "2",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.pem",
-            "-subj",
-            "/CN=Synthetic Test CA",
-        ],
+fn seq(parts: &[&[u8]]) -> Vec<u8> {
+    der(0x30, parts)
+}
+
+/// The algorithm identifier of Ed25519 (1.3.101.112).
+fn ed25519() -> Vec<u8> {
+    seq(&[&der(0x06, &[&[0x2b, 0x65, 0x70]])])
+}
+
+/// A distinguished name of one common name.
+fn dn(cn: &str) -> Vec<u8> {
+    let attr = seq(&[&der(0x06, &[&[0x55, 4, 3]]), &der(0x0c, &[cn.as_bytes()])]);
+    seq(&[&der(0x31, &[&attr])])
+}
+
+/// One extension of the 2.5.29 family.
+fn extension(id: u8, value: &[u8]) -> Vec<u8> {
+    seq(&[&der(0x06, &[&[0x55, 0x1d, id]]), &der(0x04, &[value])])
+}
+
+fn new_key() -> (Vec<u8>, Ed25519KeyPair) {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    (pkcs8.as_ref().to_vec(), pair)
+}
+
+/// A version 3 certificate for `key`, signed by the CA's key.
+fn certificate(
+    subject: &str,
+    key: &Ed25519KeyPair,
+    ca: &Ed25519KeyPair,
+    (from, to): (&str, &str),
+    extensions: &[Vec<u8>],
+) -> Vec<u8> {
+    let tbs = seq(&[
+        &der(0xa0, &[&der(0x02, &[&[2]])]),
+        &der(0x02, &[&[1 + u8::from(subject != CA_NAME)]]),
+        &ed25519(),
+        &dn(CA_NAME),
+        &seq(&[&der(0x18, &[from.as_bytes()]), &der(0x18, &[to.as_bytes()])]),
+        &dn(subject),
+        &seq(&[&ed25519(), &der(0x03, &[&[0], key.public_key().as_ref()])]),
+        &der(0xa3, &[&seq(&[&extensions.concat()])]),
+    ]);
+    let signature = der(0x03, &[&[0], ca.sign(&tbs).as_ref()]);
+    seq(&[&tbs, &ed25519(), &signature])
+}
+
+fn pem(cert: &[u8]) -> Vec<u8> {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in cert.chunks(3) {
+        let mut b = [0u8; 3];
+        b[..chunk.len()].copy_from_slice(chunk);
+        let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+        for i in 0..4 {
+            text.push(if i <= chunk.len() {
+                char::from(ABC[(n >> (18 - 6 * i)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    format!("-----BEGIN CERTIFICATE-----\n{text}\n-----END CERTIFICATE-----\n").into_bytes()
+}
+
+const CA_NAME: &str = "Synthetic Test CA";
+/// Good for as long as these tests will be.
+const CURRENT: (&str, &str) = ("20200101000000Z", "29990101000000Z");
+/// Long past.
+const EXPIRED: (&str, &str) = ("20200101000000Z", "20200102000000Z");
+
+/// The one address a server here answers on, and a name it does not have.
+const THIS_HOST: (u8, &[u8]) = (0x87, &[127, 0, 0, 1]);
+const OTHER_NAME: (u8, &[u8]) = (0x82, b"other.example.test");
+
+/// A test CA and one server certificate of it.
+struct Certs {
+    ca: Vec<u8>,
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+}
+
+fn certs((kind, san): (u8, &[u8]), valid: (&str, &str)) -> Certs {
+    let (_, ca_key) = new_key();
+    let (key, leaf_key) = new_key();
+    // basicConstraints CA:TRUE, keyUsage keyCertSign
+    let ca_extensions = [
+        extension(0x13, &seq(&[&der(0x01, &[&[0xff]])])),
+        extension(0x0f, &der(0x03, &[&[2, 0x04]])),
+    ];
+    // subjectAltName, extendedKeyUsage serverAuth
+    let server_auth = der(0x06, &[&[0x2b, 6, 1, 5, 5, 7, 3, 1]]);
+    let leaf_extensions = [
+        extension(0x11, &seq(&[&der(kind, &[san])])),
+        extension(0x25, &seq(&[&server_auth])),
+    ];
+    let ca = certificate(CA_NAME, &ca_key, &ca_key, CURRENT, &ca_extensions);
+    let leaf = certificate(
+        "kora.example.test",
+        &leaf_key,
+        &ca_key,
+        valid,
+        &leaf_extensions,
     );
-    openssl(
-        &d,
-        &[
-            "req",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            "leaf.key",
-            "-out",
-            "leaf.csr",
-            "-subj",
-            "/CN=kora.example.test",
-        ],
-    );
-    std::fs::write(
-        d.join("ext"),
-        format!("subjectAltName={san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"),
-    )
-    .unwrap();
-    openssl(
-        &d,
-        &[
-            "x509",
-            "-req",
-            "-in",
-            "leaf.csr",
-            "-CA",
-            "ca.pem",
-            "-CAkey",
-            "ca.key",
-            "-CAcreateserial",
-            "-days",
-            "2",
-            "-extfile",
-            "ext",
-            "-out",
-            "leaf.pem",
-        ],
-    );
-    d
+    Certs {
+        ca: pem(&ca),
+        leaf,
+        key,
+    }
 }
 
 fn listen(serve: impl Fn(TcpStream) + Send + 'static) -> String {
@@ -109,12 +158,9 @@ fn listen(serve: impl Fn(TcpStream) + Send + 'static) -> String {
 // rustls marks the ring provider deprecated only because it has no
 // post-quantum key exchange; ring is the provider this workspace chose.
 #[allow(deprecated)]
-fn tls_server(d: &Path) -> String {
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(d.join("leaf.pem"))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let key = PrivateKeyDer::from_pem_file(d.join("leaf.key")).unwrap();
+fn tls_server(c: &Certs) -> String {
+    let certs = vec![CertificateDer::from(c.leaf.clone())];
+    let key = PrivateKeyDer::Pkcs8(c.key.clone().into());
     let cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -144,15 +190,14 @@ fn tls_server(d: &Path) -> String {
     })
 }
 
-fn post(base: &str, ca: Option<&Path>) -> Result<u16, String> {
-    let pem = ca.map(|p| std::fs::read(p).unwrap());
-    Https::new(base, Duration::from_secs(10), pem.as_deref())?
+fn post(base: &str, ca: Option<&[u8]>) -> Result<u16, String> {
+    Https::new(base, Duration::from_secs(10), ca)?
         .post("/kora/v1/ingest", b"{}", &[])
         .map(|r| r.status)
 }
 
 /// What the pusher makes of it: a try that is not an outage.
-fn not_away(base: &str, ca: Option<&Path>) {
+fn not_away(base: &str, ca: Option<&[u8]>) {
     let (away, line) = tried(base, ca);
     assert!(!away);
     assert!(line.is_some());
@@ -160,9 +205,8 @@ fn not_away(base: &str, ca: Option<&Path>) {
 
 /// One try of the pusher: whether it found Kora away, and the line it would
 /// write at once.
-fn tried(base: &str, ca: Option<&Path>) -> (bool, Option<String>) {
-    let pem = ca.map(|p| std::fs::read(p).unwrap());
-    let https = Https::new(base, Duration::from_secs(10), pem.as_deref()).unwrap();
+fn tried(base: &str, ca: Option<&[u8]>) -> (bool, Option<String>) {
+    let https = Https::new(base, Duration::from_secs(10), ca).unwrap();
     let mut p = push::Pusher::new(
         Box::new(https),
         DeviceKey::from_seed([3; 32]),
@@ -193,10 +237,10 @@ fn tried(base: &str, ca: Option<&Path>) -> (bool, Option<String>) {
 
 #[test]
 fn an_untrusted_certificate_is_a_tls_error_and_no_outage() {
-    let d = certs("untrusted", "IP:127.0.0.1");
-    let base = tls_server(&d);
+    let c = certs(THIS_HOST, CURRENT);
+    let base = tls_server(&c);
     // the control: with its CA pinned the same server is fine
-    assert_eq!(post(&base, Some(&d.join("ca.pem"))), Ok(200));
+    assert_eq!(post(&base, Some(&c.ca)), Ok(200));
     let why = post(&base, None).unwrap_err();
     assert_eq!(why, "TLS error: the certificate's issuer is not trusted");
     not_away(&base, None);
@@ -204,55 +248,20 @@ fn an_untrusted_certificate_is_a_tls_error_and_no_outage() {
 
 #[test]
 fn a_certificate_for_another_name_is_a_tls_error_and_no_outage() {
-    let d = certs("name", "DNS:other.example.test");
-    let base = tls_server(&d);
-    let ca = d.join("ca.pem");
-    let why = post(&base, Some(&ca)).unwrap_err();
+    let c = certs(OTHER_NAME, CURRENT);
+    let base = tls_server(&c);
+    let why = post(&base, Some(&c.ca)).unwrap_err();
     assert_eq!(why, "TLS error: the certificate is for another name");
-    not_away(&base, Some(&ca));
+    not_away(&base, Some(&c.ca));
 }
 
 #[test]
 fn an_expired_certificate_is_said_at_once() {
-    let d = certs("expired", "IP:127.0.0.1");
-    // the same key and request, signed again for days long past
-    std::fs::write(d.join("index.txt"), "").unwrap();
-    std::fs::write(d.join("serial"), "1000\n").unwrap();
-    std::fs::write(
-        d.join("ca.cnf"),
-        "[ca]\ndefault_ca = t\n[t]\ndatabase = index.txt\nserial = serial\n\
-         new_certs_dir = .\ndefault_md = sha256\npolicy = p\n[p]\ncommonName = supplied\n",
-    )
-    .unwrap();
-    openssl(
-        &d,
-        &[
-            "ca",
-            "-batch",
-            "-notext",
-            "-config",
-            "ca.cnf",
-            "-cert",
-            "ca.pem",
-            "-keyfile",
-            "ca.key",
-            "-in",
-            "leaf.csr",
-            "-out",
-            "leaf.pem",
-            "-extfile",
-            "ext",
-            "-startdate",
-            "20200101000000Z",
-            "-enddate",
-            "20200102000000Z",
-        ],
-    );
-    let base = tls_server(&d);
-    let ca = d.join("ca.pem");
-    let why = post(&base, Some(&ca)).unwrap_err();
+    let c = certs(THIS_HOST, EXPIRED);
+    let base = tls_server(&c);
+    let why = post(&base, Some(&c.ca)).unwrap_err();
     assert_eq!(why, "TLS error: the certificate has expired");
-    not_away(&base, Some(&ca));
+    not_away(&base, Some(&c.ca));
 }
 
 #[test]

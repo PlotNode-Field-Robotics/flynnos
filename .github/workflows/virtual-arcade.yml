@@ -14,7 +14,7 @@
 #                (a 3 GB allocation must be OOM-killed)
 #             b  the soak: random DISC batches on a file store with reopen, torn
 #                tails and rollover (crates/disc-store-file/examples/soak.rs)
-#             c  memory pressure: the tests run beside a hog holding ~1.65 GB
+#             c  memory pressure: the tests run beside a hog holding ~1.5 GB
 #             d  kill -9 recovery: the soak is killed at random moments and the
 #                file must reopen, replay and verify (a process kill, not power loss)
 #   qemu    boot smoke: a Debian arm64 kernel in QEMU `virt` (software emulation)
@@ -128,7 +128,15 @@ jobs:
           TWINS: "a b c d"
           IMG_trixie: arcade-twin:trixie
           IMG_bookworm: arcade-twin:bookworm
-          BUDGET_KB: "262144"
+          # Peak RSS allowed per test executable: 384 MB, up from 256 MB
+          # (FT-46). Why: a test executable that uses the log scrubber holds
+          # one set of its compiled regex caches for each of up to nine
+          # threads (regex keeps the owner's and eight stacks picked by thread
+          # id), and the test harness gives every test a new thread. About
+          # 32 MB a set, so such a binary levels off near 320 MB whatever its
+          # tests do. Measured 12-24: 255 MB on 12-22, 280 MB after the
+          # scrubber grew. Kora herself is smaller: one set on the device.
+          BUDGET_KB: "393216"
         run: |
           export BIN_DIR="$RUNNER_TEMP/bin" OUT="$RUNNER_TEMP/twin-out"
           rc=0
