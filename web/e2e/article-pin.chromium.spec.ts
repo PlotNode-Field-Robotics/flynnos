@@ -81,7 +81,6 @@ test('a pinned article changed since by an agent says so, on its page and in the
   const d = state.detail['CDX-1'] as { article: Record<string, unknown> };
   d.article.pinned = true;
   d.article.changed_since_pin = 'desk-a';
-  state.items.push({ id: 'CDX-1', v: 'v:3', kind: 'article', title: 'Synthetic standing note', tags: [], updated: T0, seq: 1 });
   await page.goto('/i/CDX-1');
   await expect(page.getByTestId('changed-since-pin')).toHaveText('changed since you pinned it, by desk-a');
   await page.goto('/codex');
