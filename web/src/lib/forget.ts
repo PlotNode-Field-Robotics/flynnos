@@ -1,7 +1,7 @@
 // The owner's forget-a-file (FT-1554): what the server knows about one stored
 // file before it is forgotten (POST /api/v1/owner/file, a read). The forget
 // itself goes through the owner step-up (lib/auth.ts asOwner).
-import { postJson } from './api';
+import { getJson, postJson } from './api';
 
 /** One place the file is used, on an item that may be named. */
 export interface FilePlace {
@@ -34,8 +34,36 @@ export interface FileReport {
   blockers: string[];
   text_stays_in_history: boolean;
   forgotten?: { at: number };
+  /** Codex articles an older version of which names the file. */
+  older?: string[];
 }
 
 export function readFile(hex: string): Promise<FileReport> {
   return postJson<FileReport>('/owner/file', { blob: `blob:sha256:${hex}` });
+}
+
+/** One stored file that is on no item. */
+export interface LooseFile {
+  blob: string;
+  /** Empty: it has none, or (`name_hidden`) it is not said. */
+  names: string[];
+  /** A record that is never named here once used it: no name, no download. */
+  name_hidden: boolean;
+  /** Codex articles an older version of which names the file. */
+  older?: string[];
+  mime: string;
+  size: number;
+  uploaded: { at: number; by: string };
+}
+
+export interface LooseList {
+  /** Newest first, at most 200. */
+  files: LooseFile[];
+  total: number;
+  /** Files only records that are never named here use: a count. */
+  hidden: number;
+}
+
+export function listLoose(): Promise<LooseList> {
+  return getJson<LooseList>('/owner/files');
 }

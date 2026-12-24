@@ -128,6 +128,7 @@
         {:else}
           <p>It is not used anywhere.</p>
         {/if}
+        {#each file.older ?? [] as id (id)}<p>An older version of <a href={itemHref(id)} onclick={close}>{id}</a> uses this.</p>{/each}
         {#if file.forgotten}
           <p data-testid="forget-already">{forgottenText(file.forgotten.at)}.</p>
         {:else if file.blockers.length}

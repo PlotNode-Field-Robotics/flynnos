@@ -16,6 +16,9 @@
 //! the size the ledger recorded for the blob. Anything else is `NotFound`. The
 //! route streams the open file in chunks, so nothing here reads a file whole.
 //!
+//! A file on no item has its own door, [`BlobSource::unattached`] (FT-1554):
+//! a download only, and never one a hidden kind once used.
+//!
 //! Size variants (`?w=400|1200`, Codex C1, FT-1028) go through the same
 //! visibility rule and the same open, then the viewer's jailed worker and its
 //! cache ([`flynnos_preview::pages::render_page`]). Only a picture the browser
@@ -24,12 +27,14 @@
 
 use crate::portal_item::{VisibleBlob, visible_blob};
 use flynnos_blobs::{BlobId, BlobStore};
+use flynnos_items::model::View;
 use flynnos_items::store::ItemReader;
 use flynnos_portal_api::{
     BlobAnswer, BlobFile, BlobSource, PageAnswer, VariantAnswer, served_type,
 };
 use flynnos_preview::pages::{PageError, PageImage, PageRequest, render_page};
 use flynnos_preview::viewer::Viewer;
+use flynnos_tron::interim::forget::unattached;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -70,6 +75,13 @@ where
 {
     fn blob(&self, hex: &str) -> BlobAnswer {
         let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
+            return BlobAnswer::NotFound;
+        };
+        open_visible(&self.root, hex, vis)
+    }
+
+    fn unattached(&self, hex: &str) -> BlobAnswer {
+        let Some(vis) = self.reader.read(|v, _| unattached_download(v, hex)) else {
             return BlobAnswer::NotFound;
         };
         open_visible(&self.root, hex, vis)
@@ -165,6 +177,21 @@ fn is_pdf(vis: &VisibleBlob) -> bool {
 fn has_variants(vis: &VisibleBlob) -> bool {
     let (ctype, inline) = served_type(&vis.mime);
     inline && vis.show && ctype.starts_with("image/")
+}
+
+/// A file on no item that no hidden kind ever used: a download only.
+fn unattached_download(v: &View, hex: &str) -> Option<VisibleBlob> {
+    let f = unattached(v, usize::MAX)
+        .files
+        .into_iter()
+        .find(|f| f.hash == hex && !f.private)?;
+    Some(VisibleBlob {
+        mime: f.mime,
+        size: f.size,
+        filename: f.names.into_iter().next().unwrap_or_else(|| "file".into()),
+        show: false,
+        forgotten: None,
+    })
 }
 
 /// Open the stored file for a blob the ledger says may be served.

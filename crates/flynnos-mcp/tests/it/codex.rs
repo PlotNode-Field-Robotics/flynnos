@@ -31,6 +31,10 @@ fn plugins() -> Plugins {
 }
 
 fn boot(tag: &str) -> T {
+    boot_with(tag, plugins())
+}
+
+fn boot_with(tag: &str, plugins: Plugins) -> T {
     let dir = std::env::temp_dir().join(format!("fmcodex-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("root")).unwrap();
@@ -38,7 +42,7 @@ fn boot(tag: &str) -> T {
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let tron = Tron::boot(
         MemStore::new(),
-        plugins(),
+        plugins,
         TronConfig::default(),
         clock.clone(),
         Arc::new(CounterRng::default()),
@@ -410,8 +414,8 @@ fn files_are_listed_once_and_cut_before_the_body() {
     );
 }
 
-/// FT-963: a file once attached, or named by a record, is not waiting for
-/// an article; a loose upload still is.
+/// FT-963, FT-1554: a file an item names is not waiting for an article; a
+/// loose upload is, and so is one whose attachment was removed.
 #[test]
 fn only_loose_uploads_wait_for_an_article() {
     let t = boot("wait963");
@@ -434,7 +438,44 @@ fn only_loose_uploads_wait_for_an_article() {
     let lk = get(&t, "CDX-1", "work")["attachments"][0]["lk"].clone();
     t.apply(json!([{"op":"detach","link":lk}]), "key-apply-963-02");
     let l = get(&t, "@codex", "full");
-    assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 2, "{l}");
+}
+
+/// FT-1554: a file taken off a person record is counted as waiting, and its
+/// hash is not offered to whoever reads `@codex`.
+#[test]
+fn a_file_taken_off_a_person_is_counted_and_not_offered() {
+    // person records come with the full plugin set, not the Codex's alone
+    let t = boot_with(
+        "wait-hidden",
+        flynnos_mcp::default_plugins(&HomeZone::default()).unwrap(),
+    );
+    let up = |byte: u8, key: &str| -> String {
+        let r = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[byte; 32]),"filename":"f.bin"}],"idempotency_key":key}),
+        );
+        r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+    };
+    let private = up(1, "key-up-1554-001");
+    let loose = up(2, "key-up-1554-002");
+    t.apply(
+        json!([{"op":"create","kind":"person","as":"$p","fields":{"full_name":"Synthetic Person"}},
+            {"op":"attach","id":"$p","blob":private,"filename":"f.bin"}]),
+        "key-apply-1554-1",
+    );
+    let hex = private.strip_prefix("blob:sha256:").unwrap();
+    let link = t
+        .core
+        .store
+        .read(|v, _| v.blob_attachments(hex)[0].display());
+    t.apply(json!([{"op":"detach","link":link}]), "key-apply-1554-2");
+    let l = get(&t, "@codex", "full");
+    let needs = &l["fields"]["needs"];
+    assert_eq!(needs["waiting_count"], 2, "{l}");
+    let offered = needs["waiting_files"].to_string();
+    assert!(offered.contains(&loose), "{l}");
+    assert!(!offered.contains(&private), "{l}");
 }
 
 /// FT-898: under a byte budget @codex cuts its lists (waiting files) and

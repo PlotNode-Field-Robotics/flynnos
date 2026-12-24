@@ -132,6 +132,8 @@ export interface MockState {
   ownerApplied: Record<string, unknown>[];
   /** Stored files POST /owner/file knows, by hex hash (FT-1554). */
   storedFiles: Record<string, StoredFileMock>;
+  /** What GET /owner/files answers; null: it fails. Absent: no such files. */
+  loose?: { files: { blob: string; names: string[]; name_hidden: boolean; older?: string[]; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; hidden: number } | null;
   /** The next forget is done, but the server could not delete everything. */
   purgeIncomplete?: boolean;
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
@@ -1069,6 +1071,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     ownerPlans: new Map(),
     ownerApplied: [],
     storedFiles: {},
+    loose: { files: [], total: 0, hidden: 0 },
     marks: newMarks(),
     notes: [],
     loseAnswer: new Set(),
@@ -1296,6 +1299,10 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
 function forgetStored(state: MockState, hex: string) {
   const forgotten = { at: T0 + 7_200_000 };
   state.storedFiles[hex]!.forgotten = forgotten;
+  if (state.loose) {
+    state.loose.files = state.loose.files.filter((f) => f.blob !== `blob:sha256:${hex}`);
+    state.loose.total = state.loose.files.length;
+  }
   type Version = { blob: string; forgotten?: { at: number } };
   type Detail = { attachments?: { hash: string; inline: boolean; forgotten?: { at: number } }[]; article?: { files: (Version & { older: Version[] })[] } };
   for (const d of Object.values(state.detail as Record<string, Detail>)) {
@@ -1521,7 +1528,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const words = q.split(/\s+/).filter(Boolean);
       const hits = cards.filter((c) => words.every((w) => String(c.title).toLowerCase().includes(w)));
       return json(route, 200, {
-        count: cards.length, waiting_files: 0, cards,
+        count: cards.length, waiting_files: state.loose?.total ?? 0, cards,
         ...(q ? { search: { query: q, count: hits.length, hits: hits.map((c) => ({ id: c.id, snippet: null })), partial: false, ignored: null, searched_as_words: null } } : {}),
       });
     }
@@ -2020,6 +2027,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           unsorted_open: 4,
           categories: state.categories.map(({ archived, ...c }) => ({ ...c, hidden: archived === true || !live.has(c.code.split('.')[0]!) })),
         });
+      }
+      // the stored files on no item (FT-1554)
+      case 'GET /owner/files': {
+        if (await deny()) return;
+        return state.loose ? json(route, 200, state.loose) : json(route, 500, { error: 'internal' });
       }
       // one stored file, before it is forgotten (FT-1554)
       case 'POST /owner/file': {

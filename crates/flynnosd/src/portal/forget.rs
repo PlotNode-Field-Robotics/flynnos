@@ -4,7 +4,7 @@
 //! deletes the bytes once the record is committed.
 
 use super::*;
-use flynnos_tron::interim::forget::{Report, report};
+use flynnos_tron::interim::forget::{Report, older_versions, report, unattached};
 use std::time::Duration;
 
 /// The waits before a purge that failed is tried again: an upload may hold
@@ -21,6 +21,9 @@ pub(crate) fn log_purge(why: &str) {
 
 /// What the confirm must say about pulled-out text.
 const HISTORY_NOTE: &str = "Text pulled out of this file into an article stops being shown, but stays in the permanent history.";
+
+/// The most files the list of those on no item sends; `total` counts all.
+const MAX_LISTED: usize = 200;
 
 /// The read the button shows. `uses` is what `forget_file` sends back.
 fn read_json(hash: &str, r: &Report) -> Value {
@@ -72,8 +75,13 @@ where
     /// `POST /api/v1/owner/file`: one stored file, for a signed-in session.
     pub(super) fn read_file(&self, blob: &str) -> CommandReply {
         let found = blob.strip_prefix("blob:sha256:").and_then(|hash| {
-            let r = self.core.tron.reader().read(|v, _| report(v, hash))?;
-            Some(read_json(hash, &r))
+            self.core.tron.reader().read(|v, _| {
+                let mut j = read_json(hash, &report(v, hash)?);
+                if let Some(ids) = older_versions(v).get(hash) {
+                    j["older"] = json!(ids);
+                }
+                Some(j)
+            })
         });
         match found {
             Some(body) => CommandReply {
@@ -84,6 +92,34 @@ where
                 status: StatusCode::NOT_FOUND,
                 body: json!({"error": "not_found", "message": "no such stored file"}),
             },
+        }
+    }
+
+    /// `GET /api/v1/owner/files`: the stored files on no item. No bytes.
+    pub(super) fn read_unattached(&self) -> CommandReply {
+        let u = self
+            .core
+            .tron
+            .reader()
+            .read(|v, _| unattached(v, MAX_LISTED));
+        let files: Vec<Value> = u
+            .files
+            .iter()
+            .map(|f| {
+                json!({
+                    "blob": format!("blob:sha256:{}", f.hash),
+                    "names": f.names,
+                    "name_hidden": f.private,
+                    "older": f.older,
+                    "mime": f.mime,
+                    "size": f.size,
+                    "uploaded": {"at": f.uploaded_at, "by": f.uploaded_by},
+                })
+            })
+            .collect();
+        CommandReply {
+            status: StatusCode::OK,
+            body: json!({"files": files, "total": u.total, "hidden": u.hidden}),
         }
     }
 

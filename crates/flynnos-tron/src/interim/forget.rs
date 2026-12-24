@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const FORGET_FILE: &str = "forget_file";
 
 /// The kinds whose items a report counts and never names (the Portal's
-/// hidden kinds: people records and Flynn's marks, RL-53, FT-715).
-pub const HIDDEN_KINDS: [&str; 2] = ["person", flynnos_items::MARK_KIND];
+/// hidden kinds).
+pub use flynnos_items::model::HIDDEN_KINDS;
 
 /// Planned forgets held at once; a new one drops the oldest.
 const MAX_HELD: usize = 16;
@@ -201,6 +201,131 @@ pub fn report(view: &View, hash: &str) -> Option<Report> {
         forgotten: view.forgotten_at(hash),
         digest: hash_value(&json!(all)),
     })
+}
+
+/// A stored file that is on nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loose {
+    pub hash: String,
+    pub size: u64,
+    pub mime: String,
+    pub uploaded_at: i64,
+    pub uploaded_by: String,
+    /// Its names, as [`report`] gives them; none when `private`.
+    pub names: Vec<String>,
+    /// A hidden kind once used it: its name is not said and its bytes are
+    /// not given out.
+    pub private: bool,
+    /// The Codex articles an older version of which names it.
+    pub older: Vec<String>,
+}
+
+/// The files on nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unattached {
+    /// Newest upload first.
+    pub files: Vec<Loose>,
+    /// How many there are, also past the cap on `files`.
+    pub total: usize,
+    /// Stored files that only hidden kinds use: a count, never listed.
+    pub hidden: usize,
+}
+
+/// For each file, the Codex articles that named it in an older version and no
+/// longer use it: rolling one back would want the file again. It reads every
+/// article's history, so only the owner's reads call it.
+pub fn older_versions(view: &View) -> BTreeMap<&str, Vec<String>> {
+    let users = view.blob_users();
+    let mut out: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for it in view.items.values() {
+        if it.kind != "article" || it.voided {
+            continue;
+        }
+        for hash in view.blobs_ever_named(it) {
+            if !users.get(hash).is_some_and(|u| u.contains(&(it.id, true))) {
+                out.entry(hash).or_default().push(display(it.id));
+            }
+        }
+    }
+    out
+}
+
+/// [`View::unused_blobs`], newest first and at most `cap`, with what may
+/// be said of each.
+pub fn unattached(view: &View, cap: usize) -> Unattached {
+    let users = view.blob_users();
+    let secret = |item: &u64| {
+        view.items
+            .get(item)
+            .is_some_and(|i| HIDDEN_KINDS.contains(&i.kind.as_str()))
+    };
+    let hidden = users
+        .iter()
+        .filter(|(h, u)| {
+            let mut live = u.iter().filter(|(_, live)| *live).peekable();
+            view.forgotten_at(h).is_none()
+                && view.blobs.get(**h).is_some_and(|b| b.size > 0)
+                && live.peek().is_some()
+                && live.all(|(item, _)| secret(item))
+        })
+        .count();
+    let mut found = view.unused_blobs();
+    let total = found.len();
+    found.sort_by_key(|(_, b)| std::cmp::Reverse((b.meta.t, b.no)));
+    found.truncate(cap);
+    let private = view.hidden_blobs();
+    let mut older = older_versions(view);
+    let mut names: BTreeMap<&str, BTreeSet<String>> = found
+        .iter()
+        .filter(|(h, _)| !private.contains(h))
+        .map(|(h, _)| (*h, BTreeSet::new()))
+        .collect();
+    for r in view.links.records() {
+        if let flynnos_links::Ref::Blob(h) = &r.to
+            && let Some(set) = names.get_mut(h.as_str())
+            && let Some(n) = r
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("filename"))
+                .and_then(Value::as_str)
+        {
+            set.insert(n.to_owned());
+        }
+    }
+    let uploads = view
+        .journal
+        .values()
+        .filter_map(|j| j.blob.get("names")?.as_object());
+    for (key, name) in uploads.flatten() {
+        if let Some(set) = key
+            .strip_prefix("blob:sha256:")
+            .and_then(|h| names.get_mut(h))
+            && let Some(n) = name.as_str()
+        {
+            set.insert(n.to_owned());
+        }
+    }
+    let files = found
+        .into_iter()
+        .map(|(hash, b)| {
+            let said = names.remove(hash);
+            Loose {
+                hash: hash.to_owned(),
+                size: b.size,
+                mime: b.mime.clone(),
+                uploaded_at: b.meta.t,
+                uploaded_by: b.meta.agent.clone(),
+                private: said.is_none(),
+                older: older.remove(hash).unwrap_or_default(),
+                names: said.unwrap_or_default().into_iter().collect(),
+            }
+        })
+        .collect();
+    Unattached {
+        files,
+        total,
+        hidden,
+    }
 }
 
 /// A planned forget, in memory like every plan.

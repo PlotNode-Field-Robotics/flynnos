@@ -17,6 +17,7 @@
   // server's Codex search; everything else narrows the cards here.
   import { onMount } from 'svelte';
   import Icon from '../lib/Icon.svelte';
+  import LooseFiles from '../lib/LooseFiles.svelte';
   import Picture from '../lib/Picture.svelte';
   import { MARK } from '../lib/item';
   import { itemHref, openItem } from '../lib/router.svelte';
@@ -41,12 +42,17 @@
   let data = $state<Landing | null>(null);
   let failed = $state(false);
   let loading = $state(true);
+  /** The list of files on no page is open. */
+  let loose = $state(false);
+  /** Counted up to read the landing again. */
+  let again = $state(0);
 
   const split = $derived(splitQuery(keep.q));
 
   // the server is asked again a moment after the last keystroke
   $effect(() => {
     const words = split.words;
+    void again;
     const ctl = new AbortController();
     loading = true;
     const t = setTimeout(
@@ -232,7 +238,7 @@
   {:else if data === null}
     <p class="dim" role="status">Loading the Codex.</p>
   {:else}
-    {#if unchecked || differN || disputed || data.waiting_files}
+    {#if unchecked || differN || disputed || data.waiting_files || loose}
       <section class="needs" aria-labelledby="needs-h">
         <h2 id="needs-h" class="group">Needs a look</h2>
         <div class="needrow">
@@ -245,12 +251,15 @@
           {#if disputed}
             <button type="button" class="need amber" onclick={() => (clearAll(), (keep.q = 'claim:disputed'))}><strong>{disputed}</strong> with a disputed fact</button>
           {/if}
-          {#if data.waiting_files}
-            <span class="need still"><strong>{data.waiting_files}</strong> {data.waiting_files === 1 ? 'file waits' : 'files wait'} for a page</span>
+          <!-- kept while the list is open, so the last forget leaves a way to close it -->
+          {#if data.waiting_files || loose}
+            <button type="button" class="need" aria-expanded={loose} onclick={() => (loose = !loose)}><strong>{data.waiting_files}</strong> {data.waiting_files === 1 ? 'file waits' : 'files wait'} for a page</button>
           {/if}
         </div>
       </section>
     {/if}
+
+    {#if loose}<LooseFiles onchanged={() => (again += 1)} />{/if}
 
     <!-- a phone: the areas as a row of chips, the facets folded -->
     <div class="narrow">
@@ -405,13 +414,6 @@
 
   .need.amber strong {
     color: var(--needs);
-  }
-
-  .need.still {
-    display: inline-flex;
-    align-items: center;
-    cursor: default;
-    border-style: dashed;
   }
 
   .chip {
