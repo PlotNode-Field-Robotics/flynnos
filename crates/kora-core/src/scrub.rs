@@ -168,9 +168,13 @@
 //! decoded lossily, and every pattern runs on the regex crate, which never
 //! backtracks (linear time in the input).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{SendError, Sender, channel, sync_channel};
 
 use regex::{Captures, Regex};
 
@@ -363,7 +367,92 @@ struct Patterns {
     uuid: Regex,
 }
 
+/// The patterns, to search with. Only a seated thread may call this (see
+/// [`seated`]): a search leaves caches behind for its thread.
 fn patterns() -> &'static Patterns {
+    thread_local!(static COUNTED: Cell<bool> = const { Cell::new(false) });
+    if !COUNTED.replace(true) {
+        CACHE_SETS.fetch_add(1, Ordering::Relaxed);
+    }
+    compiled()
+}
+
+/// Threads that have searched with the patterns.
+static CACHE_SETS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// May this thread search with the patterns itself?
+    static SEATED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How many sets of pattern caches this process has made. For tests.
+#[doc(hidden)]
+pub fn cache_sets() -> usize {
+    CACHE_SETS.load(Ordering::Relaxed)
+}
+
+/// Let this thread scrub by itself, without handing its texts over. For the
+/// one thread of a program that scrubs all the time (the Tentacle's
+/// pipeline): it then costs what it did, and the process holds two sets of
+/// caches in place of one. Only the first thread to ask gets it.
+pub fn claim_scrub_thread() {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    if !CLAIMED.swap(true, Ordering::Relaxed) {
+        SEATED.set(true);
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The thread that scrubs for every thread without a seat, one text at a
+/// time, or `None` if it could not be started.
+fn scrubbing_thread() -> Option<&'static Sender<Job>> {
+    static THREAD: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+    THREAD
+        .get_or_init(|| {
+            let (jobs, queue) = channel::<Job>();
+            std::thread::Builder::new()
+                .name("scrub".into())
+                .stack_size(8 << 20)
+                .spawn(move || {
+                    SEATED.set(true);
+                    for job in queue {
+                        job();
+                    }
+                })
+                .ok()
+                .map(|_| jobs)
+        })
+        .as_ref()
+}
+
+/// Run `f`, which searches with the patterns, on a seated thread: this one
+/// if it is, else the scrubbing thread. The `regex` crate keeps the caches
+/// of a search per thread (about 70 MB for one set of these patterns), so
+/// letting every thread search would cost a server hundreds of MB. A panic in
+/// `f` goes on in the caller, and the scrubbing thread lives on.
+fn seated<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let jobs = match scrubbing_thread() {
+        Some(jobs) if !SEATED.get() => jobs,
+        // no thread to hand over to: scrubbing here beats not scrubbing
+        _ => return f(),
+    };
+    let (answer, result) = sync_channel(1);
+    let job: Job = Box::new(move || {
+        let _ = answer.send(catch_unwind(AssertUnwindSafe(f)));
+    });
+    if let Err(SendError(job)) = jobs.send(job) {
+        job();
+    }
+    match result.recv() {
+        Ok(Ok(out)) => out,
+        Ok(Err(panic)) => resume_unwind(panic),
+        // never happens; no text goes on unscrubbed if it did
+        Err(_) => panic!("the scrubbing thread gave no answer"),
+    }
+}
+
+fn compiled() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| {
         // These patterns are fixed and tested; a failure to compile is a
@@ -980,7 +1069,7 @@ impl Scrubber {
     /// A scrubber with these settings.
     pub fn with_config(config: ScrubConfig) -> Scrubber {
         // Compile the patterns now, not on the first line.
-        let _ = patterns();
+        let _ = compiled();
         Scrubber {
             config,
             v4: BTreeMap::new(),
@@ -1081,8 +1170,28 @@ impl Scrubber {
 
     /// Scrub raw bytes (they may be invalid UTF-8, huge, or full of escapes).
     pub fn scrub_bytes(&mut self, input: &[u8]) -> Scrubbed {
+        if SEATED.get() {
+            return self.scrub_here(input, input.len());
+        }
+        // the scrubber and the text go over (no more of it than is read), and
+        // the scrubber comes back whatever happens
+        let total = input.len();
+        let read = total.min(self.config.max_bytes.saturating_add(1));
+        let input = input[..read].to_vec();
+        let mut scrubber = std::mem::take(self);
+        let (scrubber, out) = seated(move || {
+            let out = catch_unwind(AssertUnwindSafe(|| scrubber.scrub_here(&input, total)));
+            (scrubber, out)
+        });
+        *self = scrubber;
+        out.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// `input` is the front of a text of `total` bytes: all of it, or one
+    /// byte more than the cap.
+    fn scrub_here(&mut self, input: &[u8], total: usize) -> Scrubbed {
         let cap = self.config.max_bytes.min(input.len());
-        let truncated_bytes = input.len() - cap;
+        let truncated_bytes = total - cap;
         let mut text = String::from_utf8_lossy(&input[..cap]).into_owned();
         // The cap fell inside a run of non-blank bytes: the end of the text
         // is half a token, whatever it was. It is masked, so a secret at
@@ -2115,11 +2224,16 @@ const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'
 /// every key it takes for a secret (`auth`, `credentials`, `session_id`,
 /// `accessToken`, ...), for a server log line (FT-1806).
 pub fn cut_secret_values(line: &str) -> String {
+    let line = line.to_string();
+    seated(move || cut_secret_values_here(&line))
+}
+
+fn cut_secret_values_here(line: &str) -> String {
     let p = patterns();
     let (mut seen, mut extra, mut n) = (Vec::new(), Vec::new(), 0);
     let s = cut_flags(p, line, &mut n, &mut seen);
     let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
-    cut_password_values(&s)
+    cut_password_values_here(&s)
 }
 
 /// The password, secret flag and cookie rules alone, over one line, for a
@@ -2130,6 +2244,11 @@ pub fn cut_secret_values(line: &str) -> String {
 /// `<secret>` already there takes along what is glued to it. No address,
 /// e-mail or random-token rule runs.
 pub fn cut_password_values(line: &str) -> String {
+    let line = line.to_string();
+    seated(move || cut_password_values_here(&line))
+}
+
+fn cut_password_values_here(line: &str) -> String {
     let p = patterns();
     let (mut seen, mut n) = (Vec::new(), 0);
     let s = cut_flags(p, line, &mut n, &mut seen);
@@ -5170,7 +5289,11 @@ const MIN_RANDOM_RUNS: f64 = 0.35;
 ///   entropy is near what a random token of that length has
 ///   (at least `min(4.0, log2(len) - 0.9)` bits per character).
 pub fn looks_secret(tok: &str) -> bool {
-    judge(tok, true, true)
+    if SEATED.get() {
+        return judge(tok, true, true);
+    }
+    let tok = tok.to_string();
+    seated(move || judge(&tok, true, true))
 }
 
 /// [`looks_secret`], with or without [`very_random`] (`wide`) and

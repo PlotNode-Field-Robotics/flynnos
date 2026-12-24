@@ -830,6 +830,8 @@ const NAME_TAG_DOMAIN: &[u8] = b"flynnos/name-tag/1";
 
 /// Run until stopped.
 pub fn run(opts: Options) -> Result<(), String> {
+    // the pipeline runs on this thread and scrubs every line: it does its own
+    kora_core::scrub::claim_scrub_thread();
     let cfg = opts.config;
     let stop = opts.stop;
     let started = now_ms();
