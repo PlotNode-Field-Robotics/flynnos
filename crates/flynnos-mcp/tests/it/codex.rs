@@ -462,9 +462,12 @@ fn a_removed_pages_files_are_not_offered_again() {
     t.apply(
         json!([{"op":"create","kind":"article","as":"$a","fields":{"title":"Old page",
             "body":format!("the manual is {older}")}},
-            {"op":"attach","id":"$a","blob":attached,"filename":"f.bin"},
-            {"op":"comment","id":"$a","body":format!("see {said}")}]),
+            {"op":"attach","id":"$a","blob":attached,"filename":"f.bin"}]),
         "key-apply-void-1",
+    );
+    t.apply(
+        json!([{"op":"comment","id":"CDX-1","body":format!("see {said}")}]),
+        "key-apply-void-said",
     );
     let v = get(&t, "CDX-1", "work")["v"].clone();
     t.apply(
