@@ -387,6 +387,7 @@
         {#each article.tags as t (t)}<span class="chip dash">{t}</span>{/each}
         {#if wholeApplies}<span class="chip" data-testid="article-applies">Applies to {wholeApplies}</span>{/if}
         {#if article.pinned}<span class="chip pin">Pinned</span>{/if}
+        {#if article.changed_since_pin}<span class="chip" data-testid="changed-since-pin">changed since you pinned it, by {article.changed_since_pin}</span>{/if}
         {#if article.favorite}<span class="chip">Starred</span>{/if}
         {#if article.label}<span class="chip">{article.label}</span>{/if}
       </div>

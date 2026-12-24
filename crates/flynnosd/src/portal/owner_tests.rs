@@ -1200,3 +1200,144 @@ fn a_part_added_to_a_words_article_after_the_plan_voids_the_approval() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     assert_eq!(pinned(&t, &id), Value::Null);
 }
+
+/// An agent stores a synthetic blob; its reference.
+fn stored_part(t: &Rig, hex: &str, key: &str) -> String {
+    let part = flynnos_items::store::BlobIn {
+        hash: hex.repeat(64),
+        size: 12,
+        mime: "text/plain".into(),
+    };
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    t.cmds.core.tron.record_blobs(&agent, &[part], key).unwrap();
+    format!("blob:sha256:{}", hex.repeat(64))
+}
+
+fn attach_of(t: &Rig, id: &str, name: &str, hex: &str, key: &str) -> Value {
+    let blob = stored_part(t, hex, &format!("{key}-up"));
+    json!([{"op": "attach", "id": id, "filename": name, "blob": blob}])
+}
+
+/// A command from Flynn, signed in to the Portal.
+fn flynn_runs(t: &Rig, mut body: Value) -> CommandReply {
+    body["v"] = json!(1);
+    body["idempotency_key"] = json!("k-flynn-part");
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    let session = format!("portal:{}", t.me.session_id());
+    t.cmds.run_as("flynn", &session, env)
+}
+
+/// The pinned rows of the brief and of `get @codex`, and the page's article,
+/// all of which must agree: (last_changed_by, what changed since the pin).
+fn since_pin(t: &Rig, id: &str) -> (Value, Value) {
+    let schema = t.cmds.core.tron.reader().schema().clone();
+    let n = flynnos_items::plan::parse_id(&*schema, id).unwrap();
+    t.cmds.core.tron.reader().read(|v, now| {
+        let row = |list: &Value| {
+            let rows = list.as_array().expect("a list");
+            rows.iter().find(|a| a["id"] == id).expect("pinned").clone()
+        };
+        let brief = row(&schema.brief(v, now, 10, None)["codex"]["pinned"]);
+        let codex = row(&schema.registry(v, now, "@codex").unwrap()["pinned"]);
+        for k in ["last_changed_by", "last_changed_at", "changed_since_pin"] {
+            assert_eq!(brief[k], codex[k], "{k}");
+        }
+        let page = crate::portal_item::render_card(&*schema, v, n).unwrap();
+        assert_eq!(
+            page["article"]["changed_since_pin"],
+            brief["changed_since_pin"]["by"]
+        );
+        (
+            brief["last_changed_by"].clone(),
+            brief["changed_since_pin"]["what"].clone(),
+        )
+    })
+}
+
+fn owner_pins(t: &mut Rig, id: &str, pin: bool, key: &str) {
+    let ops = pin_of(id, &version(t, id), pin);
+    let r = owner_does(t, ops, key);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[test]
+fn a_part_added_after_the_pin_is_named_until_flynn_pins_again() {
+    let mut t = rig();
+    let id = written(&t, "words", "k-since-1");
+    let ops = attach_of(&t, &id, "first.md", "b", "k-since-1a");
+    as_agent(&t, ops, "k-since-1b");
+    owner_pins(&mut t, &id, true, "k-since-1c");
+    assert_eq!(since_pin(&t, &id).1, Value::Null, "what he pinned");
+
+    // Flynn's own part is not news to him
+    let ops = attach_of(&t, &id, "his.md", "c", "k-since-1d");
+    let r = flynn_runs(&t, json!({"mode": "plan", "ops": ops}));
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = flynn_runs(&t, json!({"mode": "apply", "plan_id": r.body["plan_id"]}));
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(since_pin(&t, &id), (json!("flynn"), Value::Null));
+
+    let v = version(&t, &id);
+    let ops = attach_of(&t, &id, "more.md", "d", "k-since-1f");
+    as_agent(&t, ops, "k-since-1g");
+    assert_eq!(version(&t, &id), v);
+    assert_eq!(since_pin(&t, &id), (json!("desk-a"), json!("part added")));
+    let ops = attach_of(&t, &id, "first.md", "e", "k-since-1h");
+    as_agent(&t, ops, "k-since-1i");
+    assert_eq!(
+        since_pin(&t, &id),
+        (json!("desk-a"), json!("part replaced"))
+    );
+
+    owner_pins(&mut t, &id, false, "k-since-1j");
+    owner_pins(&mut t, &id, true, "k-since-1k");
+    assert_eq!(since_pin(&t, &id), (json!("desk-a"), Value::Null));
+}
+
+#[test]
+fn an_edit_after_the_pin_is_named_and_marks_are_not_edits() {
+    let mut t = rig();
+    let id = written(&t, "note", "k-since-2");
+    owner_pins(&mut t, &id, true, "k-since-2a");
+    let update = |t: &Rig, set: Value| json!([{"op": "update", "id": id, "expected_version": version(t, &id), "set": set}]);
+    let ops = update(&t, json!({"favorite": true}));
+    as_agent(&t, ops, "k-since-2b");
+    assert_eq!(since_pin(&t, &id).1, Value::Null, "a star is not the text");
+    let ops = update(&t, json!({"body": "Synthetic new text."}));
+    as_agent(&t, ops, "k-since-2c");
+    assert_eq!(since_pin(&t, &id), (json!("desk-a"), json!("edited")));
+}
+
+#[test]
+fn a_part_added_after_the_passkey_was_checked_is_refused_by_the_apply_itself() {
+    let mut t = rig();
+    let id = written(&t, "words", "k-gap-1");
+    let ops = pin_of(&id, &version(&t, &id), true);
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    let me = Principal::web_owner(
+        "flynn",
+        format!("portal:{}", t.me.session_id()),
+        proof.passkey_id(),
+    );
+    let n = plan_number(&plan_id).unwrap();
+    let tron = &t.cmds.core.tron;
+    assert_eq!(
+        tron.step_up_action(&me, n).as_deref(),
+        Some(proof.action()),
+        "the check before the apply passes"
+    );
+    // the gap: the part lands between that check and the apply
+    let ops = attach_of(&t, &id, "more.md", "f", "k-gap-1a");
+    as_agent(&t, ops, "k-gap-1b");
+    let r = done(
+        tron.apply_step_up(&me, n, "k-gap-1c", proof.action()),
+        &tron.reader(),
+    );
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(pinned(&t, &id), Value::Null);
+}

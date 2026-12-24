@@ -35,6 +35,7 @@ pub mod review;
 pub mod rules;
 pub mod search;
 pub mod tags;
+pub mod text_changes;
 pub mod util;
 pub mod versions;
 
@@ -124,6 +125,20 @@ fn area_tree(view: &View) -> Value {
     )
 }
 
+/// A pinned article's row. Only Flynn pins (CDX-002); the text may have
+/// changed since, so the row says who changed it last and, when someone else
+/// did after the pin, what they did.
+fn pinned_row(view: &View, a: &ItemState) -> Value {
+    let mut j = row(a);
+    let t = text_changes::of(view, a);
+    j["last_changed_by"] = json!(t.last.by);
+    j["last_changed_at"] = json!(t.last.at);
+    if let Some(c) = t.since_pin {
+        j["changed_since_pin"] = c.to_json();
+    }
+    j
+}
+
 fn landing(view: &View) -> Value {
     let all: Vec<&ItemState> = articles(view).collect();
     let mut recent = all.clone();
@@ -155,7 +170,7 @@ fn landing(view: &View) -> Value {
     top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     json!({
         "count": all.len(), "claims": claim_n, "files": file_n,
-        "pinned": all.iter().filter(|a| flag(a, "pinned")).map(|a| row(a)).collect::<Vec<_>>(),
+        "pinned": all.iter().filter(|a| flag(a, "pinned")).map(|a| pinned_row(view, a)).collect::<Vec<_>>(),
         "favorites": all.iter().filter(|a| flag(a, "favorite")).map(|a| row(a)).collect::<Vec<_>>(),
         "recent": recent.iter().take(10).map(|a| recent_row(a)).collect::<Vec<_>>(),
         "most_used": used.iter().take(10).map(|(n, a)| {
@@ -463,10 +478,7 @@ impl Schema for CodexSchema {
             .take(limit.min(10))
             .map(|a| {
                 let body = text(a, "body").unwrap_or("");
-                let mut j = row(a);
-                // only Flynn pins (CDX-002); the text may have changed since
-                j["last_changed_by"] = json!(a.updated.agent);
-                j["last_changed_at"] = json!(a.updated.t);
+                let mut j = pinned_row(view, a);
                 j["body"] = json!(body.chars().take(PINNED_BODY_CHARS).collect::<String>());
                 if body.chars().count() > PINNED_BODY_CHARS {
                     j["truncated"] = json!(true);

@@ -55,7 +55,7 @@ A `words` article keeps what the owner said, word for word. Its text is stored a
 ## Other limits
 
 - A tag that is not on the starter list or on another article is new, and a new tag needs a `reason` unless the owner adds it (rule `CDX-001`).
-- Only the owner pins or unpins an article (rule `CDX-002`), with the Pin button on the article's page in the Portal and a passkey check. The brief lists each pinned article with who last changed it, and clips the body to 1500 characters.
+- Only the owner pins or unpins an article (rule `CDX-002`), with the Pin button on the article's page in the Portal and a passkey check. The brief and `get @codex` list each pinned article with who last changed its text (for a `words` article, its parts count), and clip the body to 1500 characters. When someone other than the owner changed the text after the pin, the row and the Portal say so (`changed_since_pin`), until the owner unpins and pins it again.
 - A file attached again under the same name becomes a new version. A file of 1 MiB or more keeps only its last five versions, and `prune_files` removes the older ones. Smaller files keep every version.
 - Rolling an article back restores its fields, not its files. A file detached or pruned since stays gone.
 - Text extracted from a file is searchable only while the file is attached.

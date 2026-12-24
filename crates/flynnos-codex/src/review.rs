@@ -29,11 +29,15 @@ pub const STATES: &[&str] = &["checked", "unchecked"];
 /// Whether this change was written by Flynn himself: the owner, or a
 /// signed-in Portal person (the same test as CDX-014's `writer_is_flynn`).
 pub fn by_flynn(view: &View, h: &HistEntry) -> bool {
-    let Some(j) = view.journal.get(&h.meta.rc) else {
-        return false;
-    };
-    let role = j.blob.get("role").and_then(Value::as_str);
-    let channel = j.blob.get("channel").and_then(Value::as_str);
+    view.journal
+        .get(&h.meta.rc)
+        .is_some_and(|j| writer_is_flynn(&j.blob))
+}
+
+/// [`by_flynn`], from a write's journal record.
+pub(crate) fn writer_is_flynn(blob: &Value) -> bool {
+    let role = blob.get("role").and_then(Value::as_str);
+    let channel = blob.get("channel").and_then(Value::as_str);
     role == Some("owner") || (role == Some("human") && channel == Some("web"))
 }
 
