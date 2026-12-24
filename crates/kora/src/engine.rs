@@ -150,6 +150,10 @@ struct Saved {
     /// The unit files installed on each device (FT-1374).
     #[serde(default)]
     installed: DeviceUnits,
+    /// The parts of each device's state reports that are unknown, and since
+    /// when (FT-1863).
+    #[serde(default)]
+    blind: BTreeMap<String, expected::Blind>,
 }
 
 /// What a reopened incident keeps from before it came back.
@@ -384,6 +388,7 @@ impl Engine {
         let mut clocks = BTreeMap::new();
         let mut tries = BTreeMap::new();
         let mut installed = DeviceUnits::default();
+        let mut watch = BTreeMap::new();
         if let Some(saved) = store.load_state::<Saved>() {
             if let Some(state) = saved.planner {
                 let _ = planner.set_state(state);
@@ -404,6 +409,11 @@ impl Engine {
             clocks = saved.clocks;
             tries = saved.tries;
             installed = saved.installed;
+            watch = saved
+                .blind
+                .into_iter()
+                .map(|(d, b)| (d, expected::Watch::restored(b)))
+                .collect();
         }
         let mut incidents = BTreeMap::new();
         let mut closed: Vec<IncidentRecord> = Vec::new();
@@ -462,7 +472,7 @@ impl Engine {
             empty: DependencyMap::default(),
             units,
             installed,
-            watch: BTreeMap::new(),
+            watch,
             said: BTreeSet::new(),
             windows: Vec::new(),
             jobs: Vec::new(),
@@ -2079,6 +2089,11 @@ impl Engine {
             tries: self.tries.clone(),
             clocks: self.clocks.clone(),
             installed: self.installed.clone(),
+            blind: self
+                .watch
+                .iter()
+                .filter_map(|(d, w)| w.blind().map(|b| (d.clone(), b)))
+                .collect(),
         };
         if let Err(e) = self.store.save_state(&saved) {
             first_err.get_or_insert(e);

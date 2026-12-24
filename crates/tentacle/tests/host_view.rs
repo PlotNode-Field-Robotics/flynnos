@@ -1183,6 +1183,46 @@ fn a_full_dataset_set_read_only_keeps_the_report_open() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+static KEPT_USED: AtomicU64 = AtomicU64::new(98);
+
+/// `old` and the snapshot are full whatever happens; all have the same room.
+fn full_read_only_beside(p: &Path) -> Result<FsStat, String> {
+    let data = KEPT_USED.load(Ordering::Relaxed);
+    let used = if p.ends_with("data") {
+        data
+    } else if p.ends_with("old") || p.ends_with("day") {
+        4000
+    } else {
+        0
+    };
+    Ok(FsStat {
+        total: used + 100 - data,
+        avail: 100 - data,
+        free: 100 - data,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn a_mount_that_was_never_writable_holds_no_report_open() {
+    let d = tmp("ro-beside");
+    let table = tank_and_data("rw")
+        + "42 1 0:52 / /tank/old ro - zfs tank/old ro\n\
+           43 1 0:53 / /tank/.zfs/snapshot/day ro - zfs tank/data@day ro\n";
+    put(&d, "proc/self/mountinfo", &table);
+    let mut m = metrics(&d, || Ok("tank\t1000\t400\t600\n".into()))
+        .with_statvfs(full_read_only_beside)
+        .with_disk_limit(90.0);
+    let mut p = pipeline_at_90();
+    let said = disk_reports(&mut m, &mut p, 0..4);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("(in /tank/data)"), "{said:?}");
+    KEPT_USED.store(10, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 4..8);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank is back under"), "{said:?}");
+}
+
 #[test]
 fn a_check_is_not_answered_no_when_df_of_the_siblings_did_not_run() {
     let d = tmp("probe-hang");

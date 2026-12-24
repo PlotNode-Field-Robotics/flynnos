@@ -762,6 +762,8 @@ fn a_part_unknown_for_six_hours_is_said_in_health() {
     r.containers = Some(Section::default());
     b.run(T0, T0 + 5 * HOUR, &r);
     assert_eq!(b.health(T0 + 5 * HOUR)["notes"], json!([]));
+    // a server restart does not start the six hours again (FT-1863)
+    let b = b.restart(T0 + 5 * HOUR + MIN);
     b.run(T0 + 5 * HOUR + 2 * MIN, T0 + 6 * HOUR + 2 * MIN, &r);
     let notes = b.health(T0 + 6 * HOUR + 2 * MIN)["notes"].to_string();
     assert!(

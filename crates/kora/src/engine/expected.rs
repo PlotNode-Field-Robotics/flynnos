@@ -12,6 +12,8 @@
 //! in them, within [`BOOT_GRACE_S`] of a boot, during planned work (which
 //! also closes nothing), after an answer of "unknown", and after a restart of
 //! this server (the timers are not saved, so a restart makes no burst).
+//! Only since when a part has been unknown is kept ([`Blind`]), so the note
+//! about it in health does not start again with each restart.
 
 use super::*;
 use kora_core::expect::{
@@ -69,7 +71,7 @@ impl Default for Item {
     }
 }
 
-/// What the reports of one device have said. Not saved.
+/// What the reports of one device have said. Only [`Blind`] of it is saved.
 #[derive(Debug, Default)]
 pub(super) struct Watch {
     at_ms: i64,
@@ -81,6 +83,43 @@ pub(super) struct Watch {
     over: BTreeSet<ItemKind>,
     /// Likewise the unit files.
     installed_over: bool,
+}
+
+/// What is saved of a [`Watch`]: the parts that are unknown and since when,
+/// with the report they were last seen in (a gap in reports still starts
+/// them again).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Blind {
+    at_ms: i64,
+    gap_ms: i64,
+    since: BTreeMap<String, i64>,
+}
+
+impl Watch {
+    pub(super) fn blind(&self) -> Option<Blind> {
+        (!self.unknown_since.is_empty()).then(|| Blind {
+            at_ms: self.at_ms,
+            gap_ms: self.gap_ms,
+            since: self
+                .unknown_since
+                .iter()
+                .map(|(k, t)| (k.as_str().to_string(), *t))
+                .collect(),
+        })
+    }
+
+    pub(super) fn restored(saved: Blind) -> Watch {
+        let kinds = [ItemKind::Unit, ItemKind::Container, ItemKind::Mount];
+        Watch {
+            at_ms: saved.at_ms,
+            gap_ms: saved.gap_ms,
+            unknown_since: kinds
+                .into_iter()
+                .filter_map(|k| saved.since.get(k.as_str()).map(|t| (k, *t)))
+                .collect(),
+            ..Watch::default()
+        }
+    }
 }
 
 /// What taking a report did.

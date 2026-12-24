@@ -207,6 +207,8 @@ struct Node {
     broken: bool,          // the new version never becomes healthy
     install_fails: bool,   // stops before tentacle.prev is refreshed
     rw_fails: bool,        // a PiKVM that cannot make its root writable
+    ro_fails: bool,        // a PiKVM whose `ro` fails after an install
+    log_job_dead: bool,    // a Mac whose log job writes nothing with the new version
     fail_after_prev: bool, // stops after tentacle.prev holds the old version
     drop_on_install: bool, // the binary is replaced, then the device goes off
     break_conn: bool,      // the connection breaks, nothing is changed
@@ -269,6 +271,8 @@ impl Node {
             broken: false,
             install_fails: false,
             rw_fails: false,
+            ro_fails: false,
+            log_job_dead: false,
             fail_after_prev: false,
             drop_on_install: false,
             break_conn: false,
@@ -426,7 +430,13 @@ impl Flynn for Fx {
             self.dead = true;
             return Err(RunErr::Other("the run was cut off".into()));
         }
-        let r = self.run_inner(dev, cmd, why, l);
+        let mut r = self.run_inner(dev, cmd, why, l);
+        if let Ok(o) = &mut r
+            && cmd.contains("sha256sum -c --strict")
+            && self.nodes.iter().any(|n| n.id == dev.id && n.ro_fails)
+        {
+            o.stderr.push_str("\nro failed: run ro by hand\n");
+        }
         if hit {
             self.dead = true;
             return Err(RunErr::Other("the run was cut off".into()));
@@ -528,6 +538,13 @@ impl Fx {
             })
         };
         let now = n.now.borrow().clone();
+        if cmd.contains("FLEET_OSLOG") {
+            return ok(if n.log_job_dead && now == "0.3.22" {
+                "FLEET_OSLOG=the log job writes nothing\n".into()
+            } else {
+                "FLEET_OSLOG=ok\n".into()
+            });
+        }
         if cmd.contains("FLEET_BUSY") {
             return ok(if n.install_busy {
                 "FLEET_BUSY\n".into()
@@ -1069,6 +1086,41 @@ fn a_pikvm_that_cannot_go_rw_fails_alone() {
     }
     assert_eq!(fx.tickets.len(), 1, "one ticket for both runs");
     assert!(fx.tickets[0].1.contains("goes on to the other devices"));
+    // nothing was changed, so nothing is counted as rolled back (FT-1863)
+    assert!(
+        fx.statuses[0].contains("0 rolled back, 1 failed without a rollback"),
+        "{}",
+        fx.statuses[0]
+    );
+}
+
+/// FT-1863: `ro` failing after an install is said; the install counts.
+#[test]
+fn a_pikvm_left_writable_is_reported() {
+    for fails_too in [false, true] {
+        let mut nodes = fleet();
+        nodes[0].kind = "pikvm";
+        nodes[0].ro_fails = true;
+        nodes[0].fail_after_prev = fails_too;
+        let mut fx = Fx::new(nodes);
+        let (cfg, st, clk) = setup(if fails_too { "ro-both" } else { "ro-only" });
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        match out(&r, "NUC") {
+            Outcome::Updated(_) => assert!(!fails_too, "{}", r.line()),
+            Outcome::Failed(why) => {
+                assert!(fails_too, "{why}");
+                assert!(why.contains("install.sh: boom"), "{why}");
+                assert!(why.contains("the disk stayed writable"), "{why}");
+            }
+            o => panic!("{o:?}"),
+        }
+        let said = fx
+            .tickets
+            .iter()
+            .filter(|t| t.1.starts_with("NUC: the disk stayed writable\n"))
+            .count();
+        assert_eq!(said, 1, "{:?}", fx.tickets);
+    }
 }
 
 #[test]
@@ -2937,6 +2989,19 @@ fn with_mac(f: impl FnOnce(&mut Node)) -> Fx {
         Node::new("DV-1", "ARCADE", "linux", "aarch64", Some(OLD)),
         mac,
     ])
+}
+
+/// FT-1863: the new version is up and heard, but the log job writes nothing.
+#[test]
+fn a_mac_whose_log_job_writes_nothing_is_put_back() {
+    let mut fx = with_mac(|m| m.log_job_dead = true);
+    let (cfg, st, clk) = setup("mac-logjob");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(why) = out(&r, "MAC") else {
+        panic!("{}", r.line())
+    };
+    assert!(why.contains("the log job writes nothing"), "{why}");
+    assert!(why.contains("restored"), "{why}");
 }
 
 fn mac_install_cmd(fx: &Fx) -> Option<String> {

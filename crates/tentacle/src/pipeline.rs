@@ -46,7 +46,9 @@ use kora_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::collectors::metrics::{FIELD_DISK_HOLD, FIELD_LIST_CUT, FIELD_ZFS_QUIET};
+use crate::collectors::metrics::{
+    FIELD_DISK_FROM, FIELD_DISK_HOLD, FIELD_LIST_CUT, FIELD_ZFS_QUIET,
+};
 use crate::collectors::standing;
 use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
@@ -354,6 +356,15 @@ fn clean_id(s: &str) -> String {
     crate::collectors::cut(&c, MAX_ID).to_string()
 }
 
+/// What a ZFS pool's sample carries for the pipeline alone.
+#[derive(Debug, Default)]
+struct DiskZfs {
+    /// Full read-only datasets, NUL between the mounts.
+    held: Option<String>,
+    /// The dataset whose figure the sample has.
+    from: Option<String>,
+}
+
 impl Pipeline {
     /// A fresh pipeline with the embedded starter playbooks.
     pub fn new(s: Settings, now_ms: i64) -> Result<Pipeline, String> {
@@ -585,7 +596,10 @@ impl Pipeline {
         let mount_key = raw.fields.remove(FIELD_MOUNT_KEY);
         let quiet = raw.fields.remove(FIELD_ZFS_QUIET);
         let list_cut = raw.fields.remove(FIELD_LIST_CUT).is_some();
-        let hold = raw.fields.remove(FIELD_DISK_HOLD).is_some();
+        let zfs = DiskZfs {
+            held: raw.fields.remove(FIELD_DISK_HOLD),
+            from: raw.fields.remove(FIELD_DISK_FROM),
+        };
         let e = self.normalise(raw, now_ms);
         let mut e = self.scrub(e);
         let stripped = strip_unit_prefix(
@@ -602,7 +616,7 @@ impl Pipeline {
         let sample = e.fields.contains_key("sample");
         if sample {
             e.refresh_fingerprint();
-            self.levels(&e, mount_key.as_deref(), hold, now_ms, &mut outs);
+            self.levels(&e, mount_key.as_deref(), &zfs, now_ms, &mut outs);
             if list_cut {
                 self.conditions.disk_list_was_cut();
             }
@@ -1003,7 +1017,7 @@ impl Pipeline {
         &mut self,
         e: &Event,
         mount_key: Option<&str>,
-        hold: bool,
+        zfs: &DiskZfs,
         now_ms: i64,
         outs: &mut Vec<Out>,
     ) {
@@ -1026,18 +1040,28 @@ impl Pipeline {
             }
             Some("disk") => {
                 if let (Some(mount), Some(used_pct)) = (e.fields.get("mount"), number("used_pct")) {
+                    let key = mount_key.unwrap_or(mount);
+                    let held = zfs
+                        .held
+                        .as_deref()
+                        .is_some_and(|h| self.conditions.disk_was_about(key, h));
                     let d = DiskSample {
                         mount,
-                        key: mount_key.unwrap_or(mount),
+                        key,
                         used_pct,
                         read_only: e.fields.get("ro").map(String::as_str) == Some("yes"),
-                        partial: hold
+                        partial: held
                             || e.fields.get("zfs").map(String::as_str) == Some("per_dataset"),
                         pool: e.fields.get("zfs").map(String::as_str) == Some("pool"),
                         fullest: e.fields.get("fullest").map(String::as_str),
                     };
                     self.conditions
                         .disk(&device, e.time_ms, d, self.s.disk_full_pct, &mut said);
+                    if !held {
+                        let of = zfs.from.as_deref().unwrap_or(key);
+                        self.conditions
+                            .disk_is_about(key, of, used_pct, self.s.disk_full_pct);
+                    }
                 }
             }
             _ => {}

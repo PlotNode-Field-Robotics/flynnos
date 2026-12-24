@@ -1107,6 +1107,10 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         made: None,
     };
     let exit = res.as_ref().ok().map(|o| o.exit);
+    let writable = pikvm && res.as_ref().is_ok_and(|o| left_writable(&o.stderr));
+    if writable {
+        ticket_writable(cx, d);
+    }
     // (why it failed, whether tentacle.prev now holds `have`)
     let (why, prev_saved) = match res {
         Err(RunErr::Off(m)) => {
@@ -1126,16 +1130,19 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
         Ok(o) if o.exit == -1 => {
             let why = format!(
                 "the install command did not finish: {}",
-                clean(o.stderr.lines().last().unwrap_or(""), 120)
+                clean(error_line(&o.stderr), 120)
             );
             return unknown_install(cx, d, &pending, started, &why);
         }
         Ok(o) if !o.ok() => {
-            let why = format!(
+            let mut why = format!(
                 "install exit {}: {}",
                 o.exit,
-                clean(o.stderr.lines().last().unwrap_or(""), 160)
+                clean(error_line(&o.stderr), 160)
             );
+            if writable {
+                why.push_str("; the disk stayed writable");
+            }
             let saved = o.cut || o.stdout.contains(script::PREV_SAVED);
             if o.exit == script::INSTALL_BUSY && !saved {
                 cx.state.clear_pending(&d.id);
@@ -1184,6 +1191,42 @@ fn std_flow(cx: &mut Ctx, d: &Dev, probe: &script::Probe) -> Outcome {
     let note = restore_std(cx, d, pikvm, have);
     ticket_failure(cx, d, &why, &note);
     Outcome::Failed(format!("{why}; {note}"))
+}
+
+/// Did `ro` fail at the end of a change on a PiKVM (FT-1863)? Only the
+/// updater's own `ro`, the last one run, says so.
+fn left_writable(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l == script::RO_FAILED_LINE || l.contains("ro failed too:"))
+}
+
+/// The line that says why a command failed: the last one that is neither a
+/// shell trace (`rw` and `ro` print one) nor only about `ro`.
+fn error_line(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| {
+            !l.starts_with('+')
+                && !l.starts_with(script::RO_FAILED_LINE)
+                && !l.starts_with("install.sh: ro failed")
+        })
+        .or_else(|| stderr.lines().last())
+        .unwrap_or("")
+}
+
+fn ticket_writable(cx: &mut Ctx, d: &Dev) {
+    let v = cx.v.version;
+    let subject = clean(&format!("{}: the disk stayed writable", d.name), 80);
+    let body = format!(
+        "tentacle-fleet changed tentacle on {name} ({id}) for {v}, and `ro` failed afterwards: the root is still writable. Run `ro` on it by hand. Parent: {epic}.",
+        name = d.name,
+        id = d.id,
+        epic = cx.cfg.epic,
+    );
+    let key = format!("tentacle-update-ro-{v}-{}", d.id);
+    ticket_once(cx, &format!("ro-{v}-{}", d.id), &key, &subject, &body);
 }
 
 /// Nothing is known about how a change ended: the record stays, so a later
@@ -1337,11 +1380,19 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
         "tentacle update failed: restore tentacle.prev",
         5,
     );
+    let writable = pikvm && rb.as_ref().is_ok_and(|o| left_writable(&o.stderr));
+    if writable {
+        ticket_writable(cx, d);
+    }
     match rb {
         Ok(o) if o.ok() => {
             cx.state.clear_pending(&d.id);
             cx.unsure = false;
-            "tentacle.prev was restored".to_owned()
+            if writable {
+                "tentacle.prev was restored; the disk stayed writable".to_owned()
+            } else {
+                "tentacle.prev was restored".to_owned()
+            }
         }
         Ok(o) => {
             if o.exit == 5 || o.exit == 6 {
@@ -1352,7 +1403,7 @@ pub(super) fn restore_std(cx: &mut Ctx, d: &Dev, pikvm: bool, have: Version) -> 
             format!(
                 "RESTORE FAILED (exit {}): {}",
                 o.exit,
-                clean(o.stderr.lines().last().unwrap_or(""), 120)
+                clean(error_line(&o.stderr), 120)
             )
         }
         Err(RunErr::Off(m) | RunErr::Other(m)) => {
@@ -1477,7 +1528,11 @@ fn settle_pending(cx: &mut Ctx, d: &Dev, p: &Pending) -> Outcome {
         state.clear_pending(&d.id);
         return Outcome::Current;
     }
-    match check_health_for(cx, d, p.target, None, false) {
+    let mut health = check_health_for(cx, d, p.target, None, false);
+    if p.mac && health.is_ok() {
+        health = super::mac::log_job_says(cx, d, None);
+    }
+    match health {
         Ok(()) => {
             state.clear_pending(&d.id);
             Outcome::Current
@@ -3613,6 +3668,33 @@ fn ticket_ha_no_backup(cx: &mut Ctx, d: &Dev, latest: &str, why: &str, gave_up: 
 
 // ---- the record ----
 
+/// The status update's title. A failure that changed nothing, or whose way
+/// back did not work, is not a rollback (FT-1863).
+fn rollout_title(rep: &Report, v: Version) -> String {
+    const NOT_ROLLED_BACK: [&str; 7] = [
+        "no rollback",
+        "nothing was rolled back",
+        "nothing was switched",
+        "it was not switched",
+        "nothing was restored",
+        "nothing was overwritten",
+        "RESTORE FAILED",
+    ];
+    let not = rep.count(
+        |o| matches!(o, Outcome::Failed(w) if NOT_ROLLED_BACK.iter().any(|n| w.contains(n))),
+    );
+    let mut title = format!(
+        "Tentacle {v} rollout: {} done, {} waiting, {} rolled back",
+        rep.done(),
+        rep.waiting(),
+        rep.failed() - not
+    );
+    if not > 0 {
+        title.push_str(&format!(", {not} failed without a rollback"));
+    }
+    title
+}
+
 fn record(
     cfg: &Config,
     flynn: &mut dyn Flynn,
@@ -3634,9 +3716,7 @@ fn record(
         let title = clean(
             &match rep.refused {
                 Some(_) => format!("Tentacle {v} rollout stopped: {} behind", rep.behind.len()),
-                None => format!(
-                    "Tentacle {v} rollout: {done} done, {waiting} waiting, {failed} rolled back"
-                ),
+                None => rollout_title(rep, v),
             },
             200,
         );
