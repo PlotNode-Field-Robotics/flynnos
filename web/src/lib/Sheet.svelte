@@ -147,7 +147,8 @@
     dialog {
       inset: var(--sp-4) var(--sp-4) var(--sp-4) auto;
       width: 420px;
-      max-height: none;
+      /* a long one scrolls inside; without this it runs off the screen */
+      max-height: calc(100dvh - 2 * var(--sp-4));
       border-radius: var(--radius);
       padding-bottom: 0;
     }
