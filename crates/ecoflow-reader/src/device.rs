@@ -1203,6 +1203,37 @@ mod tests {
         assert_eq!(last, "ac_out OFF: refused, retained");
     }
 
+    #[test]
+    fn a_command_is_taken_and_dropped_while_the_unit_is_away() {
+        // A port nothing listens on: the link never starts.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut c = cfg(true);
+        c.host = "127.0.0.1".into();
+        c.port = port;
+        // No buffer: a send returns only once the command has been taken.
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = std::sync::Arc::clone(&stop);
+        let service = std::thread::spawn(move || {
+            let e = Engine::new(
+                c.clone(),
+                Recorder::default(),
+                "homeassistant",
+                Instant::now(),
+            );
+            serve(e, &c, &rx, &AtomicU64::new(1), &stop2);
+        });
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(tx.send(ac_off()).is_ok()));
+        assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(true));
+        stop.store(true, Ordering::Relaxed);
+        service.join().unwrap();
+    }
+
     fn state(e: &Engine<Recorder>) -> Value {
         serde_json::from_str(e.sink().last(STATE).unwrap()).unwrap()
     }

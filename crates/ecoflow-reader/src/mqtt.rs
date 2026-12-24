@@ -13,7 +13,7 @@ pub use crate::device::Command;
 use crate::device::Sink;
 use crate::discovery::{BRIDGE_STATUS, Topics};
 use crate::log;
-use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS, SubscribeReasonCode};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -27,6 +27,9 @@ const CHANNEL_CAPACITY: usize = 4096;
 const MAX_QUEUED: usize = 4096;
 /// At most one drop summary per this long.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Pause after a connection error, before the client tries again.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
 /// Where the pump sends messages (the real client, or a fake in tests).
 pub trait Transport: Send + 'static {
@@ -191,8 +194,16 @@ impl CommandGate {
             // A SubAck left over from before an error has an id not in here.
             Event::Incoming(Packet::SubAck(a)) if self.asked.contains(&a.pkid) => {
                 self.asked.retain(|id| *id != a.pkid);
-                self.acked += 1;
-                self.closed = self.acked < self.need;
+                // One filter per subscribe, so one return code.
+                if matches!(a.return_codes[..], [SubscribeReasonCode::Success(_)]) {
+                    self.acked += 1;
+                    self.closed = self.acked < self.need;
+                } else {
+                    log::warn(
+                        "mqtt: the broker refused a subscription; no command is accepted \
+                         until it is granted on a new connection (check the broker's access rules)",
+                    );
+                }
             }
             _ => {}
         }
@@ -267,6 +278,16 @@ pub fn connect(
     routes: Vec<(Topics, Sender<Command>)>,
     subscribe_commands: bool,
 ) -> (MqttSink, Arc<AtomicU64>) {
+    connect_with(cfg, routes, subscribe_commands, RETRY_PAUSE)
+}
+
+/// [`connect`] with the pause after a connection error chosen by the caller.
+fn connect_with(
+    cfg: &MqttCfg,
+    routes: Vec<(Topics, Sender<Command>)>,
+    subscribe_commands: bool,
+    retry_pause: Duration,
+) -> (MqttSink, Arc<AtomicU64>) {
     let mut opts = MqttOptions::new("ecoflow-reader", cfg.host.clone(), cfg.port);
     opts.set_keep_alive(Duration::from_secs(30));
     if let Some(u) = &cfg.username {
@@ -330,7 +351,7 @@ pub fn connect(
                         log::warn(&format!("mqtt connection problem: {e}; retrying"));
                         failing = true;
                     }
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(retry_pause);
                 }
             }
         }
@@ -341,6 +362,8 @@ pub fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -449,11 +472,15 @@ mod tests {
         i.event(&Event::Outgoing(Outgoing::Subscribe(id)));
     }
 
-    fn acked(i: &mut Inbound, pkid: u16) {
+    fn answered(i: &mut Inbound, pkid: u16, code: SubscribeReasonCode) {
         i.event(&Event::Incoming(Packet::SubAck(rumqttc::SubAck {
             pkid,
-            return_codes: Vec::new(),
+            return_codes: vec![code],
         })));
+    }
+
+    fn acked(i: &mut Inbound, pkid: u16) {
+        answered(i, pkid, SubscribeReasonCode::Success(QoS::AtLeastOnce));
     }
 
     /// Deliver `OFF` to the AC output and return why it was refused, if it was.
@@ -497,6 +524,129 @@ mod tests {
         assert!(before(deliver(&mut i, &rx, false, false)));
         acked(&mut i, 4);
         assert_eq!(deliver(&mut i, &rx, false, false), None);
+    }
+
+    #[test]
+    fn a_refused_subscription_keeps_commands_refused() {
+        for refused in [1, 2] {
+            let (mut i, rx) = inbound();
+            asked(&mut i, 1);
+            asked(&mut i, 2);
+            answered(&mut i, refused, SubscribeReasonCode::Failure);
+            acked(&mut i, 3 - refused);
+            assert!(
+                deliver(&mut i, &rx, false, false).is_some_and(|w| w.contains("before")),
+                "subscription {refused}"
+            );
+        }
+    }
+
+    /// A blocking socket of the in-test broker, with a bound on every wait.
+    fn accept(l: &TcpListener) -> TcpStream {
+        let end = Instant::now() + WAIT;
+        loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(WAIT)).unwrap();
+                    return s;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("no connection: {e}"),
+            }
+        }
+    }
+
+    /// One packet: its type and what follows the length.
+    fn read_packet(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let byte = |s: &mut TcpStream| {
+            let mut b = [0u8];
+            s.read_exact(&mut b).unwrap();
+            b[0]
+        };
+        let kind = byte(s) >> 4;
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let b = byte(s);
+            len |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        s.read_exact(&mut body).unwrap();
+        (kind, body)
+    }
+
+    /// CONNECT, CONNACK, then the ids of the two subscriptions.
+    fn handshake(s: &mut TcpStream) -> Vec<[u8; 2]> {
+        assert_eq!(read_packet(s).0, 1, "CONNECT");
+        s.write_all(&[0x20, 2, 0, 0]).unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < 2 {
+            let (kind, body) = read_packet(s);
+            if kind == 8 {
+                ids.push([body[0], body[1]]);
+            }
+        }
+        ids
+    }
+
+    fn suback(s: &mut TcpStream, ids: &[[u8; 2]]) {
+        for id in ids {
+            s.write_all(&[0x90, 3, id[0], id[1], 1]).unwrap();
+        }
+    }
+
+    /// A QoS 0 PUBLISH of `OFF` to the AC output.
+    fn publish_off() -> Vec<u8> {
+        let mut p = vec![0x30, (2 + SET.len() + 3) as u8, 0, SET.len() as u8];
+        p.extend_from_slice(SET.as_bytes());
+        p.extend_from_slice(b"OFF");
+        p
+    }
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn the_real_connection_refuses_early_and_left_over_messages() {
+        let broker = TcpListener::bind("127.0.0.1:0").unwrap();
+        broker.set_nonblocking(true).unwrap();
+        let cfg = MqttCfg {
+            host: "127.0.0.1".into(),
+            port: broker.local_addr().unwrap().port(),
+            username: None,
+            password: None,
+            discovery_prefix: "homeassistant".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let routes = vec![(Topics::new("ecoflow_delta_pro"), tx)];
+        let _client = connect_with(&cfg, routes, true, Duration::from_millis(50));
+        let next = || rx.recv_timeout(WAIT).expect("a command").refused;
+
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        s.write_all(&publish_off()).unwrap();
+        assert!(next().is_some_and(|w| w.contains("before")));
+        suback(&mut s, &ids);
+        s.write_all(&publish_off()).unwrap();
+        assert_eq!(next(), None);
+
+        // In one write: a message, then a packet of no known type. The client
+        // has read the message when the connection fails, and hands it out
+        // only after it has connected again.
+        let mut bytes = publish_off();
+        bytes.extend_from_slice(&[0xf0, 0]);
+        s.write_all(&bytes).unwrap();
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        assert!(next().is_some_and(|w| w.contains("before")));
+        suback(&mut s, &ids);
+        s.write_all(&publish_off()).unwrap();
+        assert_eq!(next(), None);
     }
 
     #[test]
