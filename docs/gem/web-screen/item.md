@@ -26,6 +26,8 @@ A value with a dotted underline was written by an agent and is not confirmed yet
 
 A question that waits for you shows a card with its choices and the agent's recommendation. Pick a choice, then press Answer with Face ID / Touch ID and pass the passkey check. The page says whether the answer was saved.
 
+A Codex article has a Pin or Unpin button beside History. It first shows what you are pinning: the title, the version, and who last changed the text and when. Then press the Face ID / Touch ID button and pass the passkey check. A pinned article carries a Pinned mark, and every agent reads it first. If the text changed meanwhile, nothing is pinned and the page reloads. Offline, the button is off.
+
 ## Example
 
 You open `/i/FT-21`, a bug. You press the status, pick Fixing, and the strip says Saving, then Saved. You then type "Reproduced on the second try" in the box and press Comment.

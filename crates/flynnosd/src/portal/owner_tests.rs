@@ -1026,3 +1026,177 @@ fn a_step_up_answers_only_a_question_with_one_of_its_own_choices() {
     );
     assert_eq!(answer_fields(&t, &id).0, Value::Null);
 }
+
+/// An article an agent wrote; its id.
+fn written(t: &Rig, kind: &str, key: &str) -> String {
+    let mut fields = json!({"title": "Synthetic standing note", "type": kind});
+    if kind == "words" {
+        fields["file"] = json!("synthetic-words.md");
+        fields["label"] = json!("relayed");
+    }
+    as_agent(
+        t,
+        json!([{"op": "create", "kind": "article", "fields": fields}]),
+        key,
+    );
+    t.cmds.core.tron.reader().read(|v, _| {
+        let it = v.items.values().rfind(|i| i.kind == "article").unwrap();
+        flynnos_items::ids::display(it.id)
+    })
+}
+
+fn pin_of(id: &str, v: &str, pinned: bool) -> Value {
+    json!([{"op": "update", "id": id, "expected_version": v, "set": {"pinned": pinned}}])
+}
+
+fn pinned(t: &Rig, id: &str) -> Value {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| json!(v.items[&n].fields.get("pinned")))
+}
+
+/// Plan `ops` as the owner, pass the passkey check for it, apply.
+fn owner_does(t: &mut Rig, ops: Value, key: &str) -> CommandReply {
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    t.apply(&proof, &plan_id, key)
+}
+
+/// What an agent is told at `get @codex` and in its brief.
+fn lists_pinned(t: &Rig, id: &str) -> (bool, bool) {
+    let schema = t.cmds.core.tron.reader().schema().clone();
+    t.cmds.core.tron.reader().read(|v, now| {
+        let has = |x: &Value| {
+            x.as_array()
+                .is_some_and(|l| l.iter().any(|a| a["id"] == id))
+        };
+        let codex = schema.registry(v, now, "@codex").unwrap();
+        let brief = schema.brief(v, now, 10, None);
+        (
+            has(&codex["pinned"]),
+            brief.get("codex").is_some_and(|c| has(&c["pinned"])),
+        )
+    })
+}
+
+#[test]
+fn a_fresh_passkey_pins_and_unpins_an_article_and_agents_are_shown_it() {
+    let mut t = rig();
+    let id = written(&t, "note", "k-art-1");
+    let ops = pin_of(&id, &version(&t, &id), true);
+    let r = owner_does(&mut t, ops, "k-own-pin-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(pinned(&t, &id), json!(true));
+    assert_eq!(lists_pinned(&t, &id), (true, true));
+    let ops = pin_of(&id, &version(&t, &id), false);
+    let r = owner_does(&mut t, ops, "k-own-pin-2");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(pinned(&t, &id), json!(false));
+    assert_eq!(lists_pinned(&t, &id), (false, false));
+}
+
+#[test]
+fn nobody_but_the_stepped_up_owner_pins() {
+    let t = rig();
+    let id = written(&t, "note", "k-art-2");
+    let v = version(&t, &id);
+    // an agent
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    assert!(
+        t.cmds
+            .core
+            .tron
+            .plan(&agent, &pin_of(&id, &v, true), None)
+            .is_err()
+    );
+    // the signed-in Portal without a passkey check
+    let plain = t.cmds.run_as(
+        "flynn",
+        &format!("portal:{}", t.me.session_id()),
+        t.env(pin_of(&id, &v, true)),
+    );
+    assert_eq!(
+        plain.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        plain.body
+    );
+    // a step-up carries a pin and nothing beside it
+    let ops = json!([{"op": "update", "id": id, "expected_version": v,
+                      "set": {"pinned": true, "body": "new text"}}]);
+    assert!(
+        t.cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+            .is_err()
+    );
+    assert_eq!(pinned(&t, &id), Value::Null);
+}
+
+#[test]
+fn a_pin_of_a_text_that_changed_is_refused() {
+    let mut t = rig();
+    let id = written(&t, "note", "k-art-3");
+    let shown = version(&t, &id);
+    let edit = |v: &str, body: &str| json!([{"op": "update", "id": id, "expected_version": v, "set": {"body": body}}]);
+    as_agent(&t, edit(&shown, "changed before the plan"), "k-art-3b");
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(pin_of(&id, &shown, true)))
+        .err()
+        .expect("a stale version does not plan");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // changed between the plan and the passkey check: nothing is written
+    let now = version(&t, &id);
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(pin_of(&id, &now, true)))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    as_agent(&t, edit(&now, "changed after the plan"), "k-art-3c");
+    let r = t.apply(&proof, &plan_id, "k-own-pin-3");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(pinned(&t, &id), Value::Null);
+}
+
+#[test]
+fn a_part_added_to_a_words_article_after_the_plan_voids_the_approval() {
+    let mut t = rig();
+    let id = written(&t, "words", "k-art-4");
+    let v = version(&t, &id);
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(pin_of(&id, &v, true)))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    let hash = "a".repeat(64);
+    let part = flynnos_items::store::BlobIn {
+        hash: hash.clone(),
+        size: 12,
+        mime: "text/plain".into(),
+    };
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    t.cmds
+        .core
+        .tron
+        .record_blobs(&agent, &[part], "k-art-4-up")
+        .unwrap();
+    as_agent(
+        &t,
+        json!([{"op": "attach", "id": id, "filename": "more.md",
+                "blob": format!("blob:sha256:{hash}")}]),
+        "k-art-4b",
+    );
+    assert_eq!(version(&t, &id), v, "the version alone would not show it");
+    let r = t.apply(&proof, &plan_id, "k-own-pin-4");
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(pinned(&t, &id), Value::Null);
+}

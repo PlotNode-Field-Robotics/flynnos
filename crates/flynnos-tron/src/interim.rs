@@ -1236,6 +1236,26 @@ where
                 presented: rec.presented,
             });
         }
+        // a pin is of the version that was shown: the apply below would carry
+        // it over a later edit of other fields (FT-1557)
+        if who.is_step_up()
+            && let Some(p) = {
+                let schema = &**self.plugins.schema();
+                self.reader
+                    .read(|v, _| crate::step_up::stale_pin(schema, v, &rec.ops))
+            }
+        {
+            return Err(ApplyErr::Failed {
+                failure: Failure {
+                    code: "conflict",
+                    message: p.message.clone(),
+                    problems: vec![p],
+                    ..Default::default()
+                },
+                ops: rec.ops,
+                presented: rec.presented,
+            });
+        }
         // every op already true: commit nothing, so there is no receipt and
         // nothing to undo; the key is held in memory (FT-597)
         if writes_nothing(
@@ -1357,10 +1377,21 @@ where
     /// binds a step-up passkey challenge to (FT-466).
     pub fn step_up_action(&self, who: &Principal, n: u64) -> Option<String> {
         let now = self.reader.now_ms();
-        let im = self.im();
-        let p = im.plans.get(&n).filter(|p| p.who == *who)?;
-        (p.expires_ms > now)
-            .then(|| crate::step_up::action_digest(who.session(), n, &p.ops, &p.planned.digest))
+        let (ops, mut plan) = {
+            let im = self.im();
+            let p = im.plans.get(&n).filter(|p| p.who == *who)?;
+            (p.expires_ms > now).then(|| (p.ops.clone(), p.planned.digest.clone()))?
+        };
+        // the text of a `words` article as it is now (FT-1557): a part added
+        // after the passkey check was asked for changes the action
+        let schema = &**self.plugins.schema();
+        if let Some(parts) = self
+            .reader
+            .read(|v, _| crate::step_up::words_parts(schema, v, &ops))
+        {
+            plan = format!("{plan}+{parts}");
+        }
+        Some(crate::step_up::action_digest(who.session(), n, &ops, &plan))
     }
 
     /// The ops of plan `n`, when `who` made it and it is still held and

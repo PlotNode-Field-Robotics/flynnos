@@ -16,6 +16,7 @@
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
 //! | `accept_device` | `[{"op":"update","id":"DV-n","expected_version":..,"set":{"state":"ready"}}]`, or with a re-set-up device the update of the older record plus a `void` of the new one (FT-747) | accept a device that is `waiting`; the two-record form is still one approved action, and it is the only batch of two a step-up takes |
 //! | `answer` | `{"op":"answer","id":"FT-n","expected_version":"v:n","answer":"<one of its choices>"}` (+ `reason`) | answer a question (FT-1262): the question is open or asked, the answer is exactly one of its own choices, and the version is the one the page showed |
+//! | `pin` / `unpin` | `{"op":"update","id":"CDX-n","expected_version":"v:n","set":{"pinned":true}}` (+ `reason`) | pin or unpin a Codex article (CLU CDX-002, FT-1557): the article is live, `set` holds `pinned` and nothing else, and the version is the one the page showed. Any other `update` is refused |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
 //! The category ops take a top-level code only: a code with a dot
@@ -26,7 +27,7 @@
 //! unanswered, answering one with words that are not its choices, confirming or retiring a rule, instruction or procedure (the
 //! records plugin's `confirm`), any other write to a category record (a raw
 //! `create`, `update`, `void` or restore), releasing another's claim,
-//! pinning in the Codex, undoing the owner's or a person's own write, and
+//! any other change of an article, undoing the owner's or a person's own write, and
 //! any `where`, `for_each` or template that would pick targets the passkey
 //! check did not name.
 //!
@@ -55,6 +56,9 @@ pub const STEP_UP_OPS: &[&str] = &[
     "answer",
 ];
 
+/// The kind a step-up pin or unpin may target.
+const PIN_KIND: &str = "article";
+
 /// The kind a step-up `confirm` may target.
 pub const CONFIRM_KIND: &str = "asset";
 
@@ -72,6 +76,10 @@ pub const UNDO_ROLE: &str = "agent";
 fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
     let o = op.as_object()?;
     let name = o.get("op")?.as_str()?;
+    // the one `update` a step-up runs, apart from an accept: a pin
+    if name == "update" {
+        return pin_target(o);
+    }
     let (op, keys): (_, &[&str]) = match name {
         "confirm" => ("confirm", &["id"]),
         "undo" => ("undo", &["receipt"]),
@@ -97,6 +105,54 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
         .map(|k| Some(o.get(*k)?.as_str()?.to_owned()))
         .collect::<Option<Vec<_>>>()?;
     Some((op, target))
+}
+
+/// `update` of `pinned` alone, by its shape: `pin` or `unpin`, with the id
+/// and the version that was shown.
+fn pin_target(o: &serde_json::Map<String, Value>) -> Option<(&'static str, Vec<String>)> {
+    let extra = o.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "op" | "id" | "expected_version" | "set" | "reason"
+        )
+    });
+    let set = o.get("set")?.as_object()?;
+    if extra || set.len() != 1 {
+        return None;
+    }
+    let op = if set.get("pinned")?.as_bool()? {
+        "pin"
+    } else {
+        "unpin"
+    };
+    let text = |k: &str| Some(o.get(k)?.as_str()?.to_owned());
+    Some((op, vec![text("id")?, text("expected_version")?]))
+}
+
+/// The stored parts of the `words` article a pin names, as one digest. Such an
+/// article's text is its attached parts, and attaching one does not move the
+/// item's version, so the approved action names them too (FT-1557). `None`
+/// for any other batch.
+pub(crate) fn words_parts(schema: &dyn Schema, view: &View, ops: &Value) -> Option<String> {
+    let [op] = ops.as_array()?.as_slice() else {
+        return None;
+    };
+    let ("pin" | "unpin", target) = op_target(op)? else {
+        return None;
+    };
+    let id = flynnos_items::plan::parse_id(schema, target.first()?).ok()?;
+    let it = view.items.get(&id)?;
+    if it.fields.get("type").and_then(Value::as_str) != Some("words") {
+        return None;
+    }
+    let mut parts: Vec<u64> = view
+        .links_out(id)
+        .into_iter()
+        .filter(|l| l.ty == flynnos_items::model::ATTACHMENT && l.live())
+        .map(|l| l.no)
+        .collect();
+    parts.sort_unstable();
+    Some(hash_value(&json!(parts)))
 }
 
 /// A write that only accepts a waiting device (FT-747), by its shape alone:
@@ -181,7 +237,7 @@ fn named_ops(ops: &Value) -> Vec<Value> {
 
 fn not_permitted(path: String, message: impl Into<String>) -> Problem {
     Problem::new(path, "not_permitted", message)
-        .fix("a passkey step-up confirms an asset, undoes an agent's change, answers a question with one of its choices, or adds, hides or shows a top-level category; plan anything else as yourself")
+        .fix("a passkey step-up confirms an asset, undoes an agent's change, answers a question with one of its choices, pins or unpins an article (set holds pinned alone, with expected_version), or adds, hides or shows a top-level category; plan anything else as yourself")
 }
 
 /// Refuse a step-up owner's batch unless every op is one of
@@ -213,6 +269,15 @@ pub(crate) fn check(
                 ..Default::default()
             }),
         };
+    }
+    // a pin is for the version that was shown, exactly: the planner would
+    // plan a stale one again when the fields do not overlap (FT-1557)
+    if let Some(p) = stale_pin(schema, view, ops) {
+        return Err(Refused {
+            problems: vec![p],
+            lead: Some("conflict"),
+            ..Default::default()
+        });
     }
     let mut problems = Vec::new();
     if list.is_empty() {
@@ -250,6 +315,31 @@ pub(crate) fn check(
             ..Default::default()
         })
     }
+}
+
+/// The conflict of a pin or unpin whose article is no longer at the version
+/// that was shown.
+pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option<Problem> {
+    let [op] = ops.as_array()?.as_slice() else {
+        return None;
+    };
+    let ("pin" | "unpin", target) = op_target(op)? else {
+        return None;
+    };
+    let [id, shown] = target.as_slice() else {
+        return None;
+    };
+    let it = view
+        .items
+        .get(&flynnos_items::plan::parse_id(schema, id).ok()?)?;
+    let now = flynnos_items::engine::version_token(it.version);
+    (now != *shown).then(|| {
+        Problem::new(
+            "/ops/0/expected_version",
+            "conflict",
+            format!("{id} changed since it was shown (now {now}); nothing was written"),
+        )
+    })
 }
 
 /// Why a step-up may not run this device accept, if it may not: the new
@@ -364,6 +454,18 @@ fn refuse_target(
             })
         }
         "answer" => refuse_answer(schema, view, targets, &path),
+        "pin" | "unpin" => {
+            let live = flynnos_items::plan::parse_id(schema, target)
+                .ok()
+                .and_then(|id| view.items.get(&id))
+                .is_some_and(|it| it.kind == PIN_KIND && !it.voided);
+            (!live).then(|| {
+                not_permitted(
+                    format!("{path}/id"),
+                    format!("a passkey step-up pins only an article; {target} is not one"),
+                )
+            })
+        }
         // the shape said it all (an area's code)
         "add_category" | "archive_category" | "unarchive_category" => None,
         // an op added to `op_target` without a check of its own here
@@ -505,6 +607,27 @@ mod tests {
         ] {
             assert_eq!(op_target(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn only_an_update_of_pinned_alone_is_a_pin() {
+        let pin = |set: Value| json!({"op": "update", "id": "CDX-1", "expected_version": "v:2", "set": set, "reason": "r"});
+        let named = |op: &str| Some((op.to_owned(), vec!["CDX-1".to_owned(), "v:2".to_owned()]));
+        let target = |v: &Value| op_target(v).map(|(o, t)| (o.to_owned(), t));
+        assert_eq!(target(&pin(json!({"pinned": true}))), named("pin"));
+        assert_eq!(target(&pin(json!({"pinned": false}))), named("unpin"));
+        for bad in [
+            pin(json!({"pinned": true, "body": "x"})),
+            pin(json!({"pinned": "yes"})),
+            pin(json!({"favorite": true})),
+            json!({"op": "update", "id": "CDX-1", "set": {"pinned": true}}),
+            json!({"op": "update", "id": "CDX-1", "expected_version": "v:2", "set": {"pinned": true}, "unset": ["why"]}),
+            json!({"op": "update", "expected_version": "v:2", "set": {"pinned": true}, "where": {"all": true}}),
+        ] {
+            assert_eq!(op_target(&bad), None, "{bad}");
+        }
+        let d = |set: Value| action_digest("s1", 1, &json!([pin(set)]), "p1");
+        assert_ne!(d(json!({"pinned": true})), d(json!({"pinned": false})));
     }
 
     #[test]
