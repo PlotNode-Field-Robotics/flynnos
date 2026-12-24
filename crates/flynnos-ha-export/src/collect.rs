@@ -4,7 +4,7 @@
 
 use crate::assets::AssetFacts;
 use crate::model::*;
-use crate::update::{Build, UpdateInfo};
+use crate::update::{Build, UpdateInfo, rejected_in};
 use recognizer::source::{Runner, StdRunner};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -147,12 +147,15 @@ impl Collector {
     /// update script's stamp, the latest from `latest_file`; a build that
     /// cannot be read is unknown.
     pub fn update_info(&self) -> UpdateInfo {
+        let latest = self
+            .latest_file
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
         UpdateInfo {
             installed: Build::read(&self.paths.update_stamp),
-            latest: self
-                .latest_file
-                .as_deref()
-                .map_or_else(Build::default, Build::read),
+            latest: Build::parse(&latest),
+            rejected: rejected_in(&latest),
         }
     }
 

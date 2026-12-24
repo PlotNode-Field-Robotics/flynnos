@@ -125,7 +125,8 @@
 # Environment (all optional):
 #   REPO=PlotNode-Field-Robotics/flynnos   TAG=arcade-latest
 #   BIN_DIR=/usr/local/bin   SERVICE=flynnosd   LIB_DIR=/usr/local/lib/flynnos
-#   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time)
+#   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time,
+#   and in arcade-latest the newest build, for Home Assistant's Install button)
 #   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade, a reinstall or a failed build)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
 #   RESTART_TIMEOUT=180   (seconds a restart may take: the unit itself has no limit)
@@ -165,6 +166,7 @@ LOCK="$STATE_DIR/arcade-update.lock"
 LOG="$STATE_DIR/arcade-update.log"
 # "<first> <last> [told]": the run of "publishing in progress" results (see the top)
 PUBLISHING="$STATE_DIR/arcade-publishing"
+LATEST="$STATE_DIR/arcade-latest" # read by flynnosd: [ha_export] latest_file
 keep_publishing=0 # 1: this run says nothing against that one
 BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos tentacle-fleet"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
@@ -355,6 +357,21 @@ bad_build() { # $1 = short sha, rest = why. Never try this build again by itself
   err "build $b is now listed in $FAILED and is not tried again by itself (FORCE=1, or delete its line, to retry)"
   journal "refused $b: $* (not retried)"
   exit 1
+}
+
+# "<sha> <epoch>" of the newest build this script would accept, so that Home
+# Assistant can offer it (FT-1630). A newer build that is listed as failed is not
+# offered: the line then names the installed build, with the failed one as a
+# third word. World readable, replaced by rename, only when it changes. It is for
+# show: a failed write is a note and never stops an update.
+note_latest() { # $1 = sha, $2 = commit time, $3 = the newer build that failed, if any
+  line="$1 $2${3:+ $3}"
+  [ "$(cat "$LATEST" 2> /dev/null)" != "$line" ] || return 0
+  if ! { printf '%s\n' "$line" | sudo tee "$LATEST.new" > /dev/null \
+    && sudo chmod 0644 "$LATEST.new" && sudo mv -f -T "$LATEST.new" "$LATEST"; }; then
+    sudo rm -f "$LATEST.new" 2> /dev/null || true
+    err "note: could not write $LATEST, so Home Assistant may show an old state"
+  fi
 }
 
 cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
@@ -851,11 +868,13 @@ quiet_exit() {
 if [ "$FORCE" != 1 ]; then
   if [ "$build_sha" = "$old_sha" ]; then
     net_ok
+    note_latest "$old_sha" "$old_epoch"
     [ "$AUTO" = 1 ] || say "Already up to date ($build_sha). FORCE=1 reinstalls."
     quiet_exit
   fi
   if is_failed "$build_sha"; then
     net_ok
+    note_latest "$old_sha" "$old_epoch" "$build_sha"
     if [ "$AUTO" = 1 ]; then
       # the rollback left the box unhealthy: keep saying so until it is well
       if [ -e "$LEFT_SICK-$build_sha" ] && [ "$(service_state)" != activating ] \
@@ -1050,6 +1069,9 @@ new_ver=${new_out#flynnosd }
 read -r new_sha new_epoch < "$src/VERSION" || true
 case "$new_epoch" in '' | *[!0-9]*) bad_build "$build_sha" "bad VERSION file in the tarball" ;; esac
 [ "$new_sha" = "$build_sha" ] || bad_build "$build_sha" "VERSION names build $new_sha, the file name says $build_sha"
+# verified and not older: offered from here on, whether or not the install works
+# out (a build that ends up listed as failed is taken back by the next run)
+note_latest "$new_sha" "$new_epoch"
 
 if [ "$FORCE" != 1 ]; then
   [ "$new_sha" != "$old_sha" ] || { say "Already up to date ($new_sha, flynnosd $new_ver). FORCE=1 reinstalls."; exit 0; }
