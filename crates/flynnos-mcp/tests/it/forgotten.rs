@@ -1,7 +1,6 @@
-//! FT-1554 step 1 (F-103): what every read says about a forgotten file.
-//! Nothing in the product writes the record yet, so the test appends it to the
-//! stored history itself. The bytes are left in place: no read may hand them
-//! out even then.
+//! FT-1554 (F-103): a forgotten file. The first tests append the record to
+//! the stored history themselves and leave the bytes in place: no read may
+//! hand them out even then. The later ones forget a file as the owner does.
 
 use disc::{Ctx as AppendCtx, Draft, append};
 use disc_sha256::Sha256Digest;
@@ -12,6 +11,7 @@ use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::blobs::{ReadErr, Uploads, blob_uri};
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
+use flynnos_tron::interim::forget::report;
 use flynnos_tron::{
     OwnerProof, OwnerVerifier, Plugin, Plugins, Principal, RulePack, Tron, TronConfig,
 };
@@ -370,5 +370,308 @@ fn an_undo_does_not_attach_a_forgotten_file_again() {
     let sc = ok(&core, "get", json!({"ids": [id], "view": "work"}));
     assert!(sc["items"][0].get("attachments").is_none(), "{sc}");
     drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Step 2 (F-103, F-104): the owner forgets a file and its bytes go.
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fmforget-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The step-up owner. TRON takes the passkey as checked: the Portal does that.
+fn stepped_up() -> Principal {
+    Principal::web_owner("flynn", "portal:s1", "pk1")
+}
+
+fn stored(core: &Core<FileStore>, text: &str, key: &str) -> String {
+    let (sc, err) = upload(core, text, key);
+    assert!(!err, "{sc}");
+    sc["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+}
+
+fn bytes_at(dir: &Path, blob: &str) -> std::path::PathBuf {
+    let id = blob.strip_prefix("blob:").unwrap().parse().unwrap();
+    flynnos_blobs::BlobStore::path_in(&dir.join("blobs"), &id)
+}
+
+fn forget_ops(core: &Core<FileStore>, blob: &str) -> Value {
+    let hash = blob.strip_prefix("blob:sha256:").unwrap();
+    let report = core.tron.reader().read(|v, _| report(v, hash)).unwrap();
+    json!([{"op": "forget_file", "blob": blob, "uses": report.uses()}])
+}
+
+/// The ledger half of a forget, without the purge: where a crash leaves it.
+fn commit_forget(core: &Core<FileStore>, blob: &str, key: &str) {
+    let ops = forget_ops(core, blob);
+    let out = core
+        .tron
+        .forget_plan(&stepped_up(), &ops)
+        .unwrap_or_else(|r| panic!("{:?}", r.problems));
+    assert!(core.tron.forget_apply(&stepped_up(), out.n, key).is_ok());
+}
+
+fn run_op(core: &Core<FileStore>, op: Value, key: &str) -> Value {
+    let plan = ok(core, "plan", json!({"ops": [op]}));
+    ok(
+        core,
+        "apply",
+        json!({"plan_id": plan["plan_id"], "idempotency_key": key}),
+    )
+}
+
+/// A file attached to two items (once removed) and named by an article field:
+/// every place is listed, its pulled-out text leaves every read, and the file
+/// beside it is untouched.
+#[test]
+fn a_forget_lists_every_use_and_its_pulled_out_text_is_shown_no_more() {
+    let dir = scratch("uses");
+    let core = procedures(&dir);
+    let gone = stored(&core, "synthetic scan", "k-fg-up-1");
+    let kept = stored(&core, "synthetic other scan", "k-fg-up-2");
+    let made = run_op(
+        &core,
+        json!({"op": "create", "kind": "article", "fields": {"title": "Synthetic manual",
+            "type": "note", "extracted": [
+                {"blob": gone, "text": "zebraquill marmalade"},
+                {"blob": kept, "text": "heliotrope kept words"}]}}),
+        "k-fg-art",
+    );
+    let id = made["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    let note = ok(
+        &core,
+        "apply",
+        json!({"ops": [{"op": "capture", "subject": "a note"}], "idempotency_key": "k-fg-note"}),
+    );
+    let note = note["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    for (i, to) in [&id, &note].into_iter().enumerate() {
+        run_op(
+            &core,
+            json!({"op": "attach", "id": to, "blob": gone, "filename": "scan.txt"}),
+            &format!("k-fg-att-{i}"),
+        );
+    }
+    run_op(
+        &core,
+        json!({"op": "detach", "id": note, "blob": gone}),
+        "k-fg-det",
+    );
+    let uses = forget_ops(&core, &gone)[0]["uses"].to_string();
+    assert!(uses.contains(&format!("{id} attachment LK-")), "{uses}");
+    assert!(
+        uses.contains(&format!("{id} field /extracted/0/blob")),
+        "{uses}"
+    );
+    assert!(
+        uses.contains(&format!("{note} attachment LK-")) && uses.contains("(removed)"),
+        "{uses}"
+    );
+
+    let cached = dir.join("previews/viewer-v1/ab/abcd.json");
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, b"synthetic derived text").unwrap();
+    commit_forget(&core, &gone, "k-fg-forget");
+    assert_eq!(core.purge_forgotten(), Vec::<String>::new());
+    assert!(!bytes_at(&dir, &gone).exists());
+    assert!(bytes_at(&dir, &kept).is_file());
+    assert!(!cached.exists());
+
+    for (tool, args) in [
+        ("get", json!({"ids": [id], "view": "full"})),
+        ("get", json!({"ids": [id], "view": "history"})),
+        ("history", json!({"id": id, "full": true})),
+        ("recall", json!({"query": "zebraquill"})),
+        ("find", json!({"queries": [{"text": "marmalade"}]})),
+    ] {
+        let sc = ok(&core, tool, args);
+        assert!(
+            !sc.to_string().contains("zebraquill marmalade"),
+            "{tool}: {sc}"
+        );
+    }
+    let sc = ok(&core, "get", json!({"ids": [id], "view": "full"}));
+    assert!(sc.to_string().contains("heliotrope kept words"), "{sc}");
+    // a later write does not bring it back
+    drop(core);
+    let core = procedures(&dir);
+    let sc = ok(&core, "get", json!({"ids": [id], "view": "full"}));
+    assert!(!sc.to_string().contains("zebraquill"), "{sc}");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_live_procedure_blocks_the_forget_and_is_named() {
+    let dir = scratch("blocked");
+    let core = procedures(&dir);
+    let md = "---\nname: work-ticket\ndescription: Work one ticket.\nmetadata:\n  flynnos-catalogue: worker\n---\n# Work a ticket\n";
+    let main = stored(&core, md, "k-fg-skill-1");
+    let notes = stored(&core, "synthetic notes a procedure needs", "k-fg-skill-2");
+    let done = run_op(
+        &core,
+        json!({"op":"propose","name":"work-ticket","files":[
+            {"path":"SKILL.md","sha256":main},{"path":"references/notes.md","sha256":notes}]}),
+        "k-fg-skill-prop",
+    );
+    let id = done["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    // only proposed: nothing needs it yet
+    let ops = forget_ops(&core, &notes);
+    assert!(
+        ops.to_string().contains(&format!("{id} field /files/")),
+        "{ops}"
+    );
+    assert!(core.tron.forget_plan(&stepped_up(), &ops).is_ok());
+
+    let session = "cli:local-root:01";
+    let proof = OwnerProof {
+        key_id: "owner-key".into(),
+        signed: session.as_bytes().to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    let owner = core
+        .tron
+        .owner(&Principal::cli("owner", session), &proof)
+        .unwrap();
+    let reader = core.tron.reader();
+    let schema = reader.schema().clone();
+    let shown = reader
+        .read(|v, _| {
+            flynnos_mcp::skills::show_procedure(v, &*schema, &dir.join("blobs"), &id, None)
+        })
+        .unwrap();
+    let p = core
+        .tron
+        .plan(
+            &owner,
+            &json!([{"op":"confirm","id":id,"digest":shown["digest"]}]),
+            None,
+        )
+        .unwrap_or_else(|r| panic!("{:?}", r.problems));
+    core.tron.apply(&owner, p.n, "k-fg-skill-confirm").unwrap();
+
+    let refused = core
+        .tron
+        .forget_plan(&stepped_up(), &forget_ops(&core, &notes))
+        .unwrap_err();
+    let why = format!("{:?}", refused.problems);
+    assert!(
+        why.contains(&id) && why.contains("needs this file"),
+        "{why}"
+    );
+    assert!(bytes_at(&dir, &notes).is_file());
+    drop((reader, core));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A crash after the record, after the delete and before the cache wipe, and a
+/// delete that fails: a later purge finishes each.
+#[test]
+fn a_purge_cut_short_anywhere_is_finished_by_the_next_one() {
+    let dir = scratch("crash");
+    let core = boot(&dir);
+    let a = stored(&core, "synthetic a", "k-fg-up-a");
+    let b = stored(&core, "synthetic b", "k-fg-up-b");
+    let cached = dir.join("previews/deriver-v1/ab/abcd.json");
+    let fill = || {
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"synthetic derived").unwrap();
+    };
+
+    // after the record
+    fill();
+    commit_forget(&core, &a, "k-fg-forget-a");
+    drop(core);
+    let core = boot(&dir);
+    assert!(bytes_at(&dir, &a).is_file());
+    assert_eq!(core.purge_forgotten(), Vec::<String>::new());
+    assert!(!bytes_at(&dir, &a).exists() && !cached.exists());
+
+    // after the delete, before the wipe
+    fill();
+    assert_eq!(core.purge_forgotten(), Vec::<String>::new());
+    assert!(!cached.exists());
+
+    // a delete that fails is reported and tried again
+    commit_forget(&core, &b, "k-fg-forget-b");
+    let path = bytes_at(&dir, &b);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+    let failed = core.purge_forgotten();
+    assert!(
+        failed.iter().any(|f| f.contains("still there")),
+        "{failed:?}"
+    );
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::write(&path, b"synthetic b").unwrap();
+    assert_eq!(core.purge_forgotten(), Vec::<String>::new());
+    assert!(!path.exists());
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An upload of the same bytes that passed its first check, then waited for
+/// the blob store while the file was forgotten and deleted.
+#[test]
+fn an_upload_racing_a_forget_leaves_no_bytes() {
+    let dir = scratch("race-up");
+    let core = boot(&dir);
+    let blob = stored(&core, "synthetic raced", "k-fg-race-1");
+    let held = flynnos_blobs::BlobStore::open(dir.join("blobs"), 1 << 20, 1 << 30).unwrap();
+    std::thread::scope(|s| {
+        let again = s.spawn(|| upload(&core, "synthetic raced", "k-fg-race-2"));
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        commit_forget(&core, &blob, "k-fg-race-forget");
+        std::fs::remove_file(bytes_at(&dir, &blob)).unwrap();
+        drop(held);
+        let (sc, err) = again.join().unwrap();
+        assert!(err && sc.to_string().contains("forgotten by Flynn"), "{sc}");
+    });
+    assert!(!bytes_at(&dir, &blob).exists());
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A preview job that was running when its file was forgotten keeps nothing.
+#[test]
+fn a_preview_job_finishing_after_a_forget_drops_its_output() {
+    let dir = scratch("race-preview");
+    let cache = flynnos_preview::Cache::new(dir.join("previews"));
+    let id = flynnos_blobs::BlobId::of(b"synthetic picture");
+    let done = || flynnos_preview::Outcome::Done {
+        result: json!({"kind": "none"}),
+        jail: json!({}),
+    };
+    let out = cache.job_or_with(
+        &id,
+        "text/plain",
+        None,
+        &flynnos_preview::Job::Preview,
+        || {
+            cache.mark_forgotten(&id).unwrap();
+            cache.wipe().unwrap();
+            done()
+        },
+    );
+    assert!(matches!(out, flynnos_preview::Outcome::Failed { .. }));
+    cache.put(&id, "text/plain", None, &done()).unwrap();
+    fn files(dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|e| {
+                if e.path().is_dir() {
+                    files(&e.path())
+                } else {
+                    vec![e.path()]
+                }
+            })
+            .collect()
+    }
+    let left = files(&dir.join("previews"));
+    assert_eq!(left, [dir.join("previews/forgotten").join(id.hex())]);
     let _ = std::fs::remove_dir_all(&dir);
 }

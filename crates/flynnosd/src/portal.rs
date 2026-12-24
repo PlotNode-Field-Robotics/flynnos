@@ -16,8 +16,9 @@
 //! alone. The one exception is the owner step-up (FT-466): a plan made on
 //! `/api/v1/owner/begin` and applied on `/api/v1/owner/finish` with a fresh
 //! passkey check for that exact plan runs as `Principal::web_owner`, which
-//! TRON limits to confirming an asset, undoing an agent's change, and adding,
-//! hiding or showing a top-level ticket category.
+//! TRON limits to confirming an asset, undoing an agent's change, adding,
+//! hiding or showing a top-level ticket category, and forgetting a stored
+//! file (FT-1554).
 //!
 //! "Show me" (stage 7, FT-283): with `[portal] show` on (the default) a
 //! thread follows `<data>/show/requests.jsonl` ([`crate::portal_show`]) and
@@ -51,6 +52,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// The owner's forget-a-file (FT-1554).
+mod forget;
 
 /// How often the ledger head is looked at for the change stream.
 const WATCH_EVERY: Duration = Duration::from_millis(500);
@@ -162,7 +166,17 @@ where
 
     fn owner_action(&self, who: &Stamp, passkey: &str, plan_id: &str) -> Option<String> {
         let me = web_owner(who, passkey)?;
-        self.core.tron.step_up_action(&me, plan_number(plan_id)?)
+        let n = plan_number(plan_id)?;
+        let tron = &self.core.tron;
+        tron.step_up_action(&me, n)
+            .or_else(|| tron.forget_action(&me, n))
+    }
+
+    fn forget_read(&self, who: &Stamp, blob: &str) -> CommandReply {
+        match who.principal() {
+            WhoPrincipal::Portal(_) => self.read_file(blob),
+            _ => forbidden(),
+        }
     }
 
     fn owner_apply(
@@ -234,6 +248,9 @@ where
             list = self.accept_device_ops(&list)?;
         }
         let ops = self.with_reason(list, env.reason.as_deref());
+        if flynnos_tron::interim::forget::is_forget(&ops) {
+            return self.forget_plan_as(me, &ops);
+        }
         if let Some(refusal) = self.refuse_bad_ops(&ops) {
             return Err(refusal);
         }
@@ -356,11 +373,16 @@ where
         let Some(n) = plan_number(plan_id) else {
             return forbidden();
         };
+        let forget = tron.forget_action(&me, n);
+        let held = forget.clone().or_else(|| tron.step_up_action(&me, n));
         let approved = proof.session_id() == session_id
             && proof.fresh(auth_now)
-            && tron.step_up_action(&me, n).as_deref() == Some(proof.action());
+            && held.as_deref() == Some(proof.action());
         if !approved {
             return forbidden();
+        }
+        if forget.is_some() {
+            return self.forget_apply_as(&me, n, key);
         }
         // an accept applies only to the records as they were planned: a change
         // to another field in between would not conflict by itself

@@ -28,6 +28,9 @@ pub const IMPORT_MARKER: &str = "IMPORT-INCOMPLETE";
 /// Where an import unpacks before moving into place (inside the data dir, so the same filesystem).
 pub const IMPORT_STAGING: &str = ".import-staging";
 
+/// The preview cache beside the blob store.
+const PREVIEWS_DIR: &str = "previews";
+
 const MAGIC: &[u8; 8] = b"FLYNNOSX";
 const VERSION: u32 = 1;
 const MAX_PATH: usize = 1024;
@@ -136,6 +139,11 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
                 // the service's SSH key: never leave the box
                 continue;
             }
+            if rel == PREVIEWS_DIR {
+                // a cache that rebuilds itself. It holds pictures and text
+                // made from stored files, which a forget must be able to end
+                continue;
+            }
             if ft.is_dir() {
                 walk(&entry.path(), &rel, out)?;
             } else if ft.is_file() {
@@ -201,7 +209,13 @@ fn write_archive(
     let mut buf = vec![0u8; 64 * 1024];
     for rel in files {
         let path = data_dir.join(rel);
-        let mut src = File::open(&path)?;
+        // a file forgotten after the list was made: no half archive
+        let mut src = File::open(&path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ArchiveError::Unsupported(format!(
+                "{rel} was removed while the export ran; run it again"
+            )),
+            _ => e.into(),
+        })?;
         let size = src.metadata()?.len();
         w.put(&(rel.len() as u16).to_be_bytes())?;
         w.put(rel.as_bytes())?;

@@ -543,6 +543,12 @@ fn signal_of(_: &std::process::ExitStatus) -> String {
     "no code".into()
 }
 
+/// The cache's folder of marks for forgotten files ([`Cache::mark_forgotten`]).
+const FORGOTTEN_DIR: &str = "forgotten";
+
+/// What a job on a forgotten file is answered.
+const FORGOTTEN_REASON: &str = "the file was forgotten";
+
 /// Final results on disk, one file per (blob hash, media type, deriver
 /// version, pdfium id): `<dir>/<deriver>-v<version>/ab/<key>.json`. The
 /// directories are 0700; a write goes to a fresh randomly named file
@@ -569,6 +575,78 @@ impl Cache {
             dir: dir.into(),
             max_view_bytes: MAX_VIEW_CACHE,
         }
+    }
+
+    /// The mark that says `blob` was forgotten: nothing made from it is kept.
+    fn forgotten_mark(&self, blob: &flynnos_blobs::BlobId) -> PathBuf {
+        self.dir.join(FORGOTTEN_DIR).join(blob.hex())
+    }
+
+    fn is_forgotten(&self, blob: &flynnos_blobs::BlobId) -> bool {
+        std::fs::symlink_metadata(self.forgotten_mark(blob)).is_ok()
+    }
+
+    /// Mark `blob` as forgotten, before [`Cache::wipe`]: a job that finishes
+    /// after the wipe sees the mark and drops its output.
+    pub fn mark_forgotten(&self, blob: &flynnos_blobs::BlobId) -> std::io::Result<()> {
+        make_private_dirs(&self.dir.join(FORGOTTEN_DIR))?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.forgotten_mark(blob))?;
+        f.sync_all()
+    }
+
+    /// Remove every cached result; the marks stay. The whole cache, because a
+    /// key is a hash of several inputs and does not say which file it is of.
+    pub fn wipe(&self) -> std::io::Result<()> {
+        fn files(dir: &std::path::Path) -> std::io::Result<()> {
+            let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+            let list = match std::fs::read_dir(dir) {
+                Ok(l) => l,
+                Err(e) if gone(&e) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            for e in list {
+                let e = e?;
+                let done = match e.file_type() {
+                    Ok(t) if t.is_dir() => files(&e.path()),
+                    Ok(_) => std::fs::remove_file(e.path()),
+                    Err(x) => Err(x),
+                };
+                match done {
+                    Err(x) if !gone(&x) => return Err(x),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        let list = match std::fs::read_dir(&self.dir) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for e in list {
+            let e = e?;
+            if e.file_name() == FORGOTTEN_DIR {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                files(&e.path())?;
+            } else {
+                std::fs::remove_file(e.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The output of a job that ran while its file was forgotten is dropped.
+    fn unless_forgotten(&self, blob: &flynnos_blobs::BlobId, o: Outcome) -> Outcome {
+        if self.is_forgotten(blob) {
+            return failed(FORGOTTEN_REASON);
+        }
+        o
     }
 
     /// Remove the least recently used viewer entries until they fit
@@ -727,6 +805,11 @@ impl Cache {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &p)?;
+        // looked at after the rename: a forget that came while the job ran
+        // either wiped this entry already or its mark is seen here
+        if self.is_forgotten(blob) {
+            return std::fs::remove_file(&p);
+        }
         if !matches!(job, Job::Preview) {
             self.trim_views();
         }
@@ -762,7 +845,7 @@ impl Cache {
         }
         let o = make();
         let _ = self.put_job(blob, media, pdfium, job, &o);
-        o
+        self.unless_forgotten(blob, o)
     }
 
     /// The cached result of `job`, or run the worker once on `file` (the
@@ -786,7 +869,7 @@ impl Cache {
         }
         let o = w.run_job(file, media, job);
         let _ = self.put_job(blob, media, pid, job, &o);
-        o
+        self.unless_forgotten(blob, o)
     }
 }
 

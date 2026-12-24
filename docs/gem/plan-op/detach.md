@@ -16,7 +16,7 @@ Removes an attachment from an item. The file itself stays stored.
 
 ## What comes back
 
-A plan row for the link removed. The file stays in the store: there is no cleanup yet, and nothing can erase it, also when no item has it attached. Undo puts the attachment back as a new link.
+A plan row for the link removed. The file stays in the store: nothing is deleted automatically, also when no item has it attached; only Flynn can forget a file for good. Undo puts the attachment back as a new link.
 
 ## When it fails
 

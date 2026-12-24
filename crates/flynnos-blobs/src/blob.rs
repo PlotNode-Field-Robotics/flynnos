@@ -296,6 +296,20 @@ impl BlobStore {
         Ok(out)
     }
 
+    /// Delete the bytes of `id` for good and sync the directory, also when
+    /// they are already gone (a crash may have come before the sync). The
+    /// ledger must say the file is forgotten before this is called (F-103).
+    pub fn forget(&self, id: &BlobId) -> Result<()> {
+        let _g = lock(&self.commit);
+        self.delete(id)?;
+        if let Some(dir) = self.path_of(id).parent()
+            && dir.is_dir()
+        {
+            sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
     /// Remove a blob. Used by GC and "forget"; callers decide when that is safe.
     pub(crate) fn delete(&self, id: &BlobId) -> Result<()> {
         let p = self.path_of(id);

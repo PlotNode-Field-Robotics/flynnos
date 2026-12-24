@@ -43,6 +43,12 @@ pub trait Commands: Send + Sync + 'static {
         Err(not_implemented())
     }
 
+    /// What a signed-in person is shown about the stored file `blob`
+    /// (`blob:sha256:<hex>`) before they forget it (FT-1554). Read only.
+    fn forget_read(&self, _who: &Stamp, _blob: &str) -> CommandReply {
+        not_implemented()
+    }
+
     /// The action digest of plan `plan_id`, when this session made it for
     /// `passkey` and it is still held.
     fn owner_action(&self, _who: &Stamp, _passkey: &str, _plan_id: &str) -> Option<String> {

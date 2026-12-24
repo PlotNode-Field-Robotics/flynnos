@@ -350,6 +350,18 @@ fn serve_mcp_socket(
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
 }
 
+/// Finish deleting every forgotten file (F-103): a crash or a failed delete
+/// left the ledger saying it is gone. A failure is logged and `verify` shows
+/// it; the service starts all the same.
+fn purge_forgotten(tron: &Tron<FileStore>, data: &std::path::Path) {
+    let hashes: Vec<String> = tron
+        .reader()
+        .read(|v, _| v.forgotten.keys().cloned().collect());
+    for why in flynnos_mcp::blobs::purge_forgotten(&data.join("blobs"), &hashes) {
+        logging::error("purge incomplete", &[("why", &why)]);
+    }
+}
+
 /// The blob store beside the ledger, for `upload` and every reader of
 /// stored files (`resources/read`, `get @view`, `tv` with a file); base64
 /// uploads only (no path roots are configured on the service yet). The
@@ -746,6 +758,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     )
     .map_err(|e| format!("the kernel did not start: {e}"))?;
     flynnos_mcp::check_ledger(&tron).map_err(|e| format!("the ledger is not usable: {e}"))?;
+    purge_forgotten(&tron, data);
     logging::info(
         "store open",
         &[
