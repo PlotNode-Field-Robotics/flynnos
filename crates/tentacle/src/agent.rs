@@ -46,7 +46,15 @@ pub fn plan_severity(u: Urgency) -> Severity {
     }
 }
 
+/// What [`log`] wrote, for the tests of the loops that only log.
+#[cfg(test)]
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn log(msg: &str) {
+    #[cfg(test)]
+    if let Ok(mut l) = LOGGED.lock() {
+        l.push(msg.to_string());
+    }
     eprintln!("tentacle: {msg}");
 }
 
@@ -1778,5 +1786,87 @@ mod data_loss_tests {
         t.join().unwrap();
         // the first item and the report of the panic both went
         assert_eq!(spool.lock().unwrap().depth(), 0);
+    }
+
+    /// Answers 599, which the log names, to every post.
+    struct Always599;
+
+    impl push::Transport for Always599 {
+        fn post(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: &[(&'static str, String)],
+        ) -> Result<push::Response, String> {
+            Ok(push::Response {
+                status: 599,
+                body: b"{}".to_vec(),
+                retry_after_s: None,
+            })
+        }
+    }
+
+    /// FT-1886: what was said of items tried on their own is over once none
+    /// is left, so that the next failure is said anew.
+    #[test]
+    fn the_push_loop_forgets_items_that_left_another_way() {
+        let said = || {
+            LOGGED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("push to Kora failed:") && l.contains("599"))
+                .count()
+        };
+        let spool = Arc::new(Mutex::new(Spool::in_memory(1 << 20)));
+        // in one lock, so that the loop never sees it unparked
+        let parked = |spool: &Arc<Mutex<Spool>>| {
+            let e = self_event("DV-0", Severity::Info, "x".into());
+            let mut s = spool.lock().unwrap();
+            s.push(Kind::Event, e.severity, serde_json::to_value(&e).unwrap())
+                .unwrap();
+            let seqs: Vec<u64> = s.peek(usize::MAX).iter().map(|i| i.seq).collect();
+            s.set_parked(&seqs, true);
+            seqs
+        };
+        let first = parked(&spool);
+        let pusher = push::Pusher::new(
+            Box::new(Always599),
+            DeviceKey::from_seed([5; 32]),
+            "DV-0",
+            200,
+            Duration::from_secs(2),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let t = spawn_pusher(
+            PushCtx {
+                pusher,
+                device: "DV-0".into(),
+                act: Act::Disabled,
+                act_socket: String::new(),
+                modes: BTreeMap::new(),
+                act_slots: push::ActSlots::new(1),
+            },
+            Arc::clone(&spool),
+            Arc::default(),
+            Arc::clone(&stop),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let wait_for = |n: usize| {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while said() < n && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait_for(1);
+        // it leaves another way, and the loop looks again
+        spool.lock().unwrap().ack(&first).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        parked(&spool);
+        wait_for(2);
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert_eq!(said(), 2);
     }
 }

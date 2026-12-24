@@ -301,7 +301,10 @@ delete).
   keeps the marks.
 - **A lost answer.** An item tried on its own goes under the same id every
   time, and one whose try found Kora away is tried again before any other of
-  its shape, so that she takes it once. Not covered: which one that was is
+  its shape, so that she takes it once. An item that never gets an answer
+  does not hold up the rest: after three such tries with other pushes getting
+  through in between (an outage does not count), it is parked and the next
+  item has its turn. Not covered: which one that was is
   forgotten over a restart of the Tentacle (another one getting through then
   sends it in a batch under a new id, and it can count twice), and so is one
   whose next try she answers with an error of her own.

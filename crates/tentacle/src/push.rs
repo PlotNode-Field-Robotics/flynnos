@@ -721,8 +721,24 @@ struct Probe {
     /// The item whose try found Kora away: she may have taken it. It is
     /// tried again, under its id, before any other of its shape, so that no
     /// other gets through first and sends it into a batch under a new one.
-    unanswered: Option<u64>,
+    /// At most [`MAX_UNANSWERED`] times.
+    unanswered: Option<Unanswered>,
 }
+
+/// The tries of one item that got no answer of hers.
+#[derive(Debug, Clone, Copy)]
+struct Unanswered {
+    seq: u64,
+    /// How many counted: the first, and each with another push taken since
+    /// the one before (an outage counts once).
+    times: u32,
+    /// [`Pusher::taken`] at the last one that counted.
+    taken: u64,
+}
+
+/// After this many unanswered tries of one item, while other pushes get
+/// through, it is parked and the next item has its turn.
+const MAX_UNANSWERED: u32 = 3;
 
 impl Probe {
     fn new(max: Duration, now: i64) -> Probe {
@@ -742,7 +758,7 @@ impl Probe {
     /// oldest, so that neither a new item nor an old one waits for ever.
     fn pick(&mut self, held: &[&Item]) -> Option<u64> {
         let oldest = held.first()?.seq;
-        if let Some(seq) = self.unanswered
+        if let Some(seq) = self.unanswered.map(|u| u.seq)
             && held.iter().any(|i| i.seq == seq)
         {
             return Some(seq);
@@ -843,6 +859,11 @@ pub struct Pusher {
     away: Option<Option<u64>>,
     /// The last step's post was one item tried on its own.
     probed: bool,
+    /// Posts Kora took.
+    taken: u64,
+    /// Items parked because no try of theirs got an answer: another item of
+    /// their shape getting through does not put them back into a batch.
+    silent: BTreeSet<u64>,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
     pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
 }
@@ -893,6 +914,8 @@ impl Pusher {
             slow: Backoff::new(max_backoff),
             away: None,
             probed: false,
+            taken: 0,
+            silent: BTreeSet::new(),
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -1101,6 +1124,7 @@ impl Pusher {
         }
         Some(match resp.status {
             200..=299 => {
+                self.taken += 1;
                 self.hb_backoff.ok();
                 self.heartbeats_reported = false;
                 Step::Heartbeat {
@@ -1192,9 +1216,29 @@ impl Pusher {
         let sent = self.send(&batch);
         let away = self.away;
         let probe = self.probes.get_mut(&name)?;
-        // no answer of hers: a later one says what became of it
+        // no answer of hers: a later one says what became of it, unless
+        // this item never gets one and the others wait behind it
         if away.is_some() {
-            probe.unanswered = Some(seq);
+            let times = match probe.unanswered.filter(|u| u.seq == seq) {
+                Some(u) if u.taken == self.taken => u.times,
+                Some(u) => u.times + 1,
+                None => 1,
+            };
+            if times < MAX_UNANSWERED {
+                probe.unanswered = Some(Unanswered {
+                    seq,
+                    times,
+                    taken: self.taken,
+                });
+            } else {
+                probe.unanswered = None;
+                self.silent.insert(seq);
+                if let Ok(mut sp) = spool.lock()
+                    && !sp.is_parked(seq)
+                {
+                    sp.set_parked(&[seq], true);
+                }
+            }
         }
         let resp = match sent {
             Ok((r, _)) => r,
@@ -1214,6 +1258,8 @@ impl Pusher {
         Some(match resp.status {
             200..=299 => {
                 self.probes.remove(&name);
+                self.taken += 1;
+                self.silent.remove(&seq);
                 if let Ok(mut sp) = spool.lock() {
                     if let Err(e) = sp.ack(&[seq]) {
                         events.push(push_event(
@@ -1226,7 +1272,7 @@ impl Pusher {
                         // Kora takes what she refused: try them all again.
                         let again: Vec<u64> = sp
                             .parked()
-                            .filter(|i| sp.shape_of(i) == name)
+                            .filter(|i| sp.shape_of(i) == name && !self.silent.contains(&i.seq))
                             .map(|i| i.seq)
                             .collect();
                         sp.set_parked(&again, false);
@@ -1338,6 +1384,7 @@ impl Pusher {
         match resp.status {
             200..=299 => {
                 done(self);
+                self.taken += 1;
                 self.backoff.ok();
                 self.refused_reported = false;
                 self.clock_reported = false;

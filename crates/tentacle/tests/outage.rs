@@ -389,6 +389,101 @@ fn a_lost_answer_is_asked_for_again_before_another_item() {
     assert_ne!(ids[6], ids[3], "{ids:?}");
 }
 
+/// Never answers a batch with the poisoned line in it; takes all else,
+/// unless everything is down.
+struct Poisoned {
+    down: Arc<Mutex<bool>>,
+    posts: Arc<Mutex<Vec<String>>>,
+}
+
+impl push::Transport for Poisoned {
+    fn post(
+        &self,
+        _path: &str,
+        body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        let text = String::from_utf8_lossy(body).into_owned();
+        self.posts.lock().unwrap().push(text.clone());
+        if *self.down.lock().unwrap() || text.contains("poisoned") {
+            return Err("timed out".into());
+        }
+        Ok(push::Response {
+            status: 200,
+            body: b"{}".to_vec(),
+            retry_after_s: None,
+        })
+    }
+}
+
+#[test]
+fn an_item_that_never_gets_an_answer_does_not_hold_up_the_rest() {
+    let down = Arc::new(Mutex::new(true));
+    let posts: Arc<Mutex<Vec<String>>> = Default::default();
+    let mut p = push::Pusher::new(
+        Box::new(Poisoned {
+            down: down.clone(),
+            posts: posts.clone(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(2);
+    let other = |line: &str, source: Source| {
+        let e = Event::new("DV-13", source, 1, Severity::Info, line);
+        sp.lock()
+            .unwrap()
+            .push(
+                Kind::Event,
+                Severity::Info,
+                serde_json::to_value(&e).unwrap(),
+            )
+            .unwrap();
+    };
+    // the newest, so it is tried first
+    other("poisoned", Source::Journal);
+    let all: Vec<u64> = sp
+        .lock()
+        .unwrap()
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.seq)
+        .collect();
+    sp.lock().unwrap().set_parked(&all, true);
+    let mut now = 1_000_000;
+    // an outage, however long, does not use up its turns
+    for _ in 0..50 {
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    {
+        let posts = posts.lock().unwrap();
+        assert!(posts.len() > 10, "{}", posts.len());
+        assert!(posts.iter().all(|b| b.contains("poisoned")), "{posts:?}");
+    }
+    *down.lock().unwrap() = false;
+    for n in 0..1000 {
+        // other pushes get through meanwhile, between its tries
+        if n % 3 == 0 {
+            other("other traffic", Source::Kmsg);
+        }
+        p.step(&sp, now, &mut Vec::new());
+        now += 500;
+    }
+    let sp = sp.lock().unwrap();
+    let left: Vec<String> = sp
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.body.to_string())
+        .filter(|b| !b.contains("other traffic"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("poisoned"), "{left:?}");
+    assert_eq!(sp.parked().count(), 1);
+}
+
 #[test]
 fn retry_after_zero_is_not_a_busy_loop() {
     for status in [429, 502, 503, 504] {
