@@ -10,10 +10,12 @@
 //!
 //! Only reports judge, and only live ones: the timer starts again after a gap
 //! in them, within [`BOOT_GRACE_S`] of a boot, during planned work (which
-//! also closes nothing), after an answer of "unknown", and after a restart of
-//! this server (the timers are not saved, so a restart makes no burst).
-//! Only since when a part has been unknown is kept ([`Blind`]), so the note
-//! about it in health does not start again with each restart.
+//! also closes nothing) and after an answer of "unknown".
+//!
+//! The timers are saved with the engine state ([`Kept`]), so a server that is
+//! restarted often still sees ten minutes pass. After a restart a timer
+//! carries on only through the next report, under the same gap limit:
+//! nothing opens from saved state alone.
 
 use super::*;
 use kora_core::expect::{
@@ -71,7 +73,7 @@ impl Default for Item {
     }
 }
 
-/// What the reports of one device have said. Only [`Blind`] of it is saved.
+/// What the reports of one device have said. [`Kept`] of it is saved.
 #[derive(Debug, Default)]
 pub(super) struct Watch {
     at_ms: i64,
@@ -85,19 +87,48 @@ pub(super) struct Watch {
     installed_over: bool,
 }
 
-/// What is saved of a [`Watch`]: the parts that are unknown and since when,
-/// with the report they were last seen in (a gap in reports still starts
-/// them again).
+/// What is saved of a [`Watch`]: the last report's time, the parts that are
+/// unknown and since when, and each item's timer and last sighting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Blind {
+pub(super) struct Kept {
     at_ms: i64,
     gap_ms: i64,
+    #[serde(default)]
     since: BTreeMap<String, i64>,
+    #[serde(default)]
+    items: Vec<KeptItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeptItem {
+    kind: String,
+    name: String,
+    #[serde(default)]
+    missing_since: Option<i64>,
+    #[serde(default)]
+    present_ms: Option<i64>,
+}
+
+const KINDS: [ItemKind; 3] = [ItemKind::Unit, ItemKind::Container, ItemKind::Mount];
+
+fn kind_of(s: &str) -> Option<ItemKind> {
+    KINDS.into_iter().find(|k| k.as_str() == s)
 }
 
 impl Watch {
-    pub(super) fn blind(&self) -> Option<Blind> {
-        (!self.unknown_since.is_empty()).then(|| Blind {
+    pub(super) fn kept(&self) -> Option<Kept> {
+        let items: Vec<KeptItem> = self
+            .items
+            .iter()
+            .filter(|(_, i)| i.missing_since.is_some() || i.present_ms.is_some())
+            .map(|((kind, name), i)| KeptItem {
+                kind: kind.as_str().to_string(),
+                name: name.clone(),
+                missing_since: i.missing_since,
+                present_ms: i.present_ms,
+            })
+            .collect();
+        (!self.unknown_since.is_empty() || !items.is_empty()).then(|| Kept {
             at_ms: self.at_ms,
             gap_ms: self.gap_ms,
             since: self
@@ -105,17 +136,31 @@ impl Watch {
                 .iter()
                 .map(|(k, t)| (k.as_str().to_string(), *t))
                 .collect(),
+            items,
         })
     }
 
-    pub(super) fn restored(saved: Blind) -> Watch {
-        let kinds = [ItemKind::Unit, ItemKind::Container, ItemKind::Mount];
+    /// The statuses are unknown until the next report.
+    pub(super) fn restored(kept: Kept) -> Watch {
         Watch {
-            at_ms: saved.at_ms,
-            gap_ms: saved.gap_ms,
-            unknown_since: kinds
+            at_ms: kept.at_ms,
+            gap_ms: kept.gap_ms,
+            unknown_since: kept
+                .since
+                .iter()
+                .filter_map(|(k, t)| kind_of(k).map(|k| (k, *t)))
+                .collect(),
+            items: kept
+                .items
                 .into_iter()
-                .filter_map(|k| saved.since.get(k.as_str()).map(|t| (k, *t)))
+                .filter_map(|i| {
+                    let item = Item {
+                        status: Status::Unknown,
+                        missing_since: i.missing_since,
+                        present_ms: i.present_ms,
+                    };
+                    kind_of(&i.kind).map(|k| ((k, i.name), item))
+                })
                 .collect(),
             ..Watch::default()
         }
